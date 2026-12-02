@@ -414,7 +414,7 @@ func TestDescribeFilesExplainsImagesItCannotAttach(t *testing.T) {
 
 func TestDescribeFilesCapsImagesPerMessage(t *testing.T) {
 	o, base := imageOrchestrator(t)
-	var files []internalslack.File
+	files := make([]internalslack.File, 0, slackMaxImages+1)
 	for range slackMaxImages + 1 {
 		files = append(files, internalslack.File{
 			Name: "shot.png", Mimetype: "image/png", Size: len(pngBytes), URLPrivate: base + "/files/shot.png",
