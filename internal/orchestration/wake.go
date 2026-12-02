@@ -259,6 +259,16 @@ func WakeAgentRun(ctx context.Context, k8sClient client.Client, stateStore store
 	return wakeAgentRun(ctx, k8sClient, stateStore, runNamespace, runName, contextMessage, nil)
 }
 
+// WakeAgentRunWithMetadata is WakeAgentRun for a wake message that carries
+// conversation metadata, such as image attachments encoded by sessionclient.
+// The wake message is required: metadata describes it.
+func WakeAgentRunWithMetadata(ctx context.Context, k8sClient client.Client, stateStore store.StateStore, runNamespace, runName, contextMessage string, metadata json.RawMessage) error {
+	if strings.TrimSpace(contextMessage) == "" {
+		return fmt.Errorf("a wake message is required to attach metadata")
+	}
+	return wakeAgentRunIdempotent(ctx, k8sClient, stateStore, runNamespace, runName, contextMessage, "", nil, metadata)
+}
+
 // WakeAgentRunFromPhases wakes a run only while its freshly-read phase is one
 // of allowedPhases. The phase check and wake-counter increment share the same
 // optimistic-concurrency patch, preventing a delayed retry from queuing a wake
@@ -275,7 +285,7 @@ func WakeAgentRunFromPhases(ctx context.Context, k8sClient client.Client, stateS
 }
 
 func wakeAgentRun(ctx context.Context, k8sClient client.Client, stateStore store.StateStore, runNamespace, runName, contextMessage string, allowedPhases map[platformv1alpha1.AgentRunPhase]struct{}) error {
-	return wakeAgentRunIdempotent(ctx, k8sClient, stateStore, runNamespace, runName, contextMessage, "", allowedPhases)
+	return wakeAgentRunIdempotent(ctx, k8sClient, stateStore, runNamespace, runName, contextMessage, "", allowedPhases, nil)
 }
 
 // WakeAgentRunIdempotent records optional wake context and reconciles one wake
@@ -285,10 +295,10 @@ func WakeAgentRunIdempotent(ctx context.Context, k8sClient client.Client, stateS
 	for _, phase := range allowedPhases {
 		allowed[phase] = struct{}{}
 	}
-	return wakeAgentRunIdempotent(ctx, k8sClient, stateStore, runNamespace, runName, contextMessage, idempotencyKey, allowed)
+	return wakeAgentRunIdempotent(ctx, k8sClient, stateStore, runNamespace, runName, contextMessage, idempotencyKey, allowed, nil)
 }
 
-func wakeAgentRunIdempotent(ctx context.Context, k8sClient client.Client, stateStore store.StateStore, runNamespace, runName, contextMessage, idempotencyKey string, allowedPhases map[platformv1alpha1.AgentRunPhase]struct{}) error {
+func wakeAgentRunIdempotent(ctx context.Context, k8sClient client.Client, stateStore store.StateStore, runNamespace, runName, contextMessage, idempotencyKey string, allowedPhases map[platformv1alpha1.AgentRunPhase]struct{}, metadata json.RawMessage) error {
 	runNamespace = strings.TrimSpace(runNamespace)
 	runName = strings.TrimSpace(runName)
 	contextMessage = strings.TrimSpace(contextMessage)
@@ -334,7 +344,7 @@ func wakeAgentRunIdempotent(ctx context.Context, k8sClient client.Client, stateS
 			return wakeIntents.MarkWakeIntentApplied(ctx, sess.ID, idempotencyKey)
 		}
 	} else if contextMessage != "" {
-		if _, err := stateStore.AppendMessage(ctx, sess.ID, "user", contextMessage, nil); err != nil {
+		if _, err := stateStore.AppendMessage(ctx, sess.ID, "user", contextMessage, metadata); err != nil {
 			return fmt.Errorf("appending wake message for AgentRun %s/%s: %w", runNamespace, runName, err)
 		}
 	}

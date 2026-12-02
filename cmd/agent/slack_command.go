@@ -2,22 +2,24 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
 	platformv1alpha1 "github.com/gratefulagents/gratefulagents/api/platform/v1alpha1"
 	triggersv1alpha1 "github.com/gratefulagents/gratefulagents/api/triggers/v1alpha1"
 	triggerctrl "github.com/gratefulagents/gratefulagents/internal/controller/triggers"
-	"github.com/gratefulagents/gratefulagents/internal/orchestration"
 	internalslack "github.com/gratefulagents/gratefulagents/internal/slack"
 	"github.com/gratefulagents/gratefulagents/internal/store"
 	pgstore "github.com/gratefulagents/gratefulagents/internal/store/postgres"
 	"github.com/gratefulagents/gratefulagents/internal/store/postgres/sqlc"
+	"github.com/gratefulagents/gratefulagents/internal/store/sessionclient"
 	"github.com/jackc/pgx/v5/pgxpool"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -102,6 +104,12 @@ type slackOrchestrator struct {
 	// to; streamed channel replies must name the recipient's team.
 	commanders []string
 	teamID     string
+	// botUserID is the app's own Slack user, used to tell the agent's replies
+	// apart from other participants' when building thread context.
+	botUserID string
+	// progressUnsupported latches once Slack rejects the progress card's
+	// blocks, so a workspace that cannot render them is not retried per turn.
+	progressUnsupported atomic.Bool
 
 	// stopSignals holds, per run with a turn in flight, the channel closed when
 	// the user presses Slack's native stop button (see registerStop).
@@ -125,11 +133,6 @@ type slackOrchestrator struct {
 	batchWindow time.Duration
 	convMu      sync.Mutex
 	convQueues  map[string]*convQueue
-
-	// assistantCtx maps an assistant-pane conversation (channel|thread) to the
-	// channel the user is currently viewing, so "this channel" requests resolve.
-	assistantMu  sync.Mutex
-	assistantCtx map[string]string
 }
 
 // newSlackOrchestrator wires the in-cluster CRD client and Postgres state store
@@ -242,6 +245,8 @@ type slackOrchestratorParams struct {
 	// TeamID is the Slack workspace ID of the bot (recipient_team_id for
 	// streamed channel replies).
 	TeamID string
+	// BotUserID is the app's own Slack user ID.
+	BotUserID string
 }
 
 // newSlackOrchestratorFromDeps builds an orchestrator for one SlackAgent on top
@@ -275,12 +280,12 @@ func newSlackOrchestratorFromDeps(
 		botDMChannelID: p.BotDMChannelID,
 		commanders:     p.Commanders,
 		teamID:         strings.TrimSpace(p.TeamID),
+		botUserID:      strings.TrimSpace(p.BotUserID),
 		turnGates:      map[string]*sync.Mutex{},
 		queries:        deps.queries,
 		sessionIdle:    sessionIdle,
 		batchWindow:    batchWindow,
 		convQueues:     map[string]*convQueue{},
-		assistantCtx:   map[string]string{},
 	}
 }
 
@@ -294,27 +299,6 @@ func (o *slackOrchestrator) botDMChannel() string {
 	o.dmMu.RLock()
 	defer o.dmMu.RUnlock()
 	return o.botDMChannelID
-}
-
-// setAssistantContext records the channel the user is viewing next to an
-// assistant-pane thread; empty viewedChannel clears it.
-func (o *slackOrchestrator) setAssistantContext(channelID, threadTS, viewedChannel string) {
-	key := channelID + "|" + threadTS
-	o.assistantMu.Lock()
-	defer o.assistantMu.Unlock()
-	if viewedChannel == "" {
-		delete(o.assistantCtx, key)
-		return
-	}
-	o.assistantCtx[key] = viewedChannel
-}
-
-// assistantContext returns the channel the user is viewing for an assistant
-// conversation, or "" when unknown.
-func (o *slackOrchestrator) assistantContext(channelID, threadTS string) string {
-	o.assistantMu.Lock()
-	defer o.assistantMu.Unlock()
-	return o.assistantCtx[channelID+"|"+threadTS]
 }
 
 // buildSlackCRDClient builds a controller-runtime client whose scheme knows both
@@ -353,34 +337,62 @@ func (o *slackOrchestrator) turnGate(runName string) *sync.Mutex {
 // or draft delivery before the conversation worker accepts another turn. It
 // records the baseline assistant message so reused runs post only new output.
 func (o *slackOrchestrator) handleCommand(ctx context.Context, d internalslack.Decision) {
+	o.runTurn(ctx, d, nil)
+}
+
+// runTurn is handleCommand with the conversation's queue attached: messages
+// that arrive on inbox while the turn is running are steered into it instead
+// of waiting for it to end. It returns the messages that could not be steered
+// (see steerTurn); the caller runs them as the next turn.
+func (o *slackOrchestrator) runTurn(
+	ctx context.Context, d internalslack.Decision, inbox <-chan internalslack.Decision,
+) []internalslack.Decision {
 	if strings.TrimSpace(d.Text) == "" && len(d.Files) == 0 {
-		return
+		return nil
 	}
 	// Project triggers may be scoped to one conversation. DMs are exempt so the
 	// Agent-view Messages tab keeps working regardless of scope — DM access is
 	// already owner/commander-gated during routing.
-	if d.ChannelType != "im" {
-		if channel := o.projectTriggerChannel(ctx); channel != "" && channel != d.ChannelID {
-			log.Printf("slack connector %s: ignored message in %s (outside trigger channel %s)", o.agentName, d.ChannelID, channel)
-			return
-		}
+	if o.outsideTriggerChannel(ctx, d) {
+		log.Printf("slack connector %s: ignored message in %s (outside the trigger's channel)", o.agentName, d.ChannelID)
+		return nil
 	}
-	turnText := o.commandTurnText(ctx, d)
 
 	runName, reused := o.resolveConversationRun(ctx, d)
+	if reused && d.ForceNew {
+		// !new: leave the mapped run as it is and start the next epoch.
+		runName, reused = conversationRunName(
+			o.agentName, d.ChannelID, internalslack.ConversationThreadKey(d.ChannelType, d.ThreadTS), time.Now()), false
+	}
+	if reused && (d.Repo != "" || d.Branch != "") {
+		// A run's checkout is fixed when it starts; silently ignoring the
+		// option would work in the wrong repository.
+		o.replyPrivately(ctx, d, ":information_source: `repo=` and `branch=` apply when a run starts, and this "+
+			"conversation already has one. Send `!new` with your task and the options to start a fresh run.")
+		return nil
+	}
+	turnText, images := o.commandTurnText(ctx, d, reused)
 	gate := o.turnGate(runName)
 	gate.Lock()
 	defer gate.Unlock()
 	baseline := o.maxAssistantMessageID(ctx, runName)
+	activityBaseline := o.activityBaseline(ctx, runName)
 	if reused {
-		if err := orchestration.WakeAgentRun(ctx, o.crdClient, o.store, o.namespace, runName, turnText); err != nil {
+		if err := o.wakeRun(ctx, runName, turnText, images); err != nil {
 			o.postErr(ctx, d, "I couldn't resume the run", err)
-			return
+			return nil
 		}
 	} else {
-		if err := o.createRun(ctx, runName, d, turnText); err != nil {
+		defaults, err := applyTurnOptions(o.currentDefaults(ctx), d)
+		if err != nil {
+			// Option mistakes are the sender's to fix; tell them what is valid.
+			o.replyPrivately(ctx, d, ":warning: "+capitalize(err.Error())+"."+
+				configuredRepositoriesHint(o.currentDefaults(ctx)))
+			return nil
+		}
+		if err := o.createRunWithDefaults(ctx, runName, d, turnText, images, defaults); err != nil {
 			o.postErr(ctx, d, "I couldn't start a run", err)
-			return
+			return nil
 		}
 	}
 	o.recordConversationActivity(ctx, d, runName, slackKindCommand)
@@ -397,7 +409,7 @@ func (o *slackOrchestrator) handleCommand(ctx context.Context, d internalslack.D
 	if d.MessageTS != "" {
 		_ = o.web.AddReactionAsBot(ctx, d.ChannelID, d.MessageTS, "eyes")
 	}
-	o.streamReplies(ctx, replyWatch{
+	return o.streamReplies(ctx, replyWatch{
 		runName:     runName,
 		channelID:   d.ChannelID,
 		threadTS:    d.ThreadTS,
@@ -407,7 +419,23 @@ func (o *slackOrchestrator) handleCommand(ctx context.Context, d internalslack.D
 		channelType: d.ChannelType,
 		baseline:    baseline,
 		gate:        o.replyNeedsApproval(ctx, d),
+
+		activityBaseline: activityBaseline,
+		inbox:            inbox,
 	})
+}
+
+// configuredRepositoriesHint lists the repositories a repo= option may name.
+func configuredRepositoriesHint(defaults triggersv1alpha1.AgentRunDefaults) string {
+	repos := configuredRepositories(defaults)
+	if len(repos) == 0 {
+		return ""
+	}
+	labels := make([]string, 0, len(repos))
+	for _, repo := range repos {
+		labels = append(labels, "`"+internalslack.RepositoryLabel(repo)+"`")
+	}
+	return " Configured: " + strings.Join(labels, ", ") + "."
 }
 
 // projectTriggerChannel returns the conversation a project-generated agent is
@@ -459,6 +487,12 @@ type replyWatch struct {
 	channelType string // used to keep public failure details private
 	baseline    int64  // newest assistant message id before this turn
 	gate        bool   // hold the reply for owner approval instead of posting
+	// activityBaseline is the newest activity event id before this turn; the
+	// progress card shows only work after it.
+	activityBaseline int64
+	// inbox, when set, is the conversation queue: messages arriving on it
+	// while the turn runs are steered into the turn.
+	inbox <-chan internalslack.Decision
 }
 
 // replyNeedsApproval reports whether this conversation's replies must be held
@@ -485,23 +519,42 @@ func isPublicSurface(channelType string) bool {
 }
 
 // commandTurnText assembles the text for this turn: the owner's message plus,
-// when known, the channel they are viewing and the contents of small text
-// attachments. Agent view supplies point-in-time app_context on the message;
-// the stored assistant-thread context is a compatibility fallback.
-func (o *slackOrchestrator) commandTurnText(ctx context.Context, d internalslack.Decision) string {
+// the thread background, the channel they are viewing (Agent view sends it as
+// app_context on the message), and their attachments. Attached images are
+// returned separately so they reach the model as images, not descriptions.
+func (o *slackOrchestrator) commandTurnText(
+	ctx context.Context, d internalslack.Decision, reused bool,
+) (string, []sessionclient.MessageImage) {
+	return o.turnText(ctx, d, o.threadContext(ctx, d, reused))
+}
+
+// turnText renders one message for the agent, with thread as its background.
+func (o *slackOrchestrator) turnText(
+	ctx context.Context, d internalslack.Decision, thread string,
+) (string, []sessionclient.MessageImage) {
 	text := d.Text
-	viewed := d.ContextChannelID
-	if viewed == "" {
-		viewed = o.assistantContext(d.ChannelID, d.ThreadTS)
+	if thread != "" {
+		text += "\n\n" + thread
 	}
+	viewed := d.ContextChannelID
 	if viewed != "" {
 		text += "\n\n(Context: the user is currently viewing Slack channel <#" + viewed + ">. " +
 			"Requests like \"this channel\" refer to it.)"
 	}
-	if attachments := o.describeFiles(ctx, d.Files); attachments != "" {
+	attachments, images := o.describeFiles(ctx, d.Files)
+	if attachments != "" {
 		text += "\n\n" + attachments
 	}
-	return text
+	return strings.TrimSpace(text), images
+}
+
+// turnMetadata encodes a turn's image attachments as conversation metadata,
+// or nil when there are none so plain messages are stored exactly as before.
+func turnMetadata(mode sessionclient.UserMessageMode, images []sessionclient.MessageImage) json.RawMessage {
+	if len(images) == 0 && mode == sessionclient.UserMessageModeEnqueue {
+		return nil
+	}
+	return sessionclient.EncodeUserMessageMetadataWithImages(mode, images)
 }
 
 func (o *slackOrchestrator) createRun(
@@ -509,12 +562,12 @@ func (o *slackOrchestrator) createRun(
 ) error {
 	// Resolve defaults first: the agent may carry its own GitHub token secret
 	// (Defaults.Secrets.GithubToken), which beats the owner's saved token.
-	return o.createRunWithDefaults(ctx, runName, d, seedText, o.currentDefaults(ctx))
+	return o.createRunWithDefaults(ctx, runName, d, seedText, nil, o.currentDefaults(ctx))
 }
 
 func (o *slackOrchestrator) createRunWithDefaults(
 	ctx context.Context, runName string, d internalslack.Decision, seedText string,
-	defaults triggersv1alpha1.AgentRunDefaults,
+	images []sessionclient.MessageImage, defaults triggersv1alpha1.AgentRunDefaults,
 ) error {
 	gitHubSecret := strings.TrimSpace(defaults.Secrets.GithubToken)
 	if gitHubSecret == "" {
@@ -536,6 +589,7 @@ func (o *slackOrchestrator) createRunWithDefaults(
 		ExternalID:         d.ChannelID + ":" + d.ThreadTS,
 		ExternalIdentifier: d.ThreadTS,
 		SeedMessage:        seedText,
+		SeedMetadata:       turnMetadata(sessionclient.UserMessageModeEnqueue, images),
 		Defaults:           defaults,
 		OwnerRef:           o.triggerOwner,
 		OwnerID:            o.runOwnerID(ctx),
@@ -625,7 +679,12 @@ func (o *slackOrchestrator) currentDefaults(ctx context.Context) triggersv1alpha
 // thread; gated replies (public surfaces with channelReplyMode require-approval)
 // are held as a channel_reply draft and proposed to the owner instead, in which
 // case the :eyes: reaction stays until the owner decides.
-func (o *slackOrchestrator) streamReplies(ctx context.Context, w replyWatch) {
+//
+// Messages arriving on w.inbox while the turn runs are steered into it (see
+// turnSteering). A steered message the run answers in a turn of its own keeps
+// the watch open for that reply too. The messages that could not be steered
+// are returned for the caller to run as the next turn.
+func (o *slackOrchestrator) streamReplies(ctx context.Context, w replyWatch) []internalslack.Decision {
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
 	deadline := time.Now().Add(20 * time.Minute)
@@ -636,17 +695,31 @@ func (o *slackOrchestrator) streamReplies(ctx context.Context, w replyWatch) {
 	defer o.releaseStop(w.runName)
 
 	lastPosted := w.baseline
+	progress := o.newTurnProgress(w)
+	steer := o.newTurnSteering(w)
+	// finish settles the reactions on the triggering message and on every
+	// message steered into the turn, and hands back what was deferred.
+	finish := func(outcome string) []internalslack.Decision {
+		o.resolveTurnReaction(ctx, w.channelID, w.messageTS, outcome)
+		steer.resolveReactions(ctx, outcome)
+		return steer.deferred
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
-			return
+			return steer.deferred
 		case <-stopped:
-			// The user pressed Slack's stop button; the turn was interrupted.
+			// The user stopped the turn (Slack's stop button, !stop, or Home).
+			progress.finish(ctx, slackProgressStopped)
+			steer.withdraw(ctx)
 			_, _ = o.web.PostMessageAsBot(ctx, w.channelID, slackStoppedMessage, w.threadTS)
 			o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionActive)
-			o.resolveTurnReaction(ctx, w.channelID, w.messageTS, "octagonal_sign")
-			return
+			return finish("octagonal_sign")
+		case d := <-w.inbox:
+			// A nil inbox never delivers, so watches without a queue skip this.
+			steer.accept(ctx, d)
+			continue
 		case <-ticker.C:
 		}
 
@@ -654,8 +727,7 @@ func (o *slackOrchestrator) streamReplies(ctx context.Context, w replyWatch) {
 		if err := o.crdClient.Get(ctx, client.ObjectKey{Namespace: o.namespace, Name: w.runName}, run); err != nil {
 			if apierrors.IsNotFound(err) {
 				o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionActive)
-				o.resolveTurnReaction(ctx, w.channelID, w.messageTS, "x")
-				return
+				return finish("x")
 			}
 			continue
 		}
@@ -666,34 +738,50 @@ func (o *slackOrchestrator) streamReplies(ctx context.Context, w replyWatch) {
 				if o.proposeChannelReply(ctx, w, text) {
 					// Held for the owner: the session waits on a human.
 					o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionSuspended)
-				} else {
-					o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionActive)
-					o.resolveTurnReaction(ctx, w.channelID, w.messageTS, "x")
+					return steer.deferred
 				}
-				return
+				o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionActive)
+				return finish("x")
 			}
 		} else if texts := o.collectNewAssistantMessages(ctx, w.runName, &lastPosted); len(texts) > 0 {
+			progress.poll(ctx) // pick up the last steps before closing the card
+			progress.finish(ctx, slackProgressFinished)
 			// deliverReply leaves the session active whether or not it succeeds.
-			if o.deliverReply(ctx, w, texts) {
-				o.resolveTurnReaction(ctx, w.channelID, w.messageTS, "white_check_mark")
-			} else {
-				o.resolveTurnReaction(ctx, w.channelID, w.messageTS, "x")
+			delivered := o.deliverReply(ctx, w, texts)
+			if _, unanswered := steer.outstanding(ctx); unanswered {
+				// A steered message arrived too late for this reply: the run
+				// answers it in a turn of its own, so keep watching for that.
+				o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionProcessing)
+				w.activityBaseline = o.activityBaseline(ctx, w.runName)
+				progress = o.newTurnProgress(w)
+				continue
 			}
-			return
+			if delivered {
+				return finish("white_check_mark")
+			}
+			return finish("x")
+		}
+
+		// A run that ended with a steered message still queued is woken to
+		// answer it rather than treated as finished.
+		if steer.revive(ctx, run) {
+			continue
 		}
 
 		// A terminal phase without any posted reply means the run ended (e.g.
 		// failed) before producing one.
 		if isTerminalPhase(run.Status.Phase) {
+			progress.finish(ctx, slackProgressFailed)
 			if run.Status.Phase == platformv1alpha1.AgentRunPhaseFailed && lastPosted == w.baseline {
 				// Public surfaces receive no raw provider/tool error details. They
 				// may contain source, credentials, or internal infrastructure data.
 				_, _ = o.web.PostMessageAsBot(ctx, w.channelID, slackRunFailureMessage(run, isPublicSurface(w.channelType)), w.threadTS)
 			}
 			o.setSession(ctx, w.channelID, w.threadTS, internalslack.SessionActive)
-			o.resolveTurnReaction(ctx, w.channelID, w.messageTS, "x")
-			return
+			return finish("x")
 		}
+
+		progress.poll(ctx)
 
 		if now := time.Now(); now.After(keepalive) {
 			// Re-assert processing so Slack's one-hour session timeout does not

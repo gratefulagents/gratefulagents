@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"log"
+	"net/http"
 	"strings"
 	"unicode/utf8"
 
 	internalslack "github.com/gratefulagents/gratefulagents/internal/slack"
+	"github.com/gratefulagents/gratefulagents/internal/store/sessionclient"
 )
 
 // Limits for inbound attachment ingestion. Small text files are inlined into
@@ -18,16 +21,26 @@ const (
 	slackMaxInlineBytes    = 64 * 1024 // per file cap actually inlined
 	slackMaxDownloadBytes  = 256 * 1024
 	slackInlineTruncNotice = "\n… (truncated)"
+
+	// Images ride along with the turn as attachments the model can see. The
+	// caps keep one message from flooding the model's context or the session
+	// store; anything over them is described instead of attached.
+	slackMaxImages     = 4
+	slackMaxImageBytes = 5 * 1024 * 1024
 )
 
-// describeFiles renders a message's attachments for the agent: small text-like
-// files are downloaded and inlined verbatim; images and other binaries are
-// described. Returns "" when there are no attachments.
-func (o *slackOrchestrator) describeFiles(ctx context.Context, files []internalslack.File) string {
+// describeFiles renders a message's attachments for the agent. Small text-like
+// files are downloaded and inlined verbatim; images are downloaded and handed
+// to the agent as image attachments, so it sees them as the user does; other
+// binaries are described by name. Returns "" and nil without attachments.
+func (o *slackOrchestrator) describeFiles(
+	ctx context.Context, files []internalslack.File,
+) (string, []sessionclient.MessageImage) {
 	if len(files) == 0 {
-		return ""
+		return "", nil
 	}
 	var b strings.Builder
+	var images []sessionclient.MessageImage
 	inlined := 0
 	for _, f := range files {
 		name := f.Name
@@ -45,13 +58,58 @@ func (o *slackOrchestrator) describeFiles(ctx context.Context, files []internals
 			inlined++
 			fmt.Fprintf(&b, "Attached file %q (%s):\n```\n%s\n```\n", name, f.Mimetype, content)
 		case strings.HasPrefix(f.Mimetype, "image/"):
-			fmt.Fprintf(&b, "Attached image %q (%s, %s) — not visible to you; ask the user to describe it if needed.\n",
-				name, f.Mimetype, humanSize(f.Size))
+			image, reason := o.attachImage(ctx, f, len(images))
+			if reason != "" {
+				fmt.Fprintf(&b, "Attached image %q (%s, %s) — not visible to you (%s); ask the user to describe it if needed.\n",
+					name, f.Mimetype, humanSize(f.Size), reason)
+				continue
+			}
+			images = append(images, image)
+			fmt.Fprintf(&b, "Attached image %q (%s, %s) — included with this message as image %d.\n",
+				name, image.MediaType, humanSize(f.Size), len(images))
 		default:
 			fmt.Fprintf(&b, "Attached file %q (%s, %s) — content not ingested.\n", name, f.Mimetype, humanSize(f.Size))
 		}
 	}
-	return strings.TrimSpace(b.String())
+	return strings.TrimSpace(b.String()), images
+}
+
+// attachImage downloads an image attachment for the model. It returns a short
+// reason instead when the image cannot be attached, which the agent is told so
+// it can ask rather than guess. attached is how many images the turn already
+// carries.
+func (o *slackOrchestrator) attachImage(
+	ctx context.Context, f internalslack.File, attached int,
+) (sessionclient.MessageImage, string) {
+	switch {
+	case attached >= slackMaxImages:
+		return sessionclient.MessageImage{}, fmt.Sprintf("only the first %d images of a message are attached", slackMaxImages)
+	case f.URLPrivate == "":
+		return sessionclient.MessageImage{}, "Slack did not provide a download link"
+	case f.Size > slackMaxImageBytes:
+		return sessionclient.MessageImage{}, "larger than the " + humanSize(slackMaxImageBytes) + " limit"
+	}
+	// One byte over the cap makes an understated size detectable.
+	data, err := o.web.DownloadFile(ctx, f.URLPrivate, slackMaxImageBytes+1)
+	if err != nil {
+		log.Printf("slack connector %s: downloading image %s: %v", o.agentName, f.ID, err)
+		return sessionclient.MessageImage{}, "it could not be downloaded"
+	}
+	if len(data) > slackMaxImageBytes {
+		return sessionclient.MessageImage{}, "larger than the " + humanSize(slackMaxImageBytes) + " limit"
+	}
+	// Trust the bytes, not Slack's label: a mislabelled or unsupported format
+	// would be rejected by the model and fail the whole turn.
+	mediaType := http.DetectContentType(data)
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/gif", "image/webp":
+	default:
+		return sessionclient.MessageImage{}, "unsupported image format"
+	}
+	return sessionclient.MessageImage{
+		MediaType: mediaType,
+		Data:      base64.StdEncoding.EncodeToString(data),
+	}, ""
 }
 
 // downloadTextFile fetches a text-like attachment and returns printable,

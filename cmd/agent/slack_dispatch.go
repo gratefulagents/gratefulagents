@@ -56,14 +56,14 @@ func (o *slackOrchestrator) conversationWorker(ctx context.Context, key string, 
 		case <-ctx.Done():
 			return
 		case first := <-q.ch:
-			o.processConversationBatch(ctx, o.coalesce(ctx, q, first))
+			o.processConversationBatch(ctx, q, o.coalesce(ctx, q, first))
 			resetTimer(idle, idleExit)
 		case <-idle.C:
 			o.convMu.Lock()
 			select {
 			case d := <-q.ch:
 				o.convMu.Unlock()
-				o.processConversationBatch(ctx, o.coalesce(ctx, q, d))
+				o.processConversationBatch(ctx, q, o.coalesce(ctx, q, d))
 				resetTimer(idle, idleExit)
 			default:
 				delete(o.convQueues, key)
@@ -101,12 +101,16 @@ func (o *slackOrchestrator) coalesce(
 	}
 }
 
-// processConversationBatch merges a burst into one decision and handles it.
-func (o *slackOrchestrator) processConversationBatch(ctx context.Context, decisions []internalslack.Decision) {
-	if len(decisions) == 0 {
-		return
+// processConversationBatch merges a burst into one decision and runs it as a
+// turn. The turn reads the conversation's queue while it runs, steering later
+// messages into itself; whatever it could not steer comes back and runs as the
+// next turn, so nothing is dropped and order is kept.
+func (o *slackOrchestrator) processConversationBatch(
+	ctx context.Context, q *convQueue, decisions []internalslack.Decision,
+) {
+	for len(decisions) > 0 && ctx.Err() == nil {
+		decisions = o.runTurn(ctx, mergeDecisions(decisions), q.ch)
 	}
-	o.handleCommand(ctx, mergeDecisions(decisions))
 }
 
 // mergeDecisions combines a burst of messages into one: the reply/reaction
@@ -128,6 +132,17 @@ func mergeDecisions(decisions []internalslack.Decision) internalslack.Decision {
 	}
 	merged.Text = strings.Join(texts, "\n")
 	merged.Files = files
+	merged.BatchStartTS = decisions[0].MessageTS
+	// An option on any message of the burst applies to the whole turn.
+	for _, d := range decisions {
+		merged.ForceNew = merged.ForceNew || d.ForceNew
+		if d.Repo != "" {
+			merged.Repo = d.Repo
+		}
+		if d.Branch != "" {
+			merged.Branch = d.Branch
+		}
+	}
 	return merged
 }
 

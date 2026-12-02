@@ -381,3 +381,37 @@ func TestWakeAgentRunIdempotentWithoutMessageRepairsPartialFailure(t *testing.T)
 		t.Fatalf("metadata=%s err=%v", ss.session.Metadata, err)
 	}
 }
+
+func TestWakeAgentRunWithMetadataStoresMetadataOnTheWakeMessage(t *testing.T) {
+	t.Parallel()
+	scheme := runtime.NewScheme()
+	if err := platformv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	run := &platformv1alpha1.AgentRun{ObjectMeta: metav1.ObjectMeta{Name: "primary", Namespace: "default"}}
+	k8sClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(run).Build()
+	stateStore := &wakeTestStore{session: &store.Session{ID: uuid.New()}}
+	metadata := json.RawMessage(`{"mode":"enqueue","images":[{"media_type":"image/png","data":"AAAA"}]}`)
+
+	if err := WakeAgentRunWithMetadata(context.Background(), k8sClient, stateStore, run.Namespace, run.Name, "see the screenshot", metadata); err != nil {
+		t.Fatal(err)
+	}
+	updated := &platformv1alpha1.AgentRun{}
+	if err := k8sClient.Get(context.Background(), client.ObjectKeyFromObject(run), updated); err != nil {
+		t.Fatal(err)
+	}
+	if stateStore.appendContent != "see the screenshot" || string(stateStore.appendMetadata) != string(metadata) {
+		t.Fatalf("appended %q with metadata %s, want the message and its metadata", stateStore.appendContent, stateStore.appendMetadata)
+	}
+	if updated.Spec.WakeRequests != 1 {
+		t.Fatalf("WakeRequests = %d, want 1", updated.Spec.WakeRequests)
+	}
+
+	// Metadata describes a message; without one there is nothing to attach it to.
+	if err := WakeAgentRunWithMetadata(context.Background(), k8sClient, stateStore, run.Namespace, run.Name, " ", metadata); err == nil {
+		t.Fatal("WakeAgentRunWithMetadata() with an empty message: want an error")
+	}
+	if stateStore.appendCount != 1 {
+		t.Fatalf("appends = %d, want the empty-message call to append nothing", stateStore.appendCount)
+	}
+}

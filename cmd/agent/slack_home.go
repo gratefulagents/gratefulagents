@@ -65,8 +65,10 @@ func (o *slackOrchestrator) operationalHomeBlocks(ctx context.Context, userID st
 	}
 	if o.queries != nil && userID == o.ownerUserID {
 		drafts, err := o.queries.ListSlackDraftsByAgent(ctx, sqlc.ListSlackDraftsByAgentParams{
-			Namespace:  o.namespace,
-			SlackAgent: o.slackStoreKey(),
+			Namespace: o.namespace,
+			// Drafts are stored under the bare agent name (see
+			// proposeChannelReply), not the workspace-scoped store key.
+			SlackAgent: o.agentName,
 			Status:     slackDraftPending,
 			MaxRows:    internalslack.HomeApprovalCountCap + 1,
 		})

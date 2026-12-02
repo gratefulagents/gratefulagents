@@ -285,7 +285,7 @@ func (o *slackOrchestrator) startRunFromForm(ctx context.Context, callback slack
 		UserID:      user,
 		Text:        form.task,
 	}
-	if err := o.createRunWithDefaults(ctx, name, d, form.task, form.defaults); err != nil {
+	if err := o.createRunWithDefaults(ctx, name, d, form.task, nil, form.defaults); err != nil {
 		log.Printf("slack connector %s: starting %s from Home: %v", o.agentName, name, err)
 		o.operationResult(ctx, user, ":warning: I couldn't start the run: "+internalslack.EscapeMrkdwn(err.Error()))
 		return
@@ -343,6 +343,7 @@ func (o *slackOrchestrator) resumeRunFromForm(ctx context.Context, callback slac
 	}
 	instructions := operationalInput(callback, internalslack.BlockRunTask)
 	baseline := o.maxAssistantMessageID(ctx, run.Name)
+	activityBaseline := o.activityBaseline(ctx, run.Name)
 	if err := orchestration.WakeAgentRunIdempotent(
 		ctx,
 		o.crdClient,
@@ -379,6 +380,8 @@ func (o *slackOrchestrator) resumeRunFromForm(ctx context.Context, callback slac
 		channelType: "im",
 		command:     command,
 		baseline:    baseline,
+
+		activityBaseline: activityBaseline,
 	})
 }
 

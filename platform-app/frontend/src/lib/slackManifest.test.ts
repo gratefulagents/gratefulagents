@@ -16,6 +16,15 @@ describe("buildSlackManifest", () => {
     expect(manifest).not.toContain("assistant_thread_context_changed");
   });
 
+  it("subscribes to channel messages so thread replies continue a conversation", () => {
+    const manifest = buildSlackManifest("Release Agent");
+
+    expect(manifest).toContain("      - message.channels");
+    expect(manifest).toContain("      - message.groups");
+    // Group DMs stay mention-only: every message there would otherwise be a turn.
+    expect(manifest).not.toContain("      - message.mpim");
+  });
+
   it("requests the bot read scopes and optional user search scope used by agent tools", () => {
     const manifest = buildSlackManifest("Release Agent");
 
@@ -30,9 +39,12 @@ describe("buildSlackManifest", () => {
     const manifest = buildSlackManifest("Release Agent");
 
     expect(manifest).toContain("    suggested_prompts:");
-    expect(manifest).toContain("      - title: What needs my attention?");
-    expect(manifest).toContain("      - title: Draft a reply");
+    expect(manifest).toContain("      - title: Tour the repository");
+    expect(manifest).toContain("      - title: Review open pull requests");
     expect(manifest).toContain("      - title: Summarize a channel");
+    // Prompts for the removed inbox-monitoring feature must not come back.
+    expect(manifest).not.toContain("needs my attention");
+    expect(manifest).not.toContain("Draft a reply");
   });
 
   it("keeps operational controls in Home and modals, without slash commands", () => {
