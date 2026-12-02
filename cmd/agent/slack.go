@@ -49,39 +49,6 @@ const defaultSlackSessionIdle = 12 * time.Hour
 // "and in usa") is handled as one turn with one reply instead of racing.
 const defaultSlackBatchWindow = 4 * time.Second
 
-// slackAppContextChangedEvent bridges the Agent messaging experience event
-// until slack-go exposes a typed equivalent. Registering it keeps Socket Mode
-// from rejecting the otherwise unknown event before the connector can ACK it.
-type slackAppContextChangedEvent struct {
-	Type string `json:"type"`
-}
-
-// slackSessionStoppedEvent is the agent_session_stopped Events API payload: a
-// user clicked the native stop button on an agent session while the app had
-// it in the processing state. slack-go has no typed equivalent yet.
-type slackSessionStoppedEvent struct {
-	Type      string   `json:"type"`
-	Channel   string   `json:"channel"`
-	ThreadTS  string   `json:"thread_ts"`
-	User      string   `json:"user"`
-	EventTS   string   `json:"event_ts"`
-	StreamTSs []string `json:"streaming_message_ts"`
-}
-
-// slackSessionStoppedEventType is the Events API type name of the stop event.
-const slackSessionStoppedEventType = "agent_session_stopped"
-
-func init() {
-	eventType := slackevents.EventsAPIType("app_context_changed")
-	if _, supported := slackevents.EventsAPIInnerEventMapping[eventType]; !supported {
-		slackevents.EventsAPIInnerEventMapping[eventType] = slackAppContextChangedEvent{}
-	}
-	stopType := slackevents.EventsAPIType(slackSessionStoppedEventType)
-	if _, supported := slackevents.EventsAPIInnerEventMapping[stopType]; !supported {
-		slackevents.EventsAPIInnerEventMapping[stopType] = slackSessionStoppedEvent{}
-	}
-}
-
 func loadSlackConnectorConfig() (slackConnectorConfig, error) {
 	cfg := slackConnectorConfig{
 		AgentName:   strings.TrimSpace(os.Getenv("SLACK_AGENT_NAME")),
@@ -238,6 +205,7 @@ func runSlack() error {
 	} else {
 		orch.ownerUserID = backend.ownerUserID
 		orch.teamID = backend.teamID
+		orch.botUserID = backend.botUserID
 		orch.setBotDMChannelID(backend.botDMChannelID)
 		backend.orch = orch
 		startSlackEventPruner(ctx, orch.queries)
@@ -276,13 +244,9 @@ type slackBackend interface {
 	// the Socket Mode ack, and returns field errors keyed by input block ID
 	// for Slack to render inline. Empty means accept and dispatch it.
 	validateViewSubmission(ctx context.Context, callback slackgo.InteractionCallback) map[string]string
-	// handleAssistantStarted greets a user who opened the assistant pane.
-	handleAssistantStarted(ctx context.Context, e *slackevents.AssistantThreadStartedEvent)
-	// handleAssistantContextChanged tracks the channel a user is viewing.
-	handleAssistantContextChanged(thread slackevents.AssistantThread)
 	// handleSessionStopped stops the work behind an agent session after the
 	// user clicked Slack's native stop button.
-	handleSessionStopped(ctx context.Context, e *slackSessionStoppedEvent)
+	handleSessionStopped(ctx context.Context, e *slackevents.AgentSessionStoppedEvent)
 	// handleAppHome refreshes the App Home tab for the given user.
 	handleAppHome(ctx context.Context, userID string)
 	// allowTeam reports whether events from this Slack team may be processed.
@@ -481,9 +445,12 @@ func (c *slackConnector) handleInteractive(ctx context.Context, evt socketmode.E
 	c.backend.handleInteraction(ctx, callback)
 }
 
-// handleEventsAPI decodes a Slack Events API envelope and dispatches it. Agent
-// view apps use app_home_opened plus message.im/app_context_changed; legacy
-// assistant lifecycle events remain supported while existing apps migrate.
+// handleEventsAPI decodes a Slack Events API envelope and dispatches it. The
+// connector speaks Slack's Agent messaging experience only: app_home_opened,
+// message events carrying app_context, and agent_session_stopped. The legacy
+// assistant_thread_* lifecycle events (assistant_view, which Slack retires in
+// February 2027) are not handled; an app still on that manifest keeps working
+// over message.im and gains the session UI once its manifest is re-applied.
 func (c *slackConnector) handleEventsAPI(ctx context.Context, evt socketmode.Event) {
 	apiEvent, ok := evt.Data.(slackevents.EventsAPIEvent)
 	if !ok {
@@ -495,15 +462,6 @@ func (c *slackConnector) handleEventsAPI(ctx context.Context, evt socketmode.Eve
 		return
 	}
 	switch inner := apiEvent.InnerEvent.Data.(type) {
-	case *slackevents.AssistantThreadStartedEvent:
-		c.backend.handleAssistantContextChanged(inner.AssistantThread)
-		c.backend.handleAssistantStarted(ctx, inner)
-		return
-	case *slackevents.AssistantThreadContextChangedEvent:
-		// Track the channel the user is viewing so "this channel" style requests
-		// resolve to it.
-		c.backend.handleAssistantContextChanged(inner.AssistantThread)
-		return
 	case *slackevents.AppHomeOpenedEvent:
 		switch inner.Tab {
 		case "home":
@@ -514,11 +472,11 @@ func (c *slackConnector) handleEventsAPI(ctx context.Context, evt socketmode.Eve
 			// per-open Web API call or repetitive greeting is needed.
 		}
 		return
-	case *slackAppContextChangedEvent:
+	case *slackevents.AppContextChangedEvent:
 		// Subscribing enables app_context on message.im events. We consume that
 		// point-in-time context below instead of retaining these ambient updates.
 		return
-	case *slackSessionStoppedEvent:
+	case *slackevents.AgentSessionStoppedEvent:
 		c.backend.handleSessionStopped(ctx, inner)
 		return
 	}
@@ -534,7 +492,6 @@ func (c *slackConnector) handleEventsAPI(ctx context.Context, evt socketmode.Eve
 		msg.ViaBotEvent = slackEventViaBot(evt.Request.Payload)
 	}
 	if evt.Request != nil {
-		msg.ContextChannelID = slackEventContextChannel(evt.Request.Payload)
 		if len(msg.Files) == 0 {
 			// slack-go's MessageEvent drops the files array (only app_mention carries
 			// it), so re-parse the raw envelope for attachments.
@@ -559,6 +516,8 @@ func inboundFromInnerEvent(inner any) (internalslack.InboundMessage, bool) {
 			TS:          e.TimeStamp,
 			ThreadTS:    e.ThreadTimeStamp,
 			SubType:     e.SubType,
+
+			ContextChannelID: appContextChannel(e.AppContext),
 		}, true
 	case *slackevents.AppMentionEvent:
 		return internalslack.InboundMessage{
@@ -621,40 +580,23 @@ func slackEventFiles(payload json.RawMessage) []internalslack.File {
 	return filesFromSlack(envelope.Event.Files)
 }
 
-// slackEventContextChannel returns the most relevant channel from the
-// app_context attached to an Agent view message. Slack orders entities by
-// relevance and may represent a channel either directly or through a message
-// context. Other entity types are intentionally ignored.
-func slackEventContextChannel(payload json.RawMessage) string {
-	if len(payload) == 0 {
+// appContextChannel returns the most relevant channel from the app_context
+// attached to an Agent view message. Slack orders entities by relevance and
+// may represent a channel either directly or through a message context. Other
+// entity types are intentionally ignored.
+func appContextChannel(appContext *slackevents.AppContext) string {
+	if appContext == nil {
 		return ""
 	}
-	var envelope struct {
-		Event struct {
-			AppContext struct {
-				Entities []struct {
-					Type  string          `json:"type"`
-					Value json.RawMessage `json:"value"`
-				} `json:"entities"`
-			} `json:"app_context"`
-		} `json:"event"`
-	}
-	if err := json.Unmarshal(payload, &envelope); err != nil {
-		return ""
-	}
-	for _, entity := range envelope.Event.AppContext.Entities {
+	for _, entity := range appContext.Entities {
 		switch entity.Type {
-		case "slack#/types/channel_id":
-			var channelID string
-			if json.Unmarshal(entity.Value, &channelID) == nil && channelID != "" {
-				return channelID
+		case slackevents.AppContextEntityChannel:
+			if entity.Value != "" {
+				return entity.Value
 			}
-		case "slack#/types/message_context":
-			var message struct {
-				ChannelID string `json:"channel_id"`
-			}
-			if json.Unmarshal(entity.Value, &message) == nil && message.ChannelID != "" {
-				return message.ChannelID
+		case slackevents.AppContextEntityMessageContext:
+			if entity.Message != nil && entity.Message.ChannelID != "" {
+				return entity.Message.ChannelID
 			}
 		}
 	}

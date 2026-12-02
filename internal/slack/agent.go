@@ -1,13 +1,9 @@
 package slack
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"net/url"
 	"strings"
 	"unicode/utf8"
@@ -67,18 +63,20 @@ func (c *Client) SetSessionStatus(ctx context.Context, p SessionParams) error {
 	if p.Status == "" {
 		return errors.New("slack: session status is required")
 	}
-	body := map[string]any{
-		"channel_id": p.ChannelID,
-		"thread_ts":  p.ThreadTS,
-		"status":     string(p.Status),
+	api, err := c.requireBot()
+	if err != nil {
+		return err
 	}
-	if t := SessionTitle(p.Title); t != "" {
-		body["title"] = t
+	if _, err := api.SetAgentSessionStatusContext(ctx, slackgo.AgentSessionSetStatusParameters{
+		Status:          string(p.Status),
+		ChannelID:       p.ChannelID,
+		ThreadTS:        p.ThreadTS,
+		Title:           SessionTitle(p.Title),
+		InitiatorUserID: strings.TrimSpace(p.InitiatorUserID),
+	}); err != nil {
+		return fmt.Errorf("slack agents.sessions.setStatus: %w", err)
 	}
-	if u := strings.TrimSpace(p.InitiatorUserID); u != "" {
-		body["initiator_user_id"] = u
-	}
-	return c.postJSON(ctx, "agents.sessions.setStatus", body)
+	return nil
 }
 
 // RenameSession changes an existing agent session's title.
@@ -90,11 +88,16 @@ func (c *Client) RenameSession(ctx context.Context, channelID, threadTS, title s
 	if title == "" {
 		return errors.New("slack: session title is required")
 	}
-	return c.postJSON(ctx, "agents.sessions.rename", map[string]any{
-		"channel_id": channelID,
-		"thread_ts":  threadTS,
-		"title":      title,
-	})
+	api, err := c.requireBot()
+	if err != nil {
+		return err
+	}
+	if _, err := api.RenameAgentSessionContext(ctx, slackgo.AgentSessionRenameParameters{
+		Title: title, ChannelID: channelID, ThreadTS: threadTS,
+	}); err != nil {
+		return fmt.Errorf("slack agents.sessions.rename: %w", err)
+	}
+	return nil
 }
 
 // SessionTitle derives a single-line session title from free text: the first
@@ -216,53 +219,4 @@ func SplitMarkdown(s string) []string {
 		chunks = append(chunks, string(runes))
 	}
 	return chunks
-}
-
-// apiResponse is the envelope every Web API method returns.
-type apiResponse struct {
-	OK      bool   `json:"ok"`
-	Error   string `json:"error"`
-	Warning string `json:"warning"`
-}
-
-// postJSON calls a Web API method as the bot with a JSON body. It exists for
-// methods slack-go has no wrapper for; every Web API method accepts
-// application/json with a bearer token.
-func (c *Client) postJSON(ctx context.Context, method string, body any) error {
-	if c.botToken == "" {
-		return errors.New("slack: bot token required")
-	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return fmt.Errorf("slack %s: encoding request: %w", method, err)
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.apiURL+method, bytes.NewReader(payload))
-	if err != nil {
-		return fmt.Errorf("slack %s: building request: %w", method, err)
-	}
-	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	req.Header.Set("Authorization", "Bearer "+c.botToken)
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("slack %s: %w", method, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("slack %s: reading response: %w", method, err)
-	}
-	if resp.StatusCode == http.StatusTooManyRequests {
-		return fmt.Errorf("slack %s: rate limited (retry-after %s)", method, resp.Header.Get("Retry-After"))
-	}
-	var out apiResponse
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return fmt.Errorf("slack %s: HTTP %d: %w", method, resp.StatusCode, err)
-	}
-	if !out.OK {
-		if out.Error == "" {
-			out.Error = fmt.Sprintf("HTTP %d", resp.StatusCode)
-		}
-		return fmt.Errorf("slack %s: %s", method, out.Error)
-	}
-	return nil
 }

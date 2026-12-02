@@ -43,9 +43,8 @@ type Client struct {
 	bot  *slackgo.Client
 	user *slackgo.Client
 
-	// botToken, apiURL and httpClient back the few Web API methods slack-go has
-	// no wrapper for yet (the Agent Sessions API), which are posted as JSON.
-	botToken   string
+	// apiURL is kept for the one parameter slack-go does not model yet
+	// (session_status on chat.stopStream); httpClient is shared with slack-go.
 	apiURL     string
 	httpClient *http.Client
 }
@@ -83,7 +82,6 @@ func New(tokens Tokens, opts ...Option) (*Client, error) {
 	}
 	sgOpts := []slackgo.Option{slackgo.OptionAPIURL(c.apiURL), slackgo.OptionHTTPClient(c.httpClient)}
 	if t := strings.TrimSpace(tokens.BotToken); t != "" {
-		c.botToken = t
 		c.bot = slackgo.New(t, sgOpts...)
 	}
 	if t := strings.TrimSpace(tokens.UserToken); t != "" {
@@ -274,29 +272,4 @@ func (c *Client) OpenIMWithUser(ctx context.Context, userID string) (string, err
 		return "", errors.New("slack conversations.open returned no channel")
 	}
 	return channel.ID, nil
-}
-
-// AssistantPrompt is a suggested prompt chip shown in the assistant pane.
-type AssistantPrompt struct {
-	Title   string
-	Message string
-}
-
-// SetAssistantSuggestedPrompts shows up to four clickable prompt chips in the
-// legacy assistant pane (assistant_view apps). Agent view apps pin prompts in
-// the manifest instead.
-func (c *Client) SetAssistantSuggestedPrompts(ctx context.Context, channelID, threadTS, title string, prompts []AssistantPrompt) error {
-	api, err := c.requireBot()
-	if err != nil {
-		return err
-	}
-	params := slackgo.AssistantThreadsSetSuggestedPromptsParameters{
-		ChannelID: channelID,
-		ThreadTS:  threadTS,
-		Title:     title,
-	}
-	for _, p := range prompts {
-		params.AddPrompt(p.Title, p.Message)
-	}
-	return api.SetAssistantThreadsSuggestedPromptsContext(ctx, params)
 }

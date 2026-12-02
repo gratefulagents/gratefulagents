@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/slack-go/slack/slackevents"
@@ -99,8 +100,16 @@ func TestSlackEventContextChannel(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := slackEventContextChannel(json.RawMessage(tc.payload)); got != tc.want {
-				t.Fatalf("slackEventContextChannel() = %q, want %q", got, tc.want)
+			// Decode through slack-go exactly as the connector does, so the
+			// test covers its app_context typing as well as our selection.
+			envelope := `{"type":"event_callback",` + strings.TrimPrefix(tc.payload, "{")
+			got := ""
+			if event, err := slackevents.ParseEvent(json.RawMessage(envelope), slackevents.OptionNoVerifyToken()); err == nil {
+				msg, _ := inboundFromInnerEvent(event.InnerEvent.Data)
+				got = msg.ContextChannelID
+			}
+			if got != tc.want {
+				t.Fatalf("context channel = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -118,7 +127,7 @@ func TestSlackGoParsesAppContextChanged(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseEvent(app_context_changed): %v", err)
 	}
-	if _, ok := event.InnerEvent.Data.(*slackAppContextChangedEvent); !ok {
-		t.Fatalf("inner event type = %T, want *slackAppContextChangedEvent", event.InnerEvent.Data)
+	if _, ok := event.InnerEvent.Data.(*slackevents.AppContextChangedEvent); !ok {
+		t.Fatalf("inner event type = %T, want *slackevents.AppContextChangedEvent", event.InnerEvent.Data)
 	}
 }

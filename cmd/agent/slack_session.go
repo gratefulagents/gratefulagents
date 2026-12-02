@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/slack-go/slack/slackevents"
 
 	internalslack "github.com/gratefulagents/gratefulagents/internal/slack"
 	"github.com/gratefulagents/gratefulagents/internal/store/postgres/sqlc"
@@ -228,18 +229,18 @@ func (o *slackOrchestrator) conversationRunFor(ctx context.Context, channelID, t
 // conversation stays resumable), the reply watcher is told to confirm the
 // stop, and the session leaves the processing state. Only the owner or a
 // commander may stop the agent; other clicks are ignored silently.
-func (o *slackOrchestrator) handleSessionStopped(ctx context.Context, e *slackSessionStoppedEvent) {
-	if e == nil || e.Channel == "" || e.ThreadTS == "" {
+func (o *slackOrchestrator) handleSessionStopped(ctx context.Context, e *slackevents.AgentSessionStoppedEvent) {
+	if e == nil || e.Channel == "" || e.ThreadTimestamp == "" {
 		return
 	}
 	if !o.mayStop(e.User) {
 		log.Printf("slack connector %s: ignoring stop from %s in %s", o.agentName, e.User, e.Channel)
 		return
 	}
-	runName := o.conversationRunFor(ctx, e.Channel, e.ThreadTS)
+	runName := o.conversationRunFor(ctx, e.Channel, e.ThreadTimestamp)
 	if runName == "" {
 		// Nothing of ours is running here; just clear the working indicator.
-		o.setSession(ctx, e.Channel, e.ThreadTS, internalslack.SessionActive)
+		o.setSession(ctx, e.Channel, e.ThreadTimestamp, internalslack.SessionActive)
 		return
 	}
 	if err := o.interruptRun(ctx, runName, e.User); err != nil {
@@ -247,8 +248,8 @@ func (o *slackOrchestrator) handleSessionStopped(ctx context.Context, e *slackSe
 	}
 	if !o.signalStop(runName) {
 		// No watcher is waiting (the turn already finished): report directly.
-		_, _ = o.web.PostMessageAsBot(ctx, e.Channel, slackStoppedMessage, e.ThreadTS)
-		o.setSession(ctx, e.Channel, e.ThreadTS, internalslack.SessionActive)
+		_, _ = o.web.PostMessageAsBot(ctx, e.Channel, slackStoppedMessage, e.ThreadTimestamp)
+		o.setSession(ctx, e.Channel, e.ThreadTimestamp, internalslack.SessionActive)
 	}
 }
 

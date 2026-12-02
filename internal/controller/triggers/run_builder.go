@@ -2,6 +2,7 @@ package triggers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -40,6 +41,9 @@ type TriggerRunSpec struct {
 	ExternalIdentifier string
 	ExternalURL        string
 	SeedMessage        string
+	// SeedMetadata is optional conversation metadata stored with the seed
+	// message (for example image attachments encoded by sessionclient).
+	SeedMetadata json.RawMessage
 	// Revision optionally pins the run's primary repository checkout to a
 	// specific commit, tag, or branch instead of the base branch head.
 	Revision          string
@@ -499,7 +503,7 @@ func seedTriggerRunSession(ctx context.Context, stateStore store.StateStore, run
 			}
 		}
 	}
-	if _, err := stateStore.AppendMessage(ctx, sess.ID, "user", spec.SeedMessage, nil); err != nil {
+	if _, err := stateStore.AppendMessage(ctx, sess.ID, "user", spec.SeedMessage, spec.SeedMetadata); err != nil {
 		return fmt.Errorf("%s: failed to seed message for %s: %w", prefix, run.Name, err)
 	}
 	return nil

@@ -67,6 +67,12 @@ type InboundMessage struct {
 	// Files lists any attachments on the message (subtype file_share carries
 	// them); the connector may ingest small text files into the run's context.
 	Files []File
+	// FollowsThread reports that this un-mentioned channel message is a reply
+	// in a thread where the agent already has an active conversation. The
+	// connector sets it from its conversation store; the router then treats
+	// the reply as a follow-up command from allowed senders, so a thread does
+	// not need a fresh @mention on every message.
+	FollowsThread bool
 }
 
 // RouterConfig carries the identities the router needs to classify a message.
@@ -98,6 +104,18 @@ type Decision struct {
 	ContextChannelID string
 	Reason           string // human-readable explanation, useful for logs and tests
 	Files            []File // attachments carried through from the inbound message
+
+	// BatchStartTS is the ts of the first message in a coalesced burst (empty
+	// for a single message). Thread context stops before it so the burst is
+	// not repeated as background.
+	BatchStartTS string
+	// ForceNew starts a fresh run for the conversation instead of continuing
+	// the mapped one (the !new command).
+	ForceNew bool
+	// Repo and Branch are the inline repo=/branch= options for a fresh run;
+	// empty means the agent's configured default.
+	Repo   string
+	Branch string
 }
 
 // Route classifies an inbound message. It is a pure function: same inputs always
@@ -184,9 +202,46 @@ func Route(msg InboundMessage, cfg RouterConfig) Decision {
 		}
 		return d
 	default:
+		// A reply in a thread the agent is already working in continues that
+		// conversation without a fresh mention, for the same senders who may
+		// mention it. Everyone else's replies stay background (never declined:
+		// they did not invoke the agent).
+		if msg.FollowsThread && IsFollowableThreadReply(msg) && !IsAside(msg.Text) {
+			allowed := (cfg.OwnerUserID != "" && msg.UserID == cfg.OwnerUserID) ||
+				containsUser(cfg.Commanders, msg.UserID)
+			if !allowed {
+				return ignore("thread reply from non-commander")
+			}
+			d := base
+			d.Text = stripBotMention(msg.Text)
+			d.Kind = RouteCommand
+			d.Reason = "thread follow-up"
+			return d
+		}
 		// Channel/group messages without an explicit mention are not for us.
 		return ignore("non-DM without mention")
 	}
+}
+
+// IsAside reports whether a thread reply is marked as not meant for the agent:
+// it starts with "(aside)" or "!aside". People use it to talk to each other in
+// a thread the agent is following.
+func IsAside(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	return strings.HasPrefix(t, "(aside)") || strings.HasPrefix(t, "!aside")
+}
+
+// IsFollowableThreadReply reports whether a message has the shape of a thread
+// follow-up: a new, un-mentioned reply inside a channel or private-channel
+// thread. Whether the agent is active in that thread is the connector's call.
+func IsFollowableThreadReply(msg InboundMessage) bool {
+	if msg.IsAppMention || (msg.ChannelType != "channel" && msg.ChannelType != "group") {
+		return false
+	}
+	if st := strings.TrimSpace(msg.SubType); st != "" && st != "file_share" {
+		return false
+	}
+	return msg.ThreadTS != "" && msg.ThreadTS != msg.TS
 }
 
 // stripBotMention removes a leading <@BOTID> mention token from app_mention text.

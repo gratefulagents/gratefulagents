@@ -167,6 +167,14 @@ type slackResumeStore struct {
 	appended []string
 }
 
+func (s *slackResumeStore) GetRecentActivity(context.Context, uuid.UUID, int32) ([]store.ActivityEvent, error) {
+	return nil, nil
+}
+
+func (s *slackResumeStore) GetActivityEventsSince(context.Context, uuid.UUID, int64) ([]store.ActivityEvent, error) {
+	return nil, nil
+}
+
 func (s *slackResumeStore) GetMessages(context.Context, uuid.UUID) ([]store.Message, error) {
 	return nil, nil
 }
@@ -204,6 +212,7 @@ func TestSlackCreateRunUsesSelectedTarget(t *testing.T) {
 		"selected",
 		internalslack.Decision{ChannelID: "D1", UserID: "UCMD"},
 		"task",
+		nil,
 		selected,
 	); err != nil {
 		t.Fatal(err)

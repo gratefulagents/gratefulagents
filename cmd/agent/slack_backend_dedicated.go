@@ -42,6 +42,7 @@ func (b *dedicatedSlackBackend) routerConfig() internalslack.RouterConfig {
 }
 
 func (b *dedicatedSlackBackend) handleMessage(ctx context.Context, msg internalslack.InboundMessage) {
+	msg.FollowsThread = b.orch != nil && b.orch.followsThread(ctx, msg)
 	dispatchSlackDecision(ctx, b.web, b.cfg.AgentName, b.orch, internalslack.Route(msg, b.routerConfig()))
 }
 
@@ -61,28 +62,9 @@ func (b *dedicatedSlackBackend) validateViewSubmission(
 	return b.orch.validateOperationalSubmission(ctx, callback)
 }
 
-// handleAssistantContextChanged remembers which channel the user is viewing
-// alongside an assistant-pane thread so the orchestrator can inject it into run
-// context.
-func (b *dedicatedSlackBackend) handleAssistantContextChanged(thread slackevents.AssistantThread) {
-	if b.orch == nil || thread.ChannelID == "" || thread.ThreadTimeStamp == "" {
-		return
-	}
-	b.orch.setAssistantContext(thread.ChannelID, thread.ThreadTimeStamp, thread.Context.ChannelID)
-}
-
-// handleAssistantStarted greets the user when they open the assistant pane and
-// offers suggested prompts.
-func (b *dedicatedSlackBackend) handleAssistantStarted(
-	ctx context.Context, e *slackevents.AssistantThreadStartedEvent,
-) {
-	const greeting = "Hi! I'm your agent. Ask me to do something, or pick a prompt below."
-	postAssistantGreeting(ctx, b.web, b.cfg.AgentName, e, greeting)
-}
-
 // handleSessionStopped forwards Slack's stop button to the orchestrator, which
 // interrupts the thread's run.
-func (b *dedicatedSlackBackend) handleSessionStopped(ctx context.Context, e *slackSessionStoppedEvent) {
+func (b *dedicatedSlackBackend) handleSessionStopped(ctx context.Context, e *slackevents.AgentSessionStoppedEvent) {
 	if b.orch == nil {
 		return
 	}
@@ -114,6 +96,11 @@ func dispatchSlackDecision(
 			log.Printf("slack connector %s: skipping already-handled message %s/%s", name, d.ChannelID, d.MessageTS)
 			return
 		}
+		// Controls (!status, !stop, !help) are answered here, ahead of the
+		// conversation queue, so they work while a turn is running.
+		if !orch.prepareDecision(ctx, &d) {
+			return
+		}
 		orch.enqueueConversation(ctx, d)
 	case internalslack.RouteDecline:
 		// Explicit invocation by someone not allowed to command this agent.
@@ -125,29 +112,5 @@ func dispatchSlackDecision(
 			name, d.UserID, d.ChannelID, d.Reason)
 	default:
 		log.Printf("slack connector %s: ignored message in %s (%s)", name, d.ChannelID, d.Reason)
-	}
-}
-
-// postAssistantGreeting posts the assistant-pane greeting plus suggested
-// prompts. Shared by both backends.
-func postAssistantGreeting(
-	ctx context.Context, web *internalslack.Client, name string,
-	e *slackevents.AssistantThreadStartedEvent, greeting string,
-) {
-	channelID := e.AssistantThread.ChannelID
-	threadTS := e.AssistantThread.ThreadTimeStamp
-	if channelID == "" || threadTS == "" {
-		return
-	}
-	if _, err := web.PostMessageAsBot(ctx, channelID, greeting, threadTS); err != nil {
-		log.Printf("slack connector %s: assistant greeting: %v", name, err)
-	}
-	prompts := []internalslack.AssistantPrompt{
-		{Title: "What needs my attention?", Message: "What in my Slack needs my attention right now?"},
-		{Title: "Draft a reply", Message: "Help me draft a reply to my most recent DM."},
-		{Title: "Summarize a channel", Message: "Summarize the recent activity in the channel I'm viewing."},
-	}
-	if err := web.SetAssistantSuggestedPrompts(ctx, channelID, threadTS, "Try one of these", prompts); err != nil {
-		log.Printf("slack connector %s: set suggested prompts: %v", name, err)
 	}
 }

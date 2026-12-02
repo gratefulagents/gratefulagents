@@ -9,7 +9,10 @@
  *
  * Existing apps created from an older manifest keep working; re-applying the
  * manifest (App settings → App Manifest) adds the `agent_session_stopped`
- * subscription that enables the stop button.
+ * subscription that enables the stop button, and the `message.channels` /
+ * `message.groups` subscriptions that let a thread reply continue a
+ * conversation without a new @mention. Both subscriptions are covered by the
+ * history scopes the app already holds, so no reinstall is needed.
  */
 export function buildSlackManifest(appName: string): string {
   const name = ((appName || "").trim() || "My Agent").slice(0, 35);
@@ -27,10 +30,10 @@ features:
   agent_view:
     agent_description: DM me a task, or @mention me in a channel.
     suggested_prompts:
-      - title: What needs my attention?
-        message: What in my Slack needs my attention right now?
-      - title: Draft a reply
-        message: Help me draft a reply to my most recent DM.
+      - title: Tour the repository
+        message: Give me a short tour of this repository. What does it do and how is it organized?
+      - title: Review open pull requests
+        message: Summarize the open pull requests in this repository and what each one still needs.
       - title: Summarize a channel
         message: Summarize the recent activity in the channel I'm viewing.
   app_home:
@@ -66,6 +69,8 @@ settings:
       - app_mention
       - app_context_changed
       - app_home_opened
+      - message.channels
+      - message.groups
       - message.im
   interactivity:
     is_enabled: true

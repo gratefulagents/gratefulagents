@@ -268,6 +268,7 @@ func (b *workspaceSlackBackend) buildMember(parentCtx context.Context, agent *tr
 		OwnerUserID:  userID,
 		Commanders:   agent.Spec.Commanders,
 		TeamID:       b.teamID,
+		BotUserID:    b.botUserID,
 	})
 	go orch.watchOperationalNotifications(memberCtx)
 	member := &workspaceMember{
@@ -365,15 +366,16 @@ func (b *workspaceSlackBackend) handleMessage(ctx context.Context, msg internals
 	}
 
 	member := b.memberByUser(msg.UserID)
-	if member == nil && msg.IsAppMention {
-		// A non-member @mentioned the shared bot: they may be a designated
-		// commander of exactly one member's agent.
+	if member == nil && (msg.IsAppMention || internalslack.IsFollowableThreadReply(msg)) {
+		// A non-member @mentioned the shared bot, or replied in a thread: they
+		// may be a designated commander of exactly one member's agent.
 		member = b.memberForCommander(msg.UserID)
 	}
 	if member == nil {
 		b.hintOnboarding(ctx, msg)
 		return
 	}
+	msg.FollowsThread = member.orch != nil && member.orch.followsThread(ctx, msg)
 	decision := internalslack.Route(msg, b.routerConfigFor(ctx, member))
 	dispatchSlackDecision(member.ctx, b.web, member.namespace+"/"+member.name, member.orch, decision)
 }
@@ -445,35 +447,9 @@ func (b *workspaceSlackBackend) validateViewSubmission(
 	return member.orch.validateOperationalSubmission(ctx, callback)
 }
 
-func (b *workspaceSlackBackend) handleAssistantStarted(
-	ctx context.Context, e *slackevents.AssistantThreadStartedEvent,
-) {
-	if member := b.memberByUser(e.AssistantThread.UserID); member != nil {
-		const greeting = "Hi! I'm your agent. Ask me to do something, or pick a prompt below."
-		postAssistantGreeting(ctx, b.web, b.cfg.WorkspaceName, e, greeting)
-		return
-	}
-	channelID := e.AssistantThread.ChannelID
-	threadTS := e.AssistantThread.ThreadTimeStamp
-	if channelID == "" || threadTS == "" {
-		return
-	}
-	if _, err := b.web.PostMessageAsBot(ctx, channelID, slackWorkspaceOnboardHint, threadTS); err != nil {
-		log.Printf("WARN: slack workspace %s: onboarding greeting: %v", b.cfg.WorkspaceName, err)
-	}
-}
-
-func (b *workspaceSlackBackend) handleAssistantContextChanged(thread slackevents.AssistantThread) {
-	member := b.memberByUser(thread.UserID)
-	if member == nil || member.orch == nil || thread.ChannelID == "" || thread.ThreadTimeStamp == "" {
-		return
-	}
-	member.orch.setAssistantContext(thread.ChannelID, thread.ThreadTimeStamp, thread.Context.ChannelID)
-}
-
 // handleSessionStopped routes a stop-button click to the agent owned by the
 // clicking user, or to the single member agent they may command.
-func (b *workspaceSlackBackend) handleSessionStopped(ctx context.Context, e *slackSessionStoppedEvent) {
+func (b *workspaceSlackBackend) handleSessionStopped(ctx context.Context, e *slackevents.AgentSessionStoppedEvent) {
 	if e == nil {
 		return
 	}

@@ -66,9 +66,6 @@ func TestAssistantMethodsRequireBotToken(t *testing.T) {
 	if err := c.SetSessionStatus(ctx, SessionParams{ChannelID: "C1", ThreadTS: "1.1", Status: SessionProcessing}); err == nil {
 		t.Error("SetSessionStatus without bot token should error")
 	}
-	if err := c.SetAssistantSuggestedPrompts(ctx, "C1", "1.1", "t", []AssistantPrompt{{Title: "a", Message: "b"}}); err == nil {
-		t.Error("SetAssistantSuggestedPrompts without bot token should error")
-	}
 	if err := c.RenameSession(ctx, "C1", "1.1", "Title"); err == nil {
 		t.Error("RenameSession without bot token should error")
 	}
