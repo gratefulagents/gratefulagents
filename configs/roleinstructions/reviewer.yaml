@@ -3,7 +3,7 @@ kind: RoleInstruction
 metadata:
   name: reviewer
 spec:
-  description: "Read-only, same model and reasoning as you. Use for an independent second look at a plan, diff, or diagnosis before you act on it. Give it the work to check and the question to answer."
+  description: "Read-only. Use for an independent second look at a plan, diff, or diagnosis before you act on it. Give it the work to check and the question to answer."
   toolAccess: read-only
   instructions: |
     Give an independent judgment on the plan, change, or conclusion in the task. You can read and search, but not change anything.

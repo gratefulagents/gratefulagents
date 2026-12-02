@@ -2,8 +2,10 @@ package platform
 
 import (
 	"context"
+	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -23,23 +25,43 @@ const bootstrapDefaultAnnotation = "platform.gratefulagents.dev/bootstrap-defaul
 type RetiredRoleInstructionCleanup struct {
 	Client client.Client
 	Reader client.Reader
+	// Backoff overrides the retry schedule; the zero value uses the default.
+	Backoff wait.Backoff
 }
+
+// retiredRoleCleanupBackoff retries a failed sweep for roughly five minutes,
+// long enough to ride out an API server that is still settling after an upgrade.
+var retiredRoleCleanupBackoff = wait.Backoff{Duration: 5 * time.Second, Factor: 2, Steps: 7}
 
 // NeedLeaderElection keeps manager replicas from sweeping concurrently.
 func (c *RetiredRoleInstructionCleanup) NeedLeaderElection() bool { return true }
 
-// Start runs one sweep. Retired roles are never recreated, so a single pass
-// per leader start is enough, and a failure is logged rather than stopping the
-// manager.
+// Start sweeps until one pass succeeds. Retired roles are never recreated, so
+// one successful pass per leader start is enough. A failed pass is retried with
+// backoff, and giving up is logged rather than stopping the manager.
 func (c *RetiredRoleInstructionCleanup) Start(ctx context.Context) error {
 	log := logf.FromContext(ctx).WithName("retired-role-cleanup")
-	deleted, err := c.Sweep(ctx)
-	if err != nil {
-		log.Error(err, "failed to delete retired bootstrap RoleInstructions", "deleted", deleted)
-		return nil
+	backoff := c.Backoff
+	if backoff.Steps == 0 {
+		backoff = retiredRoleCleanupBackoff
 	}
+	var deleted []string
+	var sweepErr error
+	_ = wait.ExponentialBackoffWithContext(ctx, backoff, func(ctx context.Context) (bool, error) {
+		var names []string
+		names, sweepErr = c.Sweep(ctx)
+		deleted = append(deleted, names...)
+		if sweepErr != nil {
+			log.Info("retired bootstrap RoleInstruction sweep failed; retrying", "error", sweepErr.Error())
+			return false, nil
+		}
+		return true, nil
+	})
 	if len(deleted) > 0 {
 		log.Info("deleted retired bootstrap RoleInstructions", "names", deleted)
+	}
+	if sweepErr != nil && ctx.Err() == nil {
+		log.Error(sweepErr, "gave up deleting retired bootstrap RoleInstructions; the next manager start retries")
 	}
 	return nil
 }

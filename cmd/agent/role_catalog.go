@@ -76,7 +76,11 @@ func loadRoleCatalog(ctx context.Context, c client.Client, provider string, user
 	return resolveRoleCatalog(list.Items, provider, userOverrides), nil
 }
 
-func resolveRoleCatalog(items []platformv1alpha1.RoleInstruction, provider string, userOverrides []platformv1alpha1.AgentRunRoleModelOverride) resolvedRoleCatalog {
+func resolveRoleCatalog(
+	items []platformv1alpha1.RoleInstruction,
+	provider string,
+	userOverrides []platformv1alpha1.AgentRunRoleModelOverride,
+) resolvedRoleCatalog {
 	userModels := make(map[string]platformv1alpha1.AgentRunRoleModelOverride, len(userOverrides))
 	for _, override := range userOverrides {
 		role := strings.TrimSpace(override.Role)
@@ -253,23 +257,4 @@ func specialistAgentsForRoleCatalog(specialists map[string]*agent.Agent, catalog
 		}
 	}
 	return clones
-}
-
-// handoffsForSpecialists shallow-clones handoff definitions and retargets them
-// to the same per-turn specialist snapshot used by the async scheduler.
-func handoffsForSpecialists(handoffs []*agent.Handoff, specialists map[string]*agent.Agent) []*agent.Handoff {
-	out := make([]*agent.Handoff, 0, len(handoffs))
-	for _, handoff := range handoffs {
-		if handoff == nil {
-			continue
-		}
-		clone := *handoff
-		if handoff.Agent != nil {
-			if specialist := specialists[handoff.Agent.Name]; specialist != nil {
-				clone.Agent = specialist
-			}
-		}
-		out = append(out, &clone)
-	}
-	return out
 }

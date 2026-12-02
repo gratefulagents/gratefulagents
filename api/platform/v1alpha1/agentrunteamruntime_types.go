@@ -48,7 +48,7 @@ type TeamRuntimeTaskInstance struct {
 	Name string `json:"name"`
 	// StepName is the parent step this task belongs to.
 	StepName string `json:"stepName"`
-	// Role from the task spec (e.g., "executor", "code-reviewer").
+	// Role from the task spec (e.g., "general", "reviewer").
 	// +optional
 	Role string `json:"role,omitempty"`
 

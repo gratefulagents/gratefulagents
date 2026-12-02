@@ -174,7 +174,7 @@ spec:
                       description: Name of the task (matches AgentRunTeamTask.Name).
                       type: string
                     role:
-                      description: Role from the task spec (e.g., "executor", "code-reviewer").
+                      description: Role from the task spec (e.g., "general", "reviewer").
                       type: string
                     state:
                       description: State is the current lifecycle state of this task
@@ -400,7 +400,7 @@ spec:
                       description: Name of the task (matches AgentRunTeamTask.Name).
                       type: string
                     role:
-                      description: Role from the task spec (e.g., "executor", "code-reviewer").
+                      description: Role from the task spec (e.g., "general", "reviewer").
                       type: string
                     state:
                       description: State is the current lifecycle state of this task

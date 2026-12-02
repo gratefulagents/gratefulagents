@@ -17,7 +17,7 @@ const GeneralName = "general"
 const GeneralToolAccess = "full"
 
 // GeneralDescription is shown to the parent agent when it picks a sub-agent.
-const GeneralDescription = "Full tool access, same model as you. Use for implementation, fixes, test runs, and other multi-step work you can describe in a self-contained message. For parallel work, give each instance its own files."
+const GeneralDescription = "Full tool access. Use for implementation, fixes, test runs, and other multi-step work you can describe in a self-contained message. For parallel work, give each instance its own files."
 
 // GeneralInstructions is the general role's prompt, added after SharedInstructions.
 const GeneralInstructions = `Carry the task through to a verified result: make the change, then run the checks that prove it works, such as the build, the relevant tests, or the command that reproduced the problem. If you are blocked, report what you tried and where it stopped instead of guessing.`

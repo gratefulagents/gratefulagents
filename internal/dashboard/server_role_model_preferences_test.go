@@ -105,6 +105,24 @@ func TestMyRoleModelPreferencesPersistParentModelSetting(t *testing.T) {
 	}
 }
 
+func TestMyRoleModelPreferencesAcceptBuiltinGeneralRole(t *testing.T) {
+	// The fixture catalog has no "general" RoleInstruction.
+	srv := roleModelPreferenceServer(t, &roleModelPreferenceFakeStore{})
+
+	updated, err := srv.UpdateMyRoleModelPreferences(
+		roleModelActor("user-a"),
+		&platform.UpdateMyRoleModelPreferencesRequest{Preferences: []*platform.RoleModelPreference{
+			{RoleName: "general", Provider: "openai", Model: "gpt-5.6-terra"},
+		}},
+	)
+	if err != nil {
+		t.Fatalf("UpdateMyRoleModelPreferences: %v", err)
+	}
+	if len(updated.Preferences) != 1 || updated.Preferences[0].RoleName != "general" {
+		t.Fatalf("preferences = %#v, want the built-in general role", updated.Preferences)
+	}
+}
+
 func TestMyRoleModelPreferencesRejectUnknownAndDuplicateEntries(t *testing.T) {
 	srv := roleModelPreferenceServer(t, &roleModelPreferenceFakeStore{})
 	ctx := roleModelActor("user-a")

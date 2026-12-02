@@ -49,7 +49,7 @@ describe("RoleModelsSection", () => {
 
     render(<RoleModelsSection />);
 
-    const openAI = (await screen.findByLabelText("OpenAI")) as HTMLInputElement;
+    const openAI = (await screen.findAllByLabelText("OpenAI"))[0] as HTMLInputElement;
     expect(openAI.value).toBe("gpt-5.4-mini");
     expect(openAI.placeholder).toBe("gpt-5.6-terra");
     expect(screen.getByText("Platform: claude-haiku-4-5")).toBeTruthy();
@@ -67,7 +67,7 @@ describe("RoleModelsSection", () => {
 
     render(<RoleModelsSection />);
 
-    const anthropic = (await screen.findByLabelText("Anthropic")) as HTMLInputElement;
+    const anthropic = (await screen.findAllByLabelText("Anthropic"))[0] as HTMLInputElement;
     expect(anthropic.placeholder).toBe("Parent model");
     expect(screen.getAllByText("Platform: inherits parent model").length).toBeGreaterThan(0);
   });
@@ -82,8 +82,8 @@ describe("RoleModelsSection", () => {
 
     render(<RoleModelsSection />);
 
-    fireEvent.change(await screen.findByLabelText("OpenAI"), { target: { value: "" } });
-    fireEvent.change(screen.getByLabelText("Anthropic"), {
+    fireEvent.change((await screen.findAllByLabelText("OpenAI"))[0], { target: { value: "" } });
+    fireEvent.change(screen.getAllByLabelText("Anthropic")[0], {
       target: { value: "  claude-sonnet-4-6  " },
     });
     fireEvent.click(screen.getByRole("button", { name: "Save role models" }));
@@ -107,10 +107,10 @@ describe("RoleModelsSection", () => {
 
     render(<RoleModelsSection />);
 
-    const checkbox = await screen.findByRole("checkbox", { name: "Always use parent model" });
+    const [checkbox] = await screen.findAllByRole("checkbox", { name: "Always use parent model" });
     fireEvent.click(checkbox);
-    expect((screen.getByLabelText("OpenAI") as HTMLInputElement).disabled).toBe(true);
-    expect((screen.getByLabelText("Anthropic") as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getAllByLabelText("OpenAI")[0] as HTMLInputElement).disabled).toBe(true);
+    expect((screen.getAllByLabelText("Anthropic")[0] as HTMLInputElement).disabled).toBe(true);
 
     fireEvent.click(screen.getByRole("button", { name: "Save role models" }));
 
@@ -118,6 +118,26 @@ describe("RoleModelsSection", () => {
       expect(updatePreferences).toHaveBeenCalledWith({
         preferences: [
           { roleName: "explore", provider: "", model: "", useParentModel: true },
+        ],
+      });
+    });
+  });
+
+  it("offers the built-in general role when no RoleInstruction defines it", async () => {
+    mockLoad();
+    updatePreferences.mockResolvedValue({ preferences: [] } as never);
+
+    render(<RoleModelsSection />);
+
+    expect(await screen.findByText("general")).toBeTruthy();
+    fireEvent.change(screen.getAllByLabelText("OpenAI")[1], { target: { value: "gpt-5.6-terra" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save role models" }));
+
+    await waitFor(() => {
+      expect(updatePreferences).toHaveBeenCalledWith({
+        preferences: [
+          { roleName: "explore", provider: "openai", model: "gpt-5.4-mini", useParentModel: false },
+          { roleName: "general", provider: "openai", model: "gpt-5.6-terra", useParentModel: false },
         ],
       });
     });

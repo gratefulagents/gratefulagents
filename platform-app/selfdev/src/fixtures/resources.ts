@@ -177,7 +177,7 @@ export function roleCatalog() {
     }),
     create(RoleInstructionSchema, {
       name: "general",
-      description: "Full tool access, same model as you. Use for implementation, fixes, and test runs.",
+      description: "Full tool access. Use for implementation, fixes, and test runs.",
       instructions:
         "Carry the task through to a verified result: make the change, then run the checks that prove it works.",
       toolAccess: "full",

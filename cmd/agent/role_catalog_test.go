@@ -3,7 +3,7 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
+	"slices"
 	"testing"
 
 	platformv1alpha1 "github.com/gratefulagents/gratefulagents/api/platform/v1alpha1"
@@ -136,8 +136,12 @@ func TestLoadRoleCatalogResolvesProviderModelsAndSortsRoles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadRoleCatalog: %v", err)
 	}
-	if len(catalog.Roles) != 3 || catalog.Roles[0].Name != "analyst" || catalog.Roles[1].Name != "explore" || catalog.Roles[2].Name != agentroles.GeneralName {
-		t.Fatalf("catalog order = %#v", catalog.Roles)
+	names := make([]string, 0, len(catalog.Roles))
+	for _, role := range catalog.Roles {
+		names = append(names, role.Name)
+	}
+	if want := []string{"analyst", "explore", agentroles.GeneralName}; !slices.Equal(names, want) {
+		t.Fatalf("catalog order = %v, want %v", names, want)
 	}
 	if want := agentroles.SharedInstructions + "\n\nexplore"; catalog.Roles[1].Instructions != want {
 		t.Fatalf("explore instructions = %q, want shared base prompt then role prompt", catalog.Roles[1].Instructions)
@@ -173,13 +177,16 @@ func TestLoadRoleCatalogAlwaysOffersGeneralRole(t *testing.T) {
 		t.Fatalf("catalog = %#v, want only the built-in general role", catalog.Roles)
 	}
 	general := catalog.Roles[0]
-	if general.Name != agentroles.GeneralName || general.ToolAccess != "full" || general.Description != agentroles.GeneralDescription {
+	if general.Name != agentroles.GeneralName || general.ToolAccess != "full" {
 		t.Fatalf("general role = %#v", general)
+	}
+	if general.Description != agentroles.GeneralDescription {
+		t.Fatalf("general description = %q", general.Description)
 	}
 	if general.ModelOverride != "" {
 		t.Fatalf("general model = %q, want parent inheritance", general.ModelOverride)
 	}
-	if !strings.HasPrefix(general.Instructions, agentroles.SharedInstructions) || !strings.HasSuffix(general.Instructions, agentroles.GeneralInstructions) {
+	if want := agentroles.SharedInstructions + "\n\n" + agentroles.GeneralInstructions; general.Instructions != want {
 		t.Fatalf("general instructions = %q, want shared base prompt then general prompt", general.Instructions)
 	}
 	if _, ok := catalog.ReasoningLevels[agentroles.GeneralName]; ok {
@@ -298,24 +305,6 @@ func TestSpecialistAgentsForRoleCatalogCreatesImmutableTurnSnapshot(t *testing.T
 	}
 	if got := turnSpecialists["analyst"].Model; got != "openai/gpt-5.6-sol" {
 		t.Fatalf("previous turn snapshot changed to %q", got)
-	}
-}
-
-func TestHandoffsForSpecialistsUsesTurnSnapshot(t *testing.T) {
-	originalAgent := &agent.Agent{Name: "analyst", Model: "old-model"}
-	original := agent.NewHandoff(originalAgent, agent.WithToolName("transfer_to_analyst"))
-	turnAgent := &agent.Agent{Name: "analyst", Model: "openai/gpt-5.6-sol"}
-
-	got := handoffsForSpecialists([]*agent.Handoff{original}, map[string]*agent.Agent{"analyst": turnAgent})
-
-	if len(got) != 1 || got[0].Agent != turnAgent {
-		t.Fatalf("turn handoff target = %#v, want turn specialist", got)
-	}
-	if got[0] == original {
-		t.Fatal("turn handoff must be cloned")
-	}
-	if original.Agent != originalAgent {
-		t.Fatal("original handoff target was mutated")
 	}
 }
 
