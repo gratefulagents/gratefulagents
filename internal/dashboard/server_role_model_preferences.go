@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	platformv1alpha1 "github.com/gratefulagents/gratefulagents/api/platform/v1alpha1"
+	"github.com/gratefulagents/gratefulagents/internal/agentroles"
 	"github.com/gratefulagents/gratefulagents/internal/auth"
 	"github.com/gratefulagents/gratefulagents/rpc/platform"
 )
@@ -80,7 +81,9 @@ func (s *Server) normalizeUserRoleModelPreferences(ctx context.Context, userID s
 	if err := s.k8sClient.List(ctx, &catalog); err != nil {
 		return nil, mapK8sError("list RoleInstructions", err)
 	}
-	knownRoles := make(map[string]struct{}, len(catalog.Items))
+	// The runtime offers the built-in general role even when no RoleInstruction
+	// of that name exists, so a personal model for it is always valid.
+	knownRoles := map[string]struct{}{agentroles.GeneralName: {}}
 	for i := range catalog.Items {
 		knownRoles[catalog.Items[i].Name] = struct{}{}
 	}

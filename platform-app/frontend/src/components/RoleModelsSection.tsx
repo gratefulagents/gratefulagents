@@ -8,7 +8,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { toast } from "@/components/ui/toaster";
 import { client } from "@/lib/client";
-import type { RoleInstruction } from "@/rpc/platform/service_pb";
+import { create } from "@bufbuild/protobuf";
+import { RoleInstructionSchema, type RoleInstruction } from "@/rpc/platform/service_pb";
 
 const providers = [
   { value: "openai", label: "OpenAI" },
@@ -20,6 +21,21 @@ type Values = Record<string, string>;
 
 function preferenceKey(roleName: string, provider: string) {
   return `${roleName}\u0000${provider}`;
+}
+
+/**
+ * Runs always offer a built-in general sub-agent, even when no RoleInstruction
+ * named "general" exists, so it must stay configurable here.
+ */
+const GENERAL_ROLE = "general";
+
+function withBuiltinGeneralRole(roles: RoleInstruction[]) {
+  if (roles.some((role) => role.name === GENERAL_ROLE)) return roles;
+  const general = create(RoleInstructionSchema, {
+    name: GENERAL_ROLE,
+    description: "Built-in general sub-agent with full tool access.",
+  });
+  return [...roles, general].sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function platformModel(role: RoleInstruction, provider: string) {
@@ -42,7 +58,7 @@ export function RoleModelsSection() {
           client.listRoleInstructions({}),
           client.getMyRoleModelPreferences({}),
         ]);
-        setRoles(roleResponse.instructions);
+        setRoles(withBuiltinGeneralRole(roleResponse.instructions));
         setValues(
           Object.fromEntries(
             preferences.preferences
@@ -132,7 +148,7 @@ export function RoleModelsSection() {
     <SettingsSection
       icon={<Bot />}
       title="Role models"
-      description="Choose a model for each specialist role and provider, or make a role always follow its parent model. Blank fields use the platform mapping. Saved choices apply to newly created runs."
+      description="Choose a model for each sub-agent role and provider, or make a role always follow its parent model. Blank fields use the platform mapping. Saved choices apply to newly created runs."
     >
       <div className="space-y-4">
         {roles.map((role) => (

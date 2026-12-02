@@ -354,8 +354,8 @@ const runTeamRefactor = create(AgentRunSchema, {
         name: "implement",
         type: "parallel",
         tasks: [
-          { name: "impl-a", role: "executor", objective: "Extract shared primitives", dependsOn: ["plan"] },
-          { name: "impl-b", role: "executor", objective: "Migrate consumers", dependsOn: ["plan"] },
+          { name: "impl-a", role: "general", objective: "Extract shared primitives", dependsOn: ["plan"] },
+          { name: "impl-b", role: "general", objective: "Migrate consumers", dependsOn: ["plan"] },
         ],
       },
     ],
@@ -370,8 +370,8 @@ const runTeamRefactor = create(AgentRunSchema, {
   },
   children: [
     { name: "run-team-refactor-plan", namespace: NS, step: "plan", role: "planner", phase: "Succeeded" },
-    { name: "run-team-refactor-impl-a", namespace: NS, step: "implement", role: "executor", phase: "Running" },
-    { name: "run-team-refactor-impl-b", namespace: NS, step: "implement", role: "executor", phase: "Running" },
+    { name: "run-team-refactor-impl-a", namespace: NS, step: "implement", role: "general", phase: "Running" },
+    { name: "run-team-refactor-impl-b", namespace: NS, step: "implement", role: "general", phase: "Running" },
   ],
 });
 

@@ -307,9 +307,9 @@ func (r *chatRuntime) setup(ctx context.Context, k8sClient *kubernetes.Clientset
 	roleCatalog, err := loadRoleCatalog(ctx, crdClient, cfg.Provider, roleModelOverrides)
 	roleCatalogProvider := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	if err != nil {
-		log.Printf("WARN: failed to load RoleInstruction catalog: %v — specialist roles will be unavailable", err)
+		log.Printf("WARN: failed to load RoleInstruction catalog: %v — only the built-in general sub-agent is available", err)
 	} else {
-		log.Printf("Loaded %d RoleInstruction CRDs into SDK role catalog", len(roleCatalog.Roles))
+		log.Printf("Loaded %d sub-agent roles into SDK role catalog", len(roleCatalog.Roles))
 	}
 
 	// A pod whose base permission mode is read-only serves the whole session
@@ -641,10 +641,10 @@ func (r *chatRuntime) setup(ctx context.Context, k8sClient *kubernetes.Clientset
 		Tools: sdkruntime.ToolFeatures{
 			ExtraTools: true,
 		},
-		Handoffs: sdkruntime.HandoffFeatures{
-			Enabled:         hasSpecialists,
-			GenericFallback: hasSpecialists,
-		},
+		// Handoffs stay off: roles are delegated to through the subagent
+		// tool and report back to the parent. A handoff would instead hand
+		// the whole conversation to a role whose prompt assumes a parent.
+		Handoffs: sdkruntime.HandoffFeatures{},
 		SubAgents: sdkruntime.SubAgentFeatures{
 			GenericFallback: hasSpecialists,
 			Async: sdkruntime.AsyncSubAgentFeatures{
@@ -1419,7 +1419,6 @@ func (r *chatRuntime) prepareTurn(
 	// Specialists share the load_skill tool with the lead, so guidance loaded
 	// by any agent must reach every agent's prompt, not only the lead's.
 	attachLoadedSkillInstructionsToSpecialists(turnSpecialistAgents, r.loadSkillTool)
-	turnHandoffs := handoffsForSpecialists(r.baseAgent.Handoffs, turnSpecialistAgents)
 	maxTurns := int32(agent.DefaultMaxTurns)
 	subAgentMaxTurns := int32(agent.DefaultSubAgentMaxTurns)
 	if p.mo.MaxTurns > 0 {
@@ -1541,7 +1540,6 @@ func (r *chatRuntime) prepareTurn(
 	turnAgent := r.baseAgent.Clone(
 		agent.WithModel(p.model),
 		agent.WithTools(r.baseAgent.Tools...),
-		agent.WithHandoffs(turnHandoffs...),
 	)
 	turnAgent.ModelSettings = parentModelSettings
 	attachLoadedSkillInstructions(turnAgent, r.loadSkillTool)

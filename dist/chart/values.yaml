@@ -218,7 +218,7 @@ jaeger:
   resources: {}
 
 ## Default platform configuration applied after install/upgrade:
-## ModeTemplates and RoleInstructions for the specialist sub-agents. Disable if you
+## ModeTemplates and RoleInstructions for the sub-agent roles. Disable if you
 ## manage these yourself.
 ##
 bootstrapDefaults:
