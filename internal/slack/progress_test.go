@@ -95,7 +95,7 @@ func TestBuildProgressBlocks(t *testing.T) {
 }
 
 func TestBuildProgressBlocksFoldsOlderSteps(t *testing.T) {
-	var steps []ProgressStep
+	steps := make([]ProgressStep, 0, MaxProgressSteps+3)
 	for i := range MaxProgressSteps + 3 {
 		steps = append(steps, ProgressStep{ID: fmt.Sprint(i), Title: fmt.Sprintf("step %d", i), Status: ProgressComplete})
 	}

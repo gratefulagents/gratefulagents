@@ -103,7 +103,8 @@ func TestApplyTurnOptions(t *testing.T) {
 		t.Fatalf("the previous primary must stay available as an additional repo: %+v", got.AdditionalRepos)
 	}
 
-	if _, err := applyTurnOptions(defaults, internalslack.Decision{Repo: "evil/elsewhere"}); !errors.Is(err, errSlackOptionRepo) {
+	_, err = applyTurnOptions(defaults, internalslack.Decision{Repo: "evil/elsewhere"})
+	if !errors.Is(err, errSlackOptionRepo) {
 		t.Fatalf("an unconfigured repository must be rejected, got %v", err)
 	}
 	if _, err := applyTurnOptions(defaults, internalslack.Decision{Branch: "../etc"}); !errors.Is(err, errInvalidBranch) {
@@ -178,7 +179,7 @@ func TestRenderThreadContext(t *testing.T) {
 	}
 
 	// An oversized thread keeps its newest messages and says what was dropped.
-	var long []internalslack.Message
+	long := make([]internalslack.Message, 0, slackThreadContextMessages)
 	for range slackThreadContextMessages {
 		long = append(long, internalslack.Message{UserID: "U1", Text: strings.Repeat("x", slackThreadMessageRunes)})
 	}
@@ -203,7 +204,9 @@ func activityEvent(t *testing.T, id int64, d slackActivityDetail) store.Activity
 
 func TestProgressSteps(t *testing.T) {
 	events := []store.ActivityEvent{
-		activityEvent(t, 1, slackActivityDetail{Type: "tool_start", Tool: "Bash", ToolUseID: "a", Message: "cat  .env\nSECRET=1"}),
+		activityEvent(t, 1, slackActivityDetail{
+			Type: "tool_start", Tool: "Bash", ToolUseID: "a", Message: "cat  .env\nSECRET=1",
+		}),
 		activityEvent(t, 2, slackActivityDetail{Type: "tool_start", Tool: "Read", ToolUseID: "child", ParentCallID: "a"}),
 		activityEvent(t, 3, slackActivityDetail{Type: "tool_end", Tool: "Bash", ToolUseID: "a", IsError: true}),
 		activityEvent(t, 4, slackActivityDetail{Type: "tool_start", Tool: "agent_explore", ToolUseID: "b"}),
@@ -252,7 +255,9 @@ type activityStore struct {
 	events []store.ActivityEvent
 }
 
-func (s *activityStore) GetActivityEventsSince(_ context.Context, _ uuid.UUID, afterID int64) ([]store.ActivityEvent, error) {
+func (s *activityStore) GetActivityEventsSince(
+	_ context.Context, _ uuid.UUID, afterID int64,
+) ([]store.ActivityEvent, error) {
 	var out []store.ActivityEvent
 	for _, ev := range s.events {
 		if ev.ID > afterID {
@@ -317,7 +322,8 @@ func TestTurnProgressPostsOnceThenEditsInPlace(t *testing.T) {
 	if strings.Contains(post.Get("blocks"), "secret") {
 		t.Fatal("tool input must not reach a shared channel")
 	}
-	if last := f.form[2]; last.Get("ts") != "1700000000.000100" || !strings.Contains(last.Get("blocks"), slackProgressFinished) {
+	last := f.form[2]
+	if last.Get("ts") != "1700000000.000100" || !strings.Contains(last.Get("blocks"), slackProgressFinished) {
 		t.Fatalf("final edit must close the same message: %v", last)
 	}
 }
@@ -330,7 +336,9 @@ func TestTurnProgressStaysOutOfGatedAndUnsupportedTurns(t *testing.T) {
 	}
 	o := &slackOrchestrator{web: web, store: ss, namespace: "ns", agentName: "me"}
 
-	gated := o.newTurnProgress(replyWatch{runName: "run-1", channelID: "C1", threadTS: "1.1", channelType: "channel", gate: true})
+	gated := o.newTurnProgress(replyWatch{
+		runName: "run-1", channelID: "C1", threadTS: "1.1", channelType: "channel", gate: true,
+	})
 	gated.poll(context.Background())
 	gated.finish(context.Background(), slackProgressFinished)
 	if len(f.methods()) != 0 {

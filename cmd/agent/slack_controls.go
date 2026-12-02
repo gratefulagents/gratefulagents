@@ -29,7 +29,8 @@ const (
 )
 
 const slackHelpText = "*Talking to me*\n" +
-	"• @mention me in a channel, or DM me, with a task. Reply in the thread to follow up; no new mention is needed while I'm active there.\n" +
+	"• @mention me in a channel, or DM me, with a task. Reply in the thread to follow up; " +
+	"no new mention is needed while I'm active there.\n" +
 	"• Start a thread reply with `(aside)` when it is not meant for me.\n" +
 	"*Commands* (first word of a message)\n" +
 	"• `!status` — what I'm doing in this conversation, shown only to you.\n" +

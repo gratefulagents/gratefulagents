@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"slices"
 	"strings"
 
 	internalslack "github.com/gratefulagents/gratefulagents/internal/slack"
@@ -234,8 +235,8 @@ func (o *slackOrchestrator) currentSteps(ctx context.Context, runName string) []
 		return nil
 	}
 	var steps progressSteps
-	for i := len(events) - 1; i >= 0; i-- { // newest first → oldest first
-		steps.apply(events[i])
+	for _, ev := range slices.Backward(events) { // newest first → oldest first
+		steps.apply(ev)
 	}
 	return steps.steps
 }

@@ -39,7 +39,8 @@ func TestSlackGoParsesAgentSessionStopped(t *testing.T) {
 	if !ok {
 		t.Fatalf("inner event type = %T, want *slackevents.AgentSessionStoppedEvent", event.InnerEvent.Data)
 	}
-	if stop.Channel != "C1" || stop.ThreadTimestamp != "1.1" || stop.User != "U1" || len(stop.StreamingMessageTimestamps) != 1 {
+	if stop.Channel != "C1" || stop.ThreadTimestamp != "1.1" || stop.User != "U1" ||
+		len(stop.StreamingMessageTimestamps) != 1 {
 		t.Fatalf("unexpected payload: %+v", stop)
 	}
 }
@@ -336,7 +337,8 @@ func TestDeliverReplyNothingToPost(t *testing.T) {
 func TestHandleSessionStoppedWithoutRunClearsIndicator(t *testing.T) {
 	f, web := newFakeSlackAPI(t)
 	o := &slackOrchestrator{web: web, ownerUserID: "U1"}
-	o.handleSessionStopped(context.Background(), &slackevents.AgentSessionStoppedEvent{Channel: "D1", ThreadTimestamp: "1.1", User: "U1"})
+	o.handleSessionStopped(context.Background(),
+		&slackevents.AgentSessionStoppedEvent{Channel: "D1", ThreadTimestamp: "1.1", User: "U1"})
 	got := f.methods()
 	if len(got) != 1 || got[0] != "agents.sessions.setStatus" {
 		t.Fatalf("calls = %v, want a single setStatus", got)
@@ -351,7 +353,8 @@ func TestHandleSessionStoppedWithoutRunClearsIndicator(t *testing.T) {
 func TestHandleSessionStoppedIgnoresStrangers(t *testing.T) {
 	f, web := newFakeSlackAPI(t)
 	o := &slackOrchestrator{web: web, ownerUserID: "U1"}
-	o.handleSessionStopped(context.Background(), &slackevents.AgentSessionStoppedEvent{Channel: "D1", ThreadTimestamp: "1.1", User: "U2"})
+	o.handleSessionStopped(context.Background(),
+		&slackevents.AgentSessionStoppedEvent{Channel: "D1", ThreadTimestamp: "1.1", User: "U2"})
 	if len(f.methods()) != 0 {
 		t.Fatal("strangers must not trigger Slack calls")
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -103,7 +104,7 @@ func renderThreadContext(d internalslack.Decision, prior []internalslack.Message
 	// Keep the newest messages when the window does not fit.
 	start := len(prior)
 	lines := make([]string, len(prior))
-	for i := len(prior) - 1; i >= 0; i-- {
+	for i := range slices.Backward(prior) {
 		author := "<@" + prior[i].UserID + ">"
 		if prior[i].UserID == "" {
 			author = "bot " + prior[i].BotID

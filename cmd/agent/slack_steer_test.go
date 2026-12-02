@@ -125,7 +125,9 @@ func (s *steerStore) userMessages() []store.Message {
 	return out
 }
 
-func steerOrchestrator(t *testing.T, phase platformv1alpha1.AgentRunPhase) (*slackOrchestrator, *steerStore, *fakeSlackAPI) {
+func steerOrchestrator(
+	t *testing.T, phase platformv1alpha1.AgentRunPhase,
+) (*slackOrchestrator, *steerStore, *fakeSlackAPI) {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := platformv1alpha1.AddToScheme(scheme); err != nil {
@@ -160,7 +162,8 @@ func TestTurnSteeringDeliversImmediateMessage(t *testing.T) {
 	var meta struct {
 		Mode string `json:"mode"`
 	}
-	if err := json.Unmarshal(msgs[0].Metadata, &meta); err != nil || meta.Mode != string(sessionclient.UserMessageModeImmediate) {
+	err := json.Unmarshal(msgs[0].Metadata, &meta)
+	if err != nil || meta.Mode != string(sessionclient.UserMessageModeImmediate) {
 		t.Fatalf("metadata = %s (err %v), want immediate mode so the runner folds it into the turn", msgs[0].Metadata, err)
 	}
 	if len(steer.deferred) != 0 {
@@ -316,7 +319,8 @@ func TestStreamRepliesSteersMessagesSentDuringTheTurn(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("watcher did not finish after the reply")
 	}
-	if got := strings.Join(f.methods(), ","); !strings.Contains(got, "chat.startStream") && !strings.Contains(got, "chat.postMessage") {
+	got := strings.Join(f.methods(), ",")
+	if !strings.Contains(got, "chat.startStream") && !strings.Contains(got, "chat.postMessage") {
 		t.Errorf("calls %q: the reply was not delivered", got)
 	}
 }
@@ -331,7 +335,9 @@ func imageOrchestrator(t *testing.T) (*slackOrchestrator, string) {
 	mux.HandleFunc("/files/login.png", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("<!DOCTYPE html><html><body>Sign in to Slack</body></html>"))
 	})
-	mux.HandleFunc("/files/missing.png", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNotFound) })
+	mux.HandleFunc("/files/missing.png", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	web, err := internalslack.New(internalslack.Tokens{BotToken: "xoxb-test"},
@@ -371,7 +377,9 @@ func TestDescribeFilesExplainsImagesItCannotAttach(t *testing.T) {
 	}{
 		{
 			name: "too large",
-			file: internalslack.File{Name: "big.png", Mimetype: "image/png", Size: slackMaxImageBytes + 1, URLPrivate: base + "/files/shot.png"},
+			file: internalslack.File{
+				Name: "big.png", Mimetype: "image/png", Size: slackMaxImageBytes + 1, URLPrivate: base + "/files/shot.png",
+			},
 			want: "larger than",
 		},
 		{
@@ -407,7 +415,7 @@ func TestDescribeFilesExplainsImagesItCannotAttach(t *testing.T) {
 func TestDescribeFilesCapsImagesPerMessage(t *testing.T) {
 	o, base := imageOrchestrator(t)
 	var files []internalslack.File
-	for i := 0; i < slackMaxImages+1; i++ {
+	for range slackMaxImages + 1 {
 		files = append(files, internalslack.File{
 			Name: "shot.png", Mimetype: "image/png", Size: len(pngBytes), URLPrivate: base + "/files/shot.png",
 		})
@@ -425,7 +433,8 @@ func TestTurnMetadataCarriesImagesOnly(t *testing.T) {
 	if got := turnMetadata(sessionclient.UserMessageModeEnqueue, nil); got != nil {
 		t.Fatalf("metadata without images = %s, want nil so plain messages are stored as before", got)
 	}
-	got := turnMetadata(sessionclient.UserMessageModeEnqueue, []sessionclient.MessageImage{{MediaType: "image/png", Data: "AAAA"}})
+	got := turnMetadata(sessionclient.UserMessageModeEnqueue,
+		[]sessionclient.MessageImage{{MediaType: "image/png", Data: "AAAA"}})
 	var meta struct {
 		Images []sessionclient.MessageImage `json:"images"`
 	}
