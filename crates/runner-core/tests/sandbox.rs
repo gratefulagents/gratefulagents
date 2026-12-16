@@ -38,6 +38,7 @@ impl Fixture {
             sandbox,
             mcp: Default::default(),
             setup: None,
+            github: None,
         };
         Self { root, tools }
     }

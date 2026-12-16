@@ -1,5 +1,5 @@
-//! The cloud settings: which server to use, whether it answers, and where
-//! the ChatGPT sign-in is kept.
+//! The cloud settings: which server to use, whether it answers, where the
+//! ChatGPT sign-in is kept, and which GitHub repositories runs there reach.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -16,11 +16,24 @@ use crate::cloud::{Cloud, Reach, State};
 use crate::share::Sharing;
 use crate::theme;
 
+/// GitHub's page for a new token, filled in but for the repositories, which
+/// only the user can choose. It may read what a pull request needs read, and
+/// not change workflows, which could then reach a repository's secrets.
+const NEW_TOKEN: &str = "https://github.com/settings/personal-access-tokens/new\
+    ?name=Grateful&description=For+my+Grateful+runs+in+the+cloud&expires_in=90\
+    &contents=write&pull_requests=write&issues=read&actions=read";
+
+/// From how many days before a token expires the app says so in colour.
+const SOON: i64 = 7;
+
 pub struct CloudSettings {
     cloud: Cloud,
     state: State,
     address: Entity<InputState>,
     token: Entity<InputState>,
+    github: Entity<InputState>,
+    /// The field for a GitHub token is open.
+    giving: bool,
     /// Connecting, choosing or disconnecting now.
     busy: bool,
     /// Disconnecting was asked for, and waits to be confirmed.
@@ -37,6 +50,11 @@ impl CloudSettings {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder("Install token")
+        });
+        let github = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("github_pat_…")
         });
         let mut states = cloud.state();
         let state = states.borrow_and_update().clone();
@@ -57,6 +75,8 @@ impl CloudSettings {
             state,
             address,
             token,
+            github,
+            giving: false,
             busy: false,
             confirming: false,
             error: None,
@@ -112,6 +132,36 @@ impl CloudSettings {
         cx.notify();
     }
 
+    fn give_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cloud = self.cloud.clone();
+        let token = self.github.read(cx).value().trim().to_owned();
+        let work = tokio::spawn(async move { cloud.give_github(token).await });
+        self.busy = true;
+        self.error = None;
+        cx.spawn_in(window, async move |this, cx| {
+            let given = work.await.map_err(anyhow::Error::from).flatten();
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match given {
+                    Ok(()) => this.close_github(window, cx),
+                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.giving = false;
+        self.error = None;
+        self.github
+            .update(cx, |token, cx| token.set_value("", window, cx));
+        cx.notify();
+    }
+
     fn render_connect(&self, cx: &mut Context<Self>) -> AnyElement {
         let label = |text: &'static str| div().text_sm().font_medium().child(text);
         v_flex()
@@ -153,6 +203,7 @@ impl CloudSettings {
     }
 
     fn render_server(&self, server: &str, cx: &mut Context<Self>) -> AnyElement {
+        let github = self.render_github(cx);
         let theme = cx.theme();
         let (color, reach): (Hsla, SharedString) = match &self.state.reach {
             Reach::Checking => (theme.muted_foreground, "Checking…".into()),
@@ -248,10 +299,139 @@ impl CloudSettings {
                     .child(line())
                     .child(row("Status", how(color, reach)))
                     .child(line())
-                    .child(row("ChatGPT", login)),
+                    .child(row("ChatGPT", login))
+                    .child(line())
+                    .child(row("GitHub", github)),
             )
             .child(self.render_disconnect(server, cx))
             .into_any_element()
+    }
+
+    /// Which repositories runs in the cloud reach, and the token for that.
+    fn render_github(&self, cx: &mut Context<Self>) -> Div {
+        let theme = cx.theme();
+        let account = self.state.github.as_ref().map(|github| &github.account);
+        let (color, text): (Hsla, SharedString) = match account {
+            _ if self.state.reach != Reach::Answering => (
+                theme.muted_foreground,
+                "Not known while the server does not answer.".into(),
+            ),
+            None => (
+                theme.warning,
+                "This server is too old for private repositories. Upgrade it.".into(),
+            ),
+            Some(None) => (
+                theme.muted_foreground,
+                "No token, so runs in the cloud can only read public repositories.".into(),
+            ),
+            Some(Some(account)) => {
+                let reach = match account.limited {
+                    true => "It reaches the repositories you chose for it.",
+                    false => "It may reach every repository the account can.",
+                };
+                let (soon, left) = expires(account.expires_at, crate::sidebar::now() / 1000);
+                let color = match soon || !account.limited {
+                    true => theme.warning,
+                    false => theme.success,
+                };
+                let text = format!("{}’s token. {reach}{left}", account.login);
+                (color, text.into())
+            }
+        };
+        let known = self.state.reach == Reach::Answering && account.is_some();
+        let has = matches!(account, Some(Some(_)));
+        let open = cx.listener(|this, _, _, cx| {
+            this.giving = true;
+            cx.notify();
+        });
+        let buttons = (known && !self.giving).then(|| {
+            h_flex()
+                .gap_2()
+                .child(
+                    Button::new("github-give")
+                        .small()
+                        .outline()
+                        .label(if has { "Replace…" } else { "Add a token…" })
+                        .disabled(self.busy)
+                        .on_click(open),
+                )
+                .when(has, |this| {
+                    this.child(
+                        Button::new("github-forget")
+                            .small()
+                            .outline()
+                            .label("Remove")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let cloud = this.cloud.clone();
+                                this.work(async move { cloud.forget_github().await }, cx);
+                            })),
+                    )
+                })
+        });
+        let form = (known && self.giving).then(|| self.render_github_form(cx));
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(theme::dot(color).mt(px(7.)))
+                    .child(div().flex_1().min_w_0().child(text)),
+            )
+            .children(buttons)
+            .children(form)
+    }
+
+    fn render_github_form(&self, cx: &mut Context<Self>) -> Div {
+        v_flex()
+            .gap_3()
+            .pt_1()
+            .child(theme::note(cx).child(
+                "Make a token on GitHub: choose who owns the repositories, then “Only select \
+                 repositories”, and paste it here. Commands in a run can use it, and a run can \
+                 reach the whole internet, so let it reach no more than you need. The server \
+                 keeps it encrypted.",
+            ))
+            .child(
+                h_flex().child(
+                    Button::new("github-new")
+                        .small()
+                        .outline()
+                        .label("Make one on GitHub")
+                        .on_click(|_, _, cx| cx.open_url(NEW_TOKEN)),
+                ),
+            )
+            .child(
+                Input::new(&self.github)
+                    .small()
+                    .mask_toggle()
+                    .aria_label("GitHub token"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("github-save")
+                            .small()
+                            .primary()
+                            .label("Save token")
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.give_github(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("github-cancel")
+                            .small()
+                            .outline()
+                            .label("Cancel")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_github(window, cx)),
+                            ),
+                    )
+                    .when(self.busy, |this| this.child(Spinner::new().small())),
+            )
     }
 
     /// Where the ChatGPT sign-in is, in a few words.
@@ -312,8 +492,8 @@ impl CloudSettings {
             .border_color(theme.danger.opacity(0.45))
             .child(div().text_sm().child(format!(
                 "Disconnect from {server}? Runs in the cloud carry on there, but this Mac stops \
-                 showing them. The ChatGPT sign-in stays on the server, so you will have to sign \
-                 in again on this Mac."
+                 showing them. The ChatGPT sign-in and any GitHub token stay on the server, so \
+                 you will have to sign in again on this Mac."
             )))
             .child(
                 h_flex()
@@ -363,13 +543,28 @@ impl Render for CloudSettings {
                 .child(theme::heading(
                     "Cloud",
                     "Run tasks on your own Grateful server as well as on this Mac. A run in the \
-                     cloud works on a public Git repository. The server keeps your ChatGPT \
-                     sign-in, and this Mac gets its access from there.",
+                     cloud works on a public Git repository, or on a private one your GitHub \
+                     token reaches. The server keeps your ChatGPT sign-in, and this Mac gets its \
+                     access from there.",
                     cx,
                 ))
                 .children(error)
                 .child(body),
         )
+    }
+}
+
+/// When a token that expires at `at` does, as the end of a sentence about it,
+/// and whether that is soon.
+fn expires(at: Option<i64>, now: i64) -> (bool, String) {
+    let Some(at) = at else {
+        return (false, " It does not expire.".into());
+    };
+    match (at - now).div_euclid(86_400) {
+        ..0 => (true, " It has expired: give another.".into()),
+        0 => (true, " It expires today.".into()),
+        1 => (true, " It expires tomorrow.".into()),
+        days => (days <= SOON, format!(" It expires in {days} days.")),
     }
 }
 
@@ -416,4 +611,21 @@ pub fn reach_line(state: &State, cx: &App) -> Option<AnyElement> {
             .child(text)
             .into_any_element(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    // Not all of it, which has GPUI's own `test`.
+    use super::expires;
+
+    #[test]
+    fn a_tokens_end_is_told_ahead() {
+        const DAY: i64 = 86_400;
+        let said = |at: i64| expires(Some(at), 100 * DAY);
+        assert_eq!(said(100 * DAY - 1).1, " It has expired: give another.");
+        assert_eq!(said(100 * DAY + 60).1, " It expires today.");
+        assert_eq!(said(107 * DAY), (true, " It expires in 7 days.".into()));
+        assert_eq!(said(190 * DAY), (false, " It expires in 90 days.".into()));
+        assert!(!expires(None, 0).0);
+    }
 }

@@ -13,9 +13,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Change, Code, Empty, Error, HEARTBEAT, LiveItem, LiveText, Loaded,
-    LoginStatus, Message, NewRun, NextWork, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop,
-    Update, routes,
+    AccessToken, AnswerTo, Change, Code, Empty, Error, GitHubStatus, HEARTBEAT, LiveItem, LiveText,
+    Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run, STOP_POLL,
+    Save, Saved, Stop, Update, routes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -84,6 +84,26 @@ impl Client {
 
     pub async fn access_token(&self) -> Result<AccessToken> {
         self.http.get(routes::LOGIN_TOKEN, None).await
+    }
+
+    pub async fn github(&self) -> Result<GitHubStatus> {
+        self.http.get(routes::GITHUB, None).await
+    }
+
+    /// Give the server a GitHub token for the user's runs.
+    pub async fn push_github(&self, github: &PushGitHub) -> Result<GitHubStatus> {
+        let url = self.http.url(routes::GITHUB, None);
+        self.http
+            .send(Method::PUT, url, Some(github), Repeat::Safe)
+            .await
+    }
+
+    pub async fn delete_github(&self) -> Result<()> {
+        let url = self.http.url(routes::GITHUB, None);
+        let deleted = self
+            .http
+            .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
+        deleted.await.map(|Empty {}| ())
     }
 
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {

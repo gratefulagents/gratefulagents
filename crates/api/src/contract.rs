@@ -20,8 +20,8 @@ use tokio::time::{Instant, timeout};
 
 use crate::testing::{Launches, TestServer};
 use crate::{
-    Change, Client, Code, Error, LiveItem, LiveText, LoginStatus, NewRun, PushLogin, Result, Run,
-    Runner, RunnerClient, Save, Saved, Status, Told, Update, routes,
+    Change, Client, Code, Error, GitHubStatus, LiveItem, LiveText, LoginStatus, NewRun, PushGitHub,
+    PushLogin, Result, Run, Runner, RunnerClient, Save, Saved, Status, Told, Update, routes,
 };
 
 /// A server under test.
@@ -74,6 +74,7 @@ macro_rules! contract_tests {
             a_waiting_runner_that_is_gone_is_replaced,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
+            the_github_token_goes_only_to_the_runs_pod,
             a_run_is_made_once_and_listed,
         );
     };
@@ -576,6 +577,63 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     assert_eq!(next(&mut all).await, Update::Waiting(vec!["more".into()]));
     let quiet = timeout(Duration::from_millis(300), all.recv()).await;
     assert!(quiet.is_err(), "{quiet:?}");
+}
+
+/// The subject's GitHub takes any token as `octocat`'s, except one that ends
+/// in `refused`.
+pub async fn the_github_token_goes_only_to_the_runs_pod(subject: &impl Subject) {
+    const SECRET: &str = "github_pat_6c1d0e83";
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let pod = runner(subject, &first);
+    assert_eq!(app.github().await.unwrap(), GitHubStatus::default());
+    assert_eq!(pod.load().await.unwrap().github, None);
+
+    let push = |token: &str| PushGitHub {
+        token: token.into(),
+    };
+    for bad in ["", "two words", "github_pat_refused"] {
+        assert_eq!(code(app.push_github(&push(bad)).await), Code::BadRequest);
+    }
+    assert_eq!(app.github().await.unwrap(), GitHubStatus::default());
+
+    let pushed = push(&format!(" {SECRET}\n"));
+    assert!(!format!("{pushed:?}").contains(SECRET));
+    let account = app.push_github(&pushed).await.unwrap().account.unwrap();
+    assert_eq!((account.login.as_str(), account.limited), ("octocat", true));
+
+    // Only the run's own pod gets it, and only while it is in charge.
+    let github = pod.load().await.unwrap().github.unwrap();
+    assert_eq!(
+        (github.token.as_str(), github.login.as_str()),
+        (SECRET, "octocat")
+    );
+    let token = subject.runner_token(&first);
+    let install = subject.install_token();
+    let at = |route: &str| route.replace("{run}", &run.id);
+    use reqwest::Method as M;
+    for (method, path, token) in [
+        (M::GET, at(routes::GITHUB), &install),
+        (M::GET, at(routes::GITHUB), &token),
+        (M::PUT, at(routes::GITHUB), &token),
+        (M::DELETE, at(routes::GITHUB), &token),
+        (M::GET, at(routes::RUN), &install),
+        (M::GET, at(routes::RUNNER), &install),
+    ] {
+        let body = (method == M::PUT).then(|| json!({"token": "github_pat_other"}));
+        let (_, reply) = raw(subject, method.clone(), &path, Some(token), body).await;
+        assert!(!reply.contains(SECRET), "{method} {path}: {reply}");
+    }
+    assert_eq!(pod.load().await.unwrap().github.unwrap().token, SECRET);
+    subject.ended(&first, "gone").await;
+    assert_eq!(code(pod.load().await), Code::Replaced);
+
+    // Another takes its place, and then there is none.
+    let classic = app.push_github(&push("ghp_classic")).await.unwrap();
+    assert!(!classic.account.unwrap().limited);
+    app.delete_github().await.unwrap();
+    app.delete_github().await.unwrap();
+    assert_eq!(app.github().await.unwrap(), GitHubStatus::default());
 }
 
 pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {

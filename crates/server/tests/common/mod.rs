@@ -1,5 +1,5 @@
 //! What the server's tests share: a database of their own, a stand-in for
-//! OpenAI's sign-in service, and copies of the server on local ports.
+//! OpenAI's sign-in service and GitHub, and copies of the server on local ports.
 
 #![allow(dead_code)]
 
@@ -13,8 +13,8 @@ use api::{Client, Launcher, Runner, RunnerClient, pod};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{StatusCode, header};
-use axum::routing::post;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
@@ -141,6 +141,7 @@ impl OpenAi {
         let app = Router::new()
             .route("/oauth/token", post(refresh))
             .route("/oauth/revoke", post(revoke))
+            .route("/user", get(github_user))
             .with_state(seen.clone());
         tokio::spawn(async move { axum::serve(listener, app).await });
         Self(seen)
@@ -202,6 +203,24 @@ async fn revoke(State(seen): State<Arc<Seen>>, body: Bytes) -> StatusCode {
     StatusCode::OK
 }
 
+/// GitHub's word on whose a token is: `octocat`'s, until the end of 2026, for
+/// any but one that ends in `refused`.
+async fn github_user(headers: HeaderMap) -> (StatusCode, HeaderMap, String) {
+    let mut reply = HeaderMap::new();
+    let token = headers.get(header::AUTHORIZATION);
+    let token = token.and_then(|value| value.to_str().ok()).unwrap_or("");
+    if headers.get(header::USER_AGENT).is_none() {
+        return (StatusCode::FORBIDDEN, reply, "{}".into());
+    }
+    if !token.starts_with("Bearer ") || token.ends_with("refused") {
+        return (StatusCode::UNAUTHORIZED, reply, "{}".into());
+    }
+    let expiry = header::HeaderValue::from_static("2026-12-31 09:30:00 UTC");
+    reply.insert("github-authentication-token-expiration", expiry);
+    let user = json!({"login": "octocat", "id": 583231, "name": null});
+    (StatusCode::OK, reply, user.to_string())
+}
+
 /// A server on `database`, which takes the fake pods' tokens.
 pub async fn open(database: &str, openai: &str) -> PgServer {
     open_with(database, openai, |_| {}).await
@@ -214,6 +233,7 @@ pub async fn open_with(database: &str, openai: &str, change: impl FnOnce(&mut Co
         install_token: INSTALL.into(),
         token_key: key(),
         openai: openai.into(),
+        github: openai.into(),
         idle: Duration::from_secs(60),
         keep_disks: Duration::from_secs(86400),
     };

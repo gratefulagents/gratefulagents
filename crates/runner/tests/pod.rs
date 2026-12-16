@@ -16,9 +16,12 @@ use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::github::GitHub;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -27,6 +30,9 @@ use tokio::time::Instant;
 
 /// An unsigned token for `acct_1` that expires in 2100.
 const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
+
+/// The GitHub token that reaches the repository `private`.
+const GITHUB: &str = "github_pat_0123456789";
 
 fn reply(output: &[Value]) -> String {
     let mut events = Vec::new();
@@ -112,8 +118,9 @@ async fn serve(app: Router) -> String {
 }
 
 /// Git's own server behind HTTP, for the repositories in `root`. A request
-/// for one whose name starts with `slow` waits a minute first, and one for
-/// `moved` is sent elsewhere.
+/// for one whose name starts with `slow` waits a minute first, one for
+/// `moved` is sent elsewhere, and `private` is for [`GITHUB`] alone, as GitHub
+/// has it: it asks who you are, and then knows no such repository.
 async fn git_server(root: PathBuf, asked: Arc<AtomicBool>) -> String {
     let app = Router::new().fallback(move |request: Request| {
         let (root, asked) = (root.clone(), asked.clone());
@@ -130,6 +137,27 @@ async fn git_server(root: PathBuf, asked: Arc<AtomicBool>) -> String {
                     .header(header::LOCATION, to)
                     .body(Body::empty())
                     .unwrap();
+            }
+            if parts.uri.path().starts_with("/private") {
+                let basic = |token| {
+                    let pair = STANDARD.encode(format!("x-access-token:{token}"));
+                    format!("Basic {pair}")
+                };
+                let said = parts.headers.get(header::AUTHORIZATION);
+                let said = said.map(|value| value.to_str().unwrap().to_owned());
+                let refused = match said {
+                    None => Some(StatusCode::UNAUTHORIZED),
+                    Some(said) if said == basic("expired") => Some(StatusCode::UNAUTHORIZED),
+                    Some(said) if said != basic(GITHUB) => Some(StatusCode::NOT_FOUND),
+                    Some(_) => None,
+                };
+                if let Some(status) = refused {
+                    return Response::builder()
+                        .status(status)
+                        .header(header::WWW_AUTHENTICATE, "Basic realm=\"GitHub\"")
+                        .body(Body::empty())
+                        .unwrap();
+                }
             }
             let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
             let header = |name: header::HeaderName| {
@@ -256,6 +284,7 @@ impl World {
         };
         world.repo("demo");
         world.repo("slow");
+        world.repo("private");
         world
     }
 
@@ -280,7 +309,18 @@ impl World {
         let bare = Path::new(bare);
         git(bare, &["config", "uploadpack.allowFilter", "true"]);
         git(bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
-        git(bare, &["config", "http.receivepack", "false"]);
+        let push = (name == "private").to_string();
+        git(bare, &["config", "http.receivepack", &push]);
+    }
+
+    /// Give the server a token for GitHub, which the Git server stands in for.
+    fn lend_github(&self, token: &str) {
+        self.server.lend_github(GitHub {
+            token: token.into(),
+            login: "octocat".into(),
+            id: 583231,
+            site: self.git.clone(),
+        });
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -526,10 +566,87 @@ async fn a_pod_clones_the_repository_and_works_in_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let push = "git checkout -q -b fix && echo bye > hello.txt && git commit -qam 'Say bye' && \
+                git push -q -u origin fix && git status -sb && git log -1 --format='by %an <%ae>' && \
+                cat .git/config";
+    world.model.script([
+        reply(&[shell("c1", push)]),
+        // What a hostile file might ask for.
+        reply(&[shell("c2", "echo token: $GH_TOKEN; env | grep TOKEN")]),
+        reply(&[says("Pushed.")]),
+    ]);
+    let (run, runner) = world.start("private", "Say bye").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.finished(&run).await;
+    let results: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, Event::ToolResult { .. }))
+        .map(output_of)
+        .collect();
+    let [(pushed, output), (_, printed)] = results[..] else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(*pushed, ToolStatus::Ok, "{output}");
+    // Git knows the branch as pushed, which `gh pr create` goes by.
+    assert!(output.contains("## fix...origin/fix\n"), "{output}");
+    assert!(
+        output.contains("by octocat <583231+octocat@users.noreply.github.com>"),
+        "{output}"
+    );
+    assert!(printed.contains("token: [GitHub token]"), "{printed}");
+    let bare = world.path("repos/private.git");
+    let shown = std::process::Command::new("git")
+        .args(["show", "fix:hello.txt"])
+        .current_dir(&bare)
+        .output()
+        .unwrap();
+    assert_eq!(shown.stdout, b"bye\n");
+    // Neither the run nor the model saw the token, and the clone keeps none.
+    assert!(!format!("{events:?}").contains(GITHUB));
+    for request in world.model.requests() {
+        assert!(request.contains("signed in to GitHub as octocat"));
+        assert!(!request.contains(GITHUB));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_repository_out_of_reach_says_what_is_missing() {
+    let world = World::new().await;
+    for (token, expected) in [
+        (None, "is private, or there is no such repository"),
+        (Some("expired"), "GitHub did not accept your token"),
+        (
+            Some("narrow"),
+            "The GitHub token, octocat's, does not reach",
+        ),
+    ] {
+        if let Some(token) = token {
+            world.lend_github(token);
+        }
+        let (run, runner) = world.start("private", "Look").await;
+        let mut pod = world.pod(&runner, &format!("work-{}", token.unwrap_or("none")));
+        assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+        let events = world.finished(&run).await;
+        let Some(Event::Finished {
+            outcome: Outcome::Failed { error },
+        }) = events.last()
+        else {
+            panic!("{events:#?}");
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_clone_that_fails_ends_the_run_saying_what_to_do() {
     let world = World::new().await;
     for (repo, branch, expected) in [
-        ("missing", "main", "There is no public repository at"),
+        ("missing", "main", "there is no such repository"),
         ("demo", "nope", "has no branch named nope"),
         ("moved", "main", "sends the clone elsewhere"),
     ] {

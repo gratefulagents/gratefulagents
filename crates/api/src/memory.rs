@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_core::event::{Answerer, Event, Live, Outcome};
+use runner_core::github::{self, GitHub};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Caller, Change, Code, Ended, Error, Launcher, LiveItem, LiveText,
-    Loaded, LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Server, Status,
-    Update, title,
+    AccessToken, AnswerTo, Caller, Change, Code, Ended, Error, GitHubAccount, GitHubStatus,
+    Launcher, LiveItem, LiveText, Loaded, LoginStatus, NewRun, PushLogin, Result, Run, Runner,
+    Save, Saved, Server, Status, Update, title,
 };
 
 pub(crate) struct Memory {
@@ -33,6 +34,7 @@ struct Shared {
 #[derive(Default)]
 struct State {
     login: Option<PushLogin>,
+    github: Option<GitHub>,
     runs: HashMap<String, Entry>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
@@ -107,6 +109,10 @@ impl Memory {
         let token = format!("runner-{}", uuid::Uuid::now_v7().simple());
         state.tokens.insert(token.clone(), runner.clone());
         token
+    }
+
+    pub(crate) fn lend_github(&self, github: GitHub) {
+        self.shared.lock().github = Some(github);
     }
 
     /// Apply `change` to `run`, then tell watchers and start what it needs.
@@ -364,6 +370,36 @@ impl Server for Memory {
         self.shared.lock().access_token()
     }
 
+    async fn github(&self) -> Result<GitHubStatus> {
+        let state = self.shared.lock();
+        let account = state.github.as_ref().map(|github| GitHubAccount {
+            login: github.login.clone(),
+            limited: github.token.starts_with("github_pat_"),
+            expires_at: None,
+        });
+        Ok(GitHubStatus { account })
+    }
+
+    /// Any token is `octocat`'s, except one that ends in `refused`.
+    async fn push_github(&self, token: &str) -> Result<GitHubStatus> {
+        if token.ends_with("refused") {
+            let message = "GitHub does not accept this token.";
+            return Err(Error::new(Code::BadRequest, message));
+        }
+        self.lend_github(GitHub {
+            token: token.into(),
+            login: "octocat".into(),
+            id: 583231,
+            site: github::SITE.into(),
+        });
+        self.github().await
+    }
+
+    async fn delete_github(&self) -> Result<()> {
+        self.shared.lock().github = None;
+        Ok(())
+    }
+
     async fn create_run(&self, new: NewRun) -> Result<Run> {
         let mut state = self.shared.lock();
         if let Some(entry) = state.runs.get(&new.id) {
@@ -474,11 +510,13 @@ impl Server for Memory {
 
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut state = self.shared.lock();
+        let github = state.github.clone();
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
         Ok(Loaded {
             run: entry.run.clone(),
             events: entry.events.clone(),
+            github,
         })
     }
 

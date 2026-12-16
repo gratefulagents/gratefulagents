@@ -352,6 +352,7 @@ async fn run(
         &loaded.run,
         loaded.events.len(),
         &settings.work,
+        loaded.github.as_ref(),
         settings.test_git(),
     );
     let workspace = tokio::select! {
@@ -385,6 +386,9 @@ async fn run(
             mcp: Default::default(),
             // The user's setup is not reachable from a pod yet.
             setup: None,
+            // As the server has it now, so a new token works from the user's
+            // next message on.
+            github: loaded.github.clone(),
         },
     };
     match agent.run(cancel).await {

@@ -18,8 +18,8 @@ mod postgres {
 
     use api::testing::Launches;
     use api::{
-        Change, Code, Ended, Launcher, LiveItem, LiveText, NewRun, PushLogin, Run, Runner,
-        RunnerClient, Save, Server, Status, Told, Update, pod,
+        Change, Code, Ended, Launcher, LiveItem, LiveText, NewRun, PushGitHub, PushLogin, Run,
+        Runner, RunnerClient, Save, Server, Status, Told, Update, pod,
     };
     use runner_core::event::{Event, Live};
     use server::{Config, PgServer, Pods, TokenKey, fake_token};
@@ -466,11 +466,20 @@ mod postgres {
             .push_login(&login(&access, refresh, now() + 3600))
             .await
             .unwrap();
+        let github = "github_pat_secret_77aa";
+        let pushed = PushGitHub {
+            token: github.into(),
+        };
+        let account = a.client().push_github(&pushed).await.unwrap().account;
+        // The end of 2026, as GitHub said.
+        assert_eq!(account.unwrap().expires_at, Some(1_798_709_400));
         a.client().create_run(&new_run("go")).await.unwrap();
 
         let mut connection = database.connect().await;
         let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
-        for table in ["login", "runs", "events", "inputs", "launches", "replies"] {
+        for table in [
+            "login", "github", "runs", "events", "inputs", "launches", "replies",
+        ] {
             let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT t::text FROM {table} t"
             )))
@@ -478,7 +487,7 @@ mod postgres {
             .await
             .unwrap();
             for row in rows {
-                for secret in [access.as_str(), refresh, "access-secret-8d1f"] {
+                for secret in [access.as_str(), refresh, "access-secret-8d1f", github] {
                     assert!(!row.contains(secret), "{table}: {row}");
                     assert!(!row.contains(&hex(secret)), "{table} holds it in hex");
                 }
@@ -493,6 +502,7 @@ mod postgres {
             token_key: TokenKey::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
                 .unwrap(),
             openai: openai.url().into(),
+            github: openai.url().into(),
             idle: Duration::from_secs(60),
             keep_disks: Duration::from_secs(86400),
         };
@@ -501,6 +511,7 @@ mod postgres {
         let unread = other.access_token().await.unwrap_err();
         assert_eq!(unread.code, Code::SignedOut);
         assert!(!unread.message.contains(refresh));
+        assert_eq!(other.github().await.unwrap().account, None);
         other
             .push_login(login(&access, refresh, now() + 3600))
             .await

@@ -20,8 +20,8 @@ mod postgres {
 
     use anyhow::ensure;
     use api::{
-        Change, Client, Code, Launcher, NewRun, PushLogin, Run, Runner, RunnerClient, Save, Status,
-        Update, routes,
+        Change, Client, Code, Launcher, NewRun, PushGitHub, PushLogin, Run, Runner, RunnerClient,
+        Save, Status, Update, routes,
     };
     use axum::Router;
     use axum::body::Bytes;
@@ -439,6 +439,8 @@ mod postgres {
             "secret-refresh-1",
             "secret-refresh-2",
             "secret-refresh-3",
+            "secret_github_1",
+            "secret_github_refused",
             INSTALL,
         ];
         let login = |access: &str, refresh: &str| PushLogin {
@@ -456,6 +458,12 @@ mod postgres {
             .await
             .unwrap();
         assert_eq!(app.access_token().await.unwrap().access_token, fresh);
+        let github = |token: &str| PushGitHub {
+            token: token.into(),
+        };
+        app.push_github(&github("secret_github_1")).await.unwrap();
+        let refused = app.push_github(&github("secret_github_refused")).await;
+        assert!(!refused.unwrap_err().message.contains("secret"));
         let run = app.create_run(&new_run("go")).await.unwrap();
         let runner = Runner {
             run: run.id.clone(),
@@ -499,7 +507,9 @@ mod postgres {
             .await
             .unwrap();
         // The database holds none in the clear.
-        for table in ["login", "runs", "events", "inputs", "launches", "replies"] {
+        for table in [
+            "login", "github", "runs", "events", "inputs", "launches", "replies",
+        ] {
             let all = format!("SELECT t::text FROM {table} t");
             let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(all))
                 .fetch_all(&mut connection)

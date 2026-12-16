@@ -13,6 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use futures_util::{StreamExt, stream};
+use runner_core::github::GitHub;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -77,6 +78,11 @@ impl TestServer {
     /// The token of the pod that would run `runner`.
     pub fn runner_token(&self, runner: &Runner) -> String {
         self.0.memory.runner_token(runner)
+    }
+
+    /// Lend runs `github` as it is, with no one asked.
+    pub fn lend_github(&self, github: GitHub) {
+        self.0.memory.lend_github(github);
     }
 
     /// What the server asked its launcher to do.

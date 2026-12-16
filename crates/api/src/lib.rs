@@ -41,6 +41,9 @@
 //!   answers the same every time.
 //! - The ChatGPT refresh token goes in with `PUT /v1/login` and never comes
 //!   out. The server is the only place that refreshes.
+//! - The GitHub token goes in with `PUT /v1/github` and comes out only to a
+//!   runner in charge of its run, with [`Loaded`]: the agent's commands use
+//!   it.
 
 mod client;
 #[cfg(feature = "test-server")]
@@ -57,6 +60,7 @@ pub mod testing;
 use std::time::Duration;
 
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::github::GitHub;
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient, Told};
@@ -76,7 +80,8 @@ pub const HEARTBEAT: Duration = Duration::from_secs(10);
 pub struct Run {
     pub id: String,
     pub title: String,
-    /// A public Git repository, by its https URL.
+    /// A Git repository, by its https URL: a public one, or one on GitHub
+    /// that the user's token reaches.
     pub repo: String,
     pub branch: String,
     pub model: String,
@@ -150,7 +155,7 @@ impl NewRun {
             .strip_prefix("https://")
             .and_then(|rest| rest.split('/').next());
         if !plain(repo) || host.is_none_or(str::is_empty) || repo.len() > 2048 {
-            return bad("The repository must be a public Git URL starting with https://.");
+            return bad("The repository must be a Git address starting with https://.");
         }
         if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
             return bad("That is not a branch name.");
@@ -277,6 +282,51 @@ impl std::fmt::Debug for AccessToken {
     }
 }
 
+/// What the server holds of the user's access to GitHub. Never the token.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubStatus {
+    pub account: Option<GitHubAccount>,
+}
+
+/// Whose token it is, and how far it goes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubAccount {
+    /// The account's name, such as `octocat`.
+    pub login: String,
+    /// Whether it is a fine-grained token, which reaches only what the user
+    /// chose for it. Any other reaches all that the account does.
+    pub limited: bool,
+    /// When it expires, in seconds since 1970, if it does.
+    pub expires_at: Option<i64>,
+}
+
+/// A GitHub token for the user's runs, replacing any other.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushGitHub {
+    pub token: String,
+}
+
+impl PushGitHub {
+    /// The token, or why it cannot be one.
+    pub fn checked(&self) -> Result<&str> {
+        let token = self.token.trim();
+        if token.is_empty() {
+            return Err(Error::new(Code::BadRequest, "Give a GitHub token."));
+        }
+        if token.len() > 1024 || !token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            let message = "That is not a GitHub token.";
+            return Err(Error::new(Code::BadRequest, message));
+        }
+        Ok(token)
+    }
+}
+
+impl std::fmt::Debug for PushGitHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushGitHub").finish_non_exhaustive()
+    }
+}
+
 /// One start of a run's agent. Each start of a run has a higher `attempt`
 /// than the one before, and only the latest may change the run.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -290,6 +340,9 @@ pub struct Runner {
 pub struct Loaded {
     pub run: Run,
     pub events: Vec<Event>,
+    /// The user's access to GitHub, if they gave the server any.
+    #[serde(default)]
+    pub github: Option<GitHub>,
 }
 
 /// One change a runner makes, following the event numbered `after`.

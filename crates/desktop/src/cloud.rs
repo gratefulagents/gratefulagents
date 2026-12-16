@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use api::{Client, Code, LoginStatus};
+use api::{Client, Code, GitHubStatus, LoginStatus, PushGitHub};
 use rig_core::providers::auth::AuthContext;
 use runner_core::chatgpt::Login;
 use serde::{Deserialize, Serialize};
@@ -57,6 +57,8 @@ pub struct State {
     pub reach: Reach,
     /// The ChatGPT sign-in it holds, as it last said.
     pub login: Option<LoginStatus>,
+    /// The GitHub access it last said it holds for runs there.
+    pub github: Option<GitHubStatus>,
     pub sharing: Sharing,
     /// Whether runs have a ChatGPT sign-in to use, here or there.
     pub signed_in: bool,
@@ -237,6 +239,27 @@ impl Cloud {
         Ok(())
     }
 
+    /// Give the server a GitHub token for the runs there, in place of any
+    /// other. It is not kept here.
+    pub async fn give_github(&self, token: String) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        let github = client.push_github(&PushGitHub { token }).await?;
+        self.0
+            .state
+            .send_modify(|state| state.github = Some(github));
+        Ok(())
+    }
+
+    /// Have the server forget its GitHub token.
+    pub async fn forget_github(&self) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        client.delete_github().await?;
+        self.0
+            .state
+            .send_modify(|state| state.github = Some(GitHubStatus::default()));
+        Ok(())
+    }
+
     fn start(&self, server: String, client: Client) {
         self.stop();
         self.0.state.send_replace(State {
@@ -299,6 +322,10 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
     loop {
         let Some(this) = inner.upgrade() else { return };
         let mut probed = quick.login().await;
+        let github = match &probed {
+            Ok(_) => quick.github().await.ok(),
+            Err(_) => None,
+        };
         let one = this.sharing.lock().await;
         let login = this.service.login();
         let had = has_login(login).await;
@@ -329,6 +356,7 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
             };
             if let Ok(server) = &probed {
                 state.login = Some(server.clone());
+                state.github = github;
             }
             if let Some(sharing) = sharing.take() {
                 state.sharing = sharing;
@@ -680,6 +708,37 @@ mod tests {
         assert!(!fixture.server.client().login().await.unwrap().signed_in);
         assert!(!fixture.service.login().is_signed_in());
         until(&mut fixture.cloud.state(), |state| !state.signed_in).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_github_token_goes_to_the_server_and_is_not_kept_here() {
+        let fixture = Fixture::new([]).await;
+        fixture.connect().await;
+        let cloud = &fixture.cloud;
+        let account = || {
+            let state = cloud.state().borrow().clone();
+            state.github.and_then(|github| github.account)
+        };
+
+        let refused = cloud.give_github("github_pat_refused".into()).await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains("does not accept"), "{refused}");
+        assert_eq!(account(), None);
+
+        let token = "github_pat_0123456789";
+        cloud.give_github(token.into()).await.unwrap();
+        assert_eq!(account().unwrap().login, "octocat");
+        for file in std::fs::read_dir(fixture.home.path()).unwrap() {
+            let path = file.unwrap().path();
+            let kept = std::fs::read(&path).unwrap_or_default();
+            let holds = kept
+                .windows(token.len())
+                .any(|part| part == token.as_bytes());
+            assert!(!holds, "{} holds the token", path.display());
+        }
+
+        cloud.forget_github().await.unwrap();
+        assert_eq!(account(), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -3,7 +3,8 @@
 //! The address comes from the user and the repository from anyone, so the
 //! clone takes nothing from either but files: https to a public address only,
 //! no redirects, no prompts, no settings but ours, no hooks, filters, LFS or
-//! submodules, within a time and a size.
+//! submodules, within a time and a size. Where the user gave the server a
+//! GitHub token, it is sent to GitHub alone, and only when GitHub asks.
 //!
 //! It is a partial clone: every commit and folder of the branch, but only the
 //! files of its last commit. That keeps a huge repository within reach. Git
@@ -19,6 +20,7 @@ use std::time::Duration;
 use api::Run;
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
+use runner_core::github::{GitHub, SITE};
 use runner_core::tools::visible;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -51,6 +53,7 @@ pub async fn prepare(
     run: &Run,
     events: usize,
     work: &Path,
+    github: Option<&GitHub>,
     test: Option<&str>,
 ) -> Result<Workspace, String> {
     let path = path(work);
@@ -72,7 +75,7 @@ pub async fn prepare(
                 removed.map_err(|error| local(&error))?;
             }
         }
-        match clone(&source, &partial, deadline).await {
+        match clone(&source, github, &partial, deadline).await {
             Ok(()) => break,
             Err(Failure::Passing(_)) if let Some(wait) = waits.next() => {
                 tokio::time::sleep(*wait).await;
@@ -125,9 +128,7 @@ impl Source {
                     && url.query().is_none()
                     && url.fragment().is_none()
             })
-            .ok_or_else(|| {
-                format!("{shown} is not the https address of a public Git repository.")
-            })?;
+            .ok_or_else(|| format!("{shown} is not the https address of a Git repository."))?;
         let host = url
             .host()
             .map(|host| host.to_owned())
@@ -182,7 +183,7 @@ impl Source {
         }
         if !found.iter().copied().all(public) {
             let why = format!(
-                "{} is not on the public internet, and only public repositories can be cloned.",
+                "{} is not on the public internet, so the cloud cannot clone from it.",
                 self.host
             );
             return Err(Failure::Lasting(why));
@@ -207,7 +208,12 @@ impl Source {
 }
 
 /// Clone `source` into `into`, before `deadline`.
-async fn clone(source: &Source, into: &Path, deadline: Instant) -> Result<(), Failure> {
+async fn clone(
+    source: &Source,
+    github: Option<&GitHub>,
+    into: &Path,
+    deadline: Instant,
+) -> Result<(), Failure> {
     let pinned = source.pinned().await?;
     let mut git = Command::new("git");
     git.env_clear();
@@ -236,6 +242,13 @@ async fn clone(source: &Source, into: &Path, deadline: Instant) -> Result<(), Fa
     if let Some(parent) = into.parent() {
         git.env("HOME", parent);
     }
+    let no_helper = match github {
+        Some(github) => {
+            git.envs(github.variables());
+            None
+        }
+        None => Some("credential.helper=".to_owned()),
+    };
     let settings = [
         "protocol.allow=never",
         "protocol.https.allow=always",
@@ -243,7 +256,6 @@ async fn clone(source: &Source, into: &Path, deadline: Instant) -> Result<(), Fa
         // Give up on a connection that has all but stopped.
         "http.lowSpeedLimit=1000",
         "http.lowSpeedTime=60",
-        "credential.helper=",
         "core.askPass=",
         "core.hooksPath=/dev/null",
         "core.fsmonitor=false",
@@ -252,6 +264,7 @@ async fn clone(source: &Source, into: &Path, deadline: Instant) -> Result<(), Fa
     let settings = settings
         .into_iter()
         .map(String::from)
+        .chain(no_helper)
         .chain(source.test.iter().cloned())
         .chain(pinned);
     for setting in settings {
@@ -305,33 +318,72 @@ async fn clone(source: &Source, into: &Path, deadline: Instant) -> Result<(), Fa
         }
     };
     match status {
+        Ok(status) if status.success() => every_branch(into).await,
+        _ => Err(explain(source, github, &String::from_utf8_lossy(&said))),
+    }
+}
+
+/// Have the clone in `repo` follow every branch from now on, not only the one
+/// it has. Without this Git does not know a branch the agent pushes as
+/// pushed, and `gh` then opens no pull request from it.
+async fn every_branch(repo: &Path) -> Result<(), Failure> {
+    let set = Command::new("git")
+        .args([
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ])
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status()
+        .await;
+    match set {
         Ok(status) if status.success() => Ok(()),
-        _ => Err(explain(source, &String::from_utf8_lossy(&said))),
+        _ => Err(Failure::Lasting(
+            "The pod could not set up the clone.".into(),
+        )),
     }
 }
 
 /// What git's complaint means for the user.
-fn explain(source: &Source, said: &str) -> Failure {
+fn explain(source: &Source, github: Option<&GitHub>, said: &str) -> Failure {
     let repo = &source.repo;
+    let site = github.map_or(SITE, |github| &github.site);
+    let on_github = source.url.starts_with(&format!("{site}/"));
     let has = |text: &str| said.contains(text);
     if has("Remote branch") && has("not found") {
         let branch = visible(&source.branch);
         return Failure::Lasting(format!("{repo} has no branch named {branch}."));
     }
-    if has("returned error: 404") || has("not found") {
-        return Failure::Lasting(format!(
-            "There is no public repository at {repo}. Check the address, and that the repository is public."
-        ));
-    }
-    if has("terminal prompts disabled")
+    let missing = has("returned error: 404") || has("not found");
+    let refused = has("terminal prompts disabled")
         || has("could not read Username")
         || has("Authentication failed")
         || has("returned error: 401")
-        || has("returned error: 403")
-    {
-        return Failure::Lasting(format!(
-            "{repo} asks for a sign-in, so it is private, or there is no such repository. Only public ones can be cloned for now."
-        ));
+        || has("returned error: 403");
+    if missing || refused {
+        return Failure::Lasting(match github.filter(|_| on_github) {
+            // GitHub says this of a token it does not know at all.
+            Some(_) if has("Authentication failed") || has("returned error: 401") => format!(
+                "GitHub did not accept your token for {repo}. It may have expired or been revoked: put a new one in the app, under Cloud."
+            ),
+            // And this of one that may not see the repository.
+            Some(github) => format!(
+                "The GitHub token, {}'s, does not reach {repo}. Check the address, and that the token was made for this repository.",
+                github.login
+            ),
+            None if on_github => format!(
+                "{repo} is private, or there is no such repository. To use a private one, give the server a GitHub token in the app, under Cloud."
+            ),
+            None => format!(
+                "{repo} is private, or there is no such repository. Outside GitHub only public ones can be cloned."
+            ),
+        });
     }
     if has("returned error: 30") {
         return Failure::Lasting(format!(
@@ -580,18 +632,22 @@ mod tests {
             updated_at: 0,
         };
         let public = "https://github.com/octocat/Hello-World";
-        let made = prepare(&run(public, "master"), 3, work.path(), None).await;
+        let made = prepare(&run(public, "master"), 3, work.path(), None, None).await;
         let made = made.unwrap_or_else(|why| panic!("{why}"));
         assert!(made.path.join("README").is_file());
         assert_eq!(made.cloned_after, 3);
 
         for (repo, branch, why) in [
             (public, "no-such-branch", "has no branch named"),
-            ("https://github.com/octocat/no-such-repo", "main", "public"),
-            ("https://github.com/octocat", "main", "public repository"),
+            (
+                "https://github.com/octocat/no-such-repo",
+                "main",
+                "is private",
+            ),
+            ("https://github.com/octocat", "main", "no such repository"),
         ] {
             let work = tempfile::tempdir().unwrap();
-            let Err(said) = prepare(&run(repo, branch), 0, work.path(), None).await else {
+            let Err(said) = prepare(&run(repo, branch), 0, work.path(), None, None).await else {
                 panic!("{repo} {branch} was cloned");
             };
             println!("{said}");

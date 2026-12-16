@@ -329,6 +329,8 @@ impl Service {
                     sandbox,
                     mcp,
                     setup: Some(setup),
+                    // Commands here use the user's own sign-in.
+                    github: None,
                 };
                 let agent = Agent {
                     store,

@@ -10,6 +10,7 @@ aws-lc-rs = "1.20.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 base64 = "0.22"
 futures-util = "0.3.34"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 # The binary here chooses the oldest Kubernetes it supports. A library such as
 # the operator must not choose one, or the two would clash.
 k8s-openapi = { version = "0.29.0", features = ["v1_33"] }

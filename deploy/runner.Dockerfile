@@ -15,6 +15,8 @@ ARG RUST=1.100.1
 ARG DEBIAN=trixie
 # The long-term version. Debian's own gets no more fixes from Node.
 ARG NODE=26
+# The key GitHub signs its packages of `gh` with, as it publishes the sum.
+ARG GH_KEY=6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b
 
 FROM --platform=$BUILDPLATFORM rust:${RUST}-slim-${DEBIAN} AS build
 ARG RUST
@@ -52,15 +54,24 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM node:${NODE}-${DEBIAN}-slim AS node
 
 FROM debian:${DEBIAN}-slim
+ARG GH_KEY
+ADD --checksum=sha256:${GH_KEY} --chmod=644 \
+  https://cli.github.com/packages/githubcli-archive-keyring.gpg /etc/apt/keyrings/github.gpg
 # What most projects need to build and test, as Codex's and others' images
 # have it, without their many language versions: git, a C toolchain, Python
-# and Node, and the everyday command-line tools. The agent adds the rest.
+# and Node, GitHub's own command, and the everyday command-line tools. The
+# agent adds the rest.
 RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash bzip2 ca-certificates curl file g++ gcc git jq less libc6-dev make \
       libatomic1 openssh-client patch pkg-config procps python3 python3-pip \
       python3-venv ripgrep unzip xz-utils zip; \
+    # From GitHub: Debian's own is too old for pull requests.
+    echo "deb [signed-by=/etc/apt/keyrings/github.gpg] https://cli.github.com/packages stable main" \
+      > /etc/apt/sources.list.d/github.list; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends gh; \
     rm -rf /var/lib/apt/lists/*; \
     # A bare repository inside a project must not bring its own settings,
     # which can name commands git then runs.

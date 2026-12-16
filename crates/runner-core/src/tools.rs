@@ -17,6 +17,7 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{Call, Event, ToolStatus};
+use crate::github::GitHub;
 use crate::mcp::{self, Servers};
 use crate::patch;
 use crate::sandbox::{self, Sandbox};
@@ -42,6 +43,8 @@ pub struct Tools {
     pub mcp: Arc<Servers>,
     /// Grateful's own setup, where the agent may change it.
     pub setup: Option<setup::Shared>,
+    /// What signs commands in to GitHub, where nothing of the user's does.
+    pub github: Option<GitHub>,
 }
 
 /// How far a call may reach.
@@ -211,7 +214,17 @@ impl Tools {
                 None => Err(anyhow::anyhow!("there is no tool named {other:?}")),
             },
         };
-        result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")))
+        let (status, output) =
+            result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")));
+        (status, self.hide(output))
+    }
+
+    /// `output` without the GitHub token, which a command can print.
+    fn hide(&self, output: String) -> String {
+        match &self.github {
+            Some(github) => github.hide(&output),
+            None => output,
+        }
     }
 
     /// The tools to offer the model after `events`.
@@ -386,6 +399,7 @@ impl Tools {
             .args(["-lc", &command])
             .current_dir(workspace)
             .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")])
+            .envs(self.github.iter().flat_map(GitHub::variables))
             .stdin(Stdio::null())
             .stdout(file.try_clone()?)
             .stderr(file)
@@ -411,7 +425,13 @@ impl Tools {
         };
         drop(group);
 
-        let full = tokio::fs::read(&path).await?;
+        let mut full = tokio::fs::read(&path).await?;
+        if self.github.is_some() {
+            // Before it is shortened, which could leave half of the token.
+            full = self
+                .hide(String::from_utf8_lossy(&full).into_owned())
+                .into_bytes();
+        }
         let mut output = format!("{}\n[{ending}]", shorten(&full, &path));
         if limited && status == ToolStatus::Error {
             let full = String::from_utf8_lossy(&full);
@@ -600,8 +620,39 @@ mod tests {
             sandbox: None,
             mcp: Default::default(),
             setup: None,
+            github: Some(GitHub {
+                token: "github_pat_secret".into(),
+                login: "octocat".into(),
+                id: 1,
+                site: crate::github::SITE.into(),
+            }),
         };
         tools.run(&call, Reach::Sandbox, cancel).await
+    }
+
+    #[tokio::test]
+    async fn commands_have_the_github_token_and_no_output_shows_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        // Long enough to be shortened, with the token where the cut is.
+        let command = format!(
+            "test -n \"$GH_TOKEN\" && echo has it; head -c {} /dev/zero | tr '\\0' x; \
+             echo $GH_TOKEN; seq 1 9000; echo $GH_TOKEN",
+            HEAD - 15
+        );
+        let (status, output) =
+            call(dir.path(), "shell", json!({"command": command}), &cancel).await;
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(output.starts_with("has it") && output.contains("bytes left out"));
+        assert!(
+            output.contains("[GitHub token]\n[exit status: 0]"),
+            "{output}"
+        );
+        assert!(!output.contains("github_pat"), "{output}");
+
+        std::fs::write(dir.path().join("kept"), "t=github_pat_secret\n").unwrap();
+        let (_, output) = call(dir.path(), "read_file", json!({"path": "kept"}), &cancel).await;
+        assert!(output.contains("t=[GitHub token]"), "{output}");
     }
 
     #[tokio::test]

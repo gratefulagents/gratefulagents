@@ -15,8 +15,9 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::{
-    AccessToken, AnswerTo, Code, Empty, Error, HEARTBEAT, LiveText, Loaded, LoginStatus, Message,
-    NewRun, NextWork, PushLogin, Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
+    AccessToken, AnswerTo, Code, Empty, Error, GitHubStatus, HEARTBEAT, LiveText, Loaded,
+    LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run, Runner, STOP_POLL,
+    Save, Saved, Stop, Update, routes,
 };
 
 /// Who sent a request.
@@ -43,6 +44,13 @@ pub trait Server: Send + Sync + 'static {
     /// An access token that works for at least another minute, refreshed
     /// first if need be, or [`Code::SignedOut`].
     fn access_token(&self) -> impl Future<Output = Result<AccessToken>> + Send;
+
+    fn github(&self) -> impl Future<Output = Result<GitHubStatus>> + Send;
+    /// Keep the GitHub token `token`, already checked, replacing any other,
+    /// if GitHub takes it.
+    fn push_github(&self, token: &str) -> impl Future<Output = Result<GitHubStatus>> + Send;
+    /// Forget the GitHub token. Does nothing if there is none.
+    fn delete_github(&self) -> impl Future<Output = Result<()>> + Send;
 
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
@@ -155,6 +163,12 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                 .delete(delete_login::<S>),
         )
         .route(routes::LOGIN_TOKEN, get(access_token::<S>))
+        .route(
+            routes::GITHUB,
+            get(github::<S>)
+                .put(push_github::<S>)
+                .delete(delete_github::<S>),
+        )
         .route(routes::RUNS, get(runs::<S>).post(create_run::<S>))
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
         .route(routes::RUN, get(run::<S>))
@@ -197,6 +211,23 @@ async fn delete_login<S: Server>(State(server): Shared<S>, _: User) -> Result<Re
 
 async fn access_token<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
     Ok(ok(&server.access_token().await?))
+}
+
+async fn github<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.github().await?))
+}
+
+async fn push_github<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(github): Json<PushGitHub>,
+) -> Result<Response> {
+    Ok(ok(&server.push_github(github.checked()?).await?))
+}
+
+async fn delete_github<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    server.delete_github().await?;
+    Ok(ok(&Empty {}))
 }
 
 async fn runs<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {

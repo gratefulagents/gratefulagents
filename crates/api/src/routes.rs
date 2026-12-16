@@ -9,6 +9,9 @@
 pub const LOGIN: &str = "/v1/login";
 /// GET: an [`crate::AccessToken`], for runs on the desktop.
 pub const LOGIN_TOKEN: &str = "/v1/login/token";
+/// GET: [`crate::GitHubStatus`]. PUT [`crate::PushGitHub`]: the same, once
+/// GitHub says whose token it is. DELETE: forget the token.
+pub const GITHUB: &str = "/v1/github";
 /// GET: the runs, newest activity first. POST [`crate::NewRun`]: the [`crate::Run`].
 pub const RUNS: &str = "/v1/runs";
 /// GET: the runs now, and again whenever one changes.

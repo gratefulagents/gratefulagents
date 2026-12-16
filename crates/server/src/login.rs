@@ -13,11 +13,9 @@
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context as _, anyhow};
 use api::{AccessToken, Code, Error, LoginStatus, PushLogin, Result};
-use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,7 +23,8 @@ use sqlx::{PgExecutor, PgPool};
 use tracing::{error, info, warn};
 
 use crate::runs::{begin, commit};
-use crate::{db, digest};
+use crate::seal::{Sealer, TokenKey};
+use crate::{cause, db, digest};
 
 /// Refresh once fewer seconds than this are left, so that a token handed
 /// out works for at least another minute, whatever the clocks say.
@@ -38,33 +37,11 @@ pub(crate) const REFRESH_TIME: Duration = Duration::from_secs(30);
 const TRY_AGAIN: Duration = Duration::from_secs(10);
 const REVOKE_TIME: Duration = Duration::from_secs(10);
 
-/// The key that seals the tokens in the database: 32 bytes.
-pub struct TokenKey([u8; 32]);
-
-impl TokenKey {
-    /// The key written in base64.
-    pub fn from_base64(text: &str) -> anyhow::Result<Self> {
-        let bytes = STANDARD
-            .decode(text.trim())
-            .context("the token key is not base64")?;
-        let key = bytes
-            .try_into()
-            .map_err(|_| anyhow!("the token key has to be 32 bytes"))?;
-        Ok(Self(key))
-    }
-}
-
-impl std::fmt::Debug for TokenKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("TokenKey(..)")
-    }
-}
-
 pub(crate) struct Login {
     http: reqwest::Client,
     refresh_url: String,
     revoke_url: String,
-    key: RandomizedNonceKey,
+    sealer: Sealer,
     /// One caller on this copy waits for the row's lock; the rest wait here.
     /// It holds the refresh token that last failed to refresh, by its digest,
     /// and when, so that those waiting do not each try it again at once.
@@ -117,8 +94,7 @@ impl Login {
             http,
             refresh_url: format!("{openai}/oauth/token"),
             revoke_url: format!("{openai}/oauth/revoke"),
-            key: RandomizedNonceKey::new(&AES_256_GCM, &key.0)
-                .map_err(|_| anyhow!("the token key does not fit AES-256-GCM"))?,
+            sealer: Sealer::new(key)?,
             refreshing: tokio::sync::Mutex::new(None),
         })
     }
@@ -274,8 +250,8 @@ impl Login {
              access_token = EXCLUDED.access_token, refresh_token = EXCLUDED.refresh_token, \
              expires_at = EXCLUDED.expires_at, account_id = EXCLUDED.account_id",
         )
-        .bind(self.seal(ACCESS, &tokens.access))
-        .bind(self.seal(REFRESH, &tokens.refresh))
+        .bind(self.sealer.seal(ACCESS, &tokens.access))
+        .bind(self.sealer.seal(REFRESH, &tokens.refresh))
         .bind(tokens.expires_at)
         .bind(&tokens.account_id)
         .execute(&mut **tx)
@@ -285,7 +261,10 @@ impl Login {
     }
 
     fn open_row(&self, (access, refresh, expires_at, account_id): Row) -> Result<Tokens> {
-        let opened = self.open(ACCESS, &access).zip(self.open(REFRESH, &refresh));
+        let opened = self
+            .sealer
+            .open(ACCESS, &access)
+            .zip(self.sealer.open(REFRESH, &refresh));
         let Some((access, refresh)) = opened else {
             error!(
                 "the ChatGPT sign-in cannot be opened: GRATEFUL_TOKEN_KEY is not the key it was sealed with"
@@ -300,28 +279,6 @@ impl Login {
             expires_at,
             account_id,
         })
-    }
-
-    /// `plain`, encrypted and signed: the nonce, then the ciphertext and tag.
-    /// `what` is signed with it, so one token cannot stand in for another.
-    fn seal(&self, what: &str, plain: &str) -> Vec<u8> {
-        let mut sealed = plain.as_bytes().to_vec();
-        let nonce = self
-            .key
-            .seal_in_place_append_tag(Aad::from(what), &mut sealed)
-            .expect("a token is small enough to seal");
-        [nonce.as_ref().as_slice(), &sealed].concat()
-    }
-
-    fn open(&self, what: &str, sealed: &[u8]) -> Option<String> {
-        let (nonce, sealed) = sealed.split_at_checked(NONCE_LEN)?;
-        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
-        let mut data = sealed.to_vec();
-        let plain = self
-            .key
-            .open_in_place(nonce, Aad::from(what), &mut data)
-            .ok()?;
-        String::from_utf8(plain.to_vec()).ok()
     }
 
     /// Spend `tokens`' refresh token on new tokens, as Codex does.
@@ -453,18 +410,6 @@ fn account_of(token: Option<&str>) -> Option<String> {
     Some(account.to_owned())
 }
 
-/// Why a request failed, without its URL's query, which a token might be in.
-fn cause(error: &reqwest::Error) -> String {
-    if error.is_timeout() {
-        return "it took too long".into();
-    }
-    let mut inner: &dyn std::error::Error = error;
-    while let Some(source) = inner.source() {
-        inner = source;
-    }
-    inner.to_string()
-}
-
 fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -474,37 +419,6 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn login(key: [u8; 32]) -> Login {
-        Login::new("http://127.0.0.1:9", &TokenKey(key)).unwrap()
-    }
-
-    #[test]
-    fn tokens_are_sealed_and_cannot_be_swapped_or_changed() {
-        let login = login([7; 32]);
-        let sealed = login.seal(REFRESH, "refresh-secret");
-        assert!(!sealed.windows(6).any(|part| part == b"secret"));
-        assert_eq!(
-            login.open(REFRESH, &sealed).as_deref(),
-            Some("refresh-secret")
-        );
-        // Each seal differs, by its nonce.
-        assert_ne!(login.seal(REFRESH, "refresh-secret"), sealed);
-        assert_eq!(login.open(ACCESS, &sealed), None);
-        let mut changed = sealed.clone();
-        *changed.last_mut().unwrap() ^= 1;
-        assert_eq!(login.open(REFRESH, &changed), None);
-        assert_eq!(login.open(REFRESH, &sealed[..5]), None);
-        assert_eq!(self::login([8; 32]).open(REFRESH, &sealed), None);
-    }
-
-    #[test]
-    fn a_key_is_32_bytes_of_base64() {
-        assert!(TokenKey::from_base64(&STANDARD.encode([1; 32])).is_ok());
-        assert!(TokenKey::from_base64(&STANDARD.encode([1; 16])).is_err());
-        assert!(TokenKey::from_base64("not base64!").is_err());
-        assert_eq!(format!("{:?}", TokenKey([1; 32])), "TokenKey(..)");
-    }
 
     #[test]
     fn oauth_errors_are_read_but_never_repeated() {

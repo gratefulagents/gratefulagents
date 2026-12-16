@@ -11,11 +11,14 @@
 //!   minutes.
 //! - **The ChatGPT sign-in** is refreshed here only, under its row's lock, and
 //!   kept sealed.
+//! - **The GitHub token** is kept sealed too, and lent to the runs' pods.
 
+mod github;
 mod launch;
 mod login;
 mod pods;
 mod runs;
+mod seal;
 mod watch;
 
 use std::collections::HashMap;
@@ -26,8 +29,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use api::{
-    AccessToken, AnswerTo, Caller, Code, Ended, Error, Launcher, LiveText, Loaded, LoginStatus,
-    NewRun, PushLogin, Result, Run, Runner, Save, Saved, Update,
+    AccessToken, AnswerTo, Caller, Code, Ended, Error, GitHubStatus, Launcher, LiveText, Loaded,
+    LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -42,13 +45,15 @@ use tokio_util::task::TaskTracker;
 use tracing::{error, warn};
 use uuid::Uuid;
 
-pub use login::TokenKey;
 #[cfg(feature = "testing")]
 pub use pods::{FakeReviews, fake_token};
 pub use pods::{Pods, Review, Reviewer, TokenReviews};
+pub use seal::TokenKey;
 
 /// OpenAI's sign-in service, which refreshes and revokes ChatGPT tokens.
 pub const OPENAI: &str = "https://auth.openai.com";
+/// GitHub's API, which says whose a token is.
+pub const GITHUB: &str = "https://api.github.com";
 
 /// How long a stopping copy waits for requests to finish.
 const DRAIN: Duration = Duration::from_secs(20);
@@ -62,10 +67,12 @@ pub struct Config {
     pub database_url: String,
     /// The token the desktop app sends.
     pub install_token: String,
-    /// Seals the ChatGPT tokens in the database.
+    /// Seals the ChatGPT and GitHub tokens in the database.
     pub token_key: TokenKey,
     /// Where ChatGPT tokens are refreshed and revoked: [`OPENAI`].
     pub openai: String,
+    /// Where GitHub tokens are checked: [`GITHUB`].
+    pub github: String,
     /// How long a runner waits for what the user does next, or zero for one
     /// that goes as soon as the run stops.
     pub idle: Duration,
@@ -85,6 +92,7 @@ struct Inner {
     install_token: [u8; 32],
     pods: Pods,
     login: login::Login,
+    github: github::Access,
     signals: broadcast::Sender<watch::Signal>,
     idle: Duration,
     keep_disks: Duration,
@@ -126,6 +134,7 @@ impl PgServer {
             install_token: digest(&config.install_token),
             pods,
             login: login::Login::new(&config.openai, &config.token_key)?,
+            github: github::Access::new(&config.github, &config.token_key)?,
             signals: broadcast::channel(4096).0,
             idle: config.idle,
             keep_disks: config.keep_disks,
@@ -268,6 +277,18 @@ impl api::Server for PgServer {
             .await
     }
 
+    async fn github(&self) -> Result<GitHubStatus> {
+        self.0.github.status(&self.0.pool).await
+    }
+
+    async fn push_github(&self, token: &str) -> Result<GitHubStatus> {
+        self.0.github.push(&self.0.pool, token).await
+    }
+
+    async fn delete_github(&self) -> Result<()> {
+        self.0.github.delete(&self.0.pool).await
+    }
+
     async fn create_run(&self, new: NewRun) -> Result<Run> {
         runs::create(self, new.checked()?).await
     }
@@ -303,7 +324,9 @@ impl api::Server for PgServer {
     }
 
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
-        runs::load(&self.0.pool, runner).await
+        let mut loaded = runs::load(&self.0.pool, runner).await?;
+        loaded.github = self.0.github.lend(&self.0.pool).await?;
+        Ok(loaded)
     }
 
     async fn save(&self, runner: &Runner, save: Save) -> Result<Saved> {
@@ -340,6 +363,18 @@ fn run_id(run: &str) -> Result<Uuid> {
 fn digest(text: &str) -> [u8; 32] {
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
     digest.as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// Why a request failed, without its URL's query, which a token might be in.
+fn cause(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        return "it took too long".into();
+    }
+    let mut inner: &dyn std::error::Error = error;
+    while let Some(source) = inner.source() {
+        inner = source;
+    }
+    inner.to_string()
 }
 
 /// What a database failure means for the caller. If the database is out of

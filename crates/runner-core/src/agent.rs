@@ -336,6 +336,9 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                  the user what you need.",
             );
         }
+        if let Some(github) = &self.tools.github {
+            text.push_str(&format!("\n\n{}", github.instructions()));
+        }
         if let Some(servers) = self.tools.mcp.instructions() {
             text.push_str(&format!("\n\n{servers}"));
         }
