@@ -263,8 +263,7 @@ impl McpPage {
                         Button::new(id("remove"))
                             .small()
                             .ghost()
-                            .icon(IconName::Delete)
-                            .tooltip("Remove")
+                            .label("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let result = this.service.remove_mcp_server(&removed);
                                 this.change(result, cx);
@@ -423,6 +422,7 @@ impl McpPage {
                                     div()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
+                                        .text_ellipsis()
                                         .line_clamp(2)
                                         .child(description),
                                 )

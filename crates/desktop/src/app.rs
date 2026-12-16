@@ -355,29 +355,35 @@ impl App {
             )
             .child(SidebarGroup::new("Runs").child(SidebarMenu::new().children(items)))
             .footer(
-                SidebarFooter::new()
-                    .child(
-                        Button::new("mcp")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Network)
-                            .label("MCP servers")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let (service, folder) = (this.service.clone(), this.folder.clone());
-                                this.mcp =
-                                    Some(cx.new(|cx| McpPage::new(service, folder, window, cx)));
-                                cx.notify();
-                            })),
-                    )
-                    .when(matches!(self.sign_in, SignIn::In), |this| {
-                        this.child(
-                            Button::new("sign-out")
+                SidebarFooter::new().child(
+                    v_flex()
+                        .items_start()
+                        .gap_1()
+                        .child(
+                            Button::new("mcp")
                                 .ghost()
                                 .small()
-                                .label("Sign out of ChatGPT")
-                                .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                                .icon(IconName::Network)
+                                .label("MCP servers")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let (service, folder) =
+                                        (this.service.clone(), this.folder.clone());
+                                    this.mcp = Some(
+                                        cx.new(|cx| McpPage::new(service, folder, window, cx)),
+                                    );
+                                    cx.notify();
+                                })),
                         )
-                    }),
+                        .when(matches!(self.sign_in, SignIn::In), |this| {
+                            this.child(
+                                Button::new("sign-out")
+                                    .ghost()
+                                    .small()
+                                    .label("Sign out of ChatGPT")
+                                    .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                            )
+                        }),
+                ),
             )
     }
 

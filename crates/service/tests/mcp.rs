@@ -920,7 +920,7 @@ async fn an_untrusted_project_server_starts_nothing() {
     assert!(
         body(first)
             .to_string()
-            .contains("- proj: it is this project's, and the user has not trusted it")
+            .contains("- proj: it is this project's, and has to be trusted")
     );
 
     let workspace = fixture.workspace.path();

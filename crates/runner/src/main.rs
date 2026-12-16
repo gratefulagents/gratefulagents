@@ -218,6 +218,14 @@ async fn mcp(service: &Service, command: Mcp) -> Result<()> {
                 "{name} is set up as:\n{}\n\nIt runs outside Grateful's sandbox, with your permissions.",
                 found.server.settings()
             );
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "not trusted: there is no terminal to ask at"
+            );
+            eprint!("Trust it? y = yes, anything else = no: ");
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            ensure!(matches!(line.trim(), "y" | "Y" | "yes"), "not trusted");
             service.trust_mcp_server(&here, &name, Some(&found.server))?;
             println!("Trusted. If the project changes it, it has to be trusted again.");
         }

@@ -211,7 +211,8 @@ impl Service {
     }
 }
 
-const UNTRUSTED: &str = "it is this project's, and the user has not trusted it as it is now, in Grateful's MCP settings";
+const UNTRUSTED: &str =
+    "it is this project's, and has to be trusted as it is now, under MCP servers in Grateful";
 
 fn key(workspace: &Path) -> String {
     workspace.display().to_string()
