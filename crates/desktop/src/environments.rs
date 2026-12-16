@@ -112,6 +112,8 @@ impl Environments {
     /// has it. If it fails, what was typed stays, with why.
     fn save(&mut self, push: PushEnvironment, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.cloud.client() else {
+            self.wrong = Some("No server is set up.".into());
+            cx.notify();
             return;
         };
         self.saving = true;

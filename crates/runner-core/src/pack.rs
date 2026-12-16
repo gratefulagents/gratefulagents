@@ -236,13 +236,15 @@ pub async fn pack(
 
 /// Refuse to move commits after `base` that add or change a file that may
 /// hold secrets, which would leave with them: the user is to say so first.
+/// Of a merge only what neither side had counts, as the rest is in commits
+/// of its own, here or on GitHub.
 async fn unpushed_secrets(git: Git<'_>, base: &str) -> Result<(), String> {
     let commits = text(git().args(["rev-list", &format!("{base}..HEAD")])).await?;
     for commit in commits.lines().filter(|commit| !commit.is_empty()) {
         let paths = text(git().args([
             "diff-tree",
             "-r",
-            "-m",
+            "-c",
             "--no-commit-id",
             "--name-only",
             "--no-renames",
@@ -539,6 +541,33 @@ mod tests {
             "{refused}"
         );
         assert!(refused.contains("push the commit yourself"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_merge_moves_unless_it_adds_a_secret_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        committed(&here).await;
+        let mine = git_in(&here);
+        run(&mine, &["switch", "-qc", "work"]).await;
+        std::fs::write(here.join("work.txt"), "work\n").unwrap();
+        run(&mine, &["add", "."]).await;
+        run(&mine, &["commit", "-qm", "work"]).await;
+        // A key for tests that is on the other side's branch already.
+        run(&mine, &["switch", "-q", "main"]).await;
+        std::fs::write(here.join("fixture.pem"), "for tests\n").unwrap();
+        run(&mine, &["add", "."]).await;
+        run(&mine, &["commit", "-qm", "fixture"]).await;
+        let base = run(&mine, &["rev-parse", "HEAD"]).await;
+        run(&mine, &["switch", "-q", "work"]).await;
+        run(&mine, &["merge", "-q", "--no-edit", "main"]).await;
+        pack(&mine, &here, &base, "main", &base).await.unwrap();
+
+        std::fs::write(here.join("extra.key"), "secret-6c1d\n").unwrap();
+        run(&mine, &["add", "."]).await;
+        run(&mine, &["commit", "-q", "--amend", "--no-edit"]).await;
+        let refused = pack(&mine, &here, &base, "main", &base).await.unwrap_err();
+        assert!(refused.contains("extra.key"), "{refused}");
     }
 
     #[tokio::test]

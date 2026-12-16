@@ -75,7 +75,8 @@ pub async fn set_up(
 }
 
 /// The last [`KEPT`] bytes of the file at `log`, as text even where they are
-/// not.
+/// not. A line cut at the start is left out: it may be the rest of a secret,
+/// which would no longer be known as one.
 fn end_of(log: &Path) -> String {
     use std::io::{Read as _, Seek as _, SeekFrom};
     let Ok(mut file) = std::fs::File::open(log) else {
@@ -85,7 +86,12 @@ fn end_of(log: &Path) -> String {
     let _ = file.seek(SeekFrom::Start(size.saturating_sub(KEPT)));
     let mut bytes = Vec::new();
     let _ = file.take(KEPT).read_to_end(&mut bytes);
-    String::from_utf8_lossy(&bytes).into_owned()
+    let whole = match size > KEPT {
+        true => bytes.iter().position(|byte| *byte == b'\n'),
+        false => None,
+    };
+    let from = whole.map_or(0, |end| end + 1);
+    String::from_utf8_lossy(&bytes[from..]).into_owned()
 }
 
 #[cfg(test)]
@@ -121,16 +127,18 @@ mod tests {
     #[tokio::test]
     async fn only_the_end_of_a_long_output_is_kept() {
         let dir = tempfile::tempdir().unwrap();
+        // The cut falls inside the secret on the first line.
         let script = format!(
-            "head -c {} /dev/zero | tr '\\0' x; echo; echo the end",
-            KEPT + 4096
+            "printf %s $TOKEN; head -c {} /dev/zero | tr '\\0' x; echo; echo the end",
+            KEPT - 4 - "\nthe end\n".len() as u64
         );
-        set_up(&environment(&script), dir.path(), dir.path(), &[], &[])
+        let hidden = [("TOKEN".to_owned(), "token-6c1d0e83".to_owned())];
+        set_up(&environment(&script), dir.path(), dir.path(), &[], &hidden)
             .await
             .unwrap();
         let log = std::fs::read_to_string(dir.path().join("outputs/setup.log")).unwrap();
         assert!(
-            log.len() as u64 <= KEPT && log.ends_with("the end\n"),
+            log.ends_with("the end\n") && !log.contains("0e83"),
             "{}",
             log.len()
         );
