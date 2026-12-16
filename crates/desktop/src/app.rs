@@ -33,6 +33,7 @@ use crate::github::Repos;
 use crate::images::{Attached, Given};
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
+use crate::notify::Notices;
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
 use crate::review::Review;
@@ -155,6 +156,8 @@ pub struct App {
     /// What is known of the ChatGPT plan.
     pub(crate) plans: Plans,
     pub(crate) sign_in: SignIn,
+    /// What the user is told of runs while away.
+    pub(crate) notices: Notices,
     pub(crate) error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
     warned: Option<String>,
@@ -241,6 +244,18 @@ impl App {
         };
         let sign_in = if signed_in { SignIn::In } else { SignIn::Out };
         let home = service::default_home().unwrap_or_default();
+        let notices = Notices::new(&home);
+        // A notification opens its run.
+        let (app, handle) = (cx.entity().downgrade(), window.window_handle());
+        cx.on_system_notification_response(move |response, cx| {
+            let open = |_: AnyView, window: &mut Window, cx: &mut gpui_kit::App| {
+                let opened = |this: &mut Self, cx: &mut Context<Self>| {
+                    this.open_notified(&response.tag, window, cx);
+                };
+                app.update(cx, opened).ok();
+            };
+            handle.update(cx, open).ok();
+        });
         let repos = cx.new(|_| Repos::new(runs.cloud().clone()));
         let repository = cx.new(|cx| {
             let cloud = runs.cloud().clone();
@@ -257,6 +272,7 @@ impl App {
                 if window.is_window_active() {
                     this.review_changed(true, cx);
                 }
+                this.looked(window, cx);
             }),
             cx.subscribe_in(
                 &repository,
@@ -302,6 +318,7 @@ impl App {
             mentions: Mentions::default(),
             plans: Plans::default(),
             sign_in,
+            notices,
             error: None,
             warned: None,
             _subscriptions: subscriptions,
@@ -347,6 +364,7 @@ impl App {
         let was_there = self.shown_run(cx).is_some();
         let was_working = self.shown_run(cx).filter(|run| at_work(run));
         let was_working = was_working.map(|run| run.id.clone());
+        self.notice(&list, window, cx);
         self.list = list;
         // A turn that ended used some of the plan, or found it used up.
         let ended = self.shown_run(cx).filter(|run| !at_work(run));
@@ -487,6 +505,7 @@ impl App {
         self.note = None;
         self.looking = false;
         self._note = Task::ready(());
+        self.looked(window, cx);
         let placeholder = if self.shown.is_some() {
             "Send a message"
         } else {

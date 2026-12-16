@@ -202,6 +202,11 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
     let requests = fixture.http.requests();
     let (parent, child, after) = (&requests[0], &requests[1], &requests[3]);
     assert!(tools(parent).contains(&"subagent".into()));
+    assert!(tools(parent).contains(&"update_plan".into()));
+    assert!(
+        !tools(child).contains(&"update_plan".into()),
+        "the plan is the run's"
+    );
     assert!(
         !tools(child).contains(&"subagent".into()),
         "none of its own"

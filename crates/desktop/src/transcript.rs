@@ -17,6 +17,7 @@ use runner_core::chatgpt::is_web;
 use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
+use runner_core::plan;
 use service::Update;
 
 use crate::images::{self, Small};
@@ -61,6 +62,13 @@ pub struct Transcript {
     undone: Vec<Vec<Row>>,
     /// Whether the run's agent is at work, when nothing can be undone.
     pub working: bool,
+    /// The agent's plan, as it last set it.
+    plan: Option<Vec<plan::Step>>,
+    /// Whether all of the plan is shown, rather than the step at hand.
+    plan_open: bool,
+    /// The run's events so far, without what only shows them, for what
+    /// undoing leaves.
+    events: Kept,
     _updates: Task<()>,
 }
 
@@ -77,6 +85,44 @@ enum Row {
     Ended(Outcome),
     /// The turns from here on were undone.
     Undone,
+}
+
+/// A run's events as far as undoing them needs, each in its place: without
+/// the text and output that only show them, which the rows have.
+#[derive(Default)]
+struct Kept(Vec<Event>);
+
+impl Kept {
+    /// Note `event`, and say what the plan is now if undoing or redoing
+    /// changed it: that of the events left, if they have one.
+    fn saved(&mut self, event: &Event) -> Option<Option<Vec<plan::Step>>> {
+        self.0.push(match event {
+            Event::Assistant { calls, .. } => Event::Assistant {
+                text: String::new(),
+                calls: calls
+                    .iter()
+                    .filter(|call| plan::of(call).is_some())
+                    .cloned()
+                    .collect(),
+                usage: Usage::default(),
+                compacted: false,
+                native: serde_json::Value::Null,
+            },
+            Event::User { .. } => Event::user(""),
+            Event::Undone { from, .. } => Event::Undone {
+                from: *from,
+                files: Vec::new(),
+                tree: None,
+            },
+            Event::Redone => Event::Redone,
+            // In its place, which is all that counts of it.
+            _ => Event::Finished {
+                outcome: Outcome::Done,
+            },
+        });
+        matches!(event, Event::Undone { .. } | Event::Redone)
+            .then(|| plan::current(&event::kept(&self.0)))
+    }
 }
 
 /// The user wants to undo their last message, numbered as the run's events
@@ -132,6 +178,9 @@ impl Transcript {
             at_question: false,
             undone: Vec::new(),
             working: false,
+            plan: None,
+            plan_open: false,
+            events: Kept::default(),
             _updates: task,
         }
     }
@@ -159,7 +208,11 @@ impl Transcript {
             Update::Live(Live::Restart) => self.drop_live(cx),
             Update::Saved { seq, event } => {
                 self.after = seq;
+                let planned = self.events.saved(&event);
                 self.saved(seq, event, cx);
+                if let Some(plan) = planned {
+                    self.plan = plan;
+                }
                 self.refold(cx);
             }
         }
@@ -224,6 +277,9 @@ impl Transcript {
                 }
                 if compacted {
                     self.push(Row::Compacted, cx);
+                }
+                if let Some(plan) = calls.iter().rev().find_map(plan::of) {
+                    self.plan = Some(plan);
                 }
                 for call in calls {
                     let mut tool = Tool::new(call);
@@ -724,6 +780,89 @@ impl Transcript {
         column().children(summary).child(row).into_any_element()
     }
 
+    /// The agent's plan while some of it is left: the step at hand, opening to
+    /// show every step.
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let steps = self.plan.as_ref()?;
+        let done = steps
+            .iter()
+            .filter(|step| step.status == plan::Status::Completed);
+        let done = done.count();
+        if done == steps.len() {
+            return None;
+        }
+        let theme = cx.theme();
+        let open = self.plan_open;
+        let now = steps
+            .iter()
+            .find(|step| step.status == plan::Status::InProgress)
+            .filter(|_| !open);
+        let counted = format!("Plan, {done} of {} done", steps.len());
+        let chevron = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        let head = h_flex()
+            .id("plan")
+            .role(Role::Button)
+            .aria_label(counted.clone())
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(24.))
+            .mx(px(-7.))
+            .px(px(6.))
+            .gap_2()
+            .rounded(theme.radius)
+            .text_size(theme::SMALL)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.list_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.plan_open = !this.plan_open;
+                cx.notify();
+            }))
+            .child(theme::icon(Extra::ListTodo, cx))
+            .child(div().flex_none().child(counted))
+            .children(now.map(|step| {
+                let step = runner_core::tools::visible(&step.step);
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.foreground)
+                    .child(step)
+            }))
+            .child(div().flex_1())
+            .child(theme::icon(chevron, cx));
+        let mark = |status| match status {
+            plan::Status::Completed => theme::icon(IconName::CircleCheck, cx),
+            plan::Status::InProgress => Icon::new(Extra::CircleDot)
+                .xsmall()
+                .text_color(theme.foreground),
+            plan::Status::Pending => theme::icon(Extra::Circle, cx),
+        };
+        let steps = open.then(|| {
+            v_flex()
+                .pl(px(1.))
+                .pb_1()
+                .children(steps.iter().map(|step| {
+                    let text = runner_core::tools::visible(&step.step);
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .py(px(2.))
+                        .text_size(theme::SMALL)
+                        .line_height(px(17.))
+                        .text_color(match step.status {
+                            plan::Status::InProgress => theme.foreground,
+                            _ => theme.muted_foreground,
+                        })
+                        .child(div().flex_none().mt(px(2.)).child(mark(step.status)))
+                        .child(div().min_w_0().child(text))
+                }))
+        });
+        Some(v_flex().child(head).children(steps).into_any_element())
+    }
+
     /// One line for the calls in `fold`, which opens to show them.
     fn render_fold(&self, fold: &Range<usize>, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let tools = self.rows[fold.clone()].iter().filter_map(|row| match row {
@@ -1179,9 +1318,11 @@ impl Render for Transcript {
             true => scroller.jump_button(false),
             false => scroller.with_bottom_fade(cx.theme().background),
         };
+        let plan = self.render_plan(cx);
         v_flex()
             .size_full()
             .child(div().flex_1().min_h_0().child(scroller))
+            .children(plan.map(|plan| column().pt_1().child(plan)))
             .when(!missing.is_empty() || !self.waiting.is_empty(), |this| {
                 let warning = cx.theme().warning;
                 let muted = cx.theme().muted_foreground;
@@ -1210,7 +1351,54 @@ impl Render for Transcript {
 
 #[cfg(test)]
 mod tests {
-    use super::{folds, heading, latest_words};
+    use runner_core::event::{Call, Event, Outcome};
+    use runner_core::plan;
+    use serde_json::json;
+
+    use super::{Kept, folds, heading, latest_words};
+
+    #[test]
+    fn the_plan_shown_is_that_of_what_undoing_leaves() {
+        let planned = |step: &str| Event::Assistant {
+            text: "On it.".into(),
+            calls: vec![Call {
+                id: "p".into(),
+                name: plan::TOOL.into(),
+                arguments: json!({"plan": [{"step": step, "status": "in_progress"}]}),
+            }],
+            usage: Default::default(),
+            compacted: false,
+            native: serde_json::Value::Null,
+        };
+        let finished = || Event::Finished {
+            outcome: Outcome::Done,
+        };
+        let undone = |from| Event::Undone {
+            from,
+            files: Vec::new(),
+            tree: None,
+        };
+        let step = |plan: Option<Option<Vec<plan::Step>>>| {
+            plan.map(|plan| plan.map(|plan| plan[0].step.clone()))
+        };
+        let mut kept = Kept::default();
+        for event in [
+            Event::user("one"),
+            planned("first"),
+            finished(),
+            Event::user("two"),
+            planned("second"),
+            finished(),
+        ] {
+            assert_eq!(kept.saved(&event), None, "only undoing changes it here");
+        }
+        assert_eq!(step(kept.saved(&undone(4))), Some(Some("first".into())));
+        assert_eq!(
+            step(kept.saved(&Event::Redone)),
+            Some(Some("second".into()))
+        );
+        assert_eq!(step(kept.saved(&undone(1))), Some(None));
+    }
 
     #[test]
     fn thinking_is_told_by_its_latest_title_and_words() {

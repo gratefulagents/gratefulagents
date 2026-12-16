@@ -13,6 +13,7 @@ mod images;
 mod keychain;
 mod manage;
 mod mention;
+mod notify;
 mod patch;
 mod picker;
 mod plugins;
@@ -50,8 +51,11 @@ gpui_kit::assets::icon_assets!(
     Icons,
     [
         Ban,
+        BellOff,
         BookOpen,
         Bot,
+        Circle,
+        CircleDot,
         CircleGauge,
         CircleStop,
         Clock,
@@ -67,6 +71,7 @@ gpui_kit::assets::icon_assets!(
         Image,
         ImageOff,
         ImagePlus,
+        ListTodo,
         Laptop,
         Lock,
         MessageSquareText,
