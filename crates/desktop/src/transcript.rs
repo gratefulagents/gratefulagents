@@ -14,10 +14,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::event::{Answer, Answerer, Call, Event, Live, Outcome, ToolStatus};
+use runner_core::mcp::Status;
 use service::{Service, Update};
 
 pub struct Transcript {
     pub run: String,
+    service: Service,
     rows: Vec<Row>,
     /// Whether the last row is a reply still being written.
     live: bool,
@@ -71,6 +73,7 @@ impl Transcript {
         });
         Self {
             run,
+            service: service.clone(),
             rows: Vec::new(),
             live: false,
             waiting: Vec::new(),
@@ -408,6 +411,10 @@ impl Transcript {
                     .child(div().flex_1().min_w_0().child(said))
             }))
             .children(question.map(|question| {
+                let always = match runner_core::mcp::is_tool(&call.name) {
+                    true => "Always allow this tool in this run",
+                    false => "Always allow in this run",
+                };
                 let answer = |name: &str, label: &'static str, answer: Answer| {
                     let call_id = call.id.clone();
                     Button::new(SharedString::from(format!("{name}-{call_id}")))
@@ -441,7 +448,7 @@ impl Transcript {
                         h_flex()
                             .gap_2()
                             .child(answer("allow", "Allow", Answer::Once).primary())
-                            .child(answer("always", "Always allow in this run", Answer::Always))
+                            .child(answer("always", always, Answer::Always))
                             .child(answer("refuse", "Don’t allow", Answer::No)),
                     )
             }))
@@ -494,6 +501,17 @@ fn describe(call: &Call) -> (SharedString, SharedString, Option<SharedString>) {
                 Some(patch.to_owned().into()),
             )
         }
+        "find_tools" => (
+            "Find tools".into(),
+            argument("query").to_owned().into(),
+            None,
+        ),
+        // A server's tool: mcp__<server>__<tool>.
+        other if let Some((server, tool)) = runner_core::mcp::parts(other) => (
+            "Use".into(),
+            format!("{server} · {tool}").into(),
+            Some(format!("{:#}", call.arguments).into()),
+        ),
         other => (
             other.to_owned().into(),
             "".into(),
@@ -505,6 +523,24 @@ fn describe(call: &Call) -> (SharedString, SharedString, Option<SharedString>) {
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        // MCP servers that are not there while the run works or asks.
+        let missing: Vec<String> = self
+            .service
+            .run_mcp_status(&self.run)
+            .into_iter()
+            .filter_map(|(name, status)| {
+                let name = runner_core::tools::visible(&name);
+                match status {
+                    Status::Ready(_) | Status::Starting => None,
+                    Status::SignIn => Some(format!(
+                        "To use the MCP server {name}, sign in to it under MCP servers."
+                    )),
+                    Status::Failed(why) => {
+                        Some(format!("The MCP server {name} is not available: {why}"))
+                    }
+                }
+            })
+            .collect();
         v_flex()
             .size_full()
             .child(
@@ -518,6 +554,20 @@ impl Render for Transcript {
                     .with_bottom_fade(cx.theme().background),
                 ),
             )
+            .when(!missing.is_empty(), |this| {
+                this.child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(780.))
+                        .mx_auto()
+                        .px_6()
+                        .pt_2()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(cx.theme().warning)
+                        .children(missing.into_iter().map(|text| div().child(text))),
+                )
+            })
             .when(!self.waiting.is_empty(), |this| {
                 this.child(
                     v_flex()

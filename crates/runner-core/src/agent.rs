@@ -175,7 +175,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         mode: Mode,
         cancel: &CancellationToken,
     ) -> Result<Allowed> {
-        let mut permission = event::permission(events, call, &question.scope);
+        let mut permission = event::permission(events, call, question.always());
         if permission == Permission::Unasked
             && mode == Mode::Auto
             && !review::refused_too_often(events)
@@ -213,7 +213,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                 }
                 (Mode::Auto, Ok(Some(answered))) => {
                     self.save(events, vec![answered]).await?;
-                    permission = event::permission(events, call, &question.scope);
+                    permission = event::permission(events, call, question.always());
                 }
                 // The user decides instead.
                 (Mode::Ask, _) | (Mode::Auto, Err(_)) => {}
@@ -251,10 +251,15 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         let mut history = event::messages(events);
         let last = history.pop().expect("a step that asks follows a message");
         let mode = self.store.mode().await?;
+        // Servers still starting have until their time limit.
+        tokio::select! {
+            () = cancel.cancelled() => {}
+            () = self.tools.mcp.ready() => {}
+        }
         let request = CompletionRequest::new(last)
             .messages(history)
             .preamble(self.instructions(mode).await)
-            .tools(self.tools.definitions());
+            .tools(self.tools.definitions(events));
         let reply = self
             .model
             .ask(request, cancel, |live| self.store.live(live))
@@ -312,6 +317,9 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             });
         }
         text.push_str(mode.instructions());
+        if let Some(servers) = self.tools.mcp.instructions() {
+            text.push_str(&format!("\n\n{servers}"));
+        }
         let path = self.tools.workspace.join("AGENTS.md");
         if let Ok(project) = tokio::fs::read_to_string(&path).await {
             text.push_str(&format!(

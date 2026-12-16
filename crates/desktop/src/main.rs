@@ -1,6 +1,7 @@
 //! The desktop app. The service and its agents run in this same process.
 
 mod app;
+mod mcp;
 mod mode;
 mod transcript;
 

@@ -1,0 +1,212 @@
+//! The MCP servers the user added, and the project ones they trust.
+//!
+//! The user's own servers are in `mcp.json` in Grateful's home. A project
+//! can list servers in `.grateful/mcp.json`, but starting one runs a command
+//! the project chose, so one starts only once the user trusts it exactly as
+//! it is written: a changed command has to be trusted again.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use runner_core::mcp::{self, Config, Server, Servers, Status};
+
+use crate::{Service, lock};
+
+/// A server as the user sees it in their settings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct McpServer {
+    pub name: String,
+    pub server: Server,
+    /// From the project's file rather than the user's own.
+    pub project: bool,
+    /// Whether it may start. The user's own may; a project's, once they
+    /// trust it as it is now.
+    pub trusted: bool,
+    /// A project's server with the name of one of the user's own, which
+    /// starts instead.
+    pub shadowed: bool,
+    pub signed_in: bool,
+}
+
+/// For each project folder, its servers as they were when the user trusted
+/// them.
+type Trusted = BTreeMap<String, BTreeMap<String, Server>>;
+
+/// Where a project lists its servers.
+pub fn project_file(workspace: &Path) -> PathBuf {
+    workspace.join(".grateful").join("mcp.json")
+}
+
+impl Service {
+    /// Where the user's own servers are listed.
+    pub fn mcp_file(&self) -> PathBuf {
+        self.0.home.join("mcp.json")
+    }
+
+    fn trust_file(&self) -> PathBuf {
+        self.0.home.join("mcp-trust.json")
+    }
+
+    fn trusted(&self) -> Result<Trusted> {
+        let file = self.trust_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("could not read {}", file.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Trusted::new()),
+            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+        }
+    }
+
+    /// The user's servers, and those of the project in `workspace`.
+    pub fn mcp_servers(&self, workspace: Option<&Path>) -> Result<Vec<McpServer>> {
+        let home = &self.0.home;
+        let own = Config::load(&self.mcp_file())?;
+        let mut servers: Vec<McpServer> = own
+            .servers
+            .iter()
+            .map(|(name, server)| McpServer {
+                name: name.clone(),
+                server: server.clone(),
+                project: false,
+                trusted: true,
+                shadowed: false,
+                signed_in: mcp::signed_in(server, home),
+            })
+            .collect();
+        if let Some(workspace) = workspace {
+            let trusted = self.trusted()?.remove(&key(workspace)).unwrap_or_default();
+            for (name, server) in Config::load(&project_file(workspace))?.servers {
+                servers.push(McpServer {
+                    trusted: trusted.get(&name) == Some(&server),
+                    shadowed: own.servers.contains_key(&name),
+                    project: true,
+                    signed_in: mcp::signed_in(&server, home),
+                    name,
+                    server,
+                });
+            }
+        }
+        Ok(servers)
+    }
+
+    pub fn add_mcp_server(&self, name: &str, server: Server) -> Result<()> {
+        mcp::check_name(name)?;
+        let mut config = Config::load(&self.mcp_file())?;
+        ensure!(
+            !config.servers.contains_key(name),
+            "there is already a server named {name}"
+        );
+        config.servers.insert(name.to_owned(), server);
+        config.save(&self.mcp_file())
+    }
+
+    /// Remove one of the user's servers, and forget their sign-in to it.
+    pub fn remove_mcp_server(&self, name: &str) -> Result<()> {
+        let mut config = Config::load(&self.mcp_file())?;
+        let server = config
+            .servers
+            .remove(name)
+            .with_context(|| format!("there is no server named {name}"))?;
+        config.save(&self.mcp_file())?;
+        mcp::sign_out(&server, &self.0.home)
+    }
+
+    /// Switch one of the user's servers on or off.
+    pub fn switch_mcp_server(&self, name: &str, on: bool) -> Result<()> {
+        let mut config = Config::load(&self.mcp_file())?;
+        let server = config
+            .servers
+            .get_mut(name)
+            .with_context(|| format!("there is no server named {name}"))?;
+        server.disabled = !on;
+        config.save(&self.mcp_file())
+    }
+
+    /// Trust the server `name` of the project in `workspace` as `server` has
+    /// it, which is what the user was shown, or stop trusting it.
+    pub fn trust_mcp_server(
+        &self,
+        workspace: &Path,
+        name: &str,
+        server: Option<&Server>,
+    ) -> Result<()> {
+        let mut trusted = self.trusted()?;
+        let project = trusted.entry(key(workspace)).or_default();
+        match server {
+            Some(server) => project.insert(name.to_owned(), server.clone()),
+            None => project.remove(name),
+        };
+        trusted.retain(|_, servers| !servers.is_empty());
+        mcp::write_private(&self.trust_file(), &serde_json::to_string_pretty(&trusted)?)
+    }
+
+    /// Sign in to the web server `server`. `open` is given the page to sign
+    /// in on. Dropping the future gives up.
+    pub async fn sign_in_mcp_server(
+        &self,
+        server: &Server,
+        open: impl FnOnce(String),
+    ) -> Result<()> {
+        mcp::sign_in(server, &self.0.home, open).await
+    }
+
+    /// Start the servers that may start for work in `workspace`, to see how
+    /// they are. Dropping them stops them, as does shutting down.
+    pub fn check_mcp_servers(&self, workspace: Option<&Path>) -> Arc<Servers> {
+        let dir = workspace
+            .map(Path::to_owned)
+            .or_else(std::env::home_dir)
+            .unwrap_or_else(|| self.0.home.clone());
+        let servers = Arc::new(Servers::start(self.usable(workspace), &dir, &self.0.home));
+        let mut checks = lock(&self.0.checks);
+        checks.retain(|check| check.strong_count() > 0);
+        checks.push(Arc::downgrade(&servers));
+        servers
+    }
+
+    /// How each server of `run` is, while it works or asks.
+    pub fn run_mcp_status(&self, run: &str) -> Vec<(String, Status)> {
+        let servers = lock(&self.0.servers).get(run).cloned();
+        servers.map(|servers| servers.status()).unwrap_or_default()
+    }
+
+    /// The servers of the run `id`, started if they are not running yet.
+    pub(crate) fn run_servers(&self, id: &str, workspace: &Path) -> Arc<Servers> {
+        let mut all = lock(&self.0.servers);
+        let servers = all.entry(id.to_owned()).or_insert_with(|| {
+            let usable = self.usable(Some(workspace));
+            Arc::new(Servers::start(usable, workspace, &self.0.home))
+        });
+        servers.clone()
+    }
+
+    /// The servers that may start for work in `workspace`, with why a
+    /// project's server may not, and a broken settings file in place of its
+    /// servers.
+    fn usable(&self, workspace: Option<&Path>) -> Vec<(String, Result<Server, String>)> {
+        let (servers, broken) = match self.mcp_servers(workspace) {
+            Ok(servers) => (servers, None),
+            Err(error) => (
+                self.mcp_servers(None).unwrap_or_default(),
+                Some(format!("{error:#}")),
+            ),
+        };
+        servers
+            .into_iter()
+            .filter(|server| !server.shadowed && !server.server.disabled)
+            .map(|server| match server.trusted {
+                true => (server.name, Ok(server.server)),
+                false => (server.name, Err(UNTRUSTED.to_owned())),
+            })
+            .chain(broken.map(|why| ("settings".to_owned(), Err(why))))
+            .collect()
+    }
+}
+
+const UNTRUSTED: &str = "it is this project's, and the user has not trusted it as it is now, in Grateful's MCP settings";
+
+fn key(workspace: &Path) -> String {
+    workspace.display().to_string()
+}

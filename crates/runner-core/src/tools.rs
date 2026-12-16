@@ -1,7 +1,9 @@
-//! What the agent can do: run a command, read a file, edit files.
+//! What the agent can do: run a command, read a file, edit files, and use
+//! the tools of MCP servers.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -14,7 +16,8 @@ use serde_json::json;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
-use crate::event::{Call, ToolStatus};
+use crate::event::{Call, Event, ToolStatus};
+use crate::mcp::{self, Servers};
 use crate::patch;
 use crate::sandbox::{self, Sandbox};
 
@@ -34,6 +37,8 @@ pub struct Tools {
     pub outputs: PathBuf,
     /// What they may do without asking. None in a pod, which is limit enough.
     pub sandbox: Option<Sandbox>,
+    /// The run's MCP servers.
+    pub mcp: Arc<Servers>,
 }
 
 /// How far a call may reach.
@@ -48,23 +53,40 @@ pub enum Reach {
     Full,
 }
 
-/// The tools that run in plan mode. Any other could change something.
-const READ_ONLY_TOOLS: [&str; 2] = ["shell", "read_file"];
+/// The tools that run in plan mode. Any other could change something, and
+/// that includes every tool of an MCP server, whatever the server says of it.
+const READ_ONLY_TOOLS: [&str; 3] = ["shell", "read_file", mcp::FIND_TOOLS];
 
 /// Permission a call needs from the user first.
 pub struct Question {
     /// Exactly what they would allow.
     pub scope: String,
     pub reason: String,
+    /// Whether allowing it always covers every call of the tool, whatever
+    /// its scope, rather than the same scope again.
+    pub whole_tool: bool,
+}
+
+impl Question {
+    /// What the user must have always allowed before for that to cover this
+    /// call: the same scope, or for a tool whose every call asks, anything.
+    pub fn always(&self) -> Option<&str> {
+        (!self.whole_tool).then_some(self.scope.as_str())
+    }
 }
 
 impl Tools {
     /// What to ask the user before running `call`, if anything.
     pub fn question(&self, call: &Call) -> Option<Question> {
-        let Question { scope, reason } = self.limits(call)?;
+        let Question {
+            scope,
+            reason,
+            whole_tool,
+        } = self.limits(call)?;
         Some(Question {
             scope: visible(&scope),
             reason: visible(&reason),
+            whole_tool,
         })
     }
 
@@ -83,6 +105,7 @@ impl Tools {
                         .justification
                         .filter(|reason| !reason.trim().is_empty())
                         .unwrap_or_else(|| "Run this command with your full permissions?".into()),
+                    whole_tool: false,
                 })
             }
             "apply_patch" => {
@@ -91,8 +114,11 @@ impl Tools {
                 (!outside.is_empty()).then(|| Question {
                     scope: outside.join("\n"),
                     reason: "Change files that need your permission?".into(),
+                    whole_tool: false,
                 })
             }
+            // Whatever it says about itself, a server's tool may change anything.
+            name if mcp::is_tool(name) => Some(self.mcp.question(call)),
             _ => None,
         }
     }
@@ -131,12 +157,16 @@ impl Tools {
             "shell" => self.shell(call, sandbox, read_only, cancel).await,
             "read_file" => self.read_file(call).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
-            other => Err(anyhow::anyhow!("there is no tool named {other:?}")),
+            other => match self.mcp.call(call, &self.outputs, cancel).await {
+                Some(result) => Ok(result),
+                None => Err(anyhow::anyhow!("there is no tool named {other:?}")),
+            },
         };
         result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")))
     }
 
-    pub fn definitions(&self) -> Vec<ToolDefinition> {
+    /// The tools to offer the model after `events`.
+    pub fn definitions(&self, events: &[Event]) -> Vec<ToolDefinition> {
         let tool = |name: &str, description: &str, parameters| {
             let name = name.try_into().expect("our tool names are valid");
             ToolDefinition::new(name, description, parameters)
@@ -164,7 +194,7 @@ impl Tools {
                 "description": format!("With {ESCALATED}: a short question asking the user to allow this, saying what it is for."),
             });
         }
-        vec![
+        let mut tools = vec![
             tool(
                 "shell",
                 "Run a command with the user's shell in the workspace and return its output and exit \
@@ -198,17 +228,21 @@ impl Tools {
                     "required": ["patch"],
                 }),
             ),
-        ]
+        ];
+        tools.extend(self.mcp.definitions(events));
+        tools
     }
 }
 
 /// `text` with every character that could hide or reorder part of it written
-/// out, so that what the user reads is what they allow.
-fn visible(text: &str) -> String {
+/// out, so that what the user reads is what they allow, and what the model
+/// reads is what the user could.
+pub fn visible(text: &str) -> String {
     let mut shown = String::new();
     for c in text.chars() {
         let hides = matches!(c,
-            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            | '\u{e0000}'..='\u{e007f}');
         if hides || (c.is_control() && !"\n\t".contains(c)) {
             shown.extend(c.escape_unicode());
         } else {
@@ -263,12 +297,7 @@ impl Tools {
         // The command writes straight to a file. That keeps all of its output, and
         // a process it leaves behind cannot hold us up by keeping a pipe open.
         tokio::fs::create_dir_all(outputs).await?;
-        let name: String = call
-            .id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
-            .collect();
-        let path = outputs.join(format!("{name}.log"));
+        let path = output_file(outputs, call, "log");
         let file = std::fs::File::create(&path)?;
 
         let mut shell = match sandbox {
@@ -297,7 +326,7 @@ impl Tools {
             .with_context(|| format!("could not start a shell in {}", workspace.display()))?;
         // Its own process group, so stopping it also stops what it started, even
         // if this future is dropped.
-        let group = Group(child.id().and_then(|id| i32::try_from(id).ok()));
+        let group = Group::of(&child);
 
         let (status, ending) = tokio::select! {
             biased;
@@ -318,7 +347,26 @@ impl Tools {
     }
 }
 
-struct Group(Option<i32>);
+/// Where the full output of `call` is kept. The id is the model's, so it must
+/// not choose the path.
+pub(crate) fn output_file(outputs: &Path, call: &Call, extension: &str) -> PathBuf {
+    let name: String = call
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
+        .collect();
+    outputs.join(format!("{name}.{extension}"))
+}
+
+/// A process group, stopped as a whole when this is dropped.
+pub(crate) struct Group(Option<i32>);
+
+impl Group {
+    /// The group `child` leads.
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(child.id().and_then(|id| i32::try_from(id).ok()))
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {
@@ -331,7 +379,7 @@ impl Drop for Group {
 
 /// The user's own shell, so commands find the same programs they do. An app
 /// opened from the Finder gets almost no `PATH` of its own.
-fn user_shell() -> PathBuf {
+pub(crate) fn user_shell() -> PathBuf {
     std::env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|path| {
@@ -341,7 +389,7 @@ fn user_shell() -> PathBuf {
         .unwrap_or_else(|| "/bin/sh".into())
 }
 
-fn shorten(output: &[u8], full: &Path) -> String {
+pub(crate) fn shorten(output: &[u8], full: &Path) -> String {
     if output.len() <= HEAD + TAIL {
         return String::from_utf8_lossy(output).trim_end().to_owned();
     }
@@ -462,6 +510,7 @@ mod tests {
             workspace: dir.into(),
             outputs: dir.join("outputs"),
             sandbox: None,
+            mcp: Default::default(),
         };
         tools.run(&call, Reach::Sandbox, cancel).await
     }
@@ -530,6 +579,7 @@ mod tests {
             workspace: dir.path().into(),
             outputs: dir.path().join("outputs"),
             sandbox: None,
+            mcp: Default::default(),
         };
         let patch = "*** Begin Patch\n*** Add File: a.txt\n+a\n*** End Patch";
         for (name, arguments) in [

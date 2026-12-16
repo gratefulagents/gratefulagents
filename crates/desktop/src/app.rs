@@ -20,6 +20,7 @@ use runner_core::chatgpt::{DEFAULT_MODEL, SignInMethod, SignInPrompt};
 use runner_core::mode::Mode;
 use service::{Run, Service, Status};
 
+use crate::mcp::McpPage;
 use crate::mode::{self, NextMode};
 use crate::transcript::{Answered, Transcript};
 
@@ -28,6 +29,8 @@ pub struct App {
     runs: Vec<Run>,
     /// The run being shown, or none while writing a new one.
     shown: Option<Entity<Transcript>>,
+    /// The MCP settings, when they are shown instead.
+    mcp: Option<Entity<McpPage>>,
     _answers: Option<Subscription>,
     /// The folder for the next new run.
     folder: Option<PathBuf>,
@@ -95,6 +98,7 @@ impl App {
             service,
             runs: Vec::new(),
             shown: None,
+            mcp: None,
             _answers: None,
             folder: None,
             mode: Mode::default(),
@@ -130,6 +134,7 @@ impl App {
     }
 
     fn show(&mut self, run: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp = None;
         self.shown = run.map(|run| cx.new(|cx| Transcript::new(&self.service, run, cx)));
         self._answers = self.shown.as_ref().map(|shown| {
             cx.subscribe(shown, |this, shown, event: &Answered, cx| {
@@ -349,17 +354,31 @@ impl App {
                 ),
             )
             .child(SidebarGroup::new("Runs").child(SidebarMenu::new().children(items)))
-            .when(matches!(self.sign_in, SignIn::In), |this| {
-                this.footer(
-                    SidebarFooter::new().child(
-                        Button::new("sign-out")
+            .footer(
+                SidebarFooter::new()
+                    .child(
+                        Button::new("mcp")
                             .ghost()
                             .small()
-                            .label("Sign out of ChatGPT")
-                            .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-                    ),
-                )
-            })
+                            .icon(IconName::Network)
+                            .label("MCP servers")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let (service, folder) = (this.service.clone(), this.folder.clone());
+                                this.mcp =
+                                    Some(cx.new(|cx| McpPage::new(service, folder, window, cx)));
+                                cx.notify();
+                            })),
+                    )
+                    .when(matches!(self.sign_in, SignIn::In), |this| {
+                        this.child(
+                            Button::new("sign-out")
+                                .ghost()
+                                .small()
+                                .label("Sign out of ChatGPT")
+                                .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                        )
+                    }),
+            )
     }
 
     fn render_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -538,6 +557,7 @@ impl App {
 impl Render for App {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match self.shown_run(cx) {
+            _ if self.mcp.is_some() => h_flex().text_sm().child("MCP servers"),
             Some(run) => h_flex()
                 .min_w_0()
                 .gap_2()
@@ -552,9 +572,10 @@ impl Render for App {
             None => h_flex().text_sm().child("New run"),
         };
         let signed_in = matches!(self.sign_in, SignIn::In);
-        let main = match &self.shown {
-            Some(shown) => shown.clone().into_any_element(),
-            None if signed_in => Empty::new()
+        let main = match (&self.mcp, &self.shown) {
+            (Some(mcp), _) => mcp.clone().into_any_element(),
+            (None, Some(shown)) => shown.clone().into_any_element(),
+            (None, None) if signed_in => Empty::new()
                 .header(
                     EmptyHeader::new()
                         .title(EmptyTitle::new().child("What should get done?"))
@@ -563,8 +584,9 @@ impl Render for App {
                         ),
                 )
                 .into_any_element(),
-            None => self.render_sign_in(cx),
+            (None, None) => self.render_sign_in(cx),
         };
+        let composing = signed_in && self.mcp.is_none();
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -590,23 +612,24 @@ impl Render for App {
                                     }),
                                 ))
                             }))
-                            .when(signed_in, |this| this.child(self.render_composer(cx)))
-                            .when(!signed_in && self.shown.is_some(), |this| {
-                                this.child(div().h(px(180.)).child(self.render_sign_in(cx)))
-                            }),
+                            .when(composing, |this| this.child(self.render_composer(cx)))
+                            .when(
+                                !signed_in && self.shown.is_some() && self.mcp.is_none(),
+                                |this| this.child(div().h(px(180.)).child(self.render_sign_in(cx))),
+                            ),
                     ),
             )
     }
 }
 
 /// `path` with the home folder as `~`.
-fn short(path: &std::path::Path) -> String {
+pub(crate) fn short(path: &std::path::Path) -> String {
     std::env::home_dir()
         .and_then(|home| Some(format!("~/{}", path.strip_prefix(home).ok()?.display())))
         .unwrap_or_else(|| path.display().to_string())
 }
 
-struct Abort(tokio::task::AbortHandle);
+pub(crate) struct Abort(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for Abort {
     fn drop(&mut self) {

@@ -1,15 +1,16 @@
 //! The agent from a command line.
 
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use runner_core::chatgpt::{self, SignInMethod, SignInPrompt, SignedOut};
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::mcp::{Server, Status};
 use runner_core::mode::Mode;
-use service::{Service, Update};
+use service::{McpServer, Service, Update};
 
 #[derive(Parser)]
 #[command(about = "Runs the Grateful agent")]
@@ -41,6 +42,39 @@ enum Command {
         #[arg(long, default_value = "ask")]
         mode: Mode,
     },
+    /// Manage MCP servers, which give the agent more tools
+    Mcp {
+        #[command(subcommand)]
+        command: Mcp,
+    },
+}
+
+#[derive(Subcommand)]
+enum Mcp {
+    /// List your servers, and those of the project in this folder
+    List,
+    /// Add a server that runs a command, or one at a web address
+    Add {
+        name: String,
+        /// The address of a web server, instead of a command
+        #[arg(long)]
+        url: Option<String>,
+        /// For the command's environment. VALUE may be ${VARIABLE}
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// To send to a web server. The value may be ${VARIABLE}
+        #[arg(long = "header", value_name = "NAME: VALUE")]
+        headers: Vec<String>,
+        /// The command and its arguments, after --
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Remove one of your servers
+    Remove { name: String },
+    /// Sign in to a web server
+    Login { name: String },
+    /// Let a server of the project in this folder start, as it is now
+    Trust { name: String },
 }
 
 #[tokio::main]
@@ -84,8 +118,117 @@ async fn main() -> Result<ExitCode> {
                 ExitCode::FAILURE
             });
         }
+        Command::Mcp { command } => mcp(&service, command).await?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+async fn mcp(service: &Service, command: Mcp) -> Result<()> {
+    let here = std::env::current_dir()?.canonicalize()?;
+    match command {
+        Mcp::List => {
+            let servers = service.mcp_servers(Some(&here))?;
+            if servers.is_empty() {
+                println!("No MCP servers. Add one with `runner mcp add`.");
+            }
+            for McpServer {
+                name,
+                server,
+                project,
+                trusted,
+                shadowed,
+                signed_in,
+            } in servers
+            {
+                let notes = [
+                    (!project, "yours"),
+                    (project, "this project's"),
+                    (server.disabled, "off"),
+                    (project && !trusted, "not trusted: `runner mcp trust`"),
+                    (shadowed, "yours of this name starts instead"),
+                    (signed_in, "signed in"),
+                ];
+                let notes: Vec<&str> = notes
+                    .iter()
+                    .filter(|(on, _)| *on)
+                    .map(|(_, note)| *note)
+                    .collect();
+                let name = runner_core::tools::visible(&name);
+                println!("{name}  {}  ({})", server.describe(), notes.join(", "));
+            }
+        }
+        Mcp::Add {
+            name,
+            url,
+            env,
+            headers,
+            command,
+        } => {
+            let mut server = match (url, command.split_first()) {
+                (Some(url), None) => Server::url(url),
+                (None, Some((program, args))) => Server::command(program, args.to_vec()),
+                _ => bail!("give either --url or a command after --"),
+            };
+            for setting in env {
+                let (key, value) = setting.split_once('=').context("--env takes KEY=VALUE")?;
+                server.env.insert(key.into(), value.into());
+            }
+            for header in headers {
+                let (key, value) = header
+                    .split_once(':')
+                    .context("--header takes 'NAME: VALUE'")?;
+                server
+                    .headers
+                    .insert(key.trim().into(), value.trim().into());
+            }
+            service.add_mcp_server(&name, server.clone())?;
+            if server.command.is_some() {
+                println!(
+                    "Added {name}. Its command runs outside Grateful's sandbox, with your permissions, \
+                     while a run works. Each call to one of its tools asks you first."
+                );
+            } else {
+                println!(
+                    "Added {name}. If it needs you to sign in, run `runner mcp login {name}`."
+                );
+            }
+        }
+        Mcp::Remove { name } => {
+            service.remove_mcp_server(&name)?;
+            println!("Removed {name}.");
+        }
+        Mcp::Login { name } => {
+            let found = find(service, &here, &name)?;
+            let open = |url: String| {
+                println!("Sign in on this page:\n{url}");
+                if url.starts_with("https://") || url.starts_with("http://") {
+                    let _ = std::process::Command::new("open").arg(&url).status();
+                }
+            };
+            service.sign_in_mcp_server(&found.server, open).await?;
+            println!("Signed in to {name}.");
+        }
+        Mcp::Trust { name } => {
+            let found = find(service, &here, &name)?;
+            ensure!(
+                found.project,
+                "{name} is one of yours, which needs no trust"
+            );
+            println!(
+                "{name} is set up as:\n{}\n\nIt runs outside Grateful's sandbox, with your permissions.",
+                found.server.settings()
+            );
+            service.trust_mcp_server(&here, &name, Some(&found.server))?;
+            println!("Trusted. If the project changes it, it has to be trusted again.");
+        }
+    }
+    Ok(())
+}
+
+fn find(service: &Service, here: &Path, name: &str) -> Result<McpServer> {
+    let servers = service.mcp_servers(Some(here))?;
+    let found = servers.into_iter().find(|server| server.name == name);
+    found.with_context(|| format!("there is no server named {name}"))
 }
 
 /// Follow a new run to the end of its first turn, and say whether it got done.
@@ -101,6 +244,7 @@ async fn run(
     let mut out = std::io::stdout();
     // Whether the reply being saved was already printed as it was written.
     let mut printed = false;
+    let mut servers_told = false;
     loop {
         let update = tokio::select! {
             update = updates.recv() => update.context("lost track of the run")?,
@@ -128,6 +272,20 @@ async fn run(
                     compacted,
                     ..
                 } => {
+                    if !std::mem::replace(&mut servers_told, true) {
+                        for (name, status) in service.run_mcp_status(&run.id) {
+                            match status {
+                                Status::Ready(_) => {}
+                                Status::Starting => {
+                                    eprintln!("[MCP server {name}: still starting]")
+                                }
+                                Status::SignIn => eprintln!(
+                                    "[MCP server {name}: sign in first with `runner mcp login {name}`]"
+                                ),
+                                Status::Failed(why) => eprintln!("[MCP server {name}: {why}]"),
+                            }
+                        }
+                    }
                     if printed {
                         writeln!(out)?;
                     } else if !text.is_empty() {

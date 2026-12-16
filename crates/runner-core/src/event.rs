@@ -88,7 +88,8 @@ pub enum ToolStatus {
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     Once,
-    /// Whenever the same scope comes up again in this run.
+    /// Whenever the same scope comes up again in this run, or for a tool
+    /// whose every call asks, whenever it is called again.
     Always,
     No,
 }
@@ -150,8 +151,9 @@ pub enum Permission {
 }
 
 /// Whether the user, or the reviewer in their place, has allowed `call` to do
-/// `scope`.
-pub fn permission(events: &[Event], call: &Call, scope: &str) -> Permission {
+/// `scope`. With no scope, the user allowing the tool always covers its every
+/// call.
+pub fn permission(events: &[Event], call: &Call, scope: Option<&str>) -> Permission {
     let mut asked = false;
     // The calls that asked for this same thing.
     let mut same = Vec::new();
@@ -163,7 +165,7 @@ pub fn permission(events: &[Event], call: &Call, scope: &str) -> Permission {
                 scope: theirs,
                 ..
             } => {
-                if *tool == call.name && theirs == scope {
+                if *tool == call.name && scope.is_none_or(|scope| theirs == scope) {
                     same.push(call_id);
                     asked |= *call_id == call.id;
                 }
@@ -353,7 +355,8 @@ mod tests {
             by: Answerer::User,
             reason: None,
         };
-        let ask = |events: &[Event], id: &str, scope: &str| permission(events, &call(id), scope);
+        let ask =
+            |events: &[Event], id: &str, scope: &str| permission(events, &call(id), Some(scope));
         let refused = |permission| matches!(permission, Permission::Refused(_));
 
         assert_eq!(ask(&[user("hi")], "a", "push"), Permission::Unasked);
@@ -381,6 +384,16 @@ mod tests {
             answered("a", Answer::Once),
         ];
         assert!(refused(ask(&wrote, "a", "push")));
+
+        // Without a scope, always covers the tool whatever it is asked to do.
+        let always = [asked("a", "push"), answered("a", Answer::Always)];
+        let any = |id: &str| permission(&always, &call(id), None);
+        assert_eq!(any("b"), Permission::Granted);
+        let other = Call {
+            name: "other".into(),
+            ..call("b")
+        };
+        assert_eq!(permission(&always, &other, None), Permission::Unasked);
 
         // The reviewer answers about one call, which nothing asks first.
         let reviewed = |id: &str, answer| Event::Answered {

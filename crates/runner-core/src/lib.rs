@@ -8,6 +8,7 @@
 pub mod agent;
 pub mod chatgpt;
 pub mod event;
+pub mod mcp;
 pub mod mode;
 pub mod patch;
 pub mod review;

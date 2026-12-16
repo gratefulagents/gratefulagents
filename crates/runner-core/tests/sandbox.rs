@@ -36,6 +36,7 @@ impl Fixture {
             workspace,
             outputs,
             sandbox,
+            mcp: Default::default(),
         };
         Self { root, tools }
     }

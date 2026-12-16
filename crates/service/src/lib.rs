@@ -5,11 +5,13 @@
 //! and a pod for each run, so they deal only in plain data.
 
 mod db;
+mod mcp;
 
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +19,7 @@ use rig_core::http_client::DynHttpClient;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{ChatGpt, Login};
 use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::mcp::Servers;
 use runner_core::mode::Mode;
 use runner_core::sandbox::Sandbox;
 use runner_core::tools::Tools;
@@ -26,6 +29,7 @@ use tokio_util::task::TaskTracker;
 
 use db::Db;
 pub use db::{Run, Status};
+pub use mcp::{McpServer, project_file};
 
 /// What [`Service::watch_run`] reports, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +51,10 @@ struct Inner {
     http: DynHttpClient,
     login: Login,
     running: Mutex<HashMap<String, Arc<Running>>>,
+    /// The MCP servers of each run that is working or asking.
+    servers: Mutex<HashMap<String, Arc<Servers>>>,
+    /// Those started to see how they are.
+    checks: Mutex<Vec<Weak<Servers>>>,
     signals: broadcast::Sender<Signal>,
     tasks: TaskTracker,
     /// Held for as long as the service is open.
@@ -57,6 +65,8 @@ struct Running {
     cancel: CancellationToken,
     /// The reply being written, for anyone who starts watching midway.
     reply: Mutex<Reply>,
+    /// The agent left the run waiting for the user's answer.
+    asking: AtomicBool,
 }
 
 #[derive(Clone, Default)]
@@ -97,6 +107,8 @@ impl Service {
             login: Login::open(home, http.clone()),
             http,
             running: Mutex::default(),
+            servers: Mutex::default(),
+            checks: Mutex::default(),
             signals: broadcast::channel(4096).0,
             tasks: TaskTracker::new(),
             _lock: lock,
@@ -229,6 +241,13 @@ impl Service {
         }
         self.0.tasks.close();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.0.tasks.wait()).await;
+        // Those of runs still asking, too, and any started to check them.
+        let checks = std::mem::take(&mut *lock(&self.0.checks));
+        let servers = std::mem::take(&mut *lock(&self.0.servers));
+        let all = servers
+            .into_values()
+            .chain(checks.iter().filter_map(Weak::upgrade));
+        all.for_each(|servers| servers.stop());
     }
 
     /// Run the agent for `run`, which the database already has as running.
@@ -237,6 +256,7 @@ impl Service {
         let running = Arc::new(Running {
             cancel: cancel.clone(),
             reply: Mutex::default(),
+            asking: AtomicBool::new(false),
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
         self.0.changed(&run.id);
@@ -254,6 +274,11 @@ impl Service {
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);
         let outputs = home.join("outputs").join(&run.id);
+        // An agent told to stop only records that it did.
+        let mcp = match cancel.is_cancelled() {
+            true => Arc::default(),
+            false => self.run_servers(&run.id, &workspace),
+        };
         let agent = {
             let store = store.clone();
             async move {
@@ -262,6 +287,7 @@ impl Service {
                     workspace,
                     outputs,
                     sandbox,
+                    mcp,
                 };
                 let agent = Agent {
                     store,
@@ -283,12 +309,20 @@ impl Service {
             }
             // The user may have started the run again already.
             let mut all = lock(&store.inner.running);
+            let mut stopped = None;
             if all
                 .get(&store.run)
                 .is_some_and(|now| Arc::ptr_eq(now, &running))
             {
                 all.remove(&store.run);
+                // A run that waits for an answer keeps its servers, which may
+                // hold what the next call needs.
+                if !running.asking.load(Ordering::Relaxed) {
+                    stopped = lock(&store.inner.servers).remove(&store.run);
+                }
             }
+            drop(all);
+            drop(stopped);
         });
     }
 }
@@ -396,6 +430,9 @@ impl runner_core::Store for RunStore {
 
     async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
         let (last, more) = self.inner.db.wait(&self.run, question).await?;
+        self.running
+            .asking
+            .store(more.is_empty(), Ordering::Relaxed);
         self.saved(last);
         Ok(more)
     }
