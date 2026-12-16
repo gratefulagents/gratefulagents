@@ -1,5 +1,5 @@
-//! The reviewer: in auto mode, a separate model call answers the agent's
-//! requests to go beyond the sandbox in place of the user.
+//! The reviewer: a separate model call answers the agent's requests to go
+//! beyond the sandbox in place of the user.
 //!
 //! It is shown what the user said and the project's AGENTS.md, both as the
 //! user's own, and the exact action, marked as the agent's. Nothing else the

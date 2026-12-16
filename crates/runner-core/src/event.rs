@@ -99,7 +99,7 @@ pub enum Answer {
 pub enum Answerer {
     #[default]
     User,
-    /// The model that answers in auto mode.
+    /// The model that answers in the user's place: [`crate::review`].
     Reviewer,
 }
 

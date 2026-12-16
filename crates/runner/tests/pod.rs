@@ -19,7 +19,6 @@ use axum::response::Response;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use runner_core::event::{Event, Outcome, ToolStatus};
-use runner_core::mode::Mode;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -288,7 +287,7 @@ impl World {
 
     async fn start_on(&self, repo: &str, branch: &str, prompt: &str) -> (Run, Runner) {
         let repo = format!("https://repos.test/{repo}.git");
-        let new = NewRun::new(&repo, branch, prompt, "gpt-test", Mode::Auto);
+        let new = NewRun::new(&repo, branch, prompt, "gpt-test");
         let run = self.server.client().create_run(&new).await.unwrap();
         let (runner, _) = self.server.launches().next().await;
         (run, runner)

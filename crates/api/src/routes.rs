@@ -25,8 +25,6 @@ pub const MESSAGES: &str = "/v1/runs/{run}/messages";
 pub const ANSWER: &str = "/v1/runs/{run}/answer";
 /// POST: stop the run. Does nothing if it is not working or asking.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
-/// PUT [`crate::RunMode`]: change the mode, from the agent's next action.
-pub const MODE: &str = "/v1/runs/{run}/mode";
 
 // A runner's, with its pod's token, for its own run only.
 
@@ -41,6 +39,3 @@ pub const LIVE: &str = "/v1/runner/runs/{run}/live";
 pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 /// GET: an [`crate::AccessToken`].
 pub const RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/token";
-/// GET: the [`crate::RunMode`] now. The agent asks before every action and
-/// model call, and must not go on without an answer: the mode is a limit.
-pub const RUNNER_MODE: &str = "/v1/runner/runs/{run}/mode";

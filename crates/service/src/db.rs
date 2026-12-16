@@ -8,7 +8,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use runner_core::event::{Answer, Answerer, Event, Outcome};
-use runner_core::mode::Mode;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use uuid::Uuid;
@@ -19,7 +18,6 @@ pub struct Run {
     pub title: String,
     pub workspace: String,
     pub model: String,
-    pub mode: Mode,
     pub status: Status,
     /// Milliseconds since 1970.
     pub updated_at: i64,
@@ -98,32 +96,24 @@ impl Db {
     }
 
     /// A new run, already running, with `prompt` waiting for its agent.
-    pub async fn create_run(
-        &self,
-        workspace: &str,
-        model: &str,
-        mode: Mode,
-        prompt: &str,
-    ) -> Result<Run> {
+    pub async fn create_run(&self, workspace: &str, model: &str, prompt: &str) -> Result<Run> {
         let run = Run {
             id: Uuid::now_v7().to_string(),
             title: title(prompt),
             workspace: workspace.to_owned(),
             model: model.to_owned(),
-            mode,
             status: Status::Running,
             updated_at: now(),
         };
         let mut tx = self.0.begin().await?;
         sqlx::query(
-            "INSERT INTO runs (id, title, workspace, model, mode, status, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+            "INSERT INTO runs (id, title, workspace, model, status, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6)",
         )
         .bind(&run.id)
         .bind(&run.title)
         .bind(&run.workspace)
         .bind(&run.model)
-        .bind(run.mode.as_str())
         .bind(run.status.as_str())
         .bind(run.updated_at)
         .execute(&mut *tx)
@@ -131,26 +121,6 @@ impl Db {
         insert_input(&mut tx, &run.id, &user(prompt)).await?;
         tx.commit().await?;
         Ok(run)
-    }
-
-    pub async fn mode(&self, run: &str) -> Result<Mode> {
-        let mode: String = sqlx::query_scalar("SELECT mode FROM runs WHERE id = $1")
-            .bind(run)
-            .fetch_optional(&self.0)
-            .await?
-            .with_context(|| format!("there is no run {run}"))?;
-        mode.parse()
-    }
-
-    /// Change the mode, for the agent's next action.
-    pub async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
-        sqlx::query("UPDATE runs SET mode = $2 WHERE id = $1 RETURNING id")
-            .bind(run)
-            .bind(mode.as_str())
-            .fetch_optional(&self.0)
-            .await?
-            .with_context(|| format!("there is no run {run}"))?;
-        Ok(())
     }
 
     pub async fn runs(&self) -> Result<Vec<Run>> {
@@ -392,13 +362,11 @@ async fn insert_events(
 
 fn read_run(row: &SqliteRow) -> Result<Run> {
     let status: &str = row.try_get("status")?;
-    let mode: &str = row.try_get("mode")?;
     Ok(Run {
         id: row.try_get("id")?,
         title: row.try_get("title")?,
         workspace: row.try_get("workspace")?,
         model: row.try_get("model")?,
-        mode: mode.parse()?,
         status: Status::ALL
             .into_iter()
             .find(|known| known.as_str() == status)

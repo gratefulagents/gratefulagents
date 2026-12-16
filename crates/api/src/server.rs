@@ -8,16 +8,15 @@ use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Reque
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post, put};
+use axum::routing::{get, post};
 use futures_util::stream;
-use runner_core::mode::Mode;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::{
     AccessToken, AnswerTo, Code, Empty, Error, HEARTBEAT, LiveText, Loaded, LoginStatus, Message,
-    NewRun, PushLogin, Result, Run, RunMode, Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
+    NewRun, PushLogin, Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
 
 /// Who sent a request.
@@ -62,8 +61,6 @@ pub trait Server: Send + Sync + 'static {
     /// Ask a running run's runner to stop. A run that is asking gets a new
     /// runner that is asked to stop from the start, to record how it ended.
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
-    /// Change the run's mode. Its runner reads it before its next action.
-    fn set_mode(&self, run: &str, mode: Mode) -> impl Future<Output = Result<()>> + Send;
     /// Follow a run from just after the event numbered `after`, as
     /// `service::Service::watch_run` does.
     fn watch_run(
@@ -85,8 +82,6 @@ pub trait Server: Send + Sync + 'static {
     /// Return once the user has asked `runner` to stop, which may be never.
     fn stopped(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
     fn runner_token(&self, runner: &Runner) -> impl Future<Output = Result<AccessToken>> + Send;
-    /// The run's mode now. Never a guess: it limits what the agent does.
-    fn mode(&self, runner: &Runner) -> impl Future<Output = Result<Mode>> + Send;
 }
 
 /// Starts and stops runners. In the cloud this is the operator, with a pod
@@ -133,13 +128,11 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::MESSAGES, post(send_message::<S>))
         .route(routes::ANSWER, post(answer::<S>))
         .route(routes::CANCEL, post(cancel_run::<S>))
-        .route(routes::MODE, put(set_mode::<S>))
         .route(routes::RUNNER, get(load::<S>))
         .route(routes::SAVE, post(save::<S>))
         .route(routes::LIVE, post(live::<S>))
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::RUNNER_TOKEN, get(runner_token::<S>))
-        .route(routes::RUNNER_MODE, get(mode::<S>))
         .fallback(|| async { Error::new(Code::NotFound, "There is no such route.") })
         .method_not_allowed_fallback(|| async {
             Error::new(Code::BadRequest, "That route does not take this method.")
@@ -229,16 +222,6 @@ async fn cancel_run<S: Server>(
     Ok(ok(&Empty {}))
 }
 
-async fn set_mode<S: Server>(
-    State(server): Shared<S>,
-    _: User,
-    RunId(run): RunId,
-    Json(RunMode { mode }): Json<RunMode>,
-) -> Result<Response> {
-    server.set_mode(&run, mode).await?;
-    Ok(ok(&Empty {}))
-}
-
 async fn load<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
     Ok(ok(&server.load(&runner).await?))
 }
@@ -272,11 +255,6 @@ async fn stopped<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Resul
 
 async fn runner_token<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
     Ok(ok(&server.runner_token(&runner).await?))
-}
-
-async fn mode<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
-    let mode = server.mode(&runner).await?;
-    Ok(ok(&RunMode { mode }))
 }
 
 pub(crate) fn json(status: StatusCode, value: &impl Serialize) -> Response {

@@ -29,14 +29,13 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use api::{Code, Loaded, RunnerClient};
+use api::{Code, Loaded, RunnerClient, Told};
 use nix::unistd::{ForkResult, fork};
 use rig_core::http_client::DynHttpClient;
 use runner_core::Store;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt};
 use runner_core::event::{Event, Live, Outcome};
-use runner_core::mode::Mode;
 use runner_core::tools::Tools;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -174,15 +173,6 @@ impl Keeper {
     }
 }
 
-/// Why this runner was told to stop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Told {
-    /// The user pressed Stop.
-    Stop,
-    /// Another runner is in charge of the run now.
-    Replaced,
-}
-
 async fn work(settings: Settings, keeper: Keeper) -> u8 {
     let token = move || keeper.token();
     let client = match RunnerClient::with_token_source(&settings.server, &settings.run, token) {
@@ -249,15 +239,12 @@ async fn listen(
     cancel: CancellationToken,
     tell: watch::Sender<Option<Told>>,
 ) {
-    if let Err(error) = client.stopped().await {
-        eprintln!("runner pod: stopped listening for Stop: {error}");
-        return;
-    }
-    // `stopped` returns for both, and only the mode tells them apart.
-    let asked = client.with_patience(Duration::from_secs(5)).mode().await;
-    let why = match asked {
-        Err(error) if error.code == Code::Replaced => Told::Replaced,
-        _ => Told::Stop,
+    let why = match client.stopped().await {
+        Ok(why) => why,
+        Err(error) => {
+            eprintln!("runner pod: stopped listening for Stop: {error}");
+            return;
+        }
     };
     if why == Told::Stop {
         cancel.cancel();
@@ -388,10 +375,6 @@ impl Store for PodStore {
 
     async fn append(&self, events: &[Event]) -> Result<()> {
         self.client.append(events).await
-    }
-
-    async fn mode(&self) -> Result<Mode> {
-        Store::mode(&self.client).await
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {

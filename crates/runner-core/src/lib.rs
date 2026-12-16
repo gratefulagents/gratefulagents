@@ -9,7 +9,6 @@ pub mod agent;
 pub mod chatgpt;
 pub mod event;
 pub mod mcp;
-pub mod mode;
 pub mod patch;
 pub mod review;
 pub mod sandbox;
@@ -21,7 +20,6 @@ use anyhow::Result;
 use rig_core::providers::auth::AuthContext;
 
 use event::{Event, Live, Outcome};
-use mode::Mode;
 
 /// One run's saved state, as its agent sees it. The agent is the only writer
 /// of a run's events, so their order is the order things happened.
@@ -35,9 +33,6 @@ pub trait Store: Send + Sync {
 
     /// Save `events`, all or none.
     fn append(&self, events: &[Event]) -> impl Future<Output = Result<()>> + Send;
-
-    /// The mode the user has chosen now.
-    fn mode(&self) -> impl Future<Output = Result<Mode>> + Send;
 
     /// End the turn. If it is [`Outcome::Done`] but the user wrote again in
     /// the meantime, nothing ends: those messages are saved and returned, and

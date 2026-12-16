@@ -13,7 +13,6 @@
 use std::time::Duration;
 
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
-use runner_core::mode::Mode;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
@@ -21,7 +20,7 @@ use tokio::time::{Instant, timeout};
 use crate::testing::{Launches, TestServer};
 use crate::{
     Change, Client, Code, Error, LiveItem, LiveText, LoginStatus, NewRun, PushLogin, Result, Run,
-    Runner, RunnerClient, Save, Saved, Status, Update, routes,
+    Runner, RunnerClient, Save, Saved, Status, Told, Update, routes,
 };
 
 /// A server under test.
@@ -73,7 +72,6 @@ macro_rules! contract_tests {
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             a_run_is_made_once_and_listed,
-            the_mode_can_change_at_any_time,
         );
     };
     (@each $subject:path; $($test:ident),* $(,)?) => {
@@ -165,15 +163,13 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
     };
     assert_eq!(code(old.post_live(&live).await), Code::Replaced);
     assert_eq!(code(old.token().await), Code::Replaced);
-    assert_eq!(code(old.mode().await), Code::Replaced);
     let told = timeout(Duration::from_secs(2), old.stopped()).await;
-    assert!(matches!(told, Ok(Ok(()))), "the old runner is told to stop");
+    assert_eq!(told.unwrap().unwrap(), Told::Replaced);
 
     let new = runner(subject, &second);
     assert_eq!(new.load().await.unwrap().events.len(), 2);
     let taken = save(&new, 2, Change::TakeInputs).await.unwrap();
     assert_eq!(taken.inputs, [answered("c1", Answer::Once, Answerer::User)]);
-    assert_eq!(new.mode().await.unwrap(), Mode::Auto);
     assert_eq!(new.token().await.unwrap().access_token, "access");
     assert_eq!(
         code(save(&old, 3, Change::TakeInputs).await),
@@ -390,7 +386,7 @@ pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
     let pressed = Instant::now();
     app.cancel_run(&run.id).await.unwrap();
     let told = timeout(Duration::from_secs(1), told).await;
-    assert!(matches!(told, Ok(Ok(Ok(())))), "{told:?}");
+    assert!(matches!(told, Ok(Ok(Ok(Told::Stop)))), "{told:?}");
     assert!(pressed.elapsed() < Duration::from_secs(1));
     // The runner records how it ended.
     assert_eq!(status(subject, &run).await, Status::Running);
@@ -413,7 +409,7 @@ pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
     app.cancel_run(&run.id).await.unwrap();
     let (second, _) = subject.launches().next().await;
     let told = timeout(Duration::from_secs(1), runner(subject, &second).stopped()).await;
-    assert!(matches!(told, Ok(Ok(()))), "{told:?}");
+    assert!(matches!(told, Ok(Ok(Told::Stop))), "{told:?}");
 }
 
 pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
@@ -511,7 +507,7 @@ pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
     let new = new_run("Fix the build\nand the tests");
     let run = app.create_run(&new).await.unwrap();
     assert_eq!(run.title, "Fix the build");
-    assert_eq!((run.status, run.mode), (Status::Running, Mode::Auto));
+    assert_eq!(run.status, Status::Running);
     assert_eq!(app.create_run(&new).await.unwrap().id, run.id);
     let (runner, launched) = subject.launches().next().await;
     assert_eq!(
@@ -564,53 +560,6 @@ pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
     assert_eq!(app.runs().await.unwrap().len(), 2);
 }
 
-pub async fn the_mode_can_change_at_any_time(subject: &impl Subject) {
-    let app = app(subject);
-    let new = NewRun {
-        mode: Mode::Plan,
-        ..new_run("Plan it")
-    };
-    let run = app.create_run(&new).await.unwrap();
-    assert_eq!(run.mode, Mode::Plan);
-    let (first, launched) = subject.launches().next().await;
-    assert_eq!(launched.mode, Mode::Plan);
-    let one = runner(subject, &first);
-    assert_eq!(one.mode().await.unwrap(), Mode::Plan);
-    let mut list = app.watch_runs().await.unwrap();
-    next(&mut list).await;
-
-    // The runner knows at once, and so does the list.
-    app.set_mode(&run.id, Mode::Auto).await.unwrap();
-    assert_eq!(one.mode().await.unwrap(), Mode::Auto);
-    assert_eq!(app.run(&run.id).await.unwrap().mode, Mode::Auto);
-    while next(&mut list).await[0].mode != Mode::Auto {}
-    no_launch(subject).await;
-
-    // Only the three modes, set only by the app.
-    let path = routes::MODE.replace("{run}", &run.id);
-    for (token, mode, refused) in [
-        (subject.install_token(), "yolo", 400),
-        (subject.runner_token(&first), "ask", 403),
-    ] {
-        let body = json!({ "mode": mode });
-        let put = raw(
-            subject,
-            reqwest::Method::PUT,
-            &path,
-            Some(&token),
-            Some(body),
-        );
-        let (status, body) = put.await;
-        assert_eq!(status, refused, "{body}");
-    }
-    assert_eq!(one.mode().await.unwrap(), Mode::Auto);
-    let missing = uuid::Uuid::now_v7().to_string();
-    assert_eq!(
-        code(app.set_mode(&missing, Mode::Ask).await),
-        Code::NotFound
-    );
-}
-
 fn app(subject: &impl Subject) -> Client {
     let client = Client::new(&subject.url(), &subject.install_token()).unwrap();
     client.with_patience(PATIENCE)
@@ -624,7 +573,7 @@ fn runner(subject: &impl Subject, runner: &Runner) -> RunnerClient {
 
 fn new_run(prompt: &str) -> NewRun {
     let repo = "https://example.com/team/repo.git";
-    NewRun::new(repo, "main", prompt, "gpt-test", Mode::Auto)
+    NewRun::new(repo, "main", prompt, "gpt-test")
 }
 
 fn login(access: &str) -> PushLogin {

@@ -10,8 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Call, Event, Outcome, Permission, ToolStatus};
-use crate::mode::Mode;
-use crate::tools::{self, Question, Reach, Tools};
+use crate::tools::{Question, Reach, Tools};
 use crate::{Store, Tokens, review, sandbox};
 
 /// Model calls one turn may make before it stops and asks the user.
@@ -137,23 +136,17 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         for call in calls {
-            let mode = self.store.mode().await?;
             let question = self
                 .tools
                 .question(&call)
                 .filter(|_| !cancel.is_cancelled());
             let (status, output) = match question {
-                None if mode == Mode::Plan => self.tools.run(&call, Reach::ReadOnly, cancel).await,
                 None => self.tools.run(&call, Reach::Sandbox, cancel).await,
-                // Not even the user's permission takes a call beyond plan mode.
-                Some(_) if mode == Mode::Plan => (ToolStatus::Error, tools::PLAN_MODE.into()),
-                Some(question) => {
-                    match self.allowed(events, &call, question, mode, cancel).await? {
-                        Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
-                        Allowed::No(status, why) => (status, why),
-                        Allowed::Waiting(answered) => return Ok(answered),
-                    }
-                }
+                Some(question) => match self.allowed(events, &call, question, cancel).await? {
+                    Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
+                    Allowed::No(status, why) => (status, why),
+                    Allowed::Waiting(answered) => return Ok(answered),
+                },
             };
             let result = Event::ToolResult {
                 call_id: call.id,
@@ -165,21 +158,17 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         Ok(true)
     }
 
-    /// Whether `call` may do what `question` asks, from what is saved or, in
-    /// auto mode, from the reviewer. If neither can say, the user is asked.
+    /// Whether `call` may do what `question` asks, from what is saved or from
+    /// the reviewer. If neither can say, the user is asked.
     async fn allowed(
         &self,
         events: &mut Vec<Event>,
         call: &Call,
         question: Question,
-        mode: Mode,
         cancel: &CancellationToken,
     ) -> Result<Allowed> {
         let mut permission = event::permission(events, call, question.always());
-        if permission == Permission::Unasked
-            && mode == Mode::Auto
-            && !review::refused_too_often(events)
-        {
+        if permission == Permission::Unasked && !review::refused_too_often(events) {
             let workspace = &self.tools.workspace;
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
             let review = loop {
@@ -202,21 +191,17 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                     break review;
                 }
             };
-            // A review takes a while, and the user may have left auto mode.
-            match (self.store.mode().await?, review) {
-                (_, Ok(None)) => {
+            match review {
+                Ok(None) => {
                     let stopped = "The user stopped the run before this started.";
                     return Ok(Allowed::No(ToolStatus::Interrupted, stopped.into()));
                 }
-                (Mode::Plan, _) => {
-                    return Ok(Allowed::No(ToolStatus::Error, tools::PLAN_MODE.into()));
-                }
-                (Mode::Auto, Ok(Some(answered))) => {
+                Ok(Some(answered)) => {
                     self.save(events, vec![answered]).await?;
                     permission = event::permission(events, call, question.always());
                 }
                 // The user decides instead.
-                (Mode::Ask, _) | (Mode::Auto, Err(_)) => {}
+                Err(_) => {}
             }
         }
         Ok(match permission {
@@ -250,7 +235,6 @@ impl<S: Store, T: Tokens> Agent<S, T> {
     async fn ask(&self, events: &[Event], cancel: &CancellationToken) -> Result<Vec<Event>> {
         let mut history = event::messages(events);
         let last = history.pop().expect("a step that asks follows a message");
-        let mode = self.store.mode().await?;
         // Servers still starting have until their time limit.
         tokio::select! {
             () = cancel.cancelled() => {}
@@ -258,7 +242,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         }
         let request = CompletionRequest::new(last)
             .messages(history)
-            .preamble(self.instructions(mode).await)
+            .preamble(self.instructions().await)
             .tools(self.tools.definitions(events));
         let reply = self
             .model
@@ -286,7 +270,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         })
     }
 
-    async fn instructions(&self, mode: Mode) -> String {
+    async fn instructions(&self) -> String {
         let mut text = format!(
             "You are Grateful, an agent that does software work by using tools on a real machine.\n\
              \n\
@@ -299,24 +283,30 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             workspace = self.tools.workspace.display(),
             os = std::env::consts::OS,
         );
-        if self.tools.sandbox.is_some() && mode != Mode::Plan {
+        if self.tools.sandbox.is_some() {
             text.push_str(if sandbox::ENFORCED {
                 "\n\n\
                  Commands run in a sandbox. They can read files, change files in the workspace \
                  except in .git, and use temporary folders. They cannot reach the network, only \
                  servers on this machine. When the task needs more, such as installing packages, \
                  committing, pushing, or calling a remote service, run that command with \
-                 sandbox_permissions set to require_escalated and put a short question for the \
-                 user in justification. Do that as soon as you know it is needed, or when a \
+                 sandbox_permissions set to require_escalated and put a short question in \
+                 justification. Do that as soon as you know it is needed, or when a \
                  command fails because of the sandbox. Do not ask in a message first. Keep such a \
                  command to the part that needs it, and never look for a way around the sandbox or \
                  a refusal."
             } else {
-                "\n\nThe user is asked to approve every command, so run few, each with a short \
-                 question for the user in justification."
+                "\n\nEvery command has to be allowed first, so run few, each with a short question \
+                 in justification."
             });
+            text.push_str(
+                "\n\n\
+                 A reviewer answers those requests in place of the user, judging them by what the \
+                 user asked for, and the user is asked when it cannot decide. If it refuses, you \
+                 are told why: find a safer way that stays within the sandbox, or stop and tell \
+                 the user what you need.",
+            );
         }
-        text.push_str(mode.instructions());
         if let Some(servers) = self.tools.mcp.instructions() {
             text.push_str(&format!("\n\n{servers}"));
         }

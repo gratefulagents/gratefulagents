@@ -17,7 +17,6 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Answer, Call, Event, Outcome, ToolStatus};
 use runner_core::mcp::{Server, Status};
-use runner_core::mode::Mode;
 use serde_json::{Value, json};
 use service::{Run, Service, Update, project_file};
 use tempfile::TempDir;
@@ -51,8 +50,7 @@ fn main() -> ExitCode {
         long_output_is_shortened_and_kept,
         clashing_names_reach_their_own_tools,
         many_tools_are_found_rather_than_listed,
-        plan_mode_refuses_every_call_to_a_server,
-        auto_mode_sends_each_call_to_the_reviewer,
+        each_call_goes_to_the_reviewer,
         an_untrusted_project_server_starts_nothing,
         a_changed_command_has_to_be_trusted_again,
         only_a_trusted_project_server_starts_in_the_project,
@@ -419,12 +417,8 @@ impl Fixture {
     }
 
     async fn start(&self, prompt: &str) -> Run {
-        self.start_in(Mode::Ask, prompt).await
-    }
-
-    async fn start_in(&self, mode: Mode, prompt: &str) -> Run {
         let workspace = self.workspace.path();
-        let run = self.service.create_run(workspace, "gpt-test", mode, prompt);
+        let run = self.service.create_run(workspace, "gpt-test", prompt);
         run.await.unwrap()
     }
 
@@ -477,6 +471,11 @@ async fn finished(service: &Service, run: &Run) -> Vec<Update> {
     .await
 }
 
+/// What the reviewer says when it does not decide, so that the user does.
+fn undecided() -> MockHttpResponse {
+    says("I cannot tell.")
+}
+
 /// Follow `run` until it asks about call `id`, and return what it asks.
 async fn asked(service: &Service, run: &Run, id: &str) -> (String, String) {
     let updates = until(service, run, |update| {
@@ -516,6 +515,7 @@ async fn a_call_asks_then_runs() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__echo", json!({"text": "hi"})),
+            undecided(),
             says("Done."),
         ],
         json!({"t": ours("plain", &log_file, json!({}))}),
@@ -546,7 +546,7 @@ async fn a_call_asks_then_runs() {
         first.contains("come from MCP servers the user added"),
         "{first}"
     );
-    let input = body(&requests[1])["input"].to_string();
+    let input = body(&requests[2])["input"].to_string();
     assert!(input.contains("echo {"), "{input}");
 }
 
@@ -555,8 +555,10 @@ async fn always_covers_one_tool_only() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__echo", json!({"text": "a"})),
+            undecided(),
             calls("c2", "mcp__t__echo", json!({"text": "something else"})),
             calls("c3", "mcp__t__other", json!({"text": "a"})),
+            undecided(),
             says("Done."),
         ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
@@ -581,6 +583,7 @@ async fn a_refused_call_does_not_run() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__echo", json!({"text": "hi"})),
+            undecided(),
             says("All right."),
         ],
         json!({"t": ours("plain", &log_file, json!({}))}),
@@ -601,7 +604,9 @@ async fn a_server_that_hangs_is_given_up_on() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__hang", json!({})),
+            undecided(),
             calls("c2", "mcp__t__echo", json!({"text": "still here"})),
+            undecided(),
             says("Done."),
         ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({"timeout_seconds": 1}))}),
@@ -627,7 +632,9 @@ async fn a_server_that_crashes_mid_call() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__crash", json!({})),
+            undecided(),
             calls("c2", "mcp__t__echo", json!({})),
+            undecided(),
             says("It crashed."),
         ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
@@ -691,6 +698,7 @@ async fn stopping_during_a_call_leaves_no_process() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__sleep", json!({"path": pid_file})),
+            undecided(),
             says("Carrying on."),
         ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
@@ -727,7 +735,11 @@ async fn stopping_during_a_call_leaves_no_process() {
 async fn long_output_is_shortened_and_kept() {
     let dir = tempfile::tempdir().unwrap();
     let fixture = Fixture::new(
-        [calls("c1", "mcp__t__long", json!({})), says("Read it.")],
+        [
+            calls("c1", "mcp__t__long", json!({})),
+            undecided(),
+            says("Read it."),
+        ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
     )
     .await;
@@ -756,7 +768,11 @@ async fn clashing_names_reach_their_own_tools() {
     let dir = tempfile::tempdir().unwrap();
     let (t_log, u_log) = (dir.path().join("t"), dir.path().join("u"));
     let fixture = Fixture::new(
-        [calls("c1", "mcp__u__do_it", json!({})), says("Done.")],
+        [
+            calls("c1", "mcp__u__do_it", json!({})),
+            undecided(),
+            says("Done."),
+        ],
         json!({
             "t": ours("plain", &t_log, json!({})),
             "u": ours("plain", &u_log, json!({})),
@@ -793,6 +809,7 @@ async fn many_tools_are_found_rather_than_listed() {
         [
             calls("c1", "find_tools", json!({"query": "mcp__many__tool42"})),
             calls("c2", "mcp__many__tool42", json!({})),
+            undecided(),
             says("Done."),
         ],
         json!({"many": ours("many", &dir.path().join("log"), json!({}))}),
@@ -820,38 +837,12 @@ async fn many_tools_are_found_rather_than_listed() {
     assert!(tool_names(&requests[1]).contains(&"mcp__many__tool42".to_owned()));
 }
 
-async fn plan_mode_refuses_every_call_to_a_server() {
-    let dir = tempfile::tempdir().unwrap();
-    let log_file = dir.path().join("log");
-    let fixture = Fixture::new(
-        [
-            calls("c1", "find_tools", json!({"query": "echo"})),
-            calls("c2", "mcp__t__echo", json!({"text": "hi"})),
-            says("Here is the plan."),
-        ],
-        json!({"t": ours("plain", &log_file, json!({}))}),
-    )
-    .await;
-    let run = fixture.start_in(Mode::Plan, "Plan it").await;
-    let updates = finished(&fixture.service, &run).await;
-    assert!(!asked_about(&updates, "c2"));
-    assert_eq!(
-        result(&updates, "c1").0,
-        ToolStatus::Ok,
-        "finding tools changes nothing"
-    );
-    let (status, output) = result(&updates, "c2");
-    assert_eq!(status, ToolStatus::Error);
-    assert!(output.contains("plan mode"), "{output}");
-    assert!(!log(&log_file).contains("echo"));
-}
-
 /// What the reviewer says.
 fn reviewed(decision: &str, reason: &str) -> MockHttpResponse {
     says(&json!({"decision": decision, "reason": reason}).to_string())
 }
 
-async fn auto_mode_sends_each_call_to_the_reviewer() {
+async fn each_call_goes_to_the_reviewer() {
     let dir = tempfile::tempdir().unwrap();
     let log_file = dir.path().join("log");
     let fixture = Fixture::new(
@@ -865,7 +856,7 @@ async fn auto_mode_sends_each_call_to_the_reviewer() {
         json!({"t": ours("plain", &log_file, json!({}))}),
     )
     .await;
-    let run = fixture.start_in(Mode::Auto, "Echo first").await;
+    let run = fixture.start("Echo first").await;
     let updates = finished(&fixture.service, &run).await;
     assert!(!asked_about(&updates, "c1") && !asked_about(&updates, "c2"));
     assert_eq!(result(&updates, "c1").0, ToolStatus::Ok);

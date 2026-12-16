@@ -575,7 +575,6 @@ mod tests {
             repo: repo.into(),
             branch: branch.into(),
             model: String::new(),
-            mode: runner_core::mode::Mode::Ask,
             status: api::Status::Running,
             problem: None,
             updated_at: 0,

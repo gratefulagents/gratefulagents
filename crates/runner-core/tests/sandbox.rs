@@ -57,12 +57,6 @@ impl Fixture {
         self.run("shell", json!({"command": command}), Reach::Sandbox)
             .await
     }
-
-    #[cfg(target_os = "macos")]
-    async fn plan(&self, command: &str) -> (ToolStatus, String) {
-        self.run("shell", json!({"command": command}), Reach::ReadOnly)
-            .await
-    }
 }
 
 fn call(name: &str, arguments: Value) -> Call {
@@ -241,93 +235,13 @@ async fn our_data_cannot_be_read_but_saved_output_can() {
     let fixture = Fixture::new();
     std::fs::write(fixture.path("home/outputs/a.log"), "log").unwrap();
     let read = |path: &str| json!({"path": fixture.path(path)});
-    for reach in [Reach::Sandbox, Reach::ReadOnly] {
-        let (status, output) = fixture
-            .run("read_file", read("home/chatgpt.json"), reach)
-            .await;
-        assert_eq!(status, ToolStatus::Error);
-        assert!(!output.contains("SECRET"), "{output}");
-        let (status, _) = fixture
-            .run("read_file", read("home/outputs/a.log"), reach)
-            .await;
-        assert_eq!(status, ToolStatus::Ok);
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn plan_mode_reads_and_changes_nothing() {
-    let fixture = Fixture::new();
-    std::fs::write(fixture.path("project/a.txt"), "a").unwrap();
-    for command in [
-        "cat a.txt ../other/theirs.txt && ls sub",
-        "f=$(mktemp) && echo hi > $f && rm $f",
-        // Shells keep these in a temporary file.
-        "cat <<END\nhi\nEND",
-    ] {
-        let (status, output) = fixture.plan(command).await;
-        assert_eq!(status, ToolStatus::Ok, "{command}: {output}");
-    }
-    for command in [
-        "echo x > a.txt",
-        "echo x >> a.txt",
-        "rm a.txt",
-        "mv a.txt b.txt",
-        "touch sub/new.txt",
-        "mkdir new",
-        "python3 -c 'open(\"new.txt\", \"w\")'",
-        "echo x > .git/hooks/pre-commit",
-        "echo x > ../other/new.txt",
-        "mv ../project ../moved",
-        // Not even a server on this machine, which could be a database.
-        "python3 -c 'import socket as s; a=s.create_server((\"127.0.0.1\",0)); s.create_connection(a.getsockname())'",
-    ] {
-        let (status, output) = fixture.plan(command).await;
-        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
-    }
     let (status, output) = fixture
-        .run("apply_patch", add(Path::new("new.txt")), Reach::ReadOnly)
+        .run("read_file", read("home/chatgpt.json"), Reach::Sandbox)
         .await;
     assert_eq!(status, ToolStatus::Error);
-    assert!(output.contains("plan mode"), "{output}");
-
-    assert_eq!(
-        std::fs::read_to_string(fixture.path("project/a.txt")).unwrap(),
-        "a"
-    );
-    let mut left: Vec<_> = std::fs::read_dir(fixture.path("project"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    left.sort();
-    assert_eq!(left, [".git", "a.txt", "sub"]);
-    assert!(!fixture.path("other/new.txt").exists());
-}
-
-/// Commands may write to temporary folders, so a project in one must still
-/// be held shut.
-#[cfg(target_os = "macos")]
-#[tokio::test]
-async fn plan_mode_holds_for_a_project_in_a_temporary_folder() {
-    let fixture = Fixture::at(tempfile::tempdir().unwrap(), "project");
-    let root = fixture.path("");
-    let root = root.display().to_string();
-    let root = root.trim_end_matches('/');
-    let (status, output) = fixture.plan("echo x > ../other/new.txt").await;
-    assert_eq!(
-        status,
-        ToolStatus::Ok,
-        "the rest of the folder is open: {output}"
-    );
-    for command in [
-        "echo x > a.txt".to_owned(),
-        "rm -r sub".to_owned(),
-        "mv ../project ../moved".to_owned(),
-        format!("mv {root} {root}-moved"),
-    ] {
-        let (status, output) = fixture.plan(&command).await;
-        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
-    }
-    assert!(fixture.path("project/sub").is_dir());
-    assert!(!fixture.path("project/a.txt").exists());
+    assert!(!output.contains("SECRET"), "{output}");
+    let (status, _) = fixture
+        .run("read_file", read("home/outputs/a.log"), Reach::Sandbox)
+        .await;
+    assert_eq!(status, ToolStatus::Ok);
 }

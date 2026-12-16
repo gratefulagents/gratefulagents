@@ -2,7 +2,6 @@
 
 mod app;
 mod mcp;
-mod mode;
 mod transcript;
 
 use anyhow::Result;

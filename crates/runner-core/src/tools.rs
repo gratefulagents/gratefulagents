@@ -35,7 +35,7 @@ pub struct Tools {
     pub workspace: PathBuf,
     /// Where the full output of commands is kept.
     pub outputs: PathBuf,
-    /// What they may do without asking. None in a pod, which is limit enough.
+    /// What they may do without permission. None in a pod, which is limit enough.
     pub sandbox: Option<Sandbox>,
     /// The run's MCP servers.
     pub mcp: Arc<Servers>,
@@ -46,18 +46,11 @@ pub struct Tools {
 pub enum Reach {
     /// As far as the sandbox allows.
     Sandbox,
-    /// Plan mode: only tools that change nothing run, and commands cannot
-    /// change the project either.
-    ReadOnly,
-    /// As far as the user's own permissions, because they allowed it.
+    /// As far as the user's own permissions, because it was allowed.
     Full,
 }
 
-/// The tools that run in plan mode. Any other could change something, and
-/// that includes every tool of an MCP server, whatever the server says of it.
-const READ_ONLY_TOOLS: [&str; 3] = ["shell", "read_file", mcp::FIND_TOOLS];
-
-/// Permission a call needs from the user first.
+/// Permission a call needs first, from the reviewer or the user.
 pub struct Question {
     /// Exactly what they would allow.
     pub scope: String,
@@ -76,7 +69,7 @@ impl Question {
 }
 
 impl Tools {
-    /// What to ask the user before running `call`, if anything.
+    /// What has to be allowed before running `call`, if anything.
     pub fn question(&self, call: &Call) -> Option<Question> {
         let Question {
             scope,
@@ -148,13 +141,9 @@ impl Tools {
                 "The user stopped the run before this started.".into(),
             );
         }
-        let read_only = reach == Reach::ReadOnly;
-        if read_only && !READ_ONLY_TOOLS.contains(&call.name.as_str()) {
-            return (ToolStatus::Error, PLAN_MODE.into());
-        }
         let sandbox = self.sandbox.as_ref().filter(|_| reach != Reach::Full);
         let result = match call.name.as_str() {
-            "shell" => self.shell(call, sandbox, read_only, cancel).await,
+            "shell" => self.shell(call, sandbox, cancel).await,
             "read_file" => self.read_file(call).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
             other => match self.mcp.call(call, &self.outputs, cancel).await {
@@ -187,11 +176,11 @@ impl Tools {
             shell["properties"]["sandbox_permissions"] = json!({
                 "type": "string",
                 "enum": ["use_default", ESCALATED],
-                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which the user must approve."),
+                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first."),
             });
             shell["properties"]["justification"] = json!({
                 "type": "string",
-                "description": format!("With {ESCALATED}: a short question asking the user to allow this, saying what it is for."),
+                "description": format!("With {ESCALATED}: a short question asking to allow this, saying what it is for and how it serves what the user asked."),
             });
         }
         let mut tools = vec![
@@ -259,9 +248,6 @@ fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
 
 const ESCALATED: &str = "require_escalated";
 
-/// What the model is told when plan mode stops a call.
-pub const PLAN_MODE: &str = "The user chose plan mode, which changes nothing, so this did not run. Put it in your plan instead.";
-
 #[derive(Deserialize)]
 struct Shell {
     command: String,
@@ -281,7 +267,6 @@ impl Tools {
         &self,
         call: &Call,
         sandbox: Option<&Sandbox>,
-        read_only: bool,
         cancel: &CancellationToken,
     ) -> Result<(ToolStatus, String)> {
         let Shell {
@@ -303,15 +288,9 @@ impl Tools {
         let mut shell = match sandbox {
             Some(sandbox) => {
                 ensure!(sandbox::ENFORCED, "the user has not allowed this command");
-                sandbox.limit(&user_shell(), read_only)
+                sandbox.limit(&user_shell())
             }
-            None => {
-                ensure!(
-                    !read_only,
-                    "{PLAN_MODE} Commands cannot be held to plan mode here."
-                );
-                Command::new(user_shell())
-            }
+            None => Command::new(user_shell()),
         };
         let mut child = shell
             .args(["-lc", &command])
@@ -570,33 +549,6 @@ mod tests {
         // The id is the model's, so it must not choose the path.
         let full = std::fs::read_to_string(dir.path().join("outputs/call1.log")).unwrap();
         assert!(full.contains("\n10000\n"));
-    }
-
-    #[tokio::test]
-    async fn plan_mode_without_a_sandbox_runs_nothing_that_could_change_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let tools = Tools {
-            workspace: dir.path().into(),
-            outputs: dir.path().join("outputs"),
-            sandbox: None,
-            mcp: Default::default(),
-        };
-        let patch = "*** Begin Patch\n*** Add File: a.txt\n+a\n*** End Patch";
-        for (name, arguments) in [
-            ("shell", json!({"command": "touch a.txt"})),
-            ("apply_patch", json!({"patch": patch})),
-        ] {
-            let call = Call {
-                id: "c1".into(),
-                name: name.into(),
-                arguments,
-            };
-            let cancel = CancellationToken::new();
-            let (status, output) = tools.run(&call, Reach::ReadOnly, &cancel).await;
-            assert_eq!(status, ToolStatus::Error);
-            assert!(output.contains("plan mode"), "{output}");
-        }
-        assert!(!dir.path().join("a.txt").exists());
     }
 
     #[tokio::test]

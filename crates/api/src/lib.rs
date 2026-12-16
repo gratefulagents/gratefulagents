@@ -26,9 +26,6 @@
 //!   the meantime: those inputs are saved and returned instead.
 //! - **Answers** from the app are always the user's. A runner saves its
 //!   reviewer's answers, and can never save the user's.
-//! - **Mode** limits what the agent may do, and the user can change it at any
-//!   time. The runner asks for it before every action and model call, and
-//!   without an answer it stops rather than guess.
 //! - **Watching** a run sends the events after `after`, then what is waiting
 //!   (always, even if nothing), then the reply so far as one piece of live
 //!   text, then each change. Live text only ever follows the last event sent.
@@ -54,10 +51,9 @@ pub mod testing;
 use std::time::Duration;
 
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
-use runner_core::mode::Mode;
 use serde::{Deserialize, Serialize};
 
-pub use client::{Client, RunnerClient};
+pub use client::{Client, RunnerClient, Told};
 pub use error::{Code, Error};
 pub use server::{Caller, Ended, Launcher, Server, router};
 
@@ -78,8 +74,6 @@ pub struct Run {
     pub repo: String,
     pub branch: String,
     pub model: String,
-    /// What the agent may do without the user. It can change at any time.
-    pub mode: Mode,
     pub status: Status,
     /// Why its runner went away, for the user, if it is interrupted.
     #[serde(default)]
@@ -122,18 +116,16 @@ pub struct NewRun {
     pub branch: String,
     pub prompt: String,
     pub model: String,
-    pub mode: Mode,
 }
 
 impl NewRun {
-    pub fn new(repo: &str, branch: &str, prompt: &str, model: &str, mode: Mode) -> Self {
+    pub fn new(repo: &str, branch: &str, prompt: &str, model: &str) -> Self {
         Self {
             id: uuid::Uuid::now_v7().to_string(),
             repo: repo.into(),
             branch: branch.into(),
             prompt: prompt.into(),
             model: model.into(),
-            mode,
         }
     }
 
@@ -207,12 +199,6 @@ impl Message {
 pub struct AnswerTo {
     pub call_id: String,
     pub answer: Answer,
-}
-
-/// A run's mode, to set or as it is now.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunMode {
-    pub mode: Mode,
 }
 
 /// What watching a run reports, in order, as `service::Update` does locally.
@@ -527,13 +513,7 @@ mod tests {
 
     #[test]
     fn a_new_run_is_checked() {
-        let good = NewRun::new(
-            "https://github.com/o/r",
-            "main",
-            " Fix it ",
-            "gpt-5",
-            Mode::Auto,
-        );
+        let good = NewRun::new("https://github.com/o/r", "main", " Fix it ", "gpt-5");
         assert_eq!(good.clone().checked().unwrap().prompt, "Fix it");
         for bad in [
             NewRun {
@@ -559,7 +539,6 @@ mod tests {
         ] {
             assert_eq!(bad.checked().unwrap_err().code, Code::BadRequest);
         }
-        assert_eq!(serde_json::to_string(&Mode::Plan).unwrap(), r#""plan""#);
         let reviewer = r#"{"call_id":"c1","answer":"once","by":"reviewer"}"#;
         assert!(serde_json::from_str::<AnswerTo>(reviewer).is_err());
     }

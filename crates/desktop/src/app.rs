@@ -17,12 +17,18 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::{DEFAULT_MODEL, SignInMethod, SignInPrompt};
-use runner_core::mode::Mode;
+use runner_core::sandbox;
 use service::{Run, Service, Status};
 
 use crate::mcp::McpPage;
-use crate::mode::{self, NextMode};
 use crate::transcript::{Answered, Transcript};
+
+/// What the agent may do, shown under the message box.
+const ALLOWS: &str = if sandbox::ENFORCED {
+    "Grateful can read your files and change the ones in this folder. A reviewer model decides when it wants to go further."
+} else {
+    "Grateful can read your files and change the ones in this folder. A reviewer model decides before it runs any command."
+};
 
 pub struct App {
     service: Service,
@@ -34,8 +40,6 @@ pub struct App {
     _answers: Option<Subscription>,
     /// The folder for the next new run.
     folder: Option<PathBuf>,
-    /// The mode for the next new run: the one last chosen.
-    mode: Mode,
     composer: Entity<TextareaState>,
     sign_in: SignIn,
     error: Option<SharedString>,
@@ -72,7 +76,6 @@ impl App {
                 },
             );
         composer.update(cx, |composer, cx| composer.focus(window, cx));
-        mode::bind_keys(cx);
 
         let mut updates = service.watch_runs();
         let runs = cx.spawn(async move |this, cx| {
@@ -101,7 +104,6 @@ impl App {
             mcp: None,
             _answers: None,
             folder: None,
-            mode: Mode::default(),
             composer,
             sign_in,
             error: None,
@@ -113,24 +115,6 @@ impl App {
     fn shown_run(&self, cx: &gpui_kit::App) -> Option<&Run> {
         let id = &self.shown.as_ref()?.read(cx).run;
         self.runs.iter().find(|run| run.id == *id)
-    }
-
-    /// The shown run's mode, or the one a new run would get.
-    fn shown_mode(&self, cx: &gpui_kit::App) -> Mode {
-        self.shown_run(cx).map_or(self.mode, |run| run.mode)
-    }
-
-    fn next_mode(&mut self, cx: &mut Context<Self>) {
-        let mode = self.shown_mode(cx).next();
-        self.mode = mode;
-        let shown = self.shown.as_ref().map(|shown| shown.read(cx).run.clone());
-        if let Some(run) = shown.and_then(|id| self.runs.iter_mut().find(|run| run.id == id)) {
-            // Shown at once; the list of runs catches up.
-            run.mode = mode;
-            let (service, id) = (self.service.clone(), run.id.clone());
-            self.start(async move { service.set_mode(&id, mode).await }, cx);
-        }
-        cx.notify();
     }
 
     fn show(&mut self, run: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
@@ -211,9 +195,9 @@ impl App {
                     self.choose_folder(cx);
                     return;
                 };
-                let (text, mode) = (text.clone(), self.mode);
+                let text = text.clone();
                 tokio::spawn(async move {
-                    let run = service.create_run(&folder, DEFAULT_MODEL, mode, &text);
+                    let run = service.create_run(&folder, DEFAULT_MODEL, &text);
                     Ok(Some(run.await?.id))
                 })
             }
@@ -487,14 +471,6 @@ impl App {
                 .child(doing)
                 .into_any_element(),
         };
-        let (name, icon, allows) = mode::shown(self.shown_mode(cx));
-        let change_mode = Button::new("mode")
-            .ghost()
-            .small()
-            .icon(icon)
-            .label(name)
-            .tooltip("Change mode (Shift+Tab)")
-            .on_click(cx.listener(|this, _, _, cx| this.next_mode(cx)));
         v_flex()
             .w_full()
             .max_w(px(780.))
@@ -511,51 +487,43 @@ impl App {
                     .rounded(cx.theme().radius_lg)
                     .border_1()
                     .border_color(cx.theme().border)
+                    .child(Textarea::new(&self.composer).appearance(false))
                     .child(
-                        div()
-                            .key_context(mode::CONTEXT)
-                            .on_action(cx.listener(|this, _: &NextMode, _, cx| this.next_mode(cx)))
-                            .child(Textarea::new(&self.composer).appearance(false)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(h_flex().gap_1().child(change_mode).child(left))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .children(working.map(|run| {
-                                        Button::new("stop").small().label("Stop").on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                let service = this.service.clone();
-                                                let run = run.clone();
-                                                this.start(
-                                                    async move { service.cancel_run(&run).await },
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                    }))
-                                    .child(
-                                        Button::new("send")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::ArrowUp)
-                                            .tooltip("Send")
-                                            .disabled(empty)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx);
-                                            })),
-                                    ),
-                            ),
+                        h_flex().w_full().justify_between().child(left).child(
+                            h_flex()
+                                .gap_2()
+                                .children(working.map(|run| {
+                                    Button::new("stop")
+                                        .small()
+                                        .label("Stop")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let service = this.service.clone();
+                                            let run = run.clone();
+                                            this.start(
+                                                async move { service.cancel_run(&run).await },
+                                                cx,
+                                            );
+                                        }))
+                                }))
+                                .child(
+                                    Button::new("send")
+                                        .primary()
+                                        .small()
+                                        .icon(IconName::ArrowUp)
+                                        .tooltip("Send")
+                                        .disabled(empty)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.send(window, cx);
+                                        })),
+                                ),
+                        ),
                     ),
             )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(allows),
+                    .child(ALLOWS),
             )
     }
 }

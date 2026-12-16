@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use runner_core::event::{Answerer, Event, Live, Outcome};
-use runner_core::mode::Mode;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -310,7 +309,6 @@ impl Server for Memory {
             repo: new.repo,
             branch: new.branch,
             model: new.model,
-            mode: new.mode,
             status: Status::Running,
             problem: None,
             updated_at: now(),
@@ -399,13 +397,6 @@ impl Server for Memory {
         })
     }
 
-    async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
-        self.change(run, |entry| {
-            entry.run.mode = mode;
-            Ok(((), None))
-        })
-    }
-
     async fn watch_run(&self, run: &str, after: i64) -> Result<mpsc::Receiver<Update>> {
         self.shared.lock().entry(run)?;
         let (sender, receiver) = mpsc::channel(256);
@@ -467,13 +458,6 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         state.entry(&runner.run)?.leads(runner)?;
         state.access_token()
-    }
-
-    async fn mode(&self, runner: &Runner) -> Result<Mode> {
-        let mut state = self.shared.lock();
-        let entry = state.entry(&runner.run)?;
-        entry.leads(runner)?;
-        Ok(entry.run.mode)
     }
 }
 
