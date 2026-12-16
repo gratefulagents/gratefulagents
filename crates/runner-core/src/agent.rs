@@ -356,6 +356,21 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                  are told why: find a safer way that stays within the sandbox, or stop and tell \
                  the user what you need.",
             );
+            if !self.tools.rules.is_empty() {
+                let rules = self
+                    .tools
+                    .rules
+                    .iter()
+                    .map(|rule| format!("\n- {}", rule.shown()));
+                text.push_str(&format!(
+                    "\n\n\
+                     In this project the user always lets these run outside the sandbox, so run \
+                     them plainly, without sandbox_permissions. … stands for any more arguments. \
+                     One joined to other commands, or with variables, patterns or files it \
+                     prints to, is not covered.{}",
+                    rules.collect::<String>()
+                ));
+            }
         }
         if let Some(github) = &self.tools.github {
             text.push_str(&format!("\n\n{}", github.instructions()));

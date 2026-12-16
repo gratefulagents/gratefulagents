@@ -39,6 +39,7 @@ impl Fixture {
             outputs,
             commands: Default::default(),
             sandbox,
+            rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
             github: None,
@@ -385,6 +386,50 @@ async fn typing_into_a_command_outside_the_sandbox_asks_again() {
         let (_, output) = fixture.run("write_stdin", stop, Reach::Sandbox).await;
         assert!(output.contains("is over"), "{output}");
     }
+}
+
+/// A rule runs what it covers with no question, as far out as the user let it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
+    let mut fixture = Fixture::new();
+    let script = fixture.path("project/out.sh");
+    std::fs::write(
+        &script,
+        "echo $1 >> ../other/new.txt; cat ../home/chatgpt.json",
+    )
+    .unwrap();
+    let command = |command: &str, permissions: &str| {
+        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        call("shell", arguments)
+    };
+    let plain = command("sh out.sh 1 2>&1 | tail -5", "use_default");
+    let shut = runner_core::rules::offer("sh out.sh 1", false).unwrap();
+    let free = runner_core::rules::offer("sh out.sh 1", true).unwrap();
+
+    fixture.tools.rules = shut;
+    for permissions in ["use_default", "require_escalated"] {
+        let covered = command("sh out.sh 1", permissions);
+        assert!(fixture.tools.question(&covered).is_none(), "{permissions}");
+    }
+    let freer = command("sh out.sh 1", "require_user");
+    assert!(fixture.tools.question(&freer).is_some());
+    let other = command("sh out.sh 2", "require_escalated");
+    assert!(fixture.tools.question(&other).is_some());
+    let cancel = CancellationToken::new();
+    let (_, output) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    assert!(!output.contains("SECRET"), "{output}");
+    let written = || std::fs::read_to_string(fixture.path("other/new.txt"));
+    assert_eq!(written().unwrap(), "1\n");
+    let (status, _) = fixture.shell("sh out.sh 2").await;
+    assert_eq!(status, ToolStatus::Error);
+    assert_eq!(written().unwrap(), "1\n");
+
+    fixture.tools.rules = free;
+    assert!(fixture.tools.question(&freer).is_none());
+    let (status, output) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert!(output.contains("SECRET"), "{output}");
 }
 
 #[test]

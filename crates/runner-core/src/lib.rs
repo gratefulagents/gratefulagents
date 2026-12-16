@@ -14,6 +14,7 @@ pub mod github;
 pub mod mcp;
 pub mod patch;
 pub mod review;
+pub mod rules;
 pub mod sandbox;
 pub mod setup;
 pub mod skills;

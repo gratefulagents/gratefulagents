@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use runner_core::chatgpt::ModelChoice;
 use runner_core::connectors;
 use runner_core::mcp::{self, Config, Server, Start};
+use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
@@ -229,6 +230,13 @@ impl Setup for RunSetup {
                 None => "none yet",
             }
         ));
+        let rules = service.rules(&self.folder)?;
+        if !rules.is_empty() {
+            text.push_str("\nAlways run outside the sandbox in this project:\n");
+            for rule in rules {
+                text.push_str(&format!("- {}\n", rule.shown()));
+            }
+        }
         let names = service.value_names()?;
         if !names.is_empty() {
             text.push_str(&format!(
@@ -286,6 +294,15 @@ impl Setup for RunSetup {
             Change::SetDefaults { model } => service.set_defaults(&Defaults {
                 model: Some(model.clone()),
             }),
+            Change::AllowCommand { .. } => {
+                let rules = change.rules().context("the command cannot be covered")?;
+                service.add_rules(&self.folder, rules)
+            }
+            Change::ForgetCommand { command } => {
+                let rules = service.rules(&self.folder)?;
+                let rule = rules.iter().find(|rule| rule.shown() == *command);
+                service.remove_rule(&self.folder, rule.context("it is not there any more")?)
+            }
             Change::RemoveSkill { name } => service.remove_skill(name),
             Change::Forget { text } => service.change_instructions(|now| {
                 agent::forgotten(now, text)
@@ -308,6 +325,10 @@ impl Setup for RunSetup {
 
     async fn models(&self) -> Result<Vec<ModelChoice>> {
         self.service.models().await
+    }
+
+    async fn rules(&self) -> Result<Vec<Rule>> {
+        self.service.rules(&self.folder)
     }
 
     fn about_workspace(&self) -> Option<String> {

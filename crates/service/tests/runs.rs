@@ -626,6 +626,64 @@ async fn a_command_waits_to_be_allowed() {
     assert_eq!(status(&fixture.service, &run).await, Status::Done);
 }
 
+/// "Always" to a command holds for later runs in the project and its copies,
+/// for what the user was shown and no more, until they take it back.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
+    let make = |id: &str, command: &str, permissions: &str| {
+        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        reply(&[calls(id, "shell", arguments)])
+    };
+    let fixture = Fixture::new([
+        make("c1", "make check", "require_user"),
+        reply(&[says("Done.")]),
+        make("c2", "make check N=2 2>&1 | tail -3", "use_default"),
+        reply(&[says("Done.")]),
+        make("c3", "make other", "require_user"),
+        make("c4", "make check", "require_user"),
+        make("c5", "make check", "require_user"),
+    ])
+    .await;
+    let (service, project) = (&fixture.service, fixture.workspace.path());
+    // Which sandbox it runs in shows in what it may read.
+    let secret = fixture.home.path().join("chatgpt.json");
+    let make = format!(
+        "check:\n\t@grep -c acct_1 '{0}'; echo n=$(N)\nother:\n\t@echo\n",
+        secret.display()
+    );
+    std::fs::write(project.join("Makefile"), &make).unwrap();
+
+    let run = fixture.start("Check it").await;
+    asked(service, &run, "c1").await;
+    assert_eq!(service.rules(project).unwrap(), []);
+    service.answer(&run.id, "c9", Answer::Always).await.unwrap();
+    assert_eq!(service.rules(project).unwrap(), []);
+    service.answer(&run.id, "c1", Answer::Always).await.unwrap();
+    until(service, &run, finished).await;
+    let rules = service.rules(project).unwrap();
+    let shown: Vec<String> = rules.iter().map(|rule| rule.shown()).collect();
+    assert_eq!(shown, ["make check …"]);
+
+    let run = fixture.start("Check it again").await;
+    let updates = until(service, &run, finished).await;
+    let (status, output) = result(&updates, "c2");
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert!(output.starts_with("1\nn=2"), "{output}");
+    let told = body(&fixture.http.requests()[2])["instructions"].to_string();
+    assert!(told.contains("- make check …"), "{told}");
+
+    // Not another target, nor another project, nor once it is taken back.
+    let run = fixture.start("Something else").await;
+    asked(service, &run, "c3").await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = service.create_run(elsewhere.path(), "gpt-test", "Check this");
+    asked(service, &run.await.unwrap(), "c4").await;
+    service.remove_rule(project, &rules[0]).unwrap();
+    let run = fixture.start("Check it").await;
+    asked(service, &run, "c5").await;
+}
+
 #[tokio::test]
 async fn a_refused_command_does_not_run_and_the_model_is_told() {
     let fixture = Fixture::new([

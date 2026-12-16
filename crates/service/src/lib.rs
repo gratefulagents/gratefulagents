@@ -7,6 +7,7 @@
 mod db;
 mod git;
 mod mcp;
+mod rules;
 mod setup;
 mod worktree;
 
@@ -234,8 +235,12 @@ impl Service {
     }
 
     /// Answer the [`Event::Asked`] a run stopped at. Does nothing if it is no
-    /// longer waiting for that.
+    /// longer waiting for that. "Always" to a command also saves the rules of
+    /// [`runner_core::rules::always`] for its project.
     pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<()> {
+        if answer == Answer::Always {
+            self.save_rules(run, call_id).await?;
+        }
         if let Some(run) = self.0.db.answer(run, call_id, answer).await? {
             self.launch(&run, CancellationToken::new());
         }
@@ -472,6 +477,8 @@ impl Service {
             false => self.run_servers(&run.id, &workspace, &folder),
         };
         let commands = self.run_commands(&run.id);
+        // If they cannot be read, the agent asks as if there were none.
+        let rules = self.rules(&folder).unwrap_or_default();
         let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
             service: self.clone(),
             workspace: workspace.clone(),
@@ -487,6 +494,7 @@ impl Service {
                     outputs,
                     commands,
                     sandbox,
+                    rules,
                     mcp,
                     setup: Some(setup),
                     // Commands here use the user's own sign-in.

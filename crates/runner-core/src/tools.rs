@@ -20,6 +20,7 @@ use crate::event::{Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
 use crate::patch;
+use crate::rules::{self, Rule};
 use crate::sandbox::{self, Sandbox};
 use crate::setup;
 
@@ -44,6 +45,8 @@ pub struct Tools {
     pub commands: Arc<Commands>,
     /// What they may do without permission. None in a pod, which is limit enough.
     pub sandbox: Option<Sandbox>,
+    /// The commands the user always lets run outside it in this project.
+    pub rules: Vec<Rule>,
     /// The run's MCP servers.
     pub mcp: Arc<Servers>,
     /// Grateful's own setup, where the agent may change it.
@@ -136,7 +139,13 @@ impl Tools {
                 if sandbox::ENFORCED && !shell.wants_out() {
                     return None;
                 }
-                let free = shell.sandbox_permissions.as_deref() == Some(ASK_USER);
+                let free = shell.free();
+                match self.by_rule(call) {
+                    Some(Reach::Full) => return None,
+                    // It needs to be free of any sandbox, and is not yet.
+                    Some(_) if !free => return None,
+                    _ => {}
+                }
                 let mut reason = shell
                     .justification
                     .filter(|reason| !reason.trim().is_empty())
@@ -196,6 +205,16 @@ impl Tools {
         }
     }
 
+    /// How far the user always lets `call` reach, if it is a command that
+    /// their rules cover.
+    fn by_rule(&self, call: &Call) -> Option<Reach> {
+        if call.name != "shell" || self.rules.is_empty() {
+            return None;
+        }
+        let shell: Shell = arguments(call).ok()?;
+        rules::reach(&self.rules, &shell.command, &self.workspace)
+    }
+
     /// The files `patch` changes that need the user's permission, by where
     /// they really are: a link must not pass for a file in the project.
     /// Grateful's own files need more than that, so they are not among them.
@@ -227,6 +246,10 @@ impl Tools {
             let allowed = reach == Reach::Full;
             return setup::run(setup.as_ref(), &self.mcp, call, allowed, cancel).await;
         }
+        let reach = match reach {
+            Reach::Sandbox => self.by_rule(call).unwrap_or(reach),
+            allowed => allowed,
+        };
         let sandbox = self
             .sandbox
             .as_ref()
@@ -405,7 +428,22 @@ struct Shell {
     justification: Option<String>,
 }
 
+/// The command `call` asks to run outside the sandbox, and whether with none at
+/// all, if it is one.
+pub(crate) fn wants_out(call: &Call) -> Option<(String, bool)> {
+    if call.name != "shell" {
+        return None;
+    }
+    let shell: Shell = arguments(call).ok()?;
+    let free = shell.free();
+    (shell.wants_out() || !sandbox::ENFORCED).then_some((shell.command, free))
+}
+
 impl Shell {
+    fn free(&self) -> bool {
+        self.sandbox_permissions.as_deref() == Some(ASK_USER)
+    }
+
     fn wants_out(&self) -> bool {
         matches!(
             self.sandbox_permissions.as_deref(),
@@ -758,6 +796,7 @@ mod tests {
             outputs: dir.join("outputs"),
             commands: Default::default(),
             sandbox: None,
+            rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
             github: Some(GitHub {

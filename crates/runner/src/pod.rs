@@ -410,6 +410,7 @@ async fn run(
             commands: commands.clone(),
             // The pod is the limit.
             sandbox: None,
+            rules: Vec::new(),
             // Nobody has looked at what the repository would start.
             mcp: Default::default(),
             // The user's setup is not reachable from a pod yet.
