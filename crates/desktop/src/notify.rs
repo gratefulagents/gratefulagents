@@ -1,0 +1,290 @@
+//! Telling the user when a run finishes, fails or needs an answer while the
+//! app is not in front, here or in the cloud: a count on the Dock icon, which
+//! bounces once, and a notification that opens the run.
+//!
+//! macOS posts notifications only for an app in a bundle, with an identity of
+//! its own. The app as `cargo run` starts it has none, so GPUI leaves them out
+//! and it gets the count and the bounce alone.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{App, Context, SharedString, SystemNotification, Window};
+use service::Status;
+
+use crate::runs::{Listed, Place, RunId};
+
+/// What there is to tell about a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    Done,
+    /// It failed, or stopped by itself.
+    Ended,
+    Asking,
+}
+
+/// What the user has been told and has not looked at yet.
+pub struct Notices {
+    /// Where turning them off is kept.
+    file: PathBuf,
+    pub on: bool,
+    /// How each run was when last listed.
+    seen: HashMap<RunId, Status>,
+    /// The runs with news the user has not looked at, oldest first.
+    unseen: Vec<RunId>,
+}
+
+impl Notices {
+    pub fn new(home: &Path) -> Self {
+        let file = home.join("notifications");
+        let off = std::fs::read_to_string(&file).is_ok_and(|said| said.trim() == "off");
+        Self {
+            file,
+            on: !off,
+            seen: HashMap::new(),
+            unseen: Vec::new(),
+        }
+    }
+
+    /// The runs in `list` that the user is to hear about now, if they are
+    /// `away` from the app: those that were at work when last listed.
+    pub fn listed<'a>(&mut self, list: &'a [Listed], away: bool) -> Vec<(&'a Listed, News)> {
+        let mut news = Vec::new();
+        for run in list {
+            let before = self.seen.insert(run.id.clone(), run.status);
+            if before != Some(Status::Running) {
+                continue;
+            }
+            let what = match run.status {
+                Status::Done => News::Done,
+                Status::Failed | Status::Limit | Status::Interrupted => News::Ended,
+                Status::Asking => News::Asking,
+                // The user stopped it, or it is still at work.
+                Status::Stopped | Status::Running => continue,
+            };
+            if self.on && away {
+                self.unseen.retain(|id| *id != run.id);
+                self.unseen.push(run.id.clone());
+                news.push((run, what));
+            }
+        }
+        // Those at work again or gone are no news.
+        let stale = |id: &RunId| {
+            let now = list.iter().find(|run| run.id == *id);
+            now.is_none_or(|run| run.status == Status::Running)
+        };
+        self.unseen.retain(|id| !stale(id));
+        self.seen
+            .retain(|id, _| list.iter().any(|run| run.id == *id));
+        news
+    }
+
+    /// The user looked at `run`.
+    pub fn looked_at(&mut self, run: &RunId) {
+        self.unseen.retain(|id| id != run);
+    }
+
+    /// How many runs have news the user has not looked at.
+    pub fn count(&self) -> usize {
+        self.unseen.len()
+    }
+
+    /// Turn them on or off, from now on.
+    pub fn switch(&mut self) -> std::io::Result<()> {
+        self.on = !self.on;
+        self.unseen.clear();
+        let said = if self.on { "on" } else { "off" };
+        std::fs::write(&self.file, said)
+    }
+
+    /// The run a notification is about.
+    pub fn run_of(&self, tag: &str) -> Option<RunId> {
+        self.seen.keys().find(|id| tag_of(id) == tag).cloned()
+    }
+}
+
+fn tag_of(run: &RunId) -> String {
+    match run.place {
+        Place::Here => format!("here:{}", run.id),
+        Place::Cloud => format!("cloud:{}", run.id),
+    }
+}
+
+impl crate::app::App {
+    /// Tell the user what is new in `list`, if they are away, and count it on
+    /// the Dock.
+    pub(crate) fn notice(&mut self, list: &[Listed], window: &Window, cx: &mut App) {
+        let away = !window.is_window_active();
+        for (run, news) in self.notices.listed(list, away) {
+            tell(run, news, window, cx);
+        }
+        self.looked(window, cx);
+    }
+
+    /// The user sees the run shown, if they look at the app at all.
+    pub(crate) fn looked(&mut self, window: &Window, cx: &App) {
+        if window.is_window_active()
+            && let Some(shown) = &self.shown
+        {
+            let run = shown.read(cx).run.clone();
+            self.notices.looked_at(&run);
+        }
+        badge(self.notices.count());
+    }
+
+    /// Show the run the notification `tag` is about.
+    pub(crate) fn open_notified(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(run) = self.notices.run_of(tag) {
+            self.show(Some(run), window, cx);
+        }
+    }
+
+    /// Turn notifications on or off, from now on.
+    pub(crate) fn switch_notices(&mut self, cx: &mut Context<Self>) {
+        let switched = self.notices.switch().map_err(anyhow::Error::from);
+        badge(self.notices.count());
+        self.done(switched, cx);
+    }
+}
+
+/// Tell the user `news` of `run`, as far as this app can.
+pub fn tell(run: &Listed, news: News, window: &Window, cx: &mut App) {
+    window.request_attention();
+    let body = match (news, run.status) {
+        (News::Done, _) => "It is done.",
+        (News::Asking, _) => "It needs your answer.",
+        (_, Status::Limit) => "It stopped after too many steps.",
+        (_, Status::Interrupted) => "It stopped unexpectedly.",
+        _ => "It failed.",
+    };
+    cx.show_system_notification(SystemNotification {
+        tag: tag_of(&run.id).into(),
+        title: SharedString::from(run.title.clone()),
+        body: body.into(),
+        actions: Vec::new(),
+    });
+}
+
+/// Show `count` on the app's Dock icon, or nothing for none.
+#[cfg(target_os = "macos")]
+pub fn badge(count: usize) {
+    use std::ffi::{CString, c_char, c_void};
+
+    type Object = *mut c_void;
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Object;
+        fn sel_registerName(name: *const c_char) -> Object;
+        fn objc_msgSend();
+    }
+    let label = (count > 0).then(|| CString::new(count.to_string()).expect("digits"));
+    // SAFETY: each message is sent with the types its method takes, on the
+    // main thread, where the app's own work runs.
+    unsafe {
+        let send = objc_msgSend as unsafe extern "C" fn();
+        let ask: unsafe extern "C" fn(Object, Object) -> Object = std::mem::transmute(send);
+        let with_text: unsafe extern "C" fn(Object, Object, *const c_char) -> Object =
+            std::mem::transmute(send);
+        let with: unsafe extern "C" fn(Object, Object, Object) = std::mem::transmute(send);
+        let app = ask(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        );
+        let tile = ask(app, sel_registerName(c"dockTile".as_ptr()));
+        let text = match &label {
+            Some(label) => with_text(
+                objc_getClass(c"NSString".as_ptr()),
+                sel_registerName(c"stringWithUTF8String:".as_ptr()),
+                label.as_ptr(),
+            ),
+            None => std::ptr::null_mut(),
+        };
+        with(tile, sel_registerName(c"setBadgeLabel:".as_ptr()), text);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn badge(_count: usize) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(id: &str, place: Place, status: Status) -> Listed {
+        Listed {
+            id: RunId {
+                place,
+                id: id.into(),
+            },
+            title: id.into(),
+            source: String::new(),
+            folder: None,
+            workspace: None,
+            worktree: None,
+            model: String::new(),
+            effort: None,
+            status,
+            problem: None,
+            commands: Vec::new(),
+            updated_at: 0,
+        }
+    }
+
+    fn told(notices: &mut Notices, list: &[Listed], away: bool) -> Vec<(String, News)> {
+        let news = notices.listed(list, away);
+        news.into_iter()
+            .map(|(run, news)| (run.title.clone(), news))
+            .collect()
+    }
+
+    #[test]
+    fn the_user_hears_of_what_ended_while_they_were_away() {
+        let home = tempfile::tempdir().unwrap();
+        let mut notices = Notices::new(home.path());
+        let at_work = [
+            run("a", Place::Here, Status::Running),
+            run("b", Place::Cloud, Status::Running),
+            run("c", Place::Here, Status::Running),
+            run("d", Place::Here, Status::Running),
+            run("e", Place::Here, Status::Done),
+        ];
+        assert!(told(&mut notices, &at_work, true).is_empty(), "nothing new");
+        let ended = [
+            run("a", Place::Here, Status::Done),
+            run("b", Place::Cloud, Status::Asking),
+            run("c", Place::Here, Status::Failed),
+            // The user stopped it.
+            run("d", Place::Here, Status::Stopped),
+            run("e", Place::Here, Status::Done),
+        ];
+        let news = told(&mut notices, &ended, true);
+        let expected = [
+            ("a".to_owned(), News::Done),
+            ("b".to_owned(), News::Asking),
+            ("c".to_owned(), News::Ended),
+        ];
+        assert_eq!(news, expected);
+        assert_eq!(notices.count(), 3);
+        assert!(told(&mut notices, &ended, true).is_empty(), "told once");
+
+        // Looked at, or at work again: no longer counted.
+        notices.looked_at(&ended[0].id);
+        let again = [
+            run("b", Place::Cloud, Status::Running),
+            run("c", Place::Here, Status::Failed),
+        ];
+        told(&mut notices, &again, true);
+        assert_eq!(notices.count(), 1);
+        assert_eq!(notices.run_of("here:c"), Some(again[1].id.clone()));
+
+        // Nobody is told while they look, or once it is off, even later.
+        let asked = [run("b", Place::Cloud, Status::Asking)];
+        assert!(told(&mut notices, &asked, false).is_empty());
+        notices.switch().unwrap();
+        assert_eq!(notices.count(), 0);
+        let mut later = Notices::new(home.path());
+        assert!(!later.on);
+        told(&mut later, &again, true);
+        assert!(told(&mut later, &asked, true).is_empty());
+    }
+}
