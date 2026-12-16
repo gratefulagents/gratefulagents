@@ -8,6 +8,7 @@ use api::{
 use runner_core::event::{Answerer, Event, Live, Outcome};
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
+use std::time::Duration;
 use tracing::error;
 use uuid::Uuid;
 
@@ -18,6 +19,10 @@ pub(crate) type Tx = Transaction<'static, Postgres>;
 /// The most live text a reply keeps, in bytes. Every watcher reads it again
 /// as it grows.
 const LIVE_MAX: i32 = 1 << 20;
+
+/// How old a runner may be and still wait for another turn. Its pod may only
+/// run for so long, so this leaves every turn at least as much again.
+const REUSED_FOR: Duration = Duration::from_secs(api::pod::LIFE.as_secs() / 2);
 
 /// A run as the server holds it.
 pub(crate) struct State {
@@ -143,7 +148,8 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     let mut tx = begin(&server.0.pool).await?;
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
-         updated_at) VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms()) \
+         updated_at, launched_at, disk) \
+         VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms(), now_ms(), TRUE) \
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(id)
@@ -175,7 +181,7 @@ pub(crate) async fn send_message(server: &PgServer, id: Uuid, text: &str) -> Res
     insert_input(&mut tx, id, &Event::User { text: text.into() }).await?;
     touch(&mut tx, id).await?;
     if state.run.status != Status::Running {
-        relaunch(&mut tx, &state, false).await?;
+        resume(&mut tx, &state, false).await?;
     }
     notify(&mut tx, "run", id).await?;
     // Unlike the rest, a message is not safe to send again.
@@ -212,7 +218,7 @@ pub(crate) async fn answer(server: &PgServer, id: Uuid, answer: AnswerTo) -> Res
         reason: None,
     };
     insert_input(&mut tx, id, &answered).await?;
-    relaunch(&mut tx, &state, false).await?;
+    resume(&mut tx, &state, false).await?;
     notify(&mut tx, "run", id).await?;
     commit(tx).await
 }
@@ -228,9 +234,9 @@ pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
                 .await
                 .map_err(db)?;
         }
-        // Nothing works on a run that is asking, so start a runner that is
-        // told to stop: it records how the run ended.
-        Status::Asking => relaunch(&mut tx, &state, true).await?,
+        // Nothing works on a run that is asking, so set a runner going that
+        // is told to stop: it records how the run ended.
+        Status::Asking => resume(&mut tx, &state, true).await?,
         _ => return Ok(()),
     }
     notify(&mut tx, "run", id).await?;
@@ -373,20 +379,116 @@ pub(crate) async fn ended(server: &PgServer, runner: &Runner, why: &str) -> Resu
     commit(tx).await
 }
 
-/// `runner` is gone: if it was in charge, the run is interrupted, so the
-/// user's next message starts it again.
+/// `runner` is gone, so it waits no more. If it was at work, the run is
+/// interrupted, and the user's next message starts it again. If it had not
+/// taken up its work yet, a new runner does.
 pub(crate) async fn end(tx: &mut Tx, runner: &Runner, why: &str) -> Result<()> {
     let id = run_id(&runner.run)?;
-    if lock(tx, id).await?.leads(runner).is_ok() {
-        interrupt(tx, id, why).await?;
+    let state = lock(tx, id).await?;
+    if runner.attempt != state.attempt {
+        return Ok(());
     }
-    Ok(())
+    let called: Option<i64> =
+        sqlx::query_scalar("UPDATE runs SET waits_until = 0 WHERE id = $1 RETURNING called_at")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    if called.is_some() {
+        replace(tx, &state).await
+    } else if state.run.status == Status::Running {
+        interrupt(tx, id, why).await
+    } else {
+        Ok(())
+    }
+}
+
+/// What a runner that asks for it is to do next.
+pub(crate) enum Next {
+    Work,
+    /// Nothing yet. It may wait for this long.
+    Wait(Duration),
+}
+
+/// What `runner` is to do next: the work its run has, which it has then
+/// taken up, or wait, for no longer than `idle`. [`Code::Replaced`] if it is
+/// to go.
+pub(crate) async fn next(server: &PgServer, runner: &Runner, idle: Duration) -> Result<Next> {
+    let id = run_id(&runner.run)?;
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    if runner.attempt != state.attempt {
+        return Err(Error::replaced());
+    }
+    if state.run.status == Status::Running {
+        sqlx::query("UPDATE runs SET waits_until = NULL, called_at = NULL WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        commit(tx).await?;
+        return Ok(Next::Work);
+    }
+    let left: i64 = sqlx::query_scalar(
+        "UPDATE runs SET waits_until = \
+         COALESCE(waits_until, LEAST(now_ms() + $2, launched_at + $3)) \
+         WHERE id = $1 RETURNING waits_until - now_ms()",
+    )
+    .bind(id)
+    .bind(idle.as_millis() as i64)
+    .bind(REUSED_FOR.as_millis() as i64)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    let left = u64::try_from(left).unwrap_or_default();
+    if left == 0 {
+        sqlx::query("UPDATE runs SET waits_until = 0 WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+    }
+    commit(tx).await?;
+    match left {
+        0 => Err(Error::replaced()),
+        left => Ok(Next::Wait(Duration::from_millis(left))),
+    }
+}
+
+/// `runner` has no machine to run on: let a waiting one go, unless `runner`
+/// is no longer needed.
+pub(crate) async fn crowded(server: &PgServer, runner: &Runner) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = read(&mut *tx, run_id(&runner.run)?).await?;
+    if state.leads(runner).is_ok() {
+        make_room(&mut tx).await?;
+    }
+    commit(tx).await
+}
+
+/// Let the runner go that has waited longest. Whether there was one. Its
+/// run keeps its disk, so its next runner finds the files as they are.
+pub(crate) async fn make_room(tx: &mut Tx) -> Result<bool> {
+    let freed: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE runs SET waits_until = 0 WHERE id = (SELECT id FROM runs \
+         WHERE waits_until > now_ms() AND status <> 'running' \
+         ORDER BY waits_until LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if let Some(id) = freed {
+        // It asks again, and is told to go.
+        notify(tx, "run", id).await?;
+    }
+    Ok(freed.is_some())
 }
 
 /// Mark the run, which is locked, interrupted for the reason `why`.
 pub(crate) async fn interrupt(tx: &mut Tx, id: Uuid, why: &str) -> Result<()> {
     sqlx::query(
-        "UPDATE runs SET status = 'interrupted', problem = $2, updated_at = now_ms() WHERE id = $1",
+        "UPDATE runs SET status = 'interrupted', problem = $2, waits_until = 0, called_at = NULL, \
+         updated_at = now_ms() WHERE id = $1",
     )
     .bind(id)
     .bind(plain(why))
@@ -397,13 +499,40 @@ pub(crate) async fn interrupt(tx: &mut Tx, id: Uuid, why: &str) -> Result<()> {
     notify(tx, "run", id).await
 }
 
+/// Mark the run, which is locked, running: with the runner that waits for it,
+/// or else a new one. It is told to stop from the start if `stop`.
+async fn resume(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
+    let called = sqlx::query(
+        "UPDATE runs SET status = 'running', problem = NULL, called_at = now_ms(), \
+         stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms() \
+         WHERE id = $1 AND waits_until > now_ms()",
+    )
+    .bind(state.id)
+    .bind(stop)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    match called.rows_affected() {
+        0 => relaunch(tx, state, stop).await,
+        _ => reset_reply(tx, state.id).await,
+    }
+}
+
+/// Give the run, which is locked, a new runner in place of one that has not
+/// taken up its work.
+pub(crate) async fn replace(tx: &mut Tx, state: &State) -> Result<()> {
+    relaunch(tx, state, state.stop).await?;
+    notify(tx, "run", state.id).await
+}
+
 /// Mark the run, which is locked, running with a new runner, told to stop
 /// from the start if `stop`. The one before is stopped first.
 async fn relaunch(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
     let id = state.id;
     sqlx::query(
         "UPDATE runs SET attempt = attempt + 1, status = 'running', problem = NULL, \
-         stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms() WHERE id = $1",
+         stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms(), \
+         launched_at = now_ms(), waits_until = NULL, called_at = NULL, disk = TRUE WHERE id = $1",
     )
     .bind(id)
     .bind(stop)
@@ -418,7 +547,8 @@ async fn relaunch(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
     notify(tx, "launch", id).await
 }
 
-/// Ask for `attempt` of the run to be started or stopped, once `tx` commits.
+/// Ask for `attempt` of the run to be started or stopped, or for the run's
+/// disk to be deleted, once `tx` commits.
 pub(crate) async fn queue(tx: &mut Tx, id: Uuid, attempt: i64, action: &str) -> Result<()> {
     sqlx::query("INSERT INTO launches (run_id, attempt, action) VALUES ($1, $2, $3)")
         .bind(id)

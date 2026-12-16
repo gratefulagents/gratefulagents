@@ -1,8 +1,8 @@
-//! The pod a runner runs in.
+//! The pod a runner runs in, and the disk its run has.
 
 use api::Runner;
 use api::pod::{AUDIENCE, RUN, SERVER, TOKEN_FILE, WORK};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use serde_json::json;
 
 use crate::{FINALIZER, LABEL, NAME, RUN_LABEL, Settings};
@@ -19,6 +19,29 @@ const WORK_DIR: &str = "/work";
 /// Long enough for the runner to save what it has, when its pod is deleted.
 const GRACE: i64 = 30;
 
+/// The name of the disk of the run with the id `run`.
+pub fn disk_name(run: &str) -> String {
+    format!("run-{run}")
+}
+
+/// The disk of the run with the id `run`, for one pod after another: the
+/// runner itself makes sure that no two work on it at once.
+pub fn disk(run: &str, settings: &Settings) -> PersistentVolumeClaim {
+    let disk = json!({
+        "metadata": {
+            "name": disk_name(run),
+            "namespace": settings.namespace,
+            "labels": {LABEL: NAME, RUN_LABEL: run},
+        },
+        "spec": {
+            "accessModes": ["ReadWriteOnce"],
+            "storageClassName": settings.storage_class,
+            "resources": {"requests": {"storage": settings.disk}},
+        },
+    });
+    serde_json::from_value(disk).expect("a claim is plain data")
+}
+
 /// `runner`'s pod, which runs the image's own command, `runner pod`.
 ///
 /// It is made to hold a repository it cannot trust: the agent runs commands
@@ -29,7 +52,7 @@ pub fn pod(runner: &Runner, settings: &Settings) -> Pod {
     let resources = json!({
         "cpu": settings.cpu,
         "memory": settings.memory,
-        "ephemeral-storage": settings.disk,
+        "ephemeral-storage": settings.tmp,
     });
     let mut requests = resources.clone();
     requests["cpu"] = json!(settings.cpu_request);
@@ -60,6 +83,8 @@ pub fn pod(runner: &Runner, settings: &Settings) -> Pod {
                 "runAsUser": USER,
                 "runAsGroup": USER,
                 "fsGroup": USER,
+                // Not through every file each time a run's disk is used.
+                "fsGroupChangePolicy": "OnRootMismatch",
                 "seccompProfile": {"type": "RuntimeDefault"},
             },
             "containers": [{
@@ -78,11 +103,11 @@ pub fn pod(runner: &Runner, settings: &Settings) -> Pod {
                     {"name": "token", "mountPath": TOKEN_DIR, "readOnly": true},
                 ],
             }],
-            // They last as long as the pod, so across restarts of its
-            // container. Together they also count against its disk limit.
+            // The first is the run's, for every pod it has. The second lasts
+            // as long as this pod.
             "volumes": [
-                {"name": "work", "emptyDir": {"sizeLimit": settings.disk}},
-                {"name": "tmp", "emptyDir": {"sizeLimit": settings.disk}},
+                {"name": "work", "persistentVolumeClaim": {"claimName": disk_name(&runner.run)}},
+                {"name": "tmp", "emptyDir": {"sizeLimit": settings.tmp}},
                 {"name": "token", "projected": {"sources": [{
                     "serviceAccountToken": {
                         "audience": AUDIENCE,
@@ -146,10 +171,13 @@ mod tests {
             assert!(!a.starts_with(b.as_str()) && !b.starts_with(a.as_str()));
         }
         let volumes = spec.volumes.unwrap();
-        for folder in &volumes[..2] {
-            let limit = folder.empty_dir.as_ref().unwrap().size_limit.as_ref();
-            assert_eq!(limit.unwrap().0, "1Gi");
-        }
+        let disk = disk(&runner.run, &settings());
+        let claim = volumes[0].persistent_volume_claim.as_ref().unwrap();
+        assert_eq!(Some(&claim.claim_name), disk.metadata.name.as_ref());
+        let size = disk.spec.unwrap().resources.unwrap().requests.unwrap();
+        assert_eq!(size["storage"].0, "1Gi");
+        let limit = volumes[1].empty_dir.as_ref().unwrap().size_limit.as_ref();
+        assert_eq!(limit.unwrap().0, "2Gi");
         let token = volumes[2]
             .projected
             .as_ref()

@@ -66,6 +66,11 @@ pub struct Config {
     pub token_key: TokenKey,
     /// Where ChatGPT tokens are refreshed and revoked: [`OPENAI`].
     pub openai: String,
+    /// How long a runner waits for what the user does next, or zero for one
+    /// that goes as soon as the run stops.
+    pub idle: Duration,
+    /// How long a run's disk is kept once nothing happens to the run.
+    pub keep_disks: Duration,
 }
 
 /// The server, cheap to clone. It is also the [`Ended`] a launcher tells.
@@ -81,6 +86,8 @@ struct Inner {
     pods: Pods,
     login: login::Login,
     signals: broadcast::Sender<watch::Signal>,
+    idle: Duration,
+    keep_disks: Duration,
     /// Cancelled once the server is stopping.
     closing: CancellationToken,
     /// The runs this copy is launching for, and whether to look again.
@@ -120,6 +127,8 @@ impl PgServer {
             pods,
             login: login::Login::new(&config.openai, &config.token_key)?,
             signals: broadcast::channel(4096).0,
+            idle: config.idle,
+            keep_disks: config.keep_disks,
             closing: CancellationToken::new(),
             launching: Mutex::default(),
             unfinished: TaskTracker::new(),
@@ -221,6 +230,10 @@ impl Ended for PgServer {
     async fn ended(&self, runner: &Runner, why: &str) -> Result<()> {
         runs::ended(self, runner, why).await
     }
+
+    async fn crowded(&self, runner: &Runner) -> Result<()> {
+        runs::crowded(self, runner).await
+    }
 }
 
 impl api::Server for PgServer {
@@ -304,6 +317,10 @@ impl api::Server for PgServer {
 
     async fn stopped(&self, runner: &Runner) -> Result<()> {
         watch::stopped(self, runner).await
+    }
+
+    async fn next(&self, runner: &Runner) -> Result<()> {
+        watch::next(self, runner).await
     }
 
     async fn runner_token(&self, runner: &Runner) -> Result<AccessToken> {

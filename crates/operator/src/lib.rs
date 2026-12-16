@@ -3,8 +3,11 @@
 //! The server's database is the truth about runs, so there is no resource of
 //! our own: each runner is one plain pod, named by [`api::pod::name`], and
 //! the operator follows them to tell the server, through [`Ended`], when one
-//! is gone for good and why.
+//! is gone for good and why, or has no machine to run on.
 //!
+//! - Each run has a disk, a volume claim made with its first runner. Every
+//!   later runner finds the files on it as they were left. It goes when the
+//!   server says so ([`Launcher::forget`]).
 //! - Each pod carries [`FINALIZER`] until the server has been told it ended.
 //!   So Kubernetes keeps even a pod deleted while no server was watching,
 //!   and the next one to watch still tells.
@@ -21,9 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
-use api::{Ended, Launcher, Run, Runner};
+use api::{Ended, Launcher, NoRoom, Run, Runner};
 use futures_util::StreamExt;
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use k8s_openapi::jiff::Timestamp;
 use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{self, Action, Controller};
@@ -32,7 +35,7 @@ use kube::{Api, Client, ResourceExt};
 use serde_json::json;
 use tokio::time::Instant;
 
-pub use pod::pod;
+pub use pod::{disk, disk_name, pod};
 use status::{Limits, State};
 
 /// Every runner's pod has this label, with [`NAME`].
@@ -47,6 +50,11 @@ pub const ENDED: &str = "gratefulagents.dev/ended";
 
 /// How often to look at a pod that seems fine, in case a change was missed.
 const RESYNC: Duration = Duration::from_secs(300);
+/// How often to tell the server that a pod still has no machine.
+const CROWDED: Duration = Duration::from_secs(10);
+/// How long a start waits for the run's last disk to be gone, if that is
+/// still being deleted.
+const DISK_GONE: Duration = Duration::from_secs(20);
 
 /// What the launcher needs, from the server's environment.
 #[derive(Clone, Debug)]
@@ -68,9 +76,15 @@ pub struct Settings {
     pub cpu_request: String,
     /// The memory a runner has, `GRATEFUL_RUNNER_MEMORY`.
     pub memory: String,
-    /// The disk a runner has for its work, temporary files and logs,
+    /// The size of each run's disk, which holds its work,
     /// `GRATEFUL_RUNNER_DISK`.
     pub disk: String,
+    /// The storage class of those disks, `GRATEFUL_RUNNER_STORAGE_CLASS`.
+    /// The cluster's default if none.
+    pub storage_class: Option<String>,
+    /// The room a runner has on its machine for temporary files and logs,
+    /// which go with its pod, `GRATEFUL_RUNNER_TMP`.
+    pub tmp: String,
     /// How many times a runner's container may be started again after it
     /// failed.
     pub restarts: i32,
@@ -105,10 +119,12 @@ impl Settings {
             cpu_request: or("GRATEFUL_RUNNER_CPU_REQUEST", "500m"),
             memory: or("GRATEFUL_RUNNER_MEMORY", "4Gi"),
             disk: or("GRATEFUL_RUNNER_DISK", "20Gi"),
+            storage_class: var("GRATEFUL_RUNNER_STORAGE_CLASS"),
+            tmp: or("GRATEFUL_RUNNER_TMP", "5Gi"),
             restarts: 3,
             // Room for a slow first pull of the runner's large image.
             start_limit: Duration::from_secs(10 * 60),
-            deadline: Duration::from_secs(12 * 3600),
+            deadline: api::pod::LIFE,
             keep: Duration::from_secs(3600),
         })
     }
@@ -125,6 +141,7 @@ impl Settings {
 #[derive(Clone)]
 pub struct Operator {
     pods: Api<Pod>,
+    disks: Api<PersistentVolumeClaim>,
     settings: Arc<Settings>,
 }
 
@@ -139,17 +156,18 @@ impl Operator {
         ended: E,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let operator = Self {
-            pods: Api::namespaced(client, &settings.namespace),
+            pods: Api::namespaced(client.clone(), &settings.namespace),
+            disks: Api::namespaced(client, &settings.namespace),
             settings: Arc::new(settings),
         };
         let watching = operator.clone().watch(Arc::new(ended));
         (operator, watching)
     }
 
-    /// Ask Kubernetes, without making it, whether a runner's pod would be
-    /// let in: its namespace, account, runtime class, and the rules the
-    /// namespace enforces. A quota used up just now passes: it says nothing
-    /// about whether runners can run at all.
+    /// Ask Kubernetes, without making them, whether a runner's pod and disk
+    /// would be let in: the namespace, account, runtime class, and the rules
+    /// the namespace enforces. A quota used up just now passes: it says
+    /// nothing about whether runners can run at all.
     pub async fn check(&self) -> Result<()> {
         let runner = Runner {
             run: "00000000-0000-0000-0000-000000000000".into(),
@@ -162,12 +180,55 @@ impl Operator {
                 ..PostParams::default()
             },
         );
-        match retried(|| self.pods.create(&params, &pod)).await {
-            Err(error) if !no_room(&error) => Err(error).with_context(|| {
+        let disk = disk(&runner.run, &self.settings);
+        let checked = [
+            (
+                "pod",
+                retried(|| self.pods.create(&params, &pod)).await.err(),
+            ),
+            (
+                "disk",
+                retried(|| self.disks.create(&params, &disk)).await.err(),
+            ),
+        ];
+        for (what, error) in checked {
+            if let Some(error) = error.filter(|error| !no_room(error)) {
                 let namespace = &self.settings.namespace;
-                format!("Kubernetes would not let a runner's pod into {namespace}")
-            }),
-            _ => Ok(()),
+                return Err(error).with_context(|| {
+                    format!("Kubernetes would not let a runner's {what} into {namespace}")
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the disk of the run with the id `run`, unless it has one.
+    async fn make_disk(&self, run: &str) -> Result<()> {
+        let (name, disk) = (disk_name(run), disk(run, &self.settings));
+        let params = PostParams::default();
+        let deadline = Instant::now() + DISK_GONE;
+        loop {
+            match retried(|| self.disks.create(&params, &disk)).await {
+                Ok(_) => return Ok(()),
+                // It has one.
+                Err(error) if code(&error) == Some(409) => {}
+                Err(error) if no_room(&error) => bail!(
+                    "There is no room for another run's disk now: the runners' quota is used up."
+                ),
+                Err(kube::Error::Api(status)) => {
+                    bail!("Kubernetes would not make its disk: {}", status.message)
+                }
+                Err(error) => bail!("Kubernetes could not be reached to make its disk: {error}"),
+            }
+            // One that is being deleted takes no more pods.
+            let made = retried(|| self.disks.get_opt(&name)).await?;
+            if made.is_some_and(|disk| disk.metadata.deletion_timestamp.is_none()) {
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                bail!("Its last disk is still being deleted. Try again in a moment.");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
     }
 
@@ -224,14 +285,13 @@ impl Operator {
 
 impl Launcher for Operator {
     async fn start(&self, runner: &Runner, _: &Run) -> Result<()> {
+        self.make_disk(&runner.run).await?;
         let (pod, params) = (pod(runner, &self.settings), PostParams::default());
         match retried(|| self.pods.create(&params, &pod)).await {
             Ok(_) => Ok(()),
             // The same runner, started before.
             Err(error) if code(&error) == Some(409) => Ok(()),
-            Err(error) if no_room(&error) => {
-                bail!("There is no room for another runner now: the runners' quota is used up.")
-            }
+            Err(error) if no_room(&error) => bail!(NoRoom),
             Err(kube::Error::Api(status)) => {
                 bail!("Kubernetes would not start it: {}", status.message)
             }
@@ -246,6 +306,17 @@ impl Launcher for Operator {
             self.delete(&name).await
         };
         Ok(retried(stop).await?)
+    }
+
+    /// A pod that still has the disk, even a finished one, keeps it until
+    /// that pod is deleted too.
+    async fn forget(&self, run: &str) -> Result<()> {
+        let name = disk_name(run);
+        let forget = || async {
+            let deleted = self.disks.delete(&name, &DeleteParams::default()).await;
+            gone_is_fine(deleted.map(|_| ()))
+        };
+        Ok(retried(forget).await?)
     }
 }
 
@@ -282,7 +353,14 @@ async fn reconcile<E: Ended>(pod: Arc<Pod>, context: Arc<Context<E>>) -> Result<
     let now = Timestamp::now();
     let (why, stop) = match status::state(&pod, &settings.limits(), now) {
         State::Going { again } => {
-            return Ok(Action::requeue(again.map_or(RESYNC, |a| a.min(RESYNC))));
+            let mut again = again.map_or(RESYNC, |a| a.min(RESYNC));
+            if status::crowded(&pod) {
+                if let Err(error) = context.ended.crowded(&runner).await {
+                    tracing::warn!("telling the server there is no room for {name}: {error}");
+                }
+                again = again.min(CROWDED);
+            }
+            return Ok(Action::requeue(again));
         }
         State::Gone { why, stop } => (why, stop),
     };
@@ -392,6 +470,8 @@ pub(crate) mod tests {
             cpu_request: "100m".into(),
             memory: "1Gi".into(),
             disk: "1Gi".into(),
+            storage_class: None,
+            tmp: "2Gi".into(),
             restarts: 3,
             start_limit: Duration::from_secs(60),
             deadline: Duration::from_secs(3600),

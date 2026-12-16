@@ -2,13 +2,16 @@
 //! is named, what it is given, and what its exit means. The runner's image
 //! runs `runner pod`.
 //!
-//! The runner exits with [`EXIT_DONE`] when its pod has nothing more to do:
-//! the turn ended, the run waits for the user, the user stopped it, or another
-//! runner replaced it. Any other code means its container should be started
-//! again (`restartPolicy: OnFailure`): it could not reach the server for long
+//! Between turns, and while the user is asked something, the runner waits for
+//! what is next. It exits with [`EXIT_DONE`] when the server tells it to go:
+//! it waited long enough, its room is needed, or another runner replaced it.
+//! Any other code means its container should be started again
+//! (`restartPolicy: OnFailure`): it could not reach the server for long
 //! enough, or it was told to end (SIGTERM) without the user stopping the run,
 //! which it then leaves for the next runner to carry on. A new start picks up
 //! from what is saved, and never runs again a command that was cut off.
+
+use std::time::Duration;
 
 use crate::Runner;
 
@@ -21,13 +24,16 @@ pub const RUN: &str = "GRATEFUL_RUN";
 /// folder of its own, apart from the work folder and `/tmp`: the runner hides
 /// that folder from everything the agent runs.
 pub const TOKEN_FILE: &str = "GRATEFUL_TOKEN_FILE";
-/// The variable with the folder to keep the repository and outputs in. It
-/// lasts as long as the pod, so longer than one start of its container.
+/// The variable with the folder to keep the repository and outputs in. It is
+/// the run's own disk, so a later pod of the same run finds it as it was left,
+/// until the run has been unused for long enough that the disk is deleted.
 pub const WORK: &str = "GRATEFUL_WORK";
 /// Who the pod's token is for. The server takes no other.
 pub const AUDIENCE: &str = "grateful";
 /// The runner's exit code when its pod has nothing more to do.
 pub const EXIT_DONE: i32 = 0;
+/// The longest a pod may run, over all its turns.
+pub const LIFE: Duration = Duration::from_secs(12 * 3600);
 
 /// The name of `runner`'s pod. The server knows a pod by it.
 pub fn name(runner: &Runner) -> String {

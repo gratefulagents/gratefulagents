@@ -87,6 +87,10 @@ mod postgres {
         async fn stop(&self, runner: &Runner) -> anyhow::Result<()> {
             self.ask("stop", json!({"runner": runner})).await
         }
+
+        async fn forget(&self, run: &str) -> anyhow::Result<()> {
+            self.ask("forget", json!({"run": run})).await
+        }
     }
 
     /// The operator, played by the test: it records what it is asked, and
@@ -111,6 +115,7 @@ mod postgres {
             let app = Router::new()
                 .route("/start", post(start))
                 .route("/stop", post(|| async { StatusCode::OK }))
+                .route("/forget", post(|| async { StatusCode::OK }))
                 .with_state(asked.clone());
             tokio::spawn(async move { axum::serve(listener, app).await });
             Self(asked)

@@ -14,8 +14,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Change, Code, Empty, Error, HEARTBEAT, LiveItem, LiveText, Loaded,
-    LoginStatus, Message, NewRun, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update,
-    routes,
+    LoginStatus, Message, NewRun, NextWork, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop,
+    Update, routes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -280,6 +280,25 @@ impl RunnerClient {
                 Ok(Stop { stop: false }) => {}
                 Err(error) if error.code == Code::Replaced => return Ok(Told::Replaced),
                 Err(error) if error.code.is_transient() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Wait until the run has work for this runner: true. At once if the run
+    /// is running, or else when the user writes, answers or presses Stop.
+    /// False once the server tells this runner to go.
+    pub async fn next(&self) -> Result<bool> {
+        let url = self.http.url(routes::NEXT, Some(&self.run));
+        let wait = STOP_POLL + Duration::from_secs(10);
+        loop {
+            let asked =
+                self.http
+                    .call(Method::POST, url.clone(), None::<Empty>, Repeat::Safe, wait);
+            match asked.await {
+                Ok(NextWork { work: true }) => return Ok(true),
+                Ok(NextWork { work: false }) => {}
+                Err(error) if error.code == Code::Replaced => return Ok(false),
                 Err(error) => return Err(error),
             }
         }

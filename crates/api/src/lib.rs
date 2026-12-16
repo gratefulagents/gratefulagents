@@ -8,8 +8,14 @@
 //!   token and reaches only its own run, which the router checks. A runner may
 //!   act only while it is its run's latest [`Runner`] and the run is running:
 //!   the server checks this in the same step as each change and otherwise
-//!   answers [`Code::Replaced`], after which the runner must stop. Starting a
-//!   run again always makes a new runner, and stops the one before.
+//!   answers [`Code::Replaced`], after which the runner must stop.
+//! - **Waiting.** A runner whose run is no longer running may ask for what is
+//!   next ([`RunnerClient::next`]) instead of going away. From then on the
+//!   user's next message, answer or Stop is for that same runner. The server
+//!   tells it to go once it has waited long enough, or when another runner
+//!   needs its room. With no runner waiting, the run gets a new one, and the
+//!   one before is stopped. A waiting runner that turns out to be gone is
+//!   replaced the same way, without a word to the user.
 //! - **A runner that goes away** without ending its run leaves it interrupted,
 //!   with [`Run::problem`] saying why. The launcher tells the server through
 //!   [`Ended`]. The user's next message starts a new runner.
@@ -55,12 +61,12 @@ use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient, Told};
 pub use error::{Code, Error};
-pub use server::{Caller, Ended, Launcher, Server, router};
+pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
-/// How long the server holds a runner's stop request open before answering
-/// that nothing happened yet.
+/// How long the server holds a runner's request for Stop, or for what is
+/// next, open before answering that nothing happened yet.
 pub const STOP_POLL: Duration = Duration::from_secs(20);
 
 /// How often a stream sends a blank line when there is nothing else to send.
@@ -391,6 +397,13 @@ pub struct LiveItem(#[serde(with = "LiveForm")] pub Live);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
     pub stop: bool,
+}
+
+/// The reply to a runner asking what is next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NextWork {
+    /// Whether its run has work for it now. If not, it asks again.
+    pub work: bool,
 }
 
 /// An empty JSON object, the reply when there is nothing more to say.

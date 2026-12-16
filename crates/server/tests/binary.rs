@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-const VARIABLES: [&str; 8] = [
+const VARIABLES: [&str; 10] = [
     "DATABASE_URL",
     "GRATEFUL_INSTALL_TOKEN",
     "GRATEFUL_TOKEN_KEY",
@@ -11,6 +11,8 @@ const VARIABLES: [&str; 8] = [
     "GRATEFUL_NAMESPACE",
     "GRATEFUL_RUNNER_ACCOUNT",
     "GRATEFUL_RUNNER_IMAGE",
+    "GRATEFUL_RUNNER_IDLE_MINUTES",
+    "GRATEFUL_RUNNER_DISK_DAYS",
     "GRATEFUL_SERVER_URL",
 ];
 
@@ -32,7 +34,7 @@ fn server() -> tokio::process::Command {
 async fn it_will_not_start_without_what_it_needs() {
     let token = "a-long-enough-install-token-0123456789";
     let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
-    let cases: [(&[(&str, &str)], &str); 7] = [
+    let cases: [(&[(&str, &str)], &str); 8] = [
         (&[], "GRATEFUL_INSTALL_TOKEN is not set"),
         (
             &[("GRATEFUL_INSTALL_TOKEN", "short")],
@@ -73,6 +75,15 @@ async fn it_will_not_start_without_what_it_needs() {
                 ("GRATEFUL_NAMESPACE", "runners"),
             ],
             "GRATEFUL_SERVER_URL is not set",
+        ),
+        (
+            &[
+                ("GRATEFUL_INSTALL_TOKEN", token),
+                ("DATABASE_URL", "postgres://x/y"),
+                ("GRATEFUL_TOKEN_KEY", key),
+                ("GRATEFUL_RUNNER_IDLE_MINUTES", "1.5"),
+            ],
+            "GRATEFUL_RUNNER_IDLE_MINUTES has to be a whole number",
         ),
     ];
     for (set, said) in cases {
@@ -161,6 +172,12 @@ mod postgres {
         )
     }
 
+    /// Make a run's disk, by giving back what was asked for.
+    async fn disk(body: Bytes) -> (StatusCode, [(header::HeaderName, &'static str); 1], Bytes) {
+        let json_type = [(header::CONTENT_TYPE, "application/json")];
+        (StatusCode::CREATED, json_type, body)
+    }
+
     /// Refuse a runner's pod, as a cluster with no room would.
     async fn no_pods() -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
         let refused = json!({
@@ -190,6 +207,10 @@ mod postgres {
             .route(
                 &format!("/api/v1/namespaces/{NAMESPACE}/pods"),
                 post(no_pods),
+            )
+            .route(
+                &format!("/api/v1/namespaces/{NAMESPACE}/persistentvolumeclaims"),
+                post(disk),
             )
             .with_state(cluster.clone());
         tokio::spawn(async move { axum::serve(api, app).await });

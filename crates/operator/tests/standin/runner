@@ -38,5 +38,9 @@ case "${HOSTNAME##*-}" in
      echo $((count + 1)) > "$GRATEFUL_WORK/count"
      [ "$count" -ge 2 ] ;;
   7) exec tail /dev/zero ;;
+  # The two runners of one run, on the same disk.
+  8|9) if [ -e "$GRATEFUL_WORK/left" ]; then echo "the disk holds what was left"
+     else echo "the disk holds nothing"; touch "$GRATEFUL_WORK/left"; fi
+     sleep 3 ;;
   *) exit 64 ;;
 esac

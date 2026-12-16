@@ -12,11 +12,16 @@
 //! - `GRATEFUL_RUNNER_IMAGE` and `GRATEFUL_SERVER_URL`, the server's address
 //!   as runners' pods reach it, and the optional ones `operator::Settings`
 //!   reads: the runners' sizes and runtime class.
+//! - `GRATEFUL_RUNNER_IDLE_MINUTES`: how long a runner waits for the user's
+//!   next message before its pod ends, 30 by default, or 0 for not at all.
+//! - `GRATEFUL_RUNNER_DISK_DAYS`: how long a run's disk is kept once the run
+//!   is unused, 7 by default.
 //!
 //! It finds the cluster as `kubectl` does, from inside a pod or through
 //! `KUBECONFIG`, and stops cleanly on SIGTERM.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use operator::Operator;
@@ -48,6 +53,8 @@ async fn serve() -> Result<()> {
         token_key: TokenKey::from_base64(&required("GRATEFUL_TOKEN_KEY")?)
             .context("GRATEFUL_TOKEN_KEY")?,
         openai: server::OPENAI.into(),
+        idle: Duration::from_secs(60 * number("GRATEFUL_RUNNER_IDLE_MINUTES", 30)?),
+        keep_disks: Duration::from_secs(86400 * number("GRATEFUL_RUNNER_DISK_DAYS", 7)?),
     };
     let namespace = required("GRATEFUL_NAMESPACE")?;
     let account = optional("GRATEFUL_RUNNER_ACCOUNT", "grateful-runner")?;
@@ -90,6 +97,15 @@ fn optional(name: &str, default: &str) -> Result<String> {
     match std::env::var(name) {
         Err(std::env::VarError::NotPresent) => Ok(default.into()),
         _ => required(name),
+    }
+}
+
+/// A whole number, of no more than nine digits.
+fn number(name: &str, default: u32) -> Result<u64> {
+    let value = optional(name, &default.to_string())?;
+    match value.trim().parse() {
+        Ok(number) if number < 1_000_000_000 => Ok(number),
+        _ => bail!("{name} has to be a whole number, not {value:?}"),
     }
 }
 

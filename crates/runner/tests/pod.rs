@@ -223,8 +223,14 @@ struct World {
 }
 
 impl World {
+    /// One whose runners go as soon as their turn is over.
     async fn new() -> Self {
-        let server = TestServer::start().await;
+        Self::with_idle(Duration::ZERO).await
+    }
+
+    /// One whose runners wait for `idle` for what the user does next.
+    async fn with_idle(idle: Duration) -> Self {
+        let server = TestServer::start_with_idle(idle).await;
         let login = PushLogin {
             access_token: TOKEN.into(),
             refresh_token: "refresh".into(),
@@ -612,8 +618,8 @@ async fn a_pod_told_to_end_leaves_the_run_for_a_new_one() {
     assert_eq!(world.status(&run).await, Status::Running);
     assert_eq!(world.events(&run).await.len(), 2);
 
-    // The operator says the pod is gone, and the user carries on, in a new
-    // pod with a new work folder.
+    // The operator says the pod is gone, and the user carries on long after,
+    // in a new pod with a new disk.
     world.server.ended(&first, "The node was drained.").await;
     let client = world.server.client();
     client.send_message(&run.id, "Carry on").await.unwrap();
@@ -795,6 +801,113 @@ async fn a_replaced_runner_exits_at_once_and_saves_nothing() {
     assert!(gone(&started, Duration::from_secs(1)).await);
     let events = world.events(&run).await;
     assert_eq!(events.len(), 2, "{events:#?}");
+}
+
+/// The user's next messages go to the pod that waits for them, with its files
+/// as they are, until it has waited long enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_waits_for_the_next_message() {
+    const IDLE: Duration = Duration::from_secs(4);
+    let world = World::with_idle(IDLE).await;
+    let pids = world.path("pids");
+    let waits = format!("echo $$ >> {}; sleep 300", pids.display());
+    world.model.script([
+        reply(&[shell("c1", "echo changed > hello.txt")]),
+        reply(&[says("Changed.")]),
+        reply(&[shell("c2", "cat hello.txt")]),
+        reply(&[says("It says changed.")]),
+        reply(&[shell("c3", &waits)]),
+        reply(&[says("Still here.")]),
+    ]);
+    let client = world.server.client();
+    let (run, runner) = world.start("demo", "Change it").await;
+    let mut pod = world.pod(&runner, "work");
+    let turns = async |count: usize| {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let ended =
+            |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
+        saved(&until(&client, &run, ended).await)
+    };
+    turns(1).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(pod.child.try_wait().unwrap().is_none(), "it waits");
+
+    client
+        .send_message(&run.id, "What does it say?")
+        .await
+        .unwrap();
+    let events = turns(2).await;
+    let (_, output) = output_of(&events[events.len() - 3]);
+    assert!(output.starts_with("changed\n"), "{output}");
+
+    // Stop ends a later turn like the first, and not the pod.
+    client.send_message(&run.id, "Now wait").await.unwrap();
+    let started = lines(&pids, 1).await;
+    client.cancel_run(&run.id).await.unwrap();
+    let events = turns(3).await;
+    let stopped = Event::Finished {
+        outcome: Outcome::Stopped,
+    };
+    assert_eq!(events.last(), Some(&stopped));
+    assert!(gone(&started, Duration::from_secs(1)).await);
+    client
+        .send_message(&run.id, "Are you there?")
+        .await
+        .unwrap();
+    turns(4).await;
+
+    let over = Instant::now();
+    assert_eq!(pod.exit(Duration::from_secs(20)).await, 0);
+    let waited = over.elapsed();
+    assert!(
+        waited > IDLE / 2 && waited < IDLE * 2,
+        "it waited {waited:?}"
+    );
+    assert_eq!(world.status(&run).await, Status::Done);
+    let another = world.server.launches().next_within(Duration::ZERO).await;
+    assert_eq!(another, None, "one pod did it all");
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 6);
+    assert!(!requests.iter().any(|r| r.contains("From Grateful")));
+}
+
+/// A later pod of the run has the same disk, so the agent's files, and
+/// waits while the one before still has it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_pod_finds_the_files_of_the_last_one() {
+    let world = World::new().await;
+    world.model.script([
+        reply(&[shell(
+            "c1",
+            "echo changed > hello.txt; echo mine > new.txt; echo tool > ~/tool",
+        )]),
+        reply(&[says("Changed.")]),
+        reply(&[shell("c2", "cat hello.txt new.txt ~/tool")]),
+        reply(&[says("All there.")]),
+    ]);
+    let (run, first) = world.start("demo", "Change it").await;
+    let mut pod = world.pod(&first, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    world.git_asked.store(false, Ordering::Relaxed);
+
+    let disk = std::fs::File::open(world.path("work/runner.lock")).unwrap();
+    disk.lock().unwrap();
+    let client = world.server.client();
+    client.send_message(&run.id, "Look again").await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    assert!(second.attempt > first.attempt);
+    let mut pod = world.pod(&second, "work");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(world.model.requests().len(), 2, "it did not wait");
+    drop(disk);
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.events(&run).await;
+    let (_, output) = output_of(&events[events.len() - 3]);
+    assert!(output.starts_with("changed\nmine\ntool\n"), "{output}");
+    assert!(!world.git_asked.load(Ordering::Relaxed), "it cloned again");
+    let requests = world.model.requests();
+    assert!(!requests[2].contains("From Grateful"), "{}", requests[2]);
 }
 
 /// A pod's container, removed when this is dropped.

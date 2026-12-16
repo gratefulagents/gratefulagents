@@ -8,10 +8,12 @@
 #
 # It keeps its own kubeconfig, $GRATEFUL_KUBECONFIG or
 # ~/.grateful-next/kind/kubeconfig, and never reads or changes yours.
-# SERVER_IMAGE and RUNNER_IMAGE name images to load instead of building.
+# GRATEFUL_CLUSTER names another cluster, such as one for tests; give that a
+# kubeconfig of its own too. SERVER_IMAGE and RUNNER_IMAGE name images to load
+# instead of building.
 set -euo pipefail
 
-cluster=grateful-next
+cluster=${GRATEFUL_CLUSTER:-grateful-next}
 context=kind-$cluster
 release=grateful
 namespace=grateful
@@ -92,6 +94,7 @@ helm upgrade --install "$release" "$root/deploy/chart" \
   --set runner.cpuRequest=100m \
   --set runner.memory=2Gi \
   --set runner.disk=8Gi \
+  --set runner.tmp=2Gi \
   --wait --timeout 5m >/dev/null
 # The images may have changed under the same names.
 kc -n "$namespace" rollout restart deployment/$release-server >/dev/null

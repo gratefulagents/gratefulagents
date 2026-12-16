@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::memory::Memory;
 use crate::server::LINES;
-use crate::{Client, Ended, Launcher, Run, Runner, RunnerClient, router};
+use crate::{Client, Ended, Launcher, NoRoom, Run, Runner, RunnerClient, router};
 
 /// The in-memory server, serving on 127.0.0.1 until the last clone is dropped.
 #[derive(Clone)]
@@ -39,9 +39,15 @@ impl Drop for Inner {
 }
 
 impl TestServer {
+    /// One whose runners may wait for what the user does next.
     pub async fn start() -> Self {
+        Self::start_with_idle(Duration::from_secs(60)).await
+    }
+
+    /// One whose runners wait for `idle`, or not at all if that is zero.
+    pub async fn start_with_idle(idle: Duration) -> Self {
         let launches = Launches::default();
-        let memory = Arc::new(Memory::new(launches.clone()));
+        let memory = Arc::new(Memory::new(launches.clone(), idle));
         let faults = Faults::default();
         let app = faults.wrap(router(memory.clone()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -107,8 +113,11 @@ struct Recorded {
     started: mpsc::UnboundedSender<(Runner, Run)>,
     starts: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Runner, Run)>>,
     stopped: Mutex<Vec<Runner>>,
+    forgotten: Mutex<Vec<String>>,
     /// Why the next start fails, if it is to.
     failure: Mutex<Option<String>>,
+    /// How many of the next starts find no room.
+    full: AtomicUsize,
 }
 
 impl Default for Launches {
@@ -118,7 +127,9 @@ impl Default for Launches {
             started,
             starts: tokio::sync::Mutex::new(starts),
             stopped: Mutex::default(),
+            forgotten: Mutex::default(),
             failure: Mutex::default(),
+            full: AtomicUsize::new(0),
         }))
     }
 }
@@ -143,9 +154,19 @@ impl Launches {
         *lock(&self.0.failure) = Some(why.into());
     }
 
+    /// Find no room for the next `starts` starts.
+    pub fn full_for(&self, starts: usize) {
+        self.0.full.store(starts, Ordering::SeqCst);
+    }
+
     /// The runners the server has stopped so far.
     pub fn stopped(&self) -> Vec<Runner> {
         lock(&self.0.stopped).clone()
+    }
+
+    /// The runs whose disks the server has deleted so far.
+    pub fn forgotten(&self) -> Vec<String> {
+        lock(&self.0.forgotten).clone()
     }
 }
 
@@ -154,12 +175,25 @@ impl Launcher for Launches {
         if let Some(why) = lock(&self.0.failure).take() {
             anyhow::bail!(why);
         }
+        let full = &self.0.full;
+        let one_less = |left: usize| left.checked_sub(1);
+        if full
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, one_less)
+            .is_ok()
+        {
+            anyhow::bail!(NoRoom);
+        }
         let _ = self.0.started.send((runner.clone(), run.clone()));
         Ok(())
     }
 
     async fn stop(&self, runner: &Runner) -> anyhow::Result<()> {
         lock(&self.0.stopped).push(runner.clone());
+        Ok(())
+    }
+
+    async fn forget(&self, run: &str) -> anyhow::Result<()> {
+        lock(&self.0.forgotten).push(run.into());
         Ok(())
     }
 }

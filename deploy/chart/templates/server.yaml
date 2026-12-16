@@ -84,6 +84,16 @@ spec:
               value: {{ .Values.runner.memory | quote }}
             - name: GRATEFUL_RUNNER_DISK
               value: {{ .Values.runner.disk | quote }}
+            - name: GRATEFUL_RUNNER_TMP
+              value: {{ .Values.runner.tmp | quote }}
+            - name: GRATEFUL_RUNNER_IDLE_MINUTES
+              value: {{ .Values.runner.idleMinutes | int | quote }}
+            - name: GRATEFUL_RUNNER_DISK_DAYS
+              value: {{ .Values.runner.diskDays | int | quote }}
+            {{- with .Values.runner.storageClass }}
+            - name: GRATEFUL_RUNNER_STORAGE_CLASS
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.runner.runtimeClass }}
             - name: GRATEFUL_RUNTIME_CLASS
               value: {{ . | quote }}

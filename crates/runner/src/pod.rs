@@ -11,19 +11,24 @@
 //! Exit codes, as [`api::pod`] has them: [`DONE`] when the pod has nothing
 //! more to do, any other when its container should start again.
 //!
-//! The work folder lasts as long as the pod, so a container that starts
-//! again finds the agent's files as it left them. A new pod clones afresh,
-//! and the agent is told that earlier changes are gone ([`note`]). Keeping
-//! them is a later step: save the uncommitted changes with each finished
-//! turn and apply them to the new clone, or give each run a volume.
+//! Between turns it waits for what the user does next, so the next turn
+//! starts at once, in the same pod. The server says when it has waited long
+//! enough.
+//!
+//! The work folder is the run's own disk. A container that starts again, and
+//! a later pod of the same run, find the agent's files as they were left.
+//! Once the run has been unused for long its disk is deleted: the next pod
+//! clones afresh, and the agent is told that earlier changes are gone
+//! ([`note`]).
 
 mod confine;
 mod init;
 mod repo;
 
+use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -39,10 +44,12 @@ use runner_core::event::{Event, Live, Outcome};
 use runner_core::tools::Tools;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::AbortOnDropHandle;
 
-/// Nothing more for this pod to do: the turn ended, the run waits for the
-/// user, the user stopped it, or another runner replaced this one.
+/// Nothing more for this pod to do: the server told it to go, because it
+/// waited long enough, its room is needed, or another runner replaced it.
 const DONE: u8 = api::pod::EXIT_DONE as u8;
 /// Start the container again: the server was out of reach for too long, or
 /// what was saved could not be followed.
@@ -53,6 +60,10 @@ const ENDED: u8 = 143;
 
 /// How long a pod told to end waits to hear whether the user stopped the run.
 const STOP_GRACE: Duration = Duration::from_secs(2);
+
+/// How long to wait for the run's last pod to let go of its disk. That pod
+/// was told to end before this one was started, and has 30 seconds for it.
+const DISK_TIME: Duration = Duration::from_secs(60);
 
 /// What the pod is given.
 struct Settings {
@@ -189,33 +200,103 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
         eprintln!("runner pod: could not listen for signals");
         return AGAIN;
     };
+    let end = async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+    };
+    let mut end = std::pin::pin!(end);
+    // Let go of as this process ends.
+    let _disk = tokio::select! {
+        held = hold(&settings.work) => match held {
+            Ok(disk) => disk,
+            Err(why) => {
+                eprintln!("runner pod: {why}");
+                return AGAIN;
+            }
+        },
+        () = &mut end => return ENDED,
+    };
+    loop {
+        let next = tokio::select! {
+            next = client.next() => next,
+            () = &mut end => return ENDED,
+        };
+        match next {
+            Ok(true) => {}
+            Ok(false) => return DONE,
+            Err(error) => {
+                eprintln!("runner pod: could not ask what is next: {error}");
+                return AGAIN;
+            }
+        }
+        if let Err(code) = turn(&settings, &client, end.as_mut()).await {
+            return code;
+        }
+    }
+}
+
+/// Take the work folder for this process alone. Two pods may have the run's
+/// disk for a moment, when one takes over from another that is slow to end.
+async fn hold(work: &Path) -> Result<Option<File>, String> {
+    let deadline = Instant::now() + DISK_TIME;
+    let path = work.join("runner.lock");
+    let lock = File::create(&path)
+        .map_err(|error| format!("could not write to {}: {error}", work.display()))?;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(TryLockError::WouldBlock) => {
+                return Err("another pod is still at work on the run's disk".into());
+            }
+            Err(TryLockError::Error(error)) => {
+                eprintln!("runner pod: the run's disk cannot be held: {error}");
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Work until the run stops, for whatever reason. The server then says what
+/// is next. An error is the code to exit with instead.
+async fn turn(
+    settings: &Settings,
+    client: &RunnerClient,
+    end: impl Future<Output = ()>,
+) -> Result<(), u8> {
     let cancel = CancellationToken::new();
     let (tell, mut told) = watch::channel(None);
     let listening = tokio::spawn(listen(client.clone(), cancel.clone(), tell));
-    let job = run(&settings, &client, &cancel);
+    let _listening = AbortOnDropHandle::new(listening);
+    let job = run(settings, client, &cancel);
     tokio::pin!(job);
-    let code = tokio::select! {
-        code = &mut job => code,
-        () = replaced(&mut told) => DONE,
-        _ = terminate.recv() => ending(&mut job, &mut told).await,
-        _ = interrupt.recv() => ending(&mut job, &mut told).await,
-    };
-    listening.abort();
     // Dropping the job stops whatever it still runs, children and all.
-    code
+    tokio::select! {
+        done = &mut job => done,
+        // Or this turn is over, and was saved as such a moment ago.
+        () = replaced(&mut told) => Ok(()),
+        () = end => Err(ending(&mut job, &mut told).await),
+    }
 }
 
 /// The pod is told to end, which happens for many reasons: a node drained,
 /// an eviction, or the user's Stop. Only the last is the user's doing, and
 /// only then is the run saved as stopped.
-async fn ending(job: impl Future<Output = u8>, told: &mut watch::Receiver<Option<Told>>) -> u8 {
+async fn ending(
+    job: impl Future<Output = Result<(), u8>>,
+    told: &mut watch::Receiver<Option<Told>>,
+) -> u8 {
     let heard = match tokio::time::timeout(STOP_GRACE, told.wait_for(Option::is_some)).await {
         Ok(Ok(heard)) => *heard,
         _ => None,
     };
     match heard {
         Some(Told::Stop) => tokio::select! {
-            code = job => code,
+            done = job => done.err().unwrap_or(DONE),
             () = replaced(told) => DONE,
         },
         Some(Told::Replaced) => DONE,
@@ -252,14 +333,19 @@ async fn listen(
     tell.send_replace(Some(why));
 }
 
-/// Clone the run's repository and let the agent work in it.
-async fn run(settings: &Settings, client: &RunnerClient, cancel: &CancellationToken) -> u8 {
+/// Clone the run's repository, if its disk has no clone yet, and let the
+/// agent work in it. An error is the code to exit with.
+async fn run(
+    settings: &Settings,
+    client: &RunnerClient,
+    cancel: &CancellationToken,
+) -> Result<(), u8> {
     let loaded = match client.load().await {
         Ok(loaded) => loaded,
-        Err(error) if error.code == Code::Replaced => return DONE,
+        Err(error) if error.code == Code::Replaced => return Ok(()),
         Err(error) => {
             eprintln!("runner pod: could not load the run: {error}");
-            return AGAIN;
+            return Err(AGAIN);
         }
     };
     let prepare = repo::prepare(
@@ -302,13 +388,13 @@ async fn run(settings: &Settings, client: &RunnerClient, cancel: &CancellationTo
         },
     };
     match agent.run(cancel).await {
-        Ok(()) => DONE,
+        Ok(()) => Ok(()),
         Err(error) => match error.downcast::<api::Error>() {
-            Ok(error) if error.code == Code::Replaced => DONE,
+            Ok(error) if error.code == Code::Replaced => Ok(()),
             // Starting again reloads what is saved, once it can be reached.
             Ok(error) if error.code.is_transient() || error.code == Code::Conflict => {
                 eprintln!("runner pod: {error}");
-                AGAIN
+                Err(AGAIN)
             }
             Ok(error) => failed(client, error.message).await,
             Err(error) => failed(client, format!("{error:#}")).await,
@@ -317,15 +403,15 @@ async fn run(settings: &Settings, client: &RunnerClient, cancel: &CancellationTo
 }
 
 /// End the run as failed, saying why.
-async fn failed(client: &RunnerClient, why: String) -> u8 {
+async fn failed(client: &RunnerClient, why: String) -> Result<(), u8> {
     eprintln!("runner pod: the run failed: {why}");
     match Store::finish(client, Outcome::Failed { error: why }).await {
-        Ok(_) => DONE,
+        Ok(_) => Ok(()),
         Err(error) => match error.downcast::<api::Error>() {
-            Ok(error) if error.code == Code::Replaced => DONE,
+            Ok(error) if error.code == Code::Replaced => Ok(()),
             error => {
                 eprintln!("runner pod: could not save that: {error:?}");
-                AGAIN
+                Err(AGAIN)
             }
         },
     }

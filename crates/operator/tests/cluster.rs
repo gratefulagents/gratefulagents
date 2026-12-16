@@ -1,39 +1,41 @@
-//! The operator on a real cluster: the Kind cluster `deploy/kind.sh` makes,
-//! with the stand-ins in `tests/standin` for the server and runner images.
-//! Without one, the test says so and passes. To run it, from the
-//! repository's root:
+//! The operator on a real cluster: one `deploy/kind.sh` makes just for this,
+//! since the test deletes every runner there is, with the stand-ins in
+//! `tests/standin` for the server and runner images. Without one, the test
+//! says so and passes. To run it, from the repository's root:
 //!
 //! ```sh
 //! cd crates/operator/tests/standin
 //! docker build -f runner.Dockerfile -t grateful-next-operator-standin-runner:1 .
 //! docker build -f server.Dockerfile -t grateful-next-operator-standin-server:1 .
 //! cd -
+//! export GRATEFUL_CLUSTER=grateful-next-test
 //! export GRATEFUL_KUBECONFIG=/some/scratch/kubeconfig
 //! SERVER_IMAGE=grateful-next-operator-standin-server:1 \
 //!   RUNNER_IMAGE=grateful-next-operator-standin-runner:1 deploy/kind.sh
 //! GRATEFUL_TEST_KUBECONFIG=$GRATEFUL_KUBECONFIG cargo test -p operator --test cluster
+//! deploy/kind.sh delete
 //! ```
 //!
 //! The operator acts as the server's service account, so it has no more
 //! permission than the chart gives the server. Which stand-in runner a pod
 //! plays depends on its attempt: see `tests/standin/runner`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use api::{Ended, Launcher, Run, Runner, Status};
+use api::{Ended, Launcher, NoRoom, Run, Runner, Status};
 use k8s_openapi::api::apps::v1::Deployment;
-use k8s_openapi::api::core::v1::{Namespace, Pod, Secret};
+use k8s_openapi::api::core::v1::{Namespace, PersistentVolumeClaim, Pod, Secret};
 use kube::api::{DeleteParams, ListParams, LogParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Api, Client, Config};
-use operator::{FINALIZER, Operator, RUN_LABEL, Settings};
+use operator::{FINALIZER, Operator, RUN_LABEL, Settings, disk_name};
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 
-const CONTEXT: &str = "kind-grateful-next";
+const CONTEXT: &str = "kind-grateful-next-test";
 const SERVER_NAMESPACE: &str = "grateful";
 const SERVER: &str = "grateful-server";
 /// A namespace of the test's own, outside every network policy.
@@ -46,6 +48,9 @@ const EATS_MEMORY: i64 = 4;
 const PROBES: i64 = 5;
 const FAILS_TWICE: i64 = 6;
 const ALWAYS_EATS_MEMORY: i64 = 7;
+/// Says what it finds on the run's disk, and leaves something there.
+const LEAVES: i64 = 8;
+const FINDS: i64 = 9;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_cluster() {
@@ -82,6 +87,7 @@ async fn on_a_cluster() {
         cluster.a_runner_out_of_memory_is_ended(),
         cluster.a_runner_out_of_memory_starts_again(),
         cluster.a_runner_carries_on_from_its_work_folder(),
+        cluster.a_disk_outlasts_its_runners_until_it_is_forgotten(),
         cluster.a_runner_without_its_image_is_ended(),
         cluster.a_runner_with_no_room_is_ended(),
         cluster.a_runner_deleted_by_hand_is_ended(),
@@ -95,12 +101,19 @@ async fn on_a_cluster() {
 
 /// What the server was told, by runner.
 #[derive(Clone, Default)]
-struct Told(Arc<Mutex<HashMap<Runner, Vec<String>>>>);
+struct Told(Arc<Mutex<HashMap<Runner, Vec<String>>>>, Crowded);
+
+type Crowded = Arc<Mutex<HashSet<Runner>>>;
 
 impl Ended for Told {
     async fn ended(&self, runner: &Runner, why: &str) -> api::Result<()> {
         let mut told = self.0.lock().unwrap();
         told.entry(runner.clone()).or_default().push(why.into());
+        Ok(())
+    }
+
+    async fn crowded(&self, runner: &Runner) -> api::Result<()> {
+        self.1.lock().unwrap().insert(runner.clone());
         Ok(())
     }
 }
@@ -137,6 +150,16 @@ impl Cluster {
         let runner = fresh(attempt);
         self.operator.start(&runner, &run(&runner)).await.unwrap();
         runner
+    }
+
+    fn disks(&self) -> Api<PersistentVolumeClaim> {
+        Api::namespaced(self.admin.clone(), &self.settings.namespace)
+    }
+
+    async fn logs(&self, runner: &Runner) -> String {
+        let name = api::pod::name(runner);
+        let logs = self.pods().logs(&name, &LogParams::default()).await;
+        logs.unwrap().trim().into()
     }
 
     /// What the operator told the server of `runner`, once it has.
@@ -181,6 +204,11 @@ impl Cluster {
             .delete_collection(&DeleteParams::default(), &all)
             .await;
         deleted.unwrap();
+        let disks = self
+            .disks()
+            .delete_collection(&DeleteParams::default(), &all)
+            .await;
+        disks.unwrap();
         until("the last test's pods to go", || async {
             self.pods()
                 .list(&all)
@@ -244,7 +272,7 @@ impl Cluster {
         let runner = self.start(FAILS).await;
         assert_eq!(
             self.why(&runner).await,
-            "It failed 3 times in a row; the last time it exited with code 3."
+            "It failed 3 times; the last time it exited with code 3."
         );
         self.until_gone(&runner).await;
     }
@@ -255,9 +283,7 @@ impl Cluster {
         let memory = &self.settings.memory;
         assert_eq!(
             why,
-            format!(
-                "It failed 3 times in a row; the last time it ran out of memory (it may use {memory})."
-            )
+            format!("It failed 3 times; the last time it ran out of memory (it may use {memory}).")
         );
         self.until_gone(&runner).await;
     }
@@ -296,6 +322,41 @@ impl Cluster {
         assert_eq!(status.container_statuses.unwrap()[0].restart_count, 2);
     }
 
+    /// The next runner of a run finds what the last one left, until the disk
+    /// is deleted. Then it gets a new one, even if it starts at once.
+    async fn a_disk_outlasts_its_runners_until_it_is_forgotten(&self) {
+        let left = self.start(LEAVES).await;
+        let finds = Runner {
+            attempt: FINDS,
+            ..left.clone()
+        };
+        let again = async || {
+            self.operator.stop(&finds).await.unwrap();
+            self.until_gone(&finds).await;
+            self.told.0.lock().unwrap().remove(&finds);
+            self.operator.start(&finds, &run(&finds)).await.unwrap();
+            self.why(&finds).await;
+            self.logs(&finds).await
+        };
+        self.why(&left).await;
+        assert_eq!(self.logs(&left).await, "the disk holds nothing");
+        self.until_gone(&left).await;
+        assert_eq!(again().await, "the disk holds what was left");
+
+        // The finished pod holds the disk until it is deleted.
+        self.operator.forget(&left.run).await.unwrap();
+        assert_eq!(again().await, "the disk holds nothing");
+        self.until_gone(&finds).await;
+        self.operator.forget(&left.run).await.unwrap();
+        until("the disk to be gone", || async {
+            let disk = self.disks().get_opt(&disk_name(&left.run)).await;
+            disk.unwrap().is_none().then_some(())
+        })
+        .await;
+        let twice = self.operator.forget(&left.run).await;
+        twice.expect("forgetting again is fine");
+    }
+
     async fn a_runner_without_its_image_is_ended(&self) {
         let missing = "grateful-next-operator-standin-missing:1";
         let operator = self.starting(|s| s.image = missing.into());
@@ -324,12 +385,11 @@ impl Cluster {
             .expect("a full quota passes the check");
         let too_big = fresh(DONE);
         let error = operator.start(&too_big, &run(&too_big)).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "There is no room for another runner now: the runners' quota is used up."
-        );
+        assert!(error.is::<NoRoom>(), "{error:#}");
 
         let why = self.why(&runner).await;
+        let crowded = self.told.1.lock().unwrap().contains(&runner);
+        assert!(crowded, "the server could have made room");
         assert!(
             why.starts_with(
                 "No machine had room for it within 20 seconds: 0/1 nodes are available"
@@ -599,6 +659,8 @@ async fn settings(admin: &Client) -> Settings {
         cpu_request: "50m".into(),
         memory: "64Mi".into(),
         disk: "100Mi".into(),
+        storage_class: None,
+        tmp: "100Mi".into(),
         restarts: 2,
         start_limit: Duration::from_secs(20),
         deadline: Duration::from_secs(600),

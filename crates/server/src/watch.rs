@@ -307,3 +307,22 @@ pub(crate) async fn stopped(server: &PgServer, runner: &Runner) -> Result<()> {
         }
     }
 }
+
+/// Return once `runner`'s run has work for it, or with [`Code::Replaced`]
+/// once it is to go. Until then, what the user does next is for `runner`.
+pub(crate) async fn next(server: &PgServer, runner: &Runner) -> Result<()> {
+    let id = run_id(&runner.run)?;
+    let mut signals = server.0.signals.subscribe();
+    loop {
+        let left = match runs::next(server, runner, server.0.idle).await? {
+            runs::Next::Work => return Ok(()),
+            runs::Next::Wait(left) => left,
+        };
+        let cares = |signal| signal == Signal::Run(id);
+        let changed = changed(server, &mut signals, std::future::pending(), cares);
+        if matches!(tokio::time::timeout(left, changed).await, Ok(false)) {
+            // The runner asks again, of another copy.
+            return Err(Error::new(Code::Unavailable, "The server is stopping."));
+        }
+    }
+}

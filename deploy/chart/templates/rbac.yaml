@@ -1,6 +1,6 @@
 {{- /*
-The least the server needs: to run runners' pods in their namespace, and to
-ask Kubernetes whose token a runner sent.
+The least the server needs: to run runners' pods in their namespace, with a
+disk for each run, and to ask Kubernetes whose token a runner sent.
 */ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -13,6 +13,9 @@ rules:
   - apiGroups: [""]
     resources: [pods]
     verbs: [get, list, watch, create, patch, delete]
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims]
+    verbs: [get, create, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

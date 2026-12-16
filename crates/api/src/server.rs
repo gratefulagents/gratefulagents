@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     AccessToken, AnswerTo, Code, Empty, Error, HEARTBEAT, LiveText, Loaded, LoginStatus, Message,
-    NewRun, PushLogin, Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
+    NewRun, NextWork, PushLogin, Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
 
 /// Who sent a request.
@@ -53,13 +53,15 @@ pub trait Server: Send + Sync + 'static {
     /// The runs now, and again whenever one changes.
     fn watch_runs(&self) -> impl Future<Output = Result<mpsc::Receiver<Vec<Run>>>> + Send;
     /// Leave `text` for the agent. If the run is not running, it is now, with
-    /// a new runner.
+    /// the runner that waits for it, or else a new one.
     fn send_message(&self, run: &str, text: &str) -> impl Future<Output = Result<()>> + Send;
     /// If the run is asking that question, leave the answer for the agent, as
-    /// the user's, and start a new runner. Otherwise do nothing.
+    /// the user's, and set the run going as a message does. Otherwise do
+    /// nothing.
     fn answer(&self, run: &str, answer: AnswerTo) -> impl Future<Output = Result<()>> + Send;
-    /// Ask a running run's runner to stop. A run that is asking gets a new
-    /// runner that is asked to stop from the start, to record how it ended.
+    /// Ask a running run's runner to stop. A run that is asking is set going
+    /// as by a message, with its runner asked to stop from the start, to
+    /// record how it ended.
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// Follow a run from just after the event numbered `after`, as
     /// `service::Service::watch_run` does.
@@ -81,31 +83,63 @@ pub trait Server: Send + Sync + 'static {
     fn live(&self, runner: &Runner, live: LiveText) -> impl Future<Output = Result<()>> + Send;
     /// Return once the user has asked `runner` to stop, which may be never.
     fn stopped(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
+    /// Return once the run is running, which may be never, and until then
+    /// keep what the user does next for `runner`. [`Code::Replaced`] if
+    /// another runner is in charge, or once this one is to go. Unlike the
+    /// rest, `runner` may ask this while the run is not running.
+    fn next(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
     fn runner_token(&self, runner: &Runner) -> impl Future<Output = Result<AccessToken>> + Send;
 }
 
 /// Starts and stops runners. In the cloud this is the operator, with a pod
-/// for each runner. The server calls it once the change that needs it is
-/// saved, and in the order the changes were made for each run. If a start
-/// fails, the server marks the run interrupted, with the error as the reason
-/// the user sees, and the user's next message tries again.
+/// for each runner and a disk for each run. The server calls it once the
+/// change that needs it is saved, and in the order the changes were made for
+/// each run. If a start fails, the server marks the run interrupted, with the
+/// error as the reason the user sees, and the user's next message tries
+/// again.
 pub trait Launcher: Send + Sync + 'static {
     /// Start `runner` for `run`, as a pod whose identity tells the server
     /// which runner it is. Starting the same runner again starts no second.
+    /// It works on the run's own disk, made now if there is none.
+    ///
+    /// If that fails with [`NoRoom`], the server lets a waiting runner go and
+    /// tries again for a while.
     fn start(&self, runner: &Runner, run: &Run) -> impl Future<Output = anyhow::Result<()>> + Send;
     /// Stop `runner` if it is still going. The server calls this before it
     /// starts the next runner of the same run.
     fn stop(&self, runner: &Runner) -> impl Future<Output = anyhow::Result<()>> + Send;
+    /// Delete the disk of the run with the id `run`, which has been unused
+    /// for long and has no runner. Deleting none is fine.
+    fn forget(&self, run: &str) -> impl Future<Output = anyhow::Result<()>> + Send;
 }
+
+/// Why a [`Launcher`] could not start a runner, when another one going away
+/// would help.
+#[derive(Debug)]
+pub struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("There is no room for another runner now: the runners' quota is used up.")
+    }
+}
+
+impl std::error::Error for NoRoom {}
 
 /// What a [`Launcher`] tells the server, which is the only way the server
 /// learns that a runner is gone.
 pub trait Ended: Send + Sync + 'static {
     /// `runner` is gone, or could not get going, and will not come back:
-    /// `why`, for the user. If it is still in charge of a running run, the run
-    /// is interrupted. Otherwise, as when it had finished, this does nothing,
-    /// so a launcher can say it of every runner, and more than once.
+    /// `why`, for the user. If it was at work on its run, the run is
+    /// interrupted. If it was waiting and had not taken up what the user did
+    /// since, the run gets a new runner. Otherwise, as when it had finished,
+    /// nothing changes for the user, so a launcher can say it of every
+    /// runner, and more than once.
     fn ended(&self, runner: &Runner, why: &str) -> impl Future<Output = Result<()>> + Send;
+    /// `runner` was started, but there is no machine with room for it yet.
+    /// The server lets a waiting runner go, if there is one. A launcher says
+    /// it again for as long as it is so.
+    fn crowded(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// The largest request body: a save can carry a long reply.
@@ -132,6 +166,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::SAVE, post(save::<S>))
         .route(routes::LIVE, post(live::<S>))
         .route(routes::STOP, get(stopped::<S>))
+        .route(routes::NEXT, post(next::<S>))
         .route(routes::RUNNER_TOKEN, get(runner_token::<S>))
         .fallback(|| async { Error::new(Code::NotFound, "There is no such route.") })
         .method_not_allowed_fallback(|| async {
@@ -251,6 +286,14 @@ async fn stopped<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Resul
         Err(_) => false,
     };
     Ok(ok(&Stop { stop }))
+}
+
+async fn next<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
+    let work = match tokio::time::timeout(STOP_POLL, server.next(&runner)).await {
+        Ok(next) => next.map(|()| true)?,
+        Err(_) => false,
+    };
+    Ok(ok(&NextWork { work }))
 }
 
 async fn runner_token<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {

@@ -14,7 +14,7 @@ server:
     # With type NodePort, the port on every node. Empty lets Kubernetes choose.
     nodePort: ""
 
-# The runners: one pod for each start of a run's agent.
+# The runners: one pod for each run at work, and one disk for each run.
 runner:
   image:
     repository: grateful-runner
@@ -27,9 +27,23 @@ runner:
   cpu: "2"
   cpuRequest: 500m
   memory: 4Gi
-  # For the repository, temporary files and logs. A runner clones up to
-  # 4 GB, and builds take more.
+  # How long a runner waits for the user's next message once its turn is
+  # over. Until then the next turn starts at once, in the same pod. After
+  # that the pod ends, and the next message starts a new one on the same
+  # disk. A waiting runner still holds its memory, so when there is no room
+  # for a new one, the one that has waited longest goes early. 0 for never.
+  idleMinutes: 30
+  # Each run's own disk, with its repository and all the agent made there. A
+  # runner clones up to 4 GB, and builds take more.
   disk: 20Gi
+  # How long a run's disk is kept once the run is unused. After that its next
+  # runner clones the repository again, and changes that were not pushed are
+  # gone.
+  diskDays: 7
+  # The disks' storage class. The cluster's default if empty.
+  storageClass: ""
+  # For temporary files and logs, which go with the pod.
+  tmp: 5Gi
   # A RuntimeClass to run them in, such as gVisor's "gvisor", if the
   # cluster has one.
   runtimeClass: ""
@@ -40,8 +54,10 @@ runner:
     limits.cpu: "40"
     requests.memory: 80Gi
     limits.memory: 80Gi
-    requests.ephemeral-storage: 400Gi
-    limits.ephemeral-storage: 400Gi
+    requests.ephemeral-storage: 100Gi
+    limits.ephemeral-storage: 100Gi
+    # The disks of all runs, those without a pod included.
+    persistentvolumeclaims: "200"
   # Runners reach DNS, the server and the internet, but none of these.
   # They cover private networks, so the cluster's pods, services and nodes,
   # and the link-local range with cloud metadata servers. Add the API

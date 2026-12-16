@@ -15,6 +15,7 @@ use std::time::Duration;
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
 use serde_json::json;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 use crate::testing::{Launches, TestServer};
@@ -69,6 +70,8 @@ macro_rules! contract_tests {
             a_message_while_the_run_finishes_is_read,
             a_message_while_the_run_asks_is_read,
             stop_reaches_the_runner_quickly,
+            a_waiting_runner_gets_what_the_user_does_next,
+            a_waiting_runner_that_is_gone_is_replaced,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             a_run_is_made_once_and_listed,
@@ -125,6 +128,7 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     assert_eq!(code(elsewhere.post_live(&live).await), Code::Forbidden);
     assert_eq!(code(elsewhere.token().await), Code::Forbidden);
     assert_eq!(code(elsewhere.stopped().await), Code::Forbidden);
+    assert_eq!(code(elsewhere.next().await), Code::Forbidden);
     assert!(events(subject, &b.id).await.is_empty());
 
     let own = runner(subject, &runner_a).load().await.unwrap();
@@ -165,6 +169,7 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
     assert_eq!(code(old.token().await), Code::Replaced);
     let told = timeout(Duration::from_secs(2), old.stopped()).await;
     assert_eq!(told.unwrap().unwrap(), Told::Replaced);
+    assert!(!old.next().await.unwrap(), "it has to go");
 
     let new = runner(subject, &second);
     assert_eq!(new.load().await.unwrap().events.len(), 2);
@@ -412,6 +417,127 @@ pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
     assert!(matches!(told, Ok(Ok(Told::Stop))), "{told:?}");
 }
 
+pub async fn a_waiting_runner_gets_what_the_user_does_next(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    // There is work from the start, and asking again changes nothing.
+    assert!(one.next().await.unwrap());
+    assert!(one.next().await.unwrap());
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&one, 1, done).await.unwrap();
+
+    // A message goes to the runner that waits, and no other is started.
+    let waiting = wait(&one).await;
+    // Waiting is all it may do.
+    assert_eq!(code(one.load().await), Code::Replaced);
+    assert_eq!(code(one.token().await), Code::Replaced);
+    app.send_message(&run.id, "more").await.unwrap();
+    assert!(called(waiting).await);
+    assert_eq!(status(subject, &run).await, Status::Running);
+    assert_eq!(one.load().await.unwrap().events.len(), 2);
+    let taken = save(&one, 2, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [user("more")]);
+
+    // So does an answer.
+    let ask = |id: &str| Change::Wait {
+        question: Some(asked(id)),
+    };
+    save(&one, 3, ask("c1")).await.unwrap();
+    let waiting = wait(&one).await;
+    app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+    assert!(called(waiting).await);
+    let taken = save(&one, 4, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [answered("c1", Answer::Once, Answerer::User)]);
+
+    // And Stop, for it to record how the run ended.
+    save(&one, 5, ask("c2")).await.unwrap();
+    let waiting = wait(&one).await;
+    app.cancel_run(&run.id).await.unwrap();
+    assert!(called(waiting).await);
+    let told = timeout(Duration::from_secs(1), one.stopped()).await;
+    assert!(matches!(told, Ok(Ok(Told::Stop))), "{told:?}");
+    let stopped = Change::Finish {
+        outcome: Outcome::Stopped,
+    };
+    save(&one, 6, stopped).await.unwrap();
+
+    // The Stop was for that turn only.
+    let waiting = wait(&one).await;
+    app.send_message(&run.id, "on").await.unwrap();
+    assert!(called(waiting).await);
+    let told = timeout(Duration::from_millis(300), one.stopped()).await;
+    assert!(told.is_err(), "{told:?}");
+    no_launch(subject).await;
+    assert!(subject.launches().stopped().is_empty());
+}
+
+pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
+    let app = app(subject);
+    let done = || Change::Finish {
+        outcome: Outcome::Done,
+    };
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 1, done()).await.unwrap();
+    wait(&one).await.abort();
+    subject.ended(&first, "It is gone.").await;
+    let now = app.run(&run.id).await.unwrap();
+    assert_eq!((now.status, now.problem), (Status::Done, None));
+    assert!(!one.next().await.unwrap(), "it may not wait again");
+    app.send_message(&run.id, "two").await.unwrap();
+    let (second, _) = subject.launches().next().await;
+
+    // It goes just as the user writes, so before it took that up: the user
+    // hears nothing of it.
+    let two = runner(subject, &second);
+    assert!(two.next().await.unwrap());
+    save(&two, 2, Change::TakeInputs).await.unwrap();
+    save(&two, 3, done()).await.unwrap();
+    wait(&two).await.abort();
+    app.send_message(&run.id, "three").await.unwrap();
+    no_launch(subject).await;
+    subject.ended(&second, "It is gone.").await;
+    let (third, launched) = subject.launches().next().await;
+    assert!(third.attempt > second.attempt);
+    assert_eq!((launched.status, launched.problem), (Status::Running, None));
+    assert!(!two.next().await.unwrap());
+    let three = runner(subject, &third);
+    let taken = save(&three, 4, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [user("three")]);
+
+    // The same with Stop, which its successor is told.
+    let question = Change::Wait {
+        question: Some(asked("c1")),
+    };
+    save(&three, 5, question).await.unwrap();
+    wait(&three).await.abort();
+    app.cancel_run(&run.id).await.unwrap();
+    subject.ended(&third, "It is gone.").await;
+    let (fourth, _) = subject.launches().next().await;
+    let four = runner(subject, &fourth);
+    let told = timeout(Duration::from_secs(1), four.stopped()).await;
+    assert!(matches!(told, Ok(Ok(Told::Stop))), "{told:?}");
+    let stopped = Change::Finish {
+        outcome: Outcome::Stopped,
+    };
+    save(&four, 6, stopped).await.unwrap();
+
+    // Once it has taken the work up, its going interrupts the run.
+    let waiting = wait(&four).await;
+    app.send_message(&run.id, "four").await.unwrap();
+    assert!(called(waiting).await);
+    subject.ended(&fourth, "It ran out of memory.").await;
+    let now = app.run(&run.id).await.unwrap();
+    assert_eq!(now.status, Status::Interrupted);
+    assert_eq!(now.problem.as_deref(), Some("It ran out of memory."));
+    no_launch(subject).await;
+}
+
 pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     let app = app(subject);
     let (run, first) = start(subject, "go").await;
@@ -592,6 +718,22 @@ async fn start(subject: &impl Subject, prompt: &str) -> (Run, Runner) {
     let (runner, _) = subject.launches().next().await;
     assert_eq!(runner.run, run.id);
     (run, runner)
+}
+
+/// Have `runner` wait for what is next, as the server knows once this
+/// returns.
+async fn wait(runner: &RunnerClient) -> JoinHandle<Result<bool>> {
+    let runner = runner.clone();
+    let waiting = tokio::spawn(async move { runner.next().await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished(), "there is nothing to do yet");
+    waiting
+}
+
+/// Whether a waiting runner was given work, which takes no time.
+async fn called(waiting: JoinHandle<Result<bool>>) -> bool {
+    let called = timeout(Duration::from_secs(1), waiting).await;
+    called.expect("work within a second").unwrap().unwrap()
 }
 
 async fn no_launch(subject: &impl Subject) {

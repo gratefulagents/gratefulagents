@@ -63,6 +63,19 @@ pub fn state(pod: &Pod, limits: &Limits, now: Timestamp) -> State {
     waiting(pod, limits, now, Some(container))
 }
 
+/// Whether the pod waits for a machine with room for it, which another pod
+/// going away would make. Other reasons to wait, such as its disk, do not
+/// count.
+pub fn crowded(pod: &Pod) -> bool {
+    condition(pod, "PodScheduled").is_some_and(|scheduled| {
+        let message = scheduled.message.as_deref().unwrap_or_default();
+        scheduled.status == "False"
+            && ["Insufficient ", "Too many pods"]
+                .iter()
+                .any(|full| message.contains(full))
+    })
+}
+
 /// Whether the pod's containers have all stopped for good.
 pub fn finished(pod: &Pod) -> bool {
     let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
@@ -176,15 +189,15 @@ fn crashed(pod: &Pod, container: &ContainerStatus, failures: i32) -> String {
         Some((_, Some("OOMKilled"))) => {
             let limit = limit(pod, "memory").map(|limit| format!(" (it may use {limit})"));
             format!(
-                "It failed {failures} times in a row; the last time it ran out of memory{}.",
+                "It failed {failures} times; the last time it ran out of memory{}.",
                 limit.unwrap_or_default()
             )
         }
         Some((ended, _)) => format!(
-            "It failed {failures} times in a row; the last time it exited with code {}.",
+            "It failed {failures} times; the last time it exited with code {}.",
             ended.exit_code
         ),
-        None => format!("It failed {failures} times in a row."),
+        None => format!("It failed {failures} times."),
     }
 }
 
@@ -365,7 +378,7 @@ mod tests {
         let (why, stop) = gone(state(&backing_off, &LIMITS, at(60)));
         assert_eq!(
             why,
-            "It failed 3 times in a row; the last time it exited with code 3."
+            "It failed 3 times; the last time it exited with code 3."
         );
         assert!(stop);
         let just_failed = running(ended("Error", 1), ended("Error", 1), 2);
@@ -401,7 +414,7 @@ mod tests {
         let killed = running(ended("OOMKilled", 137), ended("OOMKilled", 137), 2);
         assert_eq!(
             why_of(&killed),
-            "It failed 3 times in a row; the last time it ran out of memory (it may use 4Gi)."
+            "It failed 3 times; the last time it ran out of memory (it may use 4Gi)."
         );
     }
 
@@ -416,6 +429,13 @@ mod tests {
                 "message": "0/1 nodes are available: 1 Insufficient memory. no new claims to deallocate, preemption: 0/1 nodes are available: 1 No preemption victims found for incoming pod.",
             }],
         }));
+        assert!(crowded(&unscheduled));
+        let mut no_disk = unscheduled.clone();
+        let conditions = no_disk.status.as_mut().unwrap().conditions.as_mut();
+        conditions.unwrap()[0].message = Some(
+            "0/1 nodes are available: pod has unbound immediate PersistentVolumeClaims.".into(),
+        );
+        assert!(!crowded(&no_disk));
         assert_eq!(
             state(&unscheduled, &LIMITS, at(100)),
             State::Going {
@@ -451,6 +471,7 @@ mod tests {
             "It did not start within 5 minutes (CreateContainerConfigError: pull access denied)."
         );
         let nothing_yet = pod(json!({"phase": "Pending"}));
+        assert!(!crowded(&nothing_yet) && !crowded(&pulling("ErrImagePull")));
         assert_eq!(why(&nothing_yet, 400), "It did not start within 5 minutes.");
     }
 

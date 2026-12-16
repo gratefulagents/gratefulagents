@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use api::{Launcher, Result, Runner};
+use api::{Launcher, NoRoom, Result, Runner};
 use futures_util::FutureExt;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
@@ -30,6 +30,13 @@ const SWEEP: Duration = Duration::from_secs(5);
 /// How long a runner has to stop once the user asks, before it is stopped
 /// by force.
 pub(crate) const STOP_GRACE: Duration = Duration::from_secs(60);
+/// How long a waiting runner has to take up work before another is started in
+/// its place. One that is well takes it up at once, or as soon as it has
+/// found another copy of the server.
+const CALL_GRACE: Duration = Duration::from_secs(30);
+/// How long a start that found no room is tried again, while waiting runners
+/// are let go to make some.
+const ROOM_TIME: Duration = Duration::from_secs(60);
 
 pub(crate) async fn dispatch<L: Launcher>(server: PgServer, launcher: Arc<L>) {
     let slots = Arc::new(Semaphore::new(AT_ONCE));
@@ -40,6 +47,8 @@ pub(crate) async fn dispatch<L: Launcher>(server: PgServer, launcher: Arc<L>) {
             () = server.0.closing.cancelled() => return,
             _ = sweep.tick() => {
                 let _ = stop_overdue(&server).await;
+                let _ = replace_silent(&server).await;
+                let _ = forget_unused(&server).await;
                 None
             }
             signal = signals.recv() => match signal {
@@ -131,19 +140,39 @@ async fn next(server: &PgServer, launcher: &impl Launcher, run: Uuid) -> Result<
         run: run.to_string(),
         attempt,
     };
-    if action == "stop" {
-        // A runner that is not stopped still finds it is no longer in charge.
-        if let Err(error) = within(launcher.stop(&runner)).await {
-            warn!(%run, attempt, "could not stop a runner: {error:#}");
+    match &*action {
+        "stop" => {
+            // A runner that is not stopped still finds it is no longer in
+            // charge.
+            if let Err(error) = within(launcher.stop(&runner)).await {
+                warn!(%run, attempt, "could not stop a runner: {error:#}");
+            }
         }
-    } else {
-        let state = runs::read(&mut *tx, run).await?;
-        // Unless something since has replaced or ended it.
-        if state.leads(&runner).is_ok()
-            && let Err(error) = within(launcher.start(&runner, &state.run)).await
-        {
-            warn!(%run, attempt, "could not start a runner: {error:#}");
-            runs::end(&mut tx, &runner, &format!("{error:#}")).await?;
+        "forget" => {
+            if let Err(error) = within(launcher.forget(&runner.run)).await {
+                warn!(%run, "could not delete a run's disk: {error:#}");
+                // To be tried again.
+                sqlx::query("UPDATE runs SET disk = TRUE WHERE id = $1")
+                    .bind(run)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(db)?;
+            }
+        }
+        _ => {
+            let state = runs::read(&mut *tx, run).await?;
+            // Unless something since has replaced or ended it.
+            if state.leads(&runner).is_ok()
+                && let Err(error) = within(launcher.start(&runner, &state.run)).await
+            {
+                if error.is::<NoRoom>() && wait_for_room(&mut tx, id).await? {
+                    // The next sweep tries again.
+                    runs::commit(tx).await?;
+                    return Ok(false);
+                }
+                warn!(%run, attempt, "could not start a runner: {error:#}");
+                runs::end(&mut tx, &runner, &format!("{error:#}")).await?;
+            }
         }
     }
     sqlx::query("DELETE FROM launches WHERE id = $1")
@@ -153,6 +182,23 @@ async fn next(server: &PgServer, launcher: &impl Launcher, run: Uuid) -> Result<
         .map_err(db)?;
     runs::commit(tx).await?;
     Ok(true)
+}
+
+/// Let a waiting runner go to make room for the start `launch`. Whether it
+/// is worth trying again: one was let go, now or within [`ROOM_TIME`].
+async fn wait_for_room(tx: &mut runs::Tx, launch: i64) -> Result<bool> {
+    let freed = runs::make_room(tx).await?;
+    sqlx::query_scalar(
+        "UPDATE launches SET no_room_since = \
+         COALESCE(no_room_since, CASE WHEN $2 THEN now_ms() END) \
+         WHERE id = $1 RETURNING COALESCE(no_room_since > now_ms() - $3, FALSE)",
+    )
+    .bind(launch)
+    .bind(freed)
+    .bind(ROOM_TIME.as_millis() as i64)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(db)
 }
 
 async fn within(work: impl Future<Output = anyhow::Result<()>>) -> anyhow::Result<()> {
@@ -186,6 +232,48 @@ async fn stop_overdue(server: &PgServer) -> Result<()> {
         );
         runs::interrupt(&mut tx, run, &why).await?;
         runs::queue(&mut tx, run, attempt, "stop").await?;
+        runs::notify(&mut tx, "launch", run).await?;
+    }
+    runs::commit(tx).await
+}
+
+/// Start a new runner for each run whose waiting runner was given work more
+/// than [`CALL_GRACE`] ago and has not taken it up: its machine may be gone,
+/// which Kubernetes takes minutes to notice.
+async fn replace_silent(server: &PgServer) -> Result<()> {
+    let mut tx = runs::begin(&server.0.pool).await?;
+    let silent: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM runs WHERE called_at < now_ms() - $1 FOR UPDATE SKIP LOCKED",
+    )
+    .bind(CALL_GRACE.as_millis() as i64)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    for run in silent {
+        let state = runs::read(&mut *tx, run).await?;
+        let attempt = state.attempt;
+        warn!(%run, attempt, "a waiting runner did not take up its work, so it is replaced");
+        runs::replace(&mut tx, &state).await?;
+    }
+    runs::commit(tx).await
+}
+
+/// Delete the disks of the runs nothing has happened to for as long as the
+/// server keeps them.
+async fn forget_unused(server: &PgServer) -> Result<()> {
+    let mut tx = runs::begin(&server.0.pool).await?;
+    let unused: Vec<(Uuid, i64)> = sqlx::query_as(
+        "UPDATE runs SET disk = FALSE WHERE id IN (SELECT id FROM runs \
+         WHERE disk AND status <> 'running' AND COALESCE(waits_until, 0) < now_ms() \
+         AND updated_at < now_ms() - $1 ORDER BY updated_at LIMIT 100 FOR UPDATE SKIP LOCKED) \
+         RETURNING id, attempt",
+    )
+    .bind(i64::try_from(server.0.keep_disks.as_millis()).unwrap_or(i64::MAX))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(db)?;
+    for (run, attempt) in unused {
+        runs::queue(&mut tx, run, attempt, "forget").await?;
         runs::notify(&mut tx, "launch", run).await?;
     }
     runs::commit(tx).await

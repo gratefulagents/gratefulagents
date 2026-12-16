@@ -1,4 +1,4 @@
-//! The run's repository, cloned once per pod into the work folder.
+//! The run's repository, cloned once into the work folder, the run's disk.
 //!
 //! The address comes from the user and the repository from anyone, so the
 //! clone takes nothing from either but files: https to a public address only,
@@ -45,7 +45,7 @@ pub fn path(work: &Path) -> PathBuf {
     work.join("repo")
 }
 
-/// The clone in `work`, made now if this pod has none yet, when the run has
+/// The clone in `work`, made now if there is none yet, when the run has
 /// `events` saved. A failure says what the user can do about it.
 pub async fn prepare(
     run: &Run,

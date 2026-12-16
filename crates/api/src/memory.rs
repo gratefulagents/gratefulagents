@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_core::event::{Answerer, Event, Live, Outcome};
 use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Caller, Change, Code, Ended, Error, Launcher, LiveItem, LiveText,
@@ -19,6 +20,8 @@ pub(crate) struct Memory {
     shared: Arc<Shared>,
     launches: mpsc::UnboundedSender<Launch>,
     install_token: String,
+    /// How long a runner waits for what the user does next.
+    idle: Duration,
 }
 
 struct Shared {
@@ -43,7 +46,20 @@ struct Entry {
     attempt: i64,
     /// Whether the user asked the latest runner to stop.
     stop: bool,
+    waits: Waits,
+    /// Whether the latest runner was waiting and has work it has not taken up.
+    called: bool,
     reply: Reply,
+}
+
+/// Whether the latest runner waits for what the user does next.
+#[derive(Clone, Copy, PartialEq)]
+enum Waits {
+    /// It has not said so.
+    Unsaid,
+    Until(Instant),
+    /// It may not any more.
+    Over,
 }
 
 /// The reply being written, which follows the event numbered `after`.
@@ -63,7 +79,7 @@ struct Launch {
 }
 
 impl Memory {
-    pub(crate) fn new(launcher: impl Launcher) -> Self {
+    pub(crate) fn new(launcher: impl Launcher, idle: Duration) -> Self {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changes: watch::Sender::new(()),
@@ -74,6 +90,7 @@ impl Memory {
             shared,
             launches,
             install_token: format!("install-{}", uuid::Uuid::now_v7().simple()),
+            idle,
         }
     }
 
@@ -158,6 +175,19 @@ impl Entry {
         Ok(())
     }
 
+    /// Mark the run running, with the runner that waits for it or else a
+    /// new one.
+    fn resume(&mut self, stop: bool) -> Option<Launch> {
+        if !matches!(self.waits, Waits::Until(until) if until > Instant::now()) {
+            return self.relaunch(stop);
+        }
+        self.called = true;
+        self.stop = stop;
+        self.run.status = Status::Running;
+        self.touch();
+        None
+    }
+
     /// Mark the run running with a new runner, to be started.
     fn relaunch(&mut self, stop: bool) -> Option<Launch> {
         let id = self.run.id.clone();
@@ -167,6 +197,8 @@ impl Entry {
         };
         let before = (self.attempt > 0).then(|| runner(self.attempt));
         self.attempt += 1;
+        self.waits = Waits::Unsaid;
+        self.called = false;
         self.stop = stop;
         self.run.status = Status::Running;
         self.run.problem = None;
@@ -178,14 +210,46 @@ impl Entry {
         })
     }
 
-    /// `runner` is gone. If it was in charge, the run is interrupted, so the
+    /// `runner` is gone. If it was at work, the run is interrupted, so the
     /// user's next message starts it again.
-    fn ended(&mut self, runner: &Runner, why: &str) {
-        if self.leads(runner).is_ok() {
+    fn ended(&mut self, runner: &Runner, why: &str) -> Option<Launch> {
+        if runner.attempt != self.attempt {
+            return None;
+        }
+        if self.called {
+            return self.relaunch(self.stop);
+        }
+        self.waits = Waits::Over;
+        if self.run.status == Status::Running {
             self.run.status = Status::Interrupted;
             self.run.problem = Some(why.into());
             self.touch();
         }
+        None
+    }
+
+    /// Whether the run has work for `runner`, which waits until the time
+    /// given if not.
+    fn next(&mut self, runner: &Runner, idle: Duration) -> Result<Option<Instant>> {
+        if runner.attempt != self.attempt {
+            return Err(Error::replaced());
+        }
+        if self.run.status == Status::Running {
+            self.waits = Waits::Unsaid;
+            self.called = false;
+            return Ok(None);
+        }
+        let until = match self.waits {
+            Waits::Unsaid => Instant::now() + idle,
+            Waits::Until(until) => until,
+            Waits::Over => return Err(Error::replaced()),
+        };
+        if until <= Instant::now() {
+            self.waits = Waits::Over;
+            return Err(Error::replaced());
+        }
+        self.waits = Waits::Until(until);
+        Ok(Some(until))
     }
 
     fn take_inputs(&mut self) -> Vec<Event> {
@@ -255,10 +319,12 @@ impl Entry {
 
 impl Ended for Memory {
     async fn ended(&self, runner: &Runner, why: &str) -> Result<()> {
-        self.change(&runner.run, |entry| {
-            entry.ended(runner, why);
-            Ok(((), None))
-        })
+        self.change(&runner.run, |entry| Ok(((), entry.ended(runner, why))))
+    }
+
+    /// Nothing here runs out of room.
+    async fn crowded(&self, _: &Runner) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -319,6 +385,8 @@ impl Server for Memory {
             inputs: vec![Event::User { text: new.prompt }],
             attempt: 0,
             stop: false,
+            waits: Waits::Unsaid,
+            called: false,
             reply: Reply::default(),
         };
         state.runs.insert(new.id.clone(), entry);
@@ -365,7 +433,7 @@ impl Server for Memory {
             entry.inputs.push(Event::User { text: text.into() });
             entry.touch();
             let idle = entry.run.status != Status::Running;
-            Ok(((), if idle { entry.relaunch(false) } else { None }))
+            Ok(((), if idle { entry.resume(false) } else { None }))
         })
     }
 
@@ -382,7 +450,7 @@ impl Server for Memory {
                 by: Answerer::User,
                 reason: None,
             });
-            Ok(((), entry.relaunch(false)))
+            Ok(((), entry.resume(false)))
         })
     }
 
@@ -392,7 +460,7 @@ impl Server for Memory {
                 entry.stop = true;
                 Ok(((), None))
             }
-            Status::Asking => Ok(((), entry.relaunch(true))),
+            Status::Asking => Ok(((), entry.resume(true))),
             _ => Ok(((), None)),
         })
     }
@@ -450,6 +518,25 @@ impl Server for Memory {
             }
             if changes.changed().await.is_err() {
                 return std::future::pending().await;
+            }
+        }
+    }
+
+    async fn next(&self, runner: &Runner) -> Result<()> {
+        let mut changes = self.shared.changes.subscribe();
+        loop {
+            let until = {
+                let mut state = self.shared.lock();
+                state.entry(&runner.run)?.next(runner, self.idle)?
+            };
+            let Some(until) = until else {
+                return Ok(());
+            };
+            tokio::select! {
+                changed = changes.changed() => if changed.is_err() {
+                    return std::future::pending().await;
+                },
+                () = tokio::time::sleep_until(until) => {}
             }
         }
     }

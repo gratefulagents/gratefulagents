@@ -493,6 +493,8 @@ mod postgres {
             token_key: TokenKey::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
                 .unwrap(),
             openai: openai.url().into(),
+            idle: Duration::from_secs(60),
+            keep_disks: Duration::from_secs(86400),
         };
         let pods = Pods::new(server::FakeReviews, NAMESPACE, ACCOUNT);
         let other = PgServer::open(config, pods).await.unwrap();
@@ -557,6 +559,11 @@ mod postgres {
 
         async fn stop(&self, runner: &Runner) -> anyhow::Result<()> {
             lock(&self.done).push(format!("stop {} {}", runner.run, runner.attempt));
+            Ok(())
+        }
+
+        async fn forget(&self, run: &str) -> anyhow::Result<()> {
+            lock(&self.done).push(format!("forget {run}"));
             Ok(())
         }
     }

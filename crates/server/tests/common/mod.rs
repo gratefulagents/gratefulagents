@@ -204,12 +204,20 @@ async fn revoke(State(seen): State<Arc<Seen>>, body: Bytes) -> StatusCode {
 
 /// A server on `database`, which takes the fake pods' tokens.
 pub async fn open(database: &str, openai: &str) -> PgServer {
-    let config = Config {
+    open_with(database, openai, |_| {}).await
+}
+
+/// The same, with `change` made to its settings.
+pub async fn open_with(database: &str, openai: &str, change: impl FnOnce(&mut Config)) -> PgServer {
+    let mut config = Config {
         database_url: database.into(),
         install_token: INSTALL.into(),
         token_key: key(),
         openai: openai.into(),
+        idle: Duration::from_secs(60),
+        keep_disks: Duration::from_secs(86400),
     };
+    change(&mut config);
     let pods = Pods::new(FakeReviews, NAMESPACE, ACCOUNT);
     PgServer::open(config, pods).await.unwrap()
 }
