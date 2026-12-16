@@ -44,10 +44,17 @@ pub enum Event {
         /// Why, as the user is told.
         reason: String,
     },
-    /// What the user said to an [`Event::Asked`].
+    /// What the user said to an [`Event::Asked`], or what the reviewer said
+    /// about a call in place of the user, which nothing asks first.
     Answered {
         call_id: String,
         answer: Answer,
+        /// Saved before there was a reviewer, it is the user.
+        #[serde(default)]
+        by: Answerer,
+        /// Why, when the reviewer answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// A turn ended. The next user message starts another.
     Finished {
@@ -84,6 +91,15 @@ pub enum Answer {
     /// Whenever the same scope comes up again in this run.
     Always,
     No,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answerer {
+    #[default]
+    User,
+    /// The model that answers in auto mode.
+    Reviewer,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,10 +146,11 @@ pub enum Permission {
     Waiting,
     Granted,
     /// With what to tell the model.
-    Refused(&'static str),
+    Refused(String),
 }
 
-/// Whether the user has allowed `call` to do `scope`.
+/// Whether the user, or the reviewer in their place, has allowed `call` to do
+/// `scope`.
 pub fn permission(events: &[Event], call: &Call, scope: &str) -> Permission {
     let mut asked = false;
     // The calls that asked for this same thing.
@@ -153,19 +170,42 @@ pub fn permission(events: &[Event], call: &Call, scope: &str) -> Permission {
             }
             Event::Answered {
                 call_id,
+                answer,
+                by: Answerer::Reviewer,
+                reason,
+            } if *call_id == call.id => {
+                return match answer {
+                    Answer::Once | Answer::Always => Permission::Granted,
+                    Answer::No => Permission::Refused(format!(
+                        "The reviewer that answers for the user did not allow this, so it did not run. Its reason: {}\n\
+                         Do not try to get the same effect another way. Go on only in a clearly safer way that stays within the sandbox; otherwise stop and tell the user what you need.",
+                        reason.as_deref().unwrap_or("none given"),
+                    )),
+                };
+            }
+            Event::Answered {
+                call_id,
                 answer: Answer::Always,
+                by: Answerer::User,
+                ..
             } if same.contains(&call_id) => return Permission::Granted,
-            Event::Answered { call_id, answer } if asked && *call_id == call.id => {
+            Event::Answered {
+                call_id,
+                answer,
+                by: Answerer::User,
+                ..
+            } if asked && *call_id == call.id => {
                 return match answer {
                     Answer::Once | Answer::Always => Permission::Granted,
                     Answer::No => Permission::Refused(
-                        "The user did not allow this, so it did not run. Do not try to get the same effect another way.",
+                        "The user did not allow this, so it did not run. Do not try to get the same effect another way.".into(),
                     ),
                 };
             }
             Event::User { .. } if asked => {
                 return Permission::Refused(
-                    "The user did not allow this, so it did not run. They wrote a message instead.",
+                    "The user did not allow this, so it did not run. They wrote a message instead."
+                        .into(),
                 );
             }
             _ => {}
@@ -310,6 +350,8 @@ mod tests {
         let answered = |id: &str, answer| Event::Answered {
             call_id: id.into(),
             answer,
+            by: Answerer::User,
+            reason: None,
         };
         let ask = |events: &[Event], id: &str, scope: &str| permission(events, &call(id), scope);
         let refused = |permission| matches!(permission, Permission::Refused(_));
@@ -339,6 +381,36 @@ mod tests {
             answered("a", Answer::Once),
         ];
         assert!(refused(ask(&wrote, "a", "push")));
+
+        // The reviewer answers about one call, which nothing asks first.
+        let reviewed = |id: &str, answer| Event::Answered {
+            call_id: id.into(),
+            answer,
+            by: Answerer::Reviewer,
+            reason: Some("not asked for".into()),
+        };
+        let allowed = [reviewed("a", Answer::Once)];
+        assert_eq!(ask(&allowed, "a", "push"), Permission::Granted);
+        assert_eq!(ask(&allowed, "b", "push"), Permission::Unasked);
+        let Permission::Refused(why) = ask(&[reviewed("a", Answer::No)], "a", "push") else {
+            panic!("a reviewer's no is a no");
+        };
+        assert!(why.contains("not asked for"), "{why}");
+    }
+
+    #[test]
+    fn an_answer_saved_before_the_reviewer_is_the_users() {
+        let old = r#"{"type":"answered","call_id":"a","answer":"once"}"#;
+        let event: Event = serde_json::from_str(old).unwrap();
+        let expected = Event::Answered {
+            call_id: "a".into(),
+            answer: Answer::Once,
+            by: Answerer::User,
+            reason: None,
+        };
+        assert_eq!(event, expected);
+        let saved = serde_json::to_string(&expected).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&saved).unwrap(), expected);
     }
 
     #[test]

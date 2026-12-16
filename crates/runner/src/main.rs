@@ -7,7 +7,8 @@ use std::process::ExitCode;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use runner_core::chatgpt::{self, SignInMethod, SignInPrompt, SignedOut};
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::mode::Mode;
 use service::{Service, Update};
 
 #[derive(Parser)]
@@ -35,6 +36,10 @@ enum Command {
         dir: PathBuf,
         #[arg(long, default_value = chatgpt::DEFAULT_MODEL)]
         model: String,
+        /// ask: ask before going beyond the folder; plan: change nothing and
+        /// give a plan; auto: a reviewer model answers in place of you
+        #[arg(long, default_value = "ask")]
+        mode: Mode,
     },
 }
 
@@ -60,14 +65,19 @@ async fn main() -> Result<ExitCode> {
                 revoked: Err(reason),
             } => println!("Deleted the sign-in here, but ChatGPT did not revoke it: {reason}"),
         },
-        Command::Run { prompt, dir, model } => {
+        Command::Run {
+            prompt,
+            dir,
+            model,
+            mode,
+        } => {
             if !login.is_signed_in() {
                 bail!("not signed in; run `runner login` first");
             }
             let dir = dir
                 .canonicalize()
                 .with_context(|| format!("could not open {}", dir.display()))?;
-            let done = run(&service, &dir, &model, &prompt).await?;
+            let done = run(&service, &dir, &model, mode, &prompt).await?;
             return Ok(if done {
                 ExitCode::SUCCESS
             } else {
@@ -79,8 +89,14 @@ async fn main() -> Result<ExitCode> {
 }
 
 /// Follow a new run to the end of its first turn, and say whether it got done.
-async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str) -> Result<bool> {
-    let run = service.create_run(dir, model, prompt).await?;
+async fn run(
+    service: &Service,
+    dir: &std::path::Path,
+    model: &str,
+    mode: Mode,
+    prompt: &str,
+) -> Result<bool> {
+    let run = service.create_run(dir, model, mode, prompt).await?;
     let mut updates = service.watch_run(&run.id, 0);
     let mut out = std::io::stdout();
     // Whether the reply being saved was already printed as it was written.
@@ -138,6 +154,20 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                         _ = tokio::signal::ctrl_c() => service.cancel_run(&run.id).await?,
                     }
                 }
+                Event::Answered {
+                    answer,
+                    by: Answerer::Reviewer,
+                    reason,
+                    ..
+                } => {
+                    let verdict = if answer == Answer::No {
+                        "refused"
+                    } else {
+                        "allowed"
+                    };
+                    let reason = reason.unwrap_or_default();
+                    writeln!(out, "[the reviewer {verdict} this: {reason}]")?;
+                }
                 Event::Answered { .. } => {}
                 Event::Finished { outcome } => {
                     match &outcome {
@@ -184,5 +214,25 @@ fn show(prompt: SignInPrompt) {
             println!("Visit this page to sign in:\n{url}");
         }
         SignInPrompt::Code { url, code } => println!("Enter the code {code} at {url}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_run_takes_a_mode_by_name() {
+        let mode = |args: &[&str]| {
+            let args = [&["runner", "run", "hi"], args].concat();
+            match Cli::try_parse_from(args).map(|cli| cli.command) {
+                Ok(Command::Run { mode, .. }) => Some(mode),
+                _ => None,
+            }
+        };
+        assert_eq!(mode(&[]), Some(Mode::Ask));
+        assert_eq!(mode(&["--mode", "plan"]), Some(Mode::Plan));
+        assert_eq!(mode(&["--mode", "auto"]), Some(Mode::Auto));
+        assert_eq!(mode(&["--mode", "full"]), None);
     }
 }

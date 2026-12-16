@@ -1,0 +1,13 @@
+; Added after seatbelt.sbpl in plan mode. Later rules win, so these take back
+; part of what it allows.
+
+; Nothing in the project may change, even where the project is inside a
+; temporary folder, nor may it be moved away. Temporary folders stay open:
+; shells and most tools cannot work without them.
+(deny file-write* (subpath (param "WORKSPACE")))
+(deny file-write-unlink (path-ancestors (param "WORKSPACE")))
+
+; Nor may anything listening on this machine, such as a database, be changed
+; through the network. A rule without a filter would not take back one with.
+(deny network-bind network-inbound (local ip "localhost:*"))
+(deny network-outbound (remote ip "localhost:*"))

@@ -10,8 +10,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Call, Event, Outcome, Permission, ToolStatus};
-use crate::tools::Tools;
-use crate::{Store, Tokens, sandbox};
+use crate::mode::Mode;
+use crate::tools::{self, Question, Reach, Tools};
+use crate::{Store, Tokens, review, sandbox};
 
 /// Model calls one turn may make before it stops and asks the user.
 const MAX_CALLS: usize = 200;
@@ -20,6 +21,14 @@ pub struct Agent<S, T> {
     pub store: S,
     pub model: ChatGpt<T>,
     pub tools: Tools,
+}
+
+/// Whether a call that needs permission may run.
+enum Allowed {
+    Yes,
+    No(ToolStatus, String),
+    /// The run waits for the user. True if they already answered or wrote.
+    Waiting(bool),
 }
 
 #[derive(Debug, PartialEq)]
@@ -128,29 +137,22 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         for call in calls {
-            let question = self.tools.question(&call);
-            let permission = question
-                .as_ref()
-                .filter(|_| !cancel.is_cancelled())
-                .map(|question| event::permission(events, &call, &question.scope));
-            let (status, output) = match permission {
-                None => self.tools.run(&call, false, cancel).await,
-                Some(Permission::Granted) => self.tools.run(&call, true, cancel).await,
-                Some(Permission::Refused(why)) => (ToolStatus::Error, why.into()),
-                Some(Permission::Waiting | Permission::Unasked) => {
-                    let question = question
-                        .filter(|_| permission == Some(Permission::Unasked))
-                        .map(|question| Event::Asked {
-                            call_id: call.id,
-                            tool: call.name,
-                            scope: question.scope,
-                            reason: question.reason,
-                        });
-                    let more = self.store.wait(question.clone()).await?;
-                    let answered = !more.is_empty();
-                    events.extend(question);
-                    events.extend(more);
-                    return Ok(answered);
+            let mode = self.store.mode().await?;
+            let question = self
+                .tools
+                .question(&call)
+                .filter(|_| !cancel.is_cancelled());
+            let (status, output) = match question {
+                None if mode == Mode::Plan => self.tools.run(&call, Reach::ReadOnly, cancel).await,
+                None => self.tools.run(&call, Reach::Sandbox, cancel).await,
+                // Not even the user's permission takes a call beyond plan mode.
+                Some(_) if mode == Mode::Plan => (ToolStatus::Error, tools::PLAN_MODE.into()),
+                Some(question) => {
+                    match self.allowed(events, &call, question, mode, cancel).await? {
+                        Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
+                        Allowed::No(status, why) => (status, why),
+                        Allowed::Waiting(answered) => return Ok(answered),
+                    }
                 }
             };
             let result = Event::ToolResult {
@@ -161,6 +163,75 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             self.save(events, vec![result]).await?;
         }
         Ok(true)
+    }
+
+    /// Whether `call` may do what `question` asks, from what is saved or, in
+    /// auto mode, from the reviewer. If neither can say, the user is asked.
+    async fn allowed(
+        &self,
+        events: &mut Vec<Event>,
+        call: &Call,
+        question: Question,
+        mode: Mode,
+        cancel: &CancellationToken,
+    ) -> Result<Allowed> {
+        let mut permission = event::permission(events, call, &question.scope);
+        if permission == Permission::Unasked
+            && mode == Mode::Auto
+            && !review::refused_too_often(events)
+        {
+            let workspace = &self.tools.workspace;
+            let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
+            let review = loop {
+                let project = project.as_deref().ok();
+                let review = review::review(
+                    &self.model,
+                    events,
+                    call,
+                    &question.scope,
+                    workspace,
+                    project,
+                    cancel,
+                );
+                let review = review.await;
+                // What the user wrote meanwhile may change the answer.
+                let more = self.store.take_inputs().await?;
+                let wrote = more.iter().any(|event| matches!(event, Event::User { .. }));
+                events.extend(more);
+                if !wrote {
+                    break review;
+                }
+            };
+            match review {
+                Ok(Some(answered)) => {
+                    self.save(events, vec![answered]).await?;
+                    permission = event::permission(events, call, &question.scope);
+                }
+                Ok(None) => {
+                    let stopped = "The user stopped the run before this started.";
+                    return Ok(Allowed::No(ToolStatus::Interrupted, stopped.into()));
+                }
+                // The user decides instead.
+                Err(_) => {}
+            }
+        }
+        Ok(match permission {
+            Permission::Granted => Allowed::Yes,
+            Permission::Refused(why) => Allowed::No(ToolStatus::Error, why),
+            Permission::Waiting | Permission::Unasked => {
+                let question = (permission == Permission::Unasked).then(|| Event::Asked {
+                    call_id: call.id.clone(),
+                    tool: call.name.clone(),
+                    scope: question.scope,
+                    reason: question.reason,
+                });
+                let more = self.store.wait(question.clone()).await?;
+                let answered = !more.is_empty();
+                events.extend(question);
+                events.extend(more);
+                Allowed::Waiting(answered)
+            }
+        })
     }
 
     async fn save(&self, events: &mut Vec<Event>, new: Vec<Event>) -> Result<()> {
@@ -175,9 +246,10 @@ impl<S: Store, T: Tokens> Agent<S, T> {
     async fn ask(&self, events: &[Event], cancel: &CancellationToken) -> Result<Vec<Event>> {
         let mut history = event::messages(events);
         let last = history.pop().expect("a step that asks follows a message");
+        let mode = self.store.mode().await?;
         let request = CompletionRequest::new(last)
             .messages(history)
-            .preamble(self.instructions().await)
+            .preamble(self.instructions(mode).await)
             .tools(self.tools.definitions());
         let reply = self
             .model
@@ -205,7 +277,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         })
     }
 
-    async fn instructions(&self) -> String {
+    async fn instructions(&self, mode: Mode) -> String {
         let mut text = format!(
             "You are Grateful, an agent that does software work by using tools on a real machine.\n\
              \n\
@@ -218,7 +290,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             workspace = self.tools.workspace.display(),
             os = std::env::consts::OS,
         );
-        if self.tools.sandbox.is_some() {
+        if self.tools.sandbox.is_some() && mode != Mode::Plan {
             text.push_str(if sandbox::ENFORCED {
                 "\n\n\
                  Commands run in a sandbox. They can read files, change files in the workspace \
@@ -235,6 +307,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                  question for the user in justification."
             });
         }
+        text.push_str(mode.instructions());
         let path = self.tools.workspace.join("AGENTS.md");
         if let Ok(project) = tokio::fs::read_to_string(&path).await {
             text.push_str(&format!(

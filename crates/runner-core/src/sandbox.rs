@@ -2,8 +2,9 @@
 //!
 //! A command may read files, change the project and temporary files, and use
 //! the network within this machine. The system enforces that on everything
-//! the command starts; `seatbelt.sbpl` has the rules. Our own file tools run
-//! in this process, so they check here instead.
+//! the command starts; `seatbelt.sbpl` has the rules. In plan mode
+//! `seatbelt-plan.sbpl` takes back the project and the network. Our own file
+//! tools run in this process, so they check here instead.
 //!
 //! This is for the user's own computer. In a pod, the pod is the limit.
 
@@ -16,6 +17,13 @@ use tokio::process::Command;
 /// Whether this system can hold a command to the limits. Where it cannot,
 /// every command needs the user's permission.
 pub const ENFORCED: bool = cfg!(target_os = "macos");
+
+const POLICY: &str = include_str!("seatbelt.sbpl");
+const READ_ONLY: &str = concat!(
+    include_str!("seatbelt.sbpl"),
+    "\n",
+    include_str!("seatbelt-plan.sbpl")
+);
 
 /// The folders that matter, as the system knows them: no links, no `..`.
 pub struct Sandbox {
@@ -47,10 +55,11 @@ impl Sandbox {
         })
     }
 
-    /// `shell` with the limits on it and on everything it starts.
-    pub fn limit(&self, shell: &Path) -> Command {
+    /// `shell` with the limits on it and on everything it starts. Where
+    /// `read_only`, nothing in the project changes either.
+    pub fn limit(&self, shell: &Path, read_only: bool) -> Command {
         let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.args(["-p", include_str!("seatbelt.sbpl")]);
+        command.args(["-p", if read_only { READ_ONLY } else { POLICY }]);
         for (name, path) in [
             ("WORKSPACE", &self.workspace),
             ("PRIVATE", &self.private),

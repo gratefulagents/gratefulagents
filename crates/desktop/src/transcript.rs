@@ -13,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Answerer, Call, Event, Live, Outcome, ToolStatus};
 use service::{Service, Update};
 
 pub struct Transcript {
@@ -30,15 +30,19 @@ pub struct Transcript {
 enum Row {
     User(SharedString),
     Reply(Entity<TextViewState>),
-    Tool {
-        call: Call,
-        question: Option<Question>,
-        result: Option<(ToolStatus, SharedString)>,
-    },
+    Tool(Tool),
     /// The model condensed what came before.
     Compacted,
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
+}
+
+struct Tool {
+    call: Call,
+    question: Option<Question>,
+    /// Who allowed it or not, and why.
+    answer: Option<(Answerer, Answer, Option<SharedString>)>,
+    result: Option<(ToolStatus, SharedString)>,
 }
 
 /// What the user has to allow before a call runs.
@@ -127,11 +131,12 @@ impl Transcript {
                     self.push(Row::Compacted, cx);
                 }
                 for call in calls {
-                    let row = Row::Tool {
+                    let row = Row::Tool(Tool {
                         call,
                         question: None,
+                        answer: None,
                         result: None,
-                    };
+                    });
                     self.push(row, cx);
                 }
             }
@@ -140,9 +145,9 @@ impl Transcript {
                 status,
                 output,
             } => {
-                self.change_tool(&call_id, cx, |question, result| {
-                    *question = None;
-                    *result = Some((status, output.trim().to_owned().into()));
+                self.change_tool(&call_id, cx, |tool| {
+                    tool.question = None;
+                    tool.result = Some((status, output.trim().to_owned().into()));
                 });
             }
             Event::Asked {
@@ -155,16 +160,24 @@ impl Transcript {
                 if tool == "apply_patch" {
                     self.open.insert(call_id.clone());
                 }
-                self.change_tool(&call_id, cx, |question, _| {
-                    *question = Some(Question {
+                self.change_tool(&call_id, cx, |tool| {
+                    tool.question = Some(Question {
                         scope: scope.into(),
                         reason: reason.into(),
                     });
                 });
             }
-            Event::Answered { call_id, .. } => {
+            Event::Answered {
+                call_id,
+                answer,
+                by,
+                reason,
+            } => {
                 self.open.remove(&call_id);
-                self.change_tool(&call_id, cx, |question, _| *question = None);
+                self.change_tool(&call_id, cx, |tool| {
+                    tool.question = None;
+                    tool.answer = Some((by, answer, reason.map(Into::into)));
+                });
             }
             Event::Finished { outcome } => {
                 self.drop_live(cx);
@@ -175,21 +188,12 @@ impl Transcript {
         }
     }
 
-    fn change_tool(
-        &mut self,
-        id: &str,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(&mut Option<Question>, &mut Option<(ToolStatus, SharedString)>),
-    ) {
+    fn change_tool(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut Tool)) {
         for (at, row) in self.rows.iter_mut().enumerate().rev() {
-            if let Row::Tool {
-                call,
-                question,
-                result,
-            } = row
-                && call.id == id
+            if let Row::Tool(tool) = row
+                && tool.call.id == id
             {
-                change(question, result);
+                change(tool);
                 self.resized(at, cx);
                 return;
             }
@@ -245,11 +249,7 @@ impl Transcript {
                 .selectable(true)
                 .stream_fade(self.live && at + 1 == self.rows.len())
                 .into_any_element(),
-            Row::Tool {
-                call,
-                question,
-                result,
-            } => self.render_tool(call, question.as_ref(), result.as_ref(), cx),
+            Row::Tool(tool) => self.render_tool(tool, cx),
             Row::Compacted => div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -283,13 +283,14 @@ impl Transcript {
             .into_any_element()
     }
 
-    fn render_tool(
-        &self,
-        call: &Call,
-        question: Option<&Question>,
-        result: Option<&(ToolStatus, SharedString)>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_tool(&self, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
+        let Tool {
+            call,
+            question,
+            answer,
+            result,
+        } = tool;
+        let (question, result) = (question.as_ref(), result.as_ref());
         let theme = cx.theme();
         let open = self.open.contains(&call.id);
         let (verb, subject, detail) = describe(call);
@@ -345,7 +346,7 @@ impl Transcript {
                         let at = this
                             .rows
                             .iter()
-                            .position(|row| matches!(row, Row::Tool { call, .. } if call.id == id));
+                            .position(|row| matches!(row, Row::Tool(tool) if tool.call.id == id));
                         if let Some(at) = at {
                             this.resized(at, cx);
                         }
@@ -373,6 +374,39 @@ impl Transcript {
                         .text_color(theme.muted_foreground),
                     ),
             )
+            .children(answer.as_ref().map(|(by, answer, reason)| {
+                let said = match (by, answer) {
+                    (Answerer::User, Answer::Once) => "You allowed this",
+                    (Answerer::User, Answer::Always) => "You allowed this for the rest of the run",
+                    (Answerer::User, Answer::No) => "You did not allow this",
+                    (Answerer::Reviewer, Answer::No) => "Auto-review refused this",
+                    (Answerer::Reviewer, _) => "Auto-review allowed this",
+                };
+                let said = match reason {
+                    Some(reason) => format!("{said}: {reason}"),
+                    None => said.to_owned(),
+                };
+                let refused = (*by, *answer) == (Answerer::Reviewer, Answer::No);
+                let icon = match by {
+                    Answerer::User => IconName::User,
+                    Answerer::Reviewer => IconName::Bot,
+                };
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(
+                        Icon::new(icon)
+                            .xsmall()
+                            .when(refused, |icon| icon.text_color(theme.warning)),
+                    )
+                    .child(div().flex_1().min_w_0().child(said))
+            }))
             .children(question.map(|question| {
                 let answer = |name: &str, label: &'static str, answer: Answer| {
                     let call_id = call.id.clone();

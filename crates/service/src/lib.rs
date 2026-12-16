@@ -17,6 +17,7 @@ use rig_core::http_client::DynHttpClient;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{ChatGpt, Login};
 use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::mode::Mode;
 use runner_core::sandbox::Sandbox;
 use runner_core::tools::Tools;
 use tokio::sync::{broadcast, mpsc};
@@ -107,7 +108,13 @@ impl Service {
     }
 
     /// Start a run in the directory `workspace`.
-    pub async fn create_run(&self, workspace: &Path, model: &str, prompt: &str) -> Result<Run> {
+    pub async fn create_run(
+        &self,
+        workspace: &Path,
+        model: &str,
+        mode: Mode,
+        prompt: &str,
+    ) -> Result<Run> {
         let prompt = prompt.trim();
         ensure!(!prompt.is_empty(), "say what you want done");
         ensure!(
@@ -118,9 +125,17 @@ impl Service {
         let workspace = workspace
             .to_str()
             .context("the folder's name is not valid text")?;
-        let run = self.0.db.create_run(workspace, model, prompt).await?;
+        let run = self.0.db.create_run(workspace, model, mode, prompt).await?;
         self.launch(&run, CancellationToken::new());
         Ok(run)
+    }
+
+    /// Change how much a run's agent may do without the user. It counts from
+    /// the agent's next action.
+    pub async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
+        self.0.db.set_mode(run, mode).await?;
+        self.0.changed(run);
+        Ok(())
     }
 
     /// Say something to a run. A working agent reads it before its next model
@@ -373,6 +388,10 @@ impl runner_core::Store for RunStore {
     async fn append(&self, events: &[Event]) -> Result<()> {
         self.saved(self.inner.db.append(&self.run, events).await?);
         Ok(())
+    }
+
+    async fn mode(&self) -> Result<Mode> {
+        self.inner.db.mode(&self.run).await
     }
 
     async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
