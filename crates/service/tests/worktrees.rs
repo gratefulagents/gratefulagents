@@ -880,3 +880,107 @@ async fn a_copy_another_run_works_in_is_kept() {
     fixture.service.delete_run(&run.id, true).await.unwrap();
     assert!(!copy.exists());
 }
+
+/// A run of this Mac leaves for the cloud with its commits and what was not
+/// committed, but not a file that may hold secrets, and ends here only then.
+/// One that arrives gets a copy of its own, its files as they came, with
+/// what was not committed still not, and all it saved there.
+#[tokio::test]
+async fn a_run_leaves_for_the_cloud_and_another_arrives() {
+    let fixture = Fixture::new([]).await;
+    let web = fixture.web();
+    let remote = fixture.path("remote.git");
+    git(&web, &format!("clone -q --bare . {}", remote.display()));
+    git(&web, &format!("remote add origin {}", remote.display()));
+    git(&web, "fetch -q origin");
+    // Not an address the cloud clones.
+    let run = fixture
+        .copy(&web, Start::Branch("main".into()))
+        .await
+        .unwrap();
+    let local = fixture.service.leaving(&run.id).await.unwrap_err();
+    assert!(
+        format!("{local:#}").contains("clones over https"),
+        "{local:#}"
+    );
+    git(&web, "remote set-url origin git@github.com:team/web.git");
+    let copy = PathBuf::from(&worktree(&run).root);
+    write(copy.join("README.md"), "two\n");
+    write(copy.join("new.txt"), "new\n");
+    write(copy.join("deploy.pem"), "-----BEGIN KEY-----\n");
+    let leaving = fixture.service.leaving(&run.id).await.unwrap();
+    assert_eq!(
+        (leaving.repo.as_str(), leaving.branch.as_str()),
+        ("https://github.com/team/web", "main")
+    );
+    assert_eq!(leaving.pack.left, ["deploy.pem (it may hold secrets)"]);
+    assert!(matches!(
+        leaving.events.last(),
+        Some(Event::Moved {
+            to: runner_core::event::Place::Cloud,
+            ..
+        })
+    ));
+    fixture.service.left(&run.id, &leaving).await.unwrap();
+    fixture.service.left(&run.id, &leaving).await.unwrap();
+    let more = fixture.service.send_message(&run.id, "more").await;
+    assert!(format!("{:#}", more.unwrap_err()).contains("moved to the cloud"));
+    assert!(fixture.service.leaving(&run.id).await.is_err());
+
+    // It comes back as another, in a copy of the folder with a clone of it.
+    assert_eq!(
+        fixture
+            .service
+            .clone_of("https://github.com/Team/web.git")
+            .await,
+        Some(web.clone())
+    );
+    let mut events = leaving.events.clone();
+    events.push(Event::Moved {
+        to: runner_core::event::Place::Mac,
+        left: Vec::new(),
+    });
+    let arriving = service::Arriving {
+        title: "Back".into(),
+        model: "gpt-test".into(),
+        effort: None,
+        events: events.clone(),
+        images: Vec::new(),
+        pack: leaving.pack.clone(),
+    };
+    let back = fixture.service.arrive(&web, arriving).await.unwrap();
+    assert_eq!(back.status, Status::Done);
+    let root = PathBuf::from(&worktree(&back).root);
+    assert_ne!(root, copy);
+    let read = |name: &str| std::fs::read_to_string(root.join(name)).unwrap_or_default();
+    assert_eq!(
+        (read("README.md"), read("new.txt")),
+        ("two\n".into(), "new\n".into())
+    );
+    assert_eq!(read("deploy.pem"), "");
+    let status = git(&root, "status --porcelain");
+    assert_eq!(status.trim(), "M README.md\n?? new.txt", "{status}");
+    let saved = fixture.service.watch_run(&back.id, 0);
+    let saved = collect(saved, events.len()).await;
+    assert_eq!(saved, events);
+    // Its undoing reaches back only to its move.
+    let undo = fixture.service.undoing(&back.id).await.unwrap_err();
+    assert!(
+        format!("{undo:#}").contains("before the run moved here"),
+        "{undo:#}"
+    );
+}
+
+/// The first `count` events `updates` brings.
+async fn collect(mut updates: tokio::sync::mpsc::Receiver<Update>, count: usize) -> Vec<Event> {
+    let mut events = Vec::new();
+    while events.len() < count {
+        let next = tokio::time::timeout(Duration::from_secs(5), updates.recv()).await;
+        match next.unwrap() {
+            Some(Update::Saved { event, .. }) => events.push(event),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    events
+}

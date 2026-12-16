@@ -427,12 +427,25 @@ async fn run(
             return Err(AGAIN);
         }
     };
+    // The files a run that moved here came with, for its first clone.
+    let pack = match loaded.moved && !repo::prepared(&settings.work) {
+        true => match client.pack().await {
+            Ok(pack) => pack,
+            Err(error) if error.code == Code::Replaced => return Ok(()),
+            Err(error) => {
+                eprintln!("runner pod: could not fetch the files the run moved with: {error}");
+                return Err(AGAIN);
+            }
+        },
+        false => None,
+    };
     let prepare = repo::prepare(
         &loaded.run,
         loaded.events.len(),
         &settings.work,
         loaded.github.as_ref(),
         settings.test_git(),
+        pack.as_ref(),
     );
     let workspace = tokio::select! {
         biased;
@@ -589,6 +602,18 @@ fn about(loaded: &Loaded, workspace: &Path, environment: &Environment, work: &Pa
 /// command cut off is still never run again unless the model decides to.
 fn note(loaded: &Loaded, workspace: &repo::Workspace) -> Option<(usize, Event)> {
     let before = loaded.events.get(..workspace.cloned_after)?;
+    // What was done on the Mac came with the run's files, which every new
+    // clone of a run that moved here starts with.
+    let moved = before.iter().rposition(|event| {
+        matches!(
+            event,
+            Event::Moved {
+                to: runner_core::event::Place::Cloud,
+                ..
+            }
+        )
+    });
+    let before = &before[moved.map_or(0, |at| at + 1)..];
     let worked = before
         .iter()
         .any(|event| matches!(event, Event::Assistant { calls, .. } if !calls.is_empty()));

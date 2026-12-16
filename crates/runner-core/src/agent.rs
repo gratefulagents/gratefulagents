@@ -97,7 +97,8 @@ fn next(events: &[Event]) -> Step {
             | Event::Finished { .. }
             | Event::Subagent { .. }
             | Event::Undone { .. }
-            | Event::Redone,
+            | Event::Redone
+            | Event::Moved { .. },
         )
         | None => Step::Finish(Outcome::Done),
     }

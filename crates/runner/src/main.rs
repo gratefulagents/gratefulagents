@@ -418,7 +418,10 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     writeln!(out, "[the reviewer {verdict} this: {reason}]")?;
                 }
                 // The command line follows a turn, which nothing undoes meanwhile.
-                Event::Answered { .. } | Event::Undone { .. } | Event::Redone => {}
+                Event::Answered { .. }
+                | Event::Undone { .. }
+                | Event::Redone
+                | Event::Moved { .. } => {}
                 // Its report comes as the result of the call that started it.
                 Event::Subagent { .. } => {}
                 Event::Finished { outcome } => {

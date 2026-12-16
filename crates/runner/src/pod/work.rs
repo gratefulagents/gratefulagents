@@ -26,6 +26,12 @@ pub async fn note_start(clone: &Path, work: &Path) {
     let Ok(head) = output(git(clone).args(["rev-parse", "HEAD"])).await else {
         return;
     };
+    note_started(work, &head);
+}
+
+/// Note that the run started at the commit `head`, as on the Mac it moved
+/// from.
+pub fn note_started(work: &Path, head: &[u8]) {
     let new = work.join(format!("{STARTED}.new"));
     let written =
         std::fs::write(&new, head).and_then(|()| std::fs::rename(&new, work.join(STARTED)));
@@ -66,6 +72,15 @@ pub async fn serve(client: RunnerClient, clone: &Path, work: &Path, busy: Arc<At
 }
 
 async fn done(work: &Work, clone: &Path, folder: &Path, busy: bool) -> Result<Worked> {
+    if *work == Work::Pack {
+        ensure!(
+            !busy,
+            "The run is at work in the cloud. Wait until it is done, or stop it first."
+        );
+        return Ok(Worked::Packed {
+            pack: pack(clone, folder).await?,
+        });
+    }
     let start = std::fs::read_to_string(folder.join(STARTED));
     let start = start.context(
         "This run’s machine has no note of where the run started, so Grateful cannot tell what \
@@ -96,7 +111,39 @@ async fn done(work: &Work, clone: &Path, folder: &Path, busy: bool) -> Result<Wo
             }
             Ok(Worked::Done)
         }
+        Work::Pack => unreachable!("packed above"),
     }
+}
+
+/// The files of `clone`, packed to move to the Mac: after the commit its
+/// branch on GitHub was at, as the Mac can fetch it.
+async fn pack(clone: &Path, folder: &Path) -> Result<runner_core::pack::Pack> {
+    ensure!(
+        clone.join(".git").is_dir(),
+        "The run's files in the cloud are gone, as it was idle for long. Only what it pushed is \
+         left: start a new run on its branch instead."
+    );
+    let refs = output(git(clone).args([
+        "for-each-ref",
+        "--format=%(refname:strip=3)",
+        "refs/remotes/origin",
+    ]))
+    .await?;
+    let refs = String::from_utf8_lossy(&refs).into_owned();
+    let branch = refs
+        .lines()
+        .find(|name| !name.is_empty() && *name != "HEAD")
+        .context("The run's clone has no branch from GitHub to move from.")?;
+    let tip = format!("refs/remotes/origin/{branch}");
+    let base = output(git(clone).args(["merge-base", "HEAD", &tip])).await;
+    let base = base.map_or(tip, |base| String::from_utf8_lossy(&base).trim().to_owned());
+    let start = std::fs::read_to_string(folder.join(STARTED)).unwrap_or_default();
+    let start = Some(start.trim().to_owned()).filter(|start| !start.is_empty());
+    let start = start.unwrap_or_else(|| base.clone());
+    let git = || git(clone);
+    runner_core::pack::pack(&git, clone, &base, branch, &start)
+        .await
+        .map_err(anyhow::Error::msg)
 }
 
 /// What changed in `clone` from the tree `start` to now, in all of it or

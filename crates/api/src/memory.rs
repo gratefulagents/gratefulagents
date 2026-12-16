@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runner_core::event::{Answerer, Event, Live, Outcome, said};
+use runner_core::event::{Answerer, Event, Live, Outcome, Place, said};
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
 use runner_core::setup;
@@ -17,9 +17,10 @@ use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment, EnvironmentStatus,
     Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded,
-    LoginStatus, Message, NewRun, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result,
-    Run, Runner, RunnerSetup, Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Update,
-    allowed, catch_up, no_server, not_allowed, reachable, repository, title,
+    LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment, PushLogin, PushSetup,
+    PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, Server, Setup, SetupChange,
+    SetupStatus, Status, Update, allowed, catch_up, gone_from, moved_away, no_server, not_allowed,
+    reachable, repository, title,
 };
 
 pub(crate) struct Memory {
@@ -50,6 +51,10 @@ struct State {
     tokens: HashMap<String, Runner>,
     kept: Kept,
     environments: BTreeMap<String, Environment>,
+    /// The run each move from the Mac made, by the move.
+    moved: HashMap<String, String>,
+    /// The files each run that moved here came with.
+    packs: HashMap<String, Pack>,
 }
 
 /// The user's setup, once the app gave one.
@@ -96,6 +101,9 @@ struct Entry {
     /// Whether the latest runner was waiting and has work it has not taken up.
     called: bool,
     reply: Reply,
+    /// Whether the latest runner was started with no turn, to do the user's
+    /// work on the files.
+    woken: bool,
 }
 
 /// Whether the latest runner waits for what the user does next.
@@ -270,11 +278,38 @@ impl Entry {
         self.attempt += 1;
         self.waits = Waits::Unsaid;
         self.called = false;
+        self.woken = false;
         self.stop = stop;
         self.run.status = Status::Running;
         self.run.problem = None;
         self.run.commands.clear();
         self.touch();
+        Some(Launch::Start {
+            before,
+            runner: runner(self.attempt),
+            run: Box::new(self.run.clone()),
+        })
+    }
+
+    /// A new runner that waits for what the user does next, with the run
+    /// as it is: none if one is there.
+    fn wake(&mut self) -> Option<Launch> {
+        if self.run.status == Status::Running
+            || matches!(self.waits, Waits::Until(until) if until > Instant::now())
+        {
+            return None;
+        }
+        let id = self.run.id.clone();
+        let runner = |attempt| Runner {
+            run: id.clone(),
+            attempt,
+        };
+        let before = (self.attempt > 0).then(|| runner(self.attempt));
+        self.attempt += 1;
+        self.waits = Waits::Unsaid;
+        self.called = false;
+        self.woken = true;
+        self.stop = false;
         Some(Launch::Start {
             before,
             runner: runner(self.attempt),
@@ -513,6 +548,7 @@ impl Server for Memory {
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
+            woken: false,
         };
         entry.keep(new.images);
         state.runs.insert(new.id.clone(), entry);
@@ -525,6 +561,86 @@ impl Server for Memory {
 
     async fn runs(&self) -> Result<Vec<Run>> {
         Ok(self.shared.lock().runs())
+    }
+
+    async fn move_in(&self, moved: MoveIn) -> Result<Run> {
+        let mut state = self.shared.lock();
+        if let Some(run) = state
+            .moved
+            .get(&moved.from)
+            .and_then(|id| state.runs.get(id))
+        {
+            return Ok(run.run());
+        }
+        let id = uuid::Uuid::now_v7().to_string();
+        let run = Run {
+            id: id.clone(),
+            title: title(&moved.title),
+            repo: moved.repo,
+            branch: moved.branch,
+            model: moved.model,
+            effort: moved.effort,
+            status: Status::Done,
+            problem: None,
+            commands: Vec::new(),
+            updated_at: now(),
+        };
+        let mut entry = Entry {
+            run: run.clone(),
+            events: moved.events,
+            inputs: Vec::new(),
+            images: Pictures::new(),
+            attempt: 0,
+            stop: false,
+            waits: Waits::Unsaid,
+            called: false,
+            reply: Reply::default(),
+            woken: false,
+        };
+        entry.keep(moved.images);
+        state.runs.insert(id.clone(), entry);
+        state.moved.insert(moved.from, id.clone());
+        state.packs.insert(id.clone(), moved.pack);
+        drop(state);
+        self.change(&id, |entry| Ok((entry.run(), None)))
+    }
+
+    async fn events(&self, run: &str) -> Result<Vec<Event>> {
+        Ok(self.shared.lock().entry(run)?.events.clone())
+    }
+
+    async fn wake(&self, run: &str) -> Result<()> {
+        self.change(run, |entry| Ok(((), entry.wake())))
+    }
+
+    async fn moved_out(&self, run: &str, moved: MovedOut) -> Result<()> {
+        self.change(run, |entry| {
+            let ended = Event::Moved {
+                to: Place::Mac,
+                left: moved.left,
+            };
+            if entry.events.len() == moved.seq + 1 && entry.events.last() == Some(&ended) {
+                return Ok(((), None));
+            }
+            if entry.events.len() != moved.seq
+                || entry.run.status == Status::Running
+                || !entry.inputs.is_empty()
+            {
+                return Err(Error::new(
+                    Code::Conflict,
+                    "The run went on in the cloud while it moved. Move it again once it is done.",
+                ));
+            }
+            entry.events.push(ended);
+            entry.waits = Waits::Over;
+            entry.touch();
+            Ok(((), None))
+        })
+    }
+
+    async fn pack(&self, runner: &Runner) -> Result<Option<Pack>> {
+        let state = self.shared.lock();
+        Ok(state.packs.get(&runner.run).cloned())
     }
 
     async fn run(&self, run: &str) -> Result<Run> {
@@ -585,6 +701,9 @@ impl Server for Memory {
 
     async fn send_message(&self, run: &str, message: Message) -> Result<()> {
         self.change(run, |entry| {
+            if moved_away(&entry.events, Place::Cloud) {
+                return Err(gone_from(Place::Cloud));
+            }
             entry.inputs.push(message.event());
             entry.keep(message.images);
             entry.touch();
@@ -646,6 +765,7 @@ impl Server for Memory {
         let entry = state.runs.get(&runner.run);
         let repo = entry.map(|entry| repository(&entry.run.repo));
         let environment = repo.and_then(|repo| state.environments.get(&repo).cloned());
+        let moved = state.packs.contains_key(&runner.run);
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
         Ok(Loaded {
@@ -654,6 +774,7 @@ impl Server for Memory {
             github,
             setup,
             environment,
+            moved,
         })
     }
 
@@ -922,9 +1043,9 @@ async fn launch(
         }
         let leads = |shared: &Shared| {
             let mut state = shared.lock();
-            state
-                .entry(&runner.run)
-                .is_ok_and(|entry| entry.leads(&runner).is_ok())
+            state.entry(&runner.run).is_ok_and(|entry| {
+                entry.leads(&runner).is_ok() || (entry.woken && entry.attempt == runner.attempt)
+            })
         };
         if !leads(&shared) {
             continue;

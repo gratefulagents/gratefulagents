@@ -10,6 +10,7 @@ mod changes;
 mod db;
 mod git;
 mod mcp;
+mod moving;
 mod rules;
 mod setup;
 mod ship;
@@ -44,6 +45,7 @@ pub use background::{LINGER, Server, serve, start_background};
 use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
+pub use moving::{Arriving, Leaving, https_of};
 pub use setup::Opener;
 pub use ship::{Remote, Shipping, committed};
 pub use undo::Undoing;
@@ -251,6 +253,17 @@ impl Service {
     /// call; an idle run starts again.
     pub async fn send_message(&self, run: &str, message: impl Into<Message>) -> Result<()> {
         let message = message.into().checked()?;
+        let last = self.0.db.last_event(run).await?;
+        anyhow::ensure!(
+            !matches!(
+                last,
+                Some(Event::Moved {
+                    to: runner_core::event::Place::Cloud,
+                    ..
+                })
+            ),
+            "This run moved to the cloud. Go on with it there."
+        );
         match self.0.db.add_input(run, &message).await? {
             Some(run) => self.launch(&run, CancellationToken::new()),
             None => self.0.changed(run),

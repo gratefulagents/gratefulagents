@@ -34,14 +34,15 @@ use anyhow::Context;
 use api::work::{Asked, Did, Work, Worked};
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
-    Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushEnvironment,
-    PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved,
-    SetupChange, SetupStatus, Update,
+    Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, MoveIn, MovedOut,
+    NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
+    RunnerSetup, Save, Saved, SetupChange, SetupStatus, Update,
 };
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
+use runner_core::event::Event;
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
 use sqlx::PgPool;
@@ -455,6 +456,30 @@ impl api::Server for PgServer {
 
     async fn relay(&self, runner: &Runner, name: &str) -> Result<Relay> {
         self.0.setup.relay(&self.0.pool, runner, name).await
+    }
+
+    async fn move_in(&self, moved: MoveIn) -> Result<Run> {
+        runs::move_in(self, moved).await
+    }
+
+    async fn events(&self, run: &str) -> Result<Vec<Event>> {
+        let id = run_id(run)?;
+        let mut connection = self.0.pool.acquire().await.map_err(db)?;
+        runs::read(&mut *connection, id).await?;
+        let events = runs::events_after(&mut connection, id, 0).await?;
+        Ok(events.into_iter().map(|(_, event)| event).collect())
+    }
+
+    async fn wake(&self, run: &str) -> Result<()> {
+        runs::wake(self, run_id(run)?).await
+    }
+
+    async fn moved_out(&self, run: &str, moved: MovedOut) -> Result<()> {
+        runs::moved_out(self, run_id(run)?, moved).await
+    }
+
+    async fn pack(&self, runner: &Runner) -> Result<Option<Pack>> {
+        runs::pack(&self.0.pool, runner).await
     }
 
     async fn ask_work(&self, run: &str, work: Work) -> Result<Worked> {

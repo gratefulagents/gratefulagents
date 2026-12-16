@@ -64,7 +64,12 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId) -> PopupMen
                 .ok();
         }
     };
+    let moving = match run.place {
+        Place::Here => "Move to the cloud…",
+        Place::Cloud => "Move to this Mac…",
+    };
     menu.item(PopupMenuItem::new("Rename…").on_click(ask(App::ask_name)))
+        .item(PopupMenuItem::new(moving).on_click(ask(App::ask_move)))
         .item(
             PopupMenuItem::new("Delete…")
                 .danger()
@@ -521,6 +526,88 @@ impl App {
                     true
                 })
         });
+    }
+
+    /// Say what moving `run` to the other place does, and do it if the user
+    /// wants to.
+    pub(crate) fn ask_move(&mut self, run: RunId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(listed) = self.list.iter().find(|listed| listed.id == run) else {
+            return;
+        };
+        let mut words = match run.place {
+            Place::Here => format!(
+                "“{}” goes on in the cloud, with its conversation and its files: its commits, \
+                 and what is not committed. What Git ignores, such as installed packages and \
+                 builds, stays here, and so do files that may hold secrets, such as .env. It \
+                 ends here once the cloud has it. {}",
+                listed.title,
+                match listed.worktree {
+                    Some(_) => "Its copy stays until you delete the run.",
+                    None => "Your folder stays as it is.",
+                }
+            ),
+            Place::Cloud => format!(
+                "“{}” goes on on this Mac, in a copy of your clone of its repository, with its \
+                 conversation and its files: its commits, and what is not committed. What Git \
+                 ignores and files that may hold secrets stay in the cloud. If its machine there \
+                 stopped, it is started to pack the files, which can take a few minutes. It ends \
+                 in the cloud once it is here.",
+                listed.title
+            ),
+        };
+        words.push_str(
+            " Sign-ins and tokens do not move: each place has its own. Messages from before the \
+             move cannot be undone after it.",
+        );
+        if !listed.commands.is_empty() {
+            words.push_str(" The commands it left running stop.");
+        }
+        let (title, ok) = match run.place {
+            Place::Here => ("Move this run to the cloud?", "Move to the cloud"),
+            Place::Cloud => ("Move this run to this Mac?", "Move here"),
+        };
+        let words = SharedString::from(words);
+        let app = cx.entity().downgrade();
+        self.focus_again(window, cx);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (app, run) = (app.clone(), run.clone());
+            dialog
+                .title(title)
+                .description(words.clone())
+                .ok_text(ok)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    app.update(cx, |this, cx| this.move_run(run.clone(), window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    fn move_run(&mut self, run: RunId, window: &mut Window, cx: &mut Context<Self>) {
+        let runs = self.runs.clone();
+        self.note = Some(match run.place {
+            Place::Here => "Moving the run to the cloud…".into(),
+            Place::Cloud => "Moving the run to this Mac…".into(),
+        });
+        cx.notify();
+        let moved = tokio::spawn(async move {
+            match run.place {
+                Place::Here => runs.move_to_cloud(&run).await,
+                Place::Cloud => runs.move_to_mac(&run).await,
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let moved = moved.await.map_err(anyhow::Error::from).flatten();
+            this.update_in(cx, |this, window, cx| {
+                this.note = None;
+                if let Some(there) = this.done(moved, cx) {
+                    this.show(Some(there), window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn title(&self, run: &RunId) -> Option<String> {

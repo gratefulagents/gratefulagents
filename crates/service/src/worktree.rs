@@ -36,7 +36,7 @@ const LOOK_TIME: Duration = Duration::from_secs(60);
 /// The project's own list of what to bring, as Codex and Claude Code read it.
 const INCLUDE: &str = ".worktreeinclude";
 /// In the folder of a copy that no run has, or not yet.
-const UNUSED: &str = "unused";
+pub(crate) const UNUSED: &str = "unused";
 
 /// The separate copy of the user's folder that a run works in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,7 +250,7 @@ impl Service {
     /// A place for a copy of the repository `folder` is in. It keeps that
     /// one's name, which tools show and some go by. Clearing up leaves it
     /// alone while the file returned is open.
-    async fn new_root(&self, folder: &Path) -> Result<(PathBuf, File)> {
+    pub(crate) async fn new_root(&self, folder: &Path) -> Result<(PathBuf, File)> {
         let repo = Repo::of(folder).await;
         let repo = repo.with_context(|| format!("{} cannot be copied", folder.display()))?;
         create_private(&self.0.copies)?;
@@ -692,7 +692,7 @@ fn read_branches(listed: &str, current: Option<&str>) -> Vec<String> {
 /// Copy the files Git ignores that a project cannot do without from `root` to
 /// `copy`: those it lists itself, or else any `.env`, and what Grateful reads.
 /// None replaces a file that is there.
-async fn bring_ignored(root: &Path, copy: &Path) -> Result<()> {
+pub(crate) async fn bring_ignored(root: &Path, copy: &Path) -> Result<()> {
     let names = |more: &[&str]| {
         let mut names = git(root);
         names.args(["ls-files", "-z", "--others"]).args(more);

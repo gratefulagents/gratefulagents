@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Usage};
+use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
 use runner_core::plan;
@@ -85,6 +85,8 @@ enum Row {
     Ended(Outcome),
     /// The turns from here on were undone.
     Undone,
+    /// The run moved to another place, leaving these behind.
+    Moved(Place, Vec<String>),
 }
 
 /// A run's events as far as undoing them needs, each in its place: without
@@ -241,6 +243,12 @@ impl Transcript {
                     self.undone.push(rows);
                     self.push(Row::Undone, cx);
                 }
+            }
+            Event::Moved { to, left } => {
+                self.drop_live(cx);
+                // What a redo would need stayed where it was undone.
+                self.undone.clear();
+                self.push(Row::Moved(to, left), cx);
             }
             Event::Redone => {
                 if let (Some(Row::Undone), Some(rows)) = (self.rows.last(), self.undone.pop()) {
@@ -404,7 +412,8 @@ impl Transcript {
             | Event::Finished { .. }
             | Event::Subagent { .. }
             | Event::Undone { .. }
-            | Event::Redone => {}
+            | Event::Redone
+            | Event::Moved { .. } => {}
         });
     }
 
@@ -776,6 +785,32 @@ impl Transcript {
             }
             Row::Ended(outcome) => ended(outcome, cx),
             Row::Undone => self.render_undone(at, cx),
+            Row::Moved(to, left) => {
+                let line = || div().flex_1().h_px().bg(cx.theme().border);
+                let said = match to {
+                    Place::Cloud => "Moved to the cloud",
+                    Place::Mac => "Moved to this Mac",
+                };
+                let left = (!left.is_empty()).then(|| {
+                    theme::note(cx)
+                        .text_center()
+                        .child(format!("Left behind: {}.", left.join(", ")))
+                });
+                v_flex()
+                    .py_2()
+                    .gap_1()
+                    .child(
+                        theme::note(cx)
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(line())
+                            .child(said)
+                            .child(line()),
+                    )
+                    .children(left)
+                    .into_any_element()
+            }
         };
         column().children(summary).child(row).into_any_element()
     }
@@ -1083,10 +1118,11 @@ impl Transcript {
         images: Option<Div>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Only the last message is undone, with all that followed it.
+        // Only the last message is undone, with all that followed it, and
+        // not from before a move: its files are where it was then.
         let last = !self.rows[at + 1..]
             .iter()
-            .any(|row| matches!(row, Row::User(..) | Row::Undone));
+            .any(|row| matches!(row, Row::User(..) | Row::Undone | Row::Moved(..)));
         let undo = (last && !self.working).then(|| {
             Button::new(("undo", at))
                 .ghost()

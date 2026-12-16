@@ -3,9 +3,9 @@
 
 use api::{
     AnswerTo, Change, ChangeRun, Code, Error, LeftRunning, LiveItem, LiveText, Loaded, Message,
-    NewRun, Result, Run, Runner, Save, Saved, Status, title,
+    MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status, title,
 };
-use runner_core::event::{Answerer, Event, Live, Outcome};
+use runner_core::event::{Answerer, Event, Live, Outcome, Place};
 use runner_core::picture::Picture;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
@@ -33,6 +33,8 @@ pub(crate) struct State {
     pub(crate) attempt: i64,
     /// Whether the user asked the latest runner to stop.
     pub(crate) stop: bool,
+    /// Whether the latest runner was started with no turn.
+    pub(crate) woken: bool,
 }
 
 impl State {
@@ -92,6 +94,7 @@ fn read_state(row: &PgRow) -> Result<State> {
         },
         attempt: row.try_get("attempt").map_err(db)?,
         stop: stop.is_some(),
+        woken: row.try_get("woken").map_err(db)?,
     })
 }
 
@@ -233,6 +236,10 @@ pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
 pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     let state = lock(&mut tx, id).await?;
+    let events = last_event(&mut tx, id).await?;
+    if api::moved_away(events.as_slice(), Place::Cloud) {
+        return Err(api::gone_from(Place::Cloud));
+    }
     insert_images(&mut tx, id, &message.images).await?;
     insert_input(&mut tx, id, &message.event()).await?;
     touch(&mut tx, id).await?;
@@ -329,12 +336,14 @@ pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
     let state = read(&mut *tx, id).await?;
     state.leads(runner)?;
     let events = events_after(&mut tx, id, 0).await?;
+    let moved = moved(&mut tx, id).await?;
     Ok(Loaded {
         run: state.run,
         events: events.into_iter().map(|(_, event)| event).collect(),
         github: None,
         setup: None,
         environment: None,
+        moved,
     })
 }
 
@@ -649,7 +658,7 @@ async fn relaunch(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
         "UPDATE runs SET attempt = attempt + 1, status = 'running', problem = NULL, \
          stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms(), \
          launched_at = now_ms(), waits_until = NULL, called_at = NULL, disk = TRUE, \
-         commands = '[]' WHERE id = $1",
+         commands = '[]', woken = FALSE WHERE id = $1",
     )
     .bind(id)
     .bind(stop)
@@ -819,4 +828,153 @@ async fn insert_events(tx: &mut Tx, id: Uuid, mut last: i64, events: &[Event]) -
             .map_err(db)?;
     }
     Ok(last)
+}
+
+/// A run of the Mac to go on here, or the one the same move made already.
+pub(crate) async fn move_in(server: &PgServer, moved: MoveIn) -> Result<Run> {
+    let existing = |id| async move { Ok(read(&server.0.pool, id).await?.run) };
+    let found: Option<Uuid> = sqlx::query_scalar("SELECT id FROM runs WHERE moved_from = $1")
+        .bind(&moved.from)
+        .fetch_optional(&server.0.pool)
+        .await
+        .map_err(db)?;
+    if let Some(id) = found {
+        return existing(id).await;
+    }
+    let id = Uuid::now_v7();
+    let mut tx = begin(&server.0.pool).await?;
+    let made = sqlx::query(
+        "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
+         updated_at, disk, effort, moved_from) \
+         VALUES ($1, $2, $3, $4, $5, 'done', 0, now_ms(), now_ms(), FALSE, $6, $7) \
+         ON CONFLICT (moved_from) DO NOTHING RETURNING *",
+    )
+    .bind(id)
+    .bind(plain(&title(&moved.title)))
+    .bind(&moved.repo)
+    .bind(&moved.branch)
+    .bind(&moved.model)
+    .bind(moved.effort.as_deref().map(plain))
+    .bind(&moved.from)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some(made) = made else {
+        drop(tx);
+        let found: Uuid = sqlx::query_scalar("SELECT id FROM runs WHERE moved_from = $1")
+            .bind(&moved.from)
+            .fetch_one(&server.0.pool)
+            .await
+            .map_err(db)?;
+        return existing(found).await;
+    };
+    let state = read_state(&made)?;
+    insert_images(&mut tx, id, &moved.images).await?;
+    insert_events(&mut tx, id, 0, &moved.events).await?;
+    sqlx::query("INSERT INTO packs (run_id, pack) VALUES ($1, $2)")
+        .bind(id)
+        .bind(serde_json::to_string(&moved.pack).map_err(Error::internal)?)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await?;
+    Ok(state.run)
+}
+
+/// The files the run of `runner` moved here with, if it did.
+pub(crate) async fn pack(pool: &PgPool, runner: &Runner) -> Result<Option<Pack>> {
+    let id = run_id(&runner.run)?;
+    read(pool, id).await?.leads(runner)?;
+    let pack: Option<String> = sqlx::query_scalar("SELECT pack FROM packs WHERE run_id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(db)?;
+    pack.map(|pack| serde_json::from_str(&pack).map_err(|error| corrupt(error.to_string())))
+        .transpose()
+}
+
+/// Whether the run moved here with files.
+pub(crate) async fn moved(connection: &mut PgConnection, id: Uuid) -> Result<bool> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM packs WHERE run_id = $1)")
+        .bind(id)
+        .fetch_one(connection)
+        .await
+        .map_err(db)
+}
+
+/// The run's last event, if it has one.
+async fn last_event(connection: &mut PgConnection, id: Uuid) -> Result<Option<Event>> {
+    let body: Option<String> =
+        sqlx::query_scalar("SELECT body FROM events WHERE run_id = $1 ORDER BY seq DESC LIMIT 1")
+            .bind(id)
+            .fetch_optional(connection)
+            .await
+            .map_err(db)?;
+    body.map(|body| event(id, &body)).transpose()
+}
+
+/// A runner for the run, unless one is at work or waits, that waits for what
+/// the user does next with the run as it is.
+pub(crate) async fn wake(server: &PgServer, id: Uuid) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    let waits: bool = sqlx::query_scalar(
+        "SELECT COALESCE(waits_until > now_ms(), FALSE) FROM runs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(db)?;
+    if state.run.status == Status::Running || waits {
+        return commit(tx).await;
+    }
+    sqlx::query(
+        "UPDATE runs SET attempt = attempt + 1, stop_asked_at = NULL, launched_at = now_ms(), \
+         waits_until = NULL, called_at = NULL, disk = TRUE, commands = '[]', woken = TRUE \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    if state.attempt > 0 {
+        queue(&mut tx, id, state.attempt, "stop").await?;
+    }
+    queue(&mut tx, id, state.attempt + 1, "start").await?;
+    notify(&mut tx, "launch", id).await?;
+    commit(tx).await
+}
+
+/// End the run, which the Mac has now, if it has `moved.seq` events still and
+/// is not at work, and let its runner go.
+pub(crate) async fn moved_out(server: &PgServer, id: Uuid, moved: MovedOut) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    let last = last_seq(&mut tx, id).await?;
+    let ended = Event::Moved {
+        to: Place::Mac,
+        left: moved.left,
+    };
+    let seq = i64::try_from(moved.seq).unwrap_or(i64::MAX);
+    if last == seq + 1 && last_event(&mut tx, id).await?.as_ref() == Some(&ended) {
+        return commit(tx).await;
+    }
+    let waiting = inputs(&mut tx, id).await?;
+    if last != seq || state.run.status == Status::Running || !waiting.is_empty() {
+        return Err(Error::new(
+            Code::Conflict,
+            "The run went on in the cloud while it moved. Move it again once it is done.",
+        ));
+    }
+    insert_events(&mut tx, id, last, &[ended]).await?;
+    sqlx::query("UPDATE runs SET waits_until = 0 WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    touch(&mut tx, id).await?;
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
 }

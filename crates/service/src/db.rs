@@ -173,6 +173,46 @@ impl Db {
         Ok(run)
     }
 
+    /// A run that arrived from the cloud, with all it saved there, done.
+    pub async fn create_arrived(
+        &self,
+        workspace: &str,
+        arriving: &crate::Arriving,
+        worktree: Option<&Worktree>,
+    ) -> Result<Run> {
+        let run = Run {
+            id: Uuid::now_v7().to_string(),
+            title: title(&arriving.title),
+            workspace: workspace.to_owned(),
+            worktree: worktree.cloned(),
+            model: arriving.model.clone(),
+            effort: arriving.effort.clone(),
+            status: Status::Done,
+            commands: Vec::new(),
+            updated_at: now(),
+        };
+        let mut tx = self.0.begin().await?;
+        sqlx::query(
+            "INSERT INTO runs
+                (id, title, workspace, model, status, created_at, updated_at, worktree, effort)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)",
+        )
+        .bind(&run.id)
+        .bind(&run.title)
+        .bind(&run.workspace)
+        .bind(&run.model)
+        .bind(run.status.as_str())
+        .bind(run.updated_at)
+        .bind(worktree.map(serde_json::to_string).transpose()?)
+        .bind(&run.effort)
+        .execute(&mut *tx)
+        .await?;
+        insert_images(&mut tx, &run.id, &arriving.images).await?;
+        insert_events(&mut tx, &run.id, &arriving.events).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
     /// Give the run another title, model or level of thinking, which does
     /// not count as activity.
     pub async fn change_run(

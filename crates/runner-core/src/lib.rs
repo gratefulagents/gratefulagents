@@ -13,6 +13,7 @@ pub mod connectors;
 pub mod event;
 pub mod github;
 pub mod mcp;
+pub mod pack;
 pub mod patch;
 pub mod picture;
 pub mod plan;

@@ -76,6 +76,7 @@ mod environments;
 mod error;
 #[cfg(feature = "test-server")]
 mod memory;
+mod moving;
 pub mod pod;
 pub mod routes;
 mod server;
@@ -96,7 +97,9 @@ pub use environments::{
     Environment, EnvironmentStatus, ForgetEnvironment, PushEnvironment, repository,
 };
 pub use error::{Code, Error};
+pub use moving::{MoveIn, MoveOut, MovedOut, Packed, WAKE_TIME, gone_from, moved_away};
 pub use runner_core::chatgpt::Limits;
+pub use runner_core::pack::Pack;
 pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
 pub use setup::{
@@ -519,6 +522,9 @@ pub struct Loaded {
     /// What the user set for the run's repository, if anything.
     #[serde(default)]
     pub environment: Option<Environment>,
+    /// Whether the run moved here from the Mac, with files to fetch.
+    #[serde(default)]
+    pub moved: bool,
 }
 
 /// One change a runner makes, following the event numbered `after`.

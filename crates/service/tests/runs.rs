@@ -257,6 +257,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::Finished { .. } => "finished",
             Event::Undone { .. } | Event::Redone => "undo",
             Event::Subagent { .. } => "subagent",
+            Event::Moved { .. } => "moved",
         })
         .collect();
     assert_eq!(

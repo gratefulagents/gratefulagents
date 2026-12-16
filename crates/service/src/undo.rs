@@ -157,6 +157,13 @@ impl Service {
             .ok()
             .filter(|at| matches!(events.get(*at), Some(Event::User { .. })) && !hidden[*at]);
         let at = at.context("That message is not there to undo any more.")?;
+        ensure!(
+            !events[at..]
+                .iter()
+                .any(|event| matches!(event, Event::Moved { .. })),
+            "This message was sent before the run moved here, and its files as they were then \
+             stayed where it was: it cannot be undone here."
+        );
         let Event::User { text, images } = &events[at] else {
             unreachable!("found above");
         };
@@ -272,7 +279,7 @@ impl Service {
         self.alone(run, &top).await
     }
 
-    async fn all_events(&self, run: &str) -> Result<Vec<Event>> {
+    pub(crate) async fn all_events(&self, run: &str) -> Result<Vec<Event>> {
         self.0.db.run(run).await?.context("there is no such run")?;
         let events = self.0.db.events(run, 0).await?;
         Ok(events.into_iter().map(|(_, event)| event).collect())

@@ -18,9 +18,9 @@ use tokio::time::Instant;
 use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, EnvironmentStatus, Error,
     ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
-    LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, NewRun, NextWork,
-    PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run, RunnerSetup,
-    STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
+    LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut,
+    NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run,
+    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -169,6 +169,36 @@ impl Client {
         self.http
             .send(Method::DELETE, route, Some(&forget), Repeat::Safe)
             .await
+    }
+
+    /// Have a run of the Mac go on here. Asked again, the same move finds
+    /// the run it made.
+    pub async fn move_in(&self, moved: &MoveIn) -> Result<Run> {
+        let url = self.http.url(routes::MOVED_IN, None);
+        let wait = Duration::from_secs(300);
+        self.http
+            .call(Method::POST, url, Some(moved), Repeat::Safe, wait)
+            .await
+    }
+
+    /// The run with its files, to move to the Mac. Its runner packs them,
+    /// started for that if it was gone, which may take minutes.
+    pub async fn move_out(&self, run: &str) -> Result<MoveOut> {
+        let url = self.http.url(routes::MOVE_OUT, Some(run));
+        let wait = crate::WAKE_TIME + crate::work::WORK_TIME + Duration::from_secs(60);
+        self.http
+            .call(Method::POST, url, Some(&Empty {}), Repeat::Safe, wait)
+            .await
+    }
+
+    /// End the run, which the Mac has now, as it was with `moved.seq` events.
+    pub async fn moved_out(&self, run: &str, moved: &MovedOut) -> Result<()> {
+        let url = self.http.url(routes::MOVED_OUT, Some(run));
+        let _: Empty = self
+            .http
+            .send(Method::POST, url, Some(moved), Repeat::Safe)
+            .await?;
+        Ok(())
     }
 
     /// The environment of each repository that has one.
@@ -485,6 +515,17 @@ impl RunnerClient {
 
     /// The next work the user asks of the run's files, if any comes within
     /// [`STOP_POLL`].
+    /// The files the run moved here with, if it did.
+    pub async fn pack(&self) -> Result<Option<crate::Pack>> {
+        let url = self.http.url(routes::RUNNER_PACK, Some(&self.run));
+        let wait = Duration::from_secs(300);
+        let packed: crate::Packed = self
+            .http
+            .call(Method::GET, url, None::<Empty>, Repeat::Safe, wait)
+            .await?;
+        Ok(packed.pack)
+    }
+
     pub async fn next_work(&self) -> Result<Option<Asked>> {
         let url = self.http.url(routes::RUNNER_WORK, Some(&self.run));
         let wait = STOP_POLL + Duration::from_secs(10);

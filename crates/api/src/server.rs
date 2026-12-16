@@ -12,6 +12,7 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use futures_util::stream;
+use runner_core::event::{Event, Place};
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
 use serde::Serialize;
@@ -22,9 +23,10 @@ use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
     AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error, ForgetEnvironment,
     ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits, LiveText, Loaded,
-    LoginStatus, MakeChange, Message, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin,
-    PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved,
-    SetupChange, SetupStatus, Stop, Update, checked, routes, setup,
+    LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut, NewRun, NextWork, Pack, Packed,
+    PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
+    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Status, Stop, Update, WAKE_TIME,
+    checked, gone_from, moved_away, routes, setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -98,6 +100,18 @@ pub trait Server: Send + Sync + 'static {
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
     fn create_run(&self, new: NewRun) -> impl Future<Output = Result<Run>> + Send;
+    /// A run of the Mac to go on here, or the one it made already.
+    fn move_in(&self, moved: MoveIn) -> impl Future<Output = Result<Run>> + Send;
+    /// All the run saved.
+    fn events(&self, run: &str) -> impl Future<Output = Result<Vec<Event>>> + Send;
+    /// Start a runner for the run, unless one is there, with no turn to work
+    /// on: it does the user's work on the files until it is let go.
+    fn wake(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+    /// End the run, which the Mac has now, if it still has `seq` events and
+    /// is not at work. Done if it was so ended already.
+    fn moved_out(&self, run: &str, moved: MovedOut) -> impl Future<Output = Result<()>> + Send;
+    /// The files the runner's run moved here with, if it did.
+    fn pack(&self, runner: &Runner) -> impl Future<Output = Result<Option<Pack>>> + Send;
     /// Newest activity first.
     fn runs(&self) -> impl Future<Output = Result<Vec<Run>>> + Send;
     fn run(&self, run: &str) -> impl Future<Output = Result<Run>> + Send;
@@ -240,6 +254,8 @@ pub trait Ended: Send + Sync + 'static {
 /// The largest request body: a save can carry a long reply, or as many images
 /// as go together.
 const BODY_LIMIT: usize = 16 << 20;
+/// The largest move: a run's events, images and packed files.
+const MOVE_LIMIT: usize = 96 << 20;
 
 /// Every route in [`routes`], served from `server`.
 pub fn router<S: Server>(server: Arc<S>) -> Router {
@@ -297,7 +313,17 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::RUNNER_MCP, any(relay::<S>))
         .route(routes::WORK, post(ask_work::<S>))
         .route(routes::RUNNER_WORK, get(next_work::<S>))
-        .route(routes::RUNNER_DID, post(did_work::<S>))
+        .route(
+            routes::RUNNER_DID,
+            post(did_work::<S>).layer(DefaultBodyLimit::max(MOVE_LIMIT)),
+        )
+        .route(
+            routes::MOVED_IN,
+            post(move_in::<S>).layer(DefaultBodyLimit::max(MOVE_LIMIT)),
+        )
+        .route(routes::MOVE_OUT, post(move_out::<S>))
+        .route(routes::MOVED_OUT, post(moved_out::<S>))
+        .route(routes::RUNNER_PACK, get(runner_pack::<S>))
         .fallback(|| async { Error::new(Code::NotFound, NO_ROUTE) })
         .method_not_allowed_fallback(|| async { Error::new(Code::BadRequest, NO_METHOD) })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -592,6 +618,80 @@ async fn ask_work<S: Server>(
     Json(work): Json<Work>,
 ) -> Result<Response> {
     Ok(ok(&server.ask_work(&run, work).await?))
+}
+
+async fn move_in<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(moved): Json<MoveIn>,
+) -> Result<Response> {
+    Ok(ok(&server.move_in(moved.checked()?).await?))
+}
+
+/// Have the run's runner pack its files, starting one if none is there.
+async fn move_out<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+) -> Result<Response> {
+    let at_work = || {
+        Error::new(
+            Code::Conflict,
+            "The run is at work in the cloud. Wait until it is done, or stop it first.",
+        )
+    };
+    let found = server.run(&run).await?;
+    if matches!(found.status, Status::Running) {
+        return Err(at_work());
+    }
+    let events = server.events(&run).await?;
+    if moved_away(&events, Place::Cloud) {
+        return Err(gone_from(Place::Cloud));
+    }
+    let until = tokio::time::Instant::now() + WAKE_TIME;
+    let mut woken = false;
+    let pack = loop {
+        match server.ask_work(&run, Work::Pack).await {
+            Ok(Worked::Packed { pack }) => break pack,
+            Ok(Worked::Failed { why }) => return Err(Error::new(Code::BadRequest, why)),
+            Ok(_) => return Err(Error::internal("the runner answered with something else")),
+            Err(error)
+                if error.code == Code::Unavailable && tokio::time::Instant::now() < until =>
+            {
+                if !woken {
+                    server.wake(&run).await?;
+                    woken = true;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    // What it saved while packing is not in the pack.
+    let events_now = server.events(&run).await?;
+    if events_now.len() != events.len() || server.run(&run).await?.status == Status::Running {
+        return Err(at_work());
+    }
+    Ok(ok(&MoveOut {
+        run: server.run(&run).await?,
+        events,
+        pack,
+    }))
+}
+
+async fn moved_out<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(moved): Json<MovedOut>,
+) -> Result<Response> {
+    server.moved_out(&run, moved).await?;
+    Ok(ok(&Empty {}))
+}
+
+async fn runner_pack<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
+    let pack = server.pack(&runner).await.map_err(deleted)?;
+    Ok(ok(&Packed { pack }))
 }
 
 async fn next_work<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {

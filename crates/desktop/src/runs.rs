@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use api::{ChangeRun, Client, Code, Limits, NewRun};
+use api::{ChangeRun, Client, Code, Limits, MoveIn, MovedOut, NewRun};
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
@@ -411,6 +411,89 @@ impl Runs {
         }
     }
 
+    /// Move a run here to the cloud, with its conversation and its files.
+    /// It ends here once the cloud has it. Returns the run there.
+    pub async fn move_to_cloud(&self, run: &RunId) -> Result<RunId> {
+        anyhow::ensure!(
+            run.place == Place::Here,
+            "This run is in the cloud already."
+        );
+        let client = self.client()?;
+        let leaving = self.service.leaving(&run.id).await?;
+        let moved = MoveIn {
+            from: leaving.from.clone(),
+            repo: leaving.repo.clone(),
+            branch: leaving.branch.clone(),
+            title: leaving.title.clone(),
+            model: leaving.model.clone(),
+            effort: leaving.effort.clone(),
+            events: leaving.events.clone(),
+            images: leaving.images.clone(),
+            pack: leaving.pack.clone(),
+        };
+        let there = client.move_in(&moved).await?;
+        if let Err(error) = self.service.left(&run.id, &leaving).await {
+            // It goes on here: the one there never started.
+            let _ = client.delete_run(&there.id).await;
+            return Err(error);
+        }
+        Ok(RunId {
+            place: Place::Cloud,
+            id: there.id,
+        })
+    }
+
+    /// Move a run in the cloud here, into a copy of a folder on this Mac with
+    /// a clone of its repository. It ends there once it is here. Returns the
+    /// run here.
+    pub async fn move_to_mac(&self, run: &RunId) -> Result<RunId> {
+        anyhow::ensure!(
+            run.place == Place::Cloud,
+            "This run is on this Mac already."
+        );
+        let client = self.client()?;
+        let found = client.run(&run.id).await?;
+        let folder = self.service.clone_of(&found.repo).await.with_context(|| {
+            format!(
+                "No folder on this Mac that a run worked in has a clone of {}. Clone it, start a \
+                 run in it, then move this one again.",
+                found.repo
+            )
+        })?;
+        let out = client.move_out(&run.id).await?;
+        let mut images = Vec::new();
+        for id in image_ids(&out.events) {
+            if let Some(picture) = client.image(&run.id, &id).await? {
+                images.push(picture);
+            }
+        }
+        let seq = out.events.len();
+        let left = out.pack.left.clone();
+        let mut events = out.events;
+        events.push(Event::Moved {
+            to: runner_core::event::Place::Mac,
+            left: left.clone(),
+        });
+        let arriving = service::Arriving {
+            title: out.run.title.clone(),
+            model: out.run.model.clone(),
+            effort: out.run.effort.clone(),
+            events,
+            images,
+            pack: out.pack,
+        };
+        let here = self.service.arrive(&folder, arriving).await?;
+        if let Err(error) = client.moved_out(&run.id, &MovedOut { seq, left }).await {
+            // It goes on in the cloud.
+            let _ = self.service.delete_run(&here.id, true).await;
+            return Err(error.into());
+        }
+        Ok(RunId {
+            place: Place::Here,
+            id: here.id,
+        })
+    }
+
     fn client(&self) -> Result<Client> {
         self.cloud.client().context("No server is set up.")
     }
@@ -521,6 +604,19 @@ fn follow(client: Client, run: String) -> mpsc::Receiver<Update> {
         }
     });
     receiver
+}
+
+/// The images `events` show.
+fn image_ids(events: &[Event]) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    for event in events {
+        let images = match event {
+            Event::User { images, .. } | Event::ToolResult { images, .. } => images,
+            _ => continue,
+        };
+        ids.extend(images.iter().map(|image| image.id.clone()));
+    }
+    ids
 }
 
 #[cfg(test)]

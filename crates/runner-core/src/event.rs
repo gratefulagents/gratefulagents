@@ -89,6 +89,47 @@ pub enum Event {
     },
     /// The last [`Event::Undone`] that can be is taken back.
     Redone,
+    /// The run moved `to` the other place, with its conversation and files.
+    /// Saved on both sides, it ends the run where it was. What can be
+    /// redone ends with it, as with a new message: the files that would need
+    /// stayed where they were undone. `left` says what did not come along,
+    /// such as files that may hold secrets.
+    Moved {
+        to: Place,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left: Vec<String>,
+    },
+}
+
+/// Where a run works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    /// The user's Mac.
+    Mac,
+    Cloud,
+}
+
+impl Event {
+    /// What the model is told of a move.
+    fn moved_note(to: Place, left: &[String]) -> String {
+        let mut note = match to {
+            Place::Cloud => "[From Grateful, not the user] The run moved from the user's Mac to \
+                the cloud. Its files are here as they were there, with what was not committed, \
+                but without what Git ignores, such as installed packages and builds: install or \
+                build again what you need. Commands that were running there were stopped."
+                .to_owned(),
+            Place::Mac => "[From Grateful, not the user] The run moved from the cloud to the \
+                user's Mac. Its files are here as they were there, with what was not committed, \
+                but without what Git ignores, such as installed packages and builds: install or \
+                build again what you need. Commands that were running there were stopped."
+                .to_owned(),
+        };
+        if !left.is_empty() {
+            note.push_str(&format!(" These did not come along: {}.", left.join(", ")));
+        }
+        note
+    }
 }
 
 /// An image that came with a message or a result. Its bytes are kept beside
@@ -262,7 +303,8 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             | Event::Finished { .. }
             | Event::Subagent { .. }
             | Event::Undone { .. }
-            | Event::Redone => {}
+            | Event::Redone
+            | Event::Moved { .. } => {}
         }
     }
     open
@@ -306,7 +348,7 @@ fn undoing(events: &[Event]) -> (Vec<bool>, Option<usize>) {
                     hidden[..was].copy_from_slice(&before[..was]);
                 }
             }
-            Event::User { .. } => undone.clear(),
+            Event::User { .. } | Event::Moved { .. } => undone.clear(),
             _ => {}
         }
         if matches!(event, Event::Undone { .. } | Event::Redone) {
@@ -440,7 +482,11 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
     let mut held = Vec::new();
     for event in events {
         let open = results.len() < calls.len();
-        if matches!(event, Event::Assistant { .. } | Event::User { .. }) && !open {
+        let said = matches!(
+            event,
+            Event::Assistant { .. } | Event::User { .. } | Event::Moved { .. }
+        );
+        if said && !open {
             calls.clear();
             if !results.is_empty() {
                 messages.push(Message::tool_results(std::mem::take(&mut results)));
@@ -489,6 +535,13 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                     let mut result = call.result(content);
                     result.is_error = !matches!(status, ToolStatus::Ok | ToolStatus::Running);
                     results.push(result);
+                }
+            }
+            Event::Moved { to, left } => {
+                let message = Message::user(Event::moved_note(*to, left));
+                match open {
+                    true => held.push(message),
+                    false => messages.push(message),
                 }
             }
             Event::Browsed { .. }

@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use api::Run;
+use api::{Pack, Run};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use runner_core::github::{GitHub, SITE};
@@ -50,12 +50,18 @@ pub fn path(work: &Path) -> PathBuf {
 
 /// The clone in `work`, made now if there is none yet, when the run has
 /// `events` saved. A failure says what the user can do about it.
+/// Whether `work` holds a clone made for the run.
+pub fn prepared(work: &Path) -> bool {
+    work.join("cloned-after").is_file() && path(work).is_dir()
+}
+
 pub async fn prepare(
     run: &Run,
     events: usize,
     work: &Path,
     github: Option<&GitHub>,
     test: Option<&str>,
+    pack: Option<&Pack>,
 ) -> Result<Workspace, String> {
     let path = path(work);
     let marker = work.join("cloned-after");
@@ -84,7 +90,13 @@ pub async fn prepare(
             Err(Failure::Passing(why) | Failure::Lasting(why)) => return Err(why),
         }
     }
-    super::work::note_start(&partial, work).await;
+    match pack {
+        Some(pack) => {
+            unpack(&source, github, &partial, pack).await?;
+            super::work::note_started(work, pack.start.as_bytes());
+        }
+        None => super::work::note_start(&partial, work).await,
+    }
     let written = std::fs::write(work.join("cloned-after.new"), events.to_string())
         .and_then(|()| std::fs::rename(work.join("cloned-after.new"), &marker))
         .and_then(|()| std::fs::rename(&partial, &path));
@@ -209,6 +221,46 @@ impl Source {
     }
 }
 
+/// Put the files the run moved here with in `clone`, made from its branch:
+/// its commits, and what was not committed, still not.
+async fn unpack(
+    source: &Source,
+    github: Option<&GitHub>,
+    clone: &Path,
+    pack: &Pack,
+) -> Result<(), String> {
+    let pinned = match source.pinned().await {
+        Ok(pinned) => pinned,
+        Err(Failure::Passing(why) | Failure::Lasting(why)) => return Err(why),
+    };
+    let git = || {
+        let mut git = command(source, github, clone, pinned.clone());
+        git.current_dir(clone);
+        git
+    };
+    let failed =
+        |why: String| format!("The files the run moved with could not be put in place: {why}");
+    runner_core::pack::take_in(&git, pack)
+        .await
+        .map_err(failed)?;
+    for args in [
+        ["reset", "-q", "--hard", pack.files.as_str()],
+        ["reset", "-q", pack.head.as_str(), "--"],
+    ] {
+        let done = git().args(args).stdin(Stdio::null()).output().await;
+        match done {
+            Ok(done) if done.status.success() => {}
+            Ok(done) => {
+                return Err(failed(
+                    String::from_utf8_lossy(&done.stderr).trim().to_owned(),
+                ));
+            }
+            Err(error) => return Err(failed(error.to_string())),
+        }
+    }
+    Ok(())
+}
+
 /// Clone `source` into `into`, before `deadline`.
 async fn clone(
     source: &Source,
@@ -217,6 +269,34 @@ async fn clone(
     deadline: Instant,
 ) -> Result<(), Failure> {
     let pinned = source.pinned().await?;
+    let mut git = command(source, github, into, pinned);
+    git.args([
+        "clone",
+        "--quiet",
+        "--filter=blob:none",
+        "--single-branch",
+        "--no-recurse-submodules",
+        "--template=",
+    ])
+    .arg(format!("--branch={}", source.branch))
+    .arg("--")
+    .arg(&source.url)
+    .arg(into)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .process_group(0)
+    .kill_on_drop(true);
+    clone_with(source, github, into, deadline, git).await
+}
+
+/// Git as a clone into `into` runs it: what reaches GitHub and nothing else.
+fn command(
+    source: &Source,
+    github: Option<&GitHub>,
+    into: &Path,
+    pinned: Option<String>,
+) -> Command {
     let mut git = Command::new("git");
     git.env_clear();
     for name in [
@@ -272,23 +352,16 @@ async fn clone(
     for setting in settings {
         git.arg("-c").arg(setting);
     }
-    git.args([
-        "clone",
-        "--quiet",
-        "--filter=blob:none",
-        "--single-branch",
-        "--no-recurse-submodules",
-        "--template=",
-    ])
-    .arg(format!("--branch={}", source.branch))
-    .arg("--")
-    .arg(&source.url)
-    .arg(into)
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .process_group(0)
-    .kill_on_drop(true);
+    git
+}
+
+async fn clone_with(
+    source: &Source,
+    github: Option<&GitHub>,
+    into: &Path,
+    deadline: Instant,
+    mut git: Command,
+) -> Result<(), Failure> {
     let mut child = git
         .spawn()
         .map_err(|error| Failure::Lasting(format!("The pod could not run git: {error}")))?;
@@ -557,7 +630,7 @@ mod tests {
             updated_at: 0,
         };
         let public = "https://github.com/octocat/Hello-World";
-        let made = prepare(&run(public, "master"), 3, work.path(), None, None).await;
+        let made = prepare(&run(public, "master"), 3, work.path(), None, None, None).await;
         let made = made.unwrap_or_else(|why| panic!("{why}"));
         assert!(made.path.join("README").is_file());
         assert_eq!(made.cloned_after, 3);
@@ -572,7 +645,8 @@ mod tests {
             ("https://github.com/octocat", "main", "no such repository"),
         ] {
             let work = tempfile::tempdir().unwrap();
-            let Err(said) = prepare(&run(repo, branch), 0, work.path(), None, None).await else {
+            let Err(said) = prepare(&run(repo, branch), 0, work.path(), None, None, None).await
+            else {
                 panic!("{repo} {branch} was cloned");
             };
             println!("{said}");

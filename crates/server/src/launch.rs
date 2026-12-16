@@ -170,7 +170,8 @@ async fn next(server: &PgServer, launcher: &impl Launcher, run: Uuid) -> Result<
                 state => state?,
             };
             // Unless something since has replaced or ended it.
-            if state.leads(&runner).is_ok()
+            let woken = state.woken && state.attempt == runner.attempt;
+            if (state.leads(&runner).is_ok() || woken)
                 && let Err(error) = within(launcher.start(&runner, &state.run)).await
             {
                 if error.is::<NoRoom>() && wait_for_room(&mut tx, id).await? {

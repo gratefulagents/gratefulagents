@@ -91,3 +91,12 @@ pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";
 pub const RUNNER_WORK: &str = "/v1/runner/runs/{run}/work";
 /// POST [`crate::work::Did`]: pass it on to the user.
 pub const RUNNER_DID: &str = "/v1/runner/runs/{run}/did";
+
+/// POST [`crate::MoveIn`]: the [`crate::Run`] a run of the Mac goes on as.
+pub const MOVED_IN: &str = "/v1/runs/moved";
+/// POST: the [`crate::MoveOut`] of the run, for the Mac, from its runner.
+pub const MOVE_OUT: &str = "/v1/runs/{run}/move";
+/// POST [`crate::MovedOut`]: end the run, which the Mac has now.
+pub const MOVED_OUT: &str = "/v1/runs/{run}/moved";
+/// GET: the [`crate::Packed`] files the run moved here with.
+pub const RUNNER_PACK: &str = "/v1/runner/runs/{run}/pack";

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use runner_core::Store;
 use runner_core::changes::{Changed, Changes};
-use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, Place, ToolStatus};
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -25,9 +25,9 @@ use crate::testing::{Launches, TestServer};
 use crate::work::{Did, Work, Worked};
 use crate::{
     Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
-    LoginStatus, Message, NewRun, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
-    Result, Run, Runner, RunnerClient, Save, Saved, Setup, SetupStatus, SkillFiles, Status, Told,
-    Update, routes,
+    LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment, PushGitHub, PushLogin,
+    PushSetup, PushSignIn, Result, Run, Runner, RunnerClient, Save, Saved, Setup, SetupStatus,
+    SkillFiles, Status, Told, Update, routes,
 };
 
 /// A server under test.
@@ -95,6 +95,7 @@ macro_rules! contract_tests {
             a_run_changes_the_setup_only_as_the_user_allowed,
             a_pods_call_to_a_web_server_is_signed_in_on_the_way,
             a_repositorys_environment_goes_to_its_runs_alone,
+            a_run_moves_between_the_mac_and_the_cloud,
             work_on_the_files_goes_to_the_runner_and_back,
         );
     };
@@ -1439,6 +1440,119 @@ pub async fn a_pods_call_to_a_web_server_is_signed_in_on_the_way(subject: &impl 
     assert_eq!(status, 409);
 }
 
+/// A run of the Mac goes on here, once however often its move is asked, and
+/// its runner gets the files it came with. A run here moves to the Mac with
+/// what its runner packs, started for that if it is gone, and goes on no more
+/// once the Mac has it: only if it did not go on meanwhile.
+pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
+    let app = app(subject);
+    let pack = |files: &str| Pack {
+        head: "1".repeat(40),
+        files: files.repeat(40),
+        start: "1".repeat(40),
+        base: "0".repeat(40),
+        branch: "main".into(),
+        objects: "UEFDSw==".into(),
+        left: vec![".env (it may hold secrets)".into()],
+    };
+    let events = vec![
+        Event::user("Make it"),
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+        Event::Moved {
+            to: Place::Cloud,
+            left: pack("2").left,
+        },
+    ];
+    let moved = MoveIn {
+        from: "mac-run:3".into(),
+        repo: "https://example.com/team/repo.git".into(),
+        branch: "main".into(),
+        title: "Make it".into(),
+        model: "gpt-test".into(),
+        effort: None,
+        events: events.clone(),
+        images: Vec::new(),
+        pack: pack("2"),
+    };
+    let run = app.move_in(&moved).await.unwrap();
+    assert_eq!(run.status, Status::Done);
+    assert_eq!(app.move_in(&moved).await.unwrap().id, run.id);
+    let runs = app.runs().await.unwrap();
+    assert_eq!(runs.iter().filter(|it| it.title == "Make it").count(), 1);
+    let not_moved = MoveIn {
+        events: events[..2].to_vec(),
+        from: "mac-run:2".into(),
+        ..moved.clone()
+    };
+    assert_eq!(code(app.move_in(&not_moved).await), Code::BadRequest);
+
+    // Its runner starts with the user's next message, and gets the files.
+    app.send_message(&run.id, "Go on").await.unwrap();
+    let (first, _) = subject.launches().next().await;
+    assert_eq!(first.run, run.id);
+    let pod = runner(subject, &first);
+    let loaded = pod.load().await.unwrap();
+    assert!(loaded.moved);
+    assert_eq!(loaded.events, events);
+    assert_eq!(pod.pack().await.unwrap(), Some(pack("2")));
+    save(&pod, 3, Change::TakeInputs).await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&pod, 4, done).await.unwrap();
+    subject.ended(&first, "It is gone.").await;
+
+    // To the Mac: with its runner gone, one starts to pack, with no turn.
+    let moving = {
+        let (app, id) = (app.clone(), run.id.clone());
+        tokio::spawn(async move { app.move_out(&id).await })
+    };
+    let (second, _) = timeout(Duration::from_secs(20), subject.launches().next())
+        .await
+        .unwrap();
+    assert_eq!(second.run, run.id);
+    let pod = runner(subject, &second);
+    let asked = pod.next_work().await.unwrap().expect("work");
+    assert_eq!(asked.work, Work::Pack);
+    let worked = Worked::Packed { pack: pack("3") };
+    pod.did(&Did {
+        id: asked.id,
+        worked,
+    })
+    .await
+    .unwrap();
+    let out = timeout(Duration::from_secs(20), moving)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((out.pack, out.events.len()), (pack("3"), 5));
+    assert_eq!(app.run(&run.id).await.unwrap().status, Status::Done);
+
+    // It ends once the Mac has it, as it was then, and goes on no more.
+    let wrong = MovedOut {
+        seq: 4,
+        left: Vec::new(),
+    };
+    assert_eq!(code(app.moved_out(&run.id, &wrong).await), Code::Conflict);
+    let right = MovedOut {
+        seq: 5,
+        left: Vec::new(),
+    };
+    app.moved_out(&run.id, &right).await.unwrap();
+    app.moved_out(&run.id, &right).await.unwrap();
+    let more = app.send_message(&run.id, "more").await.unwrap_err();
+    assert_eq!(more.code, Code::Conflict, "{more:?}");
+    assert!(more.message.contains("moved to your Mac"), "{more:?}");
+    let again = app.move_out(&run.id).await.unwrap_err();
+    assert_eq!(again.code, Code::Conflict, "{again:?}");
+    // Its runner is let go.
+    let told = timeout(Duration::from_secs(10), pod.next()).await.unwrap();
+    assert!(!matches!(told, Ok(true)), "{told:?}");
+}
+
 pub async fn a_repositorys_environment_goes_to_its_runs_alone(subject: &impl Subject) {
     const SECRET: &str = "npm-6c1d0e83";
     let app = app(subject);
@@ -1569,6 +1683,9 @@ pub async fn work_on_the_files_goes_to_the_runner_and_back(subject: &impl Subjec
                 },
                 (Work::TakeBack { .. }, Err(why)) => Worked::Failed { why: why.into() },
                 (Work::TakeBack { .. }, Ok(())) => Worked::Done,
+                (Work::Pack, _) => Worked::Failed {
+                    why: "Not asked.".into(),
+                },
             };
             pod.did(&Did {
                 id: asked.id,

@@ -28,6 +28,8 @@ pub enum Work {
     /// started, or with `part` only that part of it. Nothing changes if the
     /// file is not as they saw it any more.
     TakeBack { file: Changed, part: Option<usize> },
+    /// Pack the run's files to move them to the Mac.
+    Pack,
 }
 
 /// What came of [`Work`].
@@ -36,6 +38,9 @@ pub enum Work {
 pub enum Worked {
     Changes {
         changes: Changes,
+    },
+    Packed {
+        pack: runner_core::pack::Pack,
     },
     Done,
     /// Why it could not be done, for the user.

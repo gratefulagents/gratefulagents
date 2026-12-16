@@ -1052,6 +1052,137 @@ async fn a_cloud_run_has_the_users_own_setup() {
     assert_eq!(held.trim(), "Answer in French.\n\nKeep answers short.");
 }
 
+/// A run of the Mac goes on in the cloud with its files as they were there:
+/// its commits, what was not committed, and no file that may hold secrets.
+/// The agent is told it moved. Moved back, the run's files go with it, what
+/// it did in the cloud included, and its pod is let go.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_moves_to_the_cloud_and_back_with_its_files() {
+    let world = World::with_idle(Duration::from_secs(30)).await;
+    let client = world.server.client();
+    let mac = world.path("mac");
+    let bare = world.path("repos/demo.git");
+    git(
+        &world.path(""),
+        &["clone", "--quiet", bare.to_str().unwrap(), "mac"],
+    );
+    let base = String::from_utf8(
+        std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&mac)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_owned();
+    std::fs::write(mac.join("later.txt"), "later, on the Mac\n").unwrap();
+    git(&mac, &["commit", "--quiet", "-am", "third"]);
+    std::fs::write(mac.join("hello.txt"), "hi from the Mac\n").unwrap();
+    std::fs::write(mac.join("new.txt"), "new\n").unwrap();
+    std::fs::write(mac.join(".env"), "KEY=mac-secret-6c1d\n").unwrap();
+    let in_mac = {
+        let mac = mac.clone();
+        move || {
+            let mut git = tokio::process::Command::new("git");
+            git.current_dir(&mac)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            git
+        }
+    };
+    let pack = runner_core::pack::pack(&in_mac, &mac, &base, "main", &base)
+        .await
+        .unwrap();
+    let left = pack.left.clone();
+    assert_eq!(left, [".env (it may hold secrets)"]);
+    let moved = api::MoveIn {
+        from: "mac-run:3".into(),
+        repo: "https://repos.test/demo.git".into(),
+        branch: "main".into(),
+        title: "Make it".into(),
+        model: "gpt-test".into(),
+        effort: None,
+        events: vec![
+            Event::user("Make it"),
+            Event::Finished {
+                outcome: Outcome::Done,
+            },
+            Event::Moved {
+                to: runner_core::event::Place::Cloud,
+                left,
+            },
+        ],
+        images: Vec::new(),
+        pack,
+    };
+    let run = client.move_in(&moved).await.unwrap();
+    let look = "cat hello.txt new.txt; git log -1 --format=%s; git status --porcelain; \
+                ls -a; echo cloud > cloud.txt";
+    world
+        .model
+        .script([reply(&[shell("c1", look)]), reply(&[says("All here.")])]);
+    client.send_message(&run.id, "What is here?").await.unwrap();
+    let (runner, _) = world.server.launches().next().await;
+    let _pod = world.pod(&runner, "work");
+    let second = |update: &Update| matches!(update, Update::Saved { seq, event: Event::Finished { .. } } if *seq > 2);
+    let events = saved(&until(&client, &run, second).await);
+    let (status, output) = output_of(&events[5]);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    assert!(
+        output.starts_with("hi from the Mac\nnew\nthird\n M hello.txt\n?? new.txt\n"),
+        "{output}"
+    );
+    assert!(!output.contains(".env"), "{output}");
+    let requests = world.model.requests();
+    assert!(requests[0].contains("moved from the user's Mac to the cloud"));
+    assert!(requests[0].contains(".env (it may hold secrets)"));
+    assert!(!requests[0].contains("fresh clone"), "{}", requests[0]);
+
+    // Back to the Mac, with what was done in the cloud.
+    let out = client.move_out(&run.id).await.unwrap();
+    assert_eq!(
+        (out.pack.start.as_str(), out.pack.base.as_str()),
+        (base.as_str(), base.as_str())
+    );
+    git(
+        &world.path(""),
+        &["clone", "--quiet", bare.to_str().unwrap(), "back"],
+    );
+    let back = world.path("back");
+    let in_back = {
+        let back = back.clone();
+        move || {
+            let mut git = tokio::process::Command::new("git");
+            git.current_dir(&back)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null");
+            git
+        }
+    };
+    runner_core::pack::take_in(&in_back, &out.pack)
+        .await
+        .unwrap();
+    git(&back, &["reset", "--quiet", "--hard", &out.pack.files]);
+    git(&back, &["reset", "--quiet", &out.pack.head]);
+    let read = |name: &str| std::fs::read_to_string(back.join(name)).unwrap_or_default();
+    assert_eq!(read("hello.txt"), "hi from the Mac\n");
+    assert_eq!(
+        (read("new.txt"), read("cloud.txt")),
+        ("new\n".into(), "cloud\n".into())
+    );
+    assert_eq!(read(".env"), "");
+    let seq = out.events.len();
+    let ended = api::MovedOut {
+        seq,
+        left: Vec::new(),
+    };
+    client.moved_out(&run.id, &ended).await.unwrap();
+    let gone = client.send_message(&run.id, "more").await.unwrap_err();
+    assert!(gone.message.contains("moved to your Mac"), "{gone:?}");
+}
+
 /// A repository's setup script runs in the clone before the agent starts,
 /// once on the run's disk, with the variables and secrets the user gave for
 /// the repository, which commands get too and no output shows.
