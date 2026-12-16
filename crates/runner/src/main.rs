@@ -74,6 +74,13 @@ enum Mcp {
     Login { name: String },
     /// Let a server of the project in this folder start, as it is now
     Trust { name: String },
+    /// Type in the value a server's ${NAME} stands for, kept for you alone
+    Value {
+        name: String,
+        /// Forget it instead
+        #[arg(long)]
+        forget: bool,
+    },
 }
 
 fn main() -> Result<ExitCode> {
@@ -158,6 +165,13 @@ async fn mcp(service: &Service, command: Mcp) -> Result<()> {
                 let name = runner_core::tools::visible(&name);
                 println!("{name}  {}  ({})", server.describe(), notes.join(", "));
             }
+            let values = service.value_names()?;
+            if !values.is_empty() {
+                println!(
+                    "\nValues you typed in for ${{NAME}}s: {}",
+                    values.join(", ")
+                );
+            }
         }
         Mcp::Add {
             name,
@@ -231,8 +245,42 @@ async fn mcp(service: &Service, command: Mcp) -> Result<()> {
             service.trust_mcp_server(&here, &name, Some(&found.server))?;
             println!("Trusted. If the project changes it, it has to be trusted again.");
         }
+        Mcp::Value { name, forget: true } => {
+            service.save_values(&[(name.clone(), None)])?;
+            println!("Forgot the value of {name}.");
+        }
+        Mcp::Value {
+            name,
+            forget: false,
+        } => {
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "there is no terminal to type it at"
+            );
+            eprint!("The value of {name}, which only your own servers get (hidden): ");
+            let value = read_hidden()?;
+            ensure!(!value.is_empty(), "nothing was typed, so nothing changed");
+            service.save_values(&[(name.clone(), Some(value))])?;
+            println!("Kept. Your servers' settings can use it as ${{{name}}}.");
+        }
     }
     Ok(())
+}
+
+/// A line typed at the terminal, without showing it.
+fn read_hidden() -> Result<String> {
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+    let stdin = std::io::stdin();
+    let shown = tcgetattr(&stdin)?;
+    let mut hidden = shown.clone();
+    hidden.local_flags.remove(LocalFlags::ECHO);
+    tcsetattr(&stdin, SetArg::TCSANOW, &hidden)?;
+    let mut line = String::new();
+    let read = stdin.read_line(&mut line);
+    tcsetattr(&stdin, SetArg::TCSANOW, &shown)?;
+    eprintln!();
+    read?;
+    Ok(line.trim().to_owned())
 }
 
 fn find(service: &Service, here: &Path, name: &str) -> Result<McpServer> {
@@ -306,13 +354,18 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 Event::ToolResult { output, .. } => writeln!(out, "{output}\n")?,
                 Event::Asked {
                     call_id,
+                    tool,
                     scope,
                     reason,
-                    ..
+                    secrets,
                 } => {
                     writeln!(out, "\n{reason}\n\n{scope}\n")?;
+                    let change = tool == runner_core::setup::CHANGE;
                     tokio::select! {
-                        answer = ask() => service.answer(&run.id, &call_id, answer).await?,
+                        answer = ask(change, secrets) => {
+                            let (answer, values) = answer;
+                            service.answer_with(&run.id, &call_id, answer, values).await?;
+                        }
                         _ = tokio::signal::ctrl_c() => service.cancel_run(&run.id).await?,
                     }
                 }
@@ -345,26 +398,39 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
     }
 }
 
-/// What the user says to a question just printed. With nobody at a terminal to
-/// say anything, it is no.
-async fn ask() -> Answer {
+/// What the user says to a question just printed, with the values it asks
+/// them to type in. A change to the setup is allowed once at most. With
+/// nobody at a terminal to say anything, it is no.
+async fn ask(change: bool, secrets: Vec<String>) -> (Answer, Vec<(String, String)>) {
     if !std::io::stdin().is_terminal() {
         eprintln!("[not allowed: there is no terminal to ask at]");
-        return Answer::No;
+        return (Answer::No, Vec::new());
     }
-    eprint!("Allow this? y = once, a = always in this run, anything else = no: ");
-    let (sender, line) = tokio::sync::oneshot::channel();
+    if change {
+        eprint!("Allow this? y = yes, anything else = no: ");
+    } else {
+        eprint!("Allow this? y = once, a = always in this run, anything else = no: ");
+    }
+    let (sender, answer) = tokio::sync::oneshot::channel();
     // Its own thread, because reading a line cannot be called off.
     std::thread::spawn(move || {
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
-        let _ = sender.send(line);
+        let answer = match line.trim() {
+            "y" | "Y" | "yes" => Answer::Once,
+            "a" | "A" | "always" if !change => Answer::Always,
+            _ => Answer::No,
+        };
+        let mut values = Vec::new();
+        if answer != Answer::No {
+            for name in secrets {
+                eprint!("{name}, kept for you alone and never shown to the agent (hidden): ");
+                values.push((name, read_hidden().unwrap_or_default()));
+            }
+        }
+        let _ = sender.send((answer, values));
     });
-    match line.await.unwrap_or_default().trim() {
-        "y" | "Y" | "yes" => Answer::Once,
-        "a" | "A" | "always" => Answer::Always,
-        _ => Answer::No,
-    }
+    answer.await.unwrap_or((Answer::No, Vec::new()))
 }
 
 fn show(prompt: SignInPrompt) {

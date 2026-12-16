@@ -133,6 +133,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
             workspace,
             sandbox: None,
             mcp: Default::default(),
+            setup: None,
         },
     };
     if let Err(error) = agent.run(&cancel).await {

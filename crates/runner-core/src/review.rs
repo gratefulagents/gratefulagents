@@ -298,6 +298,7 @@ mod tests {
                 tool: "shell".into(),
                 scope: "npm install".into(),
                 reason: "May I?".into(),
+                secrets: Vec::new(),
             },
             Event::Answered {
                 call_id: "c0".into(),

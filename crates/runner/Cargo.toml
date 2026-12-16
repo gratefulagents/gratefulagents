@@ -7,7 +7,7 @@ edition = "2024"
 anyhow = "1.0.105"
 api = { version = "0.1.0", path = "../api" }
 clap = { version = "4.6.10", features = ["derive", "env"] }
-nix = { version = "0.32.0", features = ["process", "signal", "poll", "fs"] }
+nix = { version = "0.32.0", features = ["process", "signal", "poll", "fs", "term"] }
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }
 service = { version = "0.1.0", path = "../service" }

@@ -1,0 +1,482 @@
+//! Grateful's own setup, as the agent sees and changes it when the user asks:
+//! their MCP servers, through the tools `setup` and `change_setup`.
+//!
+//! Every change is the user's to answer: the reviewer never answers one, and
+//! "always" never covers one. What
+//! the user is asked is in our own words, with exactly what would be saved,
+//! and that is what is saved. A secret is never in it: the settings name it
+//! as `${NAME}`, and the user types its value into the question, which keeps
+//! it apart from the run.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use rig_core::completion::ToolDefinition;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio_util::sync::CancellationToken;
+
+use crate::event::{Call, ToolStatus};
+use crate::mcp::{self, Server, Servers, Start, Status};
+use crate::tools::{Question, visible};
+
+/// The tool that shows the setup and the guide, and changes nothing.
+pub const SHOW: &str = "setup";
+/// The tool that asks the user to make one change.
+pub const CHANGE: &str = "change_setup";
+
+/// How long a change may take, such as a sign-in the user has to finish,
+/// before it is given up.
+const SIGN_IN: Duration = Duration::from_secs(300);
+
+/// Where the agent finds and changes Grateful's setup. On a laptop it is the
+/// files in Grateful's home; in a pod it will be the server.
+#[async_trait::async_trait]
+pub trait Setup: Send + Sync {
+    /// What is set up now, as the agent is told it.
+    async fn show(&self) -> Result<String>;
+    /// The user's own server `name`, if there is one.
+    async fn server(&self, name: &str) -> Result<Option<Server>>;
+    /// Those of `names` that nothing gives a value yet.
+    async fn missing(&self, names: &[String]) -> Result<Vec<String>>;
+    /// Make `change`, which the user allowed. A sign-in returns once the
+    /// user has signed in.
+    async fn change(&self, change: &Change) -> Result<()>;
+    /// How the server `name` starts in this run now: None if there is no
+    /// such server, or why it may not start.
+    async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>>;
+}
+
+/// One change, as the model asks for it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum Change {
+    /// Add one of the user's servers, or replace one of the same name.
+    AddServer {
+        name: String,
+        server: Server,
+    },
+    RemoveServer {
+        name: String,
+    },
+    SwitchServer {
+        name: String,
+        on: bool,
+    },
+    SignIn {
+        name: String,
+    },
+}
+
+pub fn definitions() -> Vec<ToolDefinition> {
+    let tool = |name: &str, description: &str, parameters| {
+        let name = name.try_into().expect("our tool names are valid");
+        ToolDefinition::new(name, description, parameters)
+    };
+    let strings = json!({"type": "object", "additionalProperties": {"type": "string"}});
+    vec![
+        tool(
+            SHOW,
+            "Show Grateful's setup (MCP servers, standing instructions, skills, defaults) and a \
+             guide to what Grateful can do and how to set it up. Call it before answering \
+             questions about Grateful or changing its setup.",
+            json!({"type": "object", "properties": {}}),
+        ),
+        tool(
+            CHANGE,
+            "Ask the user to make one change to Grateful's setup. They see exactly what would be \
+             saved, and decide.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "change": {
+                        "type": "string",
+                        "enum": ["add_server", "remove_server", "switch_server", "sign_in"],
+                    },
+                    "name": {"type": "string", "description": "The server."},
+                    "server": {
+                        "type": "object",
+                        "description": "add_server: a command, or a url. Write each secret as ${NAME}.",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "args": {"type": "array", "items": {"type": "string"}},
+                            "env": strings,
+                            "url": {"type": "string"},
+                            "headers": strings,
+                        },
+                    },
+                    "on": {"type": "boolean", "description": "switch_server"},
+                },
+                "required": ["change"],
+            }),
+        ),
+    ]
+}
+
+/// What to ask the user before `call` of [`CHANGE`], or why it cannot be
+/// made, for the model.
+pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
+    let change = parse(call)?;
+    let (scope, reason, secrets) = match &change {
+        Change::AddServer { name, server } => {
+            let old = setup.server(name).await?;
+            let names = mcp::names(server);
+            for name in &names {
+                ensure!(
+                    is_variable(name),
+                    "${{{name}}} cannot name a value: use letters, digits and _"
+                );
+            }
+            let secrets = setup.missing(&names).await?;
+            let what = match old {
+                Some(old) => format!(
+                    "Change your MCP server {name}, for every run? Now it is {}.",
+                    old.describe()
+                ),
+                None => format!("Add the MCP server {name} to your own, for every run?"),
+            };
+            let risk = match server.command {
+                Some(_) => {
+                    "Its command runs outside Grateful's sandbox, with your permissions, \
+                     whenever a run starts."
+                }
+                None => "Runs will connect to this address and send it what the agent asks.",
+            };
+            let typed = match secrets.is_empty() {
+                true => "",
+                false => {
+                    " Type each value it needs below: it is kept on this computer for you \
+                     alone, apart from the settings, and the agent never sees it."
+                }
+            };
+            let reason = format!(
+                "{what} {risk} Calls to its tools go beyond the sandbox, so each is reviewed as anything else that does.{typed}"
+            );
+            (settings(name, server), reason, secrets)
+        }
+        Change::RemoveServer { name } => {
+            let server = own(setup, name).await?;
+            let reason = format!("Remove your MCP server {name}, and forget your sign-in to it?");
+            (settings(name, &server), reason, Vec::new())
+        }
+        Change::SwitchServer { name, on } => {
+            let server = own(setup, name).await?;
+            let reason = match on {
+                true => format!("Switch your MCP server {name} on, for every run?"),
+                false => format!("Switch your MCP server {name} off, for every run?"),
+            };
+            (settings(name, &server), reason, Vec::new())
+        }
+        Change::SignIn { name } => {
+            let server = own(setup, name).await?;
+            ensure!(
+                server.url.is_some(),
+                "{name} is a command, which has no sign-in"
+            );
+            let reason = format!(
+                "Sign in to your MCP server {name}? Grateful opens its sign-in page in your \
+                 browser. Once you sign in there, the agent can use {name} with your account, \
+                 asking you before each call."
+            );
+            (settings(name, &server), reason, Vec::new())
+        }
+    };
+    Ok(Question {
+        scope,
+        reason,
+        whole_tool: false,
+        user_only: true,
+        secrets,
+    })
+}
+
+/// Run `call` of [`SHOW`] or [`CHANGE`]. A change is made only if the user
+/// allowed it, which `allowed` says.
+pub async fn run(
+    setup: &dyn Setup,
+    servers: &Servers,
+    call: &Call,
+    allowed: bool,
+    cancel: &CancellationToken,
+) -> (ToolStatus, String) {
+    let result = match call.name.as_str() {
+        SHOW => show(setup, servers).await,
+        _ if !allowed => match question(setup, call).await {
+            Ok(_) => Err(anyhow::anyhow!(
+                "The user was not asked about this change, so it was not made."
+            )),
+            Err(error) => Err(error),
+        },
+        _ => change(setup, servers, call, cancel).await,
+    };
+    match result {
+        Ok(output) => (ToolStatus::Ok, output),
+        Err(error) => (ToolStatus::Error, format!("{error:#}")),
+    }
+}
+
+async fn show(setup: &dyn Setup, servers: &Servers) -> Result<String> {
+    let mut text = format!("{GUIDE}\n\n# Set up now\n\n{}", setup.show().await?);
+    let status: Vec<String> = servers
+        .status()
+        .into_iter()
+        .map(|(name, status)| format!("- {name}: {}", describe(&status)))
+        .collect();
+    if !status.is_empty() {
+        text.push_str("\n\nThe servers in this run:\n");
+        text.push_str(&status.join("\n"));
+    }
+    Ok(text)
+}
+
+async fn change(
+    setup: &dyn Setup,
+    servers: &Servers,
+    call: &Call,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let change = parse(call)?;
+    let made = tokio::time::timeout(SIGN_IN, setup.change(&change));
+    tokio::select! {
+        () = cancel.cancelled() => bail!("The user stopped the run before this was done."),
+        made = made => made.map_err(|_| anyhow::anyhow!(
+            "The user did not finish within {} minutes, so it was given up.",
+            SIGN_IN.as_secs() / 60
+        ))??,
+    }
+    let (name, done) = match &change {
+        Change::AddServer { name, .. } => (name, format!("Saved the MCP server {name}.")),
+        Change::RemoveServer { name } => (name, format!("Removed the MCP server {name}.")),
+        Change::SwitchServer { name, on: true } => (name, format!("Switched {name} on.")),
+        Change::SwitchServer { name, on: false } => (name, format!("Switched {name} off.")),
+        Change::SignIn { name } => (name, format!("The user signed in to {name}.")),
+    };
+    let start = setup.start(name).await?;
+    let stopped = !matches!(start, Some(Ok(_)));
+    servers.set(name, start);
+    if stopped {
+        return Ok(done);
+    }
+    let started = tokio::select! {
+        () = cancel.cancelled() => bail!("{done} The user stopped the run while it started."),
+        started = servers.started(name) => started,
+    };
+    Ok(match started {
+        Some((Status::Ready(tools), _)) => {
+            let names: Vec<String> = tools
+                .iter()
+                .map(|(tool, _)| format!("mcp__{name}__{tool}"))
+                .collect();
+            format!(
+                "{done} It started, with {} tools, which you can use from your next step: {}",
+                tools.len(),
+                names.join(", ")
+            )
+        }
+        Some((status, log)) => {
+            let mut text = format!("{done} It is not usable: {}.", describe(&status));
+            if let Some(log) = log {
+                text.push_str(&format!("\nThe end of its error output:\n{log}"));
+            }
+            text
+        }
+        None => done,
+    })
+}
+
+fn parse(call: &Call) -> Result<Change> {
+    let change: Change = serde_json::from_value(call.arguments.clone())
+        .context("the change is not in the form change_setup takes")?;
+    match &change {
+        Change::AddServer { name, server } => {
+            mcp::check_name(name)?;
+            server.check()?;
+            ensure!(!server.disabled, "add the server switched on");
+            let written = serde_json::to_string(server)?;
+            ensure!(
+                visible(&written) == written,
+                "the settings hold characters that would hide part of them from the user"
+            );
+            if let Some(key) = written_out(server) {
+                bail!(
+                    "The value of {key} looks like a secret written out. Secrets never go \
+                     through you: write it as ${{NAME}}, and the user types the value into a \
+                     hidden field when they are asked. If they pasted it in the chat, tell them \
+                     it was sent to the model and is kept in this run's history, so they may \
+                     want to replace it."
+                );
+            }
+        }
+        Change::RemoveServer { name }
+        | Change::SwitchServer { name, .. }
+        | Change::SignIn { name } => mcp::check_name(name)?,
+    }
+    Ok(change)
+}
+
+async fn own(setup: &dyn Setup, name: &str) -> Result<Server> {
+    setup
+        .server(name)
+        .await?
+        .with_context(|| format!("the user has no server named {name}"))
+}
+
+/// A server's settings as they would be saved, with anything that could hide
+/// part of them written out.
+fn settings(name: &str, server: &Server) -> String {
+    let saved = std::collections::BTreeMap::from([(name, server)]);
+    visible(&serde_json::to_string_pretty(&saved).unwrap_or_default())
+}
+
+fn describe(status: &Status) -> String {
+    match status {
+        Status::Starting => "still starting".into(),
+        Status::Ready(tools) => format!("ready, with {} tools", tools.len()),
+        Status::SignIn => "the user has to sign in to it, with change_setup sign_in".into(),
+        Status::Failed(why) => why.clone(),
+    }
+}
+
+/// Whether `name` can name a value, as an environment variable can.
+fn is_variable(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The key of a value in `server` that looks like a secret written out
+/// rather than named.
+fn written_out(server: &Server) -> Option<String> {
+    let named = |key: &str| {
+        let key = key.to_ascii_uppercase();
+        key.split(['_', '-']).any(|word| {
+            [
+                "TOKEN",
+                "SECRET",
+                "PASSWORD",
+                "PASSWD",
+                "KEY",
+                "APIKEY",
+                "AUTH",
+                "AUTHORIZATION",
+                "CREDENTIAL",
+                "CREDENTIALS",
+                "PAT",
+                "COOKIE",
+            ]
+            .contains(&word)
+        })
+    };
+    let pairs = server
+        .env
+        .iter()
+        .chain(&server.headers)
+        .map(|(key, value)| (key.clone(), value));
+    let words = server.args.iter().chain(&server.command).chain(&server.url);
+    pairs
+        .clone()
+        .find(|(key, value)| named(key) && !value.is_empty() && !value.contains("${"))
+        .map(|(key, _)| key)
+        .or_else(|| {
+            pairs
+                .map(|(key, value)| (key, value.as_str()))
+                .chain(words.map(|word| ("an argument".to_owned(), word.as_str())))
+                .find(|(_, value)| looks_secret(value))
+                .map(|(key, _)| key)
+        })
+}
+
+/// Whether `text` holds something in the form of a well-known kind of key.
+pub fn looks_secret(text: &str) -> bool {
+    const PREFIXES: [&str; 20] = [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "sk-",
+        "sk_live_",
+        "rk_live_",
+        "xoxb-",
+        "xoxp-",
+        "xapp-",
+        "AKIA",
+        "AIza",
+        "npm_",
+        "pypi-",
+        "hf_",
+        "lin_api_",
+        "shpat_",
+    ];
+    let token = |c: char| c.is_ascii_alphanumeric() || "-_".contains(c);
+    text.split(|c: char| !token(c)).any(|word| {
+        PREFIXES
+            .iter()
+            .any(|prefix| word.starts_with(prefix) && word.len() >= prefix.len() + 16)
+    })
+}
+
+/// What the agent is told of Grateful, when it asks.
+pub const GUIDE: &str = include_str!("setup.md");
+
+/// A [`Setup`] shared by the run's tools.
+pub type Shared = Arc<dyn Setup>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_written_out_are_found_and_names_are_not() {
+        let server = |env: &[(&str, &str)], args: &[&str]| Server {
+            command: Some("npx".into()),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            env: env
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            ..Server::default()
+        };
+        let key = format!("ghp_{}", "a".repeat(36));
+        assert_eq!(
+            written_out(&server(&[("GITHUB_TOKEN", "${GITHUB_TOKEN}")], &[])),
+            None
+        );
+        assert_eq!(
+            written_out(&server(&[("LOG_LEVEL", "debug")], &["-y", "pkg"])),
+            None
+        );
+        let plain = [("PATH", "/usr/bin"), ("AUTHOR", "me")];
+        assert_eq!(written_out(&server(&plain, &[])), None);
+        assert_eq!(
+            written_out(&server(&[("GITHUB_TOKEN", "abc")], &[])).as_deref(),
+            Some("GITHUB_TOKEN")
+        );
+        assert!(written_out(&server(&[], &["--token", &key])).is_some());
+        assert!(written_out(&server(&[("X", &key)], &[])).is_some());
+        assert!(!looks_secret("sk-short"));
+    }
+
+    /// They go with every request, so they stay small. The guide does not.
+    #[test]
+    fn the_tools_stay_small() {
+        let tools = serde_json::to_string(&definitions()).unwrap();
+        println!("{tools}");
+        assert!(tools.len() < 1600, "{} bytes", tools.len());
+    }
+
+    #[test]
+    fn a_value_is_named_as_a_variable_is() {
+        for good in ["A", "_A1", "GITHUB_TOKEN"] {
+            assert!(is_variable(good), "{good}");
+        }
+        for bad in ["", "1A", "A-B", "A B", "A\u{200b}"] {
+            assert!(!is_variable(bad), "{bad}");
+        }
+    }
+}

@@ -27,6 +27,8 @@ pub struct McpPage {
     /// The project whose servers are shown with the user's own.
     folder: Option<PathBuf>,
     servers: Vec<McpServer>,
+    /// The names of the values the user typed in for `${NAME}`s.
+    values: Vec<String>,
     /// The servers, started to see how they are.
     checked: Arc<Servers>,
     /// Servers whose tools are shown.
@@ -56,6 +58,7 @@ impl McpPage {
             service,
             folder,
             servers: Vec::new(),
+            values: Vec::new(),
             checked: Arc::default(),
             open: HashSet::new(),
             trusting: None,
@@ -73,6 +76,10 @@ impl McpPage {
     fn reload(&mut self, cx: &mut Context<Self>) {
         match self.service.mcp_servers(self.folder.as_deref()) {
             Ok(servers) => self.servers = servers,
+            Err(error) => self.error = Some(format!("{error:#}").into()),
+        }
+        match self.service.value_names() {
+            Ok(values) => self.values = values,
             Err(error) => self.error = Some(format!("{error:#}").into()),
         }
         // The old ones stop as these start.
@@ -513,6 +520,47 @@ impl Render for McpPage {
                         .when(own.is_empty(), |this| this.child(empty("None yet.")))
                         .children(own),
                 )
+                .when(!self.values.is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .gap_3()
+                            .child(heading(
+                                "Values you typed in".into(),
+                                "Kept for you alone, apart from the settings. Your servers use \
+                                 them as ${NAME}; the agent never sees them."
+                                    .into(),
+                            ))
+                            .children(self.values.iter().map(|name| {
+                                let forget = name.clone();
+                                h_flex()
+                                    .w_full()
+                                    .gap_3()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(format!("${{{}}}", visible(name))),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!("forget-{name}")))
+                                            .small()
+                                            .ghost()
+                                            .label("Forget")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let forgotten = (forget.clone(), None);
+                                                let result = this.service.save_values(&[forgotten]);
+                                                this.change(result, cx);
+                                            })),
+                                    )
+                            })),
+                    )
+                })
                 .children(self.folder.as_ref().map(|folder| {
                     v_flex()
                         .gap_3()

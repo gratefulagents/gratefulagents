@@ -1,5 +1,5 @@
-//! What the agent can do: run a command, read a file, edit files, and use
-//! the tools of MCP servers.
+//! What the agent can do: run a command, read a file, edit files, use the
+//! tools of MCP servers, and see and change Grateful's own setup.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +20,7 @@ use crate::event::{Call, Event, ToolStatus};
 use crate::mcp::{self, Servers};
 use crate::patch;
 use crate::sandbox::{self, Sandbox};
+use crate::setup;
 
 const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 1800;
@@ -39,6 +40,8 @@ pub struct Tools {
     pub sandbox: Option<Sandbox>,
     /// The run's MCP servers.
     pub mcp: Arc<Servers>,
+    /// Grateful's own setup, where the agent may change it.
+    pub setup: Option<setup::Shared>,
 }
 
 /// How far a call may reach.
@@ -48,6 +51,9 @@ pub enum Reach {
     Sandbox,
     /// As far as the user's own permissions, because it was allowed.
     Full,
+    /// As `Full`, because the reviewer allowed it, except that Grateful's own
+    /// data stays shut: only the user may let anything change that.
+    Reviewed,
 }
 
 /// Permission a call needs first, from the reviewer or the user.
@@ -58,6 +64,12 @@ pub struct Question {
     /// Whether allowing it always covers every call of the tool, whatever
     /// its scope, rather than the same scope again.
     pub whole_tool: bool,
+    /// Only the user may answer, and only for this call: what it allows
+    /// would steer every later run too.
+    pub user_only: bool,
+    /// The names of values the user is asked to type in with their answer,
+    /// which never reach the run.
+    pub secrets: Vec<String>,
 }
 
 impl Question {
@@ -69,17 +81,31 @@ impl Question {
 }
 
 impl Tools {
-    /// What has to be allowed before running `call`, if anything.
+    /// What has to be allowed before running `call`, if anything, including
+    /// a change to Grateful's setup, which only the user may allow.
+    pub async fn asks(&self, call: &Call) -> Option<Question> {
+        match (&self.setup, call.name.as_str()) {
+            // Even in a pod, where nothing else asks.
+            (Some(setup), setup::CHANGE) => {
+                let question = setup::question(setup.as_ref(), call).await.ok()?;
+                Some(Question {
+                    scope: visible(&question.scope),
+                    reason: visible(&question.reason),
+                    ..question
+                })
+            }
+            _ => self.question(call),
+        }
+    }
+
+    /// What has to be allowed before running `call`, if anything, except a
+    /// change to Grateful's setup.
     pub fn question(&self, call: &Call) -> Option<Question> {
-        let Question {
-            scope,
-            reason,
-            whole_tool,
-        } = self.limits(call)?;
+        let question = self.limits(call)?;
         Some(Question {
-            scope: visible(&scope),
-            reason: visible(&reason),
-            whole_tool,
+            scope: visible(&question.scope),
+            reason: visible(&question.reason),
+            ..question
         })
     }
 
@@ -99,6 +125,8 @@ impl Tools {
                         .filter(|reason| !reason.trim().is_empty())
                         .unwrap_or_else(|| "Run this command with your full permissions?".into()),
                     whole_tool: false,
+                    user_only: false,
+                    secrets: Vec::new(),
                 })
             }
             "apply_patch" => {
@@ -108,6 +136,8 @@ impl Tools {
                     scope: outside.join("\n"),
                     reason: "Change files that need your permission?".into(),
                     whole_tool: false,
+                    user_only: false,
+                    secrets: Vec::new(),
                 })
             }
             // Whatever it says about itself, a server's tool may change anything.
@@ -118,11 +148,12 @@ impl Tools {
 
     /// The files `patch` changes that need the user's permission, by where
     /// they really are: a link must not pass for a file in the project.
+    /// Grateful's own files need more than that, so they are not among them.
     fn outside(&self, sandbox: &Sandbox, patch: &str) -> Result<Vec<String>> {
         Ok(patch::files(patch)?
             .into_iter()
             .map(|file| self.workspace.join(file))
-            .filter(|path| !sandbox.may_write(path))
+            .filter(|path| !sandbox.may_write(path) && !sandbox.is_ours(path))
             .map(|path| sandbox::real(&path).unwrap_or(path).display().to_string())
             .collect())
     }
@@ -141,9 +172,17 @@ impl Tools {
                 "The user stopped the run before this started.".into(),
             );
         }
-        let sandbox = self.sandbox.as_ref().filter(|_| reach != Reach::Full);
+        if let (Some(setup), setup::SHOW | setup::CHANGE) = (&self.setup, call.name.as_str()) {
+            // Never the reviewer: it does not answer for changes.
+            let allowed = reach == Reach::Full;
+            return setup::run(setup.as_ref(), &self.mcp, call, allowed, cancel).await;
+        }
+        let sandbox = self
+            .sandbox
+            .as_ref()
+            .filter(|_| !matches!(reach, Reach::Full | Reach::Reviewed));
         let result = match call.name.as_str() {
-            "shell" => self.shell(call, sandbox, cancel).await,
+            "shell" => self.shell(call, sandbox, reach, cancel).await,
             "read_file" => self.read_file(call).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
             other => match self.mcp.call(call, &self.outputs, cancel).await {
@@ -219,6 +258,9 @@ impl Tools {
             ),
         ];
         tools.extend(self.mcp.definitions(events));
+        if self.setup.is_some() {
+            tools.extend(setup::definitions());
+        }
         tools
     }
 }
@@ -267,6 +309,7 @@ impl Tools {
         &self,
         call: &Call,
         sandbox: Option<&Sandbox>,
+        reach: Reach,
         cancel: &CancellationToken,
     ) -> Result<(ToolStatus, String)> {
         let Shell {
@@ -290,7 +333,12 @@ impl Tools {
                 ensure!(sandbox::ENFORCED, "the user has not allowed this command");
                 sandbox.limit(&user_shell())
             }
-            None => Command::new(user_shell()),
+            None => match &self.sandbox {
+                Some(own) if reach == Reach::Reviewed && sandbox::ENFORCED => {
+                    own.reviewed(&user_shell())
+                }
+                _ => Command::new(user_shell()),
+            },
         };
         let mut child = shell
             .args(["-lc", &command])
@@ -454,6 +502,18 @@ impl Tools {
         sandbox: Option<&Sandbox>,
     ) -> Result<(ToolStatus, String)> {
         let ApplyPatch { patch } = arguments(call)?;
+        // Not even with the user's permission: Grateful's setup changes only
+        // through change_setup, which shows them what it saves.
+        if let Some(own) = &self.sandbox {
+            for file in patch::files(&patch)? {
+                let path = self.workspace.join(file);
+                ensure!(
+                    !own.is_ours(&path),
+                    "{} is Grateful's own data, which the agent may not change; use change_setup",
+                    path.display()
+                );
+            }
+        }
         if let Some(sandbox) = sandbox {
             let outside = self.outside(sandbox, &patch)?;
             ensure!(
@@ -490,6 +550,7 @@ mod tests {
             outputs: dir.join("outputs"),
             sandbox: None,
             mcp: Default::default(),
+            setup: None,
         };
         tools.run(&call, Reach::Sandbox, cancel).await
     }

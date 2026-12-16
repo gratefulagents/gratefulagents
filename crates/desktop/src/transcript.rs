@@ -19,6 +19,8 @@ use service::Update;
 
 use crate::runs::{RunId, Runs};
 
+use crate::setup::{self, Fields};
+
 pub struct Transcript {
     pub run: RunId,
     runs: Runs,
@@ -45,7 +47,7 @@ enum Row {
 
 struct Tool {
     call: Call,
-    question: Option<Question>,
+    question: Option<Box<Question>>,
     /// Who allowed it or not, and why.
     answer: Option<(Answerer, Answer, Option<SharedString>)>,
     result: Option<(ToolStatus, SharedString)>,
@@ -55,12 +57,17 @@ struct Tool {
 struct Question {
     scope: SharedString,
     reason: SharedString,
+    /// Values to type in with the answer, and their fields once shown.
+    secrets: Vec<String>,
+    fields: Option<Fields>,
 }
 
 /// The user answered a question about a call.
 pub struct Answered {
     pub call_id: String,
     pub answer: Answer,
+    /// What they typed into the question's hidden fields.
+    pub values: Vec<(String, String)>,
 }
 
 impl EventEmitter<Answered> for Transcript {}
@@ -166,16 +173,19 @@ impl Transcript {
                 tool,
                 scope,
                 reason,
+                secrets,
             } => {
                 // The question names the files; show what would change in them.
                 if tool == "apply_patch" {
                     self.open.insert(call_id.clone());
                 }
                 self.change_tool(&call_id, cx, |tool| {
-                    tool.question = Some(Question {
+                    tool.question = Some(Box::new(Question {
                         scope: scope.into(),
                         reason: reason.into(),
-                    });
+                        secrets,
+                        fields: None,
+                    }));
                 });
             }
             Event::Answered {
@@ -253,7 +263,16 @@ impl Transcript {
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
-    fn render_row(&mut self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Row::Tool(Tool {
+            question: Some(question),
+            ..
+        }) = &mut self.rows[at]
+            && question.fields.is_none()
+            && !question.secrets.is_empty()
+        {
+            question.fields = Some(Fields::new(&question.secrets, window, cx));
+        }
         let row = match &self.rows[at] {
             Row::User(text) => Message::new()
                 .alignment(MessageAlignment::End)
@@ -310,7 +329,7 @@ impl Transcript {
             answer,
             result,
         } = tool;
-        let (question, result) = (question.as_ref(), result.as_ref());
+        let (question, result) = (question.as_deref(), result.as_ref());
         let theme = cx.theme();
         let open = self.open.contains(&call.id);
         let (verb, subject, detail) = describe(call);
@@ -427,48 +446,65 @@ impl Transcript {
                     )
                     .child(div().flex_1().min_w_0().child(said))
             }))
-            .children(question.map(|question| {
-                let always = match runner_core::mcp::is_tool(&call.name) {
-                    true => "Always allow this tool in this run",
-                    false => "Always allow in this run",
-                };
-                let answer = |name: &str, label: &'static str, answer: Answer| {
-                    let call_id = call.id.clone();
-                    Button::new(SharedString::from(format!("{name}-{call_id}")))
-                        .small()
-                        .label(label)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            let call_id = call_id.clone();
-                            cx.emit(Answered { call_id, answer });
-                        }))
-                };
-                v_flex()
-                    .w_full()
-                    .gap_3()
-                    .px_3()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(div().text_sm().child(question.reason.clone()))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("scope-{}", call.id)))
+            .children(
+                question
+                    .filter(|_| setup::is_change(&call.name))
+                    .map(|question| {
+                        let (reason, scope) = (question.reason.clone(), question.scope.clone());
+                        setup::question(&call.id, reason, scope, question.fields.as_ref(), cx)
+                    }),
+            )
+            .children(
+                question
+                    .filter(|_| !setup::is_change(&call.name))
+                    .map(|question| {
+                        let always = match runner_core::mcp::is_tool(&call.name) {
+                            true => "Always allow this tool in this run",
+                            false => "Always allow in this run",
+                        };
+                        let answer = |name: &str, label: &'static str, answer: Answer| {
+                            let call_id = call.id.clone();
+                            Button::new(SharedString::from(format!("{name}-{call_id}")))
+                                .small()
+                                .label(label)
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    let call_id = call_id.clone();
+                                    let values = Vec::new();
+                                    cx.emit(Answered {
+                                        call_id,
+                                        answer,
+                                        values,
+                                    });
+                                }))
+                        };
+                        v_flex()
                             .w_full()
-                            .max_h(px(240.))
-                            .overflow_y_scroll()
-                            .p_2()
-                            .rounded(theme.radius)
-                            .bg(theme.muted)
-                            .child(block(question.scope.clone())),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(answer("allow", "Allow", Answer::Once).primary())
-                            .child(answer("always", always, Answer::Always))
-                            .child(answer("refuse", "Don’t allow", Answer::No)),
-                    )
-            }))
+                            .gap_3()
+                            .px_3()
+                            .py_3()
+                            .border_t_1()
+                            .border_color(theme.border)
+                            .child(div().text_sm().child(question.reason.clone()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("scope-{}", call.id)))
+                                    .w_full()
+                                    .max_h(px(240.))
+                                    .overflow_y_scroll()
+                                    .p_2()
+                                    .rounded(theme.radius)
+                                    .bg(theme.muted)
+                                    .child(block(question.scope.clone())),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .child(answer("allow", "Allow", Answer::Once).primary())
+                                    .child(answer("always", always, Answer::Always))
+                                    .child(answer("refuse", "Don’t allow", Answer::No)),
+                            )
+                    }),
+            )
             .when(open, |this| {
                 this.child(
                     v_flex()
@@ -523,6 +559,17 @@ fn describe(call: &Call) -> (SharedString, SharedString, Option<SharedString>) {
             argument("query").to_owned().into(),
             None,
         ),
+        "setup" => ("Look at setup".into(), "".into(), None),
+        "change_setup" => (
+            "Change setup".into(),
+            format!(
+                "{} {}",
+                argument("change").replace('_', " "),
+                argument("name")
+            )
+            .into(),
+            Some(format!("{:#}", call.arguments).into()),
+        ),
         // A server's tool: mcp__<server>__<tool>.
         other if let Some((server, tool)) = runner_core::mcp::parts(other) => (
             "Use".into(),
@@ -562,10 +609,14 @@ impl Render for Transcript {
             .size_full()
             .child(
                 div().flex_1().min_h_0().child(
-                    MessageScroller::new("transcript", self.scroller.clone(), move |at, _, cx| {
-                        this.update(cx, |this, cx| this.render_row(at, cx))
-                            .unwrap_or_else(|_| div().into_any_element())
-                    })
+                    MessageScroller::new(
+                        "transcript",
+                        self.scroller.clone(),
+                        move |at, window, cx| {
+                            this.update(cx, |this, cx| this.render_row(at, window, cx))
+                                .unwrap_or_else(|_| div().into_any_element())
+                        },
+                    )
                     .with_row_style(StyleRefinement::default().pb_0())
                     .with_list_style(StyleRefinement::default().py_4())
                     .with_bottom_fade(cx.theme().background),

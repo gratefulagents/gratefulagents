@@ -149,6 +149,18 @@ impl Db {
             .collect()
     }
 
+    /// The run's last event, if it has any.
+    pub async fn last_event(&self, run: &str) -> Result<Option<Event>> {
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM events WHERE run_id = $1 ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(run)
+        .fetch_optional(&self.0)
+        .await?;
+        body.map(|body| serde_json::from_str(&body).map_err(Into::into))
+            .transpose()
+    }
+
     pub async fn inputs(&self, run: &str) -> Result<Vec<Event>> {
         let mut connection = self.0.acquire().await?;
         read_inputs(&mut connection, run).await

@@ -147,6 +147,25 @@ impl Runs {
         }
     }
 
+    /// As [`Runs::answer`], with what the user typed into the question's
+    /// hidden fields. Only a change to the setup of this Mac asks for any, so
+    /// a run in the cloud never sends them.
+    pub async fn answer_with(
+        &self,
+        run: &RunId,
+        call_id: &str,
+        answer: Answer,
+        values: Vec<(String, String)>,
+    ) -> Result<()> {
+        match run.place {
+            Place::Here => {
+                let answered = self.service.answer_with(&run.id, call_id, answer, values);
+                answered.await
+            }
+            Place::Cloud => self.answer(run, call_id, answer).await,
+        }
+    }
+
     pub async fn cancel(&self, run: &RunId) -> Result<()> {
         match run.place {
             Place::Here => self.service.cancel_run(&run.id).await,
@@ -352,6 +371,7 @@ mod tests {
             tool: "shell".into(),
             scope: "git push".into(),
             reason: "May I push?".into(),
+            secrets: Vec::new(),
         };
         save(
             1,

@@ -1,0 +1,134 @@
+//! Grateful's setup, as one run's agent sees and changes it: the files in
+//! Grateful's home. The agent's own tools cannot reach them; it changes them
+//! only through here, once the user has allowed each change.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use runner_core::mcp::{Config, Server, Start};
+use runner_core::setup::{Change, Setup};
+use runner_core::tools::visible;
+
+use crate::{McpServer, Service, project_file};
+
+/// How a page the user has to see opens, such as where to sign in.
+pub type Opener = Arc<dyn Fn(String) + Send + Sync>;
+
+pub(crate) struct RunSetup {
+    pub(crate) service: Service,
+    pub(crate) workspace: PathBuf,
+}
+
+impl Service {
+    /// Open pages the user has to see with `open`, rather than in their
+    /// browser.
+    pub fn open_pages_with(&self, open: impl Fn(String) + Send + Sync + 'static) {
+        *crate::lock(&self.0.opener) = Arc::new(open);
+    }
+}
+
+/// Open `page` in the user's browser.
+pub(crate) fn browse(page: String) {
+    if page.starts_with("https://") || page.starts_with("http://") {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        let _ = std::process::Command::new(opener).arg(page).spawn();
+    }
+}
+
+#[async_trait::async_trait]
+impl Setup for RunSetup {
+    async fn show(&self) -> Result<String> {
+        let service = &self.service;
+        let servers = service.mcp_servers(Some(&self.workspace))?;
+        let mut text = format!(
+            "MCP servers. The user's own are in {}, this project's in {}.\n",
+            service.mcp_file().display(),
+            project_file(&self.workspace).display()
+        );
+        if servers.is_empty() {
+            text.push_str("- none\n");
+        }
+        for McpServer {
+            name,
+            server,
+            project,
+            trusted,
+            shadowed,
+            signed_in,
+        } in servers
+        {
+            let notes = [
+                (!project, "the user's"),
+                (project, "this project's"),
+                (project && !trusted, "not trusted, so it does not start"),
+                (shadowed, "the user's of the same name starts instead"),
+                (server.disabled, "switched off"),
+                (signed_in, "signed in"),
+            ];
+            let notes: Vec<&str> = notes
+                .iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, note)| *note)
+                .collect();
+            let name = visible(&name);
+            text.push_str(&format!(
+                "- {name} ({}): {}\n",
+                notes.join(", "),
+                server.describe()
+            ));
+        }
+        let names = service.value_names()?;
+        if !names.is_empty() {
+            text.push_str(&format!(
+                "\nValues the user typed in, by name: {}\n",
+                names
+                    .iter()
+                    .map(|name| visible(name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        Ok(text)
+    }
+
+    async fn server(&self, name: &str) -> Result<Option<Server>> {
+        let config = Config::load(&self.service.mcp_file())?;
+        Ok(config.servers.get(name).cloned())
+    }
+
+    async fn missing(&self, names: &[String]) -> Result<Vec<String>> {
+        let values = self.service.values()?;
+        let given = |name: &String| values.contains_key(name) || std::env::var_os(name).is_some();
+        Ok(names.iter().filter(|name| !given(name)).cloned().collect())
+    }
+
+    async fn change(&self, change: &Change) -> Result<()> {
+        let service = &self.service;
+        match change {
+            Change::AddServer { name, server } => service.set_mcp_server(name, server.clone()),
+            Change::RemoveServer { name } => service.remove_mcp_server(name),
+            Change::SwitchServer { name, on } => service.switch_mcp_server(name, *on),
+            Change::SignIn { name } => {
+                let server = self
+                    .server(name)
+                    .await?
+                    .with_context(|| format!("there is no server named {name}"))?;
+                let open = crate::lock(&service.0.opener).clone();
+                service.sign_in_mcp_server(&server, |page| open(page)).await
+            }
+        }
+    }
+
+    async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
+        let usable = self.service.usable(Some(&self.workspace));
+        Ok(usable
+            .into_iter()
+            .find(|(started, _)| started == name)
+            .map(|(_, start)| start))
+    }
+}

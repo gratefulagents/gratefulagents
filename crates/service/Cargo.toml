@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+async-trait = "0.1.92"
 dirs = "7.0.0"
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }
@@ -25,4 +26,9 @@ url = "2.5.9"
 # The test binary is also the MCP server it starts, so it runs its own tests.
 [[test]]
 name = "mcp"
+harness = false
+
+# The same, for the agent changing its own setup.
+[[test]]
+name = "setup"
 harness = false

@@ -8,6 +8,7 @@ mod mcp;
 mod repository;
 mod runs;
 mod settings;
+mod setup;
 mod share;
 #[cfg(test)]
 mod testing;

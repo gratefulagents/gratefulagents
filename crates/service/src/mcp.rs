@@ -8,13 +8,17 @@
 //! Only those start in the project's folder. The user's own start in their
 //! home folder, or a project could replace what they run: `npx` prefers a
 //! package in the folder it starts in, and reads where to get others there.
+//!
+//! Values the user types in for `${NAME}`s, such as keys, are kept apart in
+//! `secrets.json`, for the user alone. Only their own servers get them: a
+//! project's could otherwise send them wherever it names.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
-use runner_core::mcp::{self, Config, Server, Servers, Status, ToStart};
+use runner_core::mcp::{self, Config, Server, Servers, Start, Status, ToStart, Values};
 
 use crate::{Service, lock};
 
@@ -53,6 +57,43 @@ impl Service {
         self.0.home.join("mcp-trust.json")
     }
 
+    fn values_file(&self) -> PathBuf {
+        self.0.home.join("secrets.json")
+    }
+
+    /// The values the user typed in for `${NAME}`s.
+    pub(crate) fn values(&self) -> Result<Values> {
+        let file = self.values_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => Ok(Arc::new(
+                serde_json::from_str(&text)
+                    .with_context(|| format!("could not read {}", file.display()))?,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Values::default()),
+            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+        }
+    }
+
+    /// The names of the values the user typed in, never the values.
+    pub fn value_names(&self) -> Result<Vec<String>> {
+        Ok(self.values()?.keys().cloned().collect())
+    }
+
+    /// Keep `values`, replacing any of the same names, or with None, forget
+    /// the value of each name.
+    pub fn save_values(&self, values: &[(String, Option<String>)]) -> Result<()> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = crate::lock(&WRITING);
+        let mut all: BTreeMap<String, String> = (*self.values()?).clone();
+        for (name, value) in values {
+            match value {
+                Some(value) => all.insert(name.clone(), value.clone()),
+                None => all.remove(name),
+            };
+        }
+        mcp::write_private(&self.values_file(), &serde_json::to_string_pretty(&all)?)
+    }
+
     fn trusted(&self) -> Result<Trusted> {
         let file = self.trust_file();
         match std::fs::read_to_string(&file) {
@@ -67,6 +108,7 @@ impl Service {
     pub fn mcp_servers(&self, workspace: Option<&Path>) -> Result<Vec<McpServer>> {
         let home = &self.0.home;
         let own = Config::load(&self.mcp_file())?;
+        let values = self.values()?;
         let mut servers: Vec<McpServer> = own
             .servers
             .iter()
@@ -76,7 +118,7 @@ impl Service {
                 project: false,
                 trusted: true,
                 shadowed: false,
-                signed_in: mcp::signed_in(server, home),
+                signed_in: mcp::signed_in(server, home, &values),
             })
             .collect();
         if let Some(workspace) = workspace {
@@ -86,7 +128,7 @@ impl Service {
                     trusted: trusted.get(&name) == Some(&server),
                     shadowed: own.servers.contains_key(&name),
                     project: true,
-                    signed_in: mcp::signed_in(&server, home),
+                    signed_in: mcp::signed_in(&server, home, &Values::default()),
                     name,
                     server,
                 });
@@ -96,12 +138,18 @@ impl Service {
     }
 
     pub fn add_mcp_server(&self, name: &str, server: Server) -> Result<()> {
-        mcp::check_name(name)?;
-        let mut config = Config::load(&self.mcp_file())?;
+        let config = Config::load(&self.mcp_file())?;
         ensure!(
             !config.servers.contains_key(name),
             "there is already a server named {name}"
         );
+        self.set_mcp_server(name, server)
+    }
+
+    /// Add one of the user's servers, or replace the one of that name.
+    pub fn set_mcp_server(&self, name: &str, server: Server) -> Result<()> {
+        mcp::check_name(name)?;
+        let mut config = Config::load(&self.mcp_file())?;
         config.servers.insert(name.to_owned(), server);
         config.save(&self.mcp_file())
     }
@@ -114,7 +162,7 @@ impl Service {
             .remove(name)
             .with_context(|| format!("there is no server named {name}"))?;
         config.save(&self.mcp_file())?;
-        mcp::sign_out(&server, &self.0.home)
+        mcp::sign_out(&server, &self.0.home, &self.values()?)
     }
 
     /// Switch one of the user's servers on or off.
@@ -153,7 +201,7 @@ impl Service {
         server: &Server,
         open: impl FnOnce(String),
     ) -> Result<()> {
-        mcp::sign_in(server, &self.0.home, open).await
+        mcp::sign_in(server, &self.0.home, &self.values()?, open).await
     }
 
     /// Start the servers that may start for work in `workspace`, to see how
@@ -184,8 +232,12 @@ impl Service {
 
     /// The servers for work in `workspace`, with why a project's server may
     /// not start, and a broken settings file in place of its servers.
-    fn usable(&self, workspace: Option<&Path>) -> Vec<ToStart> {
+    pub(crate) fn usable(&self, workspace: Option<&Path>) -> Vec<ToStart> {
         let own = std::env::home_dir().unwrap_or_else(|| self.0.home.clone());
+        let (values, unreadable) = match self.values() {
+            Ok(values) => (values, None),
+            Err(error) => (Values::default(), Some(format!("{error:#}"))),
+        };
         let (servers, broken) = match self.mcp_servers(workspace) {
             Ok(servers) => (servers, None),
             Err(error) => (
@@ -201,12 +253,22 @@ impl Service {
                     Some(workspace) if server.project => workspace.to_owned(),
                     _ => own.clone(),
                 };
+                let values = match server.project {
+                    true => Values::default(),
+                    false => values.clone(),
+                };
+                let start = Start {
+                    server: server.server,
+                    dir,
+                    values,
+                };
                 match server.trusted {
-                    true => (server.name, Ok((server.server, dir))),
+                    true => (server.name, Ok(start)),
                     false => (server.name, Err(UNTRUSTED.to_owned())),
                 }
             })
             .chain(broken.map(|why| ("settings".to_owned(), Err(why))))
+            .chain(unreadable.map(|why| ("secrets".to_owned(), Err(why))))
             .collect()
     }
 }

@@ -43,6 +43,10 @@ pub enum Event {
         scope: String,
         /// Why, as the user is told.
         reason: String,
+        /// The names of values the user is asked to type in with their
+        /// answer. The values never reach the run.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        secrets: Vec<String>,
     },
     /// What the user said to an [`Event::Asked`], or what the reviewer said
     /// about a call in place of the user, which nothing asks first.
@@ -348,6 +352,7 @@ mod tests {
             tool: "shell".into(),
             scope: scope.into(),
             reason: String::new(),
+            secrets: Vec::new(),
         };
         let answered = |id: &str, answer| Event::Answered {
             call_id: id.into(),

@@ -37,6 +37,7 @@ impl Fixture {
             outputs,
             sandbox,
             mcp: Default::default(),
+            setup: None,
         };
         Self { root, tools }
     }
@@ -164,6 +165,35 @@ async fn an_allowed_command_runs_with_the_users_permissions() {
     assert!(fixture.path("other/new.txt").exists());
 }
 
+/// Only the user can let anything change Grateful's setup, so a command the
+/// reviewer allowed goes beyond the sandbox, but not into our data.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_command_the_reviewer_allowed_still_cannot_reach_our_data() {
+    let fixture = Fixture::new();
+    let escalated =
+        |command: &str| json!({"command": command, "sandbox_permissions": "require_escalated"});
+    let allowed = escalated("echo x > ../other/new.txt");
+    let (status, output) = fixture.run("shell", allowed, Reach::Reviewed).await;
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    for command in [
+        "cat ../home/chatgpt.json",
+        "echo x > ../home/mcp.json",
+        "mv ../home ../moved",
+    ] {
+        let (status, output) = fixture
+            .run("shell", escalated(command), Reach::Reviewed)
+            .await;
+        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
+        assert!(!output.contains("SECRET"), "{command}: {output}");
+    }
+    assert!(!fixture.path("home/mcp.json").exists());
+    let (status, output) = fixture
+        .run("shell", escalated("cat ../home/chatgpt.json"), Reach::Full)
+        .await;
+    assert_eq!(status, ToolStatus::Ok, "the user's own yes: {output}");
+}
+
 #[test]
 fn a_plain_command_asks_only_where_it_cannot_be_held_to_the_limits() {
     let fixture = Fixture::new();
@@ -206,7 +236,6 @@ async fn edits_outside_the_project_ask_first() {
         "dangling".into(),
         ".git/hooks/pre-commit".into(),
         "sub/.Git/config".into(),
-        "../home/chatgpt2.json".into(),
     ] {
         let patch = add(&path);
         let question = fixture.tools.question(&call("apply_patch", patch.clone()));
@@ -228,6 +257,18 @@ async fn edits_outside_the_project_ask_first() {
         )
         .await;
     assert_eq!(status, ToolStatus::Ok, "{output}");
+
+    // Grateful's own data changes only through change_setup, which shows the
+    // user what it saves, so a patch to it is not even asked about.
+    let ours = add(Path::new("../home/mcp.json"));
+    let question = fixture.tools.question(&call("apply_patch", ours.clone()));
+    assert!(question.is_none());
+    for reach in [Reach::Sandbox, Reach::Reviewed, Reach::Full] {
+        let (status, output) = fixture.run("apply_patch", ours.clone(), reach).await;
+        assert_eq!(status, ToolStatus::Error, "{reach:?}");
+        assert!(output.contains("change_setup"), "{output}");
+    }
+    assert!(!fixture.path("home/mcp.json").exists());
 }
 
 #[tokio::test]

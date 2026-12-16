@@ -2,8 +2,9 @@
 //!
 //! A command may read files, change the project and temporary files, and use
 //! the network within this machine. The system enforces that on everything
-//! the command starts; `seatbelt.sbpl` has the rules. Our own file tools run
-//! in this process, so they check here instead.
+//! the command starts; `seatbelt.sbpl` has the rules. A command the reviewer
+//! lets go further still cannot reach our own data (`seatbelt-reviewed.sbpl`).
+//! Our own file tools run in this process, so they check here instead.
 //!
 //! This is for the user's own computer. In a pod, the pod is the limit.
 
@@ -18,6 +19,7 @@ use tokio::process::Command;
 pub const ENFORCED: bool = cfg!(target_os = "macos");
 
 const POLICY: &str = include_str!("seatbelt.sbpl");
+const REVIEWED: &str = include_str!("seatbelt-reviewed.sbpl");
 
 /// The folders that matter, as the system knows them: no links, no `..`.
 pub struct Sandbox {
@@ -51,8 +53,17 @@ impl Sandbox {
 
     /// `shell` with the limits on it and on everything it starts.
     pub fn limit(&self, shell: &Path) -> Command {
+        self.with(POLICY, shell)
+    }
+
+    /// `shell` free of the limits, except that our own data stays shut.
+    pub fn reviewed(&self, shell: &Path) -> Command {
+        self.with(REVIEWED, shell)
+    }
+
+    fn with(&self, policy: &str, shell: &Path) -> Command {
         let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.args(["-p", POLICY]);
+        command.args(["-p", policy]);
         for (name, path) in [
             ("WORKSPACE", &self.workspace),
             ("PRIVATE", &self.private),
@@ -80,6 +91,11 @@ impl Sandbox {
                 || path.starts_with(&self.outputs)
                 || path.starts_with(&self.cache)
         })
+    }
+
+    /// Whether `path` is in Grateful's own data.
+    pub fn is_ours(&self, path: &Path) -> bool {
+        real(path).is_some_and(|path| path.starts_with(&self.private))
     }
 
     pub fn may_write(&self, path: &Path) -> bool {

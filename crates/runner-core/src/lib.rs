@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod patch;
 pub mod review;
 pub mod sandbox;
+pub mod setup;
 pub mod tools;
 
 use std::future::Future;

@@ -9,7 +9,7 @@ use rig_core::completion::CompletionRequest;
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
-use crate::event::{self, Call, Event, Outcome, Permission, ToolStatus};
+use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus};
 use crate::tools::{Question, Reach, Tools};
 use crate::{Store, Tokens, review, sandbox};
 
@@ -136,13 +136,16 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         for call in calls {
-            let question = self
-                .tools
-                .question(&call)
-                .filter(|_| !cancel.is_cancelled());
+            let question = match cancel.is_cancelled() {
+                true => None,
+                false => self.tools.asks(&call).await,
+            };
             let (status, output) = match question {
                 None => self.tools.run(&call, Reach::Sandbox, cancel).await,
                 Some(question) => match self.allowed(events, &call, question, cancel).await? {
+                    Allowed::Yes if reviewed(events, &call) => {
+                        self.tools.run(&call, Reach::Reviewed, cancel).await
+                    }
                     Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
                     Allowed::No(status, why) => (status, why),
                     Allowed::Waiting(answered) => return Ok(answered),
@@ -167,8 +170,18 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         question: Question,
         cancel: &CancellationToken,
     ) -> Result<Allowed> {
-        let mut permission = event::permission(events, call, question.always());
-        if permission == Permission::Unasked && !review::refused_too_often(events) {
+        // A change to Grateful's own setup is the user's alone: the reviewer
+        // never answers it, and only the user's answer to this very call
+        // counts, so "always" covers no later change.
+        let permission = |events: &[Event]| match question.user_only {
+            true => event::permission(&own(events, call), call, None),
+            false => event::permission(events, call, question.always()),
+        };
+        let mut permission_now = permission(events);
+        if permission_now == Permission::Unasked
+            && !question.user_only
+            && !review::refused_too_often(events)
+        {
             let workspace = &self.tools.workspace;
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
             let review = loop {
@@ -198,21 +211,22 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                 }
                 Ok(Some(answered)) => {
                     self.save(events, vec![answered]).await?;
-                    permission = event::permission(events, call, question.always());
+                    permission_now = permission(events);
                 }
                 // The user decides instead.
                 Err(_) => {}
             }
         }
-        Ok(match permission {
+        Ok(match permission_now {
             Permission::Granted => Allowed::Yes,
             Permission::Refused(why) => Allowed::No(ToolStatus::Error, why),
             Permission::Waiting | Permission::Unasked => {
-                let question = (permission == Permission::Unasked).then(|| Event::Asked {
+                let question = (permission_now == Permission::Unasked).then(|| Event::Asked {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
                     scope: question.scope,
                     reason: question.reason,
+                    secrets: question.secrets,
                 });
                 let more = self.store.wait(question.clone()).await?;
                 let answered = !more.is_empty();
@@ -321,6 +335,36 @@ impl<S: Store, T: Tokens> Agent<S, T> {
     }
 }
 
+/// Whether the reviewer, rather than the user, allowed `call`.
+fn reviewed(events: &[Event], call: &Call) -> bool {
+    events.iter().any(|event| {
+        matches!(event, Event::Answered { call_id, by: Answerer::Reviewer, .. } if *call_id == call.id)
+    })
+}
+
+/// What the user said about `call` alone, since the reply that made it:
+/// neither an answer to another call nor the reviewer's counts for it, even
+/// under the same id.
+fn own(events: &[Event], call: &Call) -> Vec<Event> {
+    let made = events.iter().rposition(|event| {
+        matches!(event, Event::Assistant { calls, .. } if calls.iter().any(|made| made.id == call.id))
+    });
+    let about = |event: &&Event| match event {
+        Event::Answered {
+            by: Answerer::Reviewer,
+            ..
+        } => false,
+        Event::Asked { call_id, .. } | Event::Answered { call_id, .. } => *call_id == call.id,
+        Event::User { .. } => true,
+        _ => false,
+    };
+    events[made.unwrap_or(0)..]
+        .iter()
+        .filter(about)
+        .cloned()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,6 +423,47 @@ mod tests {
         ] {
             assert_eq!(next(&events), step, "{events:?}");
         }
+    }
+
+    #[test]
+    fn a_change_counts_only_the_users_answer_to_it() {
+        let change = Call {
+            name: "change_setup".into(),
+            ..call("a")
+        };
+        let turn = Event::Assistant {
+            text: String::new(),
+            calls: vec![change.clone()],
+            usage: Default::default(),
+            compacted: false,
+            native: Default::default(),
+        };
+        let asked = Event::Asked {
+            call_id: "a".into(),
+            tool: "change_setup".into(),
+            scope: "x".into(),
+            reason: String::new(),
+            secrets: Vec::new(),
+        };
+        let answered = |by| Event::Answered {
+            call_id: "a".into(),
+            answer: event::Answer::Always,
+            by,
+            reason: None,
+        };
+        let allowed = |events: &[Event]| event::permission(&own(events, &change), &change, None);
+        let once = [
+            user(),
+            turn.clone(),
+            asked.clone(),
+            answered(Answerer::User),
+        ];
+        assert_eq!(allowed(&once), Permission::Granted);
+        // The same id again, in a later reply, is asked again.
+        let again = [&once[..], std::slice::from_ref(&turn)].concat();
+        assert_eq!(allowed(&again), Permission::Unasked);
+        let reviewed = [user(), turn, asked, answered(Answerer::Reviewer)];
+        assert_eq!(allowed(&reviewed), Permission::Waiting);
     }
 
     #[test]

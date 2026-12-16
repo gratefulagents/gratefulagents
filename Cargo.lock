@@ -7614,6 +7614,7 @@ name = "service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "dirs 7.0.0",
  "nix",
  "reqwest 0.13.5",

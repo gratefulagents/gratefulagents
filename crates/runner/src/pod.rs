@@ -297,6 +297,8 @@ async fn run(settings: &Settings, client: &RunnerClient, cancel: &CancellationTo
             sandbox: None,
             // Nobody has looked at what the repository would start.
             mcp: Default::default(),
+            // The user's setup is not reachable from a pod yet.
+            setup: None,
         },
     };
     match agent.run(cancel).await {

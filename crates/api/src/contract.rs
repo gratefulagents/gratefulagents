@@ -650,6 +650,7 @@ fn asked(call_id: &str) -> Event {
         tool: "shell".into(),
         scope: "git push".into(),
         reason: "May I push?".into(),
+        secrets: Vec::new(),
     }
 }
 

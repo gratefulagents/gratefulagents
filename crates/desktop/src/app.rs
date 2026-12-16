@@ -189,9 +189,15 @@ impl App {
             cx.subscribe(shown, |this, shown, event: &Answered, cx| {
                 let runs = this.runs.clone();
                 let run = shown.read(cx).run.clone();
-                let Answered { call_id, answer } = event;
-                let (call_id, answer) = (call_id.clone(), *answer);
-                this.start(async move { runs.answer(&run, &call_id, answer).await }, cx);
+                let Answered {
+                    call_id,
+                    answer,
+                    values,
+                } = event;
+                let (call_id, answer, values) = (call_id.clone(), *answer, values.clone());
+                let answered =
+                    async move { runs.answer_with(&run, &call_id, answer, values).await };
+                this.start(answered, cx);
             })
         });
         self.error = None;

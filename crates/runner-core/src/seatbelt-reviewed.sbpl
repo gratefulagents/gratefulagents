@@ -1,0 +1,10 @@
+; What a command may do on a Mac when the reviewer, not the user, let it go
+; beyond the sandbox: anything the user can, except reach Grateful's own data,
+; which holds their sign-ins and their setup. Only the user can change that.
+
+(version 1)
+(allow default)
+(deny file-read* file-write* file-link (subpath (param "PRIVATE")))
+(deny file-write-unlink (path-ancestors (param "PRIVATE")))
+(allow file-read* (subpath (param "OUTPUTS")))
+(allow file-read* file-write* (subpath (param "CACHE")))

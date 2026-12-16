@@ -61,6 +61,8 @@ const MAX_FOUND: usize = 10;
 /// How much of what a server says of a tool, or of why it failed, is kept.
 const MAX_DESCRIPTION: usize = 1024;
 const MAX_REASON: usize = 300;
+/// How much of the end of a program's error output the agent is shown.
+const MAX_LOG: usize = 4 * 1024;
 /// What a program the user adds gets of our own environment. Anything else
 /// it needs, its configuration has to name.
 const INHERITED: [&str; 11] = [
@@ -86,8 +88,8 @@ pub struct Config {
 }
 
 /// How to reach one server: a command to run, or the address of a web
-/// service. Any value but `disabled` may name an environment variable as
-/// `${NAME}`, so that no secret has to be written here.
+/// service. Any value but `disabled` may name a saved value or an environment
+/// variable as `${NAME}`, so that no secret has to be written here.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Server {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,7 +175,7 @@ impl Server {
         visible(&serde_json::to_string_pretty(self).unwrap_or_default())
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         match (&self.command, &self.url, self.kind.as_deref()) {
             (_, _, Some("sse")) => bail!(
                 "Grateful does not support the old SSE transport; use the server's streamable HTTP address"
@@ -206,9 +208,13 @@ pub fn check_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// `text` with each `${NAME}` replaced by that environment variable. Errors
-/// name the variable, never a value.
-fn expand(text: &str) -> Result<String> {
+/// Values the user typed in for `${NAME}`s, which only their own servers get.
+/// They are kept apart from the settings, and never shown or logged.
+pub type Values = Arc<BTreeMap<String, String>>;
+
+/// `text` with each `${NAME}` replaced by the saved value of that name, or
+/// else that environment variable. Errors name the variable, never a value.
+fn expand(text: &str, values: &Values) -> Result<String> {
     let mut expanded = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {
@@ -217,13 +223,42 @@ fn expand(text: &str) -> Result<String> {
             .find('}')
             .context("a value has ${ without a closing }")?;
         let name = &rest[start + 2..start + end];
-        let value = std::env::var(name)
-            .with_context(|| format!("the environment variable {name} is not set"))?;
+        let value = match values.get(name) {
+            Some(value) => value.clone(),
+            None => std::env::var(name)
+                .with_context(|| format!("there is no value for ${{{name}}}: none was typed in, and no environment variable has it"))?,
+        };
         expanded.push_str(&value);
         rest = &rest[start + end + 1..];
     }
     expanded.push_str(rest);
     Ok(expanded)
+}
+
+/// The names `server` refers to as `${NAME}`.
+pub fn names(server: &Server) -> Vec<String> {
+    let texts = server
+        .command
+        .iter()
+        .chain(&server.args)
+        .chain(server.env.values())
+        .chain(&server.url)
+        .chain(server.headers.values());
+    let mut names = Vec::new();
+    for text in texts {
+        let mut rest = text.as_str();
+        while let Some(start) = rest.find("${") {
+            let Some(end) = rest[start..].find('}') else {
+                break;
+            };
+            let name = rest[start + 2..start + end].to_owned();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+            rest = &rest[start + end + 1..];
+        }
+    }
+    names
 }
 
 /// Whether `name` is a server's tool as the model knows it.
@@ -237,16 +272,30 @@ pub fn parts(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix(PREFIX)?.split_once("__")
 }
 
-/// A server by name, with the folder to start it in, or why it cannot start.
-pub type ToStart = (String, Result<(Server, PathBuf), String>);
+/// A server by name, with what it needs to start, or why it cannot start.
+pub type ToStart = (String, Result<Start, String>);
+
+/// What a server needs to start.
+pub struct Start {
+    pub server: Server,
+    /// The folder it starts in.
+    pub dir: PathBuf,
+    /// For its `${NAME}`s, before the environment.
+    pub values: Values,
+}
 
 /// The servers of one run, while it works or waits for the user. Dropping
 /// them stops them, and every process they started.
 #[derive(Default)]
-pub struct Servers(Vec<Running>);
+pub struct Servers {
+    running: Mutex<Vec<Arc<Running>>>,
+    home: PathBuf,
+}
 
 struct Running {
     name: String,
+    /// Where its error output goes, and the values to keep out of it.
+    log: Option<(PathBuf, Values)>,
     timeout: Duration,
     state: watch::Sender<State>,
     starting: Option<tokio::task::AbortHandle>,
@@ -311,44 +360,66 @@ impl Servers {
     /// rather than the one they are asked for. So a server may start in a
     /// project only if the user trusts the project with that.
     pub fn start(servers: Vec<ToStart>, home: &Path) -> Self {
-        Self(
-            servers
-                .into_iter()
-                .map(|(name, server)| Running::start(name, server, home))
-                .collect(),
-        )
+        let running = servers
+            .into_iter()
+            .map(|(name, server)| Arc::new(Running::start(name, server, home)))
+            .collect();
+        Self {
+            running: Mutex::new(running),
+            home: home.to_owned(),
+        }
+    }
+
+    /// Start, start again or, with None, stop the server `name`, while the
+    /// others go on.
+    pub fn set(&self, name: &str, server: Option<Result<Start, String>>) {
+        let started =
+            server.map(|server| Arc::new(Running::start(name.into(), server, &self.home)));
+        let mut running = lock(&self.running);
+        if let Some(at) = running.iter().position(|running| running.name == name) {
+            running.remove(at).stop("Grateful stopped it");
+        }
+        running.extend(started);
+    }
+
+    fn all(&self) -> Vec<Arc<Running>> {
+        lock(&self.running).clone()
     }
 
     /// Stop them all now, even while something still holds them.
     pub fn stop(&self) {
-        for running in &self.0 {
-            if let Some(starting) = &running.starting {
-                starting.abort();
-            }
-            running
-                .state
-                .send_replace(State::Failed("Grateful stopped it".into()));
+        for running in self.all() {
+            running.stop("Grateful stopped it");
         }
     }
 
     /// Wait until every server has started or failed.
     pub async fn ready(&self) {
-        futures_util::future::join_all(self.0.iter().map(|running| {
-            let mut state = running.state.subscribe();
-            async move {
-                let _ = state
-                    .wait_for(|state| !matches!(state, State::Starting))
-                    .await;
-            }
-        }))
-        .await;
+        futures_util::future::join_all(self.all().iter().map(|running| running.ready())).await;
     }
 
     pub fn status(&self) -> Vec<(String, Status)> {
-        self.0
+        self.all()
             .iter()
             .map(|running| (running.name.clone(), running.status()))
             .collect()
+    }
+
+    /// How `name` is once it has started or failed, with the end of what it
+    /// wrote to its error output if it failed. None if there is no such
+    /// server.
+    pub async fn started(&self, name: &str) -> Option<(Status, Option<String>)> {
+        let running = self
+            .all()
+            .into_iter()
+            .find(|running| running.name == name)?;
+        running.ready().await;
+        let status = running.status();
+        let log = match status {
+            Status::Failed(_) => running.log_tail(),
+            _ => None,
+        };
+        Some((status, log))
     }
 
     /// The tools to offer the model after `events`: all of them, or if there
@@ -392,7 +463,7 @@ impl Servers {
 
     /// What the model should know of the servers, if there are any.
     pub fn instructions(&self) -> Option<String> {
-        if self.0.is_empty() {
+        if lock(&self.running).is_empty() {
             return None;
         }
         let mut text = String::from(
@@ -443,6 +514,8 @@ impl Servers {
             scope,
             reason: format!("Let the {server} server run {tool} with these arguments?"),
             whole_tool: true,
+            user_only: false,
+            secrets: Vec::new(),
         }
     }
 
@@ -485,8 +558,7 @@ impl Servers {
             };
             return Some((ToolStatus::Error, missing));
         };
-        let running = &self.0[tool.server];
-        let (status, output) = running.call(&tool, call, cancel).await;
+        let (status, output) = tool.running.call(&tool, call, cancel).await;
         let output = visible(&output.replace("\r\n", "\n"));
         let path = tools::output_file(outputs, call, "txt");
         let saved = tokio::fs::create_dir_all(outputs).await.is_ok()
@@ -503,7 +575,7 @@ impl Servers {
     fn listed(&self) -> Vec<Listed> {
         let mut listed = Vec::new();
         let mut names = HashSet::new();
-        for (index, running) in self.0.iter().enumerate() {
+        for running in self.all() {
             let State::Ready(connection) = &*running.state.borrow() else {
                 continue;
             };
@@ -513,7 +585,7 @@ impl Servers {
                 if names.insert(name.clone()) {
                     listed.push(Listed {
                         name,
-                        server: index,
+                        running: running.clone(),
                         connection: connection.clone(),
                         tool: tool.clone(),
                     });
@@ -525,21 +597,26 @@ impl Servers {
 }
 
 impl Running {
-    fn start(name: String, server: Result<(Server, PathBuf), String>, home: &Path) -> Self {
-        let server = server.and_then(|(server, dir)| {
+    fn start(name: String, start: Result<Start, String>, home: &Path) -> Self {
+        let start = start.and_then(|start| {
             check_name(&name)
-                .and_then(|()| server.check())
+                .and_then(|()| start.server.check())
                 .map_err(|error| format!("{error:#}"))?;
-            match server.disabled {
+            match start.server.disabled {
                 true => Err("the user switched it off".to_owned()),
-                false => Ok((server, dir)),
+                false => Ok(start),
             }
         });
-        let (server, dir) = match server {
-            Ok(server) => server,
+        let Start {
+            server,
+            dir,
+            values,
+        } = match start {
+            Ok(start) => start,
             Err(why) => {
                 return Self {
                     name,
+                    log: None,
                     timeout: Duration::from_secs(CALL_TIMEOUT),
                     state: watch::Sender::new(State::Failed(why)),
                     starting: None,
@@ -550,9 +627,13 @@ impl Running {
         let limit = server.startup_timeout_seconds.unwrap_or(STARTUP_TIMEOUT);
         let state = watch::Sender::new(State::Starting);
         let setting = state.clone();
+        let log = server
+            .command
+            .is_some()
+            .then(|| (log_file(home, &name), values.clone()));
         let (named, home) = (name.clone(), home.to_owned());
         let task = tokio::spawn(async move {
-            let started = connect(&named, &server, &dir, &home);
+            let started = connect(&named, &server, &dir, &home, &values);
             let state = match tokio::time::timeout(Duration::from_secs(limit), started).await {
                 Ok(Ok(connection)) => State::Ready(Arc::new(connection)),
                 Ok(Err(error)) if error.is::<SignInNeeded>() => State::SignIn,
@@ -563,10 +644,40 @@ impl Running {
         });
         Self {
             name,
+            log,
             timeout,
             state,
             starting: Some(task.abort_handle()),
         }
+    }
+
+    fn stop(&self, why: &str) {
+        if let Some(starting) = &self.starting {
+            starting.abort();
+        }
+        self.state.send_replace(State::Failed(why.into()));
+    }
+
+    async fn ready(&self) {
+        let mut state = self.state.subscribe();
+        let _ = state
+            .wait_for(|state| !matches!(state, State::Starting))
+            .await;
+    }
+
+    /// The last lines of its error output, with the values it was given
+    /// written out by name.
+    fn log_tail(&self) -> Option<String> {
+        let (path, values) = self.log.as_ref()?;
+        let bytes = std::fs::read(path).ok()?;
+        let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_LOG)..]);
+        let mut text = text.trim().to_owned();
+        for (name, value) in values.iter().filter(|(_, value)| !value.is_empty()) {
+            text = text.replace(value.as_str(), &format!("${{{name}}}"));
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        let tail = lines[lines.len().saturating_sub(20)..].join("\n");
+        (!tail.is_empty()).then(|| visible(&tail))
     }
 
     fn status(&self) -> Status {
@@ -682,13 +793,22 @@ fn client() -> ClientConfig {
     ClientConfig::new(ClientCapabilities::default(), us)
 }
 
-async fn connect(name: &str, server: &Server, dir: &Path, home: &Path) -> Result<Connection> {
+async fn connect(
+    name: &str,
+    server: &Server,
+    dir: &Path,
+    home: &Path,
+    values: &Values,
+) -> Result<Connection> {
     let (service, process) = match (&server.command, &server.url) {
         (Some(command), _) => {
-            let (service, process) = run(name, server, command, dir, home).await?;
+            let (service, process) = run(name, server, command, dir, home, values).await?;
             (service, Some(process))
         }
-        (None, Some(url)) => (reach(server, &expand(url)?, home).await?, None),
+        (None, Some(url)) => {
+            let url = expand(url, values)?;
+            (reach(server, &url, home, values).await?, None)
+        }
         (None, None) => bail!("give a command to run or a url"),
     };
     let offers = service
@@ -718,23 +838,23 @@ async fn run(
     command: &str,
     dir: &Path,
     home: &Path,
+    values: &Values,
 ) -> Result<(RunningService<RoleClient, ClientConfig>, Process)> {
-    let command = expand(command)?;
+    let command = expand(command, values)?;
     let args = server
         .args
         .iter()
-        .map(|arg| expand(arg))
+        .map(|arg| expand(arg, values))
         .collect::<Result<Vec<_>>>()?;
     let mut env: Vec<(String, String)> = INHERITED
         .iter()
         .filter_map(|name| Some((name.to_string(), std::env::var(name).ok()?)))
         .collect();
     for (name, value) in &server.env {
-        env.push((name.clone(), expand(value)?));
+        env.push((name.clone(), expand(value, values)?));
     }
-    let logs = home.join("logs");
-    std::fs::create_dir_all(&logs)?;
-    let log = logs.join(format!("mcp-{name}.log"));
+    let log = log_file(home, name);
+    std::fs::create_dir_all(log.parent().context("no folder")?)?;
     let errors = std::fs::File::create(&log)?;
 
     let mut child = Command::new(tools::user_shell())
@@ -781,12 +901,13 @@ async fn reach(
     server: &Server,
     url: &str,
     home: &Path,
+    values: &Values,
 ) -> Result<RunningService<RoleClient, ClientConfig>> {
     let mut headers = HashMap::new();
     for (name, value) in &server.headers {
         let name = HeaderName::try_from(name.as_str())
             .with_context(|| format!("{name:?} cannot name a header"))?;
-        let value = HeaderValue::try_from(expand(value)?)
+        let value = HeaderValue::try_from(expand(value, values)?)
             .with_context(|| format!("the value of {name} cannot be sent"))?;
         headers.insert(name, value);
     }
@@ -829,8 +950,8 @@ async fn reach(
 /// A tool as the model knows it.
 struct Listed {
     name: String,
-    /// Which of the servers it is from.
-    server: usize,
+    /// The server it is from.
+    running: Arc<Running>,
     connection: Arc<Connection>,
     tool: Tool,
 }
@@ -994,6 +1115,15 @@ fn text(result: &CallToolResult) -> String {
     parts.join("\n")
 }
 
+/// Where the error output of the program `name` goes.
+fn log_file(home: &Path, name: &str) -> PathBuf {
+    home.join("logs").join(format!("mcp-{name}.log"))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Write `text` to `path` for the user alone, all at once.
 pub fn write_private(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().context("no folder")?;
@@ -1086,8 +1216,8 @@ impl CredentialStore for SavedSignIn {
 }
 
 /// Whether the user has signed in to `server`.
-pub fn signed_in(server: &Server, home: &Path) -> bool {
-    let Some(Ok(url)) = server.url.as_deref().map(expand) else {
+pub fn signed_in(server: &Server, home: &Path, values: &Values) -> bool {
+    let Some(Ok(url)) = server.url.as_deref().map(|url| expand(url, values)) else {
         return false;
     };
     SavedSignIn::new(home, &url)
@@ -1096,11 +1226,11 @@ pub fn signed_in(server: &Server, home: &Path) -> bool {
 }
 
 /// Forget the sign-in to `server`, if there is one.
-pub fn sign_out(server: &Server, home: &Path) -> Result<()> {
+pub fn sign_out(server: &Server, home: &Path, values: &Values) -> Result<()> {
     let Some(url) = &server.url else {
         return Ok(());
     };
-    let url = expand(url)?;
+    let url = expand(url, values)?;
     SavedSignIn::new(home, &url).change(|all| {
         all.remove(&url);
     })?;
@@ -1110,12 +1240,18 @@ pub fn sign_out(server: &Server, home: &Path) -> Result<()> {
 /// Sign in to the web server `server`, replacing any saved sign-in. `open` is
 /// given the page where the user signs in; when they have, the server sends
 /// their browser back here. Dropping the future gives up.
-pub async fn sign_in(server: &Server, home: &Path, open: impl FnOnce(String)) -> Result<()> {
+pub async fn sign_in(
+    server: &Server,
+    home: &Path,
+    values: &Values,
+    open: impl FnOnce(String),
+) -> Result<()> {
     let url = expand(
         server
             .url
             .as_deref()
             .context("only a web server has a sign-in")?,
+        values,
     )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let back = format!("http://127.0.0.1:{}", listener.local_addr()?.port());

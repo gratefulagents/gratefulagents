@@ -132,6 +132,7 @@ async fn script(store: &RunnerClient, run: &Run) -> anyhow::Result<()> {
             tool: "shell".into(),
             scope: "cargo test".into(),
             reason: "Run the tests? They run code from the repository.".into(),
+            secrets: Vec::new(),
         };
         Store::wait(store, Some(asked)).await?;
         return Ok(());

@@ -421,6 +421,7 @@ mod tests {
             tool: "shell".into(),
             scope: "ls".into(),
             reason: String::new(),
+            secrets: Vec::new(),
         }
     }
 

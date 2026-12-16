@@ -6,6 +6,7 @@
 
 mod db;
 mod mcp;
+mod setup;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -31,6 +32,7 @@ use tokio_util::task::TaskTracker;
 use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
+pub use setup::Opener;
 
 /// What [`Service::watch_run`] reports, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +67,8 @@ struct Inner {
     checks: Mutex<Vec<Weak<Servers>>>,
     signals: broadcast::Sender<Signal>,
     tasks: TaskTracker,
+    /// How a page the user has to see opens.
+    opener: Mutex<Opener>,
     /// Held for as long as the service is open.
     _lock: File,
 }
@@ -120,6 +124,7 @@ impl Service {
             checks: Mutex::default(),
             signals: broadcast::channel(4096).0,
             tasks: TaskTracker::new(),
+            opener: Mutex::new(Arc::new(setup::browse)),
             _lock: lock,
         })))
     }
@@ -162,6 +167,35 @@ impl Service {
             None => self.0.changed(run),
         }
         Ok(())
+    }
+
+    /// Answer the [`Event::Asked`] a run stopped at, with the values it asked
+    /// the user to type in. They are kept for the user alone, never in the
+    /// run. Does nothing if the run is no longer waiting for that answer.
+    pub async fn answer_with(
+        &self,
+        run: &str,
+        call_id: &str,
+        answer: Answer,
+        values: Vec<(String, String)>,
+    ) -> Result<()> {
+        if answer != Answer::No && !values.is_empty() {
+            let asked = match self.0.db.last_event(run).await? {
+                Some(Event::Asked {
+                    call_id: asked,
+                    secrets,
+                    ..
+                }) if asked == call_id => secrets,
+                _ => return Ok(()),
+            };
+            let values: Vec<(String, Option<String>)> = values
+                .into_iter()
+                .filter(|(name, value)| asked.contains(name) && !value.trim().is_empty())
+                .map(|(name, value)| (name, Some(value.trim().to_owned())))
+                .collect();
+            self.save_values(&values)?;
+        }
+        self.answer(run, call_id, answer).await
     }
 
     /// Answer the [`Event::Asked`] a run stopped at. Does nothing if it is no
@@ -281,6 +315,10 @@ impl Service {
             true => Arc::default(),
             false => self.run_servers(&run.id, &workspace),
         };
+        let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
+            service: self.clone(),
+            workspace: workspace.clone(),
+        });
         let agent = {
             let store = store.clone();
             async move {
@@ -290,6 +328,7 @@ impl Service {
                     outputs,
                     sandbox,
                     mcp,
+                    setup: Some(setup),
                 };
                 let agent = Agent {
                     store,
