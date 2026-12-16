@@ -2,8 +2,8 @@
 //!
 //! The server's database is the truth about runs, so there is no resource of
 //! our own: each runner is one plain pod, named by [`api::pod::name`], and
-//! [`Operator::watch`] follows them to tell the server, through [`Ended`],
-//! when one is gone for good and why.
+//! the operator follows them to tell the server, through [`Ended`], when one
+//! is gone for good and why.
 //!
 //! - Each pod carries [`FINALIZER`] until the server has been told it ended.
 //!   So Kubernetes keeps even a pod deleted while no server was watching,
@@ -128,22 +128,21 @@ pub struct Operator {
 }
 
 impl Operator {
-    pub fn new(client: Client, settings: Settings) -> Self {
-        Self {
+    /// The launcher, and what has to run beside it for as long as it is
+    /// used: following every runner's pod, to tell `ended` of each that is
+    /// gone for good. That starts by looking at every pod there is, so
+    /// nothing that ended while no server was watching is missed.
+    pub fn new<E: Ended>(
+        client: Client,
+        settings: Settings,
+        ended: E,
+    ) -> (Self, impl Future<Output = ()> + Send + 'static) {
+        let operator = Self {
             pods: Api::namespaced(client, &settings.namespace),
             settings: Arc::new(settings),
-        }
-    }
-
-    /// An operator for the cluster the server runs in, once Kubernetes has
-    /// agreed that it may make runners' pods as they are.
-    pub async fn connect(settings: Settings) -> Result<Self> {
-        let client = Client::try_default()
-            .await
-            .context("could not reach Kubernetes")?;
-        let operator = Self::new(client, settings);
-        operator.check().await?;
-        Ok(operator)
+        };
+        let watching = operator.clone().watch(Arc::new(ended));
+        (operator, watching)
     }
 
     /// Ask Kubernetes, without making it, whether a runner's pod would be
@@ -168,17 +167,14 @@ impl Operator {
         })
     }
 
-    /// Follow every runner's pod, and tell `ended` of each that is gone for
-    /// good. It runs until the task is dropped. The first thing it does is
-    /// look at every pod there is, so nothing that ended while no server was
-    /// watching is missed.
-    pub async fn watch<E: Ended>(&self, ended: Arc<E>) {
+    async fn watch<E: Ended>(self, ended: Arc<E>) {
         let pods = watcher::Config::default().labels(&format!("{LABEL}={NAME}"));
+        let api = self.pods.clone();
         let context = Arc::new(Context {
-            operator: self.clone(),
+            operator: self,
             ended,
         });
-        Controller::new(self.pods.clone(), pods)
+        Controller::new(api, pods)
             .run(reconcile, retry, context)
             .for_each(|done| async move {
                 // `retry` tells of failures to act on a pod, and a pod gone

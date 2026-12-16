@@ -58,12 +58,12 @@ async fn on_a_cluster() {
     let admin = client(&path, false).await;
     let settings = settings(&admin).await;
     let as_server = client(&path, true).await;
-    let operator = Operator::new(as_server.clone(), settings.clone());
+    let told = Told::default();
+    let (operator, _) = Operator::new(as_server.clone(), settings.clone(), told.clone());
     operator
         .check()
         .await
         .expect("Kubernetes takes a runner's pod");
-    let told = Arc::new(Told::default());
     let cluster = Cluster {
         admin,
         as_server,
@@ -91,8 +91,9 @@ async fn on_a_cluster() {
         .await;
 }
 
-#[derive(Default)]
-struct Told(Mutex<HashMap<Runner, Vec<String>>>);
+/// What the server was told, by runner.
+#[derive(Clone, Default)]
+struct Told(Arc<Mutex<HashMap<Runner, Vec<String>>>>);
 
 impl Ended for Told {
     async fn ended(&self, runner: &Runner, why: &str) -> api::Result<()> {
@@ -108,13 +109,15 @@ struct Cluster {
     as_server: Client,
     settings: Settings,
     operator: Operator,
-    told: Arc<Told>,
+    told: Told,
 }
 
 impl Cluster {
+    /// Watch runners' pods, as the server would.
     fn watch(&self) -> JoinHandle<()> {
-        let (operator, told) = (self.operator.clone(), self.told.clone());
-        tokio::spawn(async move { operator.watch(told).await })
+        let settings = self.settings.clone();
+        let (_, watching) = Operator::new(self.as_server.clone(), settings, self.told.clone());
+        tokio::spawn(watching)
     }
 
     fn pods(&self) -> Api<Pod> {
@@ -125,7 +128,7 @@ impl Cluster {
     fn starting(&self, change: impl FnOnce(&mut Settings)) -> Operator {
         let mut settings = self.settings.clone();
         change(&mut settings);
-        Operator::new(self.as_server.clone(), settings)
+        Operator::new(self.as_server.clone(), settings, self.told.clone()).0
     }
 
     async fn start(&self, attempt: i64) -> Runner {
