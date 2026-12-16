@@ -50,6 +50,11 @@ const LOG: &str = "background.log";
 pub const LINGER: Duration = Duration::from_secs(60);
 /// How long an app waits for the background process it started.
 const STARTING: Duration = Duration::from_secs(20);
+/// How long it waits before starting another, in case that one ended.
+const START_AGAIN: Duration = Duration::from_secs(2);
+/// How long a background process waits for the one before to let go of the
+/// data, as it does when it ends.
+const TAKING_OVER: Duration = Duration::from_secs(10);
 /// How long an app waits for an answer, which may take deleting a big copy.
 const PATIENCE: Duration = Duration::from_secs(300);
 /// How long a watch that was cut off waits before it follows again.
@@ -179,7 +184,15 @@ pub async fn serve(
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
 ) -> Result<()> {
-    let service = Service::open(home, http).await?;
+    let since = Instant::now();
+    let service = loop {
+        match Service::open(home, http.clone()).await {
+            Err(_) if since.elapsed() < TAKING_OVER && held(home) => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            opened => break opened?,
+        }
+    };
     let socket = home.join(SOCKET);
     // Left by one that was killed, as the lock says no other is here.
     match std::fs::remove_file(&socket) {
@@ -229,6 +242,15 @@ pub async fn serve(
     connections.shutdown().await;
     service.shutdown().await;
     Ok(())
+}
+
+/// Whether another process has the data in `home` open.
+fn held(home: &Path) -> bool {
+    let lock = std::fs::File::open(home.join("lock"));
+    matches!(
+        lock.map(|lock| lock.try_lock()),
+        Ok(Err(std::fs::TryLockError::WouldBlock))
+    )
 }
 
 /// When the build of this program was made, in nanoseconds since 1970.
@@ -656,26 +678,26 @@ impl Link {
             return Ok(stream);
         }
         let _one = self.starting.lock().await;
-        let mut started = None;
+        let since = Instant::now();
+        let mut started: Option<Instant> = None;
         loop {
             if let Ok(stream) = UnixStream::connect(&self.socket).await {
                 // A new one, which has to be told what the last one was.
                 self.greet().await?;
                 return Ok(stream);
             }
-            match started {
-                None => {
-                    (self.start)().context("could not start Grateful's background process")?;
-                    started = Some(Instant::now());
-                }
-                Some(at) if at.elapsed() > STARTING => {
-                    bail!(
-                        "Grateful's background process did not start. {}",
-                        self.last_words()
-                    );
-                }
-                Some(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            if since.elapsed() > STARTING {
+                bail!(
+                    "Grateful's background process did not start. {}",
+                    self.last_words()
+                );
             }
+            // Again if the last one ended without starting.
+            if started.is_none_or(|at| at.elapsed() > START_AGAIN) {
+                (self.start)().context("could not start Grateful's background process")?;
+                started = Some(Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 

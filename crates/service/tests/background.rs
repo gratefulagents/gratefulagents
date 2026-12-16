@@ -92,18 +92,7 @@ impl Fixture {
         let (started, linger) = (self.started.clone(), self.linger);
         let start = move || {
             let (home, http) = (home.clone(), DynHttpClient::new(http.clone()));
-            let serving = async move {
-                // Until the last one has let go of the data, as its process
-                // would have by ending.
-                loop {
-                    match service::serve(&home, http.clone(), linger, |_, _| None).await {
-                        Err(error) if format!("{error:#}").contains("already running") => {
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        served => return served,
-                    }
-                }
-            };
+            let serving = async move { service::serve(&home, http, linger, |_, _| None).await };
             started.lock().unwrap().push(tokio::spawn(serving));
             Ok(())
         };
