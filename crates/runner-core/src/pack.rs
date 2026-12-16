@@ -58,6 +58,45 @@ impl std::fmt::Debug for Pack {
 /// Git, started in the repository, the way its side does.
 pub type Git<'a> = &'a (dyn Fn() -> Command + Send + Sync);
 
+/// Whether `name` is a whole object id, as Git writes them, and nothing Git
+/// would read another way.
+pub fn object_id(name: &str) -> bool {
+    matches!(name.len(), 40 | 64) && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl Pack {
+    /// The pack, if all it names are whole object ids.
+    pub fn checked(&self) -> Result<&Self, String> {
+        let names = [&self.head, &self.files, &self.start, &self.base];
+        match names.iter().all(|name| object_id(name)) {
+            true => Ok(self),
+            false => Err("The packed files name a commit wrongly.".to_owned()),
+        }
+    }
+}
+
+/// Git that takes each path it is given as it is, with no pattern in it.
+fn literal(git: Git<'_>) -> Command {
+    let mut git = git();
+    git.env("GIT_LITERAL_PATHSPECS", "1");
+    git
+}
+
+/// A folder of its own for each pack made, gone when this is.
+fn scratch() -> Result<Gone, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static MADE: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let made = MADE.fetch_add(1, Ordering::Relaxed);
+    let name = format!("grateful-pack-{}-{made}-{nanos}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
+    // Never one that is there already, which may be another's.
+    std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
+    Ok(Gone(folder))
+}
+
 /// Whether the file at `path` may hold secrets, going by its name, as Claude
 /// Code's move to the cloud leaves them out too.
 pub fn secret_like(path: &str) -> bool {
@@ -108,18 +147,13 @@ pub async fn pack(
     branch: &str,
     start: &str,
 ) -> Result<Pack, String> {
+    let git: &(dyn Fn() -> Command + Send + Sync) = &|| literal(git);
     let head = text(git().args(["rev-parse", "--verify", "HEAD^{commit}"])).await?;
     let base = text(git().args(["rev-parse", "--verify", &format!("{base}^{{commit}}")])).await?;
+    unpushed_secrets(git, &base).await?;
     // An index of our own, so the user's stays as it is.
-    let scratch = std::env::temp_dir().join(format!(
-        "grateful-pack-{}-{}",
-        std::process::id(),
-        &head[..12.min(head.len())]
-    ));
-    let _ = std::fs::remove_dir_all(&scratch);
-    std::fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
-    let _gone = Gone(scratch.clone());
-    let index = scratch.join("index");
+    let scratch = scratch()?;
+    let index = scratch.0.join("index");
     let scratched = || {
         let mut git = git();
         git.env("GIT_INDEX_FILE", &index);
@@ -200,9 +234,42 @@ pub async fn pack(
     })
 }
 
+/// Refuse to move commits after `base` that add or change a file that may
+/// hold secrets, which would leave with them: the user is to say so first.
+async fn unpushed_secrets(git: Git<'_>, base: &str) -> Result<(), String> {
+    let commits = text(git().args(["rev-list", &format!("{base}..HEAD")])).await?;
+    for commit in commits.lines().filter(|commit| !commit.is_empty()) {
+        let paths = text(git().args([
+            "diff-tree",
+            "-r",
+            "-m",
+            "--no-commit-id",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=AM",
+            "-z",
+            commit,
+        ]))
+        .await?;
+        if let Some(path) = paths.split('\0').find(|path| secret_like(path)) {
+            let subject = text(git().args(["log", "-1", "--format=%s", commit])).await?;
+            return Err(format!(
+                "{} may hold secrets, and the commit {} “{}”, which is not on GitHub, has it. \
+                 Take it out of that commit, or push the commit yourself if it is meant to be \
+                 there, then move the run again.",
+                visible(path),
+                &commit[..8.min(commit.len())],
+                visible(&subject),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Take the objects of `pack` into the repository `git` works in, which has
 /// its base. Nothing is checked out.
 pub async fn take_in(git: Git<'_>, pack: &Pack) -> Result<(), String> {
+    pack.checked()?;
     let bytes = STANDARD
         .decode(&pack.objects)
         .map_err(|_| "The packed files are not whole.".to_owned())?;
@@ -215,8 +282,12 @@ pub async fn take_in(git: Git<'_>, pack: &Pack) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether the repository `git` works in has the commit `name`.
+/// Whether the repository `git` works in has the commit `name`, a whole
+/// object id.
 pub async fn has(git: Git<'_>, name: &str) -> bool {
+    if !object_id(name) {
+        return false;
+    }
     text(git().args(["cat-file", "-e", &format!("{name}^{{commit}}")]))
         .await
         .is_ok()
@@ -377,5 +448,121 @@ mod tests {
         assert_eq!(run(&theirs, &["log", "-1", "--format=%s"]).await, "second");
         let status = run(&theirs, &["status", "--porcelain"]).await;
         assert_eq!(status, "M a.txt\n?? new.txt", "{status}");
+    }
+
+    /// A repository at `dir` with one commit, and its id.
+    async fn committed(dir: &Path) -> String {
+        std::fs::create_dir_all(dir).unwrap();
+        let git = git_in(dir);
+        run(&git, &["init", "-q", "-b", "main"]).await;
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        run(&git, &["add", "."]).await;
+        run(&git, &["commit", "-qm", "first"]).await;
+        run(&git, &["rev-parse", "HEAD"]).await
+    }
+
+    /// What `pack` has of the file `name`.
+    async fn has_file(git: &(dyn Fn() -> Command + Send + Sync), pack: &Pack, name: &str) -> bool {
+        let tree = format!("{}^{{tree}}", pack.files);
+        run(git, &["ls-tree", "-r", "--name-only", &tree])
+            .await
+            .lines()
+            .any(|line| line == name)
+    }
+
+    #[tokio::test]
+    async fn packs_made_at_once_keep_to_their_own_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+        let base = committed(&one).await;
+        run(
+            &git_in(dir.path()),
+            &["clone", "-q", one.to_str().unwrap(), two.to_str().unwrap()],
+        )
+        .await;
+        // Where packs of this commit were made before, which is another's.
+        let old = std::env::temp_dir().join(format!(
+            "grateful-pack-{}-{}",
+            std::process::id(),
+            &base[..12]
+        ));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("theirs"), "").unwrap();
+        std::fs::write(one.join("only-one.txt"), "1\n").unwrap();
+        std::fs::write(two.join("only-two.txt"), "2\n").unwrap();
+        let (git_one, git_two) = (git_in(&one), git_in(&two));
+        let (first, second) = tokio::join!(
+            pack(&git_one, &one, &base, "main", &base),
+            pack(&git_two, &two, &base, "main", &base),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert!(has_file(&git_one, &first, "only-one.txt").await);
+        assert!(!has_file(&git_one, &first, "only-two.txt").await);
+        assert!(has_file(&git_two, &second, "only-two.txt").await);
+        assert!(!has_file(&git_two, &second, "only-one.txt").await);
+        assert!(old.join("theirs").exists(), "another's folder was removed");
+        let _ = std::fs::remove_dir_all(&old);
+    }
+
+    #[tokio::test]
+    async fn a_file_is_known_by_its_name_whatever_it_looks_like() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let base = committed(&here).await;
+        // Git would read these names as patterns and magic.
+        for name in [":key.pem", "id_rsa[1]", "*.tfvars"] {
+            std::fs::write(here.join(name), "secret-6c1d\n").unwrap();
+        }
+        let mine = git_in(&here);
+        let pack = pack(&mine, &here, &base, "main", &base).await.unwrap();
+        for name in [":key.pem", "id_rsa[1]", "*.tfvars"] {
+            assert!(!has_file(&mine, &pack, name).await, "{name} moved");
+        }
+        assert_eq!(pack.left.len(), 3, "{:?}", pack.left);
+    }
+
+    #[tokio::test]
+    async fn a_commit_not_pushed_with_a_secret_in_it_does_not_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let here = dir.path().join("here");
+        let base = committed(&here).await;
+        let mine = git_in(&here);
+        std::fs::write(here.join(".env"), "KEY=secret-6c1d\n").unwrap();
+        run(&mine, &["add", "-f", ".env"]).await;
+        run(&mine, &["commit", "-qm", "keys"]).await;
+        // Taken out again later, it is still in that commit.
+        run(&mine, &["rm", "-q", "--cached", ".env"]).await;
+        run(&mine, &["commit", "-qm", "no keys"]).await;
+        let refused = pack(&mine, &here, &base, "main", &base).await.unwrap_err();
+        assert!(
+            refused.contains(".env") && refused.contains("“keys”"),
+            "{refused}"
+        );
+        assert!(refused.contains("push the commit yourself"), "{refused}");
+    }
+
+    #[tokio::test]
+    async fn a_pack_that_names_no_commit_never_reaches_git() {
+        let never = || -> Command { panic!("Git was started") };
+        let whole = "a".repeat(40);
+        for wrong in [
+            "HEAD",
+            "--upload-pack=touch /tmp/x",
+            &"A".repeat(40),
+            &"a".repeat(39),
+        ] {
+            let pack = Pack {
+                head: wrong.to_owned(),
+                files: whole.clone(),
+                start: whole.clone(),
+                base: whole.clone(),
+                branch: "main".into(),
+                objects: String::new(),
+                left: Vec::new(),
+            };
+            assert!(take_in(&never, &pack).await.is_err(), "{wrong}");
+            assert!(!has(&never, wrong).await, "{wrong}");
+        }
+        assert!(object_id(&"0".repeat(64)));
     }
 }

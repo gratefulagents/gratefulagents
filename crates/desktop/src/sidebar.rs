@@ -97,6 +97,7 @@ pub fn status_words(status: Status) -> Option<&'static str> {
         Status::Interrupted => Some("stopped unexpectedly"),
         Status::Limit => Some("stopped after too many steps"),
         Status::Stopped => Some("stopped"),
+        Status::Moved => Some("moved"),
         Status::Done => None,
     }
 }
@@ -115,6 +116,9 @@ pub fn status_mark(run: &Listed, cx: &gpui_kit::App) -> Option<AnyElement> {
             .xsmall()
             .text_color(theme.warning)
             .into_any_element(),
+        // In place of when it was last at work, quietly, as it goes on
+        // elsewhere.
+        Status::Moved => return Some(theme::note(cx).child("moved").into_any_element()),
         Status::Done | Status::Stopped => return None,
     };
     let mut words = status_words(run.status).unwrap_or_default().to_owned();

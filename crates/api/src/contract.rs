@@ -1479,6 +1479,13 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
     let run = app.move_in(&moved).await.unwrap();
     assert_eq!(run.status, Status::Done);
     assert_eq!(app.move_in(&moved).await.unwrap().id, run.id);
+    // Asked again before it started, as the reply was lost, it takes the
+    // files as they are now.
+    let now = MoveIn {
+        pack: pack("4"),
+        ..moved.clone()
+    };
+    assert_eq!(app.move_in(&now).await.unwrap().id, run.id);
     let runs = app.runs().await.unwrap();
     assert_eq!(runs.iter().filter(|it| it.title == "Make it").count(), 1);
     let not_moved = MoveIn {
@@ -1487,6 +1494,35 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
         ..moved.clone()
     };
     assert_eq!(code(app.move_in(&not_moved).await), Code::BadRequest);
+    let wrong = MoveIn {
+        pack: Pack {
+            head: "HEAD".into(),
+            ..pack("2")
+        },
+        from: "mac-run:9".into(),
+        ..moved.clone()
+    };
+    assert_eq!(code(app.move_in(&wrong).await), Code::BadRequest);
+    let mut asking = events[..1].to_vec();
+    asking.extend([asked("c1"), events[2].clone()]);
+    let asking = MoveIn {
+        events: asking,
+        from: "mac-run:8".into(),
+        ..moved.clone()
+    };
+    let refused = app.move_in(&asking).await.unwrap_err();
+    assert!(
+        refused.message.contains("Answer its question first"),
+        "{refused:?}"
+    );
+    // The app may forget one that never started, and only that.
+    let other = MoveIn {
+        from: "mac-run-b:3".into(),
+        ..moved.clone()
+    };
+    let other = app.move_in(&other).await.unwrap();
+    app.unmove(&other.id).await.unwrap();
+    assert_eq!(code(app.run(&other.id).await), Code::NotFound);
 
     // Its runner starts with the user's next message, and gets the files.
     app.send_message(&run.id, "Go on").await.unwrap();
@@ -1496,7 +1532,15 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
     let loaded = pod.load().await.unwrap();
     assert!(loaded.moved);
     assert_eq!(loaded.events, events);
-    assert_eq!(pod.pack().await.unwrap(), Some(pack("2")));
+    assert_eq!(pod.pack().await.unwrap(), Some(pack("4")));
+    // Once it started, it stays as it is.
+    let later = MoveIn {
+        pack: pack("5"),
+        ..moved.clone()
+    };
+    assert_eq!(app.move_in(&later).await.unwrap().id, run.id);
+    assert_eq!(pod.pack().await.unwrap(), Some(pack("4")));
+    assert_eq!(code(app.unmove(&run.id).await), Code::Conflict);
     save(&pod, 3, Change::TakeInputs).await.unwrap();
     let done = Change::Finish {
         outcome: Outcome::Done,
@@ -1543,6 +1587,7 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
     };
     app.moved_out(&run.id, &right).await.unwrap();
     app.moved_out(&run.id, &right).await.unwrap();
+    assert_eq!(app.run(&run.id).await.unwrap().status, Status::Moved);
     let more = app.send_message(&run.id, "more").await.unwrap_err();
     assert_eq!(more.code, Code::Conflict, "{more:?}");
     assert!(more.message.contains("moved to your Mac"), "{more:?}");
@@ -1551,6 +1596,31 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
     // Its runner is let go.
     let told = timeout(Duration::from_secs(10), pod.next()).await.unwrap();
     assert!(!matches!(told, Ok(true)), "{told:?}");
+
+    // One that waits for an answer moves in neither direction.
+    let (waiting, first) = start(subject, "Ask me").await;
+    let pod = runner(subject, &first);
+    save(&pod, 0, Change::TakeInputs).await.unwrap();
+    let question = Change::Wait {
+        question: Some(self::asked("c1")),
+    };
+    save(&pod, 1, question).await.unwrap();
+    assert_eq!(status(subject, &waiting).await, Status::Asking);
+    let refused = app.move_out(&waiting.id).await.unwrap_err();
+    assert!(
+        refused.message.contains("Answer its question first"),
+        "{refused:?}"
+    );
+    let out = MovedOut {
+        seq: 2,
+        left: Vec::new(),
+    };
+    let refused = app.moved_out(&waiting.id, &out).await.unwrap_err();
+    assert!(
+        refused.message.contains("Answer its question first"),
+        "{refused:?}"
+    );
+    assert_eq!(status(subject, &waiting).await, Status::Asking);
 }
 
 pub async fn a_repositorys_environment_goes_to_its_runs_alone(subject: &impl Subject) {

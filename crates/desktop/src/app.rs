@@ -1171,9 +1171,30 @@ impl App {
             })
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let run = self.shown_run(cx);
+        // One that moved away goes on where it went, and takes nothing here.
+        if let Some(run) = run.filter(|run| run.status == Status::Moved) {
+            let went = match run.id.place {
+                Place::Here => {
+                    "This run moved to the cloud, and goes on there: find it in the \
+                    list with the cloud beside it."
+                }
+                Place::Cloud => {
+                    "This run moved to this Mac, and goes on there: find it in the \
+                    list with its folder."
+                }
+            };
+            return theme::notice(
+                theme::icon(IconName::Info, cx),
+                theme.muted_foreground,
+                went,
+                cx,
+            )
+            .py_2()
+            .into_any_element();
+        }
         let app = cx.entity().downgrade();
         let home = self.shown.is_none();
         let working = run.is_some_and(at_work);
@@ -1298,6 +1319,7 @@ impl App {
                         false => ALLOWS,
                     }),
             )
+            .into_any_element()
     }
 
     /// What a run at work is doing, and for how long it has been.

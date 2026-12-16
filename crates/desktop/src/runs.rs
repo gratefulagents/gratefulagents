@@ -433,8 +433,9 @@ impl Runs {
         };
         let there = client.move_in(&moved).await?;
         if let Err(error) = self.service.left(&run.id, &leaving).await {
-            // It goes on here: the one there never started.
-            let _ = client.delete_run(&there.id).await;
+            // It goes on here. The server forgets the one there only if it
+            // never started.
+            let _ = client.unmove(&there.id).await;
             return Err(error);
         }
         Ok(RunId {
@@ -462,7 +463,7 @@ impl Runs {
         })?;
         let out = client.move_out(&run.id).await?;
         let mut images = Vec::new();
-        for id in image_ids(&out.events) {
+        for id in runner_core::event::image_ids(&out.events) {
             if let Some(picture) = client.image(&run.id, &id).await? {
                 images.push(picture);
             }
@@ -562,6 +563,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
             api::Status::Limit => Status::Limit,
             api::Status::Failed => Status::Failed,
             api::Status::Interrupted => Status::Interrupted,
+            api::Status::Moved => Status::Moved,
         },
         problem: run.problem.clone(),
         commands: run.commands.clone(),
@@ -604,19 +606,6 @@ fn follow(client: Client, run: String) -> mpsc::Receiver<Update> {
         }
     });
     receiver
-}
-
-/// The images `events` show.
-fn image_ids(events: &[Event]) -> std::collections::BTreeSet<String> {
-    let mut ids = std::collections::BTreeSet::new();
-    for event in events {
-        let images = match event {
-            Event::User { images, .. } | Event::ToolResult { images, .. } => images,
-            _ => continue,
-        };
-        ids.extend(images.iter().map(|image| image.id.clone()));
-    }
-    ids
 }
 
 #[cfg(test)]

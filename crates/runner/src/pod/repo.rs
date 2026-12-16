@@ -48,13 +48,14 @@ pub fn path(work: &Path) -> PathBuf {
     work.join("repo")
 }
 
-/// The clone in `work`, made now if there is none yet, when the run has
-/// `events` saved. A failure says what the user can do about it.
 /// Whether `work` holds a clone made for the run.
 pub fn prepared(work: &Path) -> bool {
     work.join("cloned-after").is_file() && path(work).is_dir()
 }
 
+/// The clone in `work`, made now if there is none yet, when the run has
+/// `events` saved, with the files of `pack` if the run moved here with them.
+/// A failure says what the user can do about it.
 pub async fn prepare(
     run: &Run,
     events: usize,
@@ -229,6 +230,7 @@ async fn unpack(
     clone: &Path,
     pack: &Pack,
 ) -> Result<(), String> {
+    pack.checked()?;
     let pinned = match source.pinned().await {
         Ok(pinned) => pinned,
         Err(Failure::Passing(why) | Failure::Lasting(why)) => return Err(why),

@@ -15,12 +15,12 @@ use tokio::time::Instant;
 
 use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
-    AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment, EnvironmentStatus,
-    Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded,
-    LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment, PushLogin, PushSetup,
-    PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, Server, Setup, SetupChange,
-    SetupStatus, Status, Update, allowed, catch_up, gone_from, moved_away, no_server, not_allowed,
-    reachable, repository, title,
+    ANSWER_FIRST, AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment,
+    EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem,
+    LiveText, Loaded, LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment,
+    PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, Server,
+    Setup, SetupChange, SetupStatus, Status, Update, allowed, catch_up, gone_from, moved_away,
+    no_server, not_allowed, reachable, repository, title,
 };
 
 pub(crate) struct Memory {
@@ -565,12 +565,18 @@ impl Server for Memory {
 
     async fn move_in(&self, moved: MoveIn) -> Result<Run> {
         let mut state = self.shared.lock();
-        if let Some(run) = state
-            .moved
-            .get(&moved.from)
-            .and_then(|id| state.runs.get(id))
-        {
-            return Ok(run.run());
+        if let Some(id) = state.moved.get(&moved.from).cloned() {
+            let entry = state.entry(&id)?;
+            // Asked again before it started, it starts with the files as now.
+            if entry.attempt == 0 {
+                if let (Some(last), Some(now)) = (entry.events.last_mut(), moved.events.last()) {
+                    *last = now.clone();
+                }
+                let run = entry.run();
+                state.packs.insert(id, moved.pack);
+                return Ok(run);
+            }
+            return Ok(entry.run());
         }
         let id = uuid::Uuid::now_v7().to_string();
         let run = Run {
@@ -622,6 +628,9 @@ impl Server for Memory {
             if entry.events.len() == moved.seq + 1 && entry.events.last() == Some(&ended) {
                 return Ok(((), None));
             }
+            if entry.run.status == Status::Asking {
+                return Err(Error::new(Code::Conflict, ANSWER_FIRST));
+            }
             if entry.events.len() != moved.seq
                 || entry.run.status == Status::Running
                 || !entry.inputs.is_empty()
@@ -633,9 +642,28 @@ impl Server for Memory {
             }
             entry.events.push(ended);
             entry.waits = Waits::Over;
+            entry.run.status = Status::Moved;
             entry.touch();
             Ok(((), None))
         })
+    }
+
+    async fn unmove(&self, run: &str) -> Result<()> {
+        let mut state = self.shared.lock();
+        let moved_in = state.moved.values().any(|id| id == run);
+        let never = state.entry(run)?.attempt == 0;
+        if !moved_in || !never {
+            return Err(Error::new(
+                Code::Conflict,
+                "The run went on in the cloud already, so it stays there.",
+            ));
+        }
+        state.runs.remove(run);
+        state.packs.remove(run);
+        state.moved.retain(|_, id| id != run);
+        drop(state);
+        self.shared.changes.send_replace(());
+        Ok(())
     }
 
     async fn pack(&self, runner: &Runner) -> Result<Option<Pack>> {

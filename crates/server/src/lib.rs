@@ -478,6 +478,10 @@ impl api::Server for PgServer {
         runs::moved_out(self, run_id(run)?, moved).await
     }
 
+    async fn unmove(&self, run: &str) -> Result<()> {
+        runs::unmove(self, run_id(run)?).await
+    }
+
     async fn pack(&self, runner: &Runner) -> Result<Option<Pack>> {
         runs::pack(&self.0.pool, runner).await
     }

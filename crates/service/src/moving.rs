@@ -21,6 +21,8 @@ use crate::worktree::{UNUSED, Worktree, bring_ignored};
 use crate::{Run, Service, Status};
 
 const AT_WORK: &str = "The run is at work. Wait until it is done, or stop it first.";
+/// As the server says it too: the question would be lost on the way.
+const ANSWER_FIRST: &str = "Answer its question first, then move it.";
 /// How long Git has to fetch what a run that arrives was made from.
 const FETCH_TIME: Duration = Duration::from_secs(120);
 
@@ -83,28 +85,12 @@ pub fn https_of(url: &str) -> Option<String> {
         .then(|| format!("https://{}/{path}", host.to_ascii_lowercase()))
 }
 
-/// The images `events` show.
-fn image_ids(events: &[Event]) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
-    for event in events {
-        let images = match event {
-            Event::User { images, .. } | Event::ToolResult { images, .. } => images,
-            Event::Subagent { event, .. } => match &**event {
-                Event::User { images, .. } | Event::ToolResult { images, .. } => images,
-                _ => continue,
-            },
-            _ => continue,
-        };
-        ids.extend(images.iter().map(|image| image.id.clone()));
-    }
-    ids
-}
-
 impl Service {
     /// Pack `run` to go on in the cloud. Nothing here changes.
     pub async fn leaving(&self, run: &str) -> Result<Leaving> {
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         ensure!(found.status != Status::Running, AT_WORK);
+        ensure!(found.status != Status::Asking, ANSWER_FIRST);
         let events = self.all_events(run).await?;
         ensure!(
             !api_moved(&events),
@@ -152,7 +138,7 @@ impl Service {
         let packed = pack::pack(&|| git(&dir), &dir, &base, &branch, &start).await;
         let packed = packed.map_err(anyhow::Error::msg)?;
         let mut images = Vec::new();
-        for id in image_ids(&events) {
+        for id in runner_core::event::image_ids(&events) {
             if let Some(picture) = self.0.db.image(run, &id).await? {
                 images.push(picture);
             }
@@ -192,7 +178,7 @@ impl Service {
             "The run went on here while it moved. Delete the one in the cloud, or move this one \
              again."
         );
-        let marked = self.0.db.mark(run, moved, Status::Done).await?;
+        let marked = self.0.db.mark(run, moved, Status::Moved).await?;
         ensure!(marked, AT_WORK);
         self.0.changed(run);
         self.cancel_run(run).await
@@ -235,8 +221,8 @@ impl Service {
             ),
             "a run that arrives ends with its move"
         );
+        let pack = arriving.pack.checked().map_err(anyhow::Error::msg)?;
         let repo = Repo::of(folder).await?;
-        let pack = &arriving.pack;
         let in_repo = || git(&repo.root);
         if !pack::has(&in_repo, &pack.base).await {
             fetch(&repo.root).await;

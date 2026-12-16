@@ -54,10 +54,12 @@ pub enum Status {
     Failed,
     /// The app closed or crashed while it was running.
     Interrupted,
+    /// It moved to the cloud, and goes on there.
+    Moved,
 }
 
 impl Status {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Running,
         Self::Asking,
         Self::Done,
@@ -65,6 +67,7 @@ impl Status {
         Self::Limit,
         Self::Failed,
         Self::Interrupted,
+        Self::Moved,
     ];
 
     fn as_str(self) -> &'static str {
@@ -76,6 +79,7 @@ impl Status {
             Self::Limit => "limit",
             Self::Failed => "failed",
             Self::Interrupted => "interrupted",
+            Self::Moved => "moved",
         }
     }
 }

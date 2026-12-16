@@ -97,7 +97,10 @@ pub use environments::{
     Environment, EnvironmentStatus, ForgetEnvironment, PushEnvironment, repository,
 };
 pub use error::{Code, Error};
-pub use moving::{MoveIn, MoveOut, MovedOut, Packed, WAKE_TIME, gone_from, moved_away};
+pub use moving::{
+    ANSWER_FIRST, MoveIn, MoveOut, MovedOut, Packed, WAKE_TIME, gone_from, moved_away,
+    waits_for_answer,
+};
 pub use runner_core::chatgpt::Limits;
 pub use runner_core::pack::Pack;
 pub use runner_core::picture::Message;
@@ -153,6 +156,8 @@ pub enum Status {
     Failed,
     /// Its runner went away while it was running.
     Interrupted,
+    /// It moved to the user's Mac, and goes on there.
+    Moved,
 }
 
 impl From<&Outcome> for Status {

@@ -21,12 +21,12 @@ use tokio::sync::mpsc;
 
 use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
-    AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error, ForgetEnvironment,
-    ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits, LiveText, Loaded,
-    LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut, NewRun, NextWork, Pack, Packed,
-    PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
-    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Status, Stop, Update, WAKE_TIME,
-    checked, gone_from, moved_away, routes, setup,
+    ANSWER_FIRST, AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error,
+    ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
+    LiveText, Loaded, LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut, NewRun,
+    NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay,
+    Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Status,
+    Stop, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -112,6 +112,9 @@ pub trait Server: Send + Sync + 'static {
     fn moved_out(&self, run: &str, moved: MovedOut) -> impl Future<Output = Result<()>> + Send;
     /// The files the runner's run moved here with, if it did.
     fn pack(&self, runner: &Runner) -> impl Future<Output = Result<Option<Pack>>> + Send;
+    /// Forget the run, which moved here, if it never started; otherwise
+    /// [`Code::Conflict`].
+    fn unmove(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// Newest activity first.
     fn runs(&self) -> impl Future<Output = Result<Vec<Run>>> + Send;
     fn run(&self, run: &str) -> impl Future<Output = Result<Run>> + Send;
@@ -324,6 +327,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::MOVE_OUT, post(move_out::<S>))
         .route(routes::MOVED_OUT, post(moved_out::<S>))
         .route(routes::RUNNER_PACK, get(runner_pack::<S>))
+        .route(routes::UNMOVE, post(unmove::<S>))
         .fallback(|| async { Error::new(Code::NotFound, NO_ROUTE) })
         .method_not_allowed_fallback(|| async { Error::new(Code::BadRequest, NO_METHOD) })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -641,8 +645,10 @@ async fn move_out<S: Server>(
         )
     };
     let found = server.run(&run).await?;
-    if matches!(found.status, Status::Running) {
-        return Err(at_work());
+    match found.status {
+        Status::Running => return Err(at_work()),
+        Status::Asking => return Err(Error::new(Code::Conflict, ANSWER_FIRST)),
+        _ => {}
     }
     let events = server.events(&run).await?;
     if moved_away(&events, Place::Cloud) {
@@ -686,6 +692,15 @@ async fn moved_out<S: Server>(
     Json(moved): Json<MovedOut>,
 ) -> Result<Response> {
     server.moved_out(&run, moved).await?;
+    Ok(ok(&Empty {}))
+}
+
+async fn unmove<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+) -> Result<Response> {
+    server.unmove(&run).await?;
     Ok(ok(&Empty {}))
 }
 

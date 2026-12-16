@@ -1772,3 +1772,17 @@ async fn a_model_that_may_not_search_works_without() {
     assert_eq!(searches, [true, false, false]);
     assert_eq!(status(service, &again).await, Status::Done);
 }
+
+/// A run that waits for an answer does not move: its question would be lost.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_run_that_waits_for_an_answer_does_not_move() {
+    let fixture = Fixture::new([asks("c1"), undecided()]).await;
+    let run = fixture.start("go").await;
+    asked(&fixture.service, &run, "c1").await;
+    let refused = fixture.service.leaving(&run.id).await.unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("Answer its question first"),
+        "{refused:#}"
+    );
+}

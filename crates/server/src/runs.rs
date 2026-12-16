@@ -47,7 +47,7 @@ impl State {
     }
 }
 
-const STATUSES: [(Status, &str); 7] = [
+const STATUSES: [(Status, &str); 8] = [
     (Status::Running, "running"),
     (Status::Asking, "asking"),
     (Status::Done, "done"),
@@ -55,6 +55,7 @@ const STATUSES: [(Status, &str); 7] = [
     (Status::Limit, "limit"),
     (Status::Failed, "failed"),
     (Status::Interrupted, "interrupted"),
+    (Status::Moved, "moved"),
 ];
 
 fn status_name(status: Status) -> &'static str {
@@ -839,10 +840,27 @@ pub(crate) async fn move_in(server: &PgServer, moved: MoveIn) -> Result<Run> {
         .await
         .map_err(db)?;
     if let Some(id) = found {
+        again(server, id, &moved).await?;
         return existing(id).await;
     }
     let id = Uuid::now_v7();
     let mut tx = begin(&server.0.pool).await?;
+    let Some(state) = insert_moved(&mut tx, id, &moved).await? else {
+        drop(tx);
+        let found: Uuid = sqlx::query_scalar("SELECT id FROM runs WHERE moved_from = $1")
+            .bind(&moved.from)
+            .fetch_one(&server.0.pool)
+            .await
+            .map_err(db)?;
+        return existing(found).await;
+    };
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await?;
+    Ok(state.run)
+}
+
+/// The run `moved` makes as `id`, unless the same move made one already.
+async fn insert_moved(tx: &mut Tx, id: Uuid, moved: &MoveIn) -> Result<Option<State>> {
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
          updated_at, disk, effort, moved_from) \
@@ -856,30 +874,58 @@ pub(crate) async fn move_in(server: &PgServer, moved: MoveIn) -> Result<Run> {
     .bind(&moved.model)
     .bind(moved.effort.as_deref().map(plain))
     .bind(&moved.from)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
     let Some(made) = made else {
-        drop(tx);
-        let found: Uuid = sqlx::query_scalar("SELECT id FROM runs WHERE moved_from = $1")
-            .bind(&moved.from)
-            .fetch_one(&server.0.pool)
-            .await
-            .map_err(db)?;
-        return existing(found).await;
+        return Ok(None);
     };
     let state = read_state(&made)?;
-    insert_images(&mut tx, id, &moved.images).await?;
-    insert_events(&mut tx, id, 0, &moved.events).await?;
+    insert_images(tx, id, &moved.images).await?;
+    insert_events(tx, id, 0, &moved.events).await?;
     sqlx::query("INSERT INTO packs (run_id, pack) VALUES ($1, $2)")
         .bind(id)
         .bind(serde_json::to_string(&moved.pack).map_err(Error::internal)?)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(Some(state))
+}
+
+/// The same move asked again: a run it made that never started starts with
+/// the files and the move as they are now, made again in its place, as its
+/// events are only ever added to. One that started stays as it is.
+async fn again(server: &PgServer, id: Uuid, moved: &MoveIn) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    if state.attempt != 0 {
+        return commit(tx).await;
+    }
+    sqlx::query("DELETE FROM runs WHERE id = $1")
+        .bind(id)
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    insert_moved(&mut tx, id, moved).await?;
     notify(&mut tx, "run", id).await?;
-    commit(tx).await?;
-    Ok(state.run)
+    commit(tx).await
+}
+
+/// Forget the run, which moved here, if it never started.
+pub(crate) async fn unmove(server: &PgServer, id: Uuid) -> Result<()> {
+    let state = read(&server.0.pool, id).await?;
+    let moved_in: Option<String> = sqlx::query_scalar("SELECT moved_from FROM runs WHERE id = $1")
+        .bind(id)
+        .fetch_one(&server.0.pool)
+        .await
+        .map_err(db)?;
+    if moved_in.is_none() || state.attempt != 0 {
+        return Err(Error::new(
+            Code::Conflict,
+            "The run went on in the cloud already, so it stays there.",
+        ));
+    }
+    delete(server, id).await
 }
 
 /// The files the run of `runner` moved here with, if it did.
@@ -961,6 +1007,9 @@ pub(crate) async fn moved_out(server: &PgServer, id: Uuid, moved: MovedOut) -> R
     if last == seq + 1 && last_event(&mut tx, id).await?.as_ref() == Some(&ended) {
         return commit(tx).await;
     }
+    if state.run.status == Status::Asking {
+        return Err(Error::new(Code::Conflict, api::ANSWER_FIRST));
+    }
     let waiting = inputs(&mut tx, id).await?;
     if last != seq || state.run.status == Status::Running || !waiting.is_empty() {
         return Err(Error::new(
@@ -969,7 +1018,7 @@ pub(crate) async fn moved_out(server: &PgServer, id: Uuid, moved: MovedOut) -> R
         ));
     }
     insert_events(&mut tx, id, last, &[ended]).await?;
-    sqlx::query("UPDATE runs SET waits_until = 0 WHERE id = $1")
+    sqlx::query("UPDATE runs SET waits_until = 0, status = 'moved' WHERE id = $1")
         .bind(id)
         .execute(&mut *tx)
         .await

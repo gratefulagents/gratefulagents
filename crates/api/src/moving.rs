@@ -10,6 +10,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Code, Error, Result, Run};
 
+/// What the user is told when a run that waits for an answer is to move: the
+/// question would be lost on the way.
+pub const ANSWER_FIRST: &str = "Answer its question first, then move it.";
+
+/// Whether the run with `events` waits for the user to answer a question.
+pub fn waits_for_answer(events: &[Event]) -> bool {
+    let kept = runner_core::event::kept(events);
+    let own = kept
+        .iter()
+        .rev()
+        .find(|event| !matches!(event, Event::Moved { .. } | Event::Subagent { .. }));
+    matches!(own, Some(Event::Asked { .. }))
+}
+
 /// How long the server waits for a run's machine to start, to pack its files.
 pub const WAKE_TIME: std::time::Duration = std::time::Duration::from_secs(180);
 
@@ -47,6 +61,12 @@ impl MoveIn {
             })
         ) {
             return bad("A run that moves here ends with its move.");
+        }
+        if waits_for_answer(&self.events) {
+            return bad(ANSWER_FIRST);
+        }
+        if let Err(why) = self.pack.checked() {
+            return Err(Error::new(Code::BadRequest, why));
         }
         let check = crate::NewRun::new(&self.repo, &self.branch, "moved", &self.model);
         check.checked()?;

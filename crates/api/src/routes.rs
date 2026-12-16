@@ -100,3 +100,6 @@ pub const MOVE_OUT: &str = "/v1/runs/{run}/move";
 pub const MOVED_OUT: &str = "/v1/runs/{run}/moved";
 /// GET: the [`crate::Packed`] files the run moved here with.
 pub const RUNNER_PACK: &str = "/v1/runner/runs/{run}/pack";
+/// POST: forget the run, which moved here from the Mac, if it never started:
+/// it goes on there.
+pub const UNMOVE: &str = "/v1/runs/{run}/unmove";

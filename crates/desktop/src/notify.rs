@@ -59,8 +59,8 @@ impl Notices {
                 Status::Done => News::Done,
                 Status::Failed | Status::Limit | Status::Interrupted => News::Ended,
                 Status::Asking => News::Asking,
-                // The user stopped it, or it is still at work.
-                Status::Stopped | Status::Running => continue,
+                // The user stopped or moved it, or it is still at work.
+                Status::Stopped | Status::Moved | Status::Running => continue,
             };
             if self.on && away {
                 self.unseen.retain(|id| *id != run.id);

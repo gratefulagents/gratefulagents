@@ -310,6 +310,23 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
     open
 }
 
+/// The ids of the images `events` show, those its subagents saw included.
+pub fn image_ids(events: &[Event]) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut add = |event: &Event| {
+        if let Event::User { images, .. } | Event::ToolResult { images, .. } = event {
+            ids.extend(images.iter().map(|image| image.id.clone()));
+        }
+    };
+    for event in events {
+        match event {
+            Event::Subagent { event, .. } => add(event),
+            event => add(event),
+        }
+    }
+    ids
+}
+
 /// Those of `events` the conversation still has: none the user undid, and
 /// neither the undoing nor the redoing itself. The model is never sent the
 /// rest, and nothing is decided by it.

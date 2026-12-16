@@ -191,6 +191,16 @@ impl Client {
             .await
     }
 
+    /// Forget the run, which moved here from the Mac, if it never started.
+    pub async fn unmove(&self, run: &str) -> Result<()> {
+        let url = self.http.url(routes::UNMOVE, Some(run));
+        let _: Empty = self
+            .http
+            .send(Method::POST, url, Some(&Empty {}), Repeat::Safe)
+            .await?;
+        Ok(())
+    }
+
     /// End the run, which the Mac has now, as it was with `moved.seq` events.
     pub async fn moved_out(&self, run: &str, moved: &MovedOut) -> Result<()> {
         let url = self.http.url(routes::MOVED_OUT, Some(run));
