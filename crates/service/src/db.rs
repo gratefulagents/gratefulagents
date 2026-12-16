@@ -19,6 +19,9 @@ pub struct Run {
     pub workspace: String,
     pub model: String,
     pub status: Status,
+    /// The commands its agent left running, each in a line. They end with the
+    /// app, so they are not saved.
+    pub commands: Vec<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -103,6 +106,7 @@ impl Db {
             workspace: workspace.to_owned(),
             model: model.to_owned(),
             status: Status::Running,
+            commands: Vec::new(),
             updated_at: now(),
         };
         let mut tx = self.0.begin().await?;
@@ -420,6 +424,7 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .into_iter()
             .find(|known| known.as_str() == status)
             .with_context(|| format!("unknown run status {status:?}"))?,
+        commands: Vec::new(),
         updated_at: row.try_get("updated_at")?,
     })
 }

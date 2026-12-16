@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod chatgpt;
+pub mod commands;
 pub mod connectors;
 pub mod event;
 pub mod github;

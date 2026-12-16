@@ -67,6 +67,8 @@ fn what_goes(run: &Listed) -> String {
     };
     if run.status == Status::Running {
         words.push_str(" It is still at work, and will be stopped.");
+    } else if !run.commands.is_empty() {
+        words.push_str(" The commands it left running will be stopped.");
     }
     words
 }
@@ -325,12 +327,16 @@ mod tests {
             model: "gpt-test".into(),
             status: Status::Done,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         };
         let here = what_goes(&run);
         assert!(here.contains("“Fix it”"), "{here}");
         assert!(here.contains("files in ~/web stay"), "{here}");
         assert!(!here.contains("still at work"), "{here}");
+        run.commands = vec!["npm run dev".into()];
+        let left = what_goes(&run);
+        assert!(left.contains("commands it left running"), "{left}");
         run.id.place = Place::Cloud;
         run.status = Status::Running;
         let cloud = what_goes(&run);

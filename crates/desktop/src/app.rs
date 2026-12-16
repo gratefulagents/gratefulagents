@@ -656,9 +656,10 @@ impl App {
         cx.notify();
     }
 
-    /// Stop the run that is shown, if it is at work.
+    /// Stop the run that is shown, if it is at work, and what it left running.
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let run = self.shown_run(cx).filter(|run| at_work(run));
+        let run = self.shown_run(cx);
+        let run = run.filter(|run| at_work(run) || !run.commands.is_empty());
         if let Some(run) = run.map(|run| run.id.clone()) {
             let runs = self.runs.clone();
             self.start(async move { runs.cancel(&run).await }, cx);
@@ -1135,6 +1136,21 @@ impl App {
                 note.clone(),
                 cx,
             ));
+        }
+        if let Some(run) = run.filter(|run| !run.commands.is_empty()) {
+            let left = format!("Still running: {}", run.commands.join(" · "));
+            let icon = Icon::new(Extra::SquareTerminal);
+            // While the run is at work, its own Stop is there already.
+            let stop = (!at_work(run)).then(|| {
+                Button::new("stop-commands")
+                    .outline()
+                    .xsmall()
+                    .label("Stop")
+                    .accessibility_label("Stop what is still running")
+                    .tooltip_with_action("Stop what is still running", &Stop, None)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            });
+            notes.push(theme::notice(icon, muted, left, cx).children(stop));
         }
         if let Some(run) = run.filter(|run| run.status == Status::Interrupted) {
             let why = match &run.problem {

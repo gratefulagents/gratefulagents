@@ -125,6 +125,8 @@ async fn local(command: Command) -> Result<ExitCode> {
             let defaults = service.defaults()?;
             let model = model.as_deref().unwrap_or(defaults.model());
             let done = run(&service, &dir, model, &prompt).await?;
+            // With what the agent left running.
+            service.shutdown().await;
             return Ok(if done {
                 ExitCode::SUCCESS
             } else {

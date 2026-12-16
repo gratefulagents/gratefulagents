@@ -684,6 +684,7 @@ fn run(runner: &Runner) -> Run {
         model: "gpt-5".into(),
         status: Status::Running,
         problem: None,
+        commands: Vec::new(),
         updated_at: 0,
     }
 }

@@ -2,8 +2,8 @@
 //! `api` crate's comment. Every change locks the run's row first.
 
 use api::{
-    AnswerTo, Change, ChangeRun, Code, Error, LiveItem, LiveText, Loaded, NewRun, Result, Run,
-    Runner, Save, Saved, Status, title,
+    AnswerTo, Change, ChangeRun, Code, Error, LeftRunning, LiveItem, LiveText, Loaded, NewRun,
+    Result, Run, Runner, Save, Saved, Status, title,
 };
 use runner_core::event::{Answerer, Event, Live, Outcome};
 use sqlx::postgres::PgRow;
@@ -69,6 +69,12 @@ fn read_state(row: &PgRow) -> Result<State> {
         .map(|(status, _)| *status)
         .ok_or_else(|| corrupt(format!("run {id} has the unknown status {status:?}")))?;
     let stop: Option<i64> = row.try_get("stop_asked_at").map_err(db)?;
+    let waits_until: Option<i64> = row.try_get("waits_until").map_err(db)?;
+    let commands = match waits_until {
+        Some(0) => Vec::new(),
+        _ => serde_json::from_str(&get("commands")?)
+            .map_err(|error| corrupt(format!("the commands of run {id}: {error}")))?,
+    };
     Ok(State {
         id,
         run: Run {
@@ -79,6 +85,7 @@ fn read_state(row: &PgRow) -> Result<State> {
             model: get("model")?,
             status,
             problem: row.try_get("problem").map_err(db)?,
+            commands,
             updated_at: row.try_get("updated_at").map_err(db)?,
         },
         attempt: row.try_get("attempt").map_err(db)?,
@@ -280,6 +287,14 @@ pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
         // Nothing works on a run that is asking, so set a runner going that
         // is told to stop: it records how the run ended.
         Status::Asking => resume(&mut tx, &state, true).await?,
+        // It asks again what is next, and is told to go.
+        _ if !state.run.commands.is_empty() => {
+            sqlx::query("UPDATE runs SET waits_until = 0 WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
         _ => return Ok(()),
     }
     notify(&mut tx, "run", id).await?;
@@ -414,6 +429,28 @@ pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> 
     if shown.is_some() {
         notify(&mut tx, "live", id).await?;
     }
+    commit(tx).await
+}
+
+pub(crate) async fn left_running(
+    server: &PgServer,
+    runner: &Runner,
+    left: LeftRunning,
+) -> Result<()> {
+    let id = run_id(&runner.run)?;
+    let commands = serde_json::to_string(&left.commands).map_err(Error::internal)?;
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    if runner.attempt != state.attempt {
+        return Err(Error::replaced());
+    }
+    sqlx::query("UPDATE runs SET commands = $2 WHERE id = $1")
+        .bind(id)
+        .bind(commands)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    notify(&mut tx, "run", id).await?;
     commit(tx).await
 }
 
@@ -584,7 +621,8 @@ async fn relaunch(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
     sqlx::query(
         "UPDATE runs SET attempt = attempt + 1, status = 'running', problem = NULL, \
          stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms(), \
-         launched_at = now_ms(), waits_until = NULL, called_at = NULL, disk = TRUE WHERE id = $1",
+         launched_at = now_ms(), waits_until = NULL, called_at = NULL, disk = TRUE, \
+         commands = '[]' WHERE id = $1",
     )
     .bind(id)
     .bind(stop)

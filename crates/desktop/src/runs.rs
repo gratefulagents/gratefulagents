@@ -41,6 +41,8 @@ pub struct Listed {
     pub status: Status,
     /// Why it stopped unexpectedly, if it is interrupted and that is known.
     pub problem: Option<String>,
+    /// The commands its agent left running, each in a line.
+    pub commands: Vec<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -263,6 +265,7 @@ fn listed_here(run: &service::Run) -> Listed {
         model: run.model.clone(),
         status: run.status,
         problem: None,
+        commands: run.commands.clone(),
         updated_at: run.updated_at,
     }
 }
@@ -286,6 +289,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
             api::Status::Interrupted => Status::Interrupted,
         },
         problem: run.problem.clone(),
+        commands: run.commands.clone(),
         updated_at: run.updated_at,
     }
 }

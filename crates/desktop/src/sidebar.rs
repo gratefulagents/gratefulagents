@@ -555,6 +555,7 @@ mod tests {
             model: String::new(),
             status: Status::Done,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         }
     }

@@ -86,6 +86,8 @@ pub enum ToolStatus {
     Error,
     /// Stopped partway, by the user or a crash. It may have had effects.
     Interrupted,
+    /// A command that went on by itself after this result.
+    Running,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,7 +291,7 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
             } => {
                 if let Some(call) = calls.iter().find(|call| call.id.to_string() == *call_id) {
                     let mut result = call.result(vec![ToolResultContent::text(output)]);
-                    result.is_error = *status != ToolStatus::Ok;
+                    result.is_error = !matches!(status, ToolStatus::Ok | ToolStatus::Running);
                     results.push(result);
                 }
             }

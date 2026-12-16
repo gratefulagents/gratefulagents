@@ -212,6 +212,7 @@ mod tests {
             model: String::new(),
             status,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         };
         let runs = [

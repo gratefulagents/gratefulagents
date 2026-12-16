@@ -2,7 +2,6 @@
 //! tools of MCP servers, and see and change Grateful's own setup.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,6 +15,7 @@ use serde_json::json;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
+use crate::commands::{Commands, Ending, HEAD, Session, TAIL, over};
 use crate::event::{Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
@@ -23,12 +23,15 @@ use crate::patch;
 use crate::sandbox::{self, Sandbox};
 use crate::setup;
 
-const DEFAULT_TIMEOUT: u64 = 120;
-const MAX_TIMEOUT: u64 = 1800;
-/// How much of a command's output the model sees: the start, and more of the
-/// end, where errors usually are.
-const HEAD: usize = 4 * 1024;
-const TAIL: usize = 12 * 1024;
+/// How long the model waits for a command before it goes on by itself, in
+/// milliseconds: unless it says, after typing into one, and at most.
+const WAIT: u64 = 10_000;
+const TYPED_WAIT: u64 = 1_000;
+const MAX_WAIT: u64 = 300_000;
+/// Looking sooner whether a command is done would only be asking in a loop.
+const MIN_WAIT: u64 = 5_000;
+/// What Ctrl-C types.
+const INTERRUPT: &str = "\u{3}";
 const MAX_LINES: usize = 2000;
 const MAX_READ: usize = 64 * 1024;
 
@@ -37,6 +40,8 @@ pub struct Tools {
     pub workspace: PathBuf,
     /// Where the full output of commands is kept.
     pub outputs: PathBuf,
+    /// The run's commands that go on by themselves.
+    pub commands: Arc<Commands>,
     /// What they may do without permission. None in a pod, which is limit enough.
     pub sandbox: Option<Sandbox>,
     /// The run's MCP servers.
@@ -153,6 +158,27 @@ impl Tools {
                     secrets: Vec::new(),
                 })
             }
+            // What is typed into a command that was let out of the sandbox
+            // runs out there too.
+            "write_stdin" => {
+                let WriteStdin {
+                    session_id, chars, ..
+                } = arguments(call).ok()?;
+                let chars = chars.filter(|chars| !chars.is_empty() && chars != INTERRUPT)?;
+                let session = self.commands.get(session_id)?;
+                let decider = match session.reach {
+                    Reach::Sandbox => return None,
+                    Reach::Reviewed => Decider::Reviewer,
+                    Reach::Full => Decider::User,
+                };
+                Some(Question {
+                    scope: format!("{}\n\nType into it:\n{chars}", session.command),
+                    reason: "Type this into a command that runs outside the sandbox?".into(),
+                    whole_tool: false,
+                    decider,
+                    secrets: Vec::new(),
+                })
+            }
             "apply_patch" => {
                 let ApplyPatch { patch } = arguments(call).ok()?;
                 let outside = self.outside(sandbox, &patch).ok()?;
@@ -207,6 +233,7 @@ impl Tools {
             .filter(|_| !matches!(reach, Reach::Full | Reach::Reviewed));
         let result = match call.name.as_str() {
             "shell" => self.shell(call, sandbox, reach, cancel).await,
+            "write_stdin" => self.write_stdin(call, reach, cancel).await,
             "read_file" => self.read_file(call).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
             other => match self.mcp.call(call, &self.outputs, cancel).await {
@@ -237,9 +264,13 @@ impl Tools {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "timeout_seconds": {
+                "yield_time_ms": {
                     "type": "integer",
-                    "description": format!("Default {DEFAULT_TIMEOUT}, at most {MAX_TIMEOUT}."),
+                    "description": format!("How long to wait before the command goes on by itself. Default {WAIT}, at most {MAX_WAIT}. Give a build or tests as long as they may need."),
+                },
+                "tty": {
+                    "type": "boolean",
+                    "description": "Run it in a terminal, which a program that asks for input needs.",
                 },
             },
             "required": ["command"],
@@ -261,9 +292,36 @@ impl Tools {
                 "shell",
                 "Run a command with the user's shell in the workspace and return its output and exit \
              code. Each command starts fresh: directory changes and variables do not carry over, \
-             and anything left in the background is stopped when the command returns. Long \
-             output is shortened, with the full output saved to a file.",
+             and what it leaves in the background with & is stopped when it ends. One that is \
+             not done within yield_time_ms goes on running, and you get a session_id for \
+             write_stdin: start servers this way. Long output is shortened, with the full output \
+             saved to a file.",
                 shell,
+            ),
+            // Named, as are its first three arguments, as in Codex.
+            tool(
+                "write_stdin",
+                "Wait for, type into or stop a command that is still running, and return what it \
+             printed since you last looked. Returns as soon as the command ends, and says how.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "integer"},
+                        "chars": {
+                            "type": "string",
+                            "description": "What to type, such as \"y\\n\", into a command started with tty. Leave it out to only wait.",
+                        },
+                        "yield_time_ms": {
+                            "type": "integer",
+                            "description": format!("How long to wait for the command to end. Default {WAIT}, or {TYPED_WAIT} after typing, at most {MAX_WAIT}. Wait once for long rather than often."),
+                        },
+                        "stop": {
+                            "type": "boolean",
+                            "description": "Stop the command and all it started.",
+                        },
+                    },
+                    "required": ["session_id"],
+                }),
             ),
             tool(
                 "read_file",
@@ -341,7 +399,8 @@ const SANDBOXES_ITSELF: &str = "[This command makes a sandbox of its own, which 
 #[derive(Deserialize)]
 struct Shell {
     command: String,
-    timeout_seconds: Option<u64>,
+    yield_time_ms: Option<u64>,
+    tty: Option<bool>,
     sandbox_permissions: Option<String>,
     justification: Option<String>,
 }
@@ -365,21 +424,11 @@ impl Tools {
     ) -> Result<(ToolStatus, String)> {
         let Shell {
             command,
-            timeout_seconds,
+            yield_time_ms,
+            tty,
             ..
         } = arguments(call)?;
-        let (workspace, outputs) = (&self.workspace, &self.outputs);
-        let timeout = timeout_seconds
-            .unwrap_or(DEFAULT_TIMEOUT)
-            .clamp(1, MAX_TIMEOUT);
-
-        // The command writes straight to a file. That keeps all of its output, and
-        // a process it leaves behind cannot hold us up by keeping a pipe open.
-        tokio::fs::create_dir_all(outputs).await?;
-        let path = output_file(outputs, call, "log");
-        let file = std::fs::File::create(&path)?;
-
-        let mut limited = true;
+        tokio::fs::create_dir_all(&self.outputs).await?;
         let mut shell = match sandbox {
             Some(sandbox) => {
                 ensure!(sandbox::ENFORCED, "the user has not allowed this command");
@@ -389,58 +438,125 @@ impl Tools {
                 Some(own) if reach == Reach::Reviewed && sandbox::ENFORCED => {
                     own.reviewed(&user_shell())
                 }
-                _ => {
-                    limited = false;
-                    Command::new(user_shell())
-                }
+                _ => Command::new(user_shell()),
             },
         };
-        let mut child = shell
+        shell
             .args(["-lc", &command])
-            .current_dir(workspace)
+            .current_dir(&self.workspace)
             .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")])
-            .envs(self.github.iter().flat_map(GitHub::variables))
-            .stdin(Stdio::null())
-            .stdout(file.try_clone()?)
-            .stderr(file)
-            .process_group(0)
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("could not start a shell in {}", workspace.display()))?;
-        // Its own process group, so stopping it also stops what it started, even
-        // if this future is dropped.
-        let group = Group::of(&child);
+            .envs(self.github.iter().flat_map(GitHub::variables));
+        let output = output_file(&self.outputs, call, "log");
+        let session = Session::start(shell, &command, tty == Some(true), reach, output)
+            .with_context(|| format!("in {}", self.workspace.display()))?;
+        let session = Arc::new(session);
 
-        let (status, ending) = tokio::select! {
+        let wait = yield_time_ms.unwrap_or(WAIT).min(MAX_WAIT);
+        let ending = tokio::select! {
             biased;
-            () = cancel.cancelled() => (ToolStatus::Interrupted, "stopped by the user".to_owned()),
-            () = tokio::time::sleep(Duration::from_secs(timeout)) => {
-                (ToolStatus::Error, format!("stopped after {timeout} seconds"))
+            () = cancel.cancelled() => {
+                // Stop is for all that runs, and at once.
+                tokio::join!(session.stop(), self.commands.stop());
+                return self.told(&session, Some(interrupted()));
             }
-            exit = child.wait() => {
-                let exit = exit?;
-                let status = if exit.success() { ToolStatus::Ok } else { ToolStatus::Error };
-                (status, exit.to_string())
-            }
+            ending = session.wait(Duration::from_millis(wait)) => ending,
         };
-        drop(group);
-
-        let mut full = tokio::fs::read(&path).await?;
-        if self.github.is_some() {
-            // Before it is shortened, which could leave half of the token.
-            full = self
-                .hide(String::from_utf8_lossy(&full).into_owned())
-                .into_bytes();
+        if ending.is_none() && !self.commands.leave(session.clone()) {
+            session.stop().await;
+            let how = "stopped, as too many commands are running already. Stop one of them first, \
+                or wait longer for this one with yield_time_ms";
+            return self.told(&session, Some(Ending::failed(how)));
         }
-        let mut output = format!("{}\n[{ending}]", shorten(&full, &path));
-        if limited && status == ToolStatus::Error {
-            let full = String::from_utf8_lossy(&full);
-            if NESTED.iter().any(|sign| full.contains(sign)) {
-                output.push_str(&format!("\n{SANDBOXES_ITSELF}"));
-            }
+        let (status, mut output) = self.told(&session, ending)?;
+        if status == ToolStatus::Running {
+            let path = session.output().display();
+            output.push_str(&format!("\n[all it prints goes to {path}]"));
         }
         Ok((status, output))
     }
+
+    async fn write_stdin(
+        &self,
+        call: &Call,
+        reach: Reach,
+        cancel: &CancellationToken,
+    ) -> Result<(ToolStatus, String)> {
+        ensure!(
+            reach != Reach::Sandbox || self.limits(call).is_none(),
+            "the user has not allowed typing this"
+        );
+        let WriteStdin {
+            session_id,
+            chars,
+            yield_time_ms,
+            stop,
+        } = arguments(call)?;
+        let session = self
+            .commands
+            .get(session_id)
+            .with_context(|| over(session_id, "it is not running any more"))?;
+        let chars = chars.unwrap_or_default();
+        let ending = if let Some(ending) = session.ending() {
+            Some(ending)
+        } else if stop == Some(true) || (chars == INTERRUPT && !session.has_terminal()) {
+            session.stop().await
+        } else {
+            let wait = match chars.as_str() {
+                "" => yield_time_ms.unwrap_or(WAIT).clamp(MIN_WAIT, MAX_WAIT),
+                _ => yield_time_ms.unwrap_or(TYPED_WAIT).min(MAX_WAIT),
+            };
+            if !chars.is_empty()
+                && let Err(error) = session.send(&chars).await
+            {
+                let (status, output) = self.told(&session, session.ending())?;
+                return Ok((status, format!("{error:#}\n{output}")));
+            }
+            tokio::select! {
+                biased;
+                // The agent stops what it left running.
+                () = cancel.cancelled() => Some(interrupted()),
+                ending = session.wait(Duration::from_millis(wait)) => ending,
+            }
+        };
+        let told = self.told(&session, ending)?;
+        if session.ending().is_some() {
+            self.commands.forget(session_id);
+        }
+        Ok(told)
+    }
+
+    /// What `session` printed since the model last looked, and how it ended.
+    fn told(&self, session: &Session, ending: Option<Ending>) -> Result<(ToolStatus, String)> {
+        let news = session.news(self.github.as_ref())?;
+        let Some(Ending { status, how }) = ending else {
+            let running = format!("{news}\n[still running, session_id {}]", session.id);
+            return Ok((ToolStatus::Running, running));
+        };
+        let mut output = match self.commands.get(session.id) {
+            Some(_) => format!("{news}\n[{}]", over(session.id, &how)),
+            None => format!("{news}\n[{how}]"),
+        };
+        let limited = self.sandbox.is_some() && session.reach != Reach::Full;
+        if limited && status == ToolStatus::Error && NESTED.iter().any(|sign| news.contains(sign)) {
+            output.push_str(&format!("\n{SANDBOXES_ITSELF}"));
+        }
+        Ok((status, output))
+    }
+}
+
+fn interrupted() -> Ending {
+    Ending {
+        status: ToolStatus::Interrupted,
+        how: "stopped by the user".into(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WriteStdin {
+    session_id: u32,
+    chars: Option<String>,
+    yield_time_ms: Option<u64>,
+    stop: Option<bool>,
 }
 
 /// Where the full output of `call` is kept. The id is the model's, so it must
@@ -462,14 +578,24 @@ impl Group {
     pub fn of(child: &tokio::process::Child) -> Self {
         Self(child.id().and_then(|id| i32::try_from(id).ok()))
     }
+
+    pub(crate) fn signal(&self, signal: Signal) {
+        if let Some(id) = self.0 {
+            // Fails when everything in the group has already exited.
+            let _ = killpg(Pid::from_raw(id), signal);
+        }
+    }
+}
+
+impl std::fmt::Display for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.map_or(Ok(()), |id| id.fmt(f))
+    }
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if let Some(id) = self.0 {
-            // Fails when everything in the group has already exited.
-            let _ = killpg(Pid::from_raw(id), Signal::SIGKILL);
-        }
+        self.signal(Signal::SIGKILL);
     }
 }
 
@@ -609,14 +735,28 @@ mod tests {
         arguments: serde_json::Value,
         cancel: &CancellationToken,
     ) -> (ToolStatus, String) {
+        run(&tools(dir), name, arguments, cancel).await
+    }
+
+    async fn run(
+        tools: &Tools,
+        name: &str,
+        arguments: serde_json::Value,
+        cancel: &CancellationToken,
+    ) -> (ToolStatus, String) {
         let call = Call {
             id: "call/1".into(),
             name: name.into(),
             arguments,
         };
-        let tools = Tools {
+        tools.run(&call, Reach::Sandbox, cancel).await
+    }
+
+    fn tools(dir: &Path) -> Tools {
+        Tools {
             workspace: dir.into(),
             outputs: dir.join("outputs"),
+            commands: Default::default(),
             sandbox: None,
             mcp: Default::default(),
             setup: None,
@@ -626,8 +766,7 @@ mod tests {
                 id: 1,
                 site: crate::github::SITE.into(),
             }),
-        };
-        tools.run(&call, Reach::Sandbox, cancel).await
+        }
     }
 
     #[tokio::test]
@@ -673,11 +812,6 @@ mod tests {
         let cancel = CancellationToken::new();
         let started = Instant::now();
 
-        let arguments = json!({"command": command, "timeout_seconds": 1});
-        let (status, output) = call(dir.path(), "shell", arguments, &cancel).await;
-        assert_eq!(status, ToolStatus::Error);
-        assert!(output.contains("stopped after 1 seconds"), "{output}");
-
         let arguments = json!({"command": command});
         let (stopped, ()) = tokio::join!(call(dir.path(), "shell", arguments, &cancel), async {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -688,6 +822,54 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(2500)).await;
         assert!(!late.exists(), "a background process outlived its command");
+    }
+
+    #[tokio::test]
+    async fn a_command_goes_on_and_can_be_waited_for_typed_into_and_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = tools(dir.path());
+        let cancel = CancellationToken::new();
+        let write = async |arguments| run(&tools, "write_stdin", arguments, &cancel).await;
+
+        let command = "echo one; read -r word; echo got $word; echo $GH_TOKEN; exit 3";
+        let arguments = json!({"command": command, "tty": true, "yield_time_ms": 1500});
+        let (status, output) = run(&tools, "shell", arguments, &cancel).await;
+        assert_eq!(status, ToolStatus::Running);
+        assert!(output.starts_with("one\n[still running"), "{output}");
+        let id = crate::commands::session_of(&output).unwrap();
+        let (status, output) = write(json!({"session_id": id, "chars": "two\n"})).await;
+        assert_eq!(status, ToolStatus::Error);
+        let told =
+            format!("two\ngot two\n[GitHub token]\n[session_id {id} is over: exit status: 3]");
+        assert_eq!(output, told);
+        let (status, output) = write(json!({"session_id": id})).await;
+        assert_eq!(status, ToolStatus::Error);
+        assert!(output.contains("is over"), "{output}");
+
+        // Nothing reads what is typed into this one, but it can be stopped.
+        for stop in [json!({"stop": true}), json!({"chars": INTERRUPT})] {
+            let arguments = json!({"command": "sleep 60", "yield_time_ms": 100});
+            let (_, output) = run(&tools, "shell", arguments, &cancel).await;
+            let id = crate::commands::session_of(&output).unwrap();
+            let (status, output) = write(json!({"session_id": id, "chars": "x"})).await;
+            assert_eq!(status, ToolStatus::Running);
+            assert!(output.contains("not started with tty"), "{output}");
+            let mut stop = stop;
+            stop["session_id"] = json!(id);
+            let (status, output) = write(stop).await;
+            assert_eq!(status, ToolStatus::Ok);
+            assert!(output.ends_with("is over: stopped]"), "{output}");
+        }
+
+        // Waiting ends as soon as the command does.
+        let arguments = json!({"command": "sleep 1; echo done", "yield_time_ms": 100});
+        let (_, output) = run(&tools, "shell", arguments, &cancel).await;
+        let id = crate::commands::session_of(&output).unwrap();
+        let started = Instant::now();
+        let (status, output) = write(json!({"session_id": id, "yield_time_ms": 60_000})).await;
+        assert_eq!(status, ToolStatus::Ok);
+        assert!(output.starts_with("done\n["), "{output}");
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[tokio::test]

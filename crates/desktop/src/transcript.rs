@@ -150,7 +150,12 @@ impl Transcript {
                     self.push(Row::Compacted, cx);
                 }
                 for call in calls {
-                    self.push(Row::Tool(Box::new(Tool::new(call))), cx);
+                    let mut tool = Tool::new(call);
+                    let started = tool.session().and_then(|session| self.started(session));
+                    if let Some(command) = started {
+                        tool.name_session(command);
+                    }
+                    self.push(Row::Tool(Box::new(tool)), cx);
                 }
             }
             Event::ToolResult {
@@ -231,6 +236,14 @@ impl Transcript {
             }
         }
         None
+    }
+
+    /// The command that goes on as `session`.
+    fn started(&self, session: u32) -> Option<SharedString> {
+        self.rows.iter().rev().find_map(|row| match row {
+            Row::Tool(tool) => tool.left_running(session),
+            _ => None,
+        })
     }
 
     fn push(&mut self, row: Row, cx: &mut Context<Self>) {

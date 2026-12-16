@@ -1128,3 +1128,167 @@ async fn a_run_deleted_at_work_is_stopped_and_leaves_only_its_work() {
     assert!(fixture.home.path().join("grateful.db").exists());
     assert!(!saved(&until(service, &other, finished).await).is_empty());
 }
+
+/// Whether the process whose number is in the file at `path` is there.
+fn alive(path: &Path) -> bool {
+    let pid = std::fs::read_to_string(path).unwrap();
+    let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
+    nix::sys::signal::kill(pid, None).is_ok()
+}
+
+/// A reply that starts a command which goes on by itself, leaving its number
+/// in the file `name`.
+fn leaves(id: &str, name: &str) -> MockHttpResponse {
+    let command = format!("echo $$ > {name}; echo up; exec sleep 300");
+    let arguments = json!({"command": command, "yield_time_ms": 1500});
+    reply(&[calls(id, "shell", arguments)])
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_command_left_running_outlasts_the_turn_until_stop() {
+    let fixture = Fixture::new([
+        leaves("c1", "one"),
+        reply(&[says("It is up.")]),
+        reply(&[says("Still up.")]),
+        reply(&[says("I see.")]),
+        leaves("c2", "two"),
+        MockHttpResponse::error(reqwest::StatusCode::BAD_REQUEST, "no"),
+        leaves("c3", "three"),
+        reply(&[says("Up again.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let file = |name: &str| fixture.workspace.path().join(name);
+    let turn = async |run: &Run, turns: usize| {
+        let mut updates = service.watch_run(&run.id, 0);
+        let mut over = 0;
+        while over < turns {
+            over += usize::from(finished(&updates.recv().await.unwrap()));
+        }
+    };
+    let sent = |at: usize| body(&fixture.http.requests()[at])["input"].to_string();
+
+    let run = fixture.start("Start it").await;
+    turn(&run, 1).await;
+    let left = now(service, &run).await;
+    assert_eq!(left.status, Status::Done);
+    assert_eq!(left.commands, ["echo $$ > one; echo up; exec sleep 300"]);
+    assert!(alive(&file("one")));
+    let updates = until(service, &run, finished).await;
+    let Event::ToolResult { status, output, .. } = saved(&updates)[2] else {
+        panic!("{updates:#?}");
+    };
+    assert_eq!(*status, ToolStatus::Running);
+    assert!(
+        output.starts_with("up\n[still running, session_id "),
+        "{output}"
+    );
+
+    // The next turn finds it running, so there is nothing to tell the model.
+    service.send_message(&run.id, "Is it up?").await.unwrap();
+    turn(&run, 2).await;
+    assert!(alive(&file("one")));
+    assert!(!sent(2).contains("no longer running"));
+
+    // Stop while nothing works on the run is for what it left running.
+    service.cancel_run(&run.id).await.unwrap();
+    assert!(!alive(&file("one")));
+    let left = now(service, &run).await;
+    assert_eq!((left.status, left.commands), (Status::Done, vec![]));
+    service.send_message(&run.id, "And now?").await.unwrap();
+    turn(&run, 3).await;
+    assert!(sent(3).contains("no longer running") && sent(3).contains("stopped"));
+    let updates = until(
+        service,
+        &run,
+        |update| matches!(update, Update::Saved { event: Event::User { text }, .. } if text == "And now?"),
+    );
+    assert!(!format!("{:?}", updates.await).contains("no longer running"));
+
+    // A turn that fails is no reason to stop it, but deleting the run is.
+    service
+        .send_message(&run.id, "Start it again")
+        .await
+        .unwrap();
+    turn(&run, 4).await;
+    assert_eq!(now(service, &run).await.status, Status::Failed);
+    assert!(alive(&file("two")));
+    service.delete_run(&run.id).await.unwrap();
+    assert!(!alive(&file("two")));
+
+    // So is the app quitting, after which the model hears that it is gone.
+    let run = fixture.start("Start it").await;
+    turn(&run, 1).await;
+    assert!(alive(&file("three")));
+    service.shutdown().await;
+    assert!(!alive(&file("three")));
+}
+
+/// A command that adds three processes to the file `pids`, all of which
+/// ignore being asked to stop: itself, its child, and one of that in a
+/// process group of its own.
+const DEAF: &str = r#"trap '' TERM HUP; echo $$ >> pids; sleep 300 & echo $! >> pids
+    perl -MPOSIX -e 'POSIX::setsid(); open F, ">>pids"; print F "$$\n"; close F; sleep 300' &
+    wait"#;
+
+/// Stop ends the processes themselves, children and all, not only the run.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn stop_ends_commands_and_all_they_started_promptly() {
+    let deaf = |id: &str, wait: u64| {
+        let arguments = json!({"command": DEAF, "yield_time_ms": wait});
+        reply(&[calls(id, "shell", arguments)])
+    };
+    let fixture = Fixture::new([
+        deaf("c1", 1000),
+        deaf("c2", 60_000),
+        deaf("c3", 1000),
+        reply(&[says("It is up.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let file = fixture.workspace.path().join("pids");
+    let there = |count: usize| {
+        let pids = std::fs::read_to_string(&file).unwrap_or_default();
+        let pids = pids.lines().map(|pid| pid.parse().unwrap());
+        let pids: Vec<_> = pids.map(nix::unistd::Pid::from_raw).collect();
+        let alive = |pid: &&nix::unistd::Pid| nix::sys::signal::kill(**pid, None).is_ok();
+        pids.len() == count && pids[count - 3..].iter().filter(alive).count() == 3
+    };
+    let stop = async |run: &Run, count: usize| {
+        let pressed = Instant::now();
+        service.cancel_run(&run.id).await.unwrap();
+        let pids = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(pids.lines().count(), count);
+        while pids.lines().any(|pid| {
+            let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap());
+            nix::sys::signal::kill(pid, None).is_ok()
+        }) {
+            assert!(pressed.elapsed() < Duration::from_millis(1500), "{pids}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let up = async |count: usize| {
+        let started = Instant::now();
+        while !there(count) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // One left running, and one that the agent still waits for.
+    let run = fixture.start("Start both").await;
+    up(6).await;
+    stop(&run, 6).await;
+    until(service, &run, finished).await;
+
+    // One left running after the turn.
+    service.send_message(&run.id, "Again").await.unwrap();
+    up(9).await;
+    while now(service, &run).await.status != Status::Done {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(there(9));
+    stop(&run, 9).await;
+}

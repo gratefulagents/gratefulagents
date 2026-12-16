@@ -1000,6 +1000,125 @@ async fn a_pod_waits_for_the_next_message() {
     assert!(!requests.iter().any(|r| r.contains("From Grateful")));
 }
 
+/// A command left running goes on beside the pod as it waits, until Stop or
+/// the pod's end, however that comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_left_running_stays_as_long_as_the_pod() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    let command = format!("echo $$ >> {}; exec sleep 300", pids.display());
+    let leaves = |id: &str| {
+        let mut call = shell(id, &command);
+        let arguments = json!({"command": command, "yield_time_ms": 1500});
+        call["arguments"] = arguments.to_string().into();
+        reply(&[call])
+    };
+    let client = world.server.client();
+    let shown = async |run: &Run, count: usize| {
+        let started = Instant::now();
+        while client.run(&run.id).await.unwrap().commands.len() != count {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let turns = async |run: &Run, count: usize| {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let ended =
+            |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
+        until(&client, run, ended).await
+    };
+    world
+        .model
+        .script([leaves("c1"), reply(&[says("Up.")]), reply(&[says("Yes.")])]);
+    let (run, runner) = world.start("demo", "Start it").await;
+    let mut pod = world.pod(&runner, "work");
+    turns(&run, 1).await;
+    shown(&run, 1).await;
+    client.send_message(&run.id, "Is it up?").await.unwrap();
+    turns(&run, 2).await;
+    let first = lines(&pids, 1).await;
+    assert!(!gone(&first, Duration::ZERO).await);
+    assert!(!world.model.requests()[2].contains("no longer running"));
+
+    client.cancel_run(&run.id).await.unwrap();
+    shown(&run, 0).await;
+    assert_eq!(pod.exit(Duration::from_secs(10)).await, 0);
+    assert!(gone(&first, Duration::ZERO).await);
+
+    // The next pod is killed, and its container starts again: what ran
+    // beside it is gone by then, and the user and the model know.
+    world.model.script([
+        leaves("c2"),
+        reply(&[says("Up again.")]),
+        reply(&[says("It is gone.")]),
+    ]);
+    client.send_message(&run.id, "Again").await.unwrap();
+    let (runner, _) = world.server.launches().next().await;
+    let killed = world.pod(&runner, "work");
+    turns(&run, 3).await;
+    assert!(world.model.requests()[3].contains("no longer running"));
+    shown(&run, 1).await;
+    let second = lines(&pids, 2).await.split_off(1);
+    killed.kill_all();
+    drop(killed);
+    assert!(gone(&second, Duration::from_secs(5)).await);
+    let _again = world.pod(&runner, "work");
+    shown(&run, 0).await;
+    client.send_message(&run.id, "Still up?").await.unwrap();
+    turns(&run, 4).await;
+    assert!(world.model.requests()[5].contains("no longer running"));
+}
+
+/// Stop ends the processes themselves, children and all, not only the run:
+/// those the agent waits for, and those it left running, as it works and
+/// later.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_commands_and_all_they_started_promptly() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    // Three processes that ignore being asked to stop, the last one in a
+    // process group of its own.
+    let command = format!(
+        r#"trap '' TERM HUP; echo $$ >> {pids}; sleep 300 & echo $! >> {pids}
+        perl -MPOSIX -e 'POSIX::setsid(); open F, ">>{pids}"; print F "$$\n"; close F; sleep 300' &
+        wait"#,
+        pids = pids.display()
+    );
+    let deaf = |id: &str, wait: u64| {
+        let mut call = shell(id, &command);
+        let arguments = json!({"command": command, "yield_time_ms": wait});
+        call["arguments"] = arguments.to_string().into();
+        reply(&[call])
+    };
+    world.model.script([
+        deaf("c1", 1000),
+        deaf("c2", 60_000),
+        deaf("c3", 1000),
+        reply(&[says("It is up.")]),
+    ]);
+    let client = world.server.client();
+    let (run, runner) = world.start("demo", "Start both").await;
+    let mut pod = world.pod(&runner, "work");
+    let stop = async |pids: &[String]| {
+        assert!(!gone(&pids[pids.len() - 3..], Duration::ZERO).await);
+        let pressed = Instant::now();
+        client.cancel_run(&run.id).await.unwrap();
+        assert!(gone(pids, Duration::from_millis(1800)).await);
+        assert!(pressed.elapsed() < Duration::from_secs(2));
+    };
+    stop(&lines(&pids, 6).await).await;
+    world.finished(&run).await;
+
+    client.send_message(&run.id, "Again").await.unwrap();
+    let all = lines(&pids, 9).await;
+    while world.status(&run).await != Status::Done {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pod.child.try_wait().unwrap().is_none(), "it waits");
+    stop(&all).await;
+    assert_eq!(pod.exit(Duration::from_secs(5)).await, 0);
+}
+
 /// A later pod of the run has the same disk, so the agent's files, and
 /// waits while the one before still has it.
 #[tokio::test(flavor = "multi_thread")]
