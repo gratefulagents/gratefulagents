@@ -38,6 +38,7 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tracing::{error, warn};
 use uuid::Uuid;
 
@@ -51,6 +52,10 @@ pub const OPENAI: &str = "https://auth.openai.com";
 
 /// How long a stopping copy waits for requests to finish.
 const DRAIN: Duration = Duration::from_secs(20);
+/// How much longer than a refresh takes it then waits for one to be saved.
+/// With [`DRAIN`], a copy may take 55 seconds to stop, so Kubernetes has to
+/// give it at least a minute.
+const SAVING: Duration = Duration::from_secs(5);
 
 pub struct Config {
     /// A `postgres://` URL.
@@ -80,6 +85,8 @@ struct Inner {
     closing: CancellationToken,
     /// The runs this copy is launching for, and whether to look again.
     launching: Mutex<HashMap<Uuid, bool>>,
+    /// Work that must not be cut short: see [`PgServer::finish`].
+    unfinished: TaskTracker,
 }
 
 impl PgServer {
@@ -115,6 +122,7 @@ impl PgServer {
             signals: broadcast::channel(4096).0,
             closing: CancellationToken::new(),
             launching: Mutex::default(),
+            unfinished: TaskTracker::new(),
         }));
         let listening = options.application_name("grateful-listen");
         tokio::spawn(watch::listen(server.clone(), listening));
@@ -129,7 +137,8 @@ impl PgServer {
     }
 
     /// Serve the api, `/healthz` and `/readyz` on `listener` until `shutdown`,
-    /// then end watches and give other requests a while to finish.
+    /// then end watches and give other requests a while to finish. Returns
+    /// once no sign-in is being refreshed or revoked.
     pub async fn serve(
         &self,
         listener: TcpListener,
@@ -150,11 +159,36 @@ impl PgServer {
             closing.cancelled().await;
             tokio::time::sleep(DRAIN).await;
         };
-        tokio::select! {
+        let served = tokio::select! {
             served = serving => served,
             () = drained => {
                 warn!("requests were still open {DRAIN:?} after the server began to stop");
                 Ok(())
+            }
+        };
+        self.0.unfinished.close();
+        let finished = self.0.unfinished.wait();
+        if tokio::time::timeout(login::REFRESH_TIME + SAVING, finished)
+            .await
+            .is_err()
+        {
+            warn!("stopped in the middle of changing the ChatGPT sign-in");
+        }
+        served
+    }
+
+    /// Do `work` to its end, even if whoever asked hangs up, which drops
+    /// their request wherever it has got to.
+    async fn finish<T: Send + 'static>(
+        &self,
+        work: impl Future<Output = Result<T>> + Send + 'static,
+    ) -> Result<T> {
+        match self.0.unfinished.spawn(work).await {
+            Ok(done) => done,
+            Err(failure) => {
+                error!(%failure, "could not finish a change to the ChatGPT sign-in");
+                let message = "The server failed; its log says why.";
+                Err(Error::new(Code::Internal, message))
             }
         }
     }
@@ -203,16 +237,22 @@ impl api::Server for PgServer {
     }
 
     async fn push_login(&self, login: PushLogin) -> Result<LoginStatus> {
-        self.0.login.push(&self.0.pool, login).await?;
-        self.login().await
+        self.0.login.push(&self.0.pool, login).await
     }
 
     async fn delete_login(&self) -> Result<()> {
-        self.0.login.delete(&self.0.pool).await
+        let server = self.clone();
+        self.finish(async move { server.0.login.delete(&server.0.pool).await })
+            .await
     }
 
     async fn access_token(&self) -> Result<AccessToken> {
-        self.0.login.access_token(&self.0.pool).await
+        if let Some(token) = self.0.login.fresh(&self.0.pool).await? {
+            return Ok(token);
+        }
+        let server = self.clone();
+        self.finish(async move { server.0.login.refreshed(&server.0.pool).await })
+            .await
     }
 
     async fn create_run(&self, new: NewRun) -> Result<Run> {

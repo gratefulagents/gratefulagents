@@ -337,6 +337,103 @@ mod postgres {
         assert!(c.server.login().await.unwrap().signed_in);
     }
 
+    /// OpenAI spends the old refresh token as it answers, so a refresh cut
+    /// short there would sign the user out.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refresh_is_saved_though_its_caller_hung_up_or_the_server_stops() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let stale = jwt(now() - 10, "acct_1", "stale");
+        let kept = |salt: &str| jwt(now() + 3600, "acct_1", salt);
+        let a = Replica::start(&database, &openai).await;
+
+        // The caller hangs up while OpenAI is answering.
+        let fresh = kept("hung up");
+        openai.answer(Answer::Tokens {
+            access: fresh.clone(),
+            refresh: "r2".into(),
+        });
+        a.server.push_login(login(&stale, "r1", 0)).await.unwrap();
+        let app = a.client();
+        let caller = tokio::spawn(async move { app.access_token().await });
+        eventually("a refresh", || async { openai.refreshes() == ["r1"] }).await;
+        caller.abort();
+        let mut connection = database.connect().await;
+        let expires_at = "SELECT expires_at FROM login";
+        for _ in 0..100 {
+            let at: i64 = sqlx::query_scalar(expires_at)
+                .fetch_one(&mut connection)
+                .await
+                .unwrap();
+            if at > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(a.server.access_token().await.unwrap().access_token, fresh);
+        assert_eq!(openai.refreshes(), ["r1"]);
+
+        // The server is told to stop while OpenAI is answering, and nobody
+        // waits for the answer.
+        let fresh = kept("stopped");
+        openai.answer(Answer::Tokens {
+            access: fresh.clone(),
+            refresh: "r4".into(),
+        });
+        let b = open(&database.url, openai.url()).await;
+        b.push_login(login(&stale, "r3", 0)).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
+        let serving = tokio::spawn({
+            let b = b.clone();
+            async move {
+                let stopping = async {
+                    let _ = stopping.await;
+                };
+                b.serve(listener, stopping).await
+            }
+        });
+        let app = api::Client::new(&url, INSTALL).unwrap();
+        let caller = tokio::spawn(async move { app.access_token().await });
+        eventually("a refresh", || async { openai.refreshes() == ["r1", "r3"] }).await;
+        caller.abort();
+        stop.send(()).unwrap();
+        serving.await.unwrap().unwrap();
+        // By the time it has stopped, the new tokens are saved.
+        let at: i64 = sqlx::query_scalar(expires_at)
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        assert!(at > now(), "stopped before the refresh was saved");
+        assert_eq!(a.server.access_token().await.unwrap().access_token, fresh);
+        assert_eq!(openai.refreshes(), ["r1", "r3"]);
+    }
+
+    /// The app takes its sign-in back when told that nothing was done, so a
+    /// push that may have been saved never says so.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_push_cut_off_as_it_commits_is_in_doubt() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &openai).await;
+        let mut connection = database.connect().await;
+        for statement in [
+            "CREATE FUNCTION cut_off() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$",
+            "CREATE CONSTRAINT TRIGGER cut_off AFTER INSERT ON login \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cut_off()",
+        ] {
+            sqlx::query(statement)
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
+        let access = jwt(now() + 3600, "acct_1", "a");
+        let pushed = login(&access, "r1", now() + 3600);
+        let doubt = a.client().push_login(&pushed).await.unwrap_err();
+        assert_eq!(doubt.code, Code::Internal, "{doubt:?}");
+        assert!(doubt.message.contains("may or may not"), "{doubt:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn signing_out_revokes_and_forgets() {
         let (database, openai) = (Database::new().await, OpenAi::start().await);

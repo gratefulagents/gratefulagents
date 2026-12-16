@@ -3,12 +3,13 @@
 //!
 //! OpenAI's refresh tokens work once. A refresh holds the login row's lock
 //! from before it asks OpenAI until what OpenAI answered is saved, in one
-//! transaction, so no two copies spend the same token. If this server dies
-//! after OpenAI answers and before that commits, the new tokens are lost
-//! with it and the old refresh token is spent: the next refresh is refused,
-//! and the sign-in ends, so the user signs in again. Nothing can close that
-//! window, which is one UPDATE long; this keeps it that short, and never
-//! tries a refused token again.
+//! transaction, so no two copies spend the same token. Once begun it runs to
+//! its end, whether its caller hangs up or the server is told to stop. If
+//! this server dies after OpenAI answers and before that commits, the new
+//! tokens are lost with it and the old refresh token is spent: the next
+//! refresh is refused, and the sign-in ends, so the user signs in again.
+//! Nothing can close that window, which is one UPDATE long; this keeps it
+//! that short, and never tries a refused token again.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +32,7 @@ use crate::{db, digest};
 const FRESH_FOR: i64 = 300;
 /// Codex's, which the desktop signs in as.
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
-const REFRESH_TIME: Duration = Duration::from_secs(30);
+pub(crate) const REFRESH_TIME: Duration = Duration::from_secs(30);
 /// How long after a refresh fails before this copy tries the same token
 /// again.
 const TRY_AGAIN: Duration = Duration::from_secs(10);
@@ -133,7 +134,7 @@ impl Login {
         })
     }
 
-    pub(crate) async fn push(&self, pool: &PgPool, login: PushLogin) -> Result<()> {
+    pub(crate) async fn push(&self, pool: &PgPool, login: PushLogin) -> Result<LoginStatus> {
         if login.access_token.is_empty() || login.refresh_token.is_empty() {
             let message = "The sign-in needs both an access token and a refresh token.";
             return Err(Error::new(Code::BadRequest, message));
@@ -150,9 +151,21 @@ impl Login {
         };
         let mut tx = begin(pool).await?;
         self.keep(&mut tx, &tokens).await?;
-        commit(tx).await?;
+        // Whoever pushes takes its sign-in back if told that nothing was
+        // done, so this says so only when it is certain.
+        tx.commit().await.map_err(|error| match db(error) {
+            error if error.code == Code::Unavailable => Error::new(
+                Code::Internal,
+                "The database stopped answering as the sign-in was saved, so it may or may not \
+                 have been.",
+            ),
+            error => error,
+        })?;
         info!("kept a new ChatGPT sign-in");
-        Ok(())
+        Ok(LoginStatus {
+            signed_in: true,
+            account_id: tokens.account_id,
+        })
     }
 
     /// Revoke the sign-in, as far as OpenAI will, and forget it.
@@ -180,12 +193,16 @@ impl Login {
         Ok(())
     }
 
+    /// The access token kept, if it works for at least another minute.
+    pub(crate) async fn fresh(&self, pool: &PgPool) -> Result<Option<AccessToken>> {
+        let kept = self.read(pool).await?.filter(Tokens::is_fresh);
+        Ok(kept.map(|tokens| tokens.access_token()))
+    }
+
     /// An access token that works for at least another minute, refreshed
-    /// first if need be.
-    pub(crate) async fn access_token(&self, pool: &PgPool) -> Result<AccessToken> {
-        if let Some(tokens) = self.read(pool).await?.filter(Tokens::is_fresh) {
-            return Ok(tokens.access_token());
-        }
+    /// first if need be. Not to be dropped before it is done, which would
+    /// lose the tokens OpenAI answers with.
+    pub(crate) async fn refreshed(&self, pool: &PgPool) -> Result<AccessToken> {
         let mut failed = self.refreshing.lock().await;
         if let Some(tokens) = self.read(pool).await?.filter(Tokens::is_fresh) {
             return Ok(tokens.access_token());
