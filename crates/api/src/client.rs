@@ -63,10 +63,14 @@ impl Client {
         self.http.get(routes::LOGIN, None).await
     }
 
+    /// Give the server the user's ChatGPT sign-in. If no answer comes it may
+    /// have it, and is not sent it again: by then it may have refreshed it,
+    /// and the one here would put a used-up token back. Ask
+    /// [`Client::login`] first.
     pub async fn push_login(&self, login: &PushLogin) -> Result<LoginStatus> {
         let url = self.http.url(routes::LOGIN, None);
         self.http
-            .send(Method::PUT, url, Some(login), Repeat::Safe)
+            .send(Method::PUT, url, Some(login), Repeat::IfUnsent)
             .await
     }
 
@@ -493,16 +497,23 @@ impl Http {
         let body = body.map(|body| serde_json::to_vec(&body).expect("requests are plain data"));
         let give_up = Instant::now() + self.patience;
         let mut waits = BACKOFF.iter().chain(std::iter::repeat(&BACKOFF[4]));
+        // A try that may have been done. A later one that surely was not
+        // does not change that.
+        let mut unsure = None;
         loop {
             let reply = self.once(&method, &url, body.as_deref(), timeout).await;
             let (error, again) = match reply {
                 Ok(reply) => return read(&reply),
-                Err(Failure::Answered(error)) => {
-                    let again = error.code == Code::Unavailable;
-                    (error, again)
+                Err(Failure::Answered(error)) if error.code != Code::Unavailable => {
+                    return Err(error);
                 }
-                Err(Failure::Unsent(error)) => (error, true),
-                Err(Failure::Lost(error)) => (error, repeat == Repeat::Safe),
+                Err(Failure::Answered(error) | Failure::Unsent(error)) => {
+                    (unsure.clone().unwrap_or(error), true)
+                }
+                Err(Failure::Lost(error)) => {
+                    unsure = Some(error.clone());
+                    (error, repeat == Repeat::Safe)
+                }
             };
             let wait = *waits.next().expect("it repeats");
             if !again || repeat == Repeat::Never || Instant::now() + wait > give_up {
@@ -635,17 +646,15 @@ fn cause(error: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// What an answer other than success means. A proxy's answer with no error
-/// of ours in it says only that the server was out of reach.
+/// of ours in it says only that the server was out of reach, not whether the
+/// request got there first.
 fn refused(status: StatusCode, body: &[u8]) -> Failure {
     if let Ok(error) = serde_json::from_slice::<Error>(body) {
         return Failure::Answered(error);
     }
     let message = format!("The server is out of reach ({status}).");
     match status {
-        StatusCode::SERVICE_UNAVAILABLE => {
-            Failure::Answered(Error::new(Code::Unavailable, message))
-        }
-        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT => {
             Failure::Lost(Error::new(Code::Unreachable, message))
         }
         _ => Failure::Answered(Error::new(

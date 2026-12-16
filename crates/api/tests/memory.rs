@@ -2,6 +2,8 @@
 //! a scripted model through the clients, while faults are injected.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use api::testing::TestServer;
@@ -424,4 +426,53 @@ async fn a_message_whose_reply_was_lost_can_be_looked_for() {
         client.look(&missing, 0).await.unwrap_err().code,
         Code::NotFound
     );
+}
+
+/// A server that does what it is first asked but loses the reply, and after
+/// that says it can do nothing just now. Counts what it is asked.
+async fn loses_then_unavailable() -> (String, Arc<AtomicUsize>) {
+    use axum::body::{Body, Bytes};
+    use axum::response::{IntoResponse, Response};
+
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let answer = move || {
+        let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+        async move {
+            if first {
+                let broken = Err::<Bytes, _>(std::io::Error::other("the reply was lost"));
+                return Response::new(Body::from_stream(futures_util::stream::iter([broken])));
+            }
+            api::Error::new(Code::Unavailable, "Not now.").into_response()
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(answer);
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    (url, asked)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_reply_stays_in_doubt_whatever_comes_after() {
+    let (url, asked) = loses_then_unavailable().await;
+    let client = Client::new(&url, "token").unwrap();
+    let client = client.with_patience(Duration::from_millis(600));
+    let error = client.create_run(&new_run("go")).await.unwrap_err();
+    assert_eq!(error.code, Code::Unreachable, "{error:?}");
+    assert!(asked.load(Ordering::SeqCst) > 1, "it was tried again");
+
+    // A sign-in is not even sent again: the server may be refreshing it.
+    let (url, asked) = loses_then_unavailable().await;
+    let client = Client::new(&url, "token").unwrap();
+    let login = PushLogin {
+        access_token: "a".into(),
+        refresh_token: "r".into(),
+        id_token: None,
+        expires_at: 4_102_444_800,
+        account_id: None,
+    };
+    let error = client.push_login(&login).await.unwrap_err();
+    assert_eq!(error.code, Code::Unreachable, "{error:?}");
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

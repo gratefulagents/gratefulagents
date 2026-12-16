@@ -191,24 +191,39 @@ mod tests {
         sign_in(home.path(), "refresh-1");
         let (login, _) = login(home.path());
         let server = TestServer::start().await;
-        let client = server.client().with_patience(Duration::from_millis(300));
-        let server_now = status(&client).await;
+        let server_now = status(&server.client()).await;
 
-        // Away: the server did nothing, so the sign-in is still ours alone.
-        server.faults().away(Duration::from_secs(2));
-        let shared = share(&login, &client, &server_now, false).await.unwrap();
+        // A token it does not take: it did nothing, so the sign-in is still
+        // ours alone.
+        let stranger = Client::new(server.url(), "not-the-token").unwrap();
+        let shared = share(&login, &stranger, &server_now, false).await.unwrap();
         assert!(matches!(shared, Sharing::Kept(_)), "{shared:?}");
         assert_eq!(
             login.whole().await.unwrap().unwrap().refresh_token,
             "refresh-1"
         );
         assert!(login.handing().await.unwrap().is_none());
+    }
 
-        // A token it does not take: the same.
-        let stranger = Client::new(server.url(), "not-the-token").unwrap();
-        let shared = share(&login, &stranger, &server_now, false).await.unwrap();
-        assert!(matches!(shared, Sharing::Kept(_)), "{shared:?}");
-        assert!(login.whole().await.unwrap().is_some());
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_proxys_word_that_the_server_is_away_does_not_count_as_a_refusal() {
+        let home = tempfile::tempdir().unwrap();
+        sign_in(home.path(), "refresh-1");
+        let (login, http) = login(home.path());
+        let server = TestServer::start().await;
+        let client = server.client().with_patience(Duration::from_millis(300));
+        let server_now = status(&client).await;
+
+        server.faults().away(Duration::from_secs(60));
+        let shared = share(&login, &client, &server_now, false).await.unwrap();
+        assert!(matches!(shared, Sharing::Unsure(_)), "{shared:?}");
+        assert!(login.whole().await.unwrap().is_none());
+        assert!(login.handing().await.unwrap().is_some());
+
+        server.faults().clear();
+        assert_eq!(run(&login, &client, false).await, Sharing::Done);
+        assert_eq!(server_token(&client).await, TOKEN);
+        assert!(http.requests().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
