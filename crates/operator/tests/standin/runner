@@ -28,11 +28,15 @@ case "${HOSTNAME##*-}" in
   1) sleep 3 ;;
   2) exec sleep 3600 ;;
   3) echo "failing on purpose" >&2; exit 3 ;;
-  4) exec tail /dev/zero ;;
+  # Runs out of memory once, then finds what it left in the work folder.
+  4) if [ -e "$GRATEFUL_WORK/before" ]; then echo "the work folder was kept"; sleep 5; exit 0; fi
+     touch "$GRATEFUL_WORK/before"
+     exec tail /dev/zero ;;
   5) probe ;;
   # Fails twice, then finds its count in the work folder and is done.
   6) count=$(cat "$GRATEFUL_WORK/count" 2>/dev/null || echo 0)
      echo $((count + 1)) > "$GRATEFUL_WORK/count"
      [ "$count" -ge 2 ] ;;
+  7) exec tail /dev/zero ;;
   *) exit 64 ;;
 esac

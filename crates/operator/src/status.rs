@@ -51,20 +51,11 @@ pub fn state(pod: &Pod, limits: &Limits, now: Timestamp) -> State {
     let Some(container) = status.container_statuses.as_ref().and_then(|c| c.first()) else {
         return waiting(pod, limits, now, None);
     };
-    let out_of_memory = [&container.state, &container.last_state]
-        .into_iter()
-        .flatten()
-        .filter_map(|state| state.terminated.as_ref())
-        .any(|ended| ended.reason.as_deref() == Some("OOMKilled"));
-    if out_of_memory {
-        return gone(match limit(pod, "memory") {
-            Some(limit) => format!("It ran out of memory (it may use {limit})."),
-            None => "It ran out of memory.".into(),
-        });
-    }
     let failures = failures(container);
+    // Running out of memory is a failure like any other: starting again
+    // keeps the work folder, and the agent carries on from what it saved.
     if failures > limits.restarts {
-        return gone(crashed(container, failures));
+        return gone(crashed(pod, container, failures));
     }
     if started(container) {
         return State::Going { again: None };
@@ -170,22 +161,26 @@ fn failures(container: &ContainerStatus) -> i32 {
     container.restart_count + i32::from(uncounted)
 }
 
-fn crashed(container: &ContainerStatus, failures: i32) -> String {
+fn crashed(pod: &Pod, container: &ContainerStatus, failures: i32) -> String {
     let last = [&container.state, &container.last_state]
         .into_iter()
         .flatten()
         .find_map(|state| state.terminated.as_ref());
-    match last {
-        Some(ended)
-            if matches!(
-                ended.reason.as_deref(),
-                Some("StartError" | "ContainerCannotRun")
-            ) =>
-        {
+    match last.map(|ended| (ended, ended.reason.as_deref())) {
+        Some((ended, Some("StartError" | "ContainerCannotRun"))) => {
             let message = short(ended.message.as_deref());
             format!("Its container could not start: {message}")
         }
-        Some(ended) => format!(
+        // Kubernetes keeps only the last failure, so whether the others
+        // ran out of memory too is not known.
+        Some((_, Some("OOMKilled"))) => {
+            let limit = limit(pod, "memory").map(|limit| format!(" (it may use {limit})"));
+            format!(
+                "It failed {failures} times in a row; the last time it ran out of memory{}.",
+                limit.unwrap_or_default()
+            )
+        }
+        Some((ended, _)) => format!(
             "It failed {failures} times in a row; the last time it exited with code {}.",
             ended.exit_code
         ),
@@ -396,11 +391,18 @@ mod tests {
     }
 
     #[test]
-    fn running_out_of_memory_ends_it_at_once() {
-        let killed = running(ended("OOMKilled", 137), json!({}), 0);
-        assert_eq!(why_of(&killed), "It ran out of memory (it may use 4Gi).");
+    fn running_out_of_memory_is_a_failure_like_any_other() {
+        // Started again, it keeps its work folder.
         let restarting = running(waiting("CrashLoopBackOff", ""), ended("OOMKilled", 137), 1);
-        assert!(gone(state(&restarting, &LIMITS, at(60))).1);
+        let going = state(&restarting, &LIMITS, at(60));
+        assert!(matches!(going, State::Going { .. }), "{going:?}");
+        let up = running(json!({"running": {}}), ended("OOMKilled", 137), 2);
+        assert!(matches!(state(&up, &LIMITS, at(60)), State::Going { .. }));
+        let killed = running(ended("OOMKilled", 137), ended("OOMKilled", 137), 2);
+        assert_eq!(
+            why_of(&killed),
+            "It failed 3 times in a row; the last time it ran out of memory (it may use 4Gi)."
+        );
     }
 
     #[test]

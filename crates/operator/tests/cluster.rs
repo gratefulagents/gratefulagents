@@ -45,6 +45,7 @@ const FAILS: i64 = 3;
 const EATS_MEMORY: i64 = 4;
 const PROBES: i64 = 5;
 const FAILS_TWICE: i64 = 6;
+const ALWAYS_EATS_MEMORY: i64 = 7;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn on_a_cluster() {
@@ -79,6 +80,7 @@ async fn on_a_cluster() {
         cluster.a_runner_is_stopped(),
         cluster.a_runner_that_keeps_failing_is_ended(),
         cluster.a_runner_out_of_memory_is_ended(),
+        cluster.a_runner_out_of_memory_starts_again(),
         cluster.a_runner_carries_on_from_its_work_folder(),
         cluster.a_runner_without_its_image_is_ended(),
         cluster.a_runner_with_no_room_is_ended(),
@@ -248,16 +250,40 @@ impl Cluster {
     }
 
     async fn a_runner_out_of_memory_is_ended(&self) {
-        let runner = self.start(EATS_MEMORY).await;
+        let runner = self.start(ALWAYS_EATS_MEMORY).await;
         let why = self.why(&runner).await;
+        let memory = &self.settings.memory;
         assert_eq!(
             why,
             format!(
-                "It ran out of memory (it may use {}).",
-                self.settings.memory
+                "It failed 3 times in a row; the last time it ran out of memory (it may use {memory})."
             )
         );
         self.until_gone(&runner).await;
+    }
+
+    /// Running out of memory once costs nothing in the work folder.
+    async fn a_runner_out_of_memory_starts_again(&self) {
+        let runner = self.start(EATS_MEMORY).await;
+        // Kubernetes forgets the last failure once the pod is done, so look
+        // while it runs again.
+        until("it to run again after running out of memory", || async {
+            let pod = self.pod(&runner).await?;
+            let container = pod.status?.container_statuses?.into_iter().next()?;
+            let last = container.last_state?.terminated?;
+            let running = container.state?.running.is_some();
+            (running && last.reason.as_deref() == Some("OOMKilled")).then_some(())
+        })
+        .await;
+        let why = self.why(&runner).await;
+        assert_eq!(why, "Its runner exited before the run was over.");
+        let name = api::pod::name(&runner);
+        let logs = self
+            .pods()
+            .logs(&name, &LogParams::default())
+            .await
+            .unwrap();
+        assert_eq!(logs.trim(), "the work folder was kept");
     }
 
     async fn a_runner_carries_on_from_its_work_folder(&self) {
@@ -287,6 +313,22 @@ impl Cluster {
         let operator = self.starting(|s| s.memory = "70Gi".into());
         let runner = fresh(DONE);
         operator.start(&runner, &run(&runner)).await.unwrap();
+
+        // While that waits, the runners' quota has no room for another as
+        // big. It cannot start, but the server's check at start still
+        // passes: a full quota says nothing of how runners are set up.
+        let operator = self.starting(|s| s.memory = "20Gi".into());
+        operator
+            .check()
+            .await
+            .expect("a full quota passes the check");
+        let too_big = fresh(DONE);
+        let error = operator.start(&too_big, &run(&too_big)).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "There is no room for another runner now: the runners' quota is used up."
+        );
+
         let why = self.why(&runner).await;
         assert!(
             why.starts_with(
@@ -295,15 +337,6 @@ impl Cluster {
             "{why}"
         );
         self.until_gone(&runner).await;
-
-        // More than the runners' quota cannot start at all.
-        let operator = self.starting(|s| s.memory = "100Gi".into());
-        let too_big = fresh(DONE);
-        let error = operator.start(&too_big, &run(&too_big)).await.unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "There is no room for another runner now: the runners' quota is used up."
-        );
 
         // Nor can one in a runtime class the cluster does not have.
         let operator = self.starting(|s| s.runtime_class = Some("missing".into()));

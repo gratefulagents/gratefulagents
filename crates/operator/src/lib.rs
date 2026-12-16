@@ -30,6 +30,7 @@ use kube::runtime::controller::{self, Action, Controller};
 use kube::runtime::watcher;
 use kube::{Api, Client, ResourceExt};
 use serde_json::json;
+use tokio::time::Instant;
 
 pub use pod::pod;
 use status::{Limits, State};
@@ -146,25 +147,28 @@ impl Operator {
     }
 
     /// Ask Kubernetes, without making it, whether a runner's pod would be
-    /// let in: its namespace, account, quota, runtime class, and the rules
-    /// the namespace enforces.
+    /// let in: its namespace, account, runtime class, and the rules the
+    /// namespace enforces. A quota used up just now passes: it says nothing
+    /// about whether runners can run at all.
     pub async fn check(&self) -> Result<()> {
         let runner = Runner {
             run: "00000000-0000-0000-0000-000000000000".into(),
             attempt: 0,
         };
-        let params = PostParams {
-            dry_run: true,
-            ..PostParams::default()
-        };
-        let made = self
-            .pods
-            .create(&params, &pod(&runner, &self.settings))
-            .await;
-        made.map(|_| ()).with_context(|| {
-            let namespace = &self.settings.namespace;
-            format!("Kubernetes would not let a runner's pod into {namespace}")
-        })
+        let (pod, params) = (
+            pod(&runner, &self.settings),
+            PostParams {
+                dry_run: true,
+                ..PostParams::default()
+            },
+        );
+        match retried(|| self.pods.create(&params, &pod)).await {
+            Err(error) if !no_room(&error) => Err(error).with_context(|| {
+                let namespace = &self.settings.namespace;
+                format!("Kubernetes would not let a runner's pod into {namespace}")
+            }),
+            _ => Ok(()),
+        }
     }
 
     async fn watch<E: Ended>(self, ended: Arc<E>) {
@@ -225,7 +229,7 @@ impl Launcher for Operator {
             Ok(_) => Ok(()),
             // The same runner, started before.
             Err(error) if code(&error) == Some(409) => Ok(()),
-            Err(kube::Error::Api(status)) if status.message.contains("exceeded quota") => {
+            Err(error) if no_room(&error) => {
                 bail!("There is no room for another runner now: the runners' quota is used up.")
             }
             Err(kube::Error::Api(status)) => {
@@ -237,9 +241,11 @@ impl Launcher for Operator {
 
     async fn stop(&self, runner: &Runner) -> Result<()> {
         let name = api::pod::name(runner);
-        retried(|| self.settle(&name, "It was stopped.")).await?;
-        retried(|| self.delete(&name)).await?;
-        Ok(())
+        let stop = || async {
+            self.settle(&name, "It was stopped.").await?;
+            self.delete(&name).await
+        };
+        Ok(retried(stop).await?)
     }
 }
 
@@ -315,20 +321,31 @@ fn retry<E>(pod: Arc<Pod>, error: &Error, _: Arc<Context<E>>) -> Action {
     Action::requeue(Duration::from_secs(10))
 }
 
-/// `call`, tried again a few times while Kubernetes is busy or unreachable.
+/// `call`, tried again while Kubernetes is busy or unreachable, for no
+/// more than 40 seconds in all: the server gives a launcher's call 60, and
+/// a failed start interrupts the run.
 async fn retried<T, F>(call: impl Fn() -> F) -> kube::Result<T>
 where
     F: Future<Output = kube::Result<T>>,
 {
+    const EACH: Duration = Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut wait = Duration::from_millis(500);
-    for _ in 0..3 {
-        match call().await {
-            Err(error) if transient(&error) => tokio::time::sleep(wait).await,
+    loop {
+        let done = tokio::time::timeout(EACH, call())
+            .await
+            .unwrap_or_else(|_| {
+                let late = std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time");
+                Err(kube::Error::Service(late.into()))
+            });
+        match done {
+            Err(error) if transient(&error) && Instant::now() + wait < deadline => {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(Duration::from_secs(5));
+            }
             done => return done,
         }
-        wait *= 2;
     }
-    call().await
 }
 
 fn transient(error: &kube::Error) -> bool {
@@ -337,6 +354,11 @@ fn transient(error: &kube::Error) -> bool {
         kube::Error::HyperError(_) | kube::Error::Service(_) => true,
         _ => false,
     }
+}
+
+/// Whether Kubernetes refused a pod because the runners' quota is used up.
+fn no_room(error: &kube::Error) -> bool {
+    matches!(error, kube::Error::Api(status) if status.message.contains("exceeded quota"))
 }
 
 fn gone_is_fine(done: kube::Result<()>) -> kube::Result<()> {
