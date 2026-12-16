@@ -10,6 +10,9 @@
 //!   the server checks this in the same step as each change and otherwise
 //!   answers [`Code::Replaced`], after which the runner must stop. Starting a
 //!   run again always makes a new runner, and stops the one before.
+//! - **A runner that goes away** without ending its run leaves it interrupted,
+//!   with [`Run::problem`] saying why. The launcher tells the server through
+//!   [`Ended`]. The user's next message starts a new runner.
 //! - **Events** are numbered from 1 without gaps, and only ever added. Only a
 //!   runner adds them. What the user says waits as an input until the runner
 //!   takes it. Changes to one run happen one at a time.
@@ -42,6 +45,7 @@ pub mod contract;
 mod error;
 #[cfg(feature = "test-server")]
 mod memory;
+pub mod pod;
 pub mod routes;
 mod server;
 #[cfg(feature = "test-server")]
@@ -55,7 +59,7 @@ use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient};
 pub use error::{Code, Error};
-pub use server::{Caller, Launcher, Server, router};
+pub use server::{Caller, Ended, Launcher, Server, router};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -77,6 +81,9 @@ pub struct Run {
     /// What the agent may do without the user. It can change at any time.
     pub mode: Mode,
     pub status: Status,
+    /// Why its runner went away, for the user, if it is interrupted.
+    #[serde(default)]
+    pub problem: Option<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }

@@ -31,6 +31,8 @@ pub trait Subject: Send + Sync {
     /// A token the server takes as `runner`'s pod.
     fn runner_token(&self, runner: &Runner) -> String;
     fn launches(&self) -> &Launches;
+    /// Tell the server that `runner` is gone, through its [`crate::Ended`].
+    fn ended(&self, runner: &Runner, why: &str) -> impl Future<Output = ()> + Send;
 }
 
 impl Subject for TestServer {
@@ -49,6 +51,10 @@ impl Subject for TestServer {
     fn launches(&self) -> &Launches {
         TestServer::launches(self)
     }
+
+    async fn ended(&self, runner: &Runner, why: &str) {
+        TestServer::ended(self, runner, why).await;
+    }
 }
 
 /// One `#[tokio::test]` for each contract test, each with a subject from the
@@ -59,6 +65,7 @@ macro_rules! contract_tests {
         $crate::contract_tests!(@each $subject;
             callers_reach_only_what_is_theirs,
             a_replaced_runner_may_do_nothing_more,
+            a_runner_that_goes_away_interrupts_its_run,
             a_save_sent_again_saves_nothing_twice,
             a_message_while_the_run_finishes_is_read,
             a_message_while_the_run_asks_is_read,
@@ -172,6 +179,63 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
         code(save(&old, 3, Change::TakeInputs).await),
         Code::Replaced
     );
+}
+
+pub async fn a_runner_that_goes_away_interrupts_its_run(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let mut list = app.watch_runs().await.unwrap();
+    next(&mut list).await;
+    subject.ended(&first, "It ran out of memory.").await;
+    let now = app.run(&run.id).await.unwrap();
+    let why = |run: &Run| run.problem.clone();
+    assert_eq!(now.status, Status::Interrupted);
+    assert_eq!(why(&now).as_deref(), Some("It ran out of memory."));
+    while next(&mut list).await[0] != now {}
+    let gone = runner(subject, &first);
+    assert_eq!(code(gone.load().await), Code::Replaced);
+
+    // The next message carries on, with nothing said lost.
+    app.send_message(&run.id, "again").await.unwrap();
+    let (second, launched) = subject.launches().next().await;
+    assert_eq!((launched.status, why(&launched)), (Status::Running, None));
+    subject.ended(&first, "Said late.").await;
+    assert_eq!(app.run(&run.id).await.unwrap().status, Status::Running);
+    let two = runner(subject, &second);
+    let taken = save(&two, 0, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [user("go"), user("again")]);
+
+    // One that had finished its work, or waits for the user, is no problem.
+    let question = Change::Wait {
+        question: Some(asked("c1")),
+    };
+    save(&two, 2, question).await.unwrap();
+    subject.ended(&second, "It is gone.").await;
+    let now = app.run(&run.id).await.unwrap();
+    assert_eq!((now.status, why(&now)), (Status::Asking, None));
+    app.answer(&run.id, "c1", Answer::No).await.unwrap();
+    let (third, _) = subject.launches().next().await;
+    let three = runner(subject, &third);
+    save(&three, 3, Change::TakeInputs).await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&three, 4, done).await.unwrap();
+    subject.ended(&third, "It is gone.").await;
+    let now = app.run(&run.id).await.unwrap();
+    assert_eq!((now.status, why(&now)), (Status::Done, None));
+
+    // One that cannot start is the same as one that went away.
+    subject.launches().fail_next("There is no room for it.");
+    app.send_message(&run.id, "more").await.unwrap();
+    let failed = async {
+        while status(subject, &run).await != Status::Interrupted {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), failed).await.unwrap();
+    let now = app.run(&run.id).await.unwrap();
+    assert_eq!(why(&now).as_deref(), Some("There is no room for it."));
 }
 
 pub async fn a_save_sent_again_saves_nothing_twice(subject: &impl Subject) {

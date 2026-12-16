@@ -91,8 +91,9 @@ pub trait Server: Send + Sync + 'static {
 
 /// Starts and stops runners. In the cloud this is the operator, with a pod
 /// for each runner. The server calls it once the change that needs it is
-/// saved, and in the order the changes were made. If a start fails, the
-/// server marks the run interrupted, and the user's next message tries again.
+/// saved, and in the order the changes were made for each run. If a start
+/// fails, the server marks the run interrupted, with the error as the reason
+/// the user sees, and the user's next message tries again.
 pub trait Launcher: Send + Sync + 'static {
     /// Start `runner` for `run`, as a pod whose identity tells the server
     /// which runner it is. Starting the same runner again starts no second.
@@ -100,6 +101,16 @@ pub trait Launcher: Send + Sync + 'static {
     /// Stop `runner` if it is still going. The server calls this before it
     /// starts the next runner of the same run.
     fn stop(&self, runner: &Runner) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+/// What a [`Launcher`] tells the server, which is the only way the server
+/// learns that a runner is gone.
+pub trait Ended: Send + Sync + 'static {
+    /// `runner` is gone, or could not get going, and will not come back:
+    /// `why`, for the user. If it is still in charge of a running run, the run
+    /// is interrupted. Otherwise, as when it had finished, this does nothing,
+    /// so a launcher can say it of every runner, and more than once.
+    fn ended(&self, runner: &Runner, why: &str) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// The largest request body: a save can carry a long reply.

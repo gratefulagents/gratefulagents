@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use crate::memory::Memory;
 use crate::server::LINES;
-use crate::{Client, Launcher, Run, Runner, RunnerClient, router};
+use crate::{Client, Ended, Launcher, Run, Runner, RunnerClient, router};
 
 /// The in-memory server, serving on 127.0.0.1 until the last clone is dropped.
 #[derive(Clone)]
@@ -78,6 +78,12 @@ impl TestServer {
         &self.0.launches
     }
 
+    /// Tell the server that `runner` is gone, as a launcher would.
+    pub async fn ended(&self, runner: &Runner, why: &str) {
+        let told = self.0.memory.ended(runner, why).await;
+        told.expect("a run the server knows");
+    }
+
     pub fn faults(&self) -> &Faults {
         &self.0.faults
     }
@@ -101,6 +107,8 @@ struct Recorded {
     started: mpsc::UnboundedSender<(Runner, Run)>,
     starts: tokio::sync::Mutex<mpsc::UnboundedReceiver<(Runner, Run)>>,
     stopped: Mutex<Vec<Runner>>,
+    /// Why the next start fails, if it is to.
+    failure: Mutex<Option<String>>,
 }
 
 impl Default for Launches {
@@ -110,6 +118,7 @@ impl Default for Launches {
             started,
             starts: tokio::sync::Mutex::new(starts),
             stopped: Mutex::default(),
+            failure: Mutex::default(),
         }))
     }
 }
@@ -129,6 +138,11 @@ impl Launches {
             .flatten()
     }
 
+    /// Fail the next start, saying `why`.
+    pub fn fail_next(&self, why: &str) {
+        *lock(&self.0.failure) = Some(why.into());
+    }
+
     /// The runners the server has stopped so far.
     pub fn stopped(&self) -> Vec<Runner> {
         lock(&self.0.stopped).clone()
@@ -137,6 +151,9 @@ impl Launches {
 
 impl Launcher for Launches {
     async fn start(&self, runner: &Runner, run: &Run) -> anyhow::Result<()> {
+        if let Some(why) = lock(&self.0.failure).take() {
+            anyhow::bail!(why);
+        }
         let _ = self.0.started.send((runner.clone(), run.clone()));
         Ok(())
     }

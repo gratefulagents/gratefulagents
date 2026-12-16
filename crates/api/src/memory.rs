@@ -11,9 +11,9 @@ use runner_core::mode::Mode;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
-    AccessToken, AnswerTo, Caller, Change, Code, Error, Launcher, LiveItem, LiveText, Loaded,
-    LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update,
-    title,
+    AccessToken, AnswerTo, Caller, Change, Code, Ended, Error, Launcher, LiveItem, LiveText,
+    Loaded, LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Server, Status,
+    Update, title,
 };
 
 pub(crate) struct Memory {
@@ -170,12 +170,23 @@ impl Entry {
         self.attempt += 1;
         self.stop = stop;
         self.run.status = Status::Running;
+        self.run.problem = None;
         self.touch();
         Some(Launch {
             before,
             runner: runner(self.attempt),
             run: self.run.clone(),
         })
+    }
+
+    /// `runner` is gone. If it was in charge, the run is interrupted, so the
+    /// user's next message starts it again.
+    fn ended(&mut self, runner: &Runner, why: &str) {
+        if self.leads(runner).is_ok() {
+            self.run.status = Status::Interrupted;
+            self.run.problem = Some(why.into());
+            self.touch();
+        }
     }
 
     fn take_inputs(&mut self) -> Vec<Event> {
@@ -243,6 +254,15 @@ impl Entry {
     }
 }
 
+impl Ended for Memory {
+    async fn ended(&self, runner: &Runner, why: &str) -> Result<()> {
+        self.change(&runner.run, |entry| {
+            entry.ended(runner, why);
+            Ok(((), None))
+        })
+    }
+}
+
 impl Server for Memory {
     async fn caller(&self, token: &str) -> Result<Caller> {
         if token == self.install_token {
@@ -292,6 +312,7 @@ impl Server for Memory {
             model: new.model,
             mode: new.mode,
             status: Status::Running,
+            problem: None,
             updated_at: now(),
         };
         let entry = Entry {
@@ -477,17 +498,15 @@ async fn launch(
                 .entry(&runner.run)
                 .is_ok_and(|entry| entry.leads(&runner).is_ok())
         };
-        if !leads(&shared) || launcher.start(&runner, &run).await.is_ok() {
+        if !leads(&shared) {
             continue;
         }
-        // Nothing will work on it, so the user's next message starts it again.
-        if let Ok(entry) = shared.lock().entry(&runner.run)
-            && entry.leads(&runner).is_ok()
-        {
-            entry.run.status = Status::Interrupted;
-            entry.touch();
+        if let Err(error) = launcher.start(&runner, &run).await {
+            if let Ok(entry) = shared.lock().entry(&runner.run) {
+                entry.ended(&runner, &format!("{error:#}"));
+            }
+            shared.changes.send_replace(());
         }
-        shared.changes.send_replace(());
     }
 }
 
