@@ -37,6 +37,11 @@ pub trait Subject: Send + Sync {
     fn launches(&self) -> &Launches;
     /// Tell the server that `runner` is gone, through its [`crate::Ended`].
     fn ended(&self, runner: &Runner, why: &str) -> impl Future<Output = ()> + Send;
+    /// What the server keeps where it keeps things, as text: its database, if
+    /// it has one.
+    fn stored(&self) -> impl Future<Output = String> + Send {
+        async { String::new() }
+    }
 }
 
 impl Subject for TestServer {
@@ -1079,12 +1084,14 @@ const BLACK: &str =
 const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 /// The setup the tests give: a web server whose header needs a value, a
-/// command, a skill and an instruction.
+/// command with keys written straight into it, a skill and an instruction.
 fn a_setup(url: &str) -> Setup {
     let mut web = runner_core::mcp::Server::url(format!("{url}/mcp"));
     web.headers
         .insert("x-api-key".into(), "${NOTES_KEY}".into());
-    let command = runner_core::mcp::Server::command("npx", vec!["files".into()]);
+    let args = vec!["files".into(), "--key".into(), LITERAL_ARG.into()];
+    let mut command = runner_core::mcp::Server::command("/usr/local/bin/npx", args);
+    command.env.insert("FILES_KEY".into(), LITERAL_ENV.into());
     let skill_md = "---\nname: tidy\ndescription: Tidy up.\n---\n\nTidy.\n";
     Setup {
         instructions: Some("Use British spelling.".into()),
@@ -1098,6 +1105,12 @@ fn a_setup(url: &str) -> Setup {
 
 /// What the user typed in for `${NOTES_KEY}`.
 const NOTES_KEY: &str = "notes-key-6c1d0e83";
+/// Keys written straight into the settings: a command's argument and
+/// variable, and a web server's header and query.
+const LITERAL_ARG: &str = "arg-key-6c1d0e83";
+const LITERAL_ENV: &str = "env-key-6c1d0e83";
+const LITERAL_HEADER: &str = "header-key-6c1d0e83";
+const LITERAL_QUERY: &str = "query-key-6c1d0e83";
 
 pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Subject) {
     const SIGN_IN: &str = "sign-in-6c1d0e83";
@@ -1107,7 +1120,16 @@ pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Sub
     let pod = runner(subject, &first);
     assert_eq!(pod.load().await.unwrap().setup, None);
 
-    let setup = a_setup("https://notes.example.com");
+    let mut setup = a_setup("https://notes.example.com");
+    let address =
+        format!("https://user:{LITERAL_QUERY}@search.example.com/mcp?key={LITERAL_QUERY}");
+    let mut literal = runner_core::mcp::Server::url(address);
+    literal
+        .headers
+        .insert("authorization".into(), format!("Bearer {LITERAL_HEADER}"));
+    setup.servers.insert("search".into(), literal);
+    let in_path = runner_core::mcp::Server::url("https://keyed.example.com/${NOTES_KEY}/mcp");
+    setup.servers.insert("keyed".into(), in_path);
     let push = PushSetup {
         setup: setup.clone(),
         values: [("NOTES_KEY".to_owned(), NOTES_KEY.to_owned())].into(),
@@ -1118,8 +1140,20 @@ pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Sub
         (&held.setup, &held.values[..]),
         (&setup, &["NOTES_KEY".to_owned()][..])
     );
+    // A runner is told what each server is, and nothing that signs one in.
     let loaded = pod.load().await.unwrap().setup.unwrap();
-    assert_eq!(loaded, held);
+    assert_eq!(loaded.instructions, setup.instructions);
+    let search = &loaded.servers["search"];
+    let shown = search.address.as_deref();
+    assert_eq!(shown, Some("https://search.example.com/mcp"));
+    // A value is never filled in for it.
+    let keyed = loaded.servers["keyed"].address.as_deref();
+    assert_eq!(keyed, Some("https://keyed.example.com/${NOTES_KEY}/mcp"));
+    let files = &loaded.servers["files"];
+    assert_eq!(
+        (files.address.as_deref(), files.program.as_deref()),
+        (None, Some("npx"))
+    );
 
     let sign_in = PushSignIn {
         url: "https://notes.example.com/mcp".into(),
@@ -1143,6 +1177,32 @@ pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Sub
         let (_, reply) = raw(subject, method.clone(), &path, Some(token), None).await;
         assert!(!reply.contains(NOTES_KEY), "{method} {path}: {reply}");
         assert!(!reply.contains(SIGN_IN), "{method} {path}: {reply}");
+    }
+    let (_, loaded) = raw(subject, M::GET, &at(routes::RUNNER), Some(&pod_token), None).await;
+    for literal in [LITERAL_ARG, LITERAL_ENV, LITERAL_HEADER, LITERAL_QUERY] {
+        assert!(
+            !loaded.contains(literal),
+            "a runner got {literal}: {loaded}"
+        );
+    }
+    let stored = subject.stored().await;
+    // It is what is kept, where there is anything to look at.
+    assert!(
+        stored.is_empty() || stored.contains("notes.example.com"),
+        "{stored}"
+    );
+    for secret in [
+        NOTES_KEY,
+        SIGN_IN,
+        LITERAL_ARG,
+        LITERAL_ENV,
+        LITERAL_HEADER,
+        LITERAL_QUERY,
+    ] {
+        assert!(
+            !stored.contains(secret),
+            "{secret} is kept as text: {stored}"
+        );
     }
     let (refused, _) = raw(subject, M::GET, routes::SETUP, Some(&pod_token), None).await;
     assert_eq!(refused, 403);
@@ -1229,10 +1289,8 @@ pub async fn a_run_changes_the_setup_only_as_the_user_allowed(subject: &impl Sub
     assert_eq!(code(two.change_setup(&other).await), Code::Forbidden);
     let held = two.change_setup(&remember).await.unwrap();
     let both = "Use British spelling.\n\nIndent with tabs.";
-    assert_eq!(
-        held.setup.instructions.as_deref().map(str::trim),
-        Some(both)
-    );
+    assert_eq!(held.instructions.as_deref().map(str::trim), Some(both));
+    assert!(!format!("{held:?}").contains(LITERAL_ENV));
     assert_eq!(two.change_setup(&remember).await.unwrap(), held);
     let changes = app.setup_changes().await.unwrap();
     assert_eq!(changes.len(), 1);

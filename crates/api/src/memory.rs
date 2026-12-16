@@ -16,9 +16,9 @@ use tokio::time::Instant;
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
     GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message,
-    NewRun, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, Save, Saved, Server,
-    Setup, SetupChange, SetupStatus, Status, Update, allowed, catch_up, no_server, not_allowed,
-    reachable, title,
+    NewRun, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved,
+    Server, Setup, SetupChange, SetupStatus, Status, Update, allowed, catch_up, no_server,
+    not_allowed, reachable, title,
 };
 
 pub(crate) struct Memory {
@@ -64,6 +64,13 @@ struct Kept {
 }
 
 impl Kept {
+    /// What a runner gets of it.
+    fn runner(&self) -> RunnerSetup {
+        let setup = self.setup.clone().unwrap_or_default();
+        let signed_in: Vec<String> = self.sign_ins.keys().cloned().collect();
+        RunnerSetup::of(&setup, &self.values, &signed_in)
+    }
+
     fn status(&self) -> SetupStatus {
         SetupStatus {
             setup: self.setup.clone().unwrap_or_default(),
@@ -630,7 +637,7 @@ impl Server for Memory {
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut state = self.shared.lock();
         let github = state.github.clone();
-        let setup = state.kept.setup.is_some().then(|| state.kept.status());
+        let setup = state.kept.setup.is_some().then(|| state.kept.runner());
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
         Ok(Loaded {
@@ -756,7 +763,7 @@ impl Server for Memory {
         Ok(state.kept.status())
     }
 
-    async fn change_setup(&self, runner: &Runner, change: setup::Change) -> Result<SetupStatus> {
+    async fn change_setup(&self, runner: &Runner, change: setup::Change) -> Result<RunnerSetup> {
         let mut state = self.shared.lock();
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
@@ -771,7 +778,7 @@ impl Server for Memory {
             .find(|call| !kept.made.contains(call));
         // Made already, for each call that asked for it.
         let Some(call) = unmade else {
-            return Ok(kept.status());
+            return Ok(kept.runner());
         };
         let mut setup = kept.setup.clone().unwrap_or_default();
         setup
@@ -784,7 +791,7 @@ impl Server for Memory {
             change,
         });
         kept.made.insert(call);
-        Ok(kept.status())
+        Ok(kept.runner())
     }
 
     async fn relay(&self, runner: &Runner, name: &str) -> Result<Relay> {
@@ -815,7 +822,7 @@ impl Server for Memory {
         let _one = self.shared.refreshing.lock().await;
         let kept = self.shared.lock().kept.sign_ins.get(&url).cloned();
         if let Some(kept) = kept {
-            match runner_core::mcp::refreshed(&url, &kept).await {
+            match runner_core::mcp::refreshed(&url, &kept, true).await {
                 Ok((token, again)) => {
                     if let Some(again) = again {
                         self.shared.lock().kept.sign_ins.insert(url.clone(), again);

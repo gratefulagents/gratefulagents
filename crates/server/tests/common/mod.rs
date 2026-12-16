@@ -341,6 +341,20 @@ impl api::contract::Subject for Subject {
         let told = self.replica.server.ended(runner, why).await;
         told.expect("a run the server knows");
     }
+
+    /// The setup's tables, with what is sealed as its bytes, so a value kept
+    /// as text would show.
+    async fn stored(&self) -> String {
+        let pool = sqlx::PgPool::connect(&self._database.url).await.unwrap();
+        let query = "SELECT concat_ws(' ', \
+            (SELECT string_agg(encode(sealed_body, 'escape') || ' ' || \
+                encode(sealed_values, 'escape'), ' ') FROM setup), \
+            (SELECT string_agg(encode(sealed, 'escape'), ' ') FROM setup_changes), \
+            (SELECT string_agg(url || ' ' || encode(sealed, 'escape'), ' ') FROM sign_ins))";
+        let stored: String = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
+        pool.close().await;
+        stored
+    }
 }
 
 /// Wait up to ten seconds for `check` to hold.

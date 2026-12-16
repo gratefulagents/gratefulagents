@@ -20,8 +20,9 @@ use tokio::sync::mpsc;
 use crate::{
     AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus, HEARTBEAT,
     LeftRunning, LentGitHub, Limits, LiveText, Loaded, LoginStatus, MakeChange, Message, NewRun,
-    NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, STOP_POLL,
-    Save, Saved, SetupChange, SetupStatus, Stop, Update, checked, routes, setup,
+    NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
+    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, checked, routes,
+    setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -150,7 +151,7 @@ pub trait Server: Send + Sync + 'static {
         &self,
         runner: &Runner,
         change: runner_core::setup::Change,
-    ) -> impl Future<Output = Result<SetupStatus>> + Send;
+    ) -> impl Future<Output = Result<RunnerSetup>> + Send;
     /// Where `runner`'s call to the user's web server `name` goes, signed in.
     fn relay(&self, runner: &Runner, name: &str) -> impl Future<Output = Result<Relay>> + Send;
 }

@@ -32,7 +32,8 @@ use anyhow::Context;
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
     LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, PushSetup,
-    PushSignIn, Relay, Result, Run, Runner, Save, Saved, SetupChange, SetupStatus, Update,
+    PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus,
+    Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -429,7 +430,7 @@ impl api::Server for PgServer {
         &self,
         runner: &Runner,
         change: runner_core::setup::Change,
-    ) -> Result<SetupStatus> {
+    ) -> Result<RunnerSetup> {
         self.0.setup.change(&self.0.pool, runner, change).await
     }
 

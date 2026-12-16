@@ -7,14 +7,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
 use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, CredentialStore, InMemoryCredentialStore,
+    AuthError, AuthorizationManager, CredentialStore, InMemoryCredentialStore, OAuthHttpClient,
+    OAuthHttpClientError, OAuthHttpClientFuture, OAuthHttpRequest,
 };
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
@@ -113,8 +114,10 @@ pub fn address(
 
 /// An access token for the web server at `url` from the sign-in `kept`, as
 /// rmcp saves one, and the sign-in to keep instead if it had to be refreshed
-/// first. Only one refresh of a sign-in may happen at a time.
-pub async fn refreshed(url: &str, kept: &str) -> Result<(String, Option<String>)> {
+/// first. Only one refresh of a sign-in may happen at a time. A refresh goes
+/// only to the public internet unless `private` allows more: where it goes is
+/// what the server's own metadata says, and it carries the refresh token.
+pub async fn refreshed(url: &str, kept: &str, private: bool) -> Result<(String, Option<String>)> {
     let read: Value = serde_json::from_str(kept).context("the sign-in is damaged")?;
     let response = &read["token_response"];
     let now = SystemTime::now()
@@ -134,7 +137,8 @@ pub async fn refreshed(url: &str, kept: &str) -> Result<(String, Option<String>)
     let store = InMemoryCredentialStore::new();
     let credentials = serde_json::from_value(read).context("the sign-in is damaged")?;
     store.save(credentials).await?;
-    let mut manager = AuthorizationManager::new(url).await?;
+    let guarded = Arc::new(Guarded { private });
+    let mut manager = AuthorizationManager::new_with_oauth_http_client(url, guarded).await?;
     manager.set_credential_store(store.clone());
     manager.initialize_from_store().await?;
     let token = match manager.get_access_token().await {
@@ -143,6 +147,56 @@ pub async fn refreshed(url: &str, kept: &str) -> Result<(String, Option<String>)
     };
     let now = store.load().await?.context("the sign-in is gone")?;
     Ok((token, Some(serde_json::to_string(&now)?)))
+}
+
+/// The most of an answer read while refreshing.
+const MAX_ANSWER: usize = 1 << 20;
+
+/// What refreshes a sign-in on the server: it follows no redirect, and
+/// reaches each host only at the addresses it has when asked, all on the
+/// public internet unless `private` allows more, as tests' are.
+struct Guarded {
+    private: bool,
+}
+
+impl OAuthHttpClient for Guarded {
+    fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+        let timeout = request.timeout.unwrap_or(Duration::from_secs(30));
+        Box::pin(guarded(request.request, timeout, self.private))
+    }
+}
+
+/// Send `request` as [`Guarded`] does, and read its whole answer.
+async fn guarded(
+    request: http::Request<Vec<u8>>,
+    timeout: Duration,
+    private: bool,
+) -> Result<http::Response<Vec<u8>>, OAuthHttpClientError> {
+    let boxed =
+        |error: &dyn std::fmt::Display| -> OAuthHttpClientError { error.to_string().into() };
+    let request = reqwest::Request::try_from(request).map_err(|e| boxed(&e))?;
+    let url = request.url().clone();
+    let pinned = crate::public::addresses(&url, private)
+        .await
+        .map_err(|e| boxed(&e))?;
+    let host = url.host_str().unwrap_or_default();
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .resolve_to_addrs(host, &pinned)
+        .build()
+        .map_err(|e| boxed(&e))?;
+    let response = client.execute(request).await.map_err(|e| boxed(&e))?;
+    let mut answer = http::Response::builder().status(response.status());
+    for (name, value) in response.headers() {
+        answer = answer.header(name, value);
+    }
+    let body = response.bytes().await.map_err(|e| boxed(&e))?;
+    if body.len() > MAX_ANSWER {
+        return Err(boxed(&"the answer is too long"));
+    }
+    answer.body(body.to_vec()).map_err(|e| boxed(&e))
 }
 
 /// Sign in to the web server `server` for the cloud, as [`super::sign_in`]
@@ -165,4 +219,61 @@ pub async fn sign_in_for_cloud(
 /// Whether `error` says the user has to sign in again.
 pub fn needs_sign_in(error: &anyhow::Error) -> bool {
     error.is::<SignInNeeded>()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    /// A server on this machine that answers each request with a redirect to
+    /// `to`, and counts them.
+    async fn redirecting(to: &str) -> (String, Arc<AtomicUsize>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let heard = Arc::new(AtomicUsize::new(0));
+        let (count, to) = (heard.clone(), to.to_owned());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.read(&mut [0; 4096]).await;
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nlocation: {to}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        (url, heard)
+    }
+
+    #[tokio::test]
+    async fn a_refresh_reaches_only_the_public_internet() {
+        let (url, heard) = redirecting("http://example.com/").await;
+        let expired = serde_json::json!({"client_id": "c", "token_received_at": 1,
+            "token_response": {"access_token": "old", "token_type": "bearer",
+                               "expires_in": 60, "refresh_token": "once"}});
+        let refused = refreshed(&format!("{url}/mcp"), &expired.to_string(), false).await;
+        let refused = format!("{:#}", refused.unwrap_err());
+        assert!(refused.contains("not on the public internet"), "{refused}");
+        assert_eq!(heard.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_follows_no_redirect() {
+        let (elsewhere, sent_on) = redirecting("http://example.com/").await;
+        let (url, heard) = redirecting(&format!("{elsewhere}/token")).await;
+        let request = http::Request::builder()
+            .method("POST")
+            .uri(format!("{url}/token"))
+            .body(b"refresh_token=once".to_vec())
+            .unwrap();
+        let answer = guarded(request, Duration::from_secs(5), true)
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), 302);
+        assert_eq!(heard.load(Ordering::Relaxed), 1);
+        assert_eq!(sent_on.load(Ordering::Relaxed), 0);
+    }
 }

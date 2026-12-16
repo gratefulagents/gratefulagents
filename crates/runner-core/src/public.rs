@@ -1,9 +1,53 @@
 //! Whether an address is on the public internet. What a run has the cloud
-//! reach for it must be: a clone, or one of the user's web servers through
-//! the Grateful server, would otherwise reach the cluster, the cloud's own
-//! services, or the machine itself.
+//! reach for it must be: a clone, one of the user's web servers through the
+//! Grateful server, or a sign-in refreshed there, would otherwise reach the
+//! cluster, the cloud's own services, or the machine itself.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Why an address is not reached.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Unreached {
+    /// Its host could not be found, which may pass.
+    NotFound(String),
+    /// Its host is not on the public internet.
+    Private(String),
+    /// It names no host.
+    NoHost,
+}
+
+impl std::fmt::Display for Unreached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(host) => write!(f, "could not find {host}"),
+            Self::Private(host) => write!(f, "{host} is not on the public internet"),
+            Self::NoHost => f.write_str("the address names no host"),
+        }
+    }
+}
+
+impl std::error::Error for Unreached {}
+
+/// The addresses the host of `url` has now, all on the public internet
+/// unless `private` allows others: where to reach it, and nowhere else, so a
+/// name that resolves elsewhere later changes nothing. An address written as
+/// numbers is judged as it is.
+pub async fn addresses(url: &reqwest::Url, private: bool) -> Result<Vec<SocketAddr>, Unreached> {
+    let host = url.host_str().ok_or(Unreached::NoHost)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port_or_known_default().unwrap_or(443);
+    let found: Vec<SocketAddr> = match tokio::net::lookup_host((host, port)).await {
+        Ok(found) => found.collect(),
+        Err(_) => Vec::new(),
+    };
+    if found.is_empty() {
+        return Err(Unreached::NotFound(host.to_owned()));
+    }
+    if !private && !found.iter().all(|address| public(address.ip())) {
+        return Err(Unreached::Private(host.to_owned()));
+    }
+    Ok(found)
+}
 
 /// Whether `ip` is on the public internet: not this machine, a private or
 /// shared network, a link, or a block set aside.
@@ -86,5 +130,27 @@ mod tests {
         for open in ["140.82.112.3", "2606:50c0:8000::153", "64:ff9b::8c52:7003"] {
             assert!(public(open.parse().unwrap()), "{open}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_address_is_judged_by_where_its_name_leads() {
+        let url = |url: &str| reqwest::Url::parse(url).unwrap();
+        for private in [
+            "http://localhost:9/x",
+            "http://127.0.0.1/x",
+            "http://2130706433/x",
+            "http://0x7f.0.0.1/x",
+            "http://169.254.169.254/latest",
+            "http://[::ffff:10.0.0.1]/x",
+        ] {
+            let refused = addresses(&url(private), false).await;
+            assert!(
+                matches!(refused, Err(Unreached::Private(_))),
+                "{private}: {refused:?}"
+            );
+            assert!(addresses(&url(private), true).await.is_ok(), "{private}");
+        }
+        let found = addresses(&url("https://140.82.112.3/x"), false).await;
+        assert_eq!(found.unwrap(), ["140.82.112.3:443".parse().unwrap()]);
     }
 }

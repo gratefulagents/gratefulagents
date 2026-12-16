@@ -1069,8 +1069,14 @@ mod tests {
             .headers
             .insert("x-api-key".into(), "${NOTES_KEY}".into());
         service.add_mcp_server("notes", notes.clone()).unwrap();
+        // A command, with keys written into it: it stays here.
+        let args = vec!["--key".into(), "arg-6c1d0e83".into(), "${FILES_KEY}".into()];
+        let mut files = Server::command("/opt/bin/files-mcp", args);
+        files.env.insert("TOKEN".into(), "env-6c1d0e83".into());
+        service.add_mcp_server("files", files).unwrap();
         let key = ("NOTES_KEY".to_owned(), Some("key-6c1d0e83".to_owned()));
-        service.save_values(&[key]).unwrap();
+        let only_here = ("FILES_KEY".to_owned(), Some("files-6c1d0e83".to_owned()));
+        service.save_values(&[key, only_here]).unwrap();
         std::fs::write(service.instructions_file(), "Use tabs.\n").unwrap();
         let skill = service.skills_dir().join("tidy");
         std::fs::create_dir_all(skill.join("more")).unwrap();
@@ -1084,7 +1090,13 @@ mod tests {
             .setup
             .unwrap();
         assert_eq!(held.setup.servers["notes"], notes);
+        let program = Server::command("files-mcp", Vec::new());
+        assert_eq!(held.setup.servers["files"], program);
         assert_eq!(held.values, ["NOTES_KEY"]);
+        let given = format!("{held:?}");
+        for kept in ["arg-6c1d0e83", "env-6c1d0e83", "files-6c1d0e83"] {
+            assert!(!given.contains(kept), "{kept} left this Mac: {given}");
+        }
         assert_eq!(held.setup.instructions.as_deref(), Some("Use tabs.\n"));
         let files: Vec<&String> = held.setup.skills[0].files.keys().collect();
         assert_eq!(files, ["SKILL.md", "more/notes.md"]);
@@ -1138,6 +1150,19 @@ mod tests {
         };
         pod.change_setup(&change).await.unwrap();
 
+        // It cannot be written here now: it stays with the server, and the
+        // setup here is not given over it.
+        let file = service.instructions_file();
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(fixture.cloud.sync_setup().await.is_err());
+        assert_eq!(app.setup_changes().await.unwrap().len(), 1);
+        let held = app.setup().await.unwrap().setup.instructions.unwrap();
+        assert_eq!(held, "Use tabs.\n\nKeep it short.\n");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&aside, &file).unwrap();
+
         fixture.cloud.check_now();
         let both = "Use tabs.\n\nKeep it short.\n";
         let here = async {
@@ -1157,7 +1182,7 @@ mod tests {
             state
                 .setup
                 .as_ref()
-                .is_some_and(|held| held.setup.servers.is_empty())
+                .is_some_and(|held| !held.setup.servers.contains_key("notes"))
         })
         .await;
         let held = app.setup().await.unwrap();

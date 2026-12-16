@@ -18,7 +18,7 @@ use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus,
     HEARTBEAT, LeftRunning, LentGitHub, Limits, LiveItem, LiveText, Loaded, LoginStatus,
     MakeChange, Message, NewRun, NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Result,
-    Run, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
+    Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -435,7 +435,7 @@ impl RunnerClient {
 
     /// Make `change` to the user's setup, which the user allowed a call of
     /// this run to make.
-    pub async fn change_setup(&self, change: &runner_core::setup::Change) -> Result<SetupStatus> {
+    pub async fn change_setup(&self, change: &runner_core::setup::Change) -> Result<RunnerSetup> {
         let url = self.http.url(routes::RUNNER_SETUP, Some(&self.run));
         let change = MakeChange {
             change: change.clone(),

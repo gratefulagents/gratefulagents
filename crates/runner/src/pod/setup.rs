@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
-use api::{RunnerClient, SetupStatus, cloud_refuses};
+use api::{RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
 use runner_core::chatgpt::ModelChoice;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
 use runner_core::rules::Rule;
@@ -21,7 +21,7 @@ const COMMAND: &str = "it is a command on the user's Mac, so it runs only in run
 
 pub struct PodSetup {
     client: RunnerClient,
-    status: Mutex<SetupStatus>,
+    status: Mutex<RunnerSetup>,
     /// Where the skills are written out, for the agent to read.
     skills: PathBuf,
     /// The folder servers start in.
@@ -33,14 +33,14 @@ pub struct PodSetup {
 impl PodSetup {
     pub fn new(
         client: RunnerClient,
-        status: SetupStatus,
+        status: RunnerSetup,
         work: &Path,
         about: String,
         bearer: Bearer,
     ) -> Self {
         let setup = Self {
             client,
-            status: Mutex::new(SetupStatus::default()),
+            status: Mutex::new(RunnerSetup::default()),
             skills: work.join("skills"),
             work: work.into(),
             about,
@@ -50,7 +50,7 @@ impl PodSetup {
         setup
     }
 
-    fn now(&self) -> SetupStatus {
+    fn now(&self) -> RunnerSetup {
         self.status
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -58,9 +58,9 @@ impl PodSetup {
     }
 
     /// Go by `status` from now on, with its skills written out afresh.
-    fn keep(&self, status: SetupStatus) {
+    fn keep(&self, status: RunnerSetup) {
         let _ = std::fs::remove_dir_all(&self.skills);
-        for skill in &status.setup.skills {
+        for skill in &status.skills {
             let folder = self.skills.join(&skill.name);
             for (path, text) in &skill.files {
                 let path = folder.join(path);
@@ -76,7 +76,7 @@ impl PodSetup {
     /// The user's servers, as this run starts them.
     pub fn servers(&self) -> Vec<ToStart> {
         let status = self.now();
-        let servers = status.setup.servers.iter();
+        let servers = status.servers.iter();
         let usable = servers.filter(|(_, server)| !server.disabled);
         usable
             .map(|(name, server)| (name.clone(), self.start_of(name, server)))
@@ -85,8 +85,8 @@ impl PodSetup {
 
     /// How the server `name` starts here: on the web, through the server,
     /// which adds its headers and sign-in.
-    fn start_of(&self, name: &str, server: &Server) -> Result<Start, String> {
-        if server.url.is_none() {
+    fn start_of(&self, name: &str, server: &RunnerServer) -> Result<Start, String> {
+        if server.address.is_none() {
             return Err(COMMAND.into());
         }
         let relayed = Server {
@@ -112,18 +112,14 @@ impl Setup for PodSetup {
             "MCP servers, the user's own. In the cloud, web servers are reached through \
              Grateful's server, signed in there; commands run only on the user's Mac.\n",
         );
-        if status.setup.servers.is_empty() {
+        if status.servers.is_empty() {
             text.push_str("- none\n");
         }
-        for (name, server) in &status.setup.servers {
-            let url = server.url.as_deref();
+        for (name, server) in &status.servers {
             let notes = [
                 (server.disabled, "switched off"),
-                (url.is_none(), "runs only on the Mac"),
-                (
-                    url.is_some_and(|url| status.signed_in.iter().any(|kept| kept == url)),
-                    "signed in for the cloud",
-                ),
+                (server.address.is_none(), "runs only on the Mac"),
+                (server.signed_in, "signed in for the cloud"),
             ];
             let notes: Vec<&str> = notes
                 .iter()
@@ -134,7 +130,7 @@ impl Setup for PodSetup {
                 "- {} ({}): {}\n",
                 visible(name),
                 notes.join(", "),
-                server.describe()
+                described(server).describe()
             ));
         }
         let skills: Vec<String> = skills::find(&self.skills)
@@ -150,7 +146,7 @@ impl Setup for PodSetup {
         ));
         text.push_str(&format!(
             "\nStanding instructions for every project: {}\n",
-            match status.setup.instructions {
+            match status.instructions {
                 Some(_) => "as in your instructions above",
                 None => "none yet",
             }
@@ -166,8 +162,9 @@ impl Setup for PodSetup {
         Ok(text)
     }
 
+    /// What the pod knows of the server `name`: never what signs it in.
     async fn server(&self, name: &str) -> Result<Option<Server>> {
-        Ok(self.now().setup.servers.get(name).cloned())
+        Ok(self.now().servers.get(name).map(described))
     }
 
     async fn missing(&self, names: &[String]) -> Result<Vec<String>> {
@@ -190,7 +187,7 @@ impl Setup for PodSetup {
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
         let status = self.now();
-        let server = status.setup.servers.get(name);
+        let server = status.servers.get(name);
         Ok(server.map(|server| match server.disabled {
             true => Err("the user switched it off".to_owned()),
             false => self.start_of(name, server),
@@ -198,7 +195,7 @@ impl Setup for PodSetup {
     }
 
     async fn instructions(&self) -> Result<Option<String>> {
-        Ok(self.now().setup.instructions)
+        Ok(self.now().instructions)
     }
 
     async fn skills(&self) -> Result<Vec<Skill>> {
@@ -231,4 +228,17 @@ impl Setup for PodSetup {
             _ => None,
         }
     }
+}
+
+/// A server as the pod knows it, to show: its shown address, or the name of
+/// its program, and nothing else of its settings.
+fn described(server: &RunnerServer) -> Server {
+    let mut shown = match (&server.address, &server.program) {
+        (Some(address), _) => Server::url(address.clone()),
+        (None, program) => Server::command(program.clone().unwrap_or_default(), Vec::new()),
+    };
+    shown.disabled = server.disabled;
+    shown.startup_timeout_seconds = server.startup_timeout_seconds;
+    shown.timeout_seconds = server.timeout_seconds;
+    shown
 }

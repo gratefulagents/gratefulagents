@@ -1,15 +1,19 @@
 //! The user's setup in the cloud. The files here stay what counts: the app
 //! gives the server a copy whenever they change, and first makes here each
-//! change a run in the cloud made there, so neither side's is lost. The
-//! values servers' `${NAME}`s stand for go too; sign-ins do not, as each
-//! place keeps its own.
+//! change a run in the cloud made there, so neither side's is lost.
+//!
+//! A server that is a command goes only as its program's name, as it runs
+//! here alone and a key can be written into its arguments or variables. The
+//! values that web servers' addresses and headers name go too, for the
+//! server to sign their calls in; no other does. Sign-ins stay, as each place
+//! keeps its own.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::Result;
 use api::{Client, PushSetup, Setup, SetupStatus, SkillFiles};
-use runner_core::mcp::Config;
+use runner_core::mcp::{Config, Server};
 use service::Service;
 
 /// The most of a skill's folder that goes: what the agent writes is far less.
@@ -30,7 +34,28 @@ pub(crate) fn here(service: &Service) -> Result<PushSetup> {
             .collect(),
         servers: Config::load(&service.mcp_file())?.servers,
     };
-    let values = (*service.values()?).clone();
+    let mut setup = setup;
+    let mut named = Vec::new();
+    for server in setup.servers.values_mut() {
+        match &server.command {
+            Some(command) => {
+                *server = Server {
+                    command: Some(api::program(command)),
+                    disabled: server.disabled,
+                    startup_timeout_seconds: server.startup_timeout_seconds,
+                    timeout_seconds: server.timeout_seconds,
+                    ..Server::default()
+                }
+            }
+            None => named.extend(runner_core::mcp::names(server)),
+        }
+    }
+    let values = service.values()?;
+    let values = values
+        .iter()
+        .filter(|(name, _)| named.contains(name))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     Ok(PushSetup { setup, values })
 }
 
@@ -67,12 +92,20 @@ pub(crate) async fn sync(
     given: &mut Option<Vec<u8>>,
 ) -> Result<SetupStatus> {
     let changes = client.setup_changes().await?;
-    if let Some(last) = changes.last() {
-        for made in &changes {
-            // One that cannot be made here, as one already made, is let go.
-            let _ = service.make_cloud_change(&made.change);
+    // The service lets go of one that can never be made, as one made already;
+    // any other that fails stays with the server, and so do those after it.
+    let mut made = None;
+    for change in &changes {
+        if let Err(error) = service.make_cloud_change(&change.change) {
+            if let Some(made) = made {
+                client.forget_setup_changes(made).await?;
+            }
+            return Err(error.context("a change a run in the cloud made could not be made here"));
         }
-        client.forget_setup_changes(last.id).await?;
+        made = Some(change.id);
+    }
+    if let Some(made) = made {
+        client.forget_setup_changes(made).await?;
     }
     let push = here(service)?;
     let now = serde_json::to_vec(&push)?;

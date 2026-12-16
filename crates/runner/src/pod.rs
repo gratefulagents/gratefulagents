@@ -453,7 +453,7 @@ async fn run(
         Arc::new(setup)
     });
     let instructions = loaded.setup.as_ref();
-    let instructions = instructions.and_then(|status| status.setup.instructions.clone());
+    let instructions = instructions.and_then(|status| status.instructions.clone());
     // Commands reach GitHub through the gate, which alone holds the token.
     let env = match &loaded.github {
         Some(github) => {

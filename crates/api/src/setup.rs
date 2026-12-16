@@ -19,6 +19,7 @@ use axum::http::{HeaderName, header};
 use axum::response::{IntoResponse, Response};
 use runner_core::event::{Answer, Answerer, Event};
 use runner_core::mcp::{self, Server};
+use runner_core::public::Unreached;
 use runner_core::setup::{self, Change};
 use runner_core::skills;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,96 @@ pub struct SetupStatus {
     /// The addresses of the servers it has a sign-in to.
     #[serde(default)]
     pub signed_in: Vec<String>,
+}
+
+/// The user's setup as a runner gets it: what its agent may be told, and
+/// nothing that signs a server in. A whole [`Server`] never goes to a pod: a
+/// key can be written straight into its headers, address, args or `env`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunnerSetup {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<SkillFiles>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub servers: BTreeMap<String, RunnerServer>,
+    /// The names of the values the server holds.
+    #[serde(default)]
+    pub values: Vec<String>,
+}
+
+/// One of the user's servers, as a runner knows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunnerServer {
+    /// A web server's address, without user, password or query, to show.
+    /// None for a command, which runs on the Mac alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    /// The name of the program a command runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_timeout_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
+    /// Whether the cloud has a sign-in to it.
+    #[serde(default)]
+    pub signed_in: bool,
+}
+
+impl RunnerSetup {
+    /// What a runner gets of `setup`, whose `values` and sign-ins (by
+    /// address) only the server holds.
+    pub fn of(setup: &Setup, values: &BTreeMap<String, String>, signed_in: &[String]) -> Self {
+        let servers = setup.servers.iter().map(|(name, server)| {
+            let address = server.url.as_deref().map(|url| {
+                // As written: a value filled into its path is no runner's.
+                let filled = mcp::address(server, values).map(|(url, _)| url);
+                let signed = filled.as_ref().is_ok_and(|url| signed_in.contains(url));
+                (shown(url), signed)
+            });
+            let program = server.command.as_deref().map(program);
+            let known = RunnerServer {
+                signed_in: address.as_ref().is_some_and(|(_, signed)| *signed),
+                address: address.map(|(shown, _)| shown),
+                program: program.filter(|_| server.url.is_none()),
+                disabled: server.disabled,
+                startup_timeout_seconds: server.startup_timeout_seconds,
+                timeout_seconds: server.timeout_seconds,
+            };
+            (name.clone(), known)
+        });
+        Self {
+            instructions: setup.instructions.clone(),
+            skills: setup.skills.clone(),
+            servers: servers.collect(),
+            values: values.keys().cloned().collect(),
+        }
+    }
+}
+
+/// `url` as written, without what may sign it in: a user, a password, a
+/// query or a fragment.
+fn shown(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or_default();
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    match scheme {
+        "" => format!("{host}{path}"),
+        scheme => format!("{scheme}://{host}{path}"),
+    }
+}
+
+/// The name of the program `command` runs, without the folders it is in.
+pub fn program(command: &str) -> String {
+    let name = command.rsplit('/').next().unwrap_or(command);
+    name.split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// A change a run in the cloud made, which the app has yet to make on the
@@ -350,37 +441,23 @@ pub(crate) async fn pass(relay: Relay, request: Request) -> Response {
 /// The addresses the host of the server `name`, at `url`, has now, all on the
 /// public internet unless `private` allows others: a run must not reach the
 /// cluster, the cloud's own services or the server's machine through here.
-/// The call goes to these alone, so a name that resolves elsewhere later
-/// changes nothing.
+/// The call goes to these alone.
 pub async fn reachable(name: &str, url: &str, private: bool) -> Result<Vec<std::net::SocketAddr>> {
     let bad = |message: String| Error::new(Code::BadRequest, message);
     let url = reqwest::Url::parse(url).map_err(|_| bad(format!("{name} has no address.")))?;
-    let host = url
-        .host_str()
-        .map(|host| {
-            host.trim_start_matches('[')
-                .trim_end_matches(']')
-                .to_owned()
+    runner_core::public::addresses(&url, private)
+        .await
+        .map_err(|unreached| match unreached {
+            Unreached::NotFound(host) => Error::new(
+                Code::Unavailable,
+                format!("Could not find {host}, the host of {name}."),
+            ),
+            Unreached::Private(host) => bad(format!(
+                "{host}, the host of {name}, is not on the public internet, so runs in the \
+                 cloud cannot reach it."
+            )),
+            Unreached::NoHost => bad(format!("{name}'s address names no host.")),
         })
-        .ok_or_else(|| bad(format!("{name}'s address names no host.")))?;
-    let port = url.port_or_known_default().unwrap_or(443);
-    let found: Vec<std::net::SocketAddr> =
-        match tokio::net::lookup_host((host.as_str(), port)).await {
-            Ok(found) => found.collect(),
-            Err(_) => Vec::new(),
-        };
-    if found.is_empty() {
-        let message = format!("Could not find {host}, the host of {name}.");
-        return Err(Error::new(Code::Unavailable, message));
-    }
-    let public = |address: &std::net::SocketAddr| runner_core::public::public(address.ip());
-    if !private && !found.iter().all(public) {
-        return Err(bad(format!(
-            "{host}, the host of {name}, is not on the public internet, so runs in the cloud \
-             cannot reach it."
-        )));
-    }
-    Ok(found)
 }
 
 /// The client that reaches `relay`'s host at its pinned addresses alone.

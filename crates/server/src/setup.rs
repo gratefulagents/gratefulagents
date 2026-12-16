@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 
 use api::{
-    Code, Error, PushSetup, PushSignIn, Relay, Result, Runner, Setup, SetupChange, SetupStatus,
-    allowed, no_server, not_allowed, reachable,
+    Code, Error, PushSetup, PushSignIn, Relay, Result, Runner, RunnerSetup, Setup, SetupChange,
+    SetupStatus, allowed, no_server, not_allowed, reachable,
 };
 use runner_core::setup::Change;
 use sqlx::{PgExecutor, PgPool};
@@ -20,6 +20,8 @@ use crate::runs::{self, Tx};
 use crate::seal::{Sealer, TokenKey};
 
 const VALUES: &str = "setup.values";
+const BODY: &str = "setup.body";
+const CHANGE: &str = "setup.change";
 
 /// What a sealed sign-in is signed with, so one cannot stand for another.
 fn sign_in(url: &str) -> String {
@@ -47,14 +49,20 @@ impl Kept {
         lock: bool,
     ) -> Result<Option<(Setup, BTreeMap<String, String>)>> {
         let query = match lock {
-            true => "SELECT body, sealed_values FROM setup FOR UPDATE",
-            false => "SELECT body, sealed_values FROM setup",
+            true => "SELECT sealed_body, sealed_values FROM setup FOR UPDATE",
+            false => "SELECT sealed_body, sealed_values FROM setup",
         };
-        let row: Option<(String, Vec<u8>)> = sqlx::query_as(query)
+        let row: Option<(Vec<u8>, Vec<u8>)> = sqlx::query_as(query)
             .fetch_optional(executor)
             .await
             .map_err(db)?;
         let Some((body, sealed)) = row else {
+            return Ok(None);
+        };
+        let Some(body) = self.sealer.open(BODY, &body) else {
+            error!(
+                "the setup cannot be opened: GRATEFUL_TOKEN_KEY is not the key it was sealed with"
+            );
             return Ok(None);
         };
         let setup = serde_json::from_str(&body).map_err(|error| broken(&error))?;
@@ -79,11 +87,11 @@ impl Kept {
         let body = serde_json::to_string(setup).expect("plain data");
         let values = serde_json::to_string(values).expect("plain data");
         sqlx::query(
-            "INSERT INTO setup (only_one, body, sealed_values) VALUES (TRUE, $1, $2) \
-             ON CONFLICT (only_one) DO UPDATE SET body = EXCLUDED.body, \
+            "INSERT INTO setup (only_one, sealed_body, sealed_values) VALUES (TRUE, $1, $2) \
+             ON CONFLICT (only_one) DO UPDATE SET sealed_body = EXCLUDED.sealed_body, \
              sealed_values = EXCLUDED.sealed_values",
         )
-        .bind(body)
+        .bind(self.sealer.seal(BODY, &body))
         .bind(self.sealer.seal(VALUES, &values))
         .execute(&mut **tx)
         .await
@@ -108,15 +116,26 @@ impl Kept {
         })
     }
 
+    /// What a runner gets of `kept`.
+    async fn runner_of(
+        &self,
+        executor: impl PgExecutor<'_>,
+        kept: Option<(Setup, BTreeMap<String, String>)>,
+    ) -> Result<RunnerSetup> {
+        let status = self.status_of(executor, None).await?;
+        let (setup, values) = kept.unwrap_or_default();
+        Ok(RunnerSetup::of(&setup, &values, &status.signed_in))
+    }
+
     pub(crate) async fn status(&self, pool: &PgPool) -> Result<SetupStatus> {
         let kept = self.read(pool, false).await?;
         self.status_of(pool, kept).await
     }
 
     /// What a runner starts from, if the app gave a setup.
-    pub(crate) async fn loaded(&self, pool: &PgPool) -> Result<Option<SetupStatus>> {
+    pub(crate) async fn loaded(&self, pool: &PgPool) -> Result<Option<RunnerSetup>> {
         match self.read(pool, false).await? {
-            Some(kept) => self.status_of(pool, Some(kept)).await.map(Some),
+            Some(kept) => self.runner_of(pool, Some(kept)).await.map(Some),
             None => Ok(None),
         }
     }
@@ -126,7 +145,7 @@ impl Kept {
         let mut tx = runs::begin(pool).await?;
         self.read(&mut *tx, true).await?;
         // The app may not have made them yet.
-        for made in pending(&mut tx).await? {
+        for made in self.pending(&mut tx).await? {
             let _ = setup.apply(&made.change);
         }
         self.write(&mut tx, &setup, &values).await?;
@@ -137,7 +156,7 @@ impl Kept {
 
     pub(crate) async fn changes(&self, pool: &PgPool) -> Result<Vec<SetupChange>> {
         let mut connection = pool.acquire().await.map_err(db)?;
-        pending(&mut connection).await
+        self.pending(&mut connection).await
     }
 
     pub(crate) async fn forget_changes(&self, pool: &PgPool, through: i64) -> Result<()> {
@@ -183,7 +202,7 @@ impl Kept {
         pool: &PgPool,
         runner: &Runner,
         change: Change,
-    ) -> Result<SetupStatus> {
+    ) -> Result<RunnerSetup> {
         let id = run_id(&runner.run)?;
         let mut tx = runs::begin(pool).await?;
         runs::lock(&mut tx, id).await?.leads(runner)?;
@@ -211,21 +230,22 @@ impl Kept {
         let kept = self.read(&mut *tx, true).await?;
         // Made already, for each call that asked for it.
         if unmade.is_none() {
-            return self.status_of(&mut *tx, kept).await;
+            return self.runner_of(&mut *tx, kept).await;
         }
         let (mut setup, values) = kept.unwrap_or_default();
         setup
             .apply(&change)
             .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?;
         self.write(&mut tx, &setup, &values).await?;
-        sqlx::query("INSERT INTO setup_changes (body) VALUES ($1)")
-            .bind(serde_json::to_string(&change).expect("plain data"))
+        let change = serde_json::to_string(&change).expect("plain data");
+        sqlx::query("INSERT INTO setup_changes (sealed) VALUES ($1)")
+            .bind(self.sealer.seal(CHANGE, &change))
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        let status = self.status_of(&mut *tx, Some((setup, values))).await?;
+        let runner = self.runner_of(&mut *tx, Some((setup, values))).await?;
         runs::commit(tx).await?;
-        Ok(status)
+        Ok(runner)
     }
 
     /// Where `runner`'s call to the web server `name` goes, signed in.
@@ -271,7 +291,7 @@ impl Kept {
                 pinned,
             });
         };
-        match runner_core::mcp::refreshed(&url, &kept).await {
+        match runner_core::mcp::refreshed(&url, &kept, self.private).await {
             Ok((token, again)) => {
                 if let Some(again) = again {
                     sqlx::query("UPDATE sign_ins SET sealed = $2 WHERE url = $1")
@@ -299,18 +319,27 @@ impl Kept {
     }
 }
 
-/// The changes the app has not made yet, oldest first.
-async fn pending(connection: &mut sqlx::PgConnection) -> Result<Vec<SetupChange>> {
-    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, body FROM setup_changes ORDER BY id")
-        .fetch_all(connection)
-        .await
-        .map_err(db)?;
-    rows.into_iter()
-        .map(|(id, body)| {
-            let change = serde_json::from_str(&body).map_err(|error| broken(&error))?;
-            Ok(SetupChange { id, change })
-        })
-        .collect()
+impl Kept {
+    /// The changes the app has not made yet, oldest first.
+    async fn pending(&self, connection: &mut sqlx::PgConnection) -> Result<Vec<SetupChange>> {
+        let rows: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT id, sealed FROM setup_changes ORDER BY id")
+                .fetch_all(connection)
+                .await
+                .map_err(db)?;
+        rows.into_iter()
+            .filter_map(|(id, sealed)| {
+                let Some(body) = self.sealer.open(CHANGE, &sealed) else {
+                    error!(
+                        "a change to the setup cannot be opened: GRATEFUL_TOKEN_KEY is not its key"
+                    );
+                    return None;
+                };
+                let change = serde_json::from_str(&body).map_err(|error| broken(&error));
+                Some(change.map(|change| SetupChange { id, change }))
+            })
+            .collect()
+    }
 }
 
 fn broken(error: &serde_json::Error) -> Error {

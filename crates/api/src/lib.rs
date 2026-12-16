@@ -92,8 +92,9 @@ pub use runner_core::chatgpt::Limits;
 pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
 pub use setup::{
-    ForgetSignIn, MakeChange, PushSetup, PushSignIn, Relay, Setup, SetupChange, SetupStatus,
-    SkillFiles, allowed, cloud_refuses, no_server, not_allowed, reachable,
+    ForgetSignIn, MakeChange, PushSetup, PushSignIn, Relay, RunnerServer, RunnerSetup, Setup,
+    SetupChange, SetupStatus, SkillFiles, allowed, cloud_refuses, no_server, not_allowed, program,
+    reachable,
 };
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -506,7 +507,7 @@ pub struct Loaded {
     pub github: Option<GitHub>,
     /// The user's own setup, if the server has it.
     #[serde(default)]
-    pub setup: Option<SetupStatus>,
+    pub setup: Option<RunnerSetup>,
 }
 
 /// One change a runner makes, following the event numbered `after`.

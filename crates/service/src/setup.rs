@@ -122,18 +122,27 @@ impl Service {
     }
 
     /// Make here a change that a run in the cloud made to the server's copy
-    /// of the setup, which the user allowed there.
+    /// of the setup, which the user allowed there. One that is made already,
+    /// or whose server, skill or paragraph is gone, has nothing left to do;
+    /// an error means it could not be made now.
     pub fn make_cloud_change(&self, change: &Change) -> Result<()> {
+        let servers = || Config::load(&self.mcp_file()).map(|config| config.servers);
+        let said = || self.instructions().map(Option::unwrap_or_default);
         match change {
             Change::AddServer { name, server } => self.set_mcp_server(name, server.clone()),
+            Change::RemoveServer { name } | Change::SwitchServer { name, .. }
+                if !servers()?.contains_key(name) =>
+            {
+                Ok(())
+            }
             Change::RemoveServer { name } => self.remove_mcp_server(name),
             Change::SwitchServer { name, on } => self.switch_mcp_server(name, *on),
+            Change::Remember { text } if agent::forgotten(&said()?, text).is_some() => Ok(()),
             Change::Remember { text } => {
                 self.change_instructions(|now| Ok(agent::remembered(now, text)))
             }
             Change::Forget { text } => self.change_instructions(|now| {
-                agent::forgotten(now, text)
-                    .context("the standing instructions have no such paragraph")
+                Ok(agent::forgotten(now, text).unwrap_or_else(|| now.to_owned()))
             }),
             Change::WriteSkill {
                 name,
@@ -141,8 +150,14 @@ impl Service {
                 text,
                 files,
             } => self.write_skill(name, description, text, files),
+            Change::RemoveSkill { name } if !self.skills_dir().join(name).exists() => Ok(()),
             Change::RemoveSkill { name } => self.remove_skill(name),
-            other => anyhow::bail!("a run in the cloud cannot make {other:?}"),
+            // Never made in the cloud, so there is nothing to make here.
+            Change::Connect { .. }
+            | Change::SignIn { .. }
+            | Change::SetDefaults { .. }
+            | Change::AllowCommand { .. }
+            | Change::ForgetCommand { .. } => Ok(()),
         }
     }
 
