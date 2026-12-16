@@ -117,6 +117,15 @@ impl TokenReviews {
 impl Reviewer for TokenReviews {
     fn review<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Review>>> {
         Box::pin(async move {
+            // A service account's token is a JWT; nothing else is worth
+            // asking about.
+            let part = |part: &str| {
+                let base64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+                !part.is_empty() && part.bytes().all(base64url)
+            };
+            if token.split('.').count() != 3 || !token.split('.').all(part) {
+                return Ok(None);
+            }
             let reviews: Api<TokenReview> = Api::all(self.0.clone());
             // As JSON, because the spec's types differ between the versions
             // of Kubernetes that k8s-openapi can be built for.

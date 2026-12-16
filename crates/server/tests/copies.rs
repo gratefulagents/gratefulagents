@@ -119,6 +119,38 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn text_postgres_will_not_keep_as_it_is_is_kept_anyway() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        // Postgres keeps no NUL in text.
+        let run = a.client().create_run(&new_run("a\0b\nmore")).await.unwrap();
+        assert_eq!(run.title, "ab");
+        let (first, _) = launches.next().await;
+        a.client().send_message(&run.id, "x\0y").await.unwrap();
+        let one = a.runner(&first);
+        let taken = save(&one, 0, Change::TakeInputs).await.unwrap();
+        assert_eq!(taken.inputs, [user("a\0b\nmore"), user("x\0y")]);
+        let append = Change::Append {
+            events: vec![reply("\0")],
+        };
+        save(&one, 2, append).await.unwrap();
+        assert_eq!(one.load().await.unwrap().events[2], reply("\0"));
+
+        // Live text past a mebibyte waits until it is saved.
+        let mut watch = a.client().watch_run(&run.id, 3).await.unwrap();
+        let live = |text: String| LiveText {
+            after: 3,
+            live: vec![LiveItem(Live::Text(text))],
+        };
+        one.post_live(&live("\0a".into())).await.unwrap();
+        assert_eq!(next(&mut watch).await, Update::Live(Live::Text("a".into())));
+        one.post_live(&live("b".repeat(1 << 20))).await.unwrap();
+        one.post_live(&live("c".into())).await.unwrap();
+        assert_eq!(next(&mut watch).await, Update::Live(Live::Text("c".into())));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_lost_listener_misses_nothing() {
         let (database, openai) = (Database::new().await, OpenAi::start().await);
         let launches = Launches::default();
@@ -218,10 +250,17 @@ mod postgres {
         a.server.push_login(login(&stale, "r1", 0)).await.unwrap();
         openai.answer(Answer::Status(503, "{}"));
         assert_eq!(code(a.server.access_token().await), Code::Unavailable);
+        // Those who ask meanwhile hear the same, without asking OpenAI.
+        assert_eq!(code(a.server.access_token().await), Code::Unavailable);
+        assert!(a.server.login().await.unwrap().signed_in);
+        assert_eq!(openai.refreshes(), ["r1"]);
+        // A new sign-in is tried at once, and an answer that is not about
+        // the token is not taken as its end.
+        a.server.push_login(login(&stale, "r2", 0)).await.unwrap();
         openai.answer(Answer::Status(400, r#"{"error":"invalid_request"}"#));
         assert_eq!(code(a.server.access_token().await), Code::Unavailable);
         assert!(a.server.login().await.unwrap().signed_in);
-        assert_eq!(openai.refreshes(), ["r1", "r1"]);
+        assert_eq!(openai.refreshes(), ["r1", "r2"]);
 
         // Every way OpenAI says a refresh token will not do again.
         for (status, body) in [
@@ -255,7 +294,7 @@ mod postgres {
         let nowhere = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
         let c = Replica::serve(open(&database.url, &nowhere).await).await;
-        c.server.push_login(login(&stale, "r2", 0)).await.unwrap();
+        c.server.push_login(login(&stale, "r3", 0)).await.unwrap();
         assert_eq!(code(c.server.access_token().await), Code::Unavailable);
         assert!(c.server.login().await.unwrap().signed_in);
     }

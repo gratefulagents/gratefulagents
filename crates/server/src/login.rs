@@ -10,7 +10,7 @@
 //! window, which is one UPDATE long; this keeps it that short, and never
 //! tries a refused token again.
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, anyhow};
 use api::{AccessToken, Code, Error, LoginStatus, PushLogin, Result};
@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use sqlx::{PgExecutor, PgPool};
 use tracing::{error, info, warn};
 
-use crate::db;
 use crate::runs::{begin, commit};
+use crate::{db, digest};
 
 /// Refresh once fewer seconds than this are left, so that a token handed
 /// out works for at least another minute, whatever the clocks say.
@@ -32,6 +32,9 @@ const FRESH_FOR: i64 = 300;
 /// Codex's, which the desktop signs in as.
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const REFRESH_TIME: Duration = Duration::from_secs(30);
+/// How long after a refresh fails before this copy tries the same token
+/// again.
+const TRY_AGAIN: Duration = Duration::from_secs(10);
 const REVOKE_TIME: Duration = Duration::from_secs(10);
 
 /// The key that seals the tokens in the database: 32 bytes.
@@ -62,7 +65,9 @@ pub(crate) struct Login {
     revoke_url: String,
     key: RandomizedNonceKey,
     /// One caller on this copy waits for the row's lock; the rest wait here.
-    refreshing: tokio::sync::Mutex<()>,
+    /// It holds the refresh token that last failed to refresh, by its digest,
+    /// and when, so that those waiting do not each try it again at once.
+    refreshing: tokio::sync::Mutex<Option<([u8; 32], Instant)>>,
 }
 
 /// The login row: the sealed tokens, when the access token expires, and
@@ -113,7 +118,7 @@ impl Login {
             revoke_url: format!("{openai}/oauth/revoke"),
             key: RandomizedNonceKey::new(&AES_256_GCM, &key.0)
                 .map_err(|_| anyhow!("the token key does not fit AES-256-GCM"))?,
-            refreshing: tokio::sync::Mutex::new(()),
+            refreshing: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -181,7 +186,7 @@ impl Login {
         if let Some(tokens) = self.read(pool).await?.filter(Tokens::is_fresh) {
             return Ok(tokens.access_token());
         }
-        let _one = self.refreshing.lock().await;
+        let mut failed = self.refreshing.lock().await;
         if let Some(tokens) = self.read(pool).await?.filter(Tokens::is_fresh) {
             return Ok(tokens.access_token());
         }
@@ -199,8 +204,17 @@ impl Login {
         if tokens.is_fresh() {
             return Ok(tokens.access_token());
         }
+        let spent = digest(&tokens.refresh);
+        if let Some((token, at)) = *failed
+            && token == spent
+            && at.elapsed() < TRY_AGAIN
+        {
+            let message = "Could not refresh the ChatGPT sign-in just now.";
+            return Err(Error::new(Code::Unavailable, message));
+        }
         match self.refresh(&tokens).await {
             Ok(fresh) => {
+                *failed = None;
                 self.keep(&mut tx, &fresh).await?;
                 commit(tx).await?;
                 info!("refreshed the ChatGPT sign-in");
@@ -218,6 +232,7 @@ impl Login {
                 ))
             }
             Err(Refresh::Failed(why)) => {
+                *failed = Some((spent, Instant::now()));
                 warn!("could not refresh the ChatGPT sign-in: {why}");
                 let message = format!("Could not refresh the ChatGPT sign-in just now: {why}");
                 Err(Error::new(Code::Unavailable, message))
