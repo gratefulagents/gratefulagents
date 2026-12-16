@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus};
-use crate::tools::{Question, Reach, Tools};
+use crate::tools::{Decider, Question, Reach, Tools};
 use crate::{Store, Tokens, review, sandbox, skills};
 
 /// What a run that cannot reach the user's setup, as in a pod, is told.
@@ -178,13 +178,13 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         // A change to Grateful's own setup is the user's alone: the reviewer
         // never answers it, and only the user's answer to this very call
         // counts, so "always" covers no later change.
-        let permission = |events: &[Event]| match question.user_only {
-            true => event::permission(&own(events, call), call, None),
-            false => event::permission(events, call, question.always()),
+        let permission = |events: &[Event]| match question.decider {
+            Decider::UserEachTime => event::permission(&own(events, call), call, None),
+            _ => event::permission(events, call, question.always()),
         };
         let mut permission_now = permission(events);
         if permission_now == Permission::Unasked
-            && !question.user_only
+            && question.decider == Decider::Reviewer
             && !review::refused_too_often(events)
         {
             let workspace = &self.tools.workspace;

@@ -5,9 +5,11 @@ mod pod;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
+use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
 use runner_core::chatgpt::{self, SignInMethod, SignInPrompt, SignedOut};
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
 use runner_core::mcp::{Server, Status};
@@ -270,20 +272,32 @@ async fn mcp(service: &Service, command: Mcp) -> Result<()> {
     Ok(())
 }
 
+/// The terminal's settings from before it hid what is typed, while it does.
+static SHOWN: Mutex<Option<Termios>> = Mutex::new(None);
+
 /// A line typed at the terminal, without showing it.
 fn read_hidden() -> Result<String> {
-    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
     let stdin = std::io::stdin();
     let shown = tcgetattr(&stdin)?;
     let mut hidden = shown.clone();
     hidden.local_flags.remove(LocalFlags::ECHO);
+    *SHOWN.lock().unwrap_or_else(PoisonError::into_inner) = Some(shown);
     tcsetattr(&stdin, SetArg::TCSANOW, &hidden)?;
     let mut line = String::new();
     let read = stdin.read_line(&mut line);
-    tcsetattr(&stdin, SetArg::TCSANOW, &shown)?;
+    show_typing();
     eprintln!();
     read?;
     Ok(line.trim().to_owned())
+}
+
+/// Show what is typed again, if it is hidden: reading it cannot be called
+/// off, so whoever stops waiting for it does this.
+fn show_typing() {
+    let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(shown) = shown.take() {
+        let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, &shown);
+    }
 }
 
 fn find(service: &Service, here: &Path, name: &str) -> Result<McpServer> {
@@ -369,7 +383,10 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                             let (answer, values) = answer;
                             service.answer_with(&run.id, &call_id, answer, values).await?;
                         }
-                        _ = tokio::signal::ctrl_c() => service.cancel_run(&run.id).await?,
+                        _ = tokio::signal::ctrl_c() => {
+                            show_typing();
+                            service.cancel_run(&run.id).await?;
+                        }
                     }
                 }
                 Event::Answered {

@@ -56,6 +56,18 @@ pub enum Reach {
     Reviewed,
 }
 
+/// Who may answer a [`Question`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decider {
+    /// The reviewer, or the user when it cannot decide.
+    Reviewer,
+    /// Only the user.
+    User,
+    /// Only the user, and each time: what it allows would steer every later
+    /// run too, so "always" covers no other call.
+    UserEachTime,
+}
+
 /// Permission a call needs first, from the reviewer or the user.
 pub struct Question {
     /// Exactly what they would allow.
@@ -64,9 +76,7 @@ pub struct Question {
     /// Whether allowing it always covers every call of the tool, whatever
     /// its scope, rather than the same scope again.
     pub whole_tool: bool,
-    /// Only the user may answer, and only for this call: what it allows
-    /// would steer every later run too.
-    pub user_only: bool,
+    pub decider: Decider,
     /// The names of values the user is asked to type in with their answer,
     /// which never reach the run.
     pub secrets: Vec<String>,
@@ -118,14 +128,25 @@ impl Tools {
                 if sandbox::ENFORCED && !shell.wants_out() {
                     return None;
                 }
+                let free = shell.sandbox_permissions.as_deref() == Some(ASK_USER);
+                let mut reason = shell
+                    .justification
+                    .filter(|reason| !reason.trim().is_empty())
+                    .unwrap_or_else(|| "Run this command with your full permissions?".into());
+                if free {
+                    reason.push_str(
+                        " It would run with no sandbox at all, so nothing would keep it from \
+                         your Grateful sign-ins and setup.",
+                    );
+                }
                 Some(Question {
                     scope: shell.command,
-                    reason: shell
-                        .justification
-                        .filter(|reason| !reason.trim().is_empty())
-                        .unwrap_or_else(|| "Run this command with your full permissions?".into()),
+                    reason,
                     whole_tool: false,
-                    user_only: false,
+                    decider: match free {
+                        true => Decider::User,
+                        false => Decider::Reviewer,
+                    },
                     secrets: Vec::new(),
                 })
             }
@@ -136,7 +157,7 @@ impl Tools {
                     scope: outside.join("\n"),
                     reason: "Change files that need your permission?".into(),
                     whole_tool: false,
-                    user_only: false,
+                    decider: Decider::Reviewer,
                     secrets: Vec::new(),
                 })
             }
@@ -214,12 +235,12 @@ impl Tools {
             // The names OpenAI's models know from Codex.
             shell["properties"]["sandbox_permissions"] = json!({
                 "type": "string",
-                "enum": ["use_default", ESCALATED],
-                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first."),
+                "enum": ["use_default", ESCALATED, ASK_USER],
+                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {ASK_USER} only when a command's output tells you to."),
             });
             shell["properties"]["justification"] = json!({
                 "type": "string",
-                "description": format!("With {ESCALATED}: a short question asking to allow this, saying what it is for and how it serves what the user asked."),
+                "description": "With either: a short question asking to allow this, saying what it is for and how it serves what the user asked.",
             });
         }
         let mut tools = vec![
@@ -289,6 +310,20 @@ fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
 }
 
 const ESCALATED: &str = "require_escalated";
+/// For a command that cannot run where the reviewer may let it: see
+/// [`SANDBOXES_ITSELF`].
+const ASK_USER: &str = "require_user";
+
+/// What the system says when a command in a sandbox makes one of its own, as
+/// `swift build`, Homebrew and Xcode do. It allows only one.
+const NESTED: [&str; 2] = [
+    "sandbox_apply: Operation not permitted",
+    "sandbox initialization failed: Operation not permitted",
+];
+const SANDBOXES_ITSELF: &str = "[This command makes a sandbox of its own, which it cannot do \
+    inside Grateful's. If it has an option to leave its own out, as swift build has \
+    --disable-sandbox, use that. Otherwise run it again with sandbox_permissions set to \
+    require_user: the user decides, and it runs without Grateful's sandbox.]";
 
 #[derive(Deserialize)]
 struct Shell {
@@ -300,7 +335,10 @@ struct Shell {
 
 impl Shell {
     fn wants_out(&self) -> bool {
-        self.sandbox_permissions.as_deref() == Some(ESCALATED)
+        matches!(
+            self.sandbox_permissions.as_deref(),
+            Some(ESCALATED | ASK_USER)
+        )
     }
 }
 
@@ -328,6 +366,7 @@ impl Tools {
         let path = output_file(outputs, call, "log");
         let file = std::fs::File::create(&path)?;
 
+        let mut limited = true;
         let mut shell = match sandbox {
             Some(sandbox) => {
                 ensure!(sandbox::ENFORCED, "the user has not allowed this command");
@@ -337,7 +376,10 @@ impl Tools {
                 Some(own) if reach == Reach::Reviewed && sandbox::ENFORCED => {
                     own.reviewed(&user_shell())
                 }
-                _ => Command::new(user_shell()),
+                _ => {
+                    limited = false;
+                    Command::new(user_shell())
+                }
             },
         };
         let mut child = shell
@@ -369,8 +411,15 @@ impl Tools {
         };
         drop(group);
 
-        let output = shorten(&tokio::fs::read(&path).await?, &path);
-        Ok((status, format!("{output}\n[{ending}]")))
+        let full = tokio::fs::read(&path).await?;
+        let mut output = format!("{}\n[{ending}]", shorten(&full, &path));
+        if limited && status == ToolStatus::Error {
+            let full = String::from_utf8_lossy(&full);
+            if NESTED.iter().any(|sign| full.contains(sign)) {
+                output.push_str(&format!("\n{SANDBOXES_ITSELF}"));
+            }
+        }
+        Ok((status, output))
     }
 }
 

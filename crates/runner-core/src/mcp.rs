@@ -223,16 +223,31 @@ fn expand(text: &str, values: &Values) -> Result<String> {
             .find('}')
             .context("a value has ${ without a closing }")?;
         let name = &rest[start + 2..start + end];
-        let value = match values.get(name) {
-            Some(value) => value.clone(),
-            None => std::env::var(name)
-                .with_context(|| format!("there is no value for ${{{name}}}: none was typed in, and no environment variable has it"))?,
-        };
+        let value = value(name, values).with_context(|| {
+            format!("there is no value for ${{{name}}}: none was typed in, and no environment variable has it")
+        })?;
         expanded.push_str(&value);
         rest = &rest[start + end + 1..];
     }
     expanded.push_str(rest);
     Ok(expanded)
+}
+
+fn value(name: &str, values: &Values) -> Option<String> {
+    values
+        .get(name)
+        .cloned()
+        .or_else(|| std::env::var(name).ok())
+}
+
+/// The values `server` is given for its `${NAME}`s.
+fn given(server: &Server, values: &Values) -> Values {
+    let named = names(server).into_iter();
+    Arc::new(
+        named
+            .filter_map(|name| Some((name.clone(), value(&name, values)?)))
+            .collect(),
+    )
 }
 
 /// The names `server` refers to as `${NAME}`.
@@ -514,7 +529,7 @@ impl Servers {
             scope,
             reason: format!("Let the {server} server run {tool} with these arguments?"),
             whole_tool: true,
-            user_only: false,
+            decider: tools::Decider::Reviewer,
             secrets: Vec::new(),
         }
     }
@@ -630,7 +645,7 @@ impl Running {
         let log = server
             .command
             .is_some()
-            .then(|| (log_file(home, &name), values.clone()));
+            .then(|| (log_file(home, &name), given(&server, &values)));
         let (named, home) = (name.clone(), home.to_owned());
         let task = tokio::spawn(async move {
             let started = connect(&named, &server, &dir, &home, &values);
@@ -672,7 +687,10 @@ impl Running {
         let bytes = std::fs::read(path).ok()?;
         let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(MAX_LOG)..]);
         let mut text = text.trim().to_owned();
-        for (name, value) in values.iter().filter(|(_, value)| !value.is_empty()) {
+        let mut values: Vec<_> = values.iter().filter(|(_, v)| !v.is_empty()).collect();
+        // A value may be part of a longer one.
+        values.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+        for (name, value) in values {
             text = text.replace(value.as_str(), &format!("${{{name}}}"));
         }
         let lines: Vec<&str> = text.lines().collect();

@@ -502,8 +502,8 @@ impl Render for McpPage {
                         .child(div().text_sm().text_color(theme.muted_foreground).child(
                             "A server gives the agent more tools. A server that is a \
                                      command runs outside Grateful's sandbox, with your \
-                                     permissions. The agent asks you before each call, unless you \
-                                     allow that tool for the rest of a run.",
+                                     permissions. The reviewer checks each call the agent makes, \
+                                     and asks you when it cannot decide.",
                         )),
                 )
                 .children(self.error.clone().map(|error| {

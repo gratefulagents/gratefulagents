@@ -3,11 +3,10 @@
 //! new runs use, through the tools `setup` and `change_setup`.
 //!
 //! Every change is the user's to answer: the reviewer never answers one, and
-//! "always" never covers one. What
-//! the user is asked is in our own words, with exactly what would be saved,
-//! and that is what is saved. A secret is never in it: the settings name it
-//! as `${NAME}`, and the user types its value into the question, which keeps
-//! it apart from the run.
+//! "always" never covers one. What the user is asked is in our own words, with
+//! exactly what would be saved, and that is what is saved. A secret is never
+//! in it: the settings name it as `${NAME}`, and the user types its value into
+//! the question, which keeps it apart from the run.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,9 +20,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
-
 use crate::skills::{self, Skill};
-use crate::tools::{Question, visible};
+use crate::tools::{Decider, Question, visible};
 
 /// The tool that shows the setup and the guide, and changes nothing.
 pub const SHOW: &str = "setup";
@@ -194,8 +192,14 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
                     "${{{name}}} cannot name a value: use letters, digits and _"
                 );
             }
-            let secrets = setup.missing(&names).await?;
+            let missing = setup.missing(&names).await?;
+            // The same settings again: the user means to type its values anew,
+            // as when one was wrong or has run out.
+            let again = old.as_ref() == Some(server) && !names.is_empty();
             let what = match old {
+                Some(_) if again => {
+                    format!("Set up your MCP server {name} again? Its settings stay as they are.")
+                }
                 Some(old) => format!(
                     "Change your MCP server {name}, for every run? Now it is {}.",
                     old.describe()
@@ -209,16 +213,28 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
                 }
                 None => "Runs will connect to this address and send it what the agent asks.",
             };
-            let typed = match secrets.is_empty() {
-                true => "",
-                false => {
+            let mut reason = format!("{what} {risk} The reviewer checks each call to its tools.");
+            let known: Vec<String> = names
+                .iter()
+                .filter(|name| !missing.contains(name))
+                .cloned()
+                .collect();
+            if !known.is_empty() {
+                reason.push_str(&format!(
+                    " It is given these, which you typed in before or have in your environment: {}.",
+                    known.join(", ")
+                ));
+            }
+            let secrets = if again { names } else { missing };
+            if !secrets.is_empty() {
+                reason.push_str(
                     " Type each value it needs below: it is kept on this computer for you \
-                     alone, apart from the settings, and the agent never sees it."
-                }
-            };
-            let reason = format!(
-                "{what} {risk} Calls to its tools go beyond the sandbox, so each is reviewed as anything else that does.{typed}"
-            );
+                     alone, apart from the settings, and the agent never sees it.",
+                );
+            }
+            if again && !known.is_empty() {
+                reason.push_str(" Leave one empty to keep the value you have.");
+            }
             (settings(name, server), reason, secrets)
         }
         Change::RemoveServer { name } => {
@@ -243,7 +259,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             let reason = format!(
                 "Sign in to your MCP server {name}? Grateful opens its sign-in page in your \
                  browser. Once you sign in there, the agent can use {name} with your account, \
-                 asking you before each call."
+                 and the reviewer checks each call."
             );
             (settings(name, &server), reason, Vec::new())
         }
@@ -317,7 +333,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
         scope,
         reason,
         whole_tool: false,
-        user_only: true,
+        decider: Decider::UserEachTime,
         secrets,
     })
 }
