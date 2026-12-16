@@ -129,6 +129,14 @@ pub struct Repo {
     pub pushed_at: Option<jiff::Timestamp>,
 }
 
+/// The files of a repository, folders ending in a slash.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Files {
+    pub paths: Vec<String>,
+    /// Whether there were more than GitHub gives at once.
+    pub cut: bool,
+}
+
 /// Why GitHub did not give what was asked for, for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Problem {
@@ -206,15 +214,49 @@ impl Api {
         Ok((repos, more))
     }
 
+    /// The files and folders of the repository `name`, such as
+    /// `octocat/hello-world`, on `branch`, and whether GitHub left some out
+    /// of so many. Without a token, a public repository's alone.
+    pub async fn files(&self, token: &str, name: &str, branch: &str) -> Result<Files, Problem> {
+        #[derive(Deserialize)]
+        struct Tree {
+            tree: Vec<Entry>,
+            #[serde(default)]
+            truncated: bool,
+        }
+        #[derive(Deserialize)]
+        struct Entry {
+            path: String,
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let path = format!("/repos/{name}/git/trees/{branch}?recursive=1");
+        let (tree, _): (Tree, _) = self.get(&path, token).await?;
+        let paths = tree
+            .tree
+            .into_iter()
+            .filter_map(|entry| match &*entry.kind {
+                "blob" => Some(entry.path),
+                "tree" => Some(format!("{}/", entry.path)),
+                // A submodule, whose files are elsewhere.
+                _ => None,
+            });
+        Ok(Files {
+            paths: paths.collect(),
+            cut: tree.truncated,
+        })
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         token: &str,
     ) -> Result<(T, HeaderMap), Problem> {
-        let reply = self
-            .http
-            .get(format!("{}{path}", self.url))
-            .header(AUTHORIZATION, format!("Bearer {token}"))
+        let mut request = self.http.get(format!("{}{path}", self.url));
+        if !token.is_empty() {
+            request = request.header(AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let reply = request
             .header("Accept", "application/vnd.github+json")
             .send()
             .await
@@ -234,6 +276,12 @@ impl Api {
             }
             StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS if limited() => {
                 return Err(away("it was asked too often. Try again in a while."));
+            }
+            StatusCode::NOT_FOUND => {
+                return Err(Problem::Refused(
+                    "GitHub has no such repository or branch, or the token does not reach it."
+                        .into(),
+                ));
             }
             status if status.is_server_error() => {
                 return Err(away(&format!("it answered {status}.")));
@@ -346,6 +394,35 @@ mod tests {
         let last = "link: <https://api.github.com/user/repos?page=1>; rel=\"prev\"\r\n";
         let (api, _) = asked(reply("200 OK", last, "[]")).await;
         assert_eq!(api.repos("t", 3).await.unwrap(), (Vec::new(), false));
+    }
+
+    #[tokio::test]
+    async fn the_files_of_a_branch_come_in_one_answer() {
+        // As GitHub documents it: https://docs.github.com/en/rest/git/trees
+        let body = r#"{"sha": "9fb037999f264ba9a7fc6274d15fa3ae2ab98312", "truncated": true,
+            "tree": [
+              {"path": "README.md", "mode": "100644", "type": "blob", "size": 30, "sha": "a"},
+              {"path": "src", "mode": "040000", "type": "tree", "sha": "b"},
+              {"path": "src/main.rs", "mode": "100644", "type": "blob", "size": 75, "sha": "c"},
+              {"path": "vendor/lib", "mode": "160000", "type": "commit", "sha": "d"}
+            ]}"#;
+        let (api, request) = asked(reply("200 OK", "", body)).await;
+        let files = api.files("", "acme/web", "fix/leap-year").await.unwrap();
+        assert_eq!(files.paths, ["README.md", "src/", "src/main.rs"]);
+        assert!(files.cut);
+        let request = request.await.unwrap();
+        assert!(
+            request.starts_with("GET /repos/acme/web/git/trees/fix/leap-year?recursive=1 "),
+            "{request}"
+        );
+        assert!(!request.contains("authorization"), "{request}");
+
+        let (api, _) = asked(reply("404 Not Found", "", "{}")).await;
+        let problem = api.files("t", "acme/gone", "main").await.unwrap_err();
+        assert!(
+            problem.to_string().contains("no such repository"),
+            "{problem}"
+        );
     }
 
     #[tokio::test]

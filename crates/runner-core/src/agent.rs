@@ -421,6 +421,8 @@ impl<S: Store, T: Tokens> Agent<S, T> {
              \n\
              - Work in {workspace} unless the user points elsewhere. The system is {os}.\n\
              - Read the relevant code before changing it, and follow the conventions you find.\n\
+             - @ and a path in the user's words, such as @src/main.rs or @\"docs/to do.md\", \
+             points at that file or folder in the workspace. Read it when it matters.\n\
              - Edit files with apply_patch rather than shell redirection.\n\
              - Check your work by running the project's own tests or build when there are any.\n\
              - A command you leave running goes on after you finish, and nothing wakes you when it \

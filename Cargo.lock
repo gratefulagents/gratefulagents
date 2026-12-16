@@ -1691,6 +1691,7 @@ dependencies = [
  "anyhow",
  "api",
  "gpui-kit",
+ "ignore",
  "keyring",
  "nucleo-matcher",
  "rig-core",

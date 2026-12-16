@@ -11,6 +11,7 @@ mod github;
 mod images;
 mod keychain;
 mod manage;
+mod mention;
 mod patch;
 mod picker;
 mod plugins;

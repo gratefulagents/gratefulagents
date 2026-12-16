@@ -535,6 +535,7 @@ mod tests {
             title: String::new(),
             source: folder.into(),
             folder: Some(folder.into()),
+            workspace: None,
             worktree: copy.then(worktree),
             model: String::new(),
             effort: None,

@@ -38,6 +38,8 @@ pub struct Listed {
     pub source: String,
     /// The folder of a run here.
     pub folder: Option<PathBuf>,
+    /// Where its agent works, which is in a copy of that folder if it has one.
+    pub workspace: Option<PathBuf>,
     /// The separate copy of that folder it works in, if it has one.
     pub worktree: Option<Worktree>,
     pub model: String,
@@ -345,6 +347,7 @@ fn listed_here(run: &service::Run) -> Listed {
         title: run.title.clone(),
         source: crate::app::short(run.folder()),
         folder: Some(run.folder().to_owned()),
+        workspace: Some(run.workspace.clone().into()),
         worktree: run.worktree.clone(),
         model: run.model.clone(),
         effort: run.effort.clone(),
@@ -363,6 +366,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         title: run.title.clone(),
         source: format!("{repo} · {}", run.branch),
         folder: None,
+        workspace: None,
         worktree: None,
         model: run.model.clone(),
         effort: run.effort.clone(),

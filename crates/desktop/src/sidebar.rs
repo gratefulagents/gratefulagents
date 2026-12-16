@@ -562,6 +562,7 @@ mod tests {
             title: id.into(),
             source: source.into(),
             folder: (place == Place::Here).then(|| PathBuf::from(source)),
+            workspace: None,
             worktree: None,
             model: String::new(),
             effort: None,

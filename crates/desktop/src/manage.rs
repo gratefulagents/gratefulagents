@@ -603,6 +603,7 @@ mod tests {
             title: "Fix it".into(),
             source: "~/web".into(),
             folder: None,
+            workspace: None,
             worktree: None,
             model: "gpt-test".into(),
             effort: None,

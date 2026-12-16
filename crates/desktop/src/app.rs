@@ -32,6 +32,7 @@ use crate::folders::Folders;
 use crate::github::Repos;
 use crate::images::{Attached, Given};
 use crate::manage::{DeleteRun, Models, RenameRun};
+use crate::mention::Mentions;
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
 use crate::runs::{self, Listed, Place, RunId, Runs};
@@ -126,8 +127,8 @@ pub struct App {
     /// The app's own folder.
     pub(crate) home: PathBuf,
     /// Where the next new run works, while a server is set up.
-    place: Place,
-    repository: Entity<Repository>,
+    pub(crate) place: Place,
+    pub(crate) repository: Entity<Repository>,
     /// The cloud run last asked for, asked for as itself again if its
     /// reply was lost.
     new_in_cloud: Option<CloudRun>,
@@ -140,6 +141,8 @@ pub struct App {
     pub(crate) composer: Entity<TextareaState>,
     /// The images that go with what is in it.
     pub(crate) attached: Vec<Attached>,
+    /// The files and folders the message points at, as it is written.
+    pub(crate) mentions: Mentions,
     pub(crate) sign_in: SignIn,
     pub(crate) error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
@@ -175,7 +178,10 @@ impl App {
                 window,
                 |this, _, event, window, cx| match event {
                     InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
-                    InputEvent::Change => cx.notify(),
+                    InputEvent::Change => {
+                        this.mention_typed(cx);
+                        cx.notify();
+                    }
                     _ => {}
                 },
             );
@@ -275,6 +281,7 @@ impl App {
             looking: false,
             composer,
             attached: Vec::new(),
+            mentions: Mentions::default(),
             sign_in,
             error: None,
             warned: None,
@@ -1117,15 +1124,19 @@ impl App {
                     .group_drag_over::<ExternalPaths>(PANE, |this| this.border_color(theme.ring))
                     .children(self.render_attached(cx))
                     .child(
-                        div().w_full().when(home, |this| this.min_h(px(64.))).child(
-                            Textarea::new(&self.composer)
-                                .appearance(false)
-                                .aria_label("Your message")
-                                .on_paste(move |item, _, cx| {
-                                    app.update(cx, |this, cx| this.paste(item, cx))
-                                        .unwrap_or_default()
-                                }),
-                        ),
+                        self.mention_keys(div(), cx)
+                            .w_full()
+                            .when(home, |this| this.min_h(px(64.)))
+                            .child(
+                                Textarea::new(&self.composer)
+                                    .appearance(false)
+                                    .aria_label("Your message")
+                                    .on_paste(move |item, _, cx| {
+                                        app.update(cx, |this, cx| this.paste(item, cx))
+                                            .unwrap_or_default()
+                                    }),
+                            )
+                            .children(self.render_mentions(cx)),
                     )
                     .child(
                         h_flex()
