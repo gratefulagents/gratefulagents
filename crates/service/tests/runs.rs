@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
@@ -330,6 +332,54 @@ async fn stopping_kills_the_command_and_the_run_can_go_on() {
         )
     })
     .await;
+}
+
+/// Stop is prompt in each thing it is for: the call returns, the processes
+/// are gone, and whoever watches the run is told, whatever the command does
+/// about being asked to end.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn stopping_is_prompt_for_the_processes_and_for_the_user() {
+    const PROMPT: Duration = Duration::from_secs(2);
+    let command = "trap '' TERM INT HUP; sleep 300 & echo $! >> pids; \
+                   (trap '' TERM; sleep 300; echo late) & echo $! >> pids; \
+                   echo $$ >> pids; sleep 30";
+    let fixture = Fixture::new([reply(&[calls("c1", "shell", json!({"command": command}))])]).await;
+    let run = fixture.start("wait").await;
+    let pids = fixture.workspace.path().join("pids");
+    let pids = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let text = std::fs::read_to_string(&pids).unwrap_or_default();
+            let pids: Vec<i32> = text.lines().map(|pid| pid.parse().unwrap()).collect();
+            if pids.len() == 3 {
+                return pids;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let pids = pids.await.expect("the command started");
+    let alive = |pid: &i32| kill(Pid::from_raw(*pid), None).is_ok();
+    assert!(pids.iter().all(alive));
+
+    let pressed = Instant::now();
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    let returned = pressed.elapsed();
+    let (gone, told) = tokio::join!(
+        async {
+            while pids.iter().any(alive) && pressed.elapsed() < PROMPT {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            pressed.elapsed()
+        },
+        async {
+            until(&fixture.service, &run, finished).await;
+            pressed.elapsed()
+        }
+    );
+    eprintln!("Stop returned after {returned:?}, processes gone {gone:?}, user told {told:?}");
+    assert!(returned < PROMPT && gone < PROMPT && told < PROMPT);
+    let listed = fixture.service.watch_runs().recv().await.unwrap();
+    assert_eq!(listed[0].status, Status::Stopped);
 }
 
 #[tokio::test]

@@ -949,6 +949,44 @@ async fn stop_during_a_command_ends_it_and_its_children() {
     assert_eq!(world.status(&run).await, Status::Stopped);
 }
 
+/// Stop reaches a pod nobody else ends, and is prompt both for what runs there
+/// and for the user who watches through the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_is_prompt_for_the_processes_and_for_the_user() {
+    const PROMPT: Duration = Duration::from_secs(2);
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    let command = format!(
+        "trap '' TERM INT HUP; sleep 300 & echo $! >> {pids}; \
+         (trap '' TERM; sleep 300; echo late) & echo $! >> {pids}; echo $$ >> {pids}; sleep 30",
+        pids = pids.display()
+    );
+    world.model.script([reply(&[shell("c1", &command)])]);
+    let (run, runner) = world.start("demo", "Wait").await;
+    let mut pod = world.pod(&runner, "work");
+    let started = lines(&pids, 3).await;
+
+    let client = world.server.client();
+    let watching = tokio::spawn({
+        let (client, run) = (client.clone(), run.clone());
+        async move {
+            until(&client, &run, finished).await;
+            Instant::now()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pressed = Instant::now();
+    client.cancel_run(&run.id).await.unwrap();
+    let returned = pressed.elapsed();
+    assert!(gone(&started, PROMPT).await, "{started:?}");
+    let ended = pressed.elapsed();
+    let told = watching.await.unwrap().duration_since(pressed);
+    eprintln!("Stop returned after {returned:?}, processes gone {ended:?}, user told {told:?}");
+    assert!(returned < PROMPT && ended < PROMPT && told < PROMPT);
+    assert_eq!(world.status(&run).await, Status::Stopped);
+    assert!(pod.child.try_wait().unwrap().is_none(), "the pod waits");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_runner_exits_at_once_and_saves_nothing() {
     let world = World::new().await;
