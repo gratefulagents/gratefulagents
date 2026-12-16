@@ -22,6 +22,7 @@ mod runs;
 mod settings;
 mod setup;
 mod share;
+mod ship;
 mod sidebar;
 #[cfg(test)]
 mod testing;
@@ -58,6 +59,7 @@ gpui_kit::assets::icon_assets!(
         FlaskConical,
         GitBranch,
         GitCompare,
+        GitPullRequest,
         Image,
         ImageOff,
         ImagePlus,

@@ -431,6 +431,17 @@ impl Service {
     /// all of it is in this work. The user's own folder stays as it is, and
     /// the copy stays too, on no branch, so the user can check this one out.
     pub async fn put_on_branch(&self, run: &str, name: &str) -> Result<Kept> {
+        self.put_on_branch_with(run, name, None).await
+    }
+
+    /// As [`Service::put_on_branch`], with `message` for the commit, if one
+    /// is made, in place of the run's title.
+    pub(crate) async fn put_on_branch_with(
+        &self,
+        run: &str,
+        name: &str,
+        message: Option<&str>,
+    ) -> Result<Kept> {
         let name = name.trim();
         git::check_name(name).await?;
         let running = lock(&self.0.running).get(run).cloned();
@@ -459,7 +470,8 @@ impl Service {
             true => head.clone(),
             false => {
                 let mut commit = signed(scratch.collects(git(&repo.root), &repo)?).await;
-                commit.args(["commit-tree", "-p", &head, "-m", &run.title, &snapshot.tree]);
+                let message = message.unwrap_or(&run.title);
+                commit.args(["commit-tree", "-p", &head, "-m", message, &snapshot.tree]);
                 text(&mut commit).await?
             }
         };

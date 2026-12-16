@@ -10,6 +10,7 @@ mod git;
 mod mcp;
 mod rules;
 mod setup;
+mod ship;
 mod undo;
 mod worktree;
 
@@ -40,6 +41,7 @@ use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use setup::Opener;
+pub use ship::{Remote, Shipping};
 pub use undo::Undoing;
 pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 

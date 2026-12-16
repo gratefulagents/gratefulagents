@@ -24,9 +24,11 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::changes::{self, Changed, Changes};
+use service::Shipping;
 
 use crate::app::{App, at_work};
 use crate::runs::{RunId, Runs};
+use crate::ship::Pulled;
 use crate::theme;
 
 /// How often the changes are read again while the run is at work and they
@@ -35,7 +37,9 @@ const AGAIN: Duration = Duration::from_secs(5);
 
 pub struct Review {
     pub run: RunId,
-    runs: Runs,
+    pub(crate) runs: Runs,
+    /// What the run is called, which a commit starts from.
+    pub(crate) title: String,
     /// What the run changed, as last read, or why that could not be done.
     pub read: Option<Result<Changes, SharedString>>,
     diff: Entity<DiffState>,
@@ -48,7 +52,10 @@ pub struct Review {
     /// Whether the run's agent is at work, so nothing can be taken back.
     pub working: bool,
     /// What went wrong last.
-    problem: Option<SharedString>,
+    pub(crate) problem: Option<SharedString>,
+    /// Where the work stands in Git, and its pull request if it has one.
+    pub(crate) shipping: Option<Shipping>,
+    pub(crate) pulled: Option<Pulled>,
     reading: Option<Task<()>>,
     /// Whether to read again once this read is done.
     again: bool,
@@ -71,11 +78,12 @@ struct Writing {
 }
 
 impl Review {
-    pub fn new(runs: &Runs, run: RunId, cx: &mut Context<Self>) -> Self {
+    pub fn new(runs: &Runs, run: RunId, title: String, cx: &mut Context<Self>) -> Self {
         let diff = cx.new(|cx| DiffState::new(Vec::<DiffFile>::new(), cx).with_context_lines(None));
         let mut this = Self {
             run,
             runs: runs.clone(),
+            title,
             read: None,
             diff,
             parts: Rc::default(),
@@ -83,6 +91,8 @@ impl Review {
             writing: None,
             working: false,
             problem: None,
+            shipping: None,
+            pulled: None,
             reading: None,
             again: false,
             read_at: None,
@@ -116,6 +126,7 @@ impl Review {
                     Ok(changes) => this.show(changes, cx),
                     Err(error) => this.read = Some(Err(format!("{error:#}").into())),
                 }
+                this.read_shipping(cx);
                 if std::mem::take(&mut this.again) {
                     this.read_again(cx);
                 }
@@ -499,6 +510,7 @@ impl Render for Review {
                             .on_click(cx.listener(|this, _, _, cx| this.read_again(cx))),
                     ),
             )
+            .children(self.render_ship(cx))
             .children(self.problem.clone().map(|problem| {
                 div()
                     .px_4()
@@ -725,7 +737,9 @@ impl App {
         {
             return Some(review.clone());
         }
-        let review = cx.new(|cx| Review::new(&self.runs, run, cx));
+        let title = self.list.iter().find(|listed| listed.id == run);
+        let title = title.map(|listed| listed.title.clone()).unwrap_or_default();
+        let review = cx.new(|cx| Review::new(&self.runs, run, title, cx));
         cx.observe(&review, |_, _, cx| cx.notify()).detach();
         self.review = Some(review.clone());
         Some(review)

@@ -129,6 +129,39 @@ pub struct Repo {
     pub pushed_at: Option<jiff::Timestamp>,
 }
 
+/// A pull request to open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct NewPull {
+    pub title: String,
+    pub body: String,
+    /// The branch it is from, and the one it goes into.
+    pub head: String,
+    pub base: String,
+}
+
+/// A pull request, as GitHub has it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Pull {
+    pub number: u64,
+    /// Its page.
+    pub html_url: String,
+    pub head: PullHead,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PullHead {
+    /// The commit it is at.
+    pub sha: String,
+}
+
+/// How many checks of a commit passed, failed and are not done yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Checks {
+    pub passed: usize,
+    pub failed: usize,
+    pub running: usize,
+}
+
 /// The files of a repository, folders ending in a slash.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Files {
@@ -247,12 +280,76 @@ impl Api {
         })
     }
 
+    /// Open a pull request on the repository `name` from its branch `head`
+    /// into `base`.
+    pub async fn open_pull(&self, token: &str, name: &str, new: &NewPull) -> Result<Pull, Problem> {
+        let path = format!("/repos/{name}/pulls");
+        let body = serde_json::to_value(new).map_err(|_| away("the request could not be made."))?;
+        let (pull, _) = self
+            .send(http::Method::POST, &path, token, Some(body))
+            .await?;
+        Ok(pull)
+    }
+
+    /// The open pull request on the repository `name` from the branch `head`
+    /// of `owner`, if there is one.
+    pub async fn pull_from(
+        &self,
+        token: &str,
+        name: &str,
+        owner: &str,
+        head: &str,
+    ) -> Result<Option<Pull>, Problem> {
+        let path = format!("/repos/{name}/pulls?state=open&head={owner}:{head}");
+        let (pulls, _): (Vec<Pull>, _) = self.get(&path, token).await?;
+        Ok(pulls.into_iter().next())
+    }
+
+    /// How the checks of the commit `sha` on the repository `name` stand.
+    pub async fn checks(&self, token: &str, name: &str, sha: &str) -> Result<Checks, Problem> {
+        #[derive(Deserialize)]
+        struct Runs {
+            check_runs: Vec<Run>,
+        }
+        #[derive(Deserialize)]
+        struct Run {
+            status: String,
+            conclusion: Option<String>,
+        }
+        let path = format!("/repos/{name}/commits/{sha}/check-runs?per_page=100");
+        let (runs, _): (Runs, _) = self.get(&path, token).await?;
+        let mut checks = Checks::default();
+        for run in runs.check_runs {
+            match (run.status.as_str(), run.conclusion.as_deref()) {
+                ("completed", Some("success" | "neutral" | "skipped")) => checks.passed += 1,
+                ("completed", _) => checks.failed += 1,
+                _ => checks.running += 1,
+            }
+        }
+        Ok(checks)
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
         token: &str,
     ) -> Result<(T, HeaderMap), Problem> {
-        let mut request = self.http.get(format!("{}{path}", self.url));
+        self.send(http::Method::GET, path, token, None).await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: http::Method,
+        path: &str,
+        token: &str,
+        body: Option<serde_json::Value>,
+    ) -> Result<(T, HeaderMap), Problem> {
+        let mut request = self.http.request(method, format!("{}{path}", self.url));
+        if let Some(body) = body {
+            request = request
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string());
+        }
         if !token.is_empty() {
             request = request.header(AUTHORIZATION, format!("Bearer {token}"));
         }
@@ -282,6 +379,29 @@ impl Api {
                     "GitHub has no such repository or branch, or the token does not reach it."
                         .into(),
                 ));
+            }
+            StatusCode::UNPROCESSABLE_ENTITY => {
+                #[derive(Deserialize)]
+                struct Said {
+                    message: String,
+                    #[serde(default)]
+                    errors: Vec<serde_json::Value>,
+                }
+                let said = reply.bytes().await.ok();
+                let said = said.and_then(|said| serde_json::from_slice::<Said>(&said).ok());
+                let why = said.map(|said| {
+                    let more = said
+                        .errors
+                        .iter()
+                        .filter_map(|error| error["message"].as_str());
+                    let more: Vec<&str> = more.collect();
+                    match more.is_empty() {
+                        true => said.message,
+                        false => more.join(" "),
+                    }
+                });
+                let why = crate::tools::visible(&why.unwrap_or_else(|| "it gave no reason".into()));
+                return Err(Problem::Refused(format!("GitHub would not do it: {why}")));
             }
             status if status.is_server_error() => {
                 return Err(away(&format!("it answered {status}.")));
@@ -366,6 +486,62 @@ mod tests {
         format!(
             "HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\nconnection: close\r\n\r\n{body}"
         )
+    }
+
+    #[tokio::test]
+    async fn a_pull_request_is_opened_and_its_checks_told() {
+        // As GitHub documents it: https://docs.github.com/en/rest/pulls/pulls
+        let body = r#"{"number": 12, "html_url": "https://github.com/acme/web/pull/12",
+                       "state": "open", "head": {"ref": "fix", "sha": "abc123"}}"#;
+        let (api, request) = asked(reply("201 Created", "", body)).await;
+        let new = NewPull {
+            title: "Fix the leap year".into(),
+            body: "February had 29 days in 1900.".into(),
+            head: "fix".into(),
+            base: "main".into(),
+        };
+        let pull = api
+            .open_pull("github_pat_secret", "acme/web", &new)
+            .await
+            .unwrap();
+        assert_eq!((pull.number, &*pull.head.sha), (12, "abc123"));
+        assert_eq!(pull.html_url, "https://github.com/acme/web/pull/12");
+        let request = request.await.unwrap();
+        assert!(
+            request.starts_with("POST /repos/acme/web/pulls "),
+            "{request}"
+        );
+        assert!(
+            request.contains(r#""head":"fix""#) && request.contains(r#""base":"main""#),
+            "{request}"
+        );
+
+        let runs = r#"{"total_count": 4, "check_runs": [
+            {"status": "completed", "conclusion": "success"},
+            {"status": "completed", "conclusion": "skipped"},
+            {"status": "completed", "conclusion": "failure"},
+            {"status": "in_progress", "conclusion": null}]}"#;
+        let (api, request) = asked(reply("200 OK", "", runs)).await;
+        let checks = api.checks("t", "acme/web", "abc123").await.unwrap();
+        assert_eq!(
+            checks,
+            Checks {
+                passed: 2,
+                failed: 1,
+                running: 1
+            }
+        );
+        let request = request.await.unwrap();
+        assert!(
+            request.contains("/repos/acme/web/commits/abc123/check-runs"),
+            "{request}"
+        );
+
+        let exists = r#"{"message": "Validation Failed", "errors": [{"resource": "PullRequest",
+            "code": "custom", "message": "A pull request already exists for acme:fix."}]}"#;
+        let (api, _) = asked(reply("422 Unprocessable Entity", "", exists)).await;
+        let refused = api.open_pull("t", "acme/web", &new).await.unwrap_err();
+        assert!(refused.to_string().contains("already exists"), "{refused}");
     }
 
     #[tokio::test]
