@@ -189,6 +189,7 @@ fn left_running(events: &[Event]) -> Vec<(u32, String)> {
                 call_id,
                 status,
                 output,
+                ..
             } => {
                 let Some(call) = calls.iter().find(|call| call.id == *call_id) else {
                     continue;
@@ -830,6 +831,7 @@ mod tests {
             call_id: "c".into(),
             status,
             output,
+            images: Vec::new(),
         };
         let mut events = vec![
             called("shell", json!({"command": "npm test"})),

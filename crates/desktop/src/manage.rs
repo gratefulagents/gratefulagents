@@ -229,6 +229,17 @@ impl App {
         }));
     }
 
+    /// The name of the model in use, if it is known not to see images.
+    pub(crate) fn blind_model(&self, cx: &gpui_kit::App) -> Option<SharedString> {
+        let now = match self.shown_run(cx) {
+            Some(run) => &run.model,
+            None => &*self.model,
+        };
+        let mut known = self.models.list.iter();
+        let model = known.find(|choice| choice.id == *now && !choice.images)?;
+        Some(model.name.clone().into())
+    }
+
     /// The model in use, and the others to choose from: for the run that is
     /// shown, or for new ones.
     pub(crate) fn render_model(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -257,6 +268,7 @@ impl App {
             let unlisted = ModelChoice {
                 id: now.clone(),
                 name: now.clone(),
+                images: true,
                 ..ModelChoice::default()
             };
             choices.insert(0, unlisted);

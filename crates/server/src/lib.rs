@@ -30,14 +30,15 @@ use std::time::Duration;
 use anyhow::Context;
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
-    LeftRunning, LiveText, Loaded, LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save,
-    Saved, Update,
+    LeftRunning, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run, Runner,
+    Save, Saved, Update,
 };
 use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
 use runner_core::github::GitHub;
+use runner_core::picture::Picture;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
@@ -323,8 +324,15 @@ impl api::Server for PgServer {
         Ok(watch::runs(self))
     }
 
-    async fn send_message(&self, run: &str, text: &str) -> Result<()> {
-        runs::send_message(self, run_id(run)?, text).await
+    async fn send_message(&self, run: &str, message: Message) -> Result<()> {
+        runs::send_message(self, run_id(run)?, message).await
+    }
+
+    async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
+        match run_id(run) {
+            Ok(run) => runs::image(&self.0.pool, run, id).await,
+            Err(_) => Ok(None),
+        }
     }
 
     async fn answer(&self, run: &str, answer: AnswerTo) -> Result<()> {

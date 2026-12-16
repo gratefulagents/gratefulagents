@@ -303,6 +303,8 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
                "visibility": visibility, "priority": priority, "context_window": window,
                "supported_reasoning_levels": [{"effort": "low", "description": ""}]})
     };
+    let mut blind = model("blind", "list", 4, 272_000);
+    blind["input_modalities"] = json!(["text"]);
     let list = json!({"models": [
         model("second", "list", 2, 272_000),
         model("hidden", "hide", 1, 272_000),
@@ -318,6 +320,7 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
              {"effort": "medium", "description": "Balanced"},
              {"effort": "ultra", "description": "A level not known here"},
          ]},
+        blind,
     ]});
     let mock = SequencedHttpClient::new([
         MockHttpResponse::success(list.to_string()),
@@ -330,7 +333,9 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
     let http = DynHttpClient::new(mock.clone());
     let models = chatgpt::models(&access(), &http).await.unwrap();
     let ids: Vec<&str> = models.iter().map(|model| &*model.id).collect();
-    assert_eq!(ids, ["first", "second"]);
+    assert_eq!(ids, ["first", "second", "blind"]);
+    let see: Vec<bool> = models.iter().map(|model| model.images).collect();
+    assert_eq!(see, [true, true, false]);
     assert_eq!(
         (&*models[0].name, &*models[0].about),
         ("FIRST", "For work.")
@@ -497,14 +502,8 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
     assert!(include.contains("reasoning.encrypted_content"), "{include}");
 
     // The sealed thinking goes back with the next request.
-    let events = [
-        Event::User { text: "hi".into() },
-        turn,
-        Event::User {
-            text: "and?".into(),
-        },
-    ];
-    let mut history = event::messages(&events);
+    let events = [Event::user("hi"), turn, Event::user("and?")];
+    let mut history = event::messages(&events, &Default::default());
     let last = history.pop().unwrap();
     ask(CompletionRequest::new(last).messages(history))
         .await

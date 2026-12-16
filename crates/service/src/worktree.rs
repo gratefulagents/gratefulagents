@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use runner_core::picture::Message;
 use runner_core::sandbox::real;
 use runner_core::tools::visible;
 use serde::{Deserialize, Serialize};
@@ -198,10 +199,10 @@ impl Service {
         folder: &Path,
         start: &Start,
         model: &str,
-        prompt: &str,
+        prompt: impl Into<Message>,
         told: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<Run> {
-        let prompt = crate::checked(folder, prompt)?.to_owned();
+        let prompt = crate::checked(folder, prompt.into())?;
         let given_up = self.0.closing.child_token();
         let _given_up = given_up.clone().drop_guard();
         let (service, folder) = (self.clone(), folder.to_owned());

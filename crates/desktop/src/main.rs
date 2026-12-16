@@ -8,6 +8,7 @@ mod folders;
 mod fuzzy;
 mod git;
 mod github;
+mod images;
 mod keychain;
 mod manage;
 mod patch;
@@ -51,6 +52,9 @@ gpui_kit::assets::icon_assets!(
         FlaskConical,
         GitBranch,
         GitCompare,
+        Image,
+        ImageOff,
+        ImagePlus,
         Laptop,
         Lock,
         Pencil,

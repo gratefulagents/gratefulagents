@@ -6,14 +6,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runner_core::event::{Answerer, Event, Live, Outcome};
+use runner_core::event::{Answerer, Event, Live, Outcome, said};
 use runner_core::github::{self, GitHub};
+use runner_core::picture::{Picture, Pictures};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
-    GitHubStatus, Launcher, LeftRunning, LiveItem, LiveText, Loaded, LoginStatus, NewRun,
+    GitHubStatus, Launcher, LeftRunning, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun,
     PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, catch_up, title,
 };
 
@@ -44,6 +45,7 @@ struct Entry {
     run: Run,
     events: Vec<Event>,
     inputs: Vec<Event>,
+    images: Pictures,
     /// The latest runner's.
     attempt: i64,
     /// Whether the user asked the latest runner to stop.
@@ -274,6 +276,11 @@ impl Entry {
         Ok(Some(until))
     }
 
+    fn keep(&mut self, images: Vec<Picture>) {
+        let by_id = |picture: Picture| (picture.image.id.clone(), picture);
+        self.images.extend(images.into_iter().map(by_id));
+    }
+
     fn take_inputs(&mut self) -> Vec<Event> {
         let taken = std::mem::take(&mut self.inputs);
         self.events.extend(taken.iter().cloned());
@@ -283,7 +290,8 @@ impl Entry {
     fn apply(&mut self, change: Change) -> Vec<Event> {
         match change {
             Change::TakeInputs => self.take_inputs(),
-            Change::Append { events } => {
+            Change::Append { events, images } => {
+                self.keep(images);
                 self.events.extend(events);
                 Vec::new()
             }
@@ -426,9 +434,10 @@ impl Server for Memory {
         if let Some(entry) = state.runs.get(&new.id) {
             return Ok(entry.run.clone());
         }
+        let prompt = new.message();
         let run = Run {
             id: new.id.clone(),
-            title: title(&new.prompt),
+            title: title(&prompt.title()),
             repo: new.repo,
             branch: new.branch,
             model: new.model,
@@ -438,16 +447,18 @@ impl Server for Memory {
             commands: Vec::new(),
             updated_at: now(),
         };
-        let entry = Entry {
+        let mut entry = Entry {
             run: run.clone(),
             events: Vec::new(),
-            inputs: vec![Event::User { text: new.prompt }],
+            inputs: vec![prompt.event()],
+            images: Pictures::new(),
             attempt: 0,
             stop: false,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
         };
+        entry.keep(new.images);
         state.runs.insert(new.id.clone(), entry);
         drop(state);
         self.change(&new.id, |entry| {
@@ -515,13 +526,20 @@ impl Server for Memory {
         Ok(receiver)
     }
 
-    async fn send_message(&self, run: &str, text: &str) -> Result<()> {
+    async fn send_message(&self, run: &str, message: Message) -> Result<()> {
         self.change(run, |entry| {
-            entry.inputs.push(Event::User { text: text.into() });
+            entry.inputs.push(message.event());
+            entry.keep(message.images);
             entry.touch();
             let idle = entry.run.status != Status::Running;
             Ok(((), if idle { entry.resume(false) } else { None }))
         })
+    }
+
+    async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
+        let state = self.shared.lock();
+        let found = state.runs.get(run).and_then(|entry| entry.images.get(id));
+        Ok(found.cloned())
     }
 
     async fn answer(&self, run: &str, AnswerTo { call_id, answer }: AnswerTo) -> Result<()> {
@@ -718,7 +736,7 @@ async fn follow(shared: Arc<Shared>, run: String, mut after: i64, sender: mpsc::
                 .inputs
                 .iter()
                 .filter_map(|input| match input {
-                    Event::User { text } => Some(text.clone()),
+                    Event::User { text, images } => Some(said(text, images.len())),
                     _ => None,
                 })
                 .collect();

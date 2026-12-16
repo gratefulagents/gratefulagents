@@ -12,7 +12,9 @@
 
 use std::time::Duration;
 
-use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::Store;
+use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, ToolStatus};
+use runner_core::picture::{MAX_IMAGES, Picture};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -21,8 +23,8 @@ use tokio::time::{Instant, timeout};
 use crate::testing::{Launches, TestServer};
 use crate::{
     Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
-    LoginStatus, NewRun, PushGitHub, PushLogin, Result, Run, Runner, RunnerClient, Save, Saved,
-    Status, Told, Update, routes,
+    LoginStatus, Message, NewRun, PushGitHub, PushLogin, Result, Run, Runner, RunnerClient, Save,
+    Saved, Status, Told, Update, routes,
 };
 
 /// A server under test.
@@ -80,6 +82,7 @@ macro_rules! contract_tests {
             a_run_is_made_once_and_listed,
             a_run_gets_another_name_and_model,
             a_deleted_run_leaves_nothing,
+            images_go_with_what_names_them,
         );
     };
     (@each $subject:path; $($test:ident),* $(,)?) => {
@@ -959,6 +962,121 @@ pub async fn a_deleted_run_leaves_nothing(subject: &impl Subject) {
     no_launch(subject).await;
 }
 
+pub async fn images_go_with_what_names_them(subject: &impl Subject) {
+    let app = app(subject);
+    let [one, two, three] = [RED, CLEAR, BLACK].map(picture);
+    let with = |text: &str, pictures: &[&Picture]| Message {
+        text: text.into(),
+        images: pictures.iter().copied().cloned().collect(),
+    };
+    let (other, other_runner) = start(subject, "other").await;
+
+    // A run can start with nothing else, and is made once.
+    let new = NewRun {
+        images: vec![one.clone()],
+        ..new_run(" ")
+    };
+    let run = app.create_run(&new).await.unwrap();
+    assert_eq!(run.title, "1 image");
+    assert_eq!(app.create_run(&new).await.unwrap().id, run.id);
+    let (first, _) = subject.launches().next().await;
+    let waiting = app.look(&run.id, 0).await.unwrap().1;
+    assert_eq!(waiting, ["[1 image]"]);
+    app.send_message(&run.id, with("and these", &[&two, &one]))
+        .await
+        .unwrap();
+    let waiting = app.look(&run.id, 0).await.unwrap().1;
+    assert_eq!(waiting, ["[1 image]", "and these [2 images]"]);
+
+    // The runner reads each with what it came with.
+    let pod = runner(subject, &first);
+    let taken = twice(&pod, 0, Change::TakeInputs).await;
+    let said = [
+        with("", &[&one]).event(),
+        with("and these", &[&two, &one]).event(),
+    ];
+    assert_eq!(taken, saved(2, said.clone()));
+    let seen = |image: &Image| {
+        let (pod, image) = (pod.clone(), image.clone());
+        async move { Store::picture(&pod, &image).await.unwrap() }
+    };
+    for picture in [&one, &two] {
+        assert_eq!(seen(&picture.image).await.as_ref(), Some(picture));
+        let shown = app.image(&run.id, &picture.image.id).await.unwrap();
+        assert_eq!(shown.as_ref(), Some(picture));
+    }
+
+    // What it saves carries its own, which no one can ask for before.
+    assert_eq!(seen(&three.image).await, None);
+    let result = |pictures: &[&Picture]| Event::ToolResult {
+        call_id: "c1".into(),
+        status: ToolStatus::Ok,
+        output: "a.png".into(),
+        images: pictures
+            .iter()
+            .map(|picture| picture.image.clone())
+            .collect(),
+    };
+    let append = |event, images: &[&Picture]| Change::Append {
+        events: vec![event],
+        images: images.iter().copied().cloned().collect(),
+    };
+    let mut lying = three.clone();
+    lying.image.width = 2000;
+    for bad in [
+        append(result(&[&three]), &[]),
+        append(result(&[]), &[&three]),
+        append(result(&[&three]), &[&one]),
+        append(result(&[&lying]), &[&three]),
+        append(result(&[&three; MAX_IMAGES + 1]), &[&three]),
+    ] {
+        assert_eq!(code(save(&pod, 2, bad).await), Code::BadRequest);
+    }
+    assert_eq!(seen(&three.image).await, None);
+    let shown = append(result(&[&three, &one]), &[&three, &one]);
+    assert_eq!(twice(&pod, 2, shown).await, saved(3, []));
+    assert_eq!(seen(&three.image).await, Some(three.clone()));
+    let all = [said[0].clone(), said[1].clone(), result(&[&three, &one])];
+    assert_eq!(events(subject, &run.id).await, all);
+
+    // Only what was made to be kept, and only so many.
+    let path = routes::MESSAGES.replace("{run}", &run.id);
+    for images in [json!(["aGVsbG8="]), json!([""]), json!(["%"]), json!([GIF])] {
+        let body = json!({"text": "look", "images": images});
+        let token = subject.install_token();
+        let post = reqwest::Method::POST;
+        let (status, reply) = raw(subject, post, &path, Some(&token), Some(body)).await;
+        assert_eq!(status, 400, "{reply}");
+    }
+    let many = with("look", &[&one; MAX_IMAGES + 1]);
+    assert_eq!(
+        code(app.send_message(&run.id, many).await),
+        Code::BadRequest
+    );
+
+    // They are this run's alone, and go with it.
+    let elsewhere = runner(subject, &other_runner);
+    let theirs = Store::picture(&elsewhere, &one.image).await.unwrap();
+    assert_eq!(theirs, None);
+    assert_eq!(app.image(&other.id, &one.image.id).await.unwrap(), None);
+    let pod_as_app = Client::new(&subject.url(), &subject.runner_token(&first)).unwrap();
+    let asked = pod_as_app.image(&run.id, &one.image.id).await;
+    assert_eq!(code(asked), Code::Forbidden);
+    app.delete_run(&run.id).await.unwrap();
+    assert_eq!(app.image(&run.id, &one.image.id).await.unwrap(), None);
+}
+
+/// The smallest images there are, each a PNG of one pixel.
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const CLEAR: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+const BLACK: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+fn picture(base64: &str) -> Picture {
+    serde_json::from_value(json!(base64)).unwrap()
+}
+
 fn app(subject: &impl Subject) -> Client {
     let client = Client::new(&subject.url(), &subject.install_token()).unwrap();
     client.with_patience(PATIENCE)
@@ -1046,7 +1164,7 @@ fn code<T: std::fmt::Debug>(result: Result<T>) -> Code {
 }
 
 fn user(text: &str) -> Event {
-    Event::User { text: text.into() }
+    Event::user(text)
 }
 
 fn reply(text: &str) -> Event {
@@ -1082,6 +1200,7 @@ fn answered(call_id: &str, answer: Answer, by: Answerer) -> Event {
 fn append<const N: usize>(events: [Event; N]) -> Change {
     Change::Append {
         events: events.into(),
+        images: Vec::new(),
     }
 }
 

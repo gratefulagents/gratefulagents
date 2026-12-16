@@ -41,6 +41,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{Call, Event, ToolStatus};
+use crate::picture::{self, MAX_IMAGES, Picture};
 use crate::tools::{self, Group, Question, visible};
 
 /// The model knows a server's tools as `mcp__<server>__<tool>`, as in Codex.
@@ -541,7 +542,8 @@ impl Servers {
         call: &Call,
         outputs: &Path,
         cancel: &CancellationToken,
-    ) -> Option<(ToolStatus, String)> {
+    ) -> Option<(ToolStatus, String, Vec<Picture>)> {
+        let told = |status, output| Some((status, output, Vec::new()));
         if !is_tool(&call.name) && call.name != FIND_TOOLS {
             return None;
         }
@@ -551,11 +553,12 @@ impl Servers {
         }
         if cancel.is_cancelled() {
             let stopped = "The user stopped the run before this started.";
-            return Some((ToolStatus::Interrupted, stopped.into()));
+            return told(ToolStatus::Interrupted, stopped.into());
         }
         let listed = self.listed();
         if call.name == FIND_TOOLS {
-            return Some(find(&listed, call));
+            let (status, output) = find(&listed, call);
+            return told(status, output);
         }
         let Some(tool) = listed.into_iter().find(|tool| tool.name == call.name) else {
             let server = self
@@ -571,9 +574,9 @@ impl Servers {
                 }
                 _ => format!("There is no tool named {}.", call.name),
             };
-            return Some((ToolStatus::Error, missing));
+            return told(ToolStatus::Error, missing);
         };
-        let (status, output) = tool.running.call(&tool, call, cancel).await;
+        let (status, output, pictures) = tool.running.call(&tool, call, cancel).await;
         let output = visible(&output.replace("\r\n", "\n"));
         let path = tools::output_file(outputs, call, "txt");
         let saved = tokio::fs::create_dir_all(outputs).await.is_ok()
@@ -583,7 +586,7 @@ impl Servers {
         } else {
             output
         };
-        Some((status, output))
+        Some((status, output, pictures))
     }
 
     /// The tools as the model knows them.
@@ -725,13 +728,14 @@ impl Running {
         tool: &Listed,
         call: &Call,
         cancel: &CancellationToken,
-    ) -> (ToolStatus, String) {
+    ) -> (ToolStatus, String, Vec<Picture>) {
+        let told = |status, output| (status, output, Vec::new());
         let mut request = CallToolRequestParams::new(tool.tool.name.clone());
         match &call.arguments {
             Value::Object(arguments) => request = request.with_arguments(arguments.clone()),
             Value::Null => {}
             _ => {
-                return (
+                return told(
                     ToolStatus::Error,
                     "The arguments have to be an object.".into(),
                 );
@@ -739,7 +743,7 @@ impl Running {
         }
         let server = &self.name;
         if tool.connection.stopped() {
-            return (
+            return told(
                 ToolStatus::Error,
                 format!("The {server} server has stopped."),
             );
@@ -750,11 +754,11 @@ impl Running {
             biased;
             () = cancel.cancelled() => {
                 let stopped = "Stopped by the user. It may have had effects.";
-                return (ToolStatus::Interrupted, stopped.into());
+                return told(ToolStatus::Interrupted, stopped.into());
             }
             () = tokio::time::sleep(self.timeout) => {
                 let seconds = self.timeout.as_secs();
-                return (ToolStatus::Error, format!(
+                return told(ToolStatus::Error, format!(
                     "The {server} server did not answer within {seconds} seconds, so the call \
                      was stopped. It may have had effects."
                 ));
@@ -769,13 +773,14 @@ impl Running {
                 } else {
                     ToolStatus::Ok
                 };
-                (status, text(&result))
+                let (output, pictures) = read(&result).await;
+                (status, output, pictures)
             }
-            Err(ServiceError::McpError(error)) => (
+            Err(ServiceError::McpError(error)) => told(
                 ToolStatus::Error,
                 format!("The {server} server failed: {}", reason(&error.message)),
             ),
-            Err(error) => (
+            Err(error) => told(
                 ToolStatus::Error,
                 format!(
                     "The {server} server stopped while this ran ({}). It may have run in part.",
@@ -1098,14 +1103,15 @@ fn find(listed: &[Listed], call: &Call) -> (ToolStatus, String) {
     )
 }
 
-/// What a call returned, as text.
-fn text(result: &CallToolResult) -> String {
+/// What a call returned, as text, with the images in it.
+async fn read(result: &CallToolResult) -> (String, Vec<Picture>) {
     let mut parts = Vec::new();
+    let mut pictures = Vec::new();
     for block in &result.content {
         match block {
             ContentBlock::Text(text) => parts.push(text.text.clone()),
             ContentBlock::Image(image) => {
-                parts.push(format!("[{} image, not shown]", image.mime_type));
+                parts.push(picture(&image.data, &mut pictures).await);
             }
             ContentBlock::Audio(audio) => {
                 parts.push(format!("[{} audio, not shown]", audio.mime_type));
@@ -1113,6 +1119,15 @@ fn text(result: &CallToolResult) -> String {
             ContentBlock::Resource(resource) => match &resource.resource {
                 ResourceContents::TextResourceContents { uri, text, .. } => {
                     parts.push(format!("[{uri}]\n{text}"));
+                }
+                ResourceContents::BlobResourceContents {
+                    uri,
+                    mime_type: Some(kind),
+                    blob,
+                    ..
+                } if kind.starts_with("image/") => {
+                    let shown = picture(blob, &mut pictures).await;
+                    parts.push(format!("[{uri}]\n{shown}"));
                 }
                 ResourceContents::BlobResourceContents { uri, .. } => {
                     parts.push(format!("[{uri}: binary data, not shown]"));
@@ -1130,7 +1145,25 @@ fn text(result: &CallToolResult) -> String {
     {
         parts.push(structured.to_string());
     }
-    parts.join("\n")
+    (parts.join("\n"), pictures)
+}
+
+/// Add the image in `data` to `pictures`, and say where it was.
+async fn picture(data: &str, pictures: &mut Vec<Picture>) -> String {
+    if pictures.len() == MAX_IMAGES {
+        return format!("[an image, not shown: {MAX_IMAGES} at once are the most]");
+    }
+    let made = match picture::from_base64(data) {
+        Ok(bytes) => Picture::make(bytes).await,
+        Err(error) => Err(error),
+    };
+    match made {
+        Ok((picture, _)) => {
+            pictures.push(picture);
+            format!("[image {}]", pictures.len())
+        }
+        Err(error) => format!("[an image, not shown: {error:#}]"),
+    }
 }
 
 /// Where the error output of the program `name` goes.

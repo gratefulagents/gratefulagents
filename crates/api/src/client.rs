@@ -5,8 +5,9 @@ use std::time::Duration;
 use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
 use rig_core::providers::auth::AuthContext;
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{Answer, Event, Image, Live, Outcome};
 use runner_core::github::GitHub;
+use runner_core::picture::Picture;
 use runner_core::{Store, Tokens};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -116,6 +117,7 @@ impl Client {
     }
 
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
+        self.takes(&new.id, &new.images).await?;
         let url = self.http.url(routes::RUNS, None);
         self.http
             .send(Method::POST, url, Some(new), Repeat::Safe)
@@ -156,13 +158,29 @@ impl Client {
 
     /// Sent again only when it surely did not arrive, so a lost reply is an
     /// error even if the message got through.
-    pub async fn send_message(&self, run: &str, text: &str) -> Result<()> {
+    pub async fn send_message(&self, run: &str, message: impl Into<Message>) -> Result<()> {
+        let message = message.into();
+        self.takes(run, &message.images).await?;
         let url = self.http.url(routes::MESSAGES, Some(run));
-        let message = Message { text: text.into() };
         let sent = self
             .http
             .send(Method::POST, url, Some(&message), Repeat::IfUnsent);
         sent.await.map(|Empty {}| ())
+    }
+
+    /// The image `id` of the run's, if the server has it.
+    pub async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
+        self.http.image(routes::IMAGE, run, id).await
+    }
+
+    /// Whether the server knows what to do with `images`, if there are any:
+    /// an error if it is from before there were images, before it has heard
+    /// of what they are sent with.
+    async fn takes(&self, run: &str, images: &[Picture]) -> Result<()> {
+        if let Some(picture) = images.first() {
+            self.image(run, &picture.image.id).await?;
+        }
+        Ok(())
     }
 
     pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<()> {
@@ -386,10 +404,22 @@ impl Store for RunnerClient {
         Ok(self.change(Change::TakeInputs).await?.inputs)
     }
 
-    async fn append(&self, events: &[Event]) -> anyhow::Result<()> {
-        let events = events.to_vec();
-        self.change(Change::Append { events }).await?;
+    async fn append(&self, events: &[Event], pictures: &[Picture]) -> anyhow::Result<()> {
+        let (events, images) = (events.to_vec(), pictures.to_vec());
+        self.change(Change::Append { events, images }).await?;
         Ok(())
+    }
+
+    async fn picture(&self, image: &Image) -> anyhow::Result<Option<Picture>> {
+        match self
+            .http
+            .image(routes::RUNNER_IMAGE, &self.run, &image.id)
+            .await
+        {
+            // The server is from before there were images, so it has none.
+            Err(error) if error.code == Code::NotFound => Ok(None),
+            picture => Ok(picture?),
+        }
     }
 
     async fn finish(&self, outcome: Outcome) -> anyhow::Result<Vec<Event>> {
@@ -550,6 +580,17 @@ impl Http {
             .await
     }
 
+    async fn image(&self, route: &str, run: &str, id: &str) -> Result<Option<Picture>> {
+        let mut url = self.url(route, Some(run));
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop().push(id);
+        }
+        let image: Option<Picture> = self
+            .send(Method::GET, url, None::<&Empty>, Repeat::Safe)
+            .await?;
+        Ok(image.filter(|picture| picture.image.id == id))
+    }
+
     async fn send<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -571,6 +612,9 @@ impl Http {
         timeout: Duration,
     ) -> Result<T> {
         let body = body.map(|body| serde_json::to_vec(&body).expect("requests are plain data"));
+        // Images take a while on a slow line: this allows for 1 Mbit/s.
+        let size = body.as_ref().map_or(0, Vec::len) as u64;
+        let timeout = timeout + Duration::from_secs(size >> 17);
         let give_up = Instant::now() + self.patience;
         let mut waits = BACKOFF.iter().chain(std::iter::repeat(&BACKOFF[4]));
         // A try that may have been done. A later one that surely was not
@@ -1038,7 +1082,7 @@ mod tests {
         let mut follow = follow();
         let saved = |seq| Update::Saved {
             seq,
-            event: Event::User { text: "hi".into() },
+            event: Event::user("hi"),
         };
         assert_eq!(follow.pass(saved(1)), Some(vec![saved(1)]));
         assert_eq!(follow.pass(saved(1)), Some(vec![]));

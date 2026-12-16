@@ -20,7 +20,7 @@ use std::time::Duration;
 use api::testing::TestServer;
 use api::{PushLogin, Run, Runner, RunnerClient, Told};
 use runner_core::Store;
-use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus, said};
 use serde_json::json;
 
 #[tokio::main]
@@ -126,7 +126,7 @@ async fn script(store: &RunnerClient, run: &Run) -> anyhow::Result<()> {
             name: "shell".into(),
             arguments: json!({"command": "cargo test"}),
         };
-        Store::append(store, &[reply(text, vec![call])]).await?;
+        Store::append(store, &[reply(text, vec![call])], &[]).await?;
         let asked = Event::Asked {
             call_id: "call-1".into(),
             tool: "shell".into(),
@@ -142,7 +142,7 @@ async fn script(store: &RunnerClient, run: &Run) -> anyhow::Result<()> {
         _ => None,
     });
     let said = inputs.iter().rev().find_map(|input| match input {
-        Event::User { text } => Some(text.clone()),
+        Event::User { text, images } => Some(said(text, images.len())),
         _ => None,
     });
     let (result, text) = match (answer, said) {
@@ -172,12 +172,13 @@ async fn script(store: &RunnerClient, run: &Run) -> anyhow::Result<()> {
             call_id: "call-1".into(),
             status,
             output: output.into(),
+            images: Vec::new(),
         };
-        Store::append(store, &[result]).await?;
+        Store::append(store, &[result], &[]).await?;
     }
     let pace = if text.len() > 200 { 350 } else { 80 };
     say(store, &text, Duration::from_millis(pace)).await;
-    Store::append(store, &[reply(&text, Vec::new())]).await?;
+    Store::append(store, &[reply(&text, Vec::new())], &[]).await?;
     Store::finish(store, Outcome::Done).await?;
     Ok(())
 }

@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use runner_core::event::{Answer, Answerer, Event, Outcome};
+use runner_core::picture::{Message, Picture};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use uuid::Uuid;
@@ -119,12 +120,12 @@ impl Db {
         workspace: &str,
         model: &str,
         effort: Option<&str>,
-        prompt: &str,
+        prompt: &Message,
         worktree: Option<&Worktree>,
     ) -> Result<Run> {
         let run = Run {
             id: Uuid::now_v7().to_string(),
-            title: title(prompt),
+            title: title(&prompt.title()),
             workspace: workspace.to_owned(),
             worktree: worktree.cloned(),
             model: model.to_owned(),
@@ -149,7 +150,8 @@ impl Db {
         .bind(&run.effort)
         .execute(&mut *tx)
         .await?;
-        insert_input(&mut tx, &run.id, &user(prompt)).await?;
+        insert_images(&mut tx, &run.id, &prompt.images).await?;
+        insert_input(&mut tx, &run.id, &prompt.event()).await?;
         tx.commit().await?;
         Ok(run)
     }
@@ -188,12 +190,14 @@ impl Db {
         Ok(())
     }
 
-    /// Delete the run with its events and inputs. Whether there was one.
+    /// Delete the run with its events, inputs and images. Whether there was
+    /// one.
     pub async fn delete_run(&self, run: &str) -> Result<bool> {
         let mut tx = self.0.begin().await?;
         for of_run in [
             "DELETE FROM inputs WHERE run_id = $1",
             "DELETE FROM events WHERE run_id = $1",
+            "DELETE FROM images WHERE run_id = $1",
         ] {
             sqlx::query(of_run).bind(run).execute(&mut *tx).await?;
         }
@@ -256,9 +260,21 @@ impl Db {
         read_inputs(&mut connection, run).await
     }
 
+    /// The image `id` of the run's, if it has it.
+    pub async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
+        let bytes: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT bytes FROM images WHERE run_id = $1 AND id = $2")
+                .bind(run)
+                .bind(id)
+                .fetch_optional(&self.0)
+                .await?;
+        // A damaged one is as good as none: the run can go on without it.
+        Ok(bytes.and_then(|bytes| Picture::kept(bytes).ok()))
+    }
+
     /// Leave a message for the agent. If no agent is working on the run, marks
     /// it running and returns it: the caller must start one.
-    pub async fn add_input(&self, run: &str, text: &str) -> Result<Option<Run>> {
+    pub async fn add_input(&self, run: &str, message: &Message) -> Result<Option<Run>> {
         let mut tx = self.0.begin().await?;
         let started = sqlx::query(
             "UPDATE runs SET status = 'running', updated_at = $2
@@ -271,7 +287,8 @@ impl Db {
         if started.is_none() {
             touch(&mut tx, run).await?;
         }
-        insert_input(&mut tx, run, &user(text)).await?;
+        insert_images(&mut tx, run, &message.images).await?;
+        insert_input(&mut tx, run, &message.event()).await?;
         tx.commit().await?;
         started.as_ref().map(read_run).transpose()
     }
@@ -341,9 +358,10 @@ impl Db {
     }
 
     /// Returns the number of the last event.
-    pub async fn append(&self, run: &str, events: &[Event]) -> Result<i64> {
+    pub async fn append(&self, run: &str, events: &[Event], images: &[Picture]) -> Result<i64> {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
+        insert_images(&mut tx, run, images).await?;
         let last = insert_events(&mut tx, run, events).await?;
         tx.commit().await?;
         Ok(last)
@@ -400,8 +418,23 @@ async fn wake(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<Option<Run>
     .transpose()
 }
 
-fn user(text: &str) -> Event {
-    Event::User { text: text.into() }
+/// Keep `images`, those the run already has only once.
+async fn insert_images(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &str,
+    images: &[Picture],
+) -> Result<()> {
+    for picture in images {
+        sqlx::query(
+            "INSERT INTO images (run_id, id, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(run)
+        .bind(&picture.image.id)
+        .bind(picture.bytes())
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn insert_input(tx: &mut Transaction<'_, Sqlite>, run: &str, input: &Event) -> Result<()> {

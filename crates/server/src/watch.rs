@@ -7,7 +7,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use api::{Code, Error, Result, Run, Runner, Update, catch_up};
-use runner_core::event::Event;
+use runner_core::event::{Event, said};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use tokio::sync::broadcast::error::RecvError;
@@ -249,7 +249,7 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
         .await?
         .into_iter()
         .filter_map(|input| match input {
-            Event::User { text } => Some(text),
+            Event::User { text, images } => Some(said(&text, images.len())),
             _ => None,
         })
         .collect();

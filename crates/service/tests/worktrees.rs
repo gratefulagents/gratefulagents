@@ -8,6 +8,7 @@ use std::time::Duration;
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Event, ToolStatus};
+use runner_core::picture::{Message, Picture};
 use serde_json::{Value, json};
 use service::{Run, Service, Start, Status, Update, Worktree};
 use tempfile::TempDir;
@@ -287,6 +288,44 @@ async fn a_run_in_a_copy_leaves_the_folder_alone_and_its_work_gets_to_a_branch()
         git(&web, "branch --list --format=%(refname:short)"),
         "fix-the-login\nmain"
     );
+}
+
+#[tokio::test]
+async fn a_run_in_a_copy_takes_images_and_looks_at_those_in_it() {
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let look = json!({"type": "function_call", "id": "fc_c", "call_id": "c", "name": "view_image",
+                      "arguments": json!({"path": "red.png"}).to_string(), "status": "completed"});
+    // Which models there are is asked first, as one may not see images.
+    let models = MockHttpResponse::success(json!({"models": []}).to_string());
+    let fixture = Fixture::new([models, reply(look)]).await;
+    let web = fixture.web();
+    let red: Picture = serde_json::from_value(json!(RED)).unwrap();
+    std::fs::write(web.join("red.png"), red.bytes()).unwrap();
+    let message = Message {
+        text: String::new(),
+        images: vec![red.clone()],
+    };
+    let run = fixture
+        .service
+        .create_run_in_copy(&web, &Start::Folder, "gpt-test", message, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(run.title, "1 image");
+    fixture.over(&run).await;
+    let (status, output) = fixture.last_output(&run).await;
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    let kept = fixture.service.image(&run.id, &red.image.id).await.unwrap();
+    assert_eq!(kept.as_ref(), Some(&red));
+    let sent = fixture.http.requests();
+    let last: Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
+    let input = last["input"].as_array().unwrap();
+    let url = |made: &Value| format!("data:image/png;base64,{}", made.as_str().unwrap());
+    assert_eq!(input[0]["content"][0]["image_url"], url(&json!(RED)));
+    // The agent's is the file written anew, without its unused transparency.
+    let (seen, _) = Picture::make(red.bytes().to_vec()).await.unwrap();
+    let seen = url(&serde_json::to_value(&seen).unwrap());
+    let result = input.last().unwrap()["output"].as_array().unwrap();
+    assert_eq!(result.last().unwrap()["image_url"], seen, "{result:#?}");
 }
 
 #[tokio::test]

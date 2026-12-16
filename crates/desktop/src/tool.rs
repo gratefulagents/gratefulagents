@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
 use runner_core::commands::session_of;
-use runner_core::event::{Answer, Answerer, Browse, Call, ToolStatus};
+use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
 use runner_core::tools::visible;
 
 use crate::patch::{self, FilePatch, What};
@@ -33,6 +33,8 @@ pub struct Tool {
     /// Who allowed it or not, and why.
     pub answer: Option<(Answerer, Answer, Option<SharedString>)>,
     pub result: Option<(ToolStatus, SharedString)>,
+    /// The images that came of it.
+    pub images: Vec<Image>,
     line: Line,
     /// What its patch changes, if it is one that can be shown as a diff.
     files: Option<Vec<FilePatch>>,
@@ -47,6 +49,8 @@ pub enum Kind {
     /// It came back to a command left running.
     Return,
     Read,
+    /// At an image.
+    See,
     Edit,
     Find,
     /// A search of the web.
@@ -70,10 +74,11 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Run,
         Self::Return,
         Self::Read,
+        Self::See,
         Self::Edit,
         Self::Find,
         Self::Web,
@@ -87,6 +92,7 @@ impl Kind {
         match self {
             Self::Run | Self::Return => Icon::new(Extra::SquareTerminal),
             Self::Read => Icon::new(IconName::FileText),
+            Self::See => Icon::new(Extra::Image),
             Self::Edit => Icon::new(Extra::Pencil),
             Self::Find => Icon::new(IconName::Search),
             Self::Web | Self::Page => Icon::new(Extra::Globe),
@@ -100,6 +106,7 @@ impl Kind {
             Self::Run => ("Running", "Ran", "run"),
             Self::Return => ("Waiting for", "Waited for", "wait for"),
             Self::Read => ("Reading", "Read", "read"),
+            Self::See => ("Looking at", "Looked at", "look at"),
             Self::Edit => ("Editing", "Edited", "edit"),
             Self::Find => ("Looking for tools", "Looked for tools", "look for tools"),
             Self::Web => (
@@ -132,6 +139,7 @@ impl Kind {
             Self::Run => some("ran", "command"),
             Self::Return => "came back to a running command".into(),
             Self::Read => some("read", "file"),
+            Self::See => some("looked at", "image"),
             Self::Edit => some("made", "edit"),
             Self::Find => "looked for tools".into(),
             Self::Web if count == 1 => "searched the web".into(),
@@ -179,6 +187,7 @@ impl Tool {
             question: None,
             answer: None,
             result: None,
+            images: Vec::new(),
             line,
             files,
             diffs: Vec::new(),
@@ -211,6 +220,7 @@ impl Tool {
             question: None,
             answer: None,
             result: Some((ToolStatus::Ok, "".into())),
+            images: Vec::new(),
             line: Line {
                 kind,
                 verbs,
@@ -728,10 +738,14 @@ fn describe(call: &Call) -> Line {
                 ..back
             }
         }
-        "read_file" => {
+        name @ ("read_file" | "view_image") => {
+            let kind = match name {
+                "view_image" => Kind::See,
+                _ => Kind::Read,
+            };
             let path = argument(call, "path");
             let long = (path.chars().count() > SHORT).then(|| path.clone());
-            line(Kind::Read, path, long)
+            line(kind, path, long)
         }
         "apply_patch" => {
             let patch = argument(call, "patch");
@@ -886,12 +900,16 @@ mod tests {
             ("shell", json!({"command": "ls"})),
             ("read_file", json!({"path": "b"})),
             ("mcp__notes__add", json!({})),
+            ("view_image", json!({"path": "c.png"})),
         ]
         .map(|(name, arguments)| Tool::new(call(name, arguments)))
         .into();
         tools[1].result = Some((ToolStatus::Error, "".into()));
         let (text, failed) = summary(tools.iter());
-        assert_eq!(text, "Ran 1 command, read 2 files, made 1 tool call");
+        assert_eq!(
+            text,
+            "Ran 1 command, read 2 files, looked at 1 image, made 1 tool call"
+        );
         assert_eq!(failed, 1);
     }
 }

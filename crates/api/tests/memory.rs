@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use api::testing::TestServer;
-use api::{Client, Code, NewRun, PushLogin, Run, RunnerClient, Status, Update};
+use api::{Client, Code, Message, NewRun, PushLogin, Run, RunnerClient, Status, Update};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::Store;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::ChatGpt;
 use runner_core::event::{Event, Live, Outcome, ToolStatus};
+use runner_core::picture::Picture;
 use runner_core::tools::Tools;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -217,7 +218,7 @@ fn shows_no_text_twice(updates: &[Update]) {
 }
 
 fn user(text: &str) -> Event {
-    Event::User { text: text.into() }
+    Event::user(text)
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -285,6 +286,110 @@ async fn a_whole_run_goes_through_the_clients_despite_faults() {
     assert_eq!(client.run(&run.id).await.unwrap().status, Status::Done);
 }
 
+/// A PNG of one red pixel.
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn images_reach_the_model_and_the_app_whole() {
+    let fixture = Fixture::new([
+        MockHttpResponse::success(json!({"models": []}).to_string()),
+        reply(&[calls("c1", "view_image", json!({"path": "shot.png"}))]),
+        reply(&[says("Both are red.")]),
+    ])
+    .await;
+    let red: Picture = serde_json::from_value(json!(RED)).unwrap();
+    std::fs::write(fixture.workspace.path().join("shot.png"), red.bytes()).unwrap();
+    let faults = fixture.server.faults();
+    faults.lose_every_reply("/save", 2);
+    faults.lose_every_reply(&red.image.id, 2);
+    let client = fixture.server.client();
+    let new = NewRun {
+        images: vec![red.clone()],
+        ..new_run("Is it as red as shot.png?")
+    };
+    let run = client.create_run(&new).await.unwrap();
+
+    let events = saved(&until(&client, &run, finished).await);
+    let [
+        Event::User { images: sent, .. },
+        Event::Assistant { .. },
+        Event::ToolResult {
+            images: looked_at,
+            output,
+            ..
+        },
+        Event::Assistant { .. },
+        Event::Finished { .. },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(*sent, std::slice::from_ref(&red.image));
+    assert!(output.contains("1 x 1 pixels."), "{output}");
+    for image in sent.iter().chain(looked_at) {
+        let shown = client.image(&run.id, &image.id).await.unwrap().unwrap();
+        assert_eq!(shown.image, *image);
+    }
+
+    let body = |index: usize| -> Value {
+        serde_json::from_slice(&fixture.model.requests()[index].body).unwrap()
+    };
+    let image = json!({"type": "input_image", "detail": "high",
+                       "image_url": format!("data:image/png;base64,{RED}")});
+    // rig makes an item of each part of a message.
+    let input = &body(1)["input"];
+    assert_eq!(input[0]["content"][0]["text"], "Is it as red as shot.png?");
+    assert_eq!(input[1]["content"][0], image, "{input:#}");
+    let input = body(2)["input"].as_array().unwrap().clone();
+    let result = input.last().unwrap();
+    assert_eq!(result["type"], "function_call_output");
+    assert_eq!(result["output"][0]["type"], "input_text");
+    assert_eq!(result["output"][1]["type"], "input_image");
+    assert_eq!(result["output"][1]["detail"], "high");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_server_is_sent_nothing_with_images() {
+    use axum::http::StatusCode;
+
+    // As a server from before there were images answers.
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    let taken = move || {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { "{}" }
+    };
+    let older = || async {
+        let error = json!({"code": "not_found", "message": "There is no such route."});
+        (StatusCode::NOT_FOUND, error.to_string())
+    };
+    let app = axum::Router::new()
+        .route(api::routes::RUNS, axum::routing::post(taken.clone()))
+        .route(api::routes::MESSAGES, axum::routing::post(taken))
+        .fallback(older);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let client = Client::new(&url, "t").unwrap();
+    let red: Picture = serde_json::from_value(json!(RED)).unwrap();
+    let message = Message {
+        text: "look".into(),
+        images: vec![red.clone()],
+    };
+    let refused = client.send_message("r", message).await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
+    let new = NewRun {
+        images: vec![red],
+        ..new_run("look")
+    };
+    let refused = client.create_run(&new).await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
+    assert_eq!(sent.load(Ordering::SeqCst), 0);
+    client.send_message("r", "words alone").await.unwrap();
+    assert_eq!(sent.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watch_cut_anywhere_loses_and_repeats_nothing() {
     for lines in 1..=5 {
@@ -337,7 +442,7 @@ async fn a_save_whose_reply_was_lost_is_saved_once() {
     };
     let (answer, another) = (answer("one"), answer("two"));
     faults.lose_next_reply("/save");
-    Store::append(&store, std::slice::from_ref(&answer))
+    Store::append(&store, std::slice::from_ref(&answer), &[])
         .await
         .unwrap();
 
@@ -345,7 +450,7 @@ async fn a_save_whose_reply_was_lost_is_saved_once() {
     // and the runner finds that out before its next save.
     faults.lose_every_reply("/save", 1);
     let impatient = store.clone().with_patience(Duration::from_millis(500));
-    let lost = Store::append(&impatient, std::slice::from_ref(&another)).await;
+    let lost = Store::append(&impatient, std::slice::from_ref(&another), &[]).await;
     let code = lost.unwrap_err().downcast::<api::Error>().unwrap().code;
     assert_eq!(code, Code::Unreachable);
     faults.clear();

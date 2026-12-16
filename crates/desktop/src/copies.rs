@@ -10,6 +10,7 @@ use gpui_kit::component::command::CommandState;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
+use runner_core::picture::Message;
 use service::{Kept, Start, Starts, Worktree};
 
 use crate::app::{Abort, App, at_work, end_of, folder_name, short};
@@ -315,18 +316,18 @@ impl App {
         &mut self,
         folder: PathBuf,
         start: Start,
-        text: String,
+        message: Message,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let name = folder_name(&folder);
-        let (runs, asked) = (self.runs.clone(), text.clone());
+        let (runs, asked) = (self.runs.clone(), message.clone());
         let (sender, mut parts) = tokio::sync::watch::channel(0);
         let work = tokio::spawn(async move {
             let tell = move |part| {
                 sender.send_replace(part);
             };
-            runs.create_in_copy(&folder, &start, &asked, tell).await
+            runs.create_in_copy(&folder, &start, asked, tell).await
         });
         let stop = Abort(work.abort_handle());
         let work = cx.spawn_in(window, async move |this, cx| {
@@ -347,7 +348,10 @@ impl App {
                 let Some(run) = this.done(made, cx) else {
                     return;
                 };
-                if this.composer.read(cx).value() == text {
+                if this.composer.read(cx).value() == message.text
+                    && this.pictures().as_ref() == Some(&message.images)
+                {
+                    this.attached.clear();
                     this.composer
                         .update(cx, |composer, cx| composer.set_value("", window, cx));
                 }

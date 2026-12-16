@@ -4,16 +4,21 @@
 //! they are our own types. Changing one means reading the old form too.
 
 use rig_core::completion::message::{
-    AssistantContent, Message, ToolCall, ToolResultContent, UserContent,
+    AssistantContent, ImageDetail, Message, ToolCall, ToolResultContent, UserContent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::picture::Pictures;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
     User {
+        /// Empty if they sent only images.
         text: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     Assistant {
         text: String,
@@ -34,13 +39,13 @@ pub enum Event {
         call_id: String,
         status: ToolStatus,
         output: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
     /// The model looked at the web while writing the reply that follows.
     /// OpenAI does that for it, and what it has to be sent again of it is in
     /// that reply's `native`, so this is only to show.
-    Browsed {
-        step: Browse,
-    },
+    Browsed { step: Browse },
     /// A call needs the user's permission, and does not run until they give it.
     Asked {
         call_id: String,
@@ -67,9 +72,53 @@ pub enum Event {
         reason: Option<String>,
     },
     /// A turn ended. The next user message starts another.
-    Finished {
-        outcome: Outcome,
-    },
+    Finished { outcome: Outcome },
+}
+
+/// An image that came with a message or a result. Its bytes are kept beside
+/// the events, as a [`crate::picture::Picture`], since events are read and
+/// sent whole far more often than an image is looked at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Image {
+    /// The SHA-256 of its bytes, so saving it twice keeps it once.
+    pub id: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
+impl Event {
+    /// A message of words alone.
+    pub fn user(text: impl Into<String>) -> Self {
+        Self::User {
+            text: text.into(),
+            images: Vec::new(),
+        }
+    }
+
+    pub fn images(&self) -> &[Image] {
+        match self {
+            Self::User { images, .. } | Self::ToolResult { images, .. } => images,
+            _ => &[],
+        }
+    }
+}
+
+/// A message in words alone, where its images are only counted: what waits
+/// for the agent, and what the reviewer is told.
+pub fn said(text: &str, images: usize) -> String {
+    match (text, images) {
+        (_, 0) => text.to_owned(),
+        ("", _) => format!("[{}]", count(images)),
+        _ => format!("{text} [{}]", count(images)),
+    }
+}
+
+pub(crate) fn count(images: usize) -> String {
+    match images {
+        1 => "1 image".into(),
+        _ => format!("{images} images"),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -284,16 +333,26 @@ pub fn stopped_to_ask(events: &[Event]) -> bool {
     )
 }
 
-/// The conversation `events` tell, as the model is sent it.
-pub fn messages(events: &[Event]) -> Vec<Message> {
+/// Those of `events` the conversation still consists of: what came before it
+/// was last condensed is not sent again.
+pub fn current(events: &[Event]) -> &[Event] {
     // Without a readable `native` the condensed history is lost, so go back
     // to the events it was made from.
     let start = events.iter().rposition(|event| {
         matches!(event, Event::Assistant { compacted: true, native, .. }
             if Message::deserialize(native).is_ok())
     });
-    let events = &events[start.unwrap_or(0)..];
+    &events[start.unwrap_or(0)..]
+}
 
+/// What the model reads in place of an image it is not shown.
+const USER_IMAGE: &str = "[The user sent an image here, which you cannot see now.]";
+const RESULT_IMAGE: &str = "[An image was here, which you cannot see now.]";
+
+/// The conversation `events` tell, as the model is sent it, with those of
+/// its images that are in `pictures`.
+pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
+    let events = current(events);
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
@@ -309,8 +368,13 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
             messages.append(&mut held);
         }
         match event {
-            Event::User { text } if open => held.push(Message::user(text)),
-            Event::User { text } => messages.push(Message::user(text)),
+            Event::User { text, images } => {
+                let message = user(text, images, pictures);
+                match open {
+                    true => held.push(message),
+                    false => messages.push(message),
+                }
+            }
             Event::Assistant {
                 text,
                 calls: own,
@@ -330,9 +394,19 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
                 call_id,
                 status,
                 output,
+                images,
             } => {
                 if let Some(call) = calls.iter().find(|call| call.id.to_string() == *call_id) {
-                    let mut result = call.result(vec![ToolResultContent::text(output)]);
+                    let mut content = vec![ToolResultContent::text(output)];
+                    content.extend(images.iter().map(|image| match pictures.get(&image.id) {
+                        Some(picture) => ToolResultContent::image_base64(
+                            picture.base64(),
+                            Some(picture.media_type()),
+                            Some(DETAIL),
+                        ),
+                        None => ToolResultContent::text(RESULT_IMAGE),
+                    }));
+                    let mut result = call.result(content);
                     result.is_error = !matches!(status, ToolStatus::Ok | ToolStatus::Running);
                     results.push(result);
                 }
@@ -350,6 +424,27 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
     }
     messages.append(&mut held);
     messages
+}
+
+/// How closely the model looks at an image. Without saying so, newer models
+/// take it in its full size, which costs far more: ours are already no larger
+/// than this looks at.
+const DETAIL: ImageDetail = ImageDetail::High;
+
+fn user(text: &str, images: &[Image], pictures: &Pictures) -> Message {
+    if images.is_empty() {
+        return Message::user(text);
+    }
+    let text = (!text.is_empty()).then(|| UserContent::text(text));
+    let images = images.iter().map(|image| match pictures.get(&image.id) {
+        Some(picture) => {
+            UserContent::image_base64(picture.base64(), Some(picture.media_type()), Some(DETAIL))
+        }
+        None => UserContent::text(USER_IMAGE),
+    });
+    Message::User {
+        content: text.into_iter().chain(images).collect(),
+    }
 }
 
 fn rebuilt(text: &str, calls: &[Call]) -> Message {
@@ -374,7 +469,7 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> Event {
-        Event::User { text: text.into() }
+        Event::user(text)
     }
 
     fn assistant(text: &str, compacted: bool, native: Value) -> Event {
@@ -489,6 +584,7 @@ mod tests {
             call_id: id.into(),
             status: ToolStatus::Ok,
             output: id.into(),
+            images: Vec::new(),
         };
         let mut turn = assistant("", false, Value::Null);
         if let Event::Assistant { calls, .. } = &mut turn {
@@ -502,11 +598,78 @@ mod tests {
             result("b"),
             assistant("ok", false, Value::Null),
         ];
-        let sent = serde_json::to_string(&messages(&events)).unwrap();
+        let sent = serde_json::to_string(&messages(&events, &Pictures::new())).unwrap();
         let at = |text: &str| sent.find(text).unwrap_or_else(|| panic!("{text}: {sent}"));
-        assert_eq!(messages(&events).len(), 5, "{sent}");
+        assert_eq!(messages(&events, &Pictures::new()).len(), 5, "{sent}");
         assert!(at("first") < at("second") && at("second") < at("\"ok\""));
         assert!(sent.rfind("\"b\"").unwrap() < at("second"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn the_model_is_shown_the_images_at_hand_and_told_of_the_rest() {
+        let (picture, _) = crate::picture::Picture::make(crate::picture::sample(40, 30))
+            .await
+            .unwrap();
+        let gone = Image {
+            id: "gone".into(),
+            ..picture.image.clone()
+        };
+        let mut turn = assistant("", false, Value::Null);
+        if let Event::Assistant { calls, .. } = &mut turn {
+            calls.push(Call {
+                id: "a".into(),
+                name: "view_image".into(),
+                arguments: serde_json::json!({}),
+            });
+        }
+        let events = [
+            Event::User {
+                text: String::new(),
+                images: vec![picture.image.clone(), gone.clone()],
+            },
+            turn,
+            Event::ToolResult {
+                call_id: "a".into(),
+                status: ToolStatus::Ok,
+                output: "a.png".into(),
+                images: vec![picture.image.clone(), gone],
+            },
+        ];
+        let image = UserContent::image_base64(
+            picture.base64(),
+            Some(picture.media_type()),
+            Some(ImageDetail::High),
+        );
+        let pictures = Pictures::from([(picture.image.id.clone(), picture)]);
+        let sent = messages(&events, &pictures);
+        let Message::User { content } = &sent[0] else {
+            panic!("{sent:?}");
+        };
+        // No empty words beside them.
+        assert_eq!(content[..], [image, UserContent::text(USER_IMAGE)]);
+        let Message::User { content } = &sent[2] else {
+            panic!("{sent:?}");
+        };
+        let UserContent::ToolResult(result) = &content[0] else {
+            panic!("{content:?}");
+        };
+        assert!(matches!(
+            &result.content[..],
+            [ToolResultContent::Text(_), ToolResultContent::Image(_), ToolResultContent::Text(gone)]
+                if gone.text() == RESULT_IMAGE
+        ));
+    }
+
+    #[test]
+    fn events_from_before_images_read_and_those_without_are_saved_as_then() {
+        for old in [
+            r#"{"type":"user","text":"hi"}"#,
+            r#"{"type":"tool_result","call_id":"a","status":"ok","output":"b"}"#,
+        ] {
+            let event: Event = serde_json::from_str(old).unwrap();
+            assert!(event.images().is_empty());
+            assert_eq!(serde_json::to_string(&event).unwrap(), old);
+        }
     }
 
     #[test]
@@ -520,12 +683,20 @@ mod tests {
             user("five"),
         ];
         let rest = [rebuilt("four", &[]), Message::user("five")];
-        assert_eq!(messages(&events), rest);
+        assert_eq!(messages(&events, &Pictures::new()), rest);
 
         let mut events = events.to_vec();
         events[3] = assistant("four", true, Value::Null);
-        assert_eq!(messages(&events).len(), 4, "from the one before");
+        assert_eq!(
+            messages(&events, &Pictures::new()).len(),
+            4,
+            "from the one before"
+        );
         events[1] = assistant("two", true, Value::Null);
-        assert_eq!(messages(&events).len(), 5, "from the beginning");
+        assert_eq!(
+            messages(&events, &Pictures::new()).len(),
+            5,
+            "from the beginning"
+        );
     }
 }

@@ -53,9 +53,9 @@ impl Fixture {
 
     async fn run(&self, name: &str, arguments: Value, reach: Reach) -> (ToolStatus, String) {
         let call = call(name, arguments);
-        self.tools
-            .run(&call, reach, &CancellationToken::new())
-            .await
+        let cancel = CancellationToken::new();
+        let (status, output, _) = self.tools.run(&call, reach, &cancel).await;
+        (status, output)
     }
 
     #[cfg(target_os = "macos")]
@@ -417,7 +417,7 @@ async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
     let other = command("sh out.sh 2", "require_escalated");
     assert!(fixture.tools.question(&other).is_some());
     let cancel = CancellationToken::new();
-    let (_, output) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    let (_, output, _) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
     assert!(!output.contains("SECRET"), "{output}");
     let written = || std::fs::read_to_string(fixture.path("other/new.txt"));
     assert_eq!(written().unwrap(), "1\n");
@@ -427,7 +427,7 @@ async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
 
     fixture.tools.rules = free;
     assert!(fixture.tools.question(&freer).is_none());
-    let (status, output) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    let (status, output, _) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
     assert_eq!(status, ToolStatus::Ok, "{output}");
     assert!(output.contains("SECRET"), "{output}");
 }
@@ -514,11 +514,16 @@ async fn our_data_cannot_be_read_but_saved_output_can() {
     let fixture = Fixture::new();
     std::fs::write(fixture.path("home/outputs/a.log"), "log").unwrap();
     let read = |path: &str| json!({"path": fixture.path(path)});
-    let (status, output) = fixture
-        .run("read_file", read("home/chatgpt.json"), Reach::Sandbox)
-        .await;
-    assert_eq!(status, ToolStatus::Error);
-    assert!(!output.contains("SECRET"), "{output}");
+    // Nor through a link to it.
+    let link = fixture.path("project/link.png");
+    std::os::unix::fs::symlink(fixture.path("home/chatgpt.json"), link).unwrap();
+    for tool in ["read_file", "view_image"] {
+        for path in ["home/chatgpt.json", "project/link.png"] {
+            let (status, output) = fixture.run(tool, read(path), Reach::Sandbox).await;
+            assert_eq!(status, ToolStatus::Error);
+            assert!(output.contains("may not read"), "{output}");
+        }
+    }
     let (status, _) = fixture
         .run("read_file", read("home/outputs/a.log"), Reach::Sandbox)
         .await;

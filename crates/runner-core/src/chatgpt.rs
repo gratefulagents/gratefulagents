@@ -280,6 +280,8 @@ pub struct ModelChoice {
     pub name: String,
     /// What it is for, in a few words.
     pub about: String,
+    /// Whether it can see images.
+    pub images: bool,
     /// How hard it can think, least first.
     pub levels: Vec<Level>,
     /// The level it thinks at when none is chosen, if ChatGPT says.
@@ -340,6 +342,9 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         supported_reasoning_levels: Vec<serde_json::Value>,
         #[serde(default)]
         default_reasoning_level: Option<String>,
+        /// Left out for a model that takes text and images, as Codex reads it.
+        #[serde(default)]
+        input_modalities: Option<Vec<String>>,
     }
     let url = format!(
         "{}/models?client_version={CODEX_VERSION}",
@@ -386,6 +391,9 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         id: model.slug,
         name: model.display_name,
         about: model.description.unwrap_or_default(),
+        images: model
+            .input_modalities
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind == "image")),
         levels: model
             .supported_reasoning_levels
             .into_iter()
@@ -461,6 +469,17 @@ impl<T> ChatGpt<T> {
 }
 
 impl<T: Tokens> ChatGpt<T> {
+    /// Whether the model can see images, as ChatGPT lists it. Taken to, if
+    /// that cannot be found out: nearly all of them can.
+    pub async fn sees_images(&self) -> bool {
+        let Ok(access) = self.tokens.access_token().await else {
+            return true;
+        };
+        let models = models(&access, &self.http).await.unwrap_or_default();
+        let own = models.into_iter().find(|model| model.id == self.model);
+        own.is_none_or(|model| model.images)
+    }
+
     /// Ask for the next turn, passing on what there is to tell of it as it is
     /// written. A reply is saved only once whole, so a failed attempt can
     /// simply start over. If the model does not take [`web_search`], it goes

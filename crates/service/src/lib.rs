@@ -25,8 +25,9 @@ use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt, Login, ModelChoice};
 use runner_core::commands::Commands;
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{Answer, Event, Image, Live, Outcome, said};
 use runner_core::mcp::Servers;
+use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
 use runner_core::tools::Tools;
 use tokio::sync::{broadcast, mpsc};
@@ -53,7 +54,8 @@ pub enum Update {
     Saved { seq: i64, event: Event },
     /// Progress that is not saved yet.
     Live(Live),
-    /// The messages the agent has not read yet, replacing any reported before.
+    /// The messages the agent has not read yet, with their images only
+    /// counted, replacing any reported before.
     Waiting(Vec<String>),
 }
 
@@ -196,8 +198,13 @@ impl Service {
     }
 
     /// Start a run in the directory `workspace`.
-    pub async fn create_run(&self, workspace: &Path, model: &str, prompt: &str) -> Result<Run> {
-        let prompt = checked(workspace, prompt)?;
+    pub async fn create_run(
+        &self,
+        workspace: &Path,
+        model: &str,
+        prompt: impl Into<Message>,
+    ) -> Result<Run> {
+        let prompt = checked(workspace, prompt.into())?;
         let workspace = workspace
             .to_str()
             .context("the folder's name is not valid text")?;
@@ -205,7 +212,7 @@ impl Service {
         let created = self
             .0
             .db
-            .create_run(workspace, model, effort.as_deref(), prompt, None);
+            .create_run(workspace, model, effort.as_deref(), &prompt, None);
         let run = created.await?;
         self.launch(&run, CancellationToken::new());
         Ok(run)
@@ -213,14 +220,18 @@ impl Service {
 
     /// Say something to a run. A working agent reads it before its next model
     /// call; an idle run starts again.
-    pub async fn send_message(&self, run: &str, text: &str) -> Result<()> {
-        let text = text.trim();
-        ensure!(!text.is_empty(), "the message is empty");
-        match self.0.db.add_input(run, text).await? {
+    pub async fn send_message(&self, run: &str, message: impl Into<Message>) -> Result<()> {
+        let message = message.into().checked()?;
+        match self.0.db.add_input(run, &message).await? {
             Some(run) => self.launch(&run, CancellationToken::new()),
             None => self.0.changed(run),
         }
         Ok(())
+    }
+
+    /// The image `id` of the run's, if it has it.
+    pub async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
+        self.0.db.image(run, id).await
     }
 
     /// Answer the [`Event::Asked`] a run stopped at, with the values it asked
@@ -601,7 +612,7 @@ impl Inner {
                 .await?
                 .into_iter()
                 .filter_map(|input| match input {
-                    Event::User { text } => Some(text),
+                    Event::User { text, images } => Some(said(&text, images.len())),
                     _ => None,
                 })
                 .collect();
@@ -684,9 +695,13 @@ impl runner_core::Store for RunStore {
         Ok(taken)
     }
 
-    async fn append(&self, events: &[Event]) -> Result<()> {
-        self.saved(self.inner.db.append(&self.run, events).await?);
+    async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
+        self.saved(self.inner.db.append(&self.run, events, pictures).await?);
         Ok(())
+    }
+
+    async fn picture(&self, image: &Image) -> Result<Option<Picture>> {
+        self.inner.db.image(&self.run, &image.id).await
     }
 
     async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
@@ -720,16 +735,16 @@ impl runner_core::Store for RunStore {
     }
 }
 
-/// `prompt` without the space around it, if a run can start from it in `folder`.
-fn checked<'a>(folder: &Path, prompt: &'a str) -> Result<&'a str> {
-    let prompt = prompt.trim();
-    ensure!(!prompt.is_empty(), "say what you want done");
+/// `prompt` trimmed, if a run can start from it in `folder`.
+fn checked(folder: &Path, prompt: Message) -> Result<Message> {
+    let empty = prompt.text.trim().is_empty() && prompt.images.is_empty();
+    ensure!(!empty, "say what you want done");
     ensure!(
         folder.is_absolute() && folder.is_dir(),
         "{} is not a folder",
         folder.display()
     );
-    Ok(prompt)
+    prompt.checked()
 }
 
 /// Where a user's data lives unless they say otherwise with `GRATEFUL_HOME`.
