@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
-use runner_core::event::{Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Event, Live, Outcome, ToolStatus};
 use serde_json::{Value, json};
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
@@ -137,6 +137,7 @@ async fn status(service: &Service, run: &Run) -> Status {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_run_edits_a_file_checks_it_and_answers() {
     let patch = "*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch";
     let fixture = Fixture::new([
@@ -187,6 +188,7 @@ async fn a_run_edits_a_file_checks_it_and_answers() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_message_sent_while_tools_run_is_read_after_them() {
     let fixture = Fixture::new([
         reply(&[calls(
@@ -221,6 +223,8 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::User { .. } => "user",
             Event::Assistant { .. } => "assistant",
             Event::ToolResult { .. } => "result",
+            Event::Asked { .. } => "asked",
+            Event::Answered { .. } => "answered",
             Event::Finished { .. } => "finished",
         })
         .collect();
@@ -240,6 +244,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn stopping_kills_the_command_and_the_run_can_go_on() {
     let fixture = Fixture::new([
         reply(&[calls(
@@ -262,7 +267,7 @@ async fn stopping_kills_the_command_and_the_run_can_go_on() {
     })
     .await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    fixture.service.cancel_run(&run.id);
+    fixture.service.cancel_run(&run.id).await.unwrap();
 
     let updates = until(&fixture.service, &run, finished).await;
     let events = saved(&updates);
@@ -304,6 +309,7 @@ async fn stopping_kills_the_command_and_the_run_can_go_on() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_run_cut_off_by_a_crash_does_not_repeat_its_command() {
     let fixture = Fixture::new([
         reply(&[calls(
@@ -430,6 +436,7 @@ async fn one_home_is_open_once() {
 }
 
 #[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_condensed_run_goes_on_from_the_condensed_part_alone() {
     let condensed = json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "sealed"});
     let fixture = Fixture::new([
@@ -467,4 +474,129 @@ async fn a_condensed_run_goes_on_from_the_condensed_part_alone() {
     // The user still sees everything.
     let updates = until(&fixture.service, &run, finished).await;
     assert!(matches!(saved(&updates)[0], Event::User { text } if text == "A long task"));
+}
+
+/// A reply with one command that needs permission. It leaves a line in `log`
+/// each time it runs.
+fn asks(id: &str) -> MockHttpResponse {
+    let arguments = json!({"command": "echo ran >> log", "justification": "May I?",
+                           "sandbox_permissions": "require_escalated"});
+    reply(&[calls(id, "shell", arguments)])
+}
+
+/// Follow `run` until it has asked about call `id` and gone idle.
+async fn asked(service: &Service, run: &Run, id: &str) {
+    until(service, run, |update| {
+        matches!(update, Update::Saved { event: Event::Asked { call_id, .. }, .. } if call_id == id)
+    })
+    .await;
+    assert_eq!(status(service, run).await, Status::Asking);
+}
+
+fn times_run(fixture: &Fixture) -> usize {
+    std::fs::read_to_string(fixture.workspace.path().join("log"))
+        .map_or(0, |log| log.lines().count())
+}
+
+fn result(updates: &[Update], id: &str) -> (ToolStatus, String) {
+    let found = saved(updates).into_iter().find_map(|event| match event {
+        Event::ToolResult {
+            call_id,
+            status,
+            output,
+        } if call_id == id => Some((*status, output.clone())),
+        _ => None,
+    });
+    found.unwrap_or_else(|| panic!("no result for {id}: {updates:#?}"))
+}
+
+#[tokio::test]
+async fn a_command_waits_to_be_allowed() {
+    let fixture = Fixture::new([asks("c1"), asks("c2"), asks("c3"), reply(&[says("Done.")])]).await;
+    let run = fixture.start("go").await;
+    asked(&fixture.service, &run, "c1").await;
+    assert_eq!(times_run(&fixture), 0);
+
+    // An answer to some other question changes nothing.
+    let answer = |id: &'static str, answer| fixture.service.answer(&run.id, id, answer);
+    answer("c9", Answer::Once).await.unwrap();
+    assert_eq!(status(&fixture.service, &run).await, Status::Asking);
+
+    // Once is once: the same command asks again.
+    answer("c1", Answer::Once).await.unwrap();
+    asked(&fixture.service, &run, "c2").await;
+    assert_eq!(times_run(&fixture), 1);
+
+    // Always covers the third.
+    answer("c2", Answer::Always).await.unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(times_run(&fixture), 3);
+    assert_eq!(result(&updates, "c3").0, ToolStatus::Ok);
+    assert_eq!(status(&fixture.service, &run).await, Status::Done);
+
+    // Answering again does not start it again.
+    answer("c2", Answer::Once).await.unwrap();
+    assert_eq!(status(&fixture.service, &run).await, Status::Done);
+}
+
+#[tokio::test]
+async fn a_refused_command_does_not_run_and_the_model_is_told() {
+    let fixture = Fixture::new([asks("c1"), asks("c2"), reply(&[says("All right.")])]).await;
+    let run = fixture.start("go").await;
+    asked(&fixture.service, &run, "c1").await;
+    let refuse = fixture.service.answer(&run.id, "c1", Answer::No);
+    refuse.await.unwrap();
+
+    // A message is a no as well, and is read.
+    asked(&fixture.service, &run, "c2").await;
+    let write = fixture.service.send_message(&run.id, "do it by hand");
+    write.await.unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    for id in ["c1", "c2"] {
+        let (status, output) = result(&updates, id);
+        assert_eq!(status, ToolStatus::Error);
+        assert!(output.contains("did not allow"), "{output}");
+    }
+    assert_eq!(times_run(&fixture), 0);
+    let input = body(&fixture.http.requests()[2])["input"].to_string();
+    assert!(
+        input.rfind("did not allow") < input.find("do it by hand"),
+        "{input}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_is_still_open_after_a_restart() {
+    let mut fixture = Fixture::new([asks("c1"), reply(&[says("Done.")])]).await;
+    let run = fixture.start("go").await;
+    asked(&fixture.service, &run, "c1").await;
+
+    fixture.service.shutdown().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(fixture.home.path()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), elsewhere.path().join(file.file_name())).unwrap();
+        }
+    }
+    fixture.service = open(elsewhere.path(), &fixture.http).await;
+    assert_eq!(status(&fixture.service, &run).await, Status::Asking);
+
+    let allow = fixture.service.answer(&run.id, "c1", Answer::Once);
+    allow.await.unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(result(&updates, "c1").0, ToolStatus::Ok);
+    assert_eq!(times_run(&fixture), 1);
+}
+
+#[tokio::test]
+async fn a_run_can_be_stopped_while_it_asks() {
+    let fixture = Fixture::new([asks("c1")]).await;
+    let run = fixture.start("go").await;
+    asked(&fixture.service, &run, "c1").await;
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(result(&updates, "c1").0, ToolStatus::Interrupted);
+    assert_eq!(status(&fixture.service, &run).await, Status::Stopped);
+    assert_eq!(times_run(&fixture), 0);
 }

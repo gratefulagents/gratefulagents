@@ -53,6 +53,18 @@ enum Line<'a> {
     Add(&'a str),
 }
 
+/// Every path `patch` would change.
+pub fn files(patch: &str) -> Result<Vec<&str>> {
+    Ok(parse(patch)?
+        .into_iter()
+        .flat_map(|change| match change {
+            Change::Add { path, .. } | Change::Delete { path } => [Some(path), None],
+            Change::Update { path, to, .. } => [Some(path), to],
+        })
+        .flatten()
+        .collect())
+}
+
 /// Apply `patch` to the files under `root`, and say what changed.
 pub fn apply(patch: &str, root: &Path) -> Result<Vec<String>> {
     let changes = parse(patch)?;

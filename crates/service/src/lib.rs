@@ -16,7 +16,9 @@ use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{ChatGpt, Login};
-use runner_core::event::{Event, Live, Outcome};
+use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::sandbox::Sandbox;
+use runner_core::tools::Tools;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -117,7 +119,7 @@ impl Service {
             .to_str()
             .context("the folder's name is not valid text")?;
         let run = self.0.db.create_run(workspace, model, prompt).await?;
-        self.launch(&run);
+        self.launch(&run, CancellationToken::new());
         Ok(run)
     }
 
@@ -127,17 +129,34 @@ impl Service {
         let text = text.trim();
         ensure!(!text.is_empty(), "the message is empty");
         match self.0.db.add_input(run, text).await? {
-            Some(run) => self.launch(&run),
+            Some(run) => self.launch(&run, CancellationToken::new()),
             None => self.0.changed(run),
         }
         Ok(())
     }
 
-    /// Stop a run's agent. Does nothing if it is not working.
-    pub fn cancel_run(&self, run: &str) {
+    /// Answer the [`Event::Asked`] a run stopped at. Does nothing if it is no
+    /// longer waiting for that.
+    pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<()> {
+        if let Some(run) = self.0.db.answer(run, call_id, answer).await? {
+            self.launch(&run, CancellationToken::new());
+        }
+        Ok(())
+    }
+
+    /// Stop a run. Does nothing if it is not working or asking.
+    pub async fn cancel_run(&self, run: &str) -> Result<()> {
         if let Some(running) = lock(&self.0.running).get(run) {
             running.cancel.cancel();
         }
+        // Nothing works on a run that is asking, so start an agent that has
+        // been told to stop: it records how the run ended.
+        if let Some(run) = self.0.db.stop_asking(run).await? {
+            let stop = CancellationToken::new();
+            stop.cancel();
+            self.launch(&run, stop);
+        }
+        Ok(())
     }
 
     /// The runs, newest activity first: now, and again whenever one changes.
@@ -199,9 +218,9 @@ impl Service {
 
     /// Run the agent for `run`, which the database already has as running.
     /// This is the step that becomes "create a pod" in the cloud.
-    fn launch(&self, run: &Run) {
+    fn launch(&self, run: &Run, cancel: CancellationToken) {
         let running = Arc::new(Running {
-            cancel: CancellationToken::new(),
+            cancel: cancel.clone(),
             reply: Mutex::default(),
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
@@ -212,19 +231,33 @@ impl Service {
             run: run.id.clone(),
             running: running.clone(),
         };
-        let agent = Agent {
-            store: store.clone(),
-            model: ChatGpt {
-                tokens: self.0.login.clone(),
-                http: self.0.http.clone(),
-                model: run.model.clone(),
-            },
-            workspace: PathBuf::from(&run.workspace),
-            outputs: self.0.home.join("outputs").join(&run.id),
+        let model = ChatGpt {
+            tokens: self.0.login.clone(),
+            http: self.0.http.clone(),
+            model: run.model.clone(),
+        };
+        let home = self.0.home.clone();
+        let workspace = PathBuf::from(&run.workspace);
+        let outputs = home.join("outputs").join(&run.id);
+        let agent = {
+            let store = store.clone();
+            async move {
+                let sandbox = Some(Sandbox::new(&workspace, &home, &outputs)?);
+                let tools = Tools {
+                    workspace,
+                    outputs,
+                    sandbox,
+                };
+                let agent = Agent {
+                    store,
+                    model,
+                    tools,
+                };
+                agent.run(&cancel).await
+            }
         };
         self.0.tasks.spawn(async move {
-            let cancel = running.cancel.clone();
-            let failure = match tokio::spawn(async move { agent.run(&cancel).await }).await {
+            let failure = match tokio::spawn(agent).await {
                 Ok(Ok(())) => None,
                 Ok(Err(error)) => Some(format!("{error:#}")),
                 Err(crash) => Some(format!("the agent crashed: {crash}")),
@@ -268,7 +301,16 @@ impl Inner {
                 after = seq;
                 sender.send(Update::Saved { seq, event }).await?;
             }
-            let now = self.db.inputs(run).await?;
+            let now: Vec<String> = self
+                .db
+                .inputs(run)
+                .await?
+                .into_iter()
+                .filter_map(|input| match input {
+                    Event::User { text } => Some(text),
+                    _ => None,
+                })
+                .collect();
             if now != waiting {
                 waiting = now.clone();
                 sender.send(Update::Waiting(now)).await?;
@@ -331,6 +373,12 @@ impl runner_core::Store for RunStore {
     async fn append(&self, events: &[Event]) -> Result<()> {
         self.saved(self.inner.db.append(&self.run, events).await?);
         Ok(())
+    }
+
+    async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
+        let (last, more) = self.inner.db.wait(&self.run, question).await?;
+        self.saved(last);
+        Ok(more)
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {

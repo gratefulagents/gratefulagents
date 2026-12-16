@@ -1,13 +1,13 @@
 //! The agent from a command line.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use runner_core::chatgpt::{self, SignInMethod, SignInPrompt, SignedOut};
-use runner_core::event::{Event, Live, Outcome};
+use runner_core::event::{Answer, Event, Live, Outcome};
 use service::{Service, Update};
 
 #[derive(Parser)]
@@ -89,7 +89,7 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
         let update = tokio::select! {
             update = updates.recv() => update.context("lost track of the run")?,
             _ = tokio::signal::ctrl_c() => {
-                service.cancel_run(&run.id);
+                service.cancel_run(&run.id).await?;
                 continue;
             }
         };
@@ -126,6 +126,19 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     }
                 }
                 Event::ToolResult { output, .. } => writeln!(out, "{output}\n")?,
+                Event::Asked {
+                    call_id,
+                    scope,
+                    reason,
+                    ..
+                } => {
+                    writeln!(out, "\n{reason}\n\n{scope}\n")?;
+                    tokio::select! {
+                        answer = ask() => service.answer(&run.id, &call_id, answer).await?,
+                        _ = tokio::signal::ctrl_c() => service.cancel_run(&run.id).await?,
+                    }
+                }
+                Event::Answered { .. } => {}
                 Event::Finished { outcome } => {
                     match &outcome {
                         Outcome::Done => {}
@@ -137,6 +150,28 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 }
             },
         }
+    }
+}
+
+/// What the user says to a question just printed. With nobody at a terminal to
+/// say anything, it is no.
+async fn ask() -> Answer {
+    if !std::io::stdin().is_terminal() {
+        eprintln!("[not allowed: there is no terminal to ask at]");
+        return Answer::No;
+    }
+    eprint!("Allow this? y = once, a = always in this run, anything else = no: ");
+    let (sender, line) = tokio::sync::oneshot::channel();
+    // Its own thread, because reading a line cannot be called off.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let _ = sender.send(line);
+    });
+    match line.await.unwrap_or_default().trim() {
+        "y" | "Y" | "yes" => Answer::Once,
+        "a" | "A" | "always" => Answer::Always,
+        _ => Answer::No,
     }
 }
 

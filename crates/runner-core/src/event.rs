@@ -35,6 +35,20 @@ pub enum Event {
         status: ToolStatus,
         output: String,
     },
+    /// A call needs the user's permission, and does not run until they give it.
+    Asked {
+        call_id: String,
+        tool: String,
+        /// Exactly what they would allow: a command, or the files to change.
+        scope: String,
+        /// Why, as the user is told.
+        reason: String,
+    },
+    /// What the user said to an [`Event::Asked`].
+    Answered {
+        call_id: String,
+        answer: Answer,
+    },
     /// A turn ended. The next user message starts another.
     Finished {
         outcome: Outcome,
@@ -61,6 +75,15 @@ pub enum ToolStatus {
     Error,
     /// Stopped partway, by the user or a crash. It may have had effects.
     Interrupted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Answer {
+    Once,
+    /// Whenever the same scope comes up again in this run.
+    Always,
+    No,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,10 +114,84 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
         match event {
             Event::Assistant { calls, .. } => open.extend(calls.iter().cloned()),
             Event::ToolResult { call_id, .. } => open.retain(|call| call.id != *call_id),
-            Event::User { .. } | Event::Finished { .. } => {}
+            Event::User { .. }
+            | Event::Asked { .. }
+            | Event::Answered { .. }
+            | Event::Finished { .. } => {}
         }
     }
     open
+}
+
+/// Where the user's permission for a call stands.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Permission {
+    Unasked,
+    Waiting,
+    Granted,
+    /// With what to tell the model.
+    Refused(&'static str),
+}
+
+/// Whether the user has allowed `call` to do `scope`.
+pub fn permission(events: &[Event], call: &Call, scope: &str) -> Permission {
+    let mut asked = false;
+    // The calls that asked for this same thing.
+    let mut same = Vec::new();
+    for event in events {
+        match event {
+            Event::Asked {
+                call_id,
+                tool,
+                scope: theirs,
+                ..
+            } => {
+                if *tool == call.name && theirs == scope {
+                    same.push(call_id);
+                    asked |= *call_id == call.id;
+                }
+            }
+            Event::Answered {
+                call_id,
+                answer: Answer::Always,
+            } if same.contains(&call_id) => return Permission::Granted,
+            Event::Answered { call_id, answer } if asked && *call_id == call.id => {
+                return match answer {
+                    Answer::Once | Answer::Always => Permission::Granted,
+                    Answer::No => Permission::Refused(
+                        "The user did not allow this, so it did not run. Do not try to get the same effect another way.",
+                    ),
+                };
+            }
+            Event::User { .. } if asked => {
+                return Permission::Refused(
+                    "The user did not allow this, so it did not run. They wrote a message instead.",
+                );
+            }
+            _ => {}
+        }
+    }
+    if asked {
+        Permission::Waiting
+    } else {
+        Permission::Unasked
+    }
+}
+
+/// Whether the agent stopped to ask about the next call to run. If so, it had
+/// started none of the calls still open.
+pub fn stopped_to_ask(events: &[Event]) -> bool {
+    let Some(next) = unanswered(events).into_iter().next() else {
+        return false;
+    };
+    let about_next = |event: &&Event| match event {
+        Event::Asked { call_id, .. } | Event::Answered { call_id, .. } => *call_id == next.id,
+        _ => false,
+    };
+    matches!(
+        events.iter().rev().find(about_next),
+        Some(Event::Asked { .. })
+    )
 }
 
 /// The conversation `events` tell, as the model is sent it.
@@ -110,11 +207,19 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
+    // Messages written while calls were open, which go after their results.
+    let mut held = Vec::new();
     for event in events {
-        if !matches!(event, Event::ToolResult { .. }) && !results.is_empty() {
-            messages.push(Message::tool_results(std::mem::take(&mut results)));
+        let open = results.len() < calls.len();
+        if matches!(event, Event::Assistant { .. } | Event::User { .. }) && !open {
+            calls.clear();
+            if !results.is_empty() {
+                messages.push(Message::tool_results(std::mem::take(&mut results)));
+            }
+            messages.append(&mut held);
         }
         match event {
+            Event::User { text } if open => held.push(Message::user(text)),
             Event::User { text } => messages.push(Message::user(text)),
             Event::Assistant {
                 text,
@@ -142,7 +247,7 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
                     results.push(result);
                 }
             }
-            Event::Finished { .. } => {}
+            Event::Asked { .. } | Event::Answered { .. } | Event::Finished { .. } => {}
         }
     }
     if !results.is_empty() {
@@ -150,6 +255,7 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
             content: results.into_iter().map(UserContent::ToolResult).collect(),
         });
     }
+    messages.append(&mut held);
     messages
 }
 
@@ -186,6 +292,84 @@ mod tests {
             compacted,
             native,
         }
+    }
+
+    #[test]
+    fn permission_follows_from_the_saved_events() {
+        let call = |id: &str| Call {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: Value::Null,
+        };
+        let asked = |id: &str, scope: &str| Event::Asked {
+            call_id: id.into(),
+            tool: "shell".into(),
+            scope: scope.into(),
+            reason: String::new(),
+        };
+        let answered = |id: &str, answer| Event::Answered {
+            call_id: id.into(),
+            answer,
+        };
+        let ask = |events: &[Event], id: &str, scope: &str| permission(events, &call(id), scope);
+        let refused = |permission| matches!(permission, Permission::Refused(_));
+
+        assert_eq!(ask(&[user("hi")], "a", "push"), Permission::Unasked);
+        let mut events = vec![user("hi"), asked("a", "push")];
+        assert_eq!(ask(&events, "a", "push"), Permission::Waiting);
+        events.push(answered("a", Answer::Once));
+        assert_eq!(ask(&events, "a", "push"), Permission::Granted);
+        assert_eq!(
+            ask(&events, "b", "push"),
+            Permission::Unasked,
+            "once is once"
+        );
+
+        events.extend([asked("b", "push"), answered("b", Answer::Always)]);
+        assert_eq!(ask(&events, "c", "push"), Permission::Granted);
+        assert_eq!(ask(&events, "c", "push --force"), Permission::Unasked);
+
+        let no = [asked("a", "push"), answered("a", Answer::No)];
+        assert!(refused(ask(&no, "a", "push")));
+        assert_eq!(ask(&no, "b", "push"), Permission::Unasked);
+        // Writing something instead of answering is a no.
+        let wrote = [
+            asked("a", "push"),
+            user("wait"),
+            answered("a", Answer::Once),
+        ];
+        assert!(refused(ask(&wrote, "a", "push")));
+    }
+
+    #[test]
+    fn a_message_written_while_calls_are_open_follows_their_results() {
+        let call = |id: &str| Call {
+            id: id.into(),
+            name: "shell".into(),
+            arguments: serde_json::json!({}),
+        };
+        let result = |id: &str| Event::ToolResult {
+            call_id: id.into(),
+            status: ToolStatus::Ok,
+            output: id.into(),
+        };
+        let mut turn = assistant("", false, Value::Null);
+        if let Event::Assistant { calls, .. } = &mut turn {
+            *calls = vec![call("a"), call("b")];
+        }
+        let events = [
+            user("first"),
+            turn,
+            result("a"),
+            user("second"),
+            result("b"),
+            assistant("ok", false, Value::Null),
+        ];
+        let sent = serde_json::to_string(&messages(&events)).unwrap();
+        let at = |text: &str| sent.find(text).unwrap_or_else(|| panic!("{text}: {sent}"));
+        assert_eq!(messages(&events).len(), 5, "{sent}");
+        assert!(at("first") < at("second") && at("second") < at("\"ok\""));
+        assert!(sent.rfind("\"b\"").unwrap() < at("second"), "{sent}");
     }
 
     #[test]

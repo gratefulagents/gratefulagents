@@ -9,6 +9,7 @@ pub mod agent;
 pub mod chatgpt;
 pub mod event;
 pub mod patch;
+pub mod sandbox;
 pub mod tools;
 
 use std::future::Future;
@@ -35,6 +36,12 @@ pub trait Store: Send + Sync {
     /// the meantime, nothing ends: those messages are saved and returned, and
     /// the agent carries on with them.
     fn finish(&self, outcome: Outcome) -> impl Future<Output = Result<Vec<Event>>> + Send;
+
+    /// Save `question`, if there is one, and leave the run idle until the user
+    /// answers or writes, which starts it again from what is saved. If they
+    /// did so in the meantime it does not go idle: those events are saved and
+    /// returned, and the agent carries on with them.
+    fn wait(&self, question: Option<Event>) -> impl Future<Output = Result<Vec<Event>>> + Send;
 
     /// Show progress that is not saved. It may be dropped.
     fn live(&self, live: Live);

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::spinner::Spinner;
@@ -12,7 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::event::{Call, Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus};
 use service::{Service, Update};
 
 pub struct Transcript {
@@ -31,6 +32,7 @@ enum Row {
     Reply(Entity<TextViewState>),
     Tool {
         call: Call,
+        question: Option<Question>,
         result: Option<(ToolStatus, SharedString)>,
     },
     /// The model condensed what came before.
@@ -38,6 +40,20 @@ enum Row {
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
 }
+
+/// What the user has to allow before a call runs.
+struct Question {
+    scope: SharedString,
+    reason: SharedString,
+}
+
+/// The user answered a question about a call.
+pub struct Answered {
+    pub call_id: String,
+    pub answer: Answer,
+}
+
+impl EventEmitter<Answered> for Transcript {}
 
 impl Transcript {
     pub fn new(service: &Service, run: String, cx: &mut Context<Self>) -> Self {
@@ -111,7 +127,12 @@ impl Transcript {
                     self.push(Row::Compacted, cx);
                 }
                 for call in calls {
-                    self.push(Row::Tool { call, result: None }, cx);
+                    let row = Row::Tool {
+                        call,
+                        question: None,
+                        result: None,
+                    };
+                    self.push(row, cx);
                 }
             }
             Event::ToolResult {
@@ -119,25 +140,58 @@ impl Transcript {
                 status,
                 output,
             } => {
-                let found =
-                    self.rows
-                        .iter_mut()
-                        .enumerate()
-                        .rev()
-                        .find_map(|(at, row)| match row {
-                            Row::Tool { call, result } if call.id == call_id => Some((at, result)),
-                            _ => None,
-                        });
-                if let Some((at, result)) = found {
+                self.change_tool(&call_id, cx, |question, result| {
+                    *question = None;
                     *result = Some((status, output.trim().to_owned().into()));
-                    self.resized(at, cx);
+                });
+            }
+            Event::Asked {
+                call_id,
+                tool,
+                scope,
+                reason,
+            } => {
+                // The question names the files; show what would change in them.
+                if tool == "apply_patch" {
+                    self.open.insert(call_id.clone());
                 }
+                self.change_tool(&call_id, cx, |question, _| {
+                    *question = Some(Question {
+                        scope: scope.into(),
+                        reason: reason.into(),
+                    });
+                });
+            }
+            Event::Answered { call_id, .. } => {
+                self.open.remove(&call_id);
+                self.change_tool(&call_id, cx, |question, _| *question = None);
             }
             Event::Finished { outcome } => {
                 self.drop_live(cx);
                 if outcome != Outcome::Done {
                     self.push(Row::Ended(outcome), cx);
                 }
+            }
+        }
+    }
+
+    fn change_tool(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Option<Question>, &mut Option<(ToolStatus, SharedString)>),
+    ) {
+        for (at, row) in self.rows.iter_mut().enumerate().rev() {
+            if let Row::Tool {
+                call,
+                question,
+                result,
+            } = row
+                && call.id == id
+            {
+                change(question, result);
+                self.resized(at, cx);
+                return;
             }
         }
     }
@@ -191,7 +245,11 @@ impl Transcript {
                 .selectable(true)
                 .stream_fade(self.live && at + 1 == self.rows.len())
                 .into_any_element(),
-            Row::Tool { call, result } => self.render_tool(call, result.as_ref(), cx),
+            Row::Tool {
+                call,
+                question,
+                result,
+            } => self.render_tool(call, question.as_ref(), result.as_ref(), cx),
             Row::Compacted => div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -228,6 +286,7 @@ impl Transcript {
     fn render_tool(
         &self,
         call: &Call,
+        question: Option<&Question>,
         result: Option<&(ToolStatus, SharedString)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -235,6 +294,10 @@ impl Transcript {
         let open = self.open.contains(&call.id);
         let (verb, subject, detail) = describe(call);
         let state = match result {
+            None if question.is_some() => Icon::new(IconName::Bell)
+                .xsmall()
+                .text_color(theme.warning)
+                .into_any_element(),
             None => Spinner::new().xsmall().into_any_element(),
             Some((status, _)) => {
                 let (icon, color) = match status {
@@ -310,6 +373,44 @@ impl Transcript {
                         .text_color(theme.muted_foreground),
                     ),
             )
+            .children(question.map(|question| {
+                let answer = |name: &str, label: &'static str, answer: Answer| {
+                    let call_id = call.id.clone();
+                    Button::new(SharedString::from(format!("{name}-{call_id}")))
+                        .small()
+                        .label(label)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            let call_id = call_id.clone();
+                            cx.emit(Answered { call_id, answer });
+                        }))
+                };
+                v_flex()
+                    .w_full()
+                    .gap_3()
+                    .px_3()
+                    .py_3()
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(div().text_sm().child(question.reason.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("scope-{}", call.id)))
+                            .w_full()
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .p_2()
+                            .rounded(theme.radius)
+                            .bg(theme.muted)
+                            .child(block(question.scope.clone())),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(answer("allow", "Allow", Answer::Once).primary())
+                            .child(answer("always", "Always allow in this run", Answer::Always))
+                            .child(answer("refuse", "Don’t allow", Answer::No)),
+                    )
+            }))
             .when(open, |this| {
                 this.child(
                     v_flex()

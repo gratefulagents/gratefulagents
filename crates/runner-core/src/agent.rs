@@ -4,15 +4,14 @@
 //! a run continues the same way whether the last step was a moment ago or
 //! before a crash.
 
-use std::path::PathBuf;
-
 use anyhow::Result;
 use rig_core::completion::CompletionRequest;
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
-use crate::event::{self, Call, Event, Outcome, ToolStatus};
-use crate::{Store, Tokens, tools};
+use crate::event::{self, Call, Event, Outcome, Permission, ToolStatus};
+use crate::tools::Tools;
+use crate::{Store, Tokens, sandbox};
 
 /// Model calls one turn may make before it stops and asks the user.
 const MAX_CALLS: usize = 200;
@@ -20,10 +19,7 @@ const MAX_CALLS: usize = 200;
 pub struct Agent<S, T> {
     pub store: S,
     pub model: ChatGpt<T>,
-    /// The directory the agent works in.
-    pub workspace: PathBuf,
-    /// Where the full output of commands is kept.
-    pub outputs: PathBuf,
+    pub tools: Tools,
 }
 
 #[derive(Debug, PartialEq)]
@@ -40,7 +36,14 @@ fn next(events: &[Event]) -> Step {
         return Step::Run(calls);
     }
     match events.last() {
-        Some(Event::User { .. } | Event::ToolResult { .. }) => {
+        // A question or its answer comes last only beside an open call, above,
+        // or when the user answers again after the call is over.
+        Some(
+            Event::User { .. }
+            | Event::ToolResult { .. }
+            | Event::Asked { .. }
+            | Event::Answered { .. },
+        ) => {
             let asked = events
                 .iter()
                 .rev()
@@ -60,14 +63,20 @@ fn next(events: &[Event]) -> Step {
 }
 
 impl<S: Store, T: Tokens> Agent<S, T> {
-    /// Work until the turn ends. An error here means the run could not be
-    /// saved; every other failure is saved as the turn's outcome.
+    /// Work until the turn ends or the user has to allow something. An error
+    /// here means the run could not be saved; every other failure is saved as
+    /// the turn's outcome.
     pub async fn run(&self, cancel: &CancellationToken) -> Result<()> {
         let mut events = self.store.load().await?;
 
         // Calls left open by a crash may have run in part. Running them again
         // could repeat their effects, so let the model look and decide.
-        let cut_off: Vec<Event> = event::unanswered(&events)
+        let open = if event::stopped_to_ask(&events) {
+            Vec::new()
+        } else {
+            event::unanswered(&events)
+        };
+        let cut_off: Vec<Event> = open
             .into_iter()
             .map(|call| Event::ToolResult {
                 call_id: call.id,
@@ -79,23 +88,16 @@ impl<S: Store, T: Tokens> Agent<S, T> {
 
         loop {
             events.extend(self.store.take_inputs().await?);
-            let step = if cancel.is_cancelled() {
-                Step::Finish(Outcome::Stopped)
-            } else {
-                next(&events)
+            let step = match next(&events) {
+                // Even when stopping, so that each call gets a result saying so.
+                Step::Run(calls) => Step::Run(calls),
+                _ if cancel.is_cancelled() => Step::Finish(Outcome::Stopped),
+                step => step,
             };
             match step {
                 Step::Run(calls) => {
-                    for call in calls {
-                        let (status, output) =
-                            tools::run(&call, &self.workspace, &self.outputs, cancel).await;
-                        let call_id = call.id;
-                        let result = Event::ToolResult {
-                            call_id,
-                            status,
-                            output,
-                        };
-                        self.save(&mut events, vec![result]).await?;
+                    if !self.act(&mut events, calls, cancel).await? {
+                        return Ok(());
                     }
                 }
                 Step::Ask => match self.ask(&events, cancel).await {
@@ -117,6 +119,50 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         }
     }
 
+    /// Run `calls` in order, up to one the user has to allow first. Returns
+    /// false if the run now waits for them.
+    async fn act(
+        &self,
+        events: &mut Vec<Event>,
+        calls: Vec<Call>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        for call in calls {
+            let question = self.tools.question(&call);
+            let permission = question
+                .as_ref()
+                .filter(|_| !cancel.is_cancelled())
+                .map(|question| event::permission(events, &call, &question.scope));
+            let (status, output) = match permission {
+                None => self.tools.run(&call, false, cancel).await,
+                Some(Permission::Granted) => self.tools.run(&call, true, cancel).await,
+                Some(Permission::Refused(why)) => (ToolStatus::Error, why.into()),
+                Some(Permission::Waiting | Permission::Unasked) => {
+                    let question = question
+                        .filter(|_| permission == Some(Permission::Unasked))
+                        .map(|question| Event::Asked {
+                            call_id: call.id,
+                            tool: call.name,
+                            scope: question.scope,
+                            reason: question.reason,
+                        });
+                    let more = self.store.wait(question.clone()).await?;
+                    let answered = !more.is_empty();
+                    events.extend(question);
+                    events.extend(more);
+                    return Ok(answered);
+                }
+            };
+            let result = Event::ToolResult {
+                call_id: call.id,
+                status,
+                output,
+            };
+            self.save(events, vec![result]).await?;
+        }
+        Ok(true)
+    }
+
     async fn save(&self, events: &mut Vec<Event>, new: Vec<Event>) -> Result<()> {
         if !new.is_empty() {
             self.store.append(&new).await?;
@@ -132,7 +178,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         let request = CompletionRequest::new(last)
             .messages(history)
             .preamble(self.instructions().await)
-            .tools(tools::definitions());
+            .tools(self.tools.definitions());
         let reply = self
             .model
             .ask(request, cancel, |live| self.store.live(live))
@@ -169,10 +215,27 @@ impl<S: Store, T: Tokens> Agent<S, T> {
              - Check your work by running the project's own tests or build when there are any.\n\
              - Do what was asked and no more. Ask before anything destructive or hard to undo.\n\
              - Finish with a short plain summary: what changed, what you checked, and anything that failed.",
-            workspace = self.workspace.display(),
+            workspace = self.tools.workspace.display(),
             os = std::env::consts::OS,
         );
-        let path = self.workspace.join("AGENTS.md");
+        if self.tools.sandbox.is_some() {
+            text.push_str(if sandbox::ENFORCED {
+                "\n\n\
+                 Commands run in a sandbox. They can read files, change files in the workspace \
+                 except in .git, and use temporary folders. They cannot reach the network, only \
+                 servers on this machine. When the task needs more, such as installing packages, \
+                 committing, pushing, or calling a remote service, run that command with \
+                 sandbox_permissions set to require_escalated and put a short question for the \
+                 user in justification. Do that as soon as you know it is needed, or when a \
+                 command fails because of the sandbox. Do not ask in a message first. Keep such a \
+                 command to the part that needs it, and never look for a way around the sandbox or \
+                 a refusal."
+            } else {
+                "\n\nThe user is asked to approve every command, so run few, each with a short \
+                 question for the user in justification."
+            });
+        }
+        let path = self.tools.workspace.join("AGENTS.md");
         if let Ok(project) = tokio::fs::read_to_string(&path).await {
             text.push_str(&format!(
                 "\n\nInstructions from {}:\n\n{project}",

@@ -1,13 +1,10 @@
 //! What the agent can do: run a command, read a file, edit files.
-//!
-//! Nothing here is sandboxed. In a pod the pod is the boundary; on a laptop
-//! the agent can do whatever the user can.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::Pid;
 use rig_core::completion::ToolDefinition;
@@ -19,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{Call, ToolStatus};
 use crate::patch;
+use crate::sandbox::{self, Sandbox};
 
 const DEFAULT_TIMEOUT: u64 = 120;
 const MAX_TIMEOUT: u64 = 1800;
@@ -29,78 +27,176 @@ const TAIL: usize = 12 * 1024;
 const MAX_LINES: usize = 2000;
 const MAX_READ: usize = 64 * 1024;
 
-pub fn definitions() -> Vec<ToolDefinition> {
-    let tool = |name: &str, description: &str, parameters| {
-        let name = name.try_into().expect("our tool names are valid");
-        ToolDefinition::new(name, description, parameters)
-    };
-    vec![
-        tool(
-            "shell",
-            "Run a command with the user's shell in the workspace and return its output and exit \
+/// The agent's tools, and where they work.
+pub struct Tools {
+    pub workspace: PathBuf,
+    /// Where the full output of commands is kept.
+    pub outputs: PathBuf,
+    /// What they may do without asking. None in a pod, which is limit enough.
+    pub sandbox: Option<Sandbox>,
+}
+
+/// Permission a call needs from the user first.
+pub struct Question {
+    /// Exactly what they would allow.
+    pub scope: String,
+    pub reason: String,
+}
+
+impl Tools {
+    /// What to ask the user before running `call`, if anything.
+    pub fn question(&self, call: &Call) -> Option<Question> {
+        let Question { scope, reason } = self.limits(call)?;
+        Some(Question {
+            scope: visible(&scope),
+            reason: visible(&reason),
+        })
+    }
+
+    fn limits(&self, call: &Call) -> Option<Question> {
+        let sandbox = self.sandbox.as_ref()?;
+        // A call with bad arguments only gets as far as saying so.
+        match call.name.as_str() {
+            "shell" => {
+                let shell: Shell = arguments(call).ok()?;
+                if sandbox::ENFORCED && !shell.wants_out() {
+                    return None;
+                }
+                Some(Question {
+                    scope: shell.command,
+                    reason: shell
+                        .justification
+                        .filter(|reason| !reason.trim().is_empty())
+                        .unwrap_or_else(|| "Run this command with your full permissions?".into()),
+                })
+            }
+            "apply_patch" => {
+                let ApplyPatch { patch } = arguments(call).ok()?;
+                let outside = self.outside(sandbox, &patch).ok()?;
+                (!outside.is_empty()).then(|| Question {
+                    scope: outside.join("\n"),
+                    reason: "Change files that need your permission?".into(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The files `patch` changes that need the user's permission, by where
+    /// they really are: a link must not pass for a file in the project.
+    fn outside(&self, sandbox: &Sandbox, patch: &str) -> Result<Vec<String>> {
+        Ok(patch::files(patch)?
+            .into_iter()
+            .map(|file| self.workspace.join(file))
+            .filter(|path| !sandbox.may_write(path))
+            .map(|path| sandbox::real(&path).unwrap_or(path).display().to_string())
+            .collect())
+    }
+
+    /// Run `call`, within the limits unless the user `allowed` more. Whatever
+    /// goes wrong is told to the model, never the caller.
+    pub async fn run(
+        &self,
+        call: &Call,
+        allowed: bool,
+        cancel: &CancellationToken,
+    ) -> (ToolStatus, String) {
+        if cancel.is_cancelled() {
+            return (
+                ToolStatus::Interrupted,
+                "The user stopped the run before this started.".into(),
+            );
+        }
+        let sandbox = self.sandbox.as_ref().filter(|_| !allowed);
+        let result = match call.name.as_str() {
+            "shell" => self.shell(call, sandbox, cancel).await,
+            "read_file" => self.read_file(call).await,
+            "apply_patch" => self.apply_patch(call, sandbox).await,
+            other => Err(anyhow::anyhow!("there is no tool named {other:?}")),
+        };
+        result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")))
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        let tool = |name: &str, description: &str, parameters| {
+            let name = name.try_into().expect("our tool names are valid");
+            ToolDefinition::new(name, description, parameters)
+        };
+        let mut shell = json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": format!("Default {DEFAULT_TIMEOUT}, at most {MAX_TIMEOUT}."),
+                },
+            },
+            "required": ["command"],
+        });
+        if self.sandbox.is_some() {
+            // The names OpenAI's models know from Codex.
+            shell["properties"]["sandbox_permissions"] = json!({
+                "type": "string",
+                "enum": ["use_default", ESCALATED],
+                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which the user must approve."),
+            });
+            shell["properties"]["justification"] = json!({
+                "type": "string",
+                "description": format!("With {ESCALATED}: a short question asking the user to allow this, saying what it is for."),
+            });
+        }
+        vec![
+            tool(
+                "shell",
+                "Run a command with the user's shell in the workspace and return its output and exit \
              code. Each command starts fresh: directory changes and variables do not carry over, \
              and anything left in the background is stopped when the command returns. Long \
              output is shortened, with the full output saved to a file.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": {"type": "string"},
-                    "timeout_seconds": {
-                        "type": "integer",
-                        "description": format!("Default {DEFAULT_TIMEOUT}, at most {MAX_TIMEOUT}."),
+                shell,
+            ),
+            tool(
+                "read_file",
+                "Read a text file, with line numbers.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute, or relative to the workspace."},
+                        "offset": {"type": "integer", "description": "First line to read, from 1."},
+                        "limit": {
+                            "type": "integer",
+                            "description": format!("Number of lines, at most {MAX_LINES}."),
+                        },
                     },
-                },
-                "required": ["command"],
-            }),
-        ),
-        tool(
-            "read_file",
-            "Read a text file, with line numbers.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Absolute, or relative to the workspace."},
-                    "offset": {"type": "integer", "description": "First line to read, from 1."},
-                    "limit": {
-                        "type": "integer",
-                        "description": format!("Number of lines, at most {MAX_LINES}."),
-                    },
-                },
-                "required": ["path"],
-            }),
-        ),
-        tool(
-            "apply_patch",
-            patch::DESCRIPTION,
-            json!({
-                "type": "object",
-                "properties": {"patch": {"type": "string"}},
-                "required": ["patch"],
-            }),
-        ),
-    ]
+                    "required": ["path"],
+                }),
+            ),
+            tool(
+                "apply_patch",
+                patch::DESCRIPTION,
+                json!({
+                    "type": "object",
+                    "properties": {"patch": {"type": "string"}},
+                    "required": ["patch"],
+                }),
+            ),
+        ]
+    }
 }
 
-/// Run `call`. Whatever goes wrong is told to the model, never the caller.
-pub async fn run(
-    call: &Call,
-    workspace: &Path,
-    outputs: &Path,
-    cancel: &CancellationToken,
-) -> (ToolStatus, String) {
-    if cancel.is_cancelled() {
-        return (
-            ToolStatus::Interrupted,
-            "The user stopped the run before this started.".into(),
-        );
+/// `text` with every character that could hide or reorder part of it written
+/// out, so that what the user reads is what they allow.
+fn visible(text: &str) -> String {
+    let mut shown = String::new();
+    for c in text.chars() {
+        let hides = matches!(c,
+            '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        if hides || (c.is_control() && !"\n\t".contains(c)) {
+            shown.extend(c.escape_unicode());
+        } else {
+            shown.push(c);
+        }
     }
-    let result = match call.name.as_str() {
-        "shell" => shell(call, workspace, outputs, cancel).await,
-        "read_file" => read_file(call, workspace).await,
-        "apply_patch" => apply_patch(call, workspace).await,
-        other => Err(anyhow::anyhow!("there is no tool named {other:?}")),
-    };
-    result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")))
+    shown
 }
 
 fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
@@ -108,68 +204,89 @@ fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
         .with_context(|| format!("invalid arguments for {}", call.name))
 }
 
+const ESCALATED: &str = "require_escalated";
+
 #[derive(Deserialize)]
 struct Shell {
     command: String,
     timeout_seconds: Option<u64>,
+    sandbox_permissions: Option<String>,
+    justification: Option<String>,
 }
 
-async fn shell(
-    call: &Call,
-    workspace: &Path,
-    outputs: &Path,
-    cancel: &CancellationToken,
-) -> Result<(ToolStatus, String)> {
-    let Shell {
-        command,
-        timeout_seconds,
-    } = arguments(call)?;
-    let timeout = timeout_seconds
-        .unwrap_or(DEFAULT_TIMEOUT)
-        .clamp(1, MAX_TIMEOUT);
+impl Shell {
+    fn wants_out(&self) -> bool {
+        self.sandbox_permissions.as_deref() == Some(ESCALATED)
+    }
+}
 
-    // The command writes straight to a file. That keeps all of its output, and
-    // a process it leaves behind cannot hold us up by keeping a pipe open.
-    tokio::fs::create_dir_all(outputs).await?;
-    let name: String = call
-        .id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
-        .collect();
-    let path = outputs.join(format!("{name}.log"));
-    let file = std::fs::File::create(&path)?;
+impl Tools {
+    async fn shell(
+        &self,
+        call: &Call,
+        sandbox: Option<&Sandbox>,
+        cancel: &CancellationToken,
+    ) -> Result<(ToolStatus, String)> {
+        let Shell {
+            command,
+            timeout_seconds,
+            ..
+        } = arguments(call)?;
+        let (workspace, outputs) = (&self.workspace, &self.outputs);
+        let timeout = timeout_seconds
+            .unwrap_or(DEFAULT_TIMEOUT)
+            .clamp(1, MAX_TIMEOUT);
 
-    let mut child = Command::new(user_shell())
-        .args(["-lc", &command])
-        .current_dir(workspace)
-        .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")])
-        .stdin(Stdio::null())
-        .stdout(file.try_clone()?)
-        .stderr(file)
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("could not start a shell in {}", workspace.display()))?;
-    // Its own process group, so stopping it also stops what it started, even
-    // if this future is dropped.
-    let group = Group(child.id().and_then(|id| i32::try_from(id).ok()));
+        // The command writes straight to a file. That keeps all of its output, and
+        // a process it leaves behind cannot hold us up by keeping a pipe open.
+        tokio::fs::create_dir_all(outputs).await?;
+        let name: String = call
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
+            .collect();
+        let path = outputs.join(format!("{name}.log"));
+        let file = std::fs::File::create(&path)?;
 
-    let (status, ending) = tokio::select! {
-        biased;
-        () = cancel.cancelled() => (ToolStatus::Interrupted, "stopped by the user".to_owned()),
-        () = tokio::time::sleep(Duration::from_secs(timeout)) => {
-            (ToolStatus::Error, format!("stopped after {timeout} seconds"))
-        }
-        exit = child.wait() => {
-            let exit = exit?;
-            let status = if exit.success() { ToolStatus::Ok } else { ToolStatus::Error };
-            (status, exit.to_string())
-        }
-    };
-    drop(group);
+        let mut shell = match sandbox {
+            Some(sandbox) => {
+                ensure!(sandbox::ENFORCED, "the user has not allowed this command");
+                sandbox.limit(&user_shell())
+            }
+            None => Command::new(user_shell()),
+        };
+        let mut child = shell
+            .args(["-lc", &command])
+            .current_dir(workspace)
+            .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")])
+            .stdin(Stdio::null())
+            .stdout(file.try_clone()?)
+            .stderr(file)
+            .process_group(0)
+            .kill_on_drop(true)
+            .spawn()
+            .with_context(|| format!("could not start a shell in {}", workspace.display()))?;
+        // Its own process group, so stopping it also stops what it started, even
+        // if this future is dropped.
+        let group = Group(child.id().and_then(|id| i32::try_from(id).ok()));
 
-    let output = shorten(&tokio::fs::read(&path).await?, &path);
-    Ok((status, format!("{output}\n[{ending}]")))
+        let (status, ending) = tokio::select! {
+            biased;
+            () = cancel.cancelled() => (ToolStatus::Interrupted, "stopped by the user".to_owned()),
+            () = tokio::time::sleep(Duration::from_secs(timeout)) => {
+                (ToolStatus::Error, format!("stopped after {timeout} seconds"))
+            }
+            exit = child.wait() => {
+                let exit = exit?;
+                let status = if exit.success() { ToolStatus::Ok } else { ToolStatus::Error };
+                (status, exit.to_string())
+            }
+        };
+        drop(group);
+
+        let output = shorten(&tokio::fs::read(&path).await?, &path);
+        Ok((status, format!("{output}\n[{ending}]")))
+    }
 }
 
 struct Group(Option<i32>);
@@ -217,47 +334,56 @@ struct ReadFile {
     limit: Option<usize>,
 }
 
-async fn read_file(call: &Call, workspace: &Path) -> Result<(ToolStatus, String)> {
-    let ReadFile {
-        path,
-        offset,
-        limit,
-    } = arguments(call)?;
-    let path = workspace.join(path);
-    let bytes = tokio::fs::read(&path)
-        .await
-        .with_context(|| format!("could not read {}", path.display()))?;
-    let Ok(text) = String::from_utf8(bytes) else {
-        bail!("{} is not a text file", path.display());
-    };
-    let total = text.lines().count();
-    let start = offset.unwrap_or(1).max(1);
-    let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
-    if total == 0 {
-        return Ok((ToolStatus::Ok, "[the file is empty]".into()));
-    }
-    if start > total {
-        bail!("{} has only {total} lines", path.display());
-    }
-
-    let mut output = String::new();
-    let mut last = start - 1;
-    for (index, line) in text.lines().enumerate().skip(start - 1).take(limit) {
-        let line = format!("{:>6}\t{line}\n", index + 1);
-        if output.len() + line.len() > MAX_READ && !output.is_empty() {
-            break;
+impl Tools {
+    async fn read_file(&self, call: &Call) -> Result<(ToolStatus, String)> {
+        let ReadFile {
+            path,
+            offset,
+            limit,
+        } = arguments(call)?;
+        let path = self.workspace.join(path);
+        if let Some(sandbox) = &self.sandbox {
+            ensure!(
+                sandbox.may_read(&path),
+                "{} is Grateful's own data, which the agent may not read",
+                path.display()
+            );
         }
-        output.push_str(&line);
-        last = index + 1;
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("could not read {}", path.display()))?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            bail!("{} is not a text file", path.display());
+        };
+        let total = text.lines().count();
+        let start = offset.unwrap_or(1).max(1);
+        let limit = limit.unwrap_or(MAX_LINES).clamp(1, MAX_LINES);
+        if total == 0 {
+            return Ok((ToolStatus::Ok, "[the file is empty]".into()));
+        }
+        if start > total {
+            bail!("{} has only {total} lines", path.display());
+        }
+
+        let mut output = String::new();
+        let mut last = start - 1;
+        for (index, line) in text.lines().enumerate().skip(start - 1).take(limit) {
+            let line = format!("{:>6}\t{line}\n", index + 1);
+            if output.len() + line.len() > MAX_READ && !output.is_empty() {
+                break;
+            }
+            output.push_str(&line);
+            last = index + 1;
+        }
+        if output.len() > MAX_READ {
+            output.truncate(output.floor_char_boundary(MAX_READ));
+            output.push_str("\n[line shortened]\n");
+        }
+        if last < total {
+            output.push_str(&format!("[lines {start}-{last} of {total}]"));
+        }
+        Ok((ToolStatus::Ok, output))
     }
-    if output.len() > MAX_READ {
-        output.truncate(output.floor_char_boundary(MAX_READ));
-        output.push_str("\n[line shortened]\n");
-    }
-    if last < total {
-        output.push_str(&format!("[lines {start}-{last} of {total}]"));
-    }
-    Ok((ToolStatus::Ok, output))
 }
 
 #[derive(Deserialize)]
@@ -265,11 +391,26 @@ struct ApplyPatch {
     patch: String,
 }
 
-async fn apply_patch(call: &Call, workspace: &Path) -> Result<(ToolStatus, String)> {
-    let ApplyPatch { patch } = arguments(call)?;
-    let workspace = workspace.to_owned();
-    let changed = tokio::task::spawn_blocking(move || patch::apply(&patch, &workspace)).await??;
-    Ok((ToolStatus::Ok, changed.join("\n")))
+impl Tools {
+    async fn apply_patch(
+        &self,
+        call: &Call,
+        sandbox: Option<&Sandbox>,
+    ) -> Result<(ToolStatus, String)> {
+        let ApplyPatch { patch } = arguments(call)?;
+        if let Some(sandbox) = sandbox {
+            let outside = self.outside(sandbox, &patch)?;
+            ensure!(
+                outside.is_empty(),
+                "the user has not allowed changes to {}",
+                outside.join(", ")
+            );
+        }
+        let workspace = self.workspace.clone();
+        let changed =
+            tokio::task::spawn_blocking(move || patch::apply(&patch, &workspace)).await??;
+        Ok((ToolStatus::Ok, changed.join("\n")))
+    }
 }
 
 #[cfg(test)]
@@ -288,7 +429,12 @@ mod tests {
             name: name.into(),
             arguments,
         };
-        run(&call, dir, &dir.join("outputs"), cancel).await
+        let tools = Tools {
+            workspace: dir.into(),
+            outputs: dir.join("outputs"),
+            sandbox: None,
+        };
+        tools.run(&call, false, cancel).await
     }
 
     #[tokio::test]

@@ -17,15 +17,17 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::{DEFAULT_MODEL, SignInMethod, SignInPrompt};
+use runner_core::sandbox;
 use service::{Run, Service, Status};
 
-use crate::transcript::Transcript;
+use crate::transcript::{Answered, Transcript};
 
 pub struct App {
     service: Service,
     runs: Vec<Run>,
     /// The run being shown, or none while writing a new one.
     shown: Option<Entity<Transcript>>,
+    _answers: Option<Subscription>,
     /// The folder for the next new run.
     folder: Option<PathBuf>,
     composer: Entity<TextareaState>,
@@ -89,6 +91,7 @@ impl App {
             service,
             runs: Vec::new(),
             shown: None,
+            _answers: None,
             folder: None,
             composer,
             sign_in,
@@ -105,6 +108,18 @@ impl App {
 
     fn show(&mut self, run: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = run.map(|run| cx.new(|cx| Transcript::new(&self.service, run, cx)));
+        self._answers = self.shown.as_ref().map(|shown| {
+            cx.subscribe(shown, |this, shown, event: &Answered, cx| {
+                let service = this.service.clone();
+                let run = shown.read(cx).run.clone();
+                let Answered { call_id, answer } = event;
+                let (call_id, answer) = (call_id.clone(), *answer);
+                this.start(
+                    async move { service.answer(&run, &call_id, answer).await },
+                    cx,
+                );
+            })
+        });
         self.error = None;
         let placeholder = if self.shown.is_some() {
             "Send a message"
@@ -116,6 +131,20 @@ impl App {
             composer.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Do something in the background, and show it if it fails.
+    fn start(
+        &mut self,
+        work: impl Future<Output = anyhow::Result<()>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let work = tokio::spawn(work);
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).flatten();
+            this.update(cx, |this, cx| this.done(result, cx)).ok();
+        })
+        .detach();
     }
 
     /// Show a failure, or carry on with what worked.
@@ -268,6 +297,10 @@ impl App {
                 }))
                 .suffix(move |_, cx| match status {
                     Status::Running => Spinner::new().xsmall().into_any_element(),
+                    Status::Asking => Icon::new(IconName::Bell)
+                        .xsmall()
+                        .text_color(cx.theme().warning)
+                        .into_any_element(),
                     Status::Failed => Icon::new(IconName::CircleX)
                         .xsmall()
                         .text_color(cx.theme().danger)
@@ -374,10 +407,13 @@ impl App {
     }
 
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self
-            .shown_run(cx)
-            .filter(|run| run.status == Status::Running)
-            .map(|run| run.id.clone());
+        let (doing, working) = match self.shown_run(cx) {
+            Some(run) if run.status == Status::Running => ("Working…", Some(run.id.clone())),
+            Some(run) if run.status == Status::Asking => {
+                ("Waiting for your answer", Some(run.id.clone()))
+            }
+            _ => ("", None),
+        };
         let empty = self.composer.read(cx).value().trim().is_empty();
         let folder = match &self.shown {
             Some(_) => None,
@@ -400,7 +436,7 @@ impl App {
             None => div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .when(running.is_some(), |this| this.child("Working…"))
+                .child(doing)
                 .into_any_element(),
         };
         v_flex()
@@ -428,10 +464,15 @@ impl App {
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .children(running.map(|run| {
+                                    .children(working.map(|run| {
                                         Button::new("stop").small().label("Stop").on_click(
-                                            cx.listener(move |this, _, _, _| {
-                                                this.service.cancel_run(&run);
+                                            cx.listener(move |this, _, _, cx| {
+                                                let service = this.service.clone();
+                                                let run = run.clone();
+                                                this.start(
+                                                    async move { service.cancel_run(&run).await },
+                                                    cx,
+                                                );
                                             }),
                                         )
                                     }))
@@ -453,7 +494,11 @@ impl App {
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child("Grateful runs commands and edits files with your permissions, without asking first."),
+                    .child(if sandbox::ENFORCED {
+                        "Grateful can read your files and change the ones in this folder. It asks before going further."
+                    } else {
+                        "Grateful can read your files and change the ones in this folder. It asks before running any command."
+                    }),
             )
     }
 }
