@@ -1,0 +1,342 @@
+//! The cloud server: [`api::Server`] on Postgres, serving [`api::router`].
+//! Several copies may share one database:
+//!
+//! - **Runs** change as the desktop's do: each change locks the run's row
+//!   first, and checks that the runner is in charge in the same transaction.
+//! - **Watches** learn of every change, made on any copy, through Postgres's
+//!   NOTIFY. When the listening connection drops, every watch reads again.
+//! - **Launches** are saved with the change that needs them, and done in
+//!   order for each run by whichever copy gets to them first, so a crash
+//!   loses none. A restart interrupts nothing: pods keep trying for five
+//!   minutes.
+//! - **The ChatGPT sign-in** is refreshed here only, under its row's lock, and
+//!   kept sealed.
+
+mod launch;
+mod login;
+mod pods;
+mod runs;
+mod watch;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use anyhow::Context;
+use api::{
+    AccessToken, AnswerTo, Caller, Code, Ended, Error, Launcher, LiveText, Loaded, LoginStatus,
+    NewRun, PushLogin, Result, Run, Runner, Save, Saved, Update,
+};
+use axum::Router;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::routing::get;
+use runner_core::mode::Mode;
+use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tokio::net::TcpListener;
+use tokio::sync::{broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
+use tracing::{error, warn};
+use uuid::Uuid;
+
+pub use login::TokenKey;
+#[cfg(feature = "testing")]
+pub use pods::{FakeReviews, fake_token};
+pub use pods::{Pods, Review, Reviewer, TokenReviews};
+
+/// OpenAI's sign-in service, which refreshes and revokes ChatGPT tokens.
+pub const OPENAI: &str = "https://auth.openai.com";
+
+/// How long a stopping copy waits for requests to finish.
+const DRAIN: Duration = Duration::from_secs(20);
+
+pub struct Config {
+    /// A `postgres://` URL.
+    pub database_url: String,
+    /// The token the desktop app sends.
+    pub install_token: String,
+    /// Seals the ChatGPT tokens in the database.
+    pub token_key: TokenKey,
+    /// Where ChatGPT tokens are refreshed and revoked: [`OPENAI`].
+    pub openai: String,
+}
+
+/// The server, cheap to clone. It is also the [`Ended`] a launcher tells.
+#[derive(Clone)]
+pub struct PgServer(Arc<Inner>);
+
+struct Inner {
+    pool: PgPool,
+    /// Holds a transaction for each launch underway, so a slow one takes no
+    /// connection from requests.
+    launches: PgPool,
+    install_token: [u8; 32],
+    pods: Pods,
+    login: login::Login,
+    signals: broadcast::Sender<watch::Signal>,
+    /// Cancelled once the server is stopping.
+    closing: CancellationToken,
+    /// The runs this copy is launching for, and whether to look again.
+    launching: Mutex<HashMap<Uuid, bool>>,
+}
+
+impl PgServer {
+    /// Connect, bring the database up to date, and start following changes.
+    /// Nothing is launched until [`PgServer::launch`].
+    pub async fn open(config: Config, pods: Pods) -> anyhow::Result<Self> {
+        let options = PgConnectOptions::from_str(&config.database_url)
+            .context("DATABASE_URL is not a Postgres URL")?
+            .application_name("grateful-server");
+        let pool = PgPoolOptions::new()
+            .max_connections(32)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect_with(options.clone())
+            .await
+            .context("could not reach the database")?;
+        sqlx::migrate!()
+            .run(&pool)
+            .await
+            .context("could not bring the database up to date")?;
+        let launches = PgPoolOptions::new()
+            .max_connections(launch::AT_ONCE as u32)
+            .connect_lazy_with(options.clone());
+        let server = Self(Arc::new(Inner {
+            pool,
+            launches,
+            install_token: digest(&config.install_token),
+            pods,
+            login: login::Login::new(&config.openai, &config.token_key)?,
+            signals: broadcast::channel(4096).0,
+            closing: CancellationToken::new(),
+            launching: Mutex::default(),
+        }));
+        let listening = options.application_name("grateful-listen");
+        tokio::spawn(watch::listen(server.clone(), listening));
+        tokio::spawn(watch::ping(server.clone()));
+        Ok(server)
+    }
+
+    /// Start and stop runners through `launcher` from now on, beginning with
+    /// any that were due when a copy stopped.
+    pub fn launch(&self, launcher: impl Launcher) {
+        tokio::spawn(launch::dispatch(self.clone(), Arc::new(launcher)));
+    }
+
+    /// Serve the api, `/healthz` and `/readyz` on `listener` until `shutdown`,
+    /// then end watches and give other requests a while to finish.
+    pub async fn serve(
+        &self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let health = Router::new()
+            .route("/healthz", get(|| async { "ok" }))
+            .route("/readyz", get(ready))
+            .with_state(self.clone());
+        let app = health.merge(api::router(Arc::new(self.clone())));
+        let closing = self.0.closing.clone();
+        let serving = axum::serve(listener, app).with_graceful_shutdown(async move {
+            shutdown.await;
+            closing.cancel();
+        });
+        let closing = self.0.closing.clone();
+        let drained = async {
+            closing.cancelled().await;
+            tokio::time::sleep(DRAIN).await;
+        };
+        tokio::select! {
+            served = serving => served,
+            () = drained => {
+                warn!("requests were still open {DRAIN:?} after the server began to stop");
+                Ok(())
+            }
+        }
+    }
+
+    /// Stop following changes and launching. Watches end, so their clients
+    /// go to another copy.
+    pub fn close(&self) {
+        self.0.closing.cancel();
+    }
+
+    /// Whether the database answers.
+    pub async fn is_ready(&self) -> bool {
+        let ping = sqlx::query("SELECT 1").execute(&self.0.pool);
+        let answer = tokio::time::timeout(Duration::from_secs(2), ping).await;
+        matches!(answer, Ok(Ok(_)))
+    }
+}
+
+async fn ready(State(server): State<PgServer>) -> (StatusCode, &'static str) {
+    match server.is_ready().await {
+        true => (StatusCode::OK, "ready"),
+        false => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The database does not answer.",
+        ),
+    }
+}
+
+impl Ended for PgServer {
+    async fn ended(&self, runner: &Runner, why: &str) -> Result<()> {
+        runs::ended(self, runner, why).await
+    }
+}
+
+impl api::Server for PgServer {
+    async fn caller(&self, token: &str) -> Result<Caller> {
+        let install = &self.0.install_token;
+        if aws_lc_rs::constant_time::verify_slices_are_equal(&digest(token), install).is_ok() {
+            return Ok(Caller::User);
+        }
+        self.0.pods.runner(token).await.map(Caller::Runner)
+    }
+
+    async fn login(&self) -> Result<LoginStatus> {
+        self.0.login.status(&self.0.pool).await
+    }
+
+    async fn push_login(&self, login: PushLogin) -> Result<LoginStatus> {
+        self.0.login.push(&self.0.pool, login).await?;
+        self.login().await
+    }
+
+    async fn delete_login(&self) -> Result<()> {
+        self.0.login.delete(&self.0.pool).await
+    }
+
+    async fn access_token(&self) -> Result<AccessToken> {
+        self.0.login.access_token(&self.0.pool).await
+    }
+
+    async fn create_run(&self, new: NewRun) -> Result<Run> {
+        runs::create(self, new.checked()?).await
+    }
+
+    async fn runs(&self) -> Result<Vec<Run>> {
+        runs::list(&self.0.pool).await
+    }
+
+    async fn run(&self, run: &str) -> Result<Run> {
+        Ok(runs::read(&self.0.pool, run_id(run)?).await?.run)
+    }
+
+    async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<Run>>> {
+        Ok(watch::runs(self))
+    }
+
+    async fn send_message(&self, run: &str, text: &str) -> Result<()> {
+        runs::send_message(self, run_id(run)?, text).await
+    }
+
+    async fn answer(&self, run: &str, answer: AnswerTo) -> Result<()> {
+        runs::answer(self, run_id(run)?, answer).await
+    }
+
+    async fn cancel_run(&self, run: &str) -> Result<()> {
+        runs::cancel(self, run_id(run)?).await
+    }
+
+    async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
+        runs::set_mode(self, run_id(run)?, mode).await
+    }
+
+    async fn watch_run(&self, run: &str, after: i64) -> Result<mpsc::Receiver<Update>> {
+        let id = run_id(run)?;
+        runs::read(&self.0.pool, id).await?;
+        Ok(watch::run(self, id, after))
+    }
+
+    async fn load(&self, runner: &Runner) -> Result<Loaded> {
+        runs::load(&self.0.pool, runner).await
+    }
+
+    async fn save(&self, runner: &Runner, save: Save) -> Result<Saved> {
+        save.change.check()?;
+        runs::save(self, runner, save).await
+    }
+
+    async fn live(&self, runner: &Runner, live: LiveText) -> Result<()> {
+        runs::live(self, runner, live).await
+    }
+
+    async fn stopped(&self, runner: &Runner) -> Result<()> {
+        watch::stopped(self, runner).await
+    }
+
+    async fn runner_token(&self, runner: &Runner) -> Result<AccessToken> {
+        runs::read(&self.0.pool, run_id(&runner.run)?)
+            .await?
+            .leads(runner)?;
+        self.access_token().await
+    }
+
+    async fn mode(&self, runner: &Runner) -> Result<Mode> {
+        let state = runs::read(&self.0.pool, run_id(&runner.run)?).await?;
+        state.leads(runner)?;
+        Ok(state.run.mode)
+    }
+}
+
+/// A run's id as the database keeps it. A run whose id is not one does not
+/// exist.
+fn run_id(run: &str) -> Result<Uuid> {
+    Uuid::parse_str(run).map_err(|_| Error::not_found(run))
+}
+
+fn digest(text: &str) -> [u8; 32] {
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, text.as_bytes());
+    digest.as_ref().try_into().expect("SHA-256 is 32 bytes")
+}
+
+/// What a database failure means for the caller. If the database is out of
+/// reach, nothing was done, and the request may be sent again.
+fn db(error: sqlx::Error) -> Error {
+    let out_of_reach = match &error {
+        sqlx::Error::Io(_)
+        | sqlx::Error::Tls(_)
+        | sqlx::Error::PoolTimedOut
+        | sqlx::Error::PoolClosed
+        | sqlx::Error::WorkerCrashed
+        | sqlx::Error::BeginFailed => true,
+        sqlx::Error::Database(failure) => failure.code().is_some_and(|code| {
+            code.starts_with("08") || code.starts_with("57P") || code == "53300"
+        }),
+        _ => false,
+    };
+    if out_of_reach {
+        warn!(%error, "the database is out of reach");
+        let message = "The database is out of reach, so nothing was done.";
+        return Error::new(Code::Unavailable, message);
+    }
+    error!(%error, "the database failed");
+    Error::new(Code::Internal, "The server failed; its log says why.")
+}
+
+/// Text the user gave as Postgres keeps it: without NUL, and not too long.
+fn plain(text: &str) -> String {
+    const MAX: usize = 4096;
+    let text = text.replace('\0', "");
+    match text.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text,
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Log to standard error at the level `RUST_LOG` sets, `info` by default.
+pub fn init_logs() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .init();
+}

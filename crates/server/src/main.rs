@@ -1,0 +1,110 @@
+//! The cloud server. It reads, and will not start without those that have
+//! no default:
+//!
+//! - `DATABASE_URL`: the Postgres database, `postgres://...`.
+//! - `GRATEFUL_INSTALL_TOKEN`: what the desktop app sends, at least 32
+//!   characters.
+//! - `GRATEFUL_TOKEN_KEY`: 32 bytes in base64, which seal the ChatGPT tokens.
+//! - `GRATEFUL_LISTEN`: where to serve, `0.0.0.0:8080` by default.
+//! - `GRATEFUL_NAMESPACE`: the runners' namespace.
+//! - `GRATEFUL_RUNNER_ACCOUNT`: their service account, `grateful-runner` by
+//!   default.
+//!
+//! It finds the cluster as `kubectl` does, from inside a pod or through
+//! `KUBECONFIG`, and stops cleanly on SIGTERM.
+
+use std::process::ExitCode;
+
+use anyhow::{Context, Result, bail, ensure};
+use api::{Launcher, Run, Runner};
+use server::{Config, PgServer, Pods, TokenKey, TokenReviews};
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{error, info};
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    server::init_logs();
+    match serve().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            error!("{failure:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn serve() -> Result<()> {
+    let install_token = required("GRATEFUL_INSTALL_TOKEN")?;
+    ensure!(
+        install_token.chars().count() >= 32,
+        "GRATEFUL_INSTALL_TOKEN has to be at least 32 characters long"
+    );
+    let config = Config {
+        database_url: required("DATABASE_URL")?,
+        install_token,
+        token_key: TokenKey::from_base64(&required("GRATEFUL_TOKEN_KEY")?)
+            .context("GRATEFUL_TOKEN_KEY")?,
+        openai: server::OPENAI.into(),
+    };
+    let namespace = required("GRATEFUL_NAMESPACE")?;
+    let account = optional("GRATEFUL_RUNNER_ACCOUNT", "grateful-runner")?;
+    let listen = optional("GRATEFUL_LISTEN", "0.0.0.0:8080")?;
+
+    let cluster = kube::Client::try_default()
+        .await
+        .context("could not find the Kubernetes cluster, which vouches for pods")?;
+    let pods = Pods::new(TokenReviews::new(cluster), &namespace, &account);
+    let server = PgServer::open(config, pods).await?;
+    // What starts and stops runners. The operator goes here.
+    server.launch(NoLauncher);
+    let listener = tokio::net::TcpListener::bind(&listen)
+        .await
+        .with_context(|| format!("could not listen on {listen}"))?;
+    info!("serving on {}", listener.local_addr()?);
+    server.serve(listener, stop_signal()?).await?;
+    info!("stopped");
+    Ok(())
+}
+
+/// Until the operator joins: every start fails, so the run says why.
+struct NoLauncher;
+
+impl Launcher for NoLauncher {
+    async fn start(&self, _: &Runner, _: &Run) -> anyhow::Result<()> {
+        bail!("This server cannot start runs yet.")
+    }
+
+    async fn stop(&self, _: &Runner) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A variable's value, which is never shown.
+fn required(name: &str) -> Result<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(value),
+        Ok(_) => bail!("{name} is empty"),
+        Err(std::env::VarError::NotPresent) => bail!("{name} is not set"),
+        Err(std::env::VarError::NotUnicode(_)) => bail!("{name} is not valid text"),
+    }
+}
+
+fn optional(name: &str, default: &str) -> Result<String> {
+    match std::env::var(name) {
+        Err(std::env::VarError::NotPresent) => Ok(default.into()),
+        _ => required(name),
+    }
+}
+
+/// SIGTERM, as Kubernetes sends, or SIGINT.
+fn stop_signal() -> Result<impl Future<Output = ()> + Send + 'static> {
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    Ok(async move {
+        tokio::select! {
+            _ = terminate.recv() => {}
+            _ = interrupt.recv() => {}
+        }
+        info!("stopping");
+    })
+}

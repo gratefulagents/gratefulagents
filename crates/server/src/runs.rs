@@ -1,0 +1,571 @@
+//! Runs, their events and what waits for their agents, by the rules in the
+//! `api` crate's comment. Every change locks the run's row first.
+
+use api::{
+    AnswerTo, Change, Code, Error, LiveItem, LiveText, Loaded, NewRun, Result, Run, Runner, Save,
+    Saved, Status, title,
+};
+use runner_core::event::{Answerer, Event, Live, Outcome};
+use runner_core::mode::Mode;
+use sqlx::postgres::PgRow;
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
+use tracing::error;
+use uuid::Uuid;
+
+use crate::{PgServer, db, plain, run_id};
+
+pub(crate) type Tx = Transaction<'static, Postgres>;
+
+/// A run as the server holds it.
+pub(crate) struct State {
+    pub(crate) id: Uuid,
+    pub(crate) run: Run,
+    /// The latest runner's.
+    pub(crate) attempt: i64,
+    /// Whether the user asked the latest runner to stop.
+    pub(crate) stop: bool,
+}
+
+impl State {
+    /// Whether `runner` may act for the run.
+    pub(crate) fn leads(&self, runner: &Runner) -> Result<()> {
+        if runner.attempt != self.attempt || self.run.status != Status::Running {
+            return Err(Error::replaced());
+        }
+        Ok(())
+    }
+}
+
+const STATUSES: [(Status, &str); 7] = [
+    (Status::Running, "running"),
+    (Status::Asking, "asking"),
+    (Status::Done, "done"),
+    (Status::Stopped, "stopped"),
+    (Status::Limit, "limit"),
+    (Status::Failed, "failed"),
+    (Status::Interrupted, "interrupted"),
+];
+
+fn status_name(status: Status) -> &'static str {
+    let found = STATUSES.iter().find(|(known, _)| *known == status);
+    found.expect("every status has a name").1
+}
+
+fn read_state(row: &PgRow) -> Result<State> {
+    let id: Uuid = row.try_get("id").map_err(db)?;
+    let get = |column: &str| row.try_get::<String, _>(column).map_err(db);
+    let status = get("status")?;
+    let status = STATUSES
+        .iter()
+        .find(|(_, name)| *name == status)
+        .map(|(status, _)| *status)
+        .ok_or_else(|| corrupt(format!("run {id} has the unknown status {status:?}")))?;
+    let mode: Mode = get("mode")?
+        .parse()
+        .map_err(|error| corrupt(format!("run {id}: {error:#}")))?;
+    let stop: Option<i64> = row.try_get("stop_asked_at").map_err(db)?;
+    Ok(State {
+        id,
+        run: Run {
+            id: id.to_string(),
+            title: get("title")?,
+            repo: get("repo")?,
+            branch: get("branch")?,
+            model: get("model")?,
+            mode,
+            status,
+            problem: row.try_get("problem").map_err(db)?,
+            updated_at: row.try_get("updated_at").map_err(db)?,
+        },
+        attempt: row.try_get("attempt").map_err(db)?,
+        stop: stop.is_some(),
+    })
+}
+
+/// Something in the database that this server could not have written.
+fn corrupt(what: String) -> Error {
+    error!("{what}");
+    Error::new(Code::Internal, "The server failed; its log says why.")
+}
+
+pub(crate) async fn begin(pool: &PgPool) -> Result<Tx> {
+    pool.begin().await.map_err(db)
+}
+
+/// Commit `tx`. If the database stops answering meanwhile, the change may or
+/// may not be saved; this says it was not, so only use it for changes that
+/// are safe to make again.
+pub(crate) async fn commit(tx: Tx) -> Result<()> {
+    tx.commit().await.map_err(db)
+}
+
+pub(crate) async fn read(executor: impl PgExecutor<'_>, id: Uuid) -> Result<State> {
+    let row = sqlx::query("SELECT * FROM runs WHERE id = $1")
+        .bind(id)
+        .fetch_optional(executor)
+        .await
+        .map_err(db)?;
+    read_state(&row.ok_or_else(|| Error::not_found(&id.to_string()))?)
+}
+
+/// The run, locked until `tx` ends: the first step of every change.
+pub(crate) async fn lock(tx: &mut Tx, id: Uuid) -> Result<State> {
+    let row = sqlx::query("SELECT * FROM runs WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+    read_state(&row.ok_or_else(|| Error::not_found(&id.to_string()))?)
+}
+
+pub(crate) async fn list(executor: impl PgExecutor<'_>) -> Result<Vec<Run>> {
+    sqlx::query("SELECT * FROM runs ORDER BY updated_at DESC, id DESC")
+        .fetch_all(executor)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|row| Ok(read_state(row)?.run))
+        .collect()
+}
+
+/// Tell every copy that `run` changed: `run`, `live` or `launch`. Postgres
+/// sends it once `tx` commits.
+pub(crate) async fn notify(connection: &mut PgConnection, kind: &str, run: Uuid) -> Result<()> {
+    sqlx::query("SELECT pg_notify('grateful', $1)")
+        .bind(format!("{kind} {run}"))
+        .execute(connection)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
+    let id = run_id(&new.id)?;
+    let mut tx = begin(&server.0.pool).await?;
+    let made = sqlx::query(
+        "INSERT INTO runs (id, title, repo, branch, model, mode, status, attempt, created_at, \
+         updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'running', 1, now_ms(), now_ms()) \
+         ON CONFLICT (id) DO NOTHING RETURNING *",
+    )
+    .bind(id)
+    .bind(plain(&title(&new.prompt)))
+    .bind(&new.repo)
+    .bind(&new.branch)
+    .bind(&new.model)
+    .bind(new.mode.as_str())
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let Some(made) = made else {
+        drop(tx);
+        return Ok(read(&server.0.pool, id).await?.run);
+    };
+    let state = read_state(&made)?;
+    let prompt = Event::User { text: new.prompt };
+    insert_input(&mut tx, id, &prompt).await?;
+    queue(&mut tx, id, state.attempt, "start").await?;
+    reset_reply(&mut tx, id).await?;
+    notify(&mut tx, "run", id).await?;
+    notify(&mut tx, "launch", id).await?;
+    commit(tx).await?;
+    Ok(state.run)
+}
+
+pub(crate) async fn send_message(server: &PgServer, id: Uuid, text: &str) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    insert_input(&mut tx, id, &Event::User { text: text.into() }).await?;
+    touch(&mut tx, id).await?;
+    if state.run.status != Status::Running {
+        relaunch(&mut tx, &state, false).await?;
+    }
+    notify(&mut tx, "run", id).await?;
+    // Unlike the rest, a message is not safe to send again.
+    tx.commit().await.map_err(|error| match db(error) {
+        error if error.code == Code::Unavailable => Error::new(
+            Code::Internal,
+            "The database stopped answering as the message was saved, so it may or may not \
+             have been.",
+        ),
+        error => error,
+    })
+}
+
+pub(crate) async fn answer(server: &PgServer, id: Uuid, answer: AnswerTo) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    if state.run.status != Status::Asking {
+        return Ok(());
+    }
+    let last: Option<String> =
+        sqlx::query_scalar("SELECT body FROM events WHERE run_id = $1 ORDER BY seq DESC LIMIT 1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+    let last = last.map(|body| event(id, &body)).transpose()?;
+    if !matches!(last, Some(Event::Asked { call_id, .. }) if call_id == answer.call_id) {
+        return Ok(());
+    }
+    let answered = Event::Answered {
+        call_id: answer.call_id,
+        answer: answer.answer,
+        by: Answerer::User,
+        reason: None,
+    };
+    insert_input(&mut tx, id, &answered).await?;
+    relaunch(&mut tx, &state, false).await?;
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
+}
+
+pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    match state.run.status {
+        Status::Running if !state.stop => {
+            sqlx::query("UPDATE runs SET stop_asked_at = now_ms() WHERE id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        // Nothing works on a run that is asking, so start a runner that is
+        // told to stop: it records how the run ended.
+        Status::Asking => relaunch(&mut tx, &state, true).await?,
+        _ => return Ok(()),
+    }
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
+}
+
+pub(crate) async fn set_mode(server: &PgServer, id: Uuid, mode: Mode) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    sqlx::query("UPDATE runs SET mode = $2 WHERE id = $1 RETURNING id")
+        .bind(id)
+        .bind(mode.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| Error::not_found(&id.to_string()))?;
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
+}
+
+pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
+    let id = run_id(&runner.run)?;
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .map_err(db)?;
+    let state = read(&mut *tx, id).await?;
+    state.leads(runner)?;
+    let events = events_after(&mut tx, id, 0).await?;
+    Ok(Loaded {
+        run: state.run,
+        events: events.into_iter().map(|(_, event)| event).collect(),
+    })
+}
+
+pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Result<Saved> {
+    let Save { after, change } = save;
+    let id = run_id(&runner.run)?;
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    if runner.attempt != state.attempt {
+        return Err(Error::replaced());
+    }
+    let last = last_seq(&mut tx, id).await?;
+    let conflict = || {
+        let message = "The save does not follow what the run has saved.";
+        Error::new(Code::Conflict, message)
+    };
+    if !(0..=last).contains(&after) {
+        return Err(conflict());
+    }
+    if after < last {
+        // Sent before, and its reply lost: answer as then, and save nothing.
+        let saved: Vec<Event> = events_after(&mut tx, id, after)
+            .await?
+            .into_iter()
+            .map(|(_, event)| event)
+            .collect();
+        let inputs = change.repeated(&saved).ok_or_else(conflict)?;
+        return Ok(Saved { last, inputs });
+    }
+    state.leads(runner)?;
+    let (inputs, now) = apply(&mut tx, id, last, change).await?;
+    let saved = last_seq(&mut tx, id).await?;
+    if saved > last || now != Status::Running {
+        touch(&mut tx, id).await?;
+        reset_reply(&mut tx, id).await?;
+        notify(&mut tx, "run", id).await?;
+    }
+    commit(tx).await?;
+    Ok(Saved {
+        last: saved,
+        inputs,
+    })
+}
+
+/// Make `change` after the event numbered `last`. Returns the inputs it
+/// moved into the events, for the agent to read, and the run's status.
+async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<Event>, Status)> {
+    Ok(match change {
+        Change::TakeInputs => (move_inputs(tx, id, last).await?.0, Status::Running),
+        Change::Append { events } => {
+            insert_events(tx, id, last, &events).await?;
+            (Vec::new(), Status::Running)
+        }
+        Change::Wait { question } => {
+            let last = insert_events(tx, id, last, question.as_slice()).await?;
+            let (more, _) = move_inputs(tx, id, last).await?;
+            if !more.is_empty() {
+                return Ok((more, Status::Running));
+            }
+            set_status(tx, id, Status::Asking).await?;
+            (more, Status::Asking)
+        }
+        Change::Finish { outcome } => {
+            let (more, last) = move_inputs(tx, id, last).await?;
+            if outcome == Outcome::Done && !more.is_empty() {
+                return Ok((more, Status::Running));
+            }
+            let status = Status::from(&outcome);
+            set_status(tx, id, status).await?;
+            insert_events(tx, id, last, &[Event::Finished { outcome }]).await?;
+            (Vec::new(), status)
+        }
+    })
+}
+
+pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> Result<()> {
+    let id = run_id(&runner.run)?;
+    read(&server.0.pool, id).await?.leads(runner)?;
+    let mut restarts = 0_i64;
+    let mut text = String::new();
+    for LiveItem(item) in live.live {
+        match item {
+            Live::Restart => {
+                restarts += 1;
+                text.clear();
+            }
+            Live::Text(more) => text.push_str(&more),
+        }
+    }
+    let text = text.replace('\0', "");
+    if restarts == 0 && text.is_empty() {
+        return Ok(());
+    }
+    let mut tx = begin(&server.0.pool).await?;
+    // Only while it is this runner's reply, after the run's last event: the
+    // change that ends either rewrites the row.
+    let shown = sqlx::query(
+        "UPDATE replies SET text = CASE WHEN $4 > 0 THEN $5 ELSE text || $5 END, \
+         restarts = restarts + $4 WHERE run_id = $1 AND attempt = $2 AND follows = $3 \
+         RETURNING run_id",
+    )
+    .bind(id)
+    .bind(runner.attempt)
+    .bind(live.after)
+    .bind(restarts)
+    .bind(text)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    if shown.is_some() {
+        notify(&mut tx, "live", id).await?;
+    }
+    commit(tx).await
+}
+
+pub(crate) async fn ended(server: &PgServer, runner: &Runner, why: &str) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    end(&mut tx, runner, why).await?;
+    commit(tx).await
+}
+
+/// `runner` is gone: if it was in charge, the run is interrupted, so the
+/// user's next message starts it again.
+pub(crate) async fn end(tx: &mut Tx, runner: &Runner, why: &str) -> Result<()> {
+    let id = run_id(&runner.run)?;
+    if lock(tx, id).await?.leads(runner).is_ok() {
+        interrupt(tx, id, why).await?;
+    }
+    Ok(())
+}
+
+/// Mark the run, which is locked, interrupted for the reason `why`.
+pub(crate) async fn interrupt(tx: &mut Tx, id: Uuid, why: &str) -> Result<()> {
+    sqlx::query(
+        "UPDATE runs SET status = 'interrupted', problem = $2, updated_at = now_ms() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(plain(why))
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    reset_reply(tx, id).await?;
+    notify(tx, "run", id).await
+}
+
+/// Mark the run, which is locked, running with a new runner, told to stop
+/// from the start if `stop`. The one before is stopped first.
+async fn relaunch(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
+    let id = state.id;
+    sqlx::query(
+        "UPDATE runs SET attempt = attempt + 1, status = 'running', problem = NULL, \
+         stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms() WHERE id = $1",
+    )
+    .bind(id)
+    .bind(stop)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    if state.attempt > 0 {
+        queue(tx, id, state.attempt, "stop").await?;
+    }
+    queue(tx, id, state.attempt + 1, "start").await?;
+    reset_reply(tx, id).await?;
+    notify(tx, "launch", id).await
+}
+
+/// Ask for `attempt` of the run to be started or stopped, once `tx` commits.
+pub(crate) async fn queue(tx: &mut Tx, id: Uuid, attempt: i64, action: &str) -> Result<()> {
+    sqlx::query("INSERT INTO launches (run_id, attempt, action) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(attempt)
+        .bind(action)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Start a new reply after the run's last event, which only its runner may
+/// write, and only while the run is running.
+async fn reset_reply(tx: &mut Tx, id: Uuid) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO replies (run_id, attempt, follows, restarts, text) \
+         SELECT id, CASE WHEN status = 'running' THEN attempt ELSE 0 END, \
+         (SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = $1), 0, '' \
+         FROM runs WHERE id = $1 \
+         ON CONFLICT (run_id) DO UPDATE SET attempt = EXCLUDED.attempt, \
+         follows = EXCLUDED.follows, restarts = replies.restarts + 1, text = ''",
+    )
+    .bind(id)
+    .execute(&mut **tx)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+async fn touch(tx: &mut Tx, id: Uuid) -> Result<()> {
+    sqlx::query("UPDATE runs SET updated_at = now_ms() WHERE id = $1")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+async fn set_status(tx: &mut Tx, id: Uuid, status: Status) -> Result<()> {
+    sqlx::query("UPDATE runs SET status = $2 WHERE id = $1")
+        .bind(id)
+        .bind(status_name(status))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+pub(crate) async fn last_seq(connection: &mut PgConnection, id: Uuid) -> Result<i64> {
+    sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = $1")
+        .bind(id)
+        .fetch_one(connection)
+        .await
+        .map_err(db)
+}
+
+/// The events after the one numbered `after`, each with its number.
+pub(crate) async fn events_after(
+    connection: &mut PgConnection,
+    id: Uuid,
+    after: i64,
+) -> Result<Vec<(i64, Event)>> {
+    sqlx::query("SELECT seq, body FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq")
+        .bind(id)
+        .bind(after)
+        .fetch_all(connection)
+        .await
+        .map_err(db)?
+        .iter()
+        .map(|row| {
+            let seq: i64 = row.try_get("seq").map_err(db)?;
+            Ok((seq, event(id, row.try_get("body").map_err(db)?)?))
+        })
+        .collect()
+}
+
+/// What waits for the agent, oldest first.
+pub(crate) async fn inputs(connection: &mut PgConnection, id: Uuid) -> Result<Vec<Event>> {
+    let bodies: Vec<String> =
+        sqlx::query_scalar("SELECT body FROM inputs WHERE run_id = $1 ORDER BY id")
+            .bind(id)
+            .fetch_all(connection)
+            .await
+            .map_err(db)?;
+    bodies.iter().map(|body| event(id, body)).collect()
+}
+
+fn event(id: Uuid, body: &str) -> Result<Event> {
+    serde_json::from_str(body).map_err(|error| corrupt(format!("an event of run {id}: {error}")))
+}
+
+fn json(event: &Event) -> String {
+    serde_json::to_string(event).expect("events are plain data")
+}
+
+async fn insert_input(tx: &mut Tx, id: Uuid, input: &Event) -> Result<()> {
+    sqlx::query("INSERT INTO inputs (run_id, body) VALUES ($1, $2)")
+        .bind(id)
+        .bind(json(input))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+/// Move what waits into the events after `last`. Returns it, and the number
+/// of the last event now.
+async fn move_inputs(tx: &mut Tx, id: Uuid, last: i64) -> Result<(Vec<Event>, i64)> {
+    let mut taken: Vec<(i64, String)> =
+        sqlx::query_as("DELETE FROM inputs WHERE run_id = $1 RETURNING id, body")
+            .bind(id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(db)?;
+    taken.sort_unstable_by_key(|(order, _)| *order);
+    let inputs = taken
+        .iter()
+        .map(|(_, body)| event(id, body))
+        .collect::<Result<Vec<_>>>()?;
+    let last = insert_events(tx, id, last, &inputs).await?;
+    Ok((inputs, last))
+}
+
+/// Add `events` after the one numbered `last`. Returns the number of the
+/// last event now.
+async fn insert_events(tx: &mut Tx, id: Uuid, mut last: i64, events: &[Event]) -> Result<i64> {
+    for event in events {
+        last += 1;
+        sqlx::query("INSERT INTO events (run_id, seq, body) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(last)
+            .bind(json(event))
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+    }
+    Ok(last)
+}
