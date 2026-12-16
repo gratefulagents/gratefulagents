@@ -108,6 +108,9 @@ pub fn tile(
         .role(Role::Button)
         .aria_label(name)
         .tab_index(0)
+        // As our buttons: a click leaves the message box its focus, so that
+        // typing goes on there once the image is closed.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .when(broken, |this| {
             this.tooltip(|window, cx| Tooltip::new(BROKEN).build(window, cx))
         })
