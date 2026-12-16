@@ -746,6 +746,7 @@ impl Transcript {
                         .items_start()
                         .py(px(2.))
                         .text_size(theme::SMALL)
+                        .line_height(px(17.))
                         .text_color(match step.status {
                             plan::Status::InProgress => theme.foreground,
                             _ => theme.muted_foreground,
