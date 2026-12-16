@@ -257,6 +257,9 @@ impl Service {
 
     /// How each server of `run` is, while it works or asks.
     pub fn run_mcp_status(&self, run: &str) -> Vec<(String, Status)> {
+        if let Some(background) = &self.0.background {
+            return background.mcp_status(run);
+        }
         let servers = lock(&self.0.servers).get(run).cloned();
         servers.map(|servers| servers.status()).unwrap_or_default()
     }

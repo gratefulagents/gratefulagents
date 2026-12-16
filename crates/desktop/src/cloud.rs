@@ -129,7 +129,7 @@ impl Cloud {
         let why = match cloud.0.keychain.get(&server) {
             Ok(Some(token)) => match Client::new(&server, &token) {
                 Ok(client) => {
-                    cloud.start(server, client);
+                    cloud.start(server, token, client);
                     return cloud;
                 }
                 Err(error) => error.message,
@@ -182,8 +182,8 @@ impl Cloud {
         if let Err(error) = probe.login().await {
             return Err(explain(&server, &error));
         }
-        let (keychain, at) = (self.0.keychain.clone(), server.clone());
-        let kept = tokio::task::spawn_blocking(move || keychain.set(&at, &token)).await;
+        let (keychain, at, kept) = (self.0.keychain.clone(), server.clone(), token.clone());
+        let kept = tokio::task::spawn_blocking(move || keychain.set(&at, &kept)).await;
         kept.map_err(anyhow::Error::from)
             .flatten()
             .map_err(|error| format!("{error:#}"))?;
@@ -194,7 +194,7 @@ impl Cloud {
         .and_then(|bytes| Ok(std::fs::write(settings(&self.0.home), bytes)?));
         saved.map_err(|error| format!("Could not keep the server’s address: {error:#}"))?;
         self.hand_github_over(&client).await;
-        self.start(server, client);
+        self.start(server, token, client);
         Ok(())
     }
 
@@ -211,6 +211,7 @@ impl Cloud {
             login.forget().await?;
         }
         self.0.service.set_tokens(None);
+        self.0.service.share_server(None);
         let server = self.0.state.borrow().server.clone();
         if let Some(server) = server {
             let keychain = self.0.keychain.clone();
@@ -385,8 +386,13 @@ impl Cloud {
         }
     }
 
-    fn start(&self, server: String, client: Client) {
+    fn start(&self, server: String, install_token: String, client: Client) {
         self.stop();
+        // Runs in the background, which outlast this app, ask it too.
+        self.0.service.share_server(Some(service::Server {
+            address: server.clone(),
+            install_token,
+        }));
         self.0.state.send_replace(State {
             server: Some(server),
             client: Some(client.clone()),
@@ -551,6 +557,18 @@ async fn follow_runs(inner: Weak<Inner>, client: Client) {
 /// Access tokens for runs here, from the server that keeps the sign-in,
 /// unless one of their own is kept here. While the server cannot be reached,
 /// the last one it gave works until it expires.
+/// Where runs in the background get their access tokens while `server` is
+/// set up, as the app's own do.
+pub fn tokens_from(server: &service::Server, login: &Login) -> Option<Arc<dyn TokenSource>> {
+    let client = Client::new(&server.address, &server.install_token).ok()?;
+    Some(Arc::new(ServerTokens {
+        client: client.with_patience(Duration::from_secs(1)),
+        login: login.clone(),
+        away: Mutex::default(),
+        kept: Mutex::default(),
+    }))
+}
+
 struct ServerTokens {
     client: Client,
     login: Login,

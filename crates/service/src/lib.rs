@@ -1,9 +1,11 @@
 //! Logins, runs and their history: everything behind the user interface.
 //!
-//! The desktop app calls [`Service`] directly. In the cloud a server will
-//! offer the same methods over the network, with Postgres for the database
+//! The desktop app calls [`Service`] directly. Its runs work in a process of
+//! their own, which outlasts the app ([`background`]). In the cloud a server
+//! offers the same methods over the network, with Postgres for the database
 //! and a pod for each run, so they deal only in plain data.
 
+mod background;
 mod db;
 mod git;
 mod mcp;
@@ -34,6 +36,8 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use background::Background;
+pub use background::{LINGER, Server, serve, start_background};
 use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
@@ -48,7 +52,7 @@ const MODELS_FOR: Duration = Duration::from_secs(300);
 const STOP_TIME: Duration = Duration::from_secs(10);
 
 /// What [`Service::watch_run`] reports, in order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Update {
     /// An event was saved. Any live text before it is now part of it.
     Saved { seq: i64, event: Event },
@@ -91,8 +95,11 @@ struct Inner {
     closing: CancellationToken,
     /// How a page the user has to see opens.
     opener: Mutex<Opener>,
-    /// Held for as long as the service is open.
-    _lock: File,
+    /// The process agents work in, if not this one. Then what is theirs
+    /// above stays empty here.
+    background: Option<Background>,
+    /// Held for as long as the service is open, if its agents work in it.
+    _lock: Option<File>,
 }
 
 struct Running {
@@ -127,19 +134,30 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Service {
-    /// Open the data in `home`, creating it if needed. Only one process may
-    /// have it open, because opening it ends whatever was left running.
+    /// Open the data in `home`, creating it if needed, with agents working in
+    /// this process. Only one process may have it open so, because opening it
+    /// ends whatever was left running. Apps use [`Service::attach`].
     pub async fn open(home: &Path, http: DynHttpClient) -> Result<Self> {
         create_private(home).with_context(|| format!("could not create {}", home.display()))?;
         let lock = File::create(home.join("lock"))?;
-        ensure!(
-            lock.try_lock().is_ok(),
-            "Grateful is already running with the data in {}",
-            home.display()
-        );
+        if lock.try_lock().is_err() {
+            return Err(Busy(home.to_owned()).into());
+        }
         let db = Db::open(&home.join("grateful.db")).await?;
         db.interrupt_running().await?;
-        let service = Self(Arc::new(Inner {
+        let service = Self::with(home, http, db, Some(lock), None);
+        service.clear_up().await?;
+        Ok(service)
+    }
+
+    fn with(
+        home: &Path,
+        http: DynHttpClient,
+        db: Db,
+        lock: Option<File>,
+        background: Option<Background>,
+    ) -> Self {
+        Self(Arc::new(Inner {
             db,
             home: home.to_owned(),
             copies: worktree::copies_in(home),
@@ -155,10 +173,9 @@ impl Service {
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
             opener: Mutex::new(Arc::new(setup::browse)),
+            background,
             _lock: lock,
-        }));
-        service.clear_up().await?;
-        Ok(service)
+        }))
     }
 
     pub fn login(&self) -> &Login {
@@ -286,6 +303,9 @@ impl Service {
     /// Stop a run, with any commands it left running. Does nothing if it is
     /// not working or asking and left none.
     pub async fn cancel_run(&self, run: &str) -> Result<()> {
+        if let Some(background) = &self.0.background {
+            return background.cancel(run).await;
+        }
         if let Some(running) = lock(&self.0.running).get(run) {
             running.cancel.cancel();
         }
@@ -338,6 +358,9 @@ impl Service {
     /// nothing [`Service::unsaved`] in it. Does nothing if there is no such
     /// run.
     pub async fn delete_run(&self, run: &str, lose_work: bool) -> Result<()> {
+        if let Some(background) = &self.0.background {
+            return background.delete(run, lose_work).await;
+        }
         // Again if the user set it going meanwhile.
         loop {
             let running = lock(&self.0.running).get(run).cloned();
@@ -395,6 +418,9 @@ impl Service {
 
     /// The runs, newest activity first: now, and again whenever one changes.
     pub fn watch_runs(&self) -> mpsc::Receiver<Vec<Run>> {
+        if let Some(background) = &self.0.background {
+            return background.watch_runs();
+        }
         let (sender, receiver) = mpsc::channel(8);
         let mut signals = self.0.signals.subscribe();
         let inner = self.0.clone();
@@ -427,6 +453,9 @@ impl Service {
     /// start. After a lost connection, carrying on from the last number seen
     /// misses nothing that was saved.
     pub fn watch_run(&self, run: &str, after: i64) -> mpsc::Receiver<Update> {
+        if let Some(background) = &self.0.background {
+            return background.watch_run(run, after);
+        }
         let (sender, receiver) = mpsc::channel(256);
         // Subscribe and copy the reply so far as one step, so no text is
         // missed or repeated.
@@ -446,7 +475,32 @@ impl Service {
         receiver
     }
 
-    /// Stop every agent and wait for them to save where they got to.
+    /// Whether `run` has no agent at work, after a moment for one that may
+    /// be about to end.
+    async fn idle(&self, run: &str) -> Result<bool> {
+        if let Some(background) = &self.0.background {
+            return background.idle(run).await;
+        }
+        let running = lock(&self.0.running).get(run).cloned();
+        let Some(running) = running else {
+            return Ok(true);
+        };
+        let over = tokio::time::timeout(Duration::from_secs(2), running.over.cancelled());
+        Ok(over.await.is_ok())
+    }
+
+    /// Whether an agent works here, or a command one left runs, either of
+    /// which would end with this process.
+    fn busy(&self) -> bool {
+        let commands = lock(&self.0.commands);
+        let running = commands
+            .values()
+            .any(|left| !left.watch().borrow().is_empty());
+        running || !lock(&self.0.running).is_empty()
+    }
+
+    /// Stop every agent here and wait for them to save where they got to.
+    /// Those in the background go on.
     pub async fn shutdown(&self) {
         self.0.closing.cancel();
         for running in lock(&self.0.running).values() {
@@ -494,6 +548,9 @@ impl Service {
     /// Run the agent for `run`, which the database already has as running.
     /// This is the step that becomes "create a pod" in the cloud.
     fn launch(&self, run: &Run, cancel: CancellationToken) {
+        if let Some(background) = &self.0.background {
+            return background.launch(self, &run.id, cancel.is_cancelled());
+        }
         let running = Arc::new(Running {
             cancel: cancel.clone(),
             reply: Mutex::default(),
@@ -593,6 +650,9 @@ impl Service {
 impl Inner {
     /// Tell watchers the database has something new for `run`.
     fn changed(&self, run: &str) {
+        if let Some(background) = &self.background {
+            background.changed(run);
+        }
         let run = run.to_owned();
         // Fails only when nobody is watching.
         let _ = self.signals.send(Signal { run, live: None });
@@ -658,6 +718,7 @@ impl Inner {
 }
 
 /// The access tokens of runs here, from wherever they come now.
+#[derive(Clone)]
 struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
@@ -665,7 +726,11 @@ impl runner_core::Tokens for RunTokens {
         let source = lock(&self.0.tokens).clone();
         match source {
             Some(source) => source.access_token().await,
-            None => Ok(self.0.login.access_token().await?),
+            // Read again each time: an app may have signed in or out since,
+            // in another process.
+            None => Ok(Login::open(&self.0.home, self.0.http.clone())
+                .access_token()
+                .await?),
         }
     }
 }
@@ -754,6 +819,19 @@ fn checked(folder: &Path, prompt: Message) -> Result<Message> {
     );
     prompt.checked()
 }
+
+/// Another process has the data open.
+#[derive(Debug)]
+struct Busy(PathBuf);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let home = self.0.display();
+        write!(f, "Grateful is already running with the data in {home}")
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// Where a user's data lives unless they say otherwise with `GRATEFUL_HOME`.
 pub fn default_home() -> Result<PathBuf> {

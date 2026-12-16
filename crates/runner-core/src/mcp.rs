@@ -351,7 +351,7 @@ struct Process {
 }
 
 /// What is known of a server, to show the user.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Starting,
     /// With the name and description of each of its tools.

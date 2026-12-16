@@ -14,6 +14,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::git::{self, Repo, Scratch, git, list, output, text};
-use crate::{Run, Service, create_private, lock};
+use crate::{Run, Service, create_private};
 
 /// How long Git has to say something about a repository.
 const ASK_TIME: Duration = Duration::from_secs(5);
@@ -210,7 +211,7 @@ impl Service {
         let effort = self.effort_for(&model);
         // Goes on by itself if this is dropped, to clear up.
         let work = async move {
-            let root = service.new_root(&folder).await?;
+            let (root, _making) = service.new_root(&folder).await?;
             let made = tokio::select! {
                 made = service.make(&folder, &start, &root, told) => made,
                 () = given_up.cancelled() => Err(anyhow::anyhow!("the copy was not wanted any more")),
@@ -247,16 +248,19 @@ impl Service {
     }
 
     /// A place for a copy of the repository `folder` is in. It keeps that
-    /// one's name, which tools show and some go by.
-    async fn new_root(&self, folder: &Path) -> Result<PathBuf> {
+    /// one's name, which tools show and some go by. Clearing up leaves it
+    /// alone while the file returned is open.
+    async fn new_root(&self, folder: &Path) -> Result<(PathBuf, File)> {
         let repo = Repo::of(folder).await;
         let repo = repo.with_context(|| format!("{} cannot be copied", folder.display()))?;
         create_private(&self.0.copies)?;
         let random = Uuid::now_v7().simple().to_string();
         let own = self.0.copies.canonicalize()?.join(&random[26..]);
         std::fs::create_dir(&own).with_context(|| format!("could not create {}", own.display()))?;
-        std::fs::write(own.join(UNUSED), "")?;
-        Ok(own.join(repo.root.file_name().unwrap_or(OsStr::new("repository"))))
+        let making = File::create(own.join(UNUSED))?;
+        making.lock()?;
+        let name = repo.root.file_name().unwrap_or(OsStr::new("repository"));
+        Ok((own.join(name), making))
     }
 
     /// Make the copy at `root`. Returns the folder in it to work in as well.
@@ -433,15 +437,10 @@ impl Service {
     pub async fn put_on_branch(&self, run: &str, name: &str) -> Result<Kept> {
         let name = name.trim();
         git::check_name(name).await?;
-        let running = lock(&self.0.running).get(run).cloned();
-        if let Some(running) = running {
-            // It may be about to end.
-            let over = tokio::time::timeout(Duration::from_secs(2), running.over.cancelled());
-            ensure!(
-                over.await.is_ok(),
-                "The run is still at work. Wait until it is done, or stop it first."
-            );
-        }
+        ensure!(
+            self.idle(run).await?,
+            "The run is still at work. Wait until it is done, or stop it first."
+        );
         let (run, mut worktree) = self.in_copy(run).await?;
         let repo = Repo::of(worktree.root()).await?;
         let head = repo
@@ -623,6 +622,8 @@ impl Service {
         let copies = copies.filter_map(|copy| copy.ok()?.path().canonicalize().ok());
         let unused: Vec<PathBuf> = copies
             .filter(|copy| copy.join(UNUSED).exists() && !used.contains(copy))
+            // By an app, while this process starts.
+            .filter(|copy| !being_made(copy))
             .collect();
         let service = self.clone();
         self.0.tasks.spawn(async move {
@@ -635,6 +636,15 @@ impl Service {
         });
         Ok(())
     }
+}
+
+/// Whether an app is making the copy in `copy` now.
+fn being_made(copy: &Path) -> bool {
+    let marker = File::open(copy.join(UNUSED));
+    matches!(
+        marker.map(|marker| marker.try_lock()),
+        Ok(Err(TryLockError::WouldBlock))
+    )
 }
 
 /// What `work` comes to, unless that takes too long.
