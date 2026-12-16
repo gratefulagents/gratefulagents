@@ -2,23 +2,29 @@
 
 mod app;
 mod cloud;
+mod finder;
 mod git;
 mod keychain;
+mod patch;
 mod plugins;
+mod question;
 mod repository;
 mod runs;
 mod settings;
 mod setup;
 mod share;
+mod sidebar;
 #[cfg(test)]
 mod testing;
+mod theme;
+mod tool;
 mod transcript;
 
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui_kit::component::TitleBar;
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
+use gpui_kit::component::{TitleBar, input};
 use gpui_kit::*;
 use service::Service;
 
@@ -29,12 +35,23 @@ use crate::runs::Runs;
 gpui_kit::assets::icon_assets!(
     Icons,
     [
+        Ban,
         BookOpen,
+        CircleStop,
+        Clock,
         Cloud,
         CloudOff,
+        Compass,
+        FlaskConical,
         GitBranch,
+        GitCompare,
         Laptop,
+        Lock,
+        Pencil,
         Plug,
+        ShieldAlert,
+        ShieldCheck,
+        SquarePen,
         SquareTerminal
     ]
 );
@@ -45,6 +62,9 @@ impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
         if let Some(logo) = plugins::logo(path) {
             return Ok(Some(logo.into()));
+        }
+        if path == "mark.svg" {
+            return Ok(Some(include_bytes!("../mark.svg").into()));
         }
         match Icons.load(path)? {
             Some(icon) => Ok(Some(icon)),
@@ -74,12 +94,17 @@ fn main() -> Result<()> {
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        theme::init(&service::default_home().unwrap_or_default(), cx);
+        menus(cx);
         cx.activate(true);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1120.), px(760.)), cx)),
+        let mut options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(780.)), cx)),
             window_min_size: Some(size(px(720.), px(480.))),
             ..TitleBar::window_options()
         };
+        if let Some(titlebar) = &mut options.titlebar {
+            titlebar.traffic_light_position = Some(point(px(15.), px(15.)));
+        }
         match runs {
             Ok(runs) => {
                 let quitting = runs.service().clone();
@@ -107,6 +132,37 @@ fn main() -> Result<()> {
         .detach();
     });
     Ok(())
+}
+
+gpui_kit::actions!([Quit]);
+
+/// The menu bar, and the keys that work anywhere.
+fn menus(cx: &mut App) {
+    app::bind_keys(cx);
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.set_menus([
+        Menu::new("Grateful").items([MenuItem::action("Quit Grateful", Quit)]),
+        Menu::new("Run").items([
+            MenuItem::action("New Run", app::NewRun),
+            MenuItem::action("Find a Run…", app::FindRun),
+            MenuItem::separator(),
+            MenuItem::action("Stop", app::Stop),
+        ]),
+        Menu::new("Edit").items([
+            MenuItem::os_action("Undo", input::Undo, OsAction::Undo),
+            MenuItem::os_action("Redo", input::Redo, OsAction::Redo),
+            MenuItem::separator(),
+            MenuItem::os_action("Cut", input::Cut, OsAction::Cut),
+            MenuItem::os_action("Copy", input::Copy, OsAction::Copy),
+            MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
+            MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
+        ]),
+        Menu::new("View").items([MenuItem::action(
+            "Show or Hide the Sidebar",
+            app::ToggleSidebar,
+        )]),
+    ]);
 }
 
 /// Where the server's install token is kept. A scripted app keeps it in its

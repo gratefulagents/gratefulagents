@@ -2,7 +2,6 @@
 //! the ChatGPT sign-in is kept.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::spinner::Spinner;
@@ -15,6 +14,7 @@ use gpui_kit::*;
 
 use crate::cloud::{Cloud, Reach, State};
 use crate::share::Sharing;
+use crate::theme;
 
 pub struct CloudSettings {
     cloud: Cloud,
@@ -115,24 +115,27 @@ impl CloudSettings {
     fn render_connect(&self, cx: &mut Context<Self>) -> AnyElement {
         let label = |text: &'static str| div().text_sm().font_medium().child(text);
         v_flex()
-            .gap_4()
+            .max_w(px(460.))
+            .gap(px(18.))
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap(px(6.))
                     .child(label("Server address"))
-                    .child(Input::new(&self.address)),
+                    .child(Input::new(&self.address).aria_label("Server address")),
             )
             .child(
                 v_flex()
-                    .gap_2()
+                    .gap(px(6.))
                     .child(label("Install token"))
-                    .child(Input::new(&self.token).mask_toggle())
                     .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("The server shows it once, when it is installed. It is kept in your keychain."),
-                    ),
+                        Input::new(&self.token)
+                            .mask_toggle()
+                            .aria_label("Install token"),
+                    )
+                    .child(theme::note(cx).child(
+                        "The server shows it once, when it is installed. It is kept in your \
+                         keychain.",
+                    )),
             )
             .child(
                 h_flex()
@@ -160,34 +163,38 @@ impl CloudSettings {
             ),
             Reach::Refused(why) => (theme.danger, why.clone().into()),
         };
-        let row = |name: &'static str, dot_color: Hsla, text: SharedString| {
+        let row = |name: &'static str, rest: Div| {
             h_flex()
                 .w_full()
+                .px(px(14.))
+                .py(px(10.))
                 .gap_3()
-                .px_3()
-                .py_2()
                 .items_start()
+                .text_sm()
                 .child(
                     div()
-                        .w(px(72.))
+                        .w(px(84.))
                         .flex_none()
-                        .text_sm()
                         .text_color(theme.muted_foreground)
                         .child(name),
                 )
-                .child(div().mt(px(6.)).child(dot(dot_color)))
-                .child(div().flex_1().min_w_0().text_sm().child(text))
+                .child(rest.flex_1().min_w_0())
+        };
+        let how = |color: Hsla, text: SharedString| {
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(theme::dot(color).mt(px(7.)))
+                .child(div().flex_1().min_w_0().child(text))
         };
         let (login_color, login) = self.login(cx);
         let choice = (self.state.sharing == Sharing::Other).then(|| {
             h_flex()
                 .gap_2()
-                .px_3()
-                .pb_3()
-                .pl(px(108.))
                 .child(
                     Button::new("use-theirs")
                         .small()
+                        .outline()
                         .label("Use the server’s")
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -198,6 +205,7 @@ impl CloudSettings {
                 .child(
                     Button::new("use-mine")
                         .small()
+                        .outline()
                         .label("Replace it with mine")
                         .disabled(self.busy)
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -207,9 +215,10 @@ impl CloudSettings {
                 )
         });
         let again = matches!(self.state.sharing, Sharing::Kept(_)).then(|| {
-            h_flex().px_3().pb_3().pl(px(108.)).child(
+            h_flex().child(
                 Button::new("share-again")
                     .small()
+                    .outline()
                     .label("Try again")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.cloud.check_now();
@@ -217,51 +226,27 @@ impl CloudSettings {
                     })),
             )
         });
-        let server_row = h_flex()
-            .w_full()
-            .gap_3()
-            .px_3()
-            .py_2()
-            .child(
-                div()
-                    .w(px(72.))
-                    .flex_none()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("Server"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_xs()
-                    .child(server.to_owned()),
-            );
+        let address = theme::mono(cx).child(server.to_owned());
+        let login = v_flex()
+            .gap_2()
+            .child(how(login_color, login))
+            .children(choice)
+            .children(again);
+        let line = || div().h_px().bg(theme.border);
         v_flex()
             .gap_4()
             .child(
                 v_flex()
                     .w_full()
-                    .rounded(theme.radius)
+                    .rounded(theme.radius_lg)
                     .border_1()
                     .border_color(theme.border)
-                    .child(server_row)
-                    .child(
-                        div()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(row("Status", color, reach)),
-                    )
-                    .child(
-                        v_flex()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(row("ChatGPT", login_color, login))
-                            .children(choice)
-                            .children(again),
-                    ),
+                    .bg(theme.sidebar)
+                    .child(row("Server", address))
+                    .child(line())
+                    .child(row("Status", how(color, reach)))
+                    .child(line())
+                    .child(row("ChatGPT", login)),
             )
             .child(self.render_disconnect(server, cx))
             .into_any_element()
@@ -306,7 +291,7 @@ impl CloudSettings {
             return h_flex()
                 .child(
                     Button::new("disconnect")
-                        .ghost()
+                        .outline()
                         .small()
                         .label("Disconnect…")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -319,10 +304,10 @@ impl CloudSettings {
         let theme = cx.theme();
         v_flex()
             .gap_3()
-            .p_3()
-            .rounded(theme.radius)
+            .p(px(14.))
+            .rounded(theme.radius_lg)
             .border_1()
-            .border_color(theme.border)
+            .border_color(theme.danger.opacity(0.45))
             .child(div().text_sm().child(format!(
                 "Disconnect from {server}? Runs in the cloud carry on there, but this Mac stops \
                  showing them. The ChatGPT sign-in stays on the server, so you will have to sign \
@@ -345,6 +330,7 @@ impl CloudSettings {
                     .child(
                         Button::new("disconnect-no")
                             .small()
+                            .outline()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.confirming = false;
@@ -362,48 +348,27 @@ impl Render for CloudSettings {
             Some(server) => self.render_server(&server, cx),
             None => self.render_connect(cx),
         };
-        div().id("cloud").size_full().overflow_y_scroll().child(
-            v_flex()
-                .w_full()
-                .max_w(px(780.))
-                .mx_auto()
-                .px_6()
-                .py_6()
-                .gap_6()
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_lg().font_semibold().child("Cloud"))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    "Run tasks on your own Grateful server as well as on this \
-                                     Mac. A run in the cloud works on a public Git repository. \
-                                     The server keeps your ChatGPT sign-in, and this Mac gets \
-                                     its access from there.",
-                                ),
-                        ),
-                )
-                .children(self.error.clone().map(|error| {
-                    Alert::error("cloud-error", error).on_close(cx.listener(|this, _, _, cx| {
-                        this.error = None;
-                        cx.notify();
-                    }))
-                }))
+        let error = self.error.clone().map(|error| {
+            let close = cx.listener(|this, _, _, cx| {
+                this.error = None;
+                cx.notify();
+            });
+            theme::problem("cloud-error", error, close, cx)
+        });
+        let (page, parts) = theme::page("cloud");
+        page.child(
+            parts
+                .child(theme::heading(
+                    "Cloud",
+                    "Run tasks on your own Grateful server as well as on this Mac. A run in the \
+                     cloud works on a public Git repository. The server keeps your ChatGPT \
+                     sign-in, and this Mac gets its access from there.",
+                    cx,
+                ))
+                .children(error)
                 .child(body),
         )
     }
-}
-
-pub fn dot(color: Hsla) -> AnyElement {
-    div()
-        .flex_none()
-        .size(px(8.))
-        .rounded_full()
-        .bg(color)
-        .into_any_element()
 }
 
 pub fn cloud_icon() -> Icon {
@@ -443,7 +408,7 @@ pub fn reach_line(state: &State, cx: &App) -> Option<AnyElement> {
         h_flex()
             .px_2()
             .gap_2()
-            .text_xs()
+            .text_size(theme::SMALL)
             .text_color(color)
             .child(cloud_off_icon().xsmall())
             .child(text)

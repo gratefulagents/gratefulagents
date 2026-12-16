@@ -1,65 +1,61 @@
-//! One run's conversation.
+//! One run's conversation. What the user and the agent said is easy to read,
+//! and what the agent did in between takes as little room as it can.
 
 use std::collections::HashSet;
+use std::ops::Range;
 
-use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::message::{Message, MessageAlignment, MessageContent};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
-use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::text::{TextView, TextViewState};
-use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
-};
+use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::event::{Answer, Answerer, Call, Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Event, Live, Outcome};
 use runner_core::mcp::Status;
 use service::Update;
 
+use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
-
 use crate::setup::{self, Fields};
+use crate::theme;
+use crate::tool::{self, Tool};
+
+/// How many finished calls in a row are summed up in one line.
+const MANY: usize = 3;
+/// How many of the latest ones are still shown while the agent carries on.
+const LATEST: usize = 4;
 
 pub struct Transcript {
     pub run: RunId,
     runs: Runs,
+    /// Where the run works, as shown.
+    pub place: SharedString,
     /// The number of the last event shown.
     after: i64,
     rows: Vec<Row>,
     /// Whether the last row is a reply still being written.
     live: bool,
     waiting: Vec<SharedString>,
+    /// The rows that are summed up in one line, unless it is opened.
+    folds: Vec<Range<usize>>,
+    /// What the user opened, by the ids of the calls.
     open: HashSet<String>,
     scroller: Entity<MessageScrollerState>,
+    /// Whether a question is shown from its start, rather than the latest.
+    at_question: bool,
     _updates: Task<()>,
 }
 
 enum Row {
     User(SharedString),
     Reply(Entity<TextViewState>),
-    Tool(Tool),
+    Tool(Box<Tool>),
     /// The model condensed what came before.
     Compacted,
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
-}
-
-struct Tool {
-    call: Call,
-    question: Option<Box<Question>>,
-    /// Who allowed it or not, and why.
-    answer: Option<(Answerer, Answer, Option<SharedString>)>,
-    result: Option<(ToolStatus, SharedString)>,
-}
-
-/// What the user has to allow before a call runs.
-struct Question {
-    scope: SharedString,
-    reason: SharedString,
-    /// Values to type in with the answer, and their fields once shown.
-    secrets: Vec<String>,
-    fields: Option<Fields>,
 }
 
 /// The user answered a question about a call.
@@ -73,7 +69,7 @@ pub struct Answered {
 impl EventEmitter<Answered> for Transcript {}
 
 impl Transcript {
-    pub fn new(runs: &Runs, run: RunId, cx: &mut Context<Self>) -> Self {
+    pub fn new(runs: &Runs, run: RunId, place: SharedString, cx: &mut Context<Self>) -> Self {
         let mut updates = runs.watch_run(&run);
         let task = cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -85,12 +81,15 @@ impl Transcript {
         Self {
             run,
             runs: runs.clone(),
+            place,
             after: 0,
             rows: Vec::new(),
             live: false,
             waiting: Vec::new(),
+            folds: Vec::new(),
             open: HashSet::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            at_question: false,
             _updates: task,
         }
     }
@@ -108,12 +107,14 @@ impl Transcript {
                 _ => {
                     self.push_reply(&text, cx);
                     self.live = true;
+                    self.refold(cx);
                 }
             },
             Update::Live(Live::Restart) => self.drop_live(cx),
             Update::Saved { seq, event } => {
                 self.after = seq;
                 self.saved(event, cx);
+                self.refold(cx);
             }
         }
         cx.notify();
@@ -149,13 +150,7 @@ impl Transcript {
                     self.push(Row::Compacted, cx);
                 }
                 for call in calls {
-                    let row = Row::Tool(Tool {
-                        call,
-                        question: None,
-                        answer: None,
-                        result: None,
-                    });
-                    self.push(row, cx);
+                    self.push(Row::Tool(Box::new(Tool::new(call))), cx);
                 }
             }
             Event::ToolResult {
@@ -163,6 +158,7 @@ impl Transcript {
                 status,
                 output,
             } => {
+                self.leave_question(cx);
                 self.change_tool(&call_id, cx, |tool| {
                     tool.question = None;
                     tool.result = Some((status, output.trim().to_owned().into()));
@@ -170,16 +166,12 @@ impl Transcript {
             }
             Event::Asked {
                 call_id,
-                tool,
                 scope,
                 reason,
                 secrets,
+                ..
             } => {
-                // The question names the files; show what would change in them.
-                if tool == "apply_patch" {
-                    self.open.insert(call_id.clone());
-                }
-                self.change_tool(&call_id, cx, |tool| {
+                let at = self.change_tool(&call_id, cx, |tool| {
                     tool.question = Some(Box::new(Question {
                         scope: scope.into(),
                         reason: reason.into(),
@@ -187,6 +179,13 @@ impl Transcript {
                         fields: None,
                     }));
                 });
+                // Its start matters more than its buttons.
+                let latest = self.scroller.read(cx).is_following_tail();
+                if let Some(at) = at.filter(|_| latest || self.at_question) {
+                    self.at_question = true;
+                    self.scroller
+                        .update(cx, |scroller, cx| scroller.scroll_to_item(at, cx));
+                }
             }
             Event::Answered {
                 call_id,
@@ -194,7 +193,7 @@ impl Transcript {
                 by,
                 reason,
             } => {
-                self.open.remove(&call_id);
+                self.leave_question(cx);
                 self.change_tool(&call_id, cx, |tool| {
                     tool.question = None;
                     tool.answer = Some((by, answer, reason.map(Into::into)));
@@ -209,16 +208,29 @@ impl Transcript {
         }
     }
 
-    fn change_tool(&mut self, id: &str, cx: &mut Context<Self>, change: impl FnOnce(&mut Tool)) {
+    /// Follow the run again once its question is over.
+    fn leave_question(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.at_question) {
+            self.scroll_to_end(cx);
+        }
+    }
+
+    fn change_tool(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Tool),
+    ) -> Option<usize> {
         for (at, row) in self.rows.iter_mut().enumerate().rev() {
             if let Row::Tool(tool) = row
                 && tool.call.id == id
             {
                 change(tool);
                 self.resized(at, cx);
-                return;
+                return Some(at);
             }
         }
+        None
     }
 
     fn push(&mut self, row: Row, cx: &mut Context<Self>) {
@@ -263,329 +275,352 @@ impl Transcript {
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
+    /// What the agent is doing now, in one line.
+    pub fn doing(&self) -> SharedString {
+        let latest = self.rows.iter().rev().map_while(|row| match row {
+            Row::Tool(tool) => Some(tool),
+            _ => None,
+        });
+        match latest.filter(|tool| tool.result.is_none()).last() {
+            Some(tool) => tool.doing(),
+            None if self.live => "Writing".into(),
+            None => "Thinking".into(),
+        }
+    }
+
+    /// Open what is called `id`, or close it.
+    pub fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.open.remove(id) {
+            self.open.insert(id.to_owned());
+        }
+        self.remeasure(id, cx);
+    }
+
+    /// Show all of a long output.
+    pub fn show_whole(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.open.insert(whole(id));
+        self.remeasure(id, cx);
+    }
+
+    /// Have the rows of what is called `id` drawn at their new height.
+    fn remeasure(&mut self, id: &str, cx: &mut Context<Self>) {
+        let fold = self.folds.iter().find(|fold| self.fold_id(fold) == id);
+        let rows = fold.cloned().or_else(|| {
+            let at = self
+                .rows
+                .iter()
+                .enumerate()
+                .position(|(at, row)| match row {
+                    Row::Tool(tool) => tool.call.id == id,
+                    Row::User(_) => said_id(at) == id,
+                    _ => false,
+                })?;
+            Some(at..at + 1)
+        });
+        if let Some(rows) = rows {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure_items(rows, cx));
+        }
+        cx.notify();
+    }
+
+    fn fold_id(&self, fold: &Range<usize>) -> String {
+        match &self.rows[fold.start] {
+            Row::Tool(tool) => format!("from {}", tool.call.id),
+            _ => String::new(),
+        }
+    }
+
+    /// The fold that the row `at` is in, if any.
+    fn fold(&self, at: usize) -> Option<&Range<usize>> {
+        let next = self.folds.partition_point(|fold| fold.end <= at);
+        self.folds.get(next).filter(|fold| fold.contains(&at))
+    }
+
+    /// Work out what to sum up, now that the rows have changed.
+    fn refold(&mut self, cx: &mut Context<Self>) {
+        let quiet: Vec<Option<bool>> = self
+            .rows
+            .iter()
+            .map(|row| match row {
+                Row::Tool(tool) => Some(tool.is_quiet()),
+                _ => None,
+            })
+            .collect();
+        let folds = folds(&quiet);
+        let same = self.folds.iter().zip(&folds);
+        let same = same.take_while(|(before, now)| before == now).count();
+        let changed = self.folds[same..].iter().chain(&folds[same..]);
+        if let Some(from) = changed.map(|fold| fold.start).min() {
+            let rows = from..self.rows.len();
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure_items(rows, cx));
+        }
+        self.folds = folds;
+    }
+
     fn render_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if let Row::Tool(Tool {
-            question: Some(question),
-            ..
-        }) = &mut self.rows[at]
-            && question.fields.is_none()
-            && !question.secrets.is_empty()
-        {
-            question.fields = Some(Fields::new(&question.secrets, window, cx));
+        let fold = self.fold(at).cloned();
+        let folded = fold
+            .as_ref()
+            .is_some_and(|fold| !self.open.contains(&self.fold_id(fold)));
+        let summary = fold
+            .filter(|fold| fold.start == at)
+            .map(|fold| self.render_fold(&fold, !folded, cx));
+        if folded {
+            return match summary {
+                Some(summary) => column().child(summary).into_any_element(),
+                None => div().into_any_element(),
+            };
+        }
+        if let Row::Tool(tool) = &mut self.rows[at] {
+            if self.open.contains(&tool.call.id) || tool.question.is_some() {
+                tool.prepare(cx);
+            }
+            if let Some(question) = &mut tool.question
+                && question.fields.is_none()
+                && !question.secrets.is_empty()
+            {
+                question.fields = Some(Fields::new(&question.secrets, window, cx));
+            }
         }
         let row = match &self.rows[at] {
-            Row::User(text) => Message::new()
-                .alignment(MessageAlignment::End)
-                .content(
-                    MessageContent::new().bubble(
-                        Bubble::new()
-                            .with_variant(BubbleVariant::Muted)
-                            .content(BubbleContent::new().child(text.clone())),
-                    ),
+            Row::User(text) => self.render_said(at, text, cx),
+            Row::Reply(reply) => div()
+                .py_2()
+                .text_size(theme::READING)
+                .line_height(relative(1.6))
+                .child(
+                    TextView::new(reply)
+                        .selectable(true)
+                        .stream_fade(self.live && at + 1 == self.rows.len())
+                        .style(reading(cx))
+                        .code_block_actions(|code, _, _| {
+                            let code = code.code();
+                            Clipboard::new("copy-code")
+                                .accessibility_label("Copy the code")
+                                .value(code)
+                        }),
                 )
                 .into_any_element(),
-            Row::Reply(reply) => TextView::new(reply)
-                .selectable(true)
-                .stream_fade(self.live && at + 1 == self.rows.len())
-                .into_any_element(),
-            Row::Tool(tool) => self.render_tool(tool, cx),
-            Row::Compacted => div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Condensed the earlier steps to make room")
-                .into_any_element(),
-            Row::Ended(outcome) => {
-                let (color, text) = match outcome {
-                    Outcome::Failed { error } => (cx.theme().danger, error.clone()),
-                    Outcome::Limit => (
-                        cx.theme().muted_foreground,
-                        "Stopped after too many steps. Send a message to continue.".to_owned(),
-                    ),
-                    Outcome::Stopped | Outcome::Done => {
-                        (cx.theme().muted_foreground, "Stopped".to_owned())
-                    }
-                };
-                div()
-                    .text_sm()
-                    .text_color(color)
-                    .child(text)
+            Row::Tool(tool) => match &tool.question {
+                Some(question) if setup::is_change(&tool.call.name) => {
+                    setup::question(&tool.call, question, cx)
+                }
+                Some(question) => question::question(tool, question, &self.place, cx),
+                None => {
+                    let id = &tool.call.id;
+                    let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
+                    tool.render(open, all, cx)
+                }
+            },
+            Row::Compacted => {
+                let line = || div().flex_1().h_px().bg(cx.theme().border);
+                theme::note(cx)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .py_2()
+                    .child(line())
+                    .child("Condensed the earlier steps to make room")
+                    .child(line())
                     .into_any_element()
             }
+            Row::Ended(outcome) => ended(outcome, cx),
         };
-        div()
-            .w_full()
-            .max_w(px(780.))
-            .mx_auto()
-            .px_6()
-            .py_2()
-            .child(row)
+        column().children(summary).child(row).into_any_element()
+    }
+
+    /// One line for the calls in `fold`, which opens to show them.
+    fn render_fold(&self, fold: &Range<usize>, open: bool, cx: &mut Context<Self>) -> AnyElement {
+        let tools = self.rows[fold.clone()].iter().filter_map(|row| match row {
+            Row::Tool(tool) => Some(&**tool),
+            _ => None,
+        });
+        let (did, failed) = tool::summary(tools);
+        let theme = cx.theme();
+        let id = self.fold_id(fold);
+        let chevron = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        h_flex()
+            .id(SharedString::from(id.clone()))
+            .role(Role::Button)
+            .aria_label(did.clone())
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(26.))
+            .mx(px(-7.))
+            .px(px(6.))
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.list_hover))
+            .focus_visible(|row| row.border_color(theme.ring))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .child(theme::icon(chevron, cx))
+            .child(div().min_w_0().truncate().child(did))
+            .when(failed > 0, |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .text_color(theme.danger)
+                        .child(format!("{failed} failed")),
+                )
+            })
             .into_any_element()
     }
 
-    fn render_tool(&self, tool: &Tool, cx: &mut Context<Self>) -> AnyElement {
-        let Tool {
-            call,
-            question,
-            answer,
-            result,
-        } = tool;
-        let (question, result) = (question.as_deref(), result.as_ref());
+    /// What the user wrote. The start of it is enough when it is long.
+    fn render_said(&self, at: usize, text: &SharedString, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let open = self.open.contains(&call.id);
-        let (verb, subject, detail) = describe(call);
-        let state = match result {
-            None if question.is_some() => Icon::new(IconName::Bell)
-                .xsmall()
-                .text_color(theme.warning)
-                .into_any_element(),
-            None => Spinner::new().xsmall().into_any_element(),
-            Some((status, _)) => {
-                let (icon, color) = match status {
-                    ToolStatus::Ok => (IconName::Check, theme.muted_foreground),
-                    ToolStatus::Error => (IconName::CircleX, theme.danger),
-                    ToolStatus::Interrupted => (IconName::CircleAlert, theme.warning),
-                };
-                Icon::new(icon)
-                    .xsmall()
-                    .text_color(color)
-                    .into_any_element()
-            }
+        let id = said_id(at);
+        let long = text.lines().count() > 14 || text.len() > 1600;
+        let folded = long && !self.open.contains(&id);
+        let label = match folded {
+            true => "Show all",
+            false => "Show less",
         };
-        let block = |text: SharedString| {
-            div()
-                .font_family(theme.mono_font_family.clone())
-                .text_xs()
-                .child(text)
-        };
-        let id = call.id.clone();
-        let at_id = SharedString::from(format!("tool-{}", call.id));
         v_flex()
             .w_full()
-            .rounded(theme.radius)
+            .mt_4()
+            .mb_2()
+            .px(px(14.))
+            .py(px(10.))
+            .gap_2()
+            .items_start()
+            .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
+            .bg(theme.muted)
+            .text_size(theme::READING)
+            .line_height(relative(1.55))
             .child(
-                h_flex()
-                    .id(at_id)
-                    .role(Role::Button)
-                    .aria_label(format!("{verb} {subject}"))
-                    .aria_expanded(open)
-                    .tab_index(0)
+                div()
                     .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
-                    .hover(|row| row.bg(cx.theme().list_hover))
-                    .focus_visible(|row| row.bg(cx.theme().list_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.open.remove(&id) {
-                            this.open.insert(id.clone());
-                        }
-                        let at = this
-                            .rows
-                            .iter()
-                            .position(|row| matches!(row, Row::Tool(tool) if tool.call.id == id));
-                        if let Some(at) = at {
-                            this.resized(at, cx);
-                        }
-                        cx.notify();
-                    }))
-                    .child(state)
-                    .child(div().flex_none().font_medium().child(verb))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(subject),
-                    )
-                    .child(
-                        Icon::new(if open {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        })
-                        .xsmall()
-                        .text_color(theme.muted_foreground),
-                    ),
+                    .when(folded, |this| this.line_clamp(10).text_ellipsis())
+                    .child(text.clone()),
             )
-            .children(answer.as_ref().map(|(by, answer, reason)| {
-                let said = match (by, answer) {
-                    (Answerer::User, Answer::Once) => "You allowed this",
-                    (Answerer::User, Answer::Always) => "You allowed this for the rest of the run",
-                    (Answerer::User, Answer::No) => "You did not allow this",
-                    (Answerer::Reviewer, Answer::No) => "Auto-review refused this",
-                    (Answerer::Reviewer, _) => "Auto-review allowed this",
-                };
-                let said = match reason {
-                    Some(reason) => format!("{said}: {reason}"),
-                    None => said.to_owned(),
-                };
-                let refused = (*by, *answer) == (Answerer::Reviewer, Answer::No);
-                let icon = match by {
-                    Answerer::User => IconName::User,
-                    Answerer::Reviewer => IconName::Bot,
-                };
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        Icon::new(icon)
-                            .xsmall()
-                            .when(refused, |icon| icon.text_color(theme.warning)),
-                    )
-                    .child(div().flex_1().min_w_0().child(said))
-            }))
-            .children(
-                question
-                    .filter(|_| setup::is_change(&call.name))
-                    .map(|question| {
-                        let (reason, scope) = (question.reason.clone(), question.scope.clone());
-                        setup::question(call, reason, scope, question.fields.as_ref(), cx)
-                    }),
-            )
-            .children(
-                question
-                    .filter(|_| !setup::is_change(&call.name))
-                    .map(|question| {
-                        let always = match runner_core::mcp::is_tool(&call.name) {
-                            true => "Always allow this tool in this run",
-                            false => "Always allow in this run",
-                        };
-                        let answer = |name: &str, label: &'static str, answer: Answer| {
-                            let call_id = call.id.clone();
-                            Button::new(SharedString::from(format!("{name}-{call_id}")))
-                                .small()
-                                .label(label)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    let call_id = call_id.clone();
-                                    let values = Vec::new();
-                                    cx.emit(Answered {
-                                        call_id,
-                                        answer,
-                                        values,
-                                    });
-                                }))
-                        };
-                        v_flex()
-                            .w_full()
-                            .gap_3()
-                            .px_3()
-                            .py_3()
-                            .border_t_1()
-                            .border_color(theme.border)
-                            .child(div().text_sm().child(question.reason.clone()))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("scope-{}", call.id)))
-                                    .w_full()
-                                    .max_h(px(240.))
-                                    .overflow_y_scroll()
-                                    .p_2()
-                                    .rounded(theme.radius)
-                                    .bg(theme.muted)
-                                    .child(block(question.scope.clone())),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(answer("allow", "Allow", Answer::Once).primary())
-                                    .child(answer("always", always, Answer::Always))
-                                    .child(answer("refuse", "Don’t allow", Answer::No)),
-                            )
-                    }),
-            )
-            .when(open, |this| {
+            .when(long, |this| {
                 this.child(
-                    v_flex()
-                        .id(SharedString::from(format!("output-{}", call.id)))
-                        .w_full()
-                        .max_h(px(360.))
-                        .overflow_y_scroll()
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .children(detail.map(block))
-                        .children(result.map(|(_, output)| {
-                            block(output.clone()).text_color(theme.muted_foreground)
-                        })),
+                    Button::new(SharedString::from(id.clone()))
+                        .ghost()
+                        .xsmall()
+                        .ml(px(-4.))
+                        .text_color(theme.muted_foreground)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx))),
                 )
             })
             .into_any_element()
     }
 }
 
-/// A call as one line, with more to show when it is opened.
-fn describe(call: &Call) -> (SharedString, SharedString, Option<SharedString>) {
-    let argument = |name: &str| call.arguments[name].as_str().unwrap_or_default();
-    match call.name.as_str() {
-        "shell" => {
-            let command = argument("command");
-            let first = command.lines().next().unwrap_or_default().to_owned();
-            let more = command.contains('\n').then(|| command.to_owned().into());
-            ("Run".into(), first.into(), more)
+/// The calls to sum up, in `rows` that say of each call whether it is over
+/// and needs nobody to look at it. Once the agent has said something after
+/// them that is all of them, and until then all but the latest few.
+fn folds(rows: &[Option<bool>]) -> Vec<Range<usize>> {
+    let said = rows.iter().rposition(Option::is_none).unwrap_or(0);
+    let mut folds = Vec::new();
+    let mut at = 0;
+    while at < rows.len() {
+        let quiet = rows[at..].iter().take_while(|row| **row == Some(true));
+        let quiet = quiet.count();
+        let summed_up = match at + quiet <= said {
+            true => quiet,
+            false => quiet.saturating_sub(LATEST),
+        };
+        if summed_up >= MANY {
+            folds.push(at..at + summed_up);
         }
-        "read_file" => ("Read".into(), argument("path").to_owned().into(), None),
-        "apply_patch" => {
-            let patch = argument("patch");
-            let files: Vec<&str> = patch
-                .lines()
-                .filter_map(|line| {
-                    ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
-                        .iter()
-                        .find_map(|heading| line.strip_prefix(heading))
-                })
-                .collect();
-            (
-                "Edit".into(),
-                files.join(", ").into(),
-                Some(patch.to_owned().into()),
-            )
-        }
-        "find_tools" => (
-            "Find tools".into(),
-            argument("query").to_owned().into(),
-            None,
-        ),
-        "setup" => ("Look at setup".into(), "".into(), None),
-        "change_setup" => {
-            let what = match argument("name") {
-                "" => argument("text").lines().next().unwrap_or_default(),
-                name => name,
-            };
-            // The model wrote all of it, so nothing in it may hide or reorder.
-            let visible = runner_core::tools::visible;
-            let change = argument("change").replace('_', " ");
-            (
-                "Change setup".into(),
-                visible(&format!("{change} {what}")).into(),
-                Some(visible(&format!("{:#}", call.arguments)).into()),
-            )
-        }
-        // A server's tool: mcp__<server>__<tool>.
-        other if let Some((server, tool)) = runner_core::mcp::parts(other) => (
-            "Use".into(),
-            format!("{server} · {tool}").into(),
-            Some(format!("{:#}", call.arguments).into()),
-        ),
-        other => (
-            other.to_owned().into(),
-            "".into(),
-            Some(call.arguments.to_string().into()),
-        ),
+        at += quiet.max(1);
     }
+    folds
+}
+
+fn whole(id: &str) -> String {
+    format!("all of {id}")
+}
+
+fn said_id(at: usize) -> String {
+    format!("said {at}")
+}
+
+/// A row, as wide as text is set.
+fn column() -> Div {
+    v_flex()
+        .w_full()
+        .max_w(theme::COLUMN)
+        .mx_auto()
+        .px_6()
+        .items_stretch()
+}
+
+/// How the agent's markdown is set: headings that do not shout, and code in
+/// a box like any other.
+fn reading(cx: &App) -> TextViewStyle {
+    let theme = cx.theme();
+    TextViewStyle::default()
+        .paragraph_gap(rems(0.7))
+        .heading_font_size(|level, _| match level {
+            1 => px(18.),
+            2 => px(16.),
+            _ => theme::READING,
+        })
+        .code_block(
+            StyleRefinement::default()
+                .bg(theme.sidebar)
+                .border_1()
+                .border_color(theme.border)
+                .px(px(12.))
+                .py(px(10.)),
+        )
+        .inline_code(HighlightStyle {
+            background_color: Some(theme.accent),
+            ..Default::default()
+        })
+}
+
+/// `text` with a capital letter first.
+fn sentence(text: &str) -> String {
+    let mut rest = text.chars();
+    let first = rest.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(rest).collect()
+}
+
+/// How a turn ended, when it was not simply done.
+fn ended(outcome: &Outcome, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let (icon, color, text): (_, _, SharedString) = match outcome {
+        Outcome::Failed { error } => (
+            Icon::new(IconName::CircleX),
+            theme.danger,
+            sentence(error).into(),
+        ),
+        Outcome::Limit => (
+            Icon::new(IconName::CircleAlert),
+            theme.warning,
+            "Stopped after too many steps. Send a message to continue.".into(),
+        ),
+        Outcome::Stopped | Outcome::Done => (
+            Icon::new(Extra::CircleStop),
+            theme.muted_foreground,
+            "Stopped".into(),
+        ),
+    };
+    let failed = matches!(outcome, Outcome::Failed { .. });
+    div()
+        .py_2()
+        .child(
+            theme::notice(icon, color, text, cx)
+                .when(failed, |this| this.text_sm().text_color(theme.danger)),
+        )
+        .into_any_element()
 }
 
 impl Render for Transcript {
@@ -620,41 +655,68 @@ impl Render for Transcript {
                         },
                     )
                     .with_row_style(StyleRefinement::default().pb_0())
-                    .with_list_style(StyleRefinement::default().py_4())
+                    .with_list_style(StyleRefinement::default().pt_2().pb_4())
                     .with_bottom_fade(cx.theme().background),
                 ),
             )
-            .when(!missing.is_empty(), |this| {
+            .when(!missing.is_empty() || !self.waiting.is_empty(), |this| {
+                let warning = cx.theme().warning;
+                let muted = cx.theme().muted_foreground;
                 this.child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(780.))
-                        .mx_auto()
-                        .px_6()
-                        .pt_2()
+                    column()
+                        .pt_1()
                         .gap_1()
-                        .text_xs()
-                        .text_color(cx.theme().warning)
-                        .children(missing.into_iter().map(|text| div().child(text))),
-                )
-            })
-            .when(!self.waiting.is_empty(), |this| {
-                this.child(
-                    v_flex()
-                        .w_full()
-                        .max_w(px(780.))
-                        .mx_auto()
-                        .px_6()
-                        .pt_2()
-                        .gap_1()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
                         .children(
-                            self.waiting
-                                .iter()
-                                .map(|text| div().truncate().child(format!("Up next: {text}"))),
-                        ),
+                            missing.into_iter().map(|text| {
+                                theme::notice(Icon::new(Extra::Plug), warning, text, cx)
+                            }),
+                        )
+                        .children(self.waiting.iter().map(|text| {
+                            theme::notice(Icon::new(Extra::Clock), muted, "", cx).child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(format!("Up next: {text}")),
+                            )
+                        })),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::folds;
+
+    const DONE: Option<bool> = Some(true);
+    const NOT: Option<bool> = Some(false);
+    const SAID: Option<bool> = None;
+
+    #[test]
+    fn calls_are_summed_up_once_the_agent_has_moved_on() {
+        for (why, rows, wanted) in [
+            ("nothing", vec![], vec![]),
+            ("two are few enough", vec![SAID, DONE, DONE, SAID], vec![]),
+            ("three", vec![SAID, DONE, DONE, DONE, SAID], vec![(1, 4)]),
+            (
+                "the latest ones",
+                vec![SAID, DONE, DONE, DONE, DONE],
+                vec![],
+            ),
+            (
+                "all but the latest",
+                vec![SAID, DONE, DONE, DONE, DONE, DONE, DONE, DONE, NOT],
+                vec![(1, 4)],
+            ),
+            (
+                "one to look at is never hidden",
+                vec![DONE, DONE, DONE, NOT, DONE, DONE, DONE, SAID],
+                vec![(0, 3), (4, 7)],
+            ),
+        ] {
+            let folds = folds(&rows).into_iter().map(|fold| (fold.start, fold.end));
+            assert_eq!(folds.collect::<Vec<_>>(), wanted, "{why}");
+        }
     }
 }

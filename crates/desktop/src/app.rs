@@ -1,33 +1,71 @@
 //! The main window: runs on the left, the chosen one on the right.
 
-use std::path::PathBuf;
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use api::NewRun;
-use gpui_kit::component::alert::Alert;
+use api::NewRun as CloudRun;
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::sidebar::{
-    Sidebar, SidebarCollapsible, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu,
-    SidebarMenuItem,
-};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, TitleBar, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::chatgpt::{SignInMethod, SignInPrompt};
+use runner_core::chatgpt::{DEFAULT_MODEL, SignInMethod, SignInPrompt};
 use runner_core::sandbox;
 use service::Status;
 
 use crate::cloud::{self, Reach};
+use crate::finder::{Chosen, Finder, Goal};
 use crate::plugins::PluginsPage;
 use crate::repository::Repository;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
+use crate::theme;
 use crate::transcript::{Answered, Transcript};
+
+gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, Stop]);
+
+/// The keys that work anywhere in the window.
+pub fn bind_keys(cx: &mut gpui_kit::App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-n", NewRun, None),
+        KeyBinding::new("cmd-k", FindRun, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-.", Stop, None),
+        // Text fields have a use of their own for it, which none here needs.
+        KeyBinding::new("cmd-.", Stop, Some("Input")),
+    ]);
+}
+
+/// Where a first task could start: what it is called, and what is asked.
+const STARTS: [(Extra, &str, &str); 3] = [
+    (
+        Extra::Compass,
+        "Explain how this project works",
+        "Look around this project and tell me how it is put together: what each part does, how \
+         to build and test it, and where to start reading.",
+    ),
+    (
+        Extra::FlaskConical,
+        "Run the tests and fix what fails",
+        "Run the tests. For each one that fails, find out why and fix it.",
+    ),
+    (
+        Extra::GitCompare,
+        "Review my uncommitted changes",
+        "Review the changes I have not committed yet. Look for mistakes, missing tests and \
+         anything left behind. Do not change any files.",
+    ),
+];
 
 /// What the agent may do, shown under the message box.
 const ALLOWS: &str = if sandbox::ENFORCED {
@@ -41,11 +79,22 @@ const IN_CLOUD: &str = "Grateful works by itself in its own copy of the reposito
 
 pub struct App {
     runs: Runs,
-    list: Vec<Listed>,
+    pub(crate) list: Vec<Listed>,
+    /// When each run at work started, if that was seen.
+    since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
-    shown: Option<Entity<Transcript>>,
-    /// Settings, with their title, when they are shown instead.
-    page: Option<(SharedString, AnyView)>,
+    pub(crate) shown: Option<Entity<Transcript>>,
+    /// A page, with its name, when one is shown instead.
+    pub(crate) page: Option<(&'static str, AnyView)>,
+    /// Whether the sidebar is out of the way.
+    pub(crate) sidebar_hidden: bool,
+    /// The folders whose runs are not listed, and those with more listed.
+    pub(crate) folded: HashSet<SharedString>,
+    pub(crate) listed_more: HashMap<SharedString, usize>,
+    finder: Option<(Entity<Finder>, Subscription)>,
+    focus: FocusHandle,
+    /// The model new runs here use.
+    model: SharedString,
     _answers: Option<Subscription>,
     /// The folder for the next new run here.
     folder: Option<PathBuf>,
@@ -54,15 +103,15 @@ pub struct App {
     repository: Entity<Repository>,
     /// The cloud run last asked for, asked for as itself again if its
     /// reply was lost.
-    new_in_cloud: Option<NewRun>,
+    new_in_cloud: Option<CloudRun>,
     /// The server, as last seen.
-    cloud: cloud::State,
+    pub(crate) cloud: cloud::State,
     /// What became of a message whose reply was lost.
     note: Option<SharedString>,
     /// Finding out whether it arrived, so it is not sent again meanwhile.
     looking: bool,
     composer: Entity<TextareaState>,
-    sign_in: SignIn,
+    pub(crate) sign_in: SignIn,
     error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
     warned: Option<String>,
@@ -70,9 +119,10 @@ pub struct App {
     _runs: Task<()>,
     _cloud: Task<()>,
     _note: Task<()>,
+    _clock: Task<()>,
 }
 
-enum SignIn {
+pub(crate) enum SignIn {
     Out,
     /// Waiting for the user. Dropping the task gives up.
     Waiting {
@@ -109,8 +159,7 @@ impl App {
                     if this.folder.is_none() {
                         this.folder = list.iter().find_map(|run| run.folder.clone());
                     }
-                    this.list = list;
-                    cx.notify();
+                    this.listed(list, cx);
                 });
                 if shown.is_err() {
                     return;
@@ -130,6 +179,15 @@ impl App {
                 }
             }
         });
+        // Times go on while nothing else changes.
+        let clock = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                    return;
+                }
+            }
+        });
         let signed_in = match cloud.server {
             Some(_) => cloud.signed_in,
             None => runs.service().login().is_signed_in(),
@@ -137,11 +195,18 @@ impl App {
         let sign_in = if signed_in { SignIn::In } else { SignIn::Out };
         let home = service::default_home().unwrap_or_default();
         let repository = cx.new(|cx| Repository::new(home, window, cx));
-        Self {
+        let mut this = Self {
             runs,
             list: Vec::new(),
+            since: HashMap::new(),
             shown: None,
             page: None,
+            sidebar_hidden: false,
+            folded: HashSet::new(),
+            listed_more: HashMap::new(),
+            finder: None,
+            focus: cx.focus_handle(),
+            model: SharedString::default(),
             _answers: None,
             folder: None,
             place: Place::Here,
@@ -158,6 +223,58 @@ impl App {
             _runs: listing,
             _cloud: watching,
             _note: Task::ready(()),
+            _clock: clock,
+        };
+        this.read_model();
+        this
+    }
+
+    /// Read which model new runs use; the agent changes it when asked to.
+    fn read_model(&mut self) {
+        let defaults = self.runs.service().defaults().unwrap_or_default();
+        self.model = defaults.model().to_owned().into();
+    }
+
+    fn listed(&mut self, list: Vec<Listed>, cx: &mut Context<Self>) {
+        let first = self.list.is_empty();
+        let at_work = |run: &&Listed| matches!(run.status, Status::Running | Status::Asking);
+        self.since = list
+            .iter()
+            .filter(at_work)
+            .map(|run| {
+                let before = self.list.iter().find(|before| before.id == run.id);
+                // One in the cloud may have been at work before it was seen.
+                let seen = match before {
+                    Some(_) => true,
+                    None => !first && run.id.place == Place::Here,
+                };
+                let since = match self.since.get(&run.id) {
+                    Some(since) => *since,
+                    None => seen.then(Instant::now),
+                };
+                (run.id.clone(), since)
+            })
+            .collect();
+        self.list = list;
+        if let Some(run) = self.shown_run(cx) {
+            let place = SharedString::from(run.source.clone());
+            if let Some(shown) = &self.shown
+                && shown.read(cx).place != place
+            {
+                shown.update(cx, |shown, _| shown.place = place);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Draw again if a time that is shown has changed.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        let at_work = self
+            .shown_run(cx)
+            .is_some_and(|run| run.status == Status::Running);
+        let minute = crate::sidebar::now() / 1000 % 60 == 0;
+        if at_work || minute {
+            cx.notify();
         }
     }
 
@@ -185,9 +302,20 @@ impl App {
         self.list.iter().find(|run| run.id == *id)
     }
 
-    fn show(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
-        self.shown = run.map(|run| cx.new(|cx| Transcript::new(&self.runs, run, cx)));
+        self.finder = None;
+        self.shown = run.map(|run| {
+            let listed = self.list.iter().find(|listed| listed.id == run);
+            let place = listed.map(|listed| listed.source.clone());
+            let place = place.unwrap_or_default().into();
+            cx.new(|cx| Transcript::new(&self.runs, run, place, cx))
+        });
+        match &self.shown {
+            // What it is doing is also said beside the message box.
+            Some(shown) => cx.observe(shown, |_, _, cx| cx.notify()).detach(),
+            None => self.read_model(),
+        }
         self._answers = self.shown.as_ref().map(|shown| {
             cx.subscribe(shown, |this, shown, event: &Answered, cx| {
                 let runs = this.runs.clone();
@@ -234,7 +362,11 @@ impl App {
     }
 
     /// Show a failure, or carry on with what worked.
-    fn done<T>(&mut self, result: anyhow::Result<T>, cx: &mut Context<Self>) -> Option<T> {
+    pub(crate) fn done<T>(
+        &mut self,
+        result: anyhow::Result<T>,
+        cx: &mut Context<Self>,
+    ) -> Option<T> {
         cx.notify();
         match result {
             Ok(value) => {
@@ -374,11 +506,8 @@ impl App {
         cx.notify();
     }
 
-    fn switch_place(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.place = match self.place {
-            Place::Here => Place::Cloud,
-            Place::Cloud => Place::Here,
-        };
+    fn switch_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.place = place;
         if self.place == Place::Cloud {
             let folder = self.folder.clone();
             self.repository.update(cx, |repository, cx| {
@@ -390,8 +519,84 @@ impl App {
     }
 
     fn show_page(&mut self, title: &'static str, page: AnyView, cx: &mut Context<Self>) {
-        self.page = Some((title.into(), page));
+        self.page = Some((title, page));
+        self.finder = None;
         cx.notify();
+    }
+
+    pub(crate) fn show_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let service = self.runs.service().clone();
+        let folder = self.folder.clone();
+        let page = cx.new(|cx| PluginsPage::new(service, folder, window, cx));
+        self.show_page("Plugins", page.into(), cx);
+    }
+
+    pub(crate) fn show_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cloud = self.runs.cloud().clone();
+        let page = cx.new(|cx| CloudSettings::new(cloud, window, cx));
+        self.show_page("Cloud", page.into(), cx);
+    }
+
+    /// Write a new run for `folder`.
+    pub(crate) fn start_in(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.folder = Some(folder);
+        self.place = Place::Here;
+        self.show(None, window, cx);
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_hidden = !self.sidebar_hidden;
+        cx.notify();
+    }
+
+    /// Find a run by typing, or stop looking.
+    pub(crate) fn find_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finder.take().is_some() {
+            self.focus_again(window, cx);
+            return;
+        }
+        let runs = self.list.clone();
+        let finder = cx.new(|cx| Finder::new(runs, window, cx));
+        let chosen = cx.subscribe_in(
+            &finder,
+            window,
+            |this, _, Chosen(goal): &Chosen, window, cx| match goal {
+                Some(Goal::New) => this.show(None, window, cx),
+                Some(Goal::Run(run)) => this.show(Some(run.clone()), window, cx),
+                Some(Goal::Plugins) => this.show_plugins(window, cx),
+                Some(Goal::Cloud) => this.show_cloud(window, cx),
+                None => {
+                    this.finder = None;
+                    this.focus_again(window, cx);
+                }
+            },
+        );
+        self.finder = Some((finder, chosen));
+        cx.notify();
+    }
+
+    fn focus_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.page {
+            Some(_) => self.focus.focus(window, cx),
+            None => self
+                .composer
+                .update(cx, |composer, cx| composer.focus(window, cx)),
+        }
+        cx.notify();
+    }
+
+    /// Stop the run that is shown, if it is at work.
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let run = self.shown_run(cx).filter(|run| at_work(run));
+        if let Some(run) = run.map(|run| run.id.clone()) {
+            let runs = self.runs.clone();
+            self.start(async move { runs.cancel(&run).await }, cx);
+        }
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -453,7 +658,7 @@ impl App {
         cx.notify();
     }
 
-    fn sign_out(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
         let (login, cloud) = (
             self.runs.service().login().clone(),
             self.runs.cloud().clone(),
@@ -477,135 +682,56 @@ impl App {
         .detach();
     }
 
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shown = self.shown.as_ref().map(|shown| shown.read(cx).run.clone());
-        let items = self.list.iter().map(|run| {
-            let id = run.id.clone();
-            let status = run.status;
-            let in_cloud = run.id.place == Place::Cloud;
-            SidebarMenuItem::new(run.title.clone())
-                .id(SharedString::from(run.id.id.clone()))
-                .active(shown.as_ref() == Some(&run.id))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.show(Some(id.clone()), window, cx);
-                }))
-                .suffix(move |_, cx| {
-                    h_flex()
-                        .gap_1p5()
-                        .when(in_cloud, |this| this.child(settings::cloud_mark(cx)))
-                        .child(status_mark(status, cx))
-                })
-        });
-        Sidebar::new("runs")
-            .collapsible(SidebarCollapsible::None)
-            .w(px(260.))
-            .header(
-                SidebarHeader::new().child(
-                    Button::new("new-run")
-                        .w_full()
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("New run")
-                        .on_click(cx.listener(|this, _, window, cx| this.show(None, window, cx))),
-                ),
-            )
-            .child(SidebarGroup::new("Runs").child(SidebarMenu::new().children(items)))
-            .footer(
-                SidebarFooter::new().child(
-                    v_flex()
-                        .items_start()
-                        .gap_1()
-                        .children(settings::reach_line(&self.cloud, cx))
-                        .child(
-                            Button::new("plugins")
-                                .ghost()
-                                .small()
-                                .icon(gpui_kit::assets::IconName::Plug)
-                                .label("Plugins")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let service = this.runs.service().clone();
-                                    let folder = this.folder.clone();
-                                    let page =
-                                        cx.new(|cx| PluginsPage::new(service, folder, window, cx));
-                                    this.show_page("Plugins", page.into(), cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("cloud")
-                                .ghost()
-                                .small()
-                                .icon(settings::cloud_icon())
-                                .label("Cloud")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let cloud = this.runs.cloud().clone();
-                                    let page = cx.new(|cx| CloudSettings::new(cloud, window, cx));
-                                    this.show_page("Cloud", page.into(), cx);
-                                })),
-                        )
-                        .when(matches!(self.sign_in, SignIn::In), |this| {
-                            this.child(
-                                Button::new("sign-out")
-                                    .ghost()
-                                    .small()
-                                    .label("Sign out of ChatGPT")
-                                    .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
-                            )
-                        }),
-                ),
-            )
-    }
-
     fn render_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (title, description, actions) = match &self.sign_in {
-            SignIn::Waiting { prompt, .. } => {
-                let cancel = Button::new("cancel").label("Cancel").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.sign_in = SignIn::Out;
-                        cx.notify();
+        let muted = cx.theme().muted_foreground;
+        let open = |url: &str| {
+            let url = url.to_owned();
+            Button::new("open-page")
+                .primary()
+                .label("Open the page")
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        };
+        let cancel = Button::new("cancel")
+            .outline()
+            .label("Cancel")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.sign_in = SignIn::Out;
+                cx.notify();
+            }));
+        let actions = h_flex().gap_2().pt_2();
+        let mut code_shown = None;
+        let (title, description, actions): (_, SharedString, _) = match &self.sign_in {
+            SignIn::Waiting { prompt, .. } => match prompt {
+                Some(SignInPrompt::Page { url, opened }) => (
+                    "Finish signing in",
+                    match opened {
+                        true => "Continue in your browser, then come back here.".into(),
+                        false => "Open the sign-in page to continue.".into(),
                     },
-                ));
-                let actions = h_flex().gap_2().child(cancel);
-                let open = |url: &str, label: &'static str| {
-                    let url = url.to_owned();
-                    Button::new("open-page")
-                        .primary()
-                        .label(label)
-                        .on_click(move |_, _, cx| cx.open_url(&url))
-                };
-                match prompt {
-                    Some(SignInPrompt::Page { url, opened }) => (
-                        "Finish signing in".into(),
-                        if *opened {
-                            "Continue in your browser, then come back here.".into()
-                        } else {
-                            "Open the sign-in page to continue.".into()
-                        },
-                        actions.child(open(url, "Open the page")),
-                    ),
-                    Some(SignInPrompt::Code { url, code }) => (
-                        SharedString::from(format!("Enter {code}")),
-                        SharedString::from(format!("Type this code at {url}, on any device.")),
-                        actions.child(open(url, "Open the page")),
-                    ),
-                    None => ("Signing in".into(), "Contacting ChatGPT…".into(), actions),
+                    actions.child(open(url)).child(cancel),
+                ),
+                Some(SignInPrompt::Code { url, code }) => {
+                    code_shown = Some(SharedString::from(code.clone()));
+                    (
+                        "Enter this code",
+                        format!("Type it at {url}, on any device.").into(),
+                        actions.child(open(url)).child(cancel),
+                    )
                 }
-            }
+                None => (
+                    "Signing in",
+                    "Contacting ChatGPT…".into(),
+                    actions.child(cancel),
+                ),
+            },
             SignIn::Out | SignIn::In => (
-                "Sign in to start".into(),
+                "Sign in to start",
                 match self.cloud.server {
                     Some(_) => "Grateful uses your ChatGPT plan. The sign-in is kept on your server, for runs here and in the cloud.",
                     None => "Grateful uses your ChatGPT plan. The sign-in is kept on this computer.",
                 }
                 .into(),
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("use-code")
-                            .label("Use a code")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_sign_in(SignInMethod::DeviceCode, cx);
-                            })),
-                    )
+                actions
                     .child(
                         Button::new("sign-in")
                             .primary()
@@ -613,171 +739,409 @@ impl App {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_sign_in(SignInMethod::Browser, cx);
                             })),
+                    )
+                    .child(
+                        Button::new("use-code")
+                            .outline()
+                            .label("Use a code")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_sign_in(SignInMethod::DeviceCode, cx);
+                            })),
                     ),
             ),
         };
-        Empty::new()
-            .header(
-                EmptyHeader::new()
-                    .title(EmptyTitle::new().child(title))
-                    .description(EmptyDescription::new().child(description)),
-            )
-            .content(EmptyContent::new().child(actions))
-            .into_any_element()
-    }
-
-    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (doing, working) = match self.shown_run(cx) {
-            Some(run) if run.status == Status::Running => ("Working…", Some(run.id.clone())),
-            Some(run) if run.status == Status::Asking => {
-                ("Waiting for your answer", Some(run.id.clone()))
-            }
-            _ => ("", None),
-        };
-        let empty = self.composer.read(cx).value().trim().is_empty();
-        let new_in_cloud = self.shown.is_none() && self.place == Place::Cloud;
-        let folder = match &self.shown {
-            Some(_) => None,
-            None => Some(
-                self.folder
-                    .as_ref()
-                    .map_or("Choose a folder".into(), |folder| {
-                        SharedString::from(short(folder))
-                    }),
-            ),
-        };
-        let left = match folder {
-            _ if new_in_cloud => div().into_any_element(),
-            Some(folder) => Button::new("folder")
-                .ghost()
-                .small()
-                .icon(IconName::Folder)
-                .label(folder)
-                .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)))
-                .into_any_element(),
-            None => div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(doing)
-                .into_any_element(),
-        };
-        // Where a new run works, while there is a choice.
-        let place = (self.shown.is_none() && self.cloud.server.is_some()).then(|| {
-            let (icon, label) = match self.place {
-                Place::Here => (settings::here_icon(), "This Mac"),
-                Place::Cloud => (settings::cloud_icon(), "Cloud"),
-            };
-            Button::new("place")
-                .ghost()
-                .small()
-                .icon(icon)
-                .label(label)
-                .tooltip("Run on this Mac or in the cloud")
-                .on_click(cx.listener(|this, _, window, cx| this.switch_place(window, cx)))
+        let code = code_shown.map(|code| {
+            h_flex()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().input)
+                .child(
+                    theme::mono(cx)
+                        .text_size(px(22.))
+                        .line_height(px(30.))
+                        .child(code.clone()),
+                )
+                .child(
+                    Clipboard::new("copy-code")
+                        .accessibility_label("Copy the code")
+                        .value(code),
+                )
         });
-        let in_cloud = new_in_cloud
-            || self
-                .shown_run(cx)
-                .is_some_and(|run| run.id.place == Place::Cloud);
+        let waiting = matches!(self.sign_in, SignIn::Waiting { .. });
+        let alone = self.shown.is_none();
         v_flex()
             .w_full()
-            .max_w(px(780.))
-            .mx_auto()
             .px_6()
-            .pt_2()
-            .pb_4()
+            .items_center()
             .gap_2()
-            .children(self.render_notes(cx))
-            .when(new_in_cloud, |this| this.child(self.repository.clone()))
+            .when(alone, |this| {
+                this.pb(px(48.)).child(theme::mark(px(44.), cx).mb_4())
+            })
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_1()
-                    .p_2()
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .child(Textarea::new(&self.composer).appearance(false))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .gap_1()
-                                    .children(place)
-                                    .child(left),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .children(working.map(|run| {
-                                        Button::new("stop").small().label("Stop").on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                let runs = this.runs.clone();
-                                                let run = run.clone();
-                                                this.start(
-                                                    async move { runs.cancel(&run).await },
-                                                    cx,
-                                                );
-                                            }),
-                                        )
-                                    }))
-                                    .child(
-                                        Button::new("send")
-                                            .primary()
-                                            .small()
-                                            .icon(IconName::ArrowUp)
-                                            .tooltip("Send")
-                                            .disabled(empty || self.looking)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
+                h_flex()
+                    .gap_2()
+                    .text_size(if alone { px(20.) } else { px(15.) })
+                    .font_semibold()
+                    .when(waiting, |this| this.child(Spinner::new().small()))
+                    .child(title),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
+                    .max_w(px(400.))
+                    .text_center()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(description),
+            )
+            .children(code)
+            .child(actions)
+            .into_any_element()
+    }
+
+    /// The screen a new run starts from.
+    fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let in_cloud = self.place == Place::Cloud;
+        // The cloud has what was pushed, not what was left uncommitted.
+        let starts = match in_cloud {
+            true => &STARTS[..2],
+            false => &STARTS[..],
+        };
+        let starts = starts.iter().enumerate().map(|(at, (icon, name, task))| {
+            v_flex()
+                .id(("start", at))
+                .role(Role::Button)
+                .aria_label(*name)
+                .tab_index(0)
+                .flex_1()
+                .min_w_0()
+                .p(px(12.))
+                .gap_2()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.sidebar)
+                .text_sm()
+                .text_color(theme.sidebar_foreground)
+                .cursor_pointer()
+                .hover(|this| this.border_color(theme.input).text_color(theme.foreground))
+                .focus_visible(|this| this.border_color(theme.ring))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.composer.update(cx, |composer, cx| {
+                        composer.set_value(*task, window, cx);
+                        composer.focus(window, cx);
+                    });
+                    cx.notify();
+                }))
+                .child(theme::icon(*icon, cx).small())
+                .child(*name)
+        });
+        let first = self.composer.read(cx).value().is_empty();
+        v_flex()
+            .id("home")
+            .size_full()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .flex_grow_1()
+                    .flex_shrink_0()
+                    .w_full()
+                    .max_w(theme::COLUMN)
+                    .mx_auto()
+                    .px_6()
+                    .pt_4()
+                    .pb(px(56.))
+                    .justify_center()
+                    .items_center()
+                    .child(theme::mark(px(44.), cx))
+                    .child(
+                        div()
+                            .pt(px(18.))
+                            .pb(px(26.))
+                            .text_size(px(20.))
+                            .font_semibold()
+                            .child("What should get done?"),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_stretch()
+                            .gap(px(10.))
+                            .pb(px(10.))
+                            // Kept in place while typing, so nothing jumps.
+                            .when(!first, |this| this.invisible())
+                            .children(starts),
+                    )
+                    .child(self.render_composer(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Where a new run works, under the message box.
+    fn render_where(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        let connected = self.cloud.server.is_some();
+        let place = self.place;
+        let (icon, label) = match place {
+            Place::Here => (settings::here_icon(), "This Mac"),
+            Place::Cloud => (settings::cloud_icon(), "Cloud"),
+        };
+        let quiet = |button: Button, cx: &gpui_kit::App| {
+            button
+                .ghost()
+                .small()
+                .text_color(cx.theme().muted_foreground)
+                .dropdown_caret(true)
+        };
+        let places = quiet(
+            Button::new("place")
+                .icon(icon)
+                .label(label)
+                .tooltip("Where the run works"),
+            cx,
+        )
+        .dropdown_menu({
+            let app = app.clone();
+            move |menu, _, _| {
+                let to = |place: Place| {
+                    let app = app.clone();
+                    move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                        app.update(cx, |this, cx| match place {
+                            Place::Cloud if !connected => this.show_cloud(window, cx),
+                            _ => this.switch_place(place, window, cx),
+                        })
+                        .ok();
+                    }
+                };
+                let cloud = match connected {
+                    true => "Cloud",
+                    false => "Set up the cloud…",
+                };
+                menu.item(
+                    PopupMenuItem::new("This Mac")
+                        .checked(place == Place::Here)
+                        .on_click(to(Place::Here)),
+                )
+                .item(
+                    PopupMenuItem::new(cloud)
+                        .checked(place == Place::Cloud)
+                        .on_click(to(Place::Cloud)),
+                )
+            }
+        });
+        let folder = (place == Place::Here).then(|| {
+            let label: SharedString = match &self.folder {
+                Some(folder) => folder_name(folder).into(),
+                None => "Choose a folder".into(),
+            };
+            let full = self.folder.as_deref().map(short);
+            let mut folders: Vec<PathBuf> = Vec::new();
+            for folder in self.list.iter().filter_map(|run| run.folder.as_ref()) {
+                if folders.len() < 8 && !folders.contains(folder) {
+                    folders.push(folder.clone());
+                }
+            }
+            let chosen = self.folder.clone();
+            quiet(
+                Button::new("folder")
+                    .icon(IconName::Folder)
+                    .label(label)
+                    .tooltip(full.unwrap_or_else(|| "The folder it works in".into())),
+                cx,
+            )
+            .dropdown_menu(move |menu, _, _| {
+                let other = app.clone();
+                let menu = folders.iter().fold(menu, |menu, folder| {
+                    let (app, to) = (app.clone(), folder.clone());
+                    menu.item(
+                        PopupMenuItem::new(short(folder))
+                            .checked(chosen.as_ref() == Some(folder))
+                            .on_click(move |_, _, cx| {
+                                let to = to.clone();
+                                app.update(cx, |this, cx| {
+                                    this.folder = Some(to);
+                                    cx.notify();
+                                })
+                                .ok();
+                            }),
+                    )
+                });
+                menu.when(!folders.is_empty(), |menu| menu.separator())
+                    .item(
+                        PopupMenuItem::new("Choose a folder…").on_click(move |_, window, cx| {
+                            other
+                                .update(cx, |this, cx| this.choose_folder(window, cx))
+                                .ok();
+                        }),
+                    )
+            })
+        });
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_start()
+            .gap_1()
+            .child(places)
+            .children(folder)
+            .when(place == Place::Cloud, |this| {
+                this.child(div().flex_1().min_w_0().child(self.repository.clone()))
+            })
+    }
+
+    fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let run = self.shown_run(cx);
+        let home = self.shown.is_none();
+        let working = run.is_some_and(at_work);
+        let in_cloud = match run {
+            Some(run) => run.id.place == Place::Cloud,
+            None => home && self.place == Place::Cloud,
+        };
+        let model: SharedString = match run {
+            Some(run) => run.model.clone().into(),
+            None if in_cloud => DEFAULT_MODEL.into(),
+            None if home => self.model.clone(),
+            None => "".into(),
+        };
+        let empty = self.composer.read(cx).value().trim().is_empty();
+        let doing = run
+            .filter(|_| working)
+            .map(|run| self.render_doing(run, cx));
+        let about_model = match home {
+            true => "The model new runs use. Ask the agent to change it.",
+            false => "The model this run uses",
+        };
+        v_flex()
+            .w_full()
+            .gap_2()
+            .children(self.render_notes(cx))
+            .child(
+                v_flex()
+                    .id("composer")
+                    .w_full()
+                    .px(px(6.))
+                    .pt(px(6.))
+                    .pb(px(8.))
+                    .gap_1()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.input)
+                    .bg(match theme.is_dark() {
+                        true => theme.sidebar,
+                        false => theme.background,
+                    })
+                    .in_focus(|this| this.border_color(theme.ring))
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.composer
+                            .update(cx, |composer, cx| composer.focus(window, cx));
+                    }))
+                    .child(
+                        div().w_full().when(home, |this| this.min_h(px(64.))).child(
+                            Textarea::new(&self.composer)
+                                .appearance(false)
+                                .aria_label("Your message"),
+                        ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .pl_2()
+                            .pr(px(2.))
+                            .gap_3()
+                            .child(div().flex_1().min_w_0().overflow_hidden().children(doing))
+                            .child(
+                                theme::note(cx)
+                                    .id("model")
+                                    .flex_none()
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(about_model).build(window, cx)
+                                    })
+                                    .child(model),
+                            )
+                            .when(working, |this| {
+                                this.child(
+                                    Button::new("stop")
+                                        .outline()
+                                        .small()
+                                        .label("Stop")
+                                        .tooltip_with_action("Stop the run", &Stop, None)
+                                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                                )
+                            })
+                            .child(
+                                Button::new("send")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ArrowUp)
+                                    .accessibility_label("Send")
+                                    .tooltip("Send (Return)")
+                                    .disabled(empty || self.looking)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when(home, |this| this.child(self.render_where(cx)))
+            .child(
+                theme::note(cx)
+                    .when(home, |this| this.pl_2())
+                    .line_height(px(17.))
                     .child(if in_cloud { IN_CLOUD } else { ALLOWS }),
             )
     }
 
+    /// What a run at work is doing, and for how long it has been.
+    fn render_doing(&self, run: &Listed, cx: &gpui_kit::App) -> AnyElement {
+        if run.status == Status::Asking {
+            return h_flex()
+                .gap_2()
+                .text_size(theme::SMALL)
+                .child(theme::dot(cx.theme().warning))
+                .child("Waiting for your answer")
+                .into_any_element();
+        }
+        let doing = self.shown.as_ref().map(|shown| shown.read(cx).doing());
+        let since = self.since.get(&run.id).copied().flatten();
+        h_flex()
+            .w_full()
+            .gap_2()
+            .text_size(theme::SMALL)
+            .text_color(cx.theme().muted_foreground)
+            .child(Spinner::new().xsmall())
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(ShimmerText::new(doing.unwrap_or_default()).id("doing")),
+            )
+            .children(since.map(|since| div().flex_none().child(lasted(since.elapsed()))))
+            .into_any_element()
+    }
+
     /// Quiet lines above the message box: a server that does not answer, a
     /// message whose reply was lost, and why a run stopped unexpectedly.
-    fn render_notes(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_notes(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let theme = cx.theme();
-        let line = |icon: Icon, color: Hsla, text: SharedString| {
-            h_flex()
-                .w_full()
-                .gap_2()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(icon.xsmall().text_color(color))
-                .child(div().flex_1().min_w_0().child(text))
-                .into_any_element()
-        };
+        let muted = theme.muted_foreground;
         let run = self.shown_run(cx);
         let in_cloud = run.is_some_and(|run| run.id.place == Place::Cloud);
         let mut notes = Vec::new();
         if in_cloud && matches!(self.cloud.reach, Reach::Away(_)) {
-            notes.push(line(
-                Icon::new(settings::cloud_off_icon()),
-                theme.muted_foreground,
-                "The server is not answering. What is shown may be behind; it catches up by itself."
-                    .into(),
-            ));
+            let behind = "The server is not answering. What is shown may be behind; it catches up \
+                          by itself.";
+            notes.push(theme::notice(settings::cloud_off_icon(), muted, behind, cx));
         }
         if let Some(note) = &self.note {
-            notes.push(line(
+            notes.push(theme::notice(
                 Icon::new(IconName::Info),
-                theme.muted_foreground,
+                muted,
                 note.clone(),
+                cx,
             ));
         }
         if let Some(run) = run.filter(|run| run.status == Status::Interrupted) {
@@ -787,109 +1151,184 @@ impl App {
                 }
                 None => "This run stopped unexpectedly. Send a message to carry on.".into(),
             };
-            notes.push(line(
+            notes.push(theme::notice(
                 Icon::new(IconName::CircleAlert),
                 theme.warning,
-                why.into(),
+                why,
+                cx,
             ));
         }
         notes
     }
-}
 
-impl Render for App {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = match self.shown_run(cx) {
-            _ if let Some((title, _)) = &self.page => h_flex().text_sm().child(title.clone()),
-            Some(run) => h_flex()
+    fn render_error(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let error = self.error.clone()?;
+        let close = cx.listener(|this, _, _, cx| {
+            this.error = None;
+            cx.notify();
+        });
+        Some(
+            div()
+                .w_full()
+                .max_w(theme::COLUMN)
+                .mx_auto()
+                .px_6()
+                .pb_2()
+                .child(theme::problem("error", error, close, cx)),
+        )
+    }
+
+    /// The row at the top of the window: which run this is, and where.
+    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let run = self.shown_run(cx).filter(|_| self.page.is_none());
+        let title = run.map(|run| {
+            let place = SharedString::from(run.source.clone());
+            let mark = match run.id.place {
+                Place::Here => Icon::new(IconName::Folder),
+                Place::Cloud => settings::cloud_icon(),
+            };
+            h_flex()
+                .flex_1()
                 .min_w_0()
-                .gap_2()
+                .gap_3()
                 .text_sm()
-                .child(div().truncate().child(run.title.clone()))
                 .child(
                     div()
-                        .flex_none()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(run.source.clone()),
-                ),
-            None => h_flex().text_sm().child("New run"),
-        };
-        let signed_in = matches!(self.sign_in, SignIn::In);
-        let main = match (&self.page, &self.shown) {
-            (Some((_, page)), _) => page.clone().into_any_element(),
-            (None, Some(shown)) => shown.clone().into_any_element(),
-            (None, None) if signed_in => Empty::new()
-                .header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child("What should get done?"))
-                        .description(EmptyDescription::new().child(match self.place {
-                            Place::Here => "Choose a folder and describe the task.",
-                            Place::Cloud => {
-                                "Give a public repository and branch, and describe the task."
-                            }
-                        })),
+                        .min_w_0()
+                        .truncate()
+                        .font_medium()
+                        .child(run.title.clone()),
                 )
-                .into_any_element(),
-            (None, None) => self.render_sign_in(cx),
-        };
-        let composing = signed_in && self.page.is_none();
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(TitleBar::new().child(title))
+                .child(
+                    h_flex()
+                        .id("place")
+                        .flex_shrink_0()
+                        .max_w(relative(0.5))
+                        .gap_1()
+                        .text_size(theme::SMALL)
+                        .text_color(theme.muted_foreground)
+                        .tooltip({
+                            let place = place.clone();
+                            move |window, cx| Tooltip::new(place.clone()).build(window, cx)
+                        })
+                        .child(theme::icon(mark, cx))
+                        .child(div().min_w_0().truncate().child(place)),
+                )
+        });
+        TitleBar::new()
+            .h(theme::BAR)
+            .bg(theme.background)
+            .border_color(match title {
+                Some(_) => theme.border,
+                None => transparent_black(),
+            })
+            // Clear of the window's own buttons, which are over this now.
+            .pl(if self.sidebar_hidden {
+                px(84.)
+            } else {
+                px(22.)
+            })
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .items_start()
-                    .child(self.render_sidebar(cx))
-                    .child(
-                        v_flex()
-                            .h_full()
-                            .flex_1()
-                            .min_w_0()
-                            .child(v_flex().flex_1().min_h_0().justify_center().child(main))
-                            .children(self.error.clone().map(|error| {
-                                div().px_6().child(Alert::error("error", error).on_close(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.error = None;
-                                        cx.notify();
-                                    }),
-                                ))
-                            }))
-                            .when(composing, |this| this.child(self.render_composer(cx)))
-                            .when(
-                                !signed_in && self.shown.is_some() && self.page.is_none(),
-                                |this| this.child(div().h(px(180.)).child(self.render_sign_in(cx))),
-                            ),
-                    ),
+                    .w_full()
+                    .min_w_0()
+                    .gap_2()
+                    .pr_4()
+                    .when(self.sidebar_hidden, |this| {
+                        this.child(self.render_toggle(cx)).child(
+                            Button::new("new-run-here")
+                                .ghost()
+                                .small()
+                                .icon(theme::icon(Extra::SquarePen, cx).small())
+                                .accessibility_label("New run")
+                                .tooltip_with_action("New run", &NewRun, None)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.show(None, window, cx)),
+                                ),
+                        )
+                    })
+                    .children(title),
             )
     }
 }
 
-/// How a run in the list says how it is.
-fn status_mark(status: Status, cx: &gpui_kit::App) -> AnyElement {
-    match status {
-        Status::Running => Spinner::new().xsmall().into_any_element(),
-        Status::Asking => Icon::new(IconName::Bell)
-            .xsmall()
-            .text_color(cx.theme().warning)
-            .into_any_element(),
-        Status::Failed => Icon::new(IconName::CircleX)
-            .xsmall()
-            .text_color(cx.theme().danger)
-            .into_any_element(),
-        Status::Interrupted | Status::Limit => Icon::new(IconName::CircleAlert)
-            .xsmall()
-            .text_color(cx.theme().warning)
-            .into_any_element(),
-        Status::Done | Status::Stopped => div().into_any_element(),
+impl Render for App {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let signed_in = matches!(self.sign_in, SignIn::In);
+        let main = match (&self.page, &self.shown) {
+            (Some((_, page)), _) => page.clone().into_any_element(),
+            (None, Some(shown)) => shown.clone().into_any_element(),
+            (None, None) if signed_in => self.render_home(cx),
+            (None, None) => self.render_sign_in(cx),
+        };
+        // Under a run: the message box, or the way to sign in again.
+        let below = (self.page.is_none() && self.shown.is_some()).then(|| match signed_in {
+            true => div()
+                .w_full()
+                .max_w(theme::COLUMN)
+                .mx_auto()
+                .px_6()
+                .pt_2()
+                .pb_4()
+                .child(self.render_composer(cx)),
+            false => div()
+                .w_full()
+                .py_6()
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(self.render_sign_in(cx)),
+        });
+        h_flex()
+            .size_full()
+            .relative()
+            .items_stretch()
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &NewRun, window, cx| this.show(None, window, cx)))
+            .on_action(cx.listener(|this, _: &FindRun, window, cx| this.find_run(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_sidebar(window, cx))
+            .child(
+                v_flex()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.render_bar(cx))
+                    .child(v_flex().flex_1().min_h_0().justify_center().child(main))
+                    .children(self.render_error(cx))
+                    .children(below),
+            )
+            .children(self.finder.as_ref().map(|(finder, _)| finder.clone()))
+    }
+}
+
+fn at_work(run: &Listed) -> bool {
+    matches!(run.status, Status::Running | Status::Asking)
+}
+
+/// How long something took, to the second.
+fn lasted(time: Duration) -> String {
+    let seconds = time.as_secs();
+    match seconds / 60 {
+        0 => format!("{seconds}s"),
+        minutes @ 1..60 => format!("{minutes}m {:02}s", seconds % 60),
+        minutes => format!("{}h {:02}m", minutes / 60, minutes % 60),
+    }
+}
+
+/// A folder's own name.
+pub(crate) fn folder_name(folder: &Path) -> String {
+    match folder.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => short(folder),
     }
 }
 
 /// `path` with the home folder as `~`.
-pub(crate) fn short(path: &std::path::Path) -> String {
+pub(crate) fn short(path: &Path) -> String {
     std::env::home_dir()
         .and_then(|home| Some(format!("~/{}", path.strip_prefix(home).ok()?.display())))
         .unwrap_or_else(|| path.display().to_string())
@@ -900,5 +1339,21 @@ pub(crate) struct Abort(pub(crate) tokio::task::AbortHandle);
 impl Drop for Abort {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::lasted;
+
+    #[test]
+    fn how_long_it_took_is_short() {
+        let said = |seconds| lasted(Duration::from_secs(seconds));
+        assert_eq!(
+            [said(7), said(65), said(3600), said(5000)],
+            ["7s", "1m 05s", "1h 00m", "1h 23m"]
+        );
     }
 }

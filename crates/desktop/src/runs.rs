@@ -38,6 +38,7 @@ pub struct Listed {
     pub source: String,
     /// The folder of a run here.
     pub folder: Option<PathBuf>,
+    pub model: String,
     pub status: Status,
     /// Why it stopped unexpectedly, if it is interrupted and that is known.
     pub problem: Option<String>,
@@ -224,6 +225,7 @@ fn listed_here(run: &service::Run) -> Listed {
         title: run.title.clone(),
         source: crate::app::short(&PathBuf::from(&run.workspace)),
         folder: Some(PathBuf::from(&run.workspace)),
+        model: run.model.clone(),
         status: run.status,
         problem: None,
         updated_at: run.updated_at,
@@ -238,6 +240,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         title: run.title.clone(),
         source: format!("{repo} · {}", run.branch),
         folder: None,
+        model: run.model.clone(),
         status: match run.status {
             api::Status::Running => Status::Running,
             api::Status::Asking => Status::Asking,

@@ -9,6 +9,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::*;
 
 use crate::git::{self, Origin};
+use crate::theme;
 
 pub struct Repository {
     home: PathBuf,
@@ -103,30 +104,27 @@ impl Render for Repository {
         });
         v_flex()
             .w_full()
-            .gap_1()
+            .gap_2()
             .child(
                 h_flex()
                     .w_full()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.repo).small()))
                     .child(
-                        Icon::new(gpui_kit::assets::IconName::GitBranch)
-                            .small()
-                            .text_color(theme.muted_foreground),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.repo).small().aria_label("Repository")),
                     )
-                    .child(div().w(px(160.)).child(Input::new(&self.branch).small())),
+                    .child(theme::icon(gpui_kit::assets::IconName::GitBranch, cx))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .child(Input::new(&self.branch).small().aria_label("Branch")),
+                    ),
             )
             .children(unseen.map(|unseen| {
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(
-                        Icon::new(IconName::TriangleAlert)
-                            .xsmall()
-                            .text_color(theme.warning),
-                    )
-                    .child(unseen)
+                let sign = Icon::new(IconName::TriangleAlert);
+                theme::notice(sign, theme.warning, unseen, cx)
             }))
     }
 }

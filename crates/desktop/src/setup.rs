@@ -2,9 +2,10 @@
 //! exactly what would be saved, and a hidden field for each value it needs.
 //! What is typed there goes to the service with the answer, never to the run.
 
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::assets::IconName as Extra;
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::connectors::{self, Connector};
@@ -13,7 +14,9 @@ use runner_core::setup::{CHANGE, Change};
 use runner_core::tools::visible;
 
 use crate::plugins::logo_tile;
-use crate::transcript::{Answered, Transcript};
+use crate::question::{self, Question};
+use crate::theme;
+use crate::transcript::Transcript;
 
 /// What the user is told before a message that looks like it holds a key
 /// goes to the model.
@@ -33,6 +36,7 @@ pub fn is_change(tool: &str) -> bool {
 }
 
 /// The hidden fields of a question, one for each name it asks for.
+#[derive(Clone)]
 pub struct Fields(Vec<(String, Entity<InputState>)>);
 
 impl Fields {
@@ -52,7 +56,7 @@ impl Fields {
         )
     }
 
-    fn values(&self, cx: &App) -> Vec<(String, String)> {
+    pub fn values(&self, cx: &App) -> Vec<(String, String)> {
         self.0
             .iter()
             .map(|(name, input)| (name.clone(), input.read(cx).value().to_string()))
@@ -69,120 +73,61 @@ fn connects(call: &Call) -> Option<&'static Connector> {
 }
 
 /// The question, with its answers.
-pub fn question(
-    call: &Call,
-    reason: SharedString,
-    scope: SharedString,
-    fields: Option<&Fields>,
-    cx: &Context<Transcript>,
-) -> AnyElement {
-    let theme = cx.theme();
-    let call_id = &call.id;
+pub fn question(call: &Call, question: &Question, cx: &Context<Transcript>) -> AnyElement {
     let connector = connects(call);
-    let answer = |name: &str, label: &'static str, answer: Answer| {
-        let call_id = call_id.to_owned();
-        let fields = fields.map(|fields| fields.0.clone());
-        Button::new(SharedString::from(format!("{name}-{call_id}")))
-            .small()
-            .label(label)
-            .on_click(cx.listener(move |_, _, _, cx| {
-                let values = match (&fields, answer) {
-                    (Some(fields), Answer::Once) => Fields(fields.clone()).values(cx),
-                    _ => Vec::new(),
-                };
-                let call_id = call_id.clone();
-                cx.emit(Answered {
-                    call_id,
-                    answer,
-                    values,
-                });
-            }))
+    let fields = question.fields.as_ref();
+    // What is asked, and then what that means.
+    let reason = &*question.reason;
+    let (asks, means) = match reason.split_once("? ") {
+        Some((asks, means)) => (format!("{asks}?"), means.to_owned()),
+        None => (reason.to_owned(), String::new()),
+    };
+    let sign = match connector {
+        Some(connector) => logo_tile(connector, cx),
+        None => question::sign(IconName::Settings, cx),
     };
     let secrets = fields.map(|fields| {
         v_flex()
+            .w_full()
             .gap_2()
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Kept on this computer for you alone. The agent never sees these."),
-            )
             .children(fields.0.iter().map(|(name, input)| {
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(180.))
-                            .truncate()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .child(visible(name)),
-                    )
-                    .child(div().flex_1().child(Input::new(input).small()))
+                v_flex()
+                    .w_full()
+                    .gap_1()
+                    .child(theme::mono(cx).child(visible(name)))
+                    .child(Input::new(input))
             }))
+            .child(theme::notice(
+                Icon::new(Extra::Lock),
+                cx.theme().muted_foreground,
+                "Kept on this computer for you alone. The agent never sees these.",
+                cx,
+            ))
     });
-    v_flex()
-        .w_full()
-        .gap_3()
-        .px_3()
-        .py_3()
-        .border_t_1()
-        .border_color(theme.border)
-        .child(
-            h_flex()
-                .gap_2()
-                .items_start()
-                .child(match connector {
-                    Some(connector) => logo_tile(connector, cx),
-                    None => Icon::new(IconName::Settings)
-                        .small()
-                        .text_color(theme.warning)
-                        .into_any_element(),
-                })
-                .child(div().flex_1().min_w_0().text_sm().child(reason)),
-        )
+    let answer = |name, label, with| question::answer(call, name, label, with, fields, cx);
+    let (yes, no) = match connector {
+        Some(_) => ("Connect", "Not now"),
+        None => ("Allow", "Don’t allow"),
+    };
+    question::card(sign, asks, cx)
+        .when(!means.is_empty(), |this| {
+            this.child(div().text_sm().child(means))
+        })
         .map(|this| match connector {
             // One of ours, so its address says all there is to save.
-            Some(connector) => this.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Address: {}", connector.url)),
-            ),
+            Some(connector) => {
+                this.child(theme::note(cx).child(format!("Address: {}", connector.url)))
+            }
             None => this
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Saved exactly as shown:"),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("scope-{call_id}")))
-                        .w_full()
-                        .max_h(px(240.))
-                        .overflow_y_scroll()
-                        .p_2()
-                        .rounded(theme.radius)
-                        .bg(theme.muted)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .child(scope),
-                ),
+                .child(theme::note(cx).child("Saved exactly as shown:"))
+                .child(question::exactly(call, question.scope.clone(), cx)),
         })
         .children(secrets)
         .child(
             h_flex()
                 .gap_2()
-                .child(match connector {
-                    Some(_) => answer("allow", "Connect", Answer::Once).primary(),
-                    None => answer("allow", "Allow", Answer::Once).primary(),
-                })
-                .child(match connector {
-                    Some(_) => answer("refuse", "Not now", Answer::No),
-                    None => answer("refuse", "Don’t allow", Answer::No),
-                }),
+                .child(answer("allow", yes, Answer::Once).primary())
+                .child(answer("refuse", no, Answer::No).outline()),
         )
         .into_any_element()
 }

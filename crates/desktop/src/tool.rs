@@ -1,0 +1,576 @@
+//! One call of a tool: a quiet line that says what it did, and opens to show
+//! the rest of it. The agent wrote the calls, so nothing in one may hide or
+//! reorder.
+
+use gpui_kit::assets::IconName as Extra;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::diff::{Diff, DiffHunkSeparator, DiffState};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use runner_core::event::{Answer, Answerer, Call, ToolStatus};
+use runner_core::tools::visible;
+
+use crate::patch::{self, FilePatch, What};
+use crate::question::Question;
+use crate::theme;
+use crate::transcript::Transcript;
+
+/// How much of a long output is shown at first.
+const LINES: usize = 12;
+/// How many letters always fit in the line of a call.
+const SHORT: usize = 40;
+
+pub struct Tool {
+    pub call: Call,
+    pub question: Option<Box<Question>>,
+    /// Who allowed it or not, and why.
+    pub answer: Option<(Answerer, Answer, Option<SharedString>)>,
+    pub result: Option<(ToolStatus, SharedString)>,
+    line: Line,
+    /// What its patch changes, if it is one that can be shown as a diff.
+    files: Option<Vec<FilePatch>>,
+    /// The files' lines, once they have been shown.
+    diffs: Vec<Option<Entity<DiffState>>>,
+}
+
+/// What kind of thing a call does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Run,
+    Read,
+    Edit,
+    Find,
+    Look,
+    Set,
+    Use,
+}
+
+/// A call in one line, with more to show when it is opened.
+struct Line {
+    kind: Kind,
+    subject: SharedString,
+    detail: Option<SharedString>,
+}
+
+impl Kind {
+    const ALL: [Self; 7] = [
+        Self::Run,
+        Self::Read,
+        Self::Edit,
+        Self::Find,
+        Self::Look,
+        Self::Set,
+        Self::Use,
+    ];
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Run => Icon::new(Extra::SquareTerminal),
+            Self::Read => Icon::new(IconName::FileText),
+            Self::Edit => Icon::new(Extra::Pencil),
+            Self::Find => Icon::new(IconName::Search),
+            Self::Look | Self::Set => Icon::new(IconName::Settings2),
+            Self::Use => Icon::new(Extra::Plug),
+        }
+    }
+
+    /// What it is doing, and what it did.
+    fn verbs(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Run => ("Running", "Ran"),
+            Self::Read => ("Reading", "Read"),
+            Self::Edit => ("Editing", "Edited"),
+            Self::Find => ("Looking for tools", "Looked for tools"),
+            Self::Look => ("Looking at the setup", "Looked at the setup"),
+            Self::Set => ("Changing the setup", "Changed the setup"),
+            Self::Use => ("Using", "Used"),
+        }
+    }
+
+    /// What `count` calls of it did.
+    fn summary(self, count: usize) -> String {
+        let some = |verb: &str, one: &str| match count {
+            1 => format!("{verb} 1 {one}"),
+            _ => format!("{verb} {count} {one}s"),
+        };
+        match self {
+            Self::Run => some("ran", "command"),
+            Self::Read => some("read", "file"),
+            Self::Edit => some("made", "edit"),
+            Self::Find => "looked for tools".into(),
+            Self::Look => "looked at the setup".into(),
+            Self::Set => "changed the setup".into(),
+            Self::Use => some("made", "tool call"),
+        }
+    }
+}
+
+/// What several calls did, in a few words, and how many of them failed.
+pub fn summary<'a>(tools: impl Iterator<Item = &'a Tool>) -> (String, usize) {
+    let (mut counts, mut failed) = ([0; Kind::ALL.len()], 0);
+    for tool in tools {
+        counts[tool.line.kind as usize] += 1;
+        failed += usize::from(matches!(tool.result, Some((ToolStatus::Error, _))));
+    }
+    let did: Vec<String> = Kind::ALL
+        .into_iter()
+        .filter(|kind| counts[*kind as usize] > 0)
+        .map(|kind| kind.summary(counts[kind as usize]))
+        .collect();
+    let mut did = did.join(", ");
+    if let Some(first) = did.get_mut(0..1) {
+        first.make_ascii_uppercase();
+    }
+    (did, failed)
+}
+
+impl Tool {
+    pub fn new(call: Call) -> Self {
+        let line = describe(&call);
+        let files = (call.name == "apply_patch")
+            .then(|| patch::files(&argument(&call, "patch")))
+            .flatten();
+        Self {
+            call,
+            question: None,
+            answer: None,
+            result: None,
+            line,
+            files,
+            diffs: Vec::new(),
+        }
+    }
+
+    /// Whether it is over and needs nobody to look at it.
+    pub fn is_quiet(&self) -> bool {
+        let refused = matches!(self.answer, Some((_, Answer::No, _)));
+        self.result.is_some() && self.question.is_none() && !refused
+    }
+
+    /// What it is doing now, in one line.
+    pub fn doing(&self) -> SharedString {
+        let Line { kind, subject, .. } = &self.line;
+        format!("{} {subject}", kind.verbs().0).into()
+    }
+
+    /// Have the diffs ready to draw.
+    pub fn prepare(&mut self, cx: &mut App) {
+        if let Some(files) = &self.files
+            && self.diffs.is_empty()
+        {
+            let diff = |file: &FilePatch| {
+                let diff = file.diff.clone()?;
+                Some(cx.new(|cx| DiffState::new([diff], cx).with_context_lines(None)))
+            };
+            self.diffs = files.iter().map(diff).collect();
+        }
+    }
+
+    pub fn render(&self, open: bool, whole: bool, cx: &Context<Transcript>) -> AnyElement {
+        let theme = cx.theme();
+        let Line {
+            kind,
+            subject,
+            detail,
+        } = &self.line;
+        let muted = theme.muted_foreground;
+        let status = self.result.as_ref().map(|(status, _)| *status);
+        let refused = matches!(self.answer, Some((_, Answer::No, _)));
+        let (verb, state) = match status {
+            None => (kind.verbs().0, Spinner::new().xsmall().into_any_element()),
+            Some(status) => {
+                let (icon, color, verb) = match status {
+                    _ if refused => (Icon::new(Extra::Ban), theme.warning, "Did not run"),
+                    ToolStatus::Ok => (kind.icon(), muted, kind.verbs().1),
+                    ToolStatus::Error => {
+                        (Icon::new(IconName::CircleX), theme.danger, kind.verbs().1)
+                    }
+                    ToolStatus::Interrupted => (
+                        Icon::new(IconName::CircleAlert),
+                        theme.warning,
+                        kind.verbs().1,
+                    ),
+                };
+                (verb, icon.xsmall().text_color(color).into_any_element())
+            }
+        };
+        let id = self.call.id.clone();
+        let row = h_flex()
+            .id(SharedString::from(format!("tool-{id}")))
+            .group("tool")
+            .role(Role::Button)
+            .aria_label(format!("{verb} {subject}"))
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(26.))
+            .mx(px(-7.))
+            .px(px(6.))
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .text_sm()
+            .text_color(muted)
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.list_hover))
+            .focus_visible(|row| row.border_color(theme.ring))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .w(px(14.))
+                    .justify_center()
+                    .child(state),
+            )
+            .child(div().flex_none().child(verb))
+            .child(
+                theme::mono(cx)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.sidebar_foreground)
+                    .child(subject.clone()),
+            )
+            .children(self.files.as_deref().map(|files| {
+                let sum = |of: fn(&FilePatch) -> usize| files.iter().map(of).sum();
+                counts(sum(|file| file.added), sum(|file| file.removed), cx)
+            }))
+            .when(status == Some(ToolStatus::Error) && !refused, |this| {
+                this.child(theme::note(cx).flex_none().child("failed"))
+            })
+            .when(status == Some(ToolStatus::Interrupted), |this| {
+                this.child(theme::note(cx).flex_none().child("interrupted"))
+            })
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex_none()
+                    .when(!open, |this| {
+                        this.invisible().group_hover("tool", |this| this.visible())
+                    })
+                    .child(theme::icon(chevron(open), cx)),
+            );
+        v_flex()
+            .child(row)
+            .children(self.answer.as_ref().map(|answer| said(answer, open, cx)))
+            .when(open, |this| {
+                this.child(
+                    v_flex()
+                        .pl(px(21.))
+                        .pt_1()
+                        .pb_2()
+                        .gap_2()
+                        .children(self.changes(cx))
+                        .when(self.files.is_none(), |this| {
+                            this.children(detail.clone().map(|detail| {
+                                let id = format!("detail-{}", self.call.id);
+                                text_box(id, detail, cx)
+                            }))
+                        })
+                        // That it changed the files is said by showing how.
+                        .when(
+                            !(self.files.is_some() && status == Some(ToolStatus::Ok)),
+                            |this| {
+                                this.children(self.result.as_ref().map(|(_, output)| {
+                                    let from_end = *kind != Kind::Read;
+                                    output_box(&self.call.id, output, from_end, whole, cx)
+                                }))
+                            },
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// What its patch changes, every line of it.
+    pub fn changes(&self, cx: &App) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let files = self.files.as_ref()?.iter().zip(&self.diffs);
+        let diffs = files.map(|(file, diff)| {
+            let what: Option<SharedString> = match &file.what {
+                What::Added => Some("New file".into()),
+                What::Deleted => Some("Deleted".into()),
+                What::Moved(to) => Some(format!("Moved to {to}").into()),
+                What::Changed => None,
+            };
+            let unseen = diff.as_ref();
+            let unseen = unseen.and_then(|_| theme::unseen(file.rows, 19, cx));
+            let file = v_flex()
+                .w_full()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_h(px(28.))
+                        .px(px(10.))
+                        .py_1()
+                        .gap_2()
+                        .bg(theme.sidebar)
+                        .child(theme::mono(cx).min_w_0().child(file.path.clone()))
+                        .children(what.map(|what| theme::note(cx).min_w_0().child(what)))
+                        .child(div().flex_1())
+                        .child(counts(file.added, file.removed, cx)),
+                )
+                .children(diff.as_ref().map(|diff| {
+                    // As tall as its lines, until that gets in the way.
+                    let height = px(file.rows as f32 * 19.2 + file.places as f32 * 4. + 2.);
+                    div()
+                        .w_full()
+                        .h(height.min(px(380.)))
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            Diff::new(diff)
+                                .border_0()
+                                .rounded_none()
+                                .line_number(false)
+                                .header_visible(false)
+                                .hunk_separator(DiffHunkSeparator::Simple)
+                                .soft_wrap(true),
+                        )
+                }));
+            v_flex().w_full().gap_1().child(file).children(unseen)
+        });
+        Some(v_flex().w_full().gap_2().children(diffs).into_any_element())
+    }
+
+    /// All it would do, as the agent wrote it, when there is no diff of it.
+    pub fn detail(&self) -> Option<SharedString> {
+        self.line.detail.clone()
+    }
+}
+
+fn chevron(open: bool) -> IconName {
+    match open {
+        true => IconName::ChevronDown,
+        false => IconName::ChevronRight,
+    }
+}
+
+/// How many lines a patch adds and removes.
+fn counts(added: usize, removed: usize, cx: &App) -> Div {
+    let theme = cx.theme();
+    let count = |sign: &str, count: usize, color: Hsla| {
+        (count > 0).then(|| div().text_color(color).child(format!("{sign}{count}")))
+    };
+    theme::mono(cx)
+        .flex()
+        .flex_none()
+        .gap_1p5()
+        .children(count("+", added, theme.success))
+        .children(count("−", removed, theme.danger))
+}
+
+/// Who allowed a call or not, and why: in one line, unless it was refused.
+fn said(
+    (by, answer, reason): &(Answerer, Answer, Option<SharedString>),
+    open: bool,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let said = match (by, answer) {
+        (Answerer::User, Answer::Once) => "You allowed this",
+        (Answerer::User, Answer::Always) => "You allowed this for the rest of the run",
+        (Answerer::User, Answer::No) => "You did not allow this",
+        (Answerer::Reviewer, Answer::No) => "Auto-review refused this",
+        (Answerer::Reviewer, _) => "Auto-review allowed this",
+    };
+    let said = match reason {
+        Some(reason) => format!("{said}: {reason}"),
+        None => said.to_owned(),
+    };
+    let icon = match by {
+        Answerer::User => Icon::new(IconName::User),
+        Answerer::Reviewer => Icon::new(Extra::ShieldCheck),
+    };
+    let refused = *answer == Answer::No;
+    let color = match refused {
+        true => theme.warning,
+        false => theme.muted_foreground,
+    };
+    theme::notice(icon, color, "", cx).pl(px(21.)).pb_1().child(
+        div()
+            .flex_1()
+            .min_w_0()
+            .when(!open && !refused, |this| this.truncate())
+            .child(said),
+    )
+}
+
+/// Text in a box of its own, to read and to copy.
+fn text_box(id: String, text: SharedString, cx: &App) -> AnyElement {
+    div()
+        .group("box")
+        .relative()
+        .w_full()
+        .child(
+            theme::block(SharedString::from(id.clone()), text.clone(), px(440.), cx)
+                .text_color(cx.theme().sidebar_foreground),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(5.))
+                .right(px(5.))
+                .invisible()
+                .group_hover("box", |this| this.visible())
+                .child(
+                    Clipboard::new(SharedString::from(format!("copy-{id}")))
+                        .accessibility_label("Copy")
+                        .value(text),
+                ),
+        )
+        .into_any_element()
+}
+
+/// What came of a call. The end of a command's output matters most, and the
+/// start of a file.
+fn output_box(
+    id: &str,
+    output: &SharedString,
+    from_end: bool,
+    whole: bool,
+    cx: &Context<Transcript>,
+) -> AnyElement {
+    if output.is_empty() {
+        return theme::note(cx).child("No output").into_any_element();
+    }
+    let lines: Vec<&str> = output.lines().collect();
+    let more = lines.len().saturating_sub(LINES);
+    // A few more lines are not worth a click.
+    if whole || more < 4 {
+        return text_box(format!("output-{id}"), output.clone(), cx);
+    }
+    let (shown, label) = match from_end {
+        true => (&lines[more..], format!("Show {more} earlier lines")),
+        false => (&lines[..LINES], format!("Show {more} more lines")),
+    };
+    let wanted = id.to_owned();
+    let all = h_flex().child(
+        Button::new(SharedString::from(format!("whole-{id}")))
+            .ghost()
+            .xsmall()
+            .text_color(cx.theme().muted_foreground)
+            .label(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.show_whole(&wanted, cx))),
+    );
+    let shown = text_box(format!("output-{id}"), shown.join("\n").into(), cx);
+    let this = v_flex().w_full().gap_1();
+    match from_end {
+        true => this.child(all).child(shown),
+        false => this.child(shown).child(all),
+    }
+    .into_any_element()
+}
+
+fn argument(call: &Call, name: &str) -> String {
+    visible(call.arguments[name].as_str().unwrap_or_default())
+}
+
+fn describe(call: &Call) -> Line {
+    let line = |kind, subject: String, detail: Option<String>| Line {
+        kind,
+        subject: subject.into(),
+        detail: detail.map(Into::into),
+    };
+    let arguments = || visible(&format!("{:#}", call.arguments));
+    match call.name.as_str() {
+        "shell" => {
+            let command = argument(call, "command");
+            let mut lines = command.trim().lines();
+            let mut first = lines.next().unwrap_or_default().to_owned();
+            let more = lines.next().is_some();
+            if more {
+                first.push_str(" …");
+            }
+            let whole = more || command.chars().count() > SHORT;
+            line(Kind::Run, first, whole.then_some(command))
+        }
+        "read_file" => {
+            let path = argument(call, "path");
+            let long = (path.chars().count() > SHORT).then(|| path.clone());
+            line(Kind::Read, path, long)
+        }
+        "apply_patch" => {
+            let patch = argument(call, "patch");
+            let files: Vec<&str> = patch
+                .lines()
+                .filter_map(|line| {
+                    ["*** Add File: ", "*** Update File: ", "*** Delete File: "]
+                        .iter()
+                        .find_map(|heading| line.strip_prefix(heading))
+                })
+                .collect();
+            line(Kind::Edit, files.join(", "), Some(patch.clone()))
+        }
+        "find_tools" => line(Kind::Find, argument(call, "query"), None),
+        "setup" => line(Kind::Look, String::new(), None),
+        "change_setup" => {
+            let (name, text) = (argument(call, "name"), argument(call, "text"));
+            let what = match &*name {
+                "" => text.lines().next().unwrap_or_default(),
+                name => name,
+            };
+            let change = argument(call, "change").replace('_', " ");
+            line(Kind::Set, format!("{change} {what}"), Some(arguments()))
+        }
+        // A server's tool: mcp__<server>__<tool>.
+        other => {
+            let subject = match runner_core::mcp::parts(other) {
+                Some((server, tool)) => format!("{server} · {tool}"),
+                None => other.to_owned(),
+            };
+            line(Kind::Use, visible(&subject), Some(arguments()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use runner_core::event::{Call, ToolStatus};
+
+    use super::{Tool, summary};
+
+    fn call(name: &str, arguments: serde_json::Value) -> Call {
+        Call {
+            id: name.into(),
+            name: name.into(),
+            arguments,
+        }
+    }
+
+    #[test]
+    fn a_line_hides_nothing_the_agent_wrote() {
+        let command = "echo \u{202e}safe\nrm -rf ~";
+        let tool = Tool::new(call("shell", json!({"command": command})));
+        assert_eq!(tool.doing(), "Running echo \\u{202e}safe …");
+        assert_eq!(tool.detail().unwrap(), "echo \\u{202e}safe\nrm -rf ~");
+        let tool = Tool::new(call("mcp__notes__\u{200b}add", json!({"a": "\u{200b}"})));
+        assert_eq!(tool.doing(), "Using notes · \\u{200b}add");
+        assert!(tool.detail().unwrap().contains("\\u{200b}"));
+    }
+
+    #[test]
+    fn several_calls_are_summed_up() {
+        let mut tools: Vec<Tool> = [
+            ("read_file", json!({"path": "a"})),
+            ("shell", json!({"command": "ls"})),
+            ("read_file", json!({"path": "b"})),
+            ("mcp__notes__add", json!({})),
+        ]
+        .map(|(name, arguments)| Tool::new(call(name, arguments)))
+        .into();
+        tools[1].result = Some((ToolStatus::Error, "".into()));
+        let (text, failed) = summary(tools.iter());
+        assert_eq!(text, "Ran 1 command, read 2 files, made 1 tool call");
+        assert_eq!(failed, 1);
+    }
+}

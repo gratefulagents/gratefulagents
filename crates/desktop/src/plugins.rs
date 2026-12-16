@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
@@ -25,6 +24,7 @@ use runner_core::tools::visible;
 use service::{McpServer, Service};
 
 use crate::app::{Abort, short};
+use crate::theme::{self, dot};
 
 /// What the page shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,7 +152,7 @@ impl PluginsPage {
         let server = if target.starts_with("https://") || target.starts_with("http://") {
             Some(Server::url(target))
         } else {
-            words(&target)
+            split(&target)
                 .split_first()
                 .map(|(command, args)| Server::command(command, args.to_vec()))
         };
@@ -273,35 +273,25 @@ impl PluginsPage {
                 .on_click(cx.listener(move |this, _, _, cx| this.connect(connector, cx)))
                 .into_any_element()
         });
-        let muted = cx.theme().muted_foreground;
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .gap_3()
-            .py_3()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(logo_tile(connector, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().text_sm().font_medium().child(connector.title))
-                    .child(div().truncate().text_sm().text_color(muted).child(about))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("Connector · By {}", connector.by)),
-                    ),
-            )
-            .child(action)
-            .into_any_element()
+        let words = words(
+            connector.title.into(),
+            div()
+                .line_clamp(2)
+                .text_ellipsis()
+                .child(about)
+                .into_any_element(),
+            format!("Connector · By {}", connector.by),
+            cx,
+        );
+        theme::row(
+            logo_tile(connector, cx),
+            h_flex().gap_3().child(words).child(action),
+            cx,
+        )
+        .into_any_element()
     }
 
     fn render_skill(&self, skill: &Skill, project: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let muted = theme.muted_foreground;
         let Skill {
             name,
             description,
@@ -336,10 +326,11 @@ impl PluginsPage {
             let name = name.clone();
             h_flex()
                 .gap_2()
-                .pb_3()
+                .pt_2()
                 .child(
                     div()
                         .flex_1()
+                        .min_w_0()
                         .text_sm()
                         .child(format!("Delete {name} and every file in its folder?")),
                 )
@@ -363,37 +354,26 @@ impl PluginsPage {
                         })),
                 )
         });
-        v_flex()
-            .w_full()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_3()
-                    .py_3()
-                    .child(icon_tile(gpui_kit::assets::IconName::BookOpen, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().font_medium().child(visible(name)))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(muted)
-                                    .child(description.clone()),
-                            )
-                            .child(div().text_xs().text_color(muted).child(match project {
-                                true => "Skill · This project’s",
-                                false => "Skill · Yours",
-                            })),
-                    )
-                    .child(menu),
-            )
-            .children(removing)
-            .into_any_element()
+        let words = words(
+            visible(name).into(),
+            div()
+                .truncate()
+                .child(description.clone())
+                .into_any_element(),
+            match project {
+                true => "Skill · This project’s".into(),
+                false => "Skill · Yours".into(),
+            },
+            cx,
+        );
+        theme::row(
+            icon_tile(gpui_kit::assets::IconName::BookOpen, cx),
+            v_flex()
+                .child(h_flex().gap_3().child(words).child(menu))
+                .children(removing),
+            cx,
+        )
+        .into_any_element()
     }
 
     fn render_server(&self, entry: &McpServer, cx: &mut Context<Self>) -> AnyElement {
@@ -416,15 +396,16 @@ impl PluginsPage {
             .find(|(started, _)| started == name)
             .map(|(_, status)| status)
             .filter(|_| *trusted && !*shadowed && !server.disabled);
+        let mark = |color: Hsla| dot(color).into_any_element();
         let (icon, state): (AnyElement, SharedString) = match &status {
-            _ if finishing.is_some() => (dot(theme.warning), "Finish in your browser".into()),
+            _ if finishing.is_some() => (mark(theme.warning), "Finish in your browser".into()),
             _ if *shadowed => (
-                dot(theme.muted_foreground),
+                mark(theme.muted_foreground),
                 "Not used: yours of the same name starts instead".into(),
             ),
-            _ if server.disabled => (dot(theme.muted_foreground), "Off".into()),
+            _ if server.disabled => (mark(theme.muted_foreground), "Off".into()),
             _ if !trusted => (
-                dot(theme.warning),
+                mark(theme.warning),
                 "Not trusted, so it does not start".into(),
             ),
             None | Some(Status::Starting) => (
@@ -432,14 +413,14 @@ impl PluginsPage {
                 "Starting…".into(),
             ),
             Some(Status::Ready(tools)) => (
-                dot(theme.success),
+                mark(theme.success),
                 match tools.len() {
                     1 => "Ready · 1 tool".into(),
                     count => format!("Ready · {count} tools").into(),
                 },
             ),
-            Some(Status::SignIn) => (dot(theme.warning), "Needs you to sign in".into()),
-            Some(Status::Failed(why)) => (dot(theme.danger), format!("Failed: {why}").into()),
+            Some(Status::SignIn) => (mark(theme.warning), "Needs you to sign in".into()),
+            Some(Status::Failed(why)) => (mark(theme.danger), format!("Failed: {why}").into()),
         };
         let id = |what: &str| SharedString::from(format!("{what}-{}-{name}", *project as u8));
         let open = self.open.contains(name);
@@ -559,51 +540,36 @@ impl PluginsPage {
                 })
                 .children(menu);
         let toggle = name.clone();
-        let muted = theme.muted_foreground;
-        let words = v_flex()
+        let opens = tools.is_some();
+        let about = h_flex()
+            .gap(px(6.))
+            .child(icon)
+            .child(div().min_w_0().truncate().child(state))
+            .when(opens, |this| {
+                let chevron = match open {
+                    true => IconName::ChevronDown,
+                    false => IconName::ChevronRight,
+                };
+                this.child(theme::icon(chevron, cx))
+            });
+        let words = words(title.clone().into(), about.into_any_element(), kind, cx)
             .id(id("row"))
-            .flex_1()
-            .min_w_0()
-            .when(tools.is_some(), |this| {
+            .rounded(theme.radius)
+            .when(opens, |this| {
                 this.role(Role::Button)
                     .aria_label(format!("Tools of {title}"))
                     .aria_expanded(open)
                     .tab_index(0)
                     .cursor_pointer()
+                    .focus_visible(|this| this.bg(theme.list_hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.open.remove(&toggle) {
                             this.open.insert(toggle.clone());
                         }
                         cx.notify();
                     }))
-            })
-            .child(div().text_sm().font_medium().child(title))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(icon)
-                    .child(div().min_w_0().truncate().child(state))
-                    .when(tools.is_some(), |this| {
-                        this.child(
-                            Icon::new(if open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .xsmall(),
-                        )
-                    }),
-            )
-            .child(div().truncate().text_xs().text_color(muted).child(kind));
-        let header = h_flex()
-            .w_full()
-            .gap_3()
-            .py_3()
-            .child(tile)
-            .child(words)
-            .child(actions);
+            });
+        let header = h_flex().gap_3().child(words).child(actions);
 
         let trusting = (self.trusting.as_ref() == Some(name)).then(|| {
             let (name, server) = (name.clone(), server.clone());
@@ -611,7 +577,7 @@ impl PluginsPage {
             let what = match server.command {
                 Some(_) => {
                     "This runs the command below whenever a run in this folder starts. \
-                            It runs outside Grateful's sandbox, with your permissions, so it can \
+                     It runs outside Grateful's sandbox, with your permissions, so it can \
                             do anything you can. Trust it only if you trust this project."
                 }
                 None => {
@@ -620,18 +586,11 @@ impl PluginsPage {
                 }
             };
             v_flex()
-                .gap_2()
-                .pb_3()
+                .gap(px(10.))
+                .pt(px(10.))
+                .pb_1()
                 .child(div().text_sm().child(what))
-                .child(
-                    div()
-                        .p_2()
-                        .rounded(theme.radius)
-                        .bg(theme.muted)
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .child(config),
-                )
+                .child(theme::block(id("config"), config.into(), px(440.), cx))
                 .child(
                     h_flex()
                         .gap_2()
@@ -664,42 +623,37 @@ impl PluginsPage {
                 )
         });
 
-        v_flex()
-            .w_full()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(header)
-            .children(trusting)
-            .when(open, |this| {
-                this.children(tools.map(|tools| {
-                    v_flex()
-                        .id(id("tools"))
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .gap_2()
-                        .pl(px(52.))
-                        .pb_3()
-                        .children(tools.into_iter().map(|(tool, description)| {
-                            v_flex()
-                                .child(
-                                    div()
-                                        .font_family(theme.mono_font_family.clone())
-                                        .text_xs()
-                                        .child(tool),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .text_ellipsis()
-                                        .line_clamp(2)
-                                        .child(description),
-                                )
-                        }))
+        let tools = tools.filter(|_| open).map(|tools| {
+            v_flex()
+                .id(id("tools"))
+                .mt(px(10.))
+                .max_h(px(320.))
+                .overflow_y_scroll()
+                .gap(px(10.))
+                .children(tools.into_iter().map(|(tool, description)| {
+                    v_flex().child(theme::mono(cx).child(tool)).child(
+                        theme::note(cx)
+                            .text_ellipsis()
+                            .line_clamp(2)
+                            .child(description),
+                    )
                 }))
-            })
-            .into_any_element()
+        });
+        let rest = v_flex().child(header).children(trusting).children(tools);
+        theme::row(tile, rest, cx).into_any_element()
     }
+}
+
+/// What a row says: its name, how it is or what it does, and what it is.
+fn words(title: SharedString, about: AnyElement, kind: String, cx: &App) -> Div {
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(px(1.))
+        .child(div().truncate().text_sm().font_medium().child(title))
+        .child(div().text_sm().text_color(muted).child(about))
+        .child(theme::note(cx).truncate().child(kind))
 }
 
 impl Render for PluginsPage {
@@ -751,8 +705,10 @@ impl Render for PluginsPage {
         let muted = theme.muted_foreground;
         let section = |title: SharedString, about: Option<String>| {
             v_flex()
-                .child(div().font_medium().child(title))
-                .children(about.map(|about| div().text_xs().text_color(muted).child(about)))
+                .gap(px(2.))
+                .pb_1()
+                .child(div().text_sm().font_semibold().child(title))
+                .children(about.map(|about| theme::note(cx).child(about)))
         };
         let nothing = own.is_empty() && project.is_empty() && directory.is_empty();
         let empty: Option<SharedString> = match self.shown {
@@ -769,7 +725,6 @@ impl Render for PluginsPage {
         };
         let tabs = TabBar::new("shown")
             .segmented()
-            .small()
             .selected_index(
                 Shown::EACH
                     .iter()
@@ -809,10 +764,11 @@ impl Render for PluginsPage {
                 v_flex()
                 .gap_3()
                 .p_4()
-                .rounded(theme.radius)
+                .rounded(theme.radius_lg)
                 .border_1()
                 .border_color(theme.border)
-                .child(div().text_sm().font_medium().child("Add an MCP server"))
+                .bg(theme.sidebar)
+                .child(div().text_sm().font_semibold().child("Add an MCP server"))
                 .child(
                     h_flex()
                         .gap_2()
@@ -830,7 +786,7 @@ impl Render for PluginsPage {
                             }),
                         )),
                 )
-                .child(div().text_xs().text_color(muted).child(format!(
+                .child(theme::note(cx).line_height(px(17.)).child(format!(
                     "A command runs outside Grateful's sandbox, with your permissions, whenever \
                      a run starts. If it needs a key, ask the agent to set it up instead: you \
                      type the key into a hidden field. Or edit {}, where a value can name a \
@@ -853,14 +809,13 @@ impl Render for PluginsPage {
                     h_flex()
                         .w_full()
                         .gap_3()
-                        .py_2()
+                        .py(px(6.))
                         .border_b_1()
                         .border_color(theme.border)
                         .child(
-                            div()
+                            theme::mono(cx)
                                 .flex_1()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
+                                .min_w_0()
                                 .child(format!("${{{}}}", visible(name))),
                         )
                         .child(
@@ -881,31 +836,29 @@ impl Render for PluginsPage {
             true => 2,
             false => 1,
         };
-        div().id("plugins").size_full().overflow_y_scroll().child(
-            v_flex()
-                .w_full()
-                .max_w(px(960.))
-                .mx_auto()
-                .px_6()
-                .py_6()
-                .gap_6()
+        let error = self.error.clone().map(|error| {
+            let close = cx.listener(|this, _, _, cx| {
+                this.error = None;
+                cx.notify();
+            });
+            theme::problem("plugins-error", error, close, cx)
+        });
+        let (page, parts) = theme::page("plugins");
+        page.child(
+            parts
+                .child(theme::heading(
+                    "Plugins",
+                    "What the agent can use besides its own tools, in every run on this Mac. The \
+                     reviewer checks each call it makes.",
+                    cx,
+                ))
                 .child(
                     v_flex()
-                        .gap_1()
-                        .child(div().text_xl().font_semibold().child("Plugins"))
-                        .child(div().text_sm().text_color(muted).child(
-                            "What the agent can use besides its own tools, in every run on this \
-                             Mac. The reviewer checks each call it makes.",
-                        )),
+                        .gap_3()
+                        .child(toolbar)
+                        .children(form)
+                        .children(error),
                 )
-                .child(toolbar)
-                .children(form)
-                .children(self.error.clone().map(|error| {
-                    Alert::error("plugins-error", error).on_close(cx.listener(|this, _, _, cx| {
-                        this.error = None;
-                        cx.notify();
-                    }))
-                }))
                 .when(!own.is_empty() || empty.is_some(), |this| {
                     this.child(
                         v_flex()
@@ -997,12 +950,12 @@ pub fn logo_tile(connector: &Connector, cx: &App) -> AnyElement {
         .iter()
         .find(|(name, ..)| *name == connector.name)
         .map_or(0x000000, |(_, _, color)| *color);
-    tile(cx)
+    theme::tile(cx)
         .bg(white())
         .child(
             svg()
                 .path(format!("connectors/{}.svg", connector.name))
-                .size(px(22.))
+                .size(px(20.))
                 .text_color(rgb(color)),
         )
         .into_any_element()
@@ -1010,35 +963,14 @@ pub fn logo_tile(connector: &Connector, cx: &App) -> AnyElement {
 
 fn icon_tile(icon: impl Into<Icon>, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    tile(cx)
+    theme::tile(cx)
         .bg(theme.muted)
-        .child(icon.into().text_color(theme.muted_foreground))
-        .into_any_element()
-}
-
-fn tile(cx: &App) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(40.))
-        .rounded(px(9.))
-        .border_1()
-        .border_color(cx.theme().border)
-}
-
-fn dot(color: Hsla) -> AnyElement {
-    div()
-        .flex_none()
-        .size(px(8.))
-        .rounded_full()
-        .bg(color)
+        .child(icon.into().small().text_color(theme.muted_foreground))
         .into_any_element()
 }
 
 /// A command line split into words, with quotes keeping spaces in one.
-fn words(line: &str) -> Vec<String> {
+fn split(line: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;

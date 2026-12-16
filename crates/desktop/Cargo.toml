@@ -6,7 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 api = { version = "0.1.0", path = "../api" }
-gpui-kit = "1"
+gpui-kit = { version = "1", features = ["syntect"] }
 keyring = "4.2.0"
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }

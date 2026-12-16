@@ -1,0 +1,336 @@
+//! How the app looks, in one place. `theme.json` holds the colors, corners
+//! and font sizes of the dark and the light look; here are the measures and
+//! the pieces every screen shares.
+//!
+//! The look is near black, with hairlines rather than boxes and grey text
+//! with white for what matters. There is one accent, amber, and it means one
+//! thing: this needs you.
+
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeMode, ThemeSet,
+    h_flex, v_flex,
+};
+use gpui_kit::*;
+
+/// The row at the top of the window, beside the window's own buttons.
+pub const BAR: Pixels = px(44.);
+pub const SIDEBAR: Pixels = px(248.);
+/// How wide text is set, so a line stays easy to follow.
+pub const COLUMN: Pixels = px(760.);
+/// How wide a page of rows is set.
+pub const PAGE: Pixels = px(920.);
+/// What an agent writes, a little larger than the rest of the window.
+pub const READING: Pixels = px(14.);
+/// Notes, hints and times.
+pub const SMALL: Pixels = px(12.);
+
+/// Where the choice between dark and light is kept: one word in a file.
+struct Choice(PathBuf);
+
+impl Global for Choice {}
+
+/// Use our colors, dark unless the user chose light.
+pub fn init(home: &Path, cx: &mut App) {
+    let set: ThemeSet = serde_json::from_str(include_str!("theme.json")).expect("our own file");
+    let [dark, light] = set.themes.try_into().expect("a dark and a light look");
+    let file = home.join("appearance");
+    let mode = match std::fs::read_to_string(&file) {
+        Ok(chosen) if chosen.trim() == "light" => ThemeMode::Light,
+        _ => ThemeMode::Dark,
+    };
+    cx.set_global(Choice(file));
+    Theme::update(cx, |theme| {
+        theme.dark_theme = Rc::new(dark);
+        theme.light_theme = Rc::new(light);
+    });
+    Theme::change(mode, None, cx);
+}
+
+/// Go from dark to light or back, from now on.
+pub fn switch(cx: &mut App) -> std::io::Result<()> {
+    let mode = match cx.theme().is_dark() {
+        true => ThemeMode::Light,
+        false => ThemeMode::Dark,
+    };
+    Theme::change(mode, None, cx);
+    let file = &cx.global::<Choice>().0;
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(file, mode.name())
+}
+
+/// The app's own mark: a ring that opens where something new starts.
+pub fn mark(size: Pixels, cx: &App) -> Svg {
+    svg()
+        .path("mark.svg")
+        .flex_none()
+        .size(size)
+        .text_color(cx.theme().muted_foreground.opacity(0.55))
+}
+
+/// Quiet text: notes, hints and times.
+pub fn note(cx: &App) -> Div {
+    div()
+        .text_size(SMALL)
+        .text_color(cx.theme().muted_foreground)
+}
+
+/// Text to be read letter by letter: commands, paths, settings, output.
+pub fn mono(cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .font_family(theme.mono_font_family.clone())
+        .text_size(theme.mono_font_size)
+        .line_height(px(18.))
+}
+
+/// A box around `text` to be read letter by letter, at most `height` high.
+/// `id` keeps its place when it is scrolled.
+pub fn block(id: impl Into<ElementId>, text: SharedString, height: Pixels, cx: &App) -> Div {
+    let theme = cx.theme();
+    let text = mono(cx).w_full().px(px(10.)).py(px(8.)).child(text);
+    div()
+        .w_full()
+        .overflow_hidden()
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.sidebar)
+        .child(text.max_h(height).overflow_y_scrollbar().id(id))
+}
+
+/// How many rows `text` takes in such a box, about.
+pub fn rows(text: &str) -> usize {
+    let long = |line: &str| 1 + line.chars().count() / 88;
+    text.lines().map(long).sum::<usize>().max(1)
+}
+
+/// Said under a box that is at most `most` rows high and may not show all of
+/// its `rows`.
+pub fn unseen(rows: usize, most: usize, cx: &App) -> Option<Div> {
+    let text = format!("About {rows} rows. Scroll in the box to read all of them.");
+    (rows > most).then(|| note(cx).child(text))
+}
+
+/// How something is, as a small dot.
+pub fn dot(color: Hsla) -> Div {
+    div().flex_none().size(px(6.)).rounded_full().bg(color)
+}
+
+/// A square for a logo or an icon.
+pub fn tile(cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(36.))
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+}
+
+/// An icon beside quiet text.
+pub fn icon(icon: impl Into<Icon>, cx: &App) -> Icon {
+    icon.into().xsmall().text_color(cx.theme().muted_foreground)
+}
+
+/// The top of a page: what it is, and what it is for.
+pub fn heading(title: &'static str, about: impl Into<SharedString>, cx: &App) -> Div {
+    v_flex()
+        .gap(px(6.))
+        .child(div().text_size(px(20.)).font_semibold().child(title))
+        .child(
+            div()
+                .max_w(px(620.))
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(about.into()),
+        )
+}
+
+/// A page of its own, with its parts one under the other.
+pub fn page(id: &'static str) -> (Stateful<Div>, Div) {
+    let parts = v_flex()
+        .w_full()
+        .max_w(PAGE)
+        .mx_auto()
+        .px_6()
+        .pt(px(12.))
+        .pb(px(48.))
+        .gap(px(28.));
+    (div().id(id).size_full().overflow_y_scroll(), parts)
+}
+
+/// One of many: its logo or icon, and beside it everything else, over a line
+/// that leaves the column of logos open.
+pub fn row(tile: impl IntoElement, rest: Div, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .items_start()
+        .child(div().flex_none().pt(px(13.)).child(tile))
+        .child(
+            rest.flex_1()
+                .min_w_0()
+                .py(px(11.))
+                .border_b_1()
+                .border_color(cx.theme().border),
+        )
+}
+
+/// A quiet line with an icon, for things worth knowing.
+pub fn notice(icon: Icon, color: Hsla, text: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .items_start()
+        .text_size(SMALL)
+        .line_height(px(17.))
+        .text_color(cx.theme().muted_foreground)
+        .child(
+            div()
+                .flex_none()
+                .mt(px(2.))
+                .child(icon.xsmall().text_color(color)),
+        )
+        .children(
+            Some(text.into())
+                .filter(|text: &SharedString| !text.is_empty())
+                .map(|text| div().flex_1().min_w_0().child(text)),
+        )
+}
+
+/// Something that went wrong, until it is closed.
+pub fn problem(
+    id: &'static str,
+    text: SharedString,
+    close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    h_flex()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(text.clone())
+        .w_full()
+        .pl(px(12.))
+        .pr(px(6.))
+        .py(px(6.))
+        .gap_2()
+        .items_start()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.danger.opacity(0.45))
+        .bg(theme.danger.opacity(0.06))
+        .text_sm()
+        .child(
+            div().flex_none().mt(px(5.)).child(
+                Icon::new(IconName::CircleX)
+                    .xsmall()
+                    .text_color(theme.danger),
+            ),
+        )
+        .child(div().flex_1().min_w_0().py(px(2.)).child(text))
+        .child(
+            Button::new("close")
+                .ghost()
+                .small()
+                .icon(icon(IconName::Close, cx))
+                .accessibility_label("Dismiss")
+                .on_click(close),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    fn luminance(color: &str) -> f64 {
+        let channel = |at: usize| {
+            let c = f64::from(u8::from_str_radix(&color[at..at + 2], 16).unwrap()) / 255.;
+            match c <= 0.04045 {
+                true => c / 12.92,
+                false => ((c + 0.055) / 1.055).powf(2.4),
+            }
+        };
+        0.2126 * channel(1) + 0.7152 * channel(3) + 0.0722 * channel(5)
+    }
+
+    fn contrast(one: &str, other: &str) -> f64 {
+        let (one, other) = (luminance(one) + 0.05, luminance(other) + 0.05);
+        one.max(other) / one.min(other)
+    }
+
+    /// Text has to be readable on everything it is drawn on.
+    #[test]
+    fn text_stands_out_from_what_is_behind_it() {
+        let set: Value = serde_json::from_str(include_str!("theme.json")).unwrap();
+        for look in set["themes"].as_array().unwrap() {
+            let color = |name: &str| look["colors"][name].as_str().unwrap();
+            let code = |name: &str| look["highlight"][name].as_str().unwrap();
+            let check = |text: &str, color: &str, back: &str, background: &str, least: f64| {
+                let contrast = contrast(color, background);
+                let look = &look["name"];
+                assert!(contrast >= least, "{look}: {text} on {back}: {contrast:.2}");
+            };
+            let behind = [
+                "background",
+                "sidebar.background",
+                "sidebar.accent.background",
+                "popover.background",
+                "list.hover.background",
+                "muted.background",
+                "accent.background",
+            ];
+            let texts = [
+                "foreground",
+                "muted.foreground",
+                "warning.background",
+                "danger.background",
+                "success.background",
+                "sidebar.foreground",
+            ];
+            for text in texts {
+                for back in behind {
+                    check(text, color(text), back, color(back), 4.5);
+                }
+            }
+            for (_, style) in look["highlight"]["syntax"].as_object().unwrap() {
+                let Some(text) = style["color"].as_str() else {
+                    continue;
+                };
+                for back in [
+                    "editor.background",
+                    "created.background",
+                    "deleted.background",
+                ] {
+                    check(text, text, back, code(back), 4.5);
+                }
+            }
+            check(
+                "a button",
+                color("primary.foreground"),
+                "it",
+                color("primary.background"),
+                4.5,
+            );
+            check(
+                "a focus ring",
+                color("ring"),
+                "the window",
+                color("background"),
+                3.,
+            );
+        }
+    }
+}
