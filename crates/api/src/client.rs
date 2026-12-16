@@ -1,0 +1,814 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+use axum::body::Bytes;
+use reqwest::{Method, StatusCode, Url, header};
+use rig_core::providers::auth::AuthContext;
+use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::{Store, Tokens};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::{
+    AccessToken, AnswerTo, Change, Code, Empty, Error, HEARTBEAT, LiveItem, LiveText, Loaded,
+    LoginStatus, Message, NewRun, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update,
+    routes,
+};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Silence after which a stream counts as lost: three heartbeats missed.
+const SILENCE: Duration = HEARTBEAT.saturating_mul(3);
+/// Waits between tries; the last repeats.
+const BACKOFF: [Duration; 5] = [
+    Duration::from_millis(100),
+    Duration::from_millis(300),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+/// How long live text gathers before it is sent on.
+const LIVE_BATCH: Duration = Duration::from_millis(50);
+
+/// The app's client, with the install token. It tries again for up to 15
+/// seconds where the rules allow it.
+#[derive(Clone)]
+pub struct Client {
+    http: Http,
+}
+
+impl Client {
+    pub fn new(server: &str, install_token: &str) -> Result<Self> {
+        let token = Token::Fixed(install_token.into());
+        let http = Http::new(server, token, Duration::from_secs(15))?;
+        Ok(Self { http })
+    }
+
+    /// How long to keep trying a request that may pass if tried again.
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.http.patience = patience;
+        self
+    }
+
+    pub async fn login(&self) -> Result<LoginStatus> {
+        self.http.get(routes::LOGIN, None).await
+    }
+
+    pub async fn push_login(&self, login: &PushLogin) -> Result<LoginStatus> {
+        let url = self.http.url(routes::LOGIN, None);
+        self.http
+            .send(Method::PUT, url, Some(login), Repeat::Safe)
+            .await
+    }
+
+    pub async fn delete_login(&self) -> Result<()> {
+        let url = self.http.url(routes::LOGIN, None);
+        let deleted = self
+            .http
+            .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
+        deleted.await.map(|Empty {}| ())
+    }
+
+    pub async fn access_token(&self) -> Result<AccessToken> {
+        self.http.get(routes::LOGIN_TOKEN, None).await
+    }
+
+    pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
+        let url = self.http.url(routes::RUNS, None);
+        self.http
+            .send(Method::POST, url, Some(new), Repeat::Safe)
+            .await
+    }
+
+    pub async fn runs(&self) -> Result<Vec<Run>> {
+        self.http.get(routes::RUNS, None).await
+    }
+
+    pub async fn run(&self, run: &str) -> Result<Run> {
+        self.http.get(routes::RUN, Some(run)).await
+    }
+
+    /// The runs now, and again whenever one changes. Reconnects by itself
+    /// for as long as the receiver is kept.
+    pub async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<Run>>> {
+        let url = self.http.url(routes::WATCH_RUNS, None);
+        let lines = self.http.open(url.clone()).await?;
+        Ok(watch(self.http.clone(), lines, AllRuns(url)))
+    }
+
+    /// Sent again only when it surely did not arrive, so a lost reply is an
+    /// error even if the message got through.
+    pub async fn send_message(&self, run: &str, text: &str) -> Result<()> {
+        let url = self.http.url(routes::MESSAGES, Some(run));
+        let message = Message { text: text.into() };
+        let sent = self
+            .http
+            .send(Method::POST, url, Some(&message), Repeat::IfUnsent);
+        sent.await.map(|Empty {}| ())
+    }
+
+    pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<()> {
+        let url = self.http.url(routes::ANSWER, Some(run));
+        let call_id = call_id.into();
+        let body = AnswerTo { call_id, answer };
+        let sent = self.http.send(Method::POST, url, Some(&body), Repeat::Safe);
+        sent.await.map(|Empty {}| ())
+    }
+
+    pub async fn cancel_run(&self, run: &str) -> Result<()> {
+        let url = self.http.url(routes::CANCEL, Some(run));
+        let sent = self
+            .http
+            .send(Method::POST, url, None::<&Empty>, Repeat::Safe);
+        sent.await.map(|Empty {}| ())
+    }
+
+    /// Follow a run from just after the event numbered `after`, as
+    /// `service::Service::watch_run` does. A lost connection is picked up
+    /// again from the last event received, losing and repeating nothing
+    /// saved, for as long as the receiver is kept.
+    pub async fn watch_run(&self, run: &str, after: i64) -> Result<mpsc::Receiver<Update>> {
+        let follow = Follow {
+            url: self.http.url(routes::WATCH_RUN, Some(run)),
+            after,
+            waiting: Vec::new(),
+            text: String::new(),
+            catching_up: false,
+        };
+        let lines = self.http.open(follow.at()).await?;
+        Ok(watch(self.http.clone(), lines, follow))
+    }
+}
+
+/// Runs on the desktop get their tokens from the server too.
+impl Tokens for Client {
+    async fn access_token(&self) -> anyhow::Result<AuthContext> {
+        Ok(context(Client::access_token(self).await?))
+    }
+}
+
+/// A runner's client, for its own run, with its pod's token. It is the
+/// runner's [`Store`] and [`Tokens`], and tries again for up to five minutes
+/// where the rules allow it.
+#[derive(Clone)]
+pub struct RunnerClient {
+    http: Http,
+    run: String,
+    /// The number of the run's last event, when this runner knows it.
+    last: Arc<Mutex<Option<i64>>>,
+    live: Arc<OnceLock<mpsc::Sender<(i64, Live)>>>,
+}
+
+impl RunnerClient {
+    pub fn new(server: &str, run: &str, token: &str) -> Result<Self> {
+        Self::with(server, run, Token::Fixed(token.into()))
+    }
+
+    /// With the token in the file at `path`, read again for each request
+    /// because Kubernetes replaces it from time to time.
+    pub fn with_token_file(server: &str, run: &str, path: impl Into<PathBuf>) -> Result<Self> {
+        Self::with(server, run, Token::File(path.into()))
+    }
+
+    fn with(server: &str, run: &str, token: Token) -> Result<Self> {
+        Ok(Self {
+            http: Http::new(server, token, Duration::from_secs(300))?,
+            run: run.into(),
+            last: Arc::default(),
+            live: Arc::default(),
+        })
+    }
+
+    /// How long to keep trying a request that may pass if tried again.
+    pub fn with_patience(mut self, patience: Duration) -> Self {
+        self.http.patience = patience;
+        self
+    }
+
+    /// The run, and everything saved so far.
+    pub async fn load(&self) -> Result<Loaded> {
+        let loaded: Loaded = self.http.get(routes::RUNNER, Some(&self.run)).await?;
+        *lock(&self.last) = Some(loaded.events.len() as i64);
+        Ok(loaded)
+    }
+
+    /// Make one change, sending it again until it is answered.
+    pub async fn save(&self, save: &Save) -> Result<Saved> {
+        let url = self.http.url(routes::SAVE, Some(&self.run));
+        self.http
+            .send(Method::POST, url, Some(save), Repeat::Safe)
+            .await
+    }
+
+    /// Show live text to watchers. Never sent again: it may be lost.
+    pub async fn post_live(&self, live: &LiveText) -> Result<()> {
+        let url = self.http.url(routes::LIVE, Some(&self.run));
+        let sent = self.http.send(Method::POST, url, Some(live), Repeat::Never);
+        sent.await.map(|Empty {}| ())
+    }
+
+    /// Return once this runner should stop: the user pressed Stop, or another
+    /// runner has replaced it. Keeps asking through any outage.
+    pub async fn stopped(&self) -> Result<()> {
+        let url = self.http.url(routes::STOP, Some(&self.run));
+        loop {
+            let wait = STOP_POLL + Duration::from_secs(10);
+            let asked = self
+                .http
+                .call(Method::GET, url.clone(), None::<Empty>, Repeat::Safe, wait);
+            match asked.await {
+                Ok(Stop { stop: true }) => return Ok(()),
+                Ok(Stop { stop: false }) => {}
+                Err(error) if error.code == Code::Replaced => return Ok(()),
+                Err(error) if error.code.is_transient() => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    /// A ChatGPT access token, while this runner is in charge of its run.
+    pub async fn token(&self) -> Result<AccessToken> {
+        self.http.get(routes::RUNNER_TOKEN, Some(&self.run)).await
+    }
+
+    /// Make `change` after the last event this runner knows of. If it is not
+    /// sure what that is, because a save failed, it finds out first.
+    async fn change(&self, change: Change) -> Result<Saved> {
+        let known = *lock(&self.last);
+        let after = match known {
+            Some(last) => last,
+            None => self.load().await?.events.len() as i64,
+        };
+        let saved = self.save(&Save { after, change }).await;
+        *lock(&self.last) = saved.as_ref().ok().map(|saved| saved.last);
+        saved
+    }
+}
+
+impl Store for RunnerClient {
+    async fn load(&self) -> anyhow::Result<Vec<Event>> {
+        Ok(RunnerClient::load(self).await?.events)
+    }
+
+    async fn take_inputs(&self) -> anyhow::Result<Vec<Event>> {
+        Ok(self.change(Change::TakeInputs).await?.inputs)
+    }
+
+    async fn append(&self, events: &[Event]) -> anyhow::Result<()> {
+        let events = events.to_vec();
+        self.change(Change::Append { events }).await?;
+        Ok(())
+    }
+
+    async fn finish(&self, outcome: Outcome) -> anyhow::Result<Vec<Event>> {
+        Ok(self.change(Change::Finish { outcome }).await?.inputs)
+    }
+
+    async fn wait(&self, question: Option<Event>) -> anyhow::Result<Vec<Event>> {
+        Ok(self.change(Change::Wait { question }).await?.inputs)
+    }
+
+    fn live(&self, live: Live) {
+        let Some(after) = *lock(&self.last) else {
+            return;
+        };
+        let sender = self.live.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel(1024);
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                let url = self.http.url(routes::LIVE, Some(&self.run));
+                runtime.spawn(send_live(self.http.clone(), url, receiver));
+            }
+            sender
+        });
+        let _ = sender.try_send((after, live));
+    }
+}
+
+impl Tokens for RunnerClient {
+    async fn access_token(&self) -> anyhow::Result<AuthContext> {
+        Ok(context(self.token().await?))
+    }
+}
+
+fn context(token: AccessToken) -> AuthContext {
+    AuthContext {
+        api_key: token.access_token.into(),
+        account_id: token.account_id,
+        api_base: None,
+    }
+}
+
+/// Send live text on in batches, the latest reply's only, until the client
+/// is dropped.
+async fn send_live(http: Http, url: Url, mut receiver: mpsc::Receiver<(i64, Live)>) {
+    while let Some(first) = receiver.recv().await {
+        tokio::time::sleep(LIVE_BATCH).await;
+        let mut batch = vec![first];
+        while let Ok(more) = receiver.try_recv() {
+            batch.push(more);
+        }
+        let after = batch.last().map_or(0, |(after, _)| *after);
+        let mut live: Vec<LiveItem> = Vec::new();
+        for (_, item) in batch.into_iter().filter(|(of, _)| *of == after) {
+            match (live.last_mut(), item) {
+                (Some(LiveItem(Live::Text(text))), Live::Text(more)) => text.push_str(&more),
+                (_, Live::Restart) => live = vec![LiveItem(Live::Restart)],
+                (_, item) => live.push(LiveItem(item)),
+            }
+        }
+        let body = LiveText { after, live };
+        let sent = http.call::<Empty>(
+            Method::POST,
+            url.clone(),
+            Some(body),
+            Repeat::Never,
+            REQUEST_TIMEOUT,
+        );
+        let _ = sent.await;
+    }
+}
+
+/// When a request may be sent again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repeat {
+    /// Whenever no answer came.
+    Safe,
+    /// Only when it surely was not done.
+    IfUnsent,
+    Never,
+}
+
+#[derive(Clone)]
+enum Token {
+    Fixed(String),
+    File(PathBuf),
+}
+
+#[derive(Clone)]
+struct Http {
+    client: reqwest::Client,
+    base: Url,
+    token: Token,
+    patience: Duration,
+}
+
+/// How a try failed.
+enum Failure {
+    /// The server answered, so trying again answers the same unless the code
+    /// is `unavailable`.
+    Answered(Error),
+    /// It never reached the server.
+    Unsent(Error),
+    /// No complete answer came; it may have been done.
+    Lost(Error),
+}
+
+impl Http {
+    fn new(server: &str, token: Token, patience: Duration) -> Result<Self> {
+        let base = Url::parse(server)
+            .ok()
+            .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+            .ok_or_else(|| {
+                Error::new(Code::BadRequest, format!("{server} is not a server's URL."))
+            })?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .build()
+            .map_err(Error::internal)?;
+        Ok(Self {
+            client,
+            base,
+            token,
+            patience,
+        })
+    }
+
+    /// The URL of `route`, for `run` if it names one.
+    fn url(&self, route: &str, run: Option<&str>) -> Url {
+        let mut url = self.base.clone();
+        url.set_query(None);
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop_if_empty();
+            for part in route.trim_start_matches('/').split('/') {
+                segments.push(if part == "{run}" {
+                    run.unwrap_or_default()
+                } else {
+                    part
+                });
+            }
+        }
+        url
+    }
+
+    async fn get<T: DeserializeOwned>(&self, route: &str, run: Option<&str>) -> Result<T> {
+        let url = self.url(route, run);
+        self.send(Method::GET, url, None::<&Empty>, Repeat::Safe)
+            .await
+    }
+
+    async fn send<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<&impl Serialize>,
+        repeat: Repeat,
+    ) -> Result<T> {
+        self.call(method, url, body, repeat, REQUEST_TIMEOUT).await
+    }
+
+    /// Send a request, and again as `repeat` and the error codes allow, until
+    /// the client's patience runs out.
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: Url,
+        body: Option<impl Serialize>,
+        repeat: Repeat,
+        timeout: Duration,
+    ) -> Result<T> {
+        let body = body.map(|body| serde_json::to_vec(&body).expect("requests are plain data"));
+        let give_up = Instant::now() + self.patience;
+        let mut waits = BACKOFF.iter().chain(std::iter::repeat(&BACKOFF[4]));
+        loop {
+            let reply = self.once(&method, &url, body.as_deref(), timeout).await;
+            let (error, again) = match reply {
+                Ok(reply) => return read(&reply),
+                Err(Failure::Answered(error)) => {
+                    let again = error.code == Code::Unavailable;
+                    (error, again)
+                }
+                Err(Failure::Unsent(error)) => (error, true),
+                Err(Failure::Lost(error)) => (error, repeat == Repeat::Safe),
+            };
+            let wait = *waits.next().expect("it repeats");
+            if !again || repeat == Repeat::Never || Instant::now() + wait > give_up {
+                return Err(error);
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn once(
+        &self,
+        method: &Method,
+        url: &Url,
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> std::result::Result<Bytes, Failure> {
+        let mut request = self
+            .request(method.clone(), url.clone())
+            .map_err(Failure::Answered)?
+            .timeout(timeout);
+        if let Some(body) = body {
+            request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec());
+        }
+        let response = request.send().await.map_err(failed)?;
+        let status = response.status();
+        let body = response
+            .bytes()
+            .await
+            .map_err(|error| Failure::Lost(Error::new(Code::Unreachable, lost(&error))))?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        Err(refused(status, &body))
+    }
+
+    fn request(&self, method: Method, url: Url) -> Result<reqwest::RequestBuilder> {
+        let token = match &self.token {
+            Token::Fixed(token) => token.clone(),
+            Token::File(path) => std::fs::read_to_string(path)
+                .map_err(|error| {
+                    let message =
+                        format!("Could not read the token in {}: {error}", path.display());
+                    Error::new(Code::Unauthorized, message)
+                })?
+                .trim()
+                .to_owned(),
+        };
+        Ok(self.client.request(method, url).bearer_auth(token))
+    }
+
+    /// Start a stream of lines, trying again as a GET may.
+    async fn open(&self, url: Url) -> Result<Lines> {
+        let give_up = Instant::now() + self.patience;
+        let mut waits = BACKOFF.iter().chain(std::iter::repeat(&BACKOFF[4]));
+        loop {
+            let error = match self.start(&url).await {
+                Ok(lines) => return Ok(lines),
+                Err(Failure::Answered(error)) if error.code != Code::Unavailable => {
+                    return Err(error);
+                }
+                Err(Failure::Answered(error) | Failure::Unsent(error) | Failure::Lost(error)) => {
+                    error
+                }
+            };
+            let wait = *waits.next().expect("it repeats");
+            if Instant::now() + wait > give_up {
+                return Err(error);
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    async fn start(&self, url: &Url) -> std::result::Result<Lines, Failure> {
+        let request = self
+            .request(Method::GET, url.clone())
+            .map_err(Failure::Answered)?;
+        let response = request.send().await.map_err(failed)?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.bytes().await.unwrap_or_default();
+            return Err(refused(status, &body));
+        }
+        Ok(Lines {
+            response,
+            buffer: Vec::new(),
+        })
+    }
+}
+
+fn read<T: DeserializeOwned>(reply: &[u8]) -> Result<T> {
+    serde_json::from_slice(reply).map_err(|error| {
+        let message = format!("The server's reply was not understood: {error}");
+        Error::new(Code::Internal, message)
+    })
+}
+
+fn failed(error: reqwest::Error) -> Failure {
+    if error.is_connect() {
+        let message = format!("Could not reach the server: {}", cause(&error));
+        return Failure::Unsent(Error::new(Code::Unreachable, message));
+    }
+    Failure::Lost(Error::new(Code::Unreachable, lost(&error)))
+}
+
+fn lost(error: &reqwest::Error) -> String {
+    let cause = if error.is_timeout() {
+        "it took too long".into()
+    } else {
+        cause(error)
+    };
+    format!("The server did not answer, so it may or may not have done this: {cause}")
+}
+
+/// The innermost reason for `error`, which says the most.
+fn cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut inner = error;
+    while let Some(source) = inner.source() {
+        inner = source;
+    }
+    inner.to_string()
+}
+
+/// What an answer other than success means. A proxy's answer with no error
+/// of ours in it says only that the server was out of reach.
+fn refused(status: StatusCode, body: &[u8]) -> Failure {
+    if let Ok(error) = serde_json::from_slice::<Error>(body) {
+        return Failure::Answered(error);
+    }
+    let message = format!("The server is out of reach ({status}).");
+    match status {
+        StatusCode::SERVICE_UNAVAILABLE => {
+            Failure::Answered(Error::new(Code::Unavailable, message))
+        }
+        StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT => {
+            Failure::Lost(Error::new(Code::Unreachable, message))
+        }
+        _ => Failure::Answered(Error::new(
+            Code::Internal,
+            format!("The server failed ({status})."),
+        )),
+    }
+}
+
+/// A stream of JSON lines.
+struct Lines {
+    response: reqwest::Response,
+    buffer: Vec<u8>,
+}
+
+impl Lines {
+    /// The next value, or None once the stream ends, breaks, goes quiet for
+    /// too long, or sends something that is not one.
+    async fn next<T: DeserializeOwned>(&mut self) -> Option<T> {
+        loop {
+            if let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<u8> = self.buffer.drain(..=end).collect();
+                if line.trim_ascii().is_empty() {
+                    continue;
+                }
+                return serde_json::from_slice(&line).ok();
+            }
+            let chunk = tokio::time::timeout(SILENCE, self.response.chunk()).await;
+            self.buffer.extend_from_slice(&chunk.ok()?.ok()??);
+        }
+    }
+}
+
+/// How a watch carries on after a lost connection.
+trait Resume: Send + 'static {
+    type Item: DeserializeOwned + Send;
+
+    /// Where to carry on from.
+    fn at(&self) -> Url;
+
+    /// What to pass on of `item`. None if the stream went wrong, and has to
+    /// be started again.
+    fn pass(&mut self, item: Self::Item) -> Option<Vec<Self::Item>>;
+
+    /// The connection was lost.
+    fn lost(&mut self) {}
+}
+
+/// Pass on what `lines` brings, starting it again whenever it is lost, until
+/// the receiver is dropped or the server refuses for good.
+fn watch<R: Resume>(http: Http, lines: Lines, mut resume: R) -> mpsc::Receiver<R::Item> {
+    let (sender, receiver) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut lines = lines;
+        loop {
+            while let Some(item) = lines.next().await {
+                let Some(items) = resume.pass(item) else {
+                    break;
+                };
+                for item in items {
+                    if sender.send(item).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            resume.lost();
+            lines = loop {
+                let opened = tokio::select! {
+                    () = sender.closed() => return,
+                    opened = http.open(resume.at()) => opened,
+                };
+                match opened {
+                    Ok(lines) => break lines,
+                    Err(error) if error.code.is_transient() => {}
+                    Err(_) => return,
+                }
+            };
+        }
+    });
+    receiver
+}
+
+struct AllRuns(Url);
+
+impl Resume for AllRuns {
+    type Item = Vec<Run>;
+
+    fn at(&self) -> Url {
+        self.0.clone()
+    }
+
+    fn pass(&mut self, runs: Vec<Run>) -> Option<Vec<Vec<Run>>> {
+        Some(vec![runs])
+    }
+}
+
+/// What a run's watch has passed on, to carry on from without losing or
+/// repeating anything.
+struct Follow {
+    url: Url,
+    after: i64,
+    waiting: Vec<String>,
+    /// The live text passed on since the last saved event.
+    text: String,
+    /// The connection was started again, and has not yet sent the reply so
+    /// far, which is its first live text.
+    catching_up: bool,
+}
+
+impl Resume for Follow {
+    type Item = Update;
+
+    fn at(&self) -> Url {
+        let mut url = self.url.clone();
+        url.query_pairs_mut()
+            .append_pair("after", &self.after.to_string());
+        url
+    }
+
+    fn pass(&mut self, update: Update) -> Option<Vec<Update>> {
+        let pass = match update {
+            Update::Saved { seq, .. } if seq <= self.after => vec![],
+            Update::Saved { seq, .. } if seq != self.after + 1 => return None,
+            Update::Saved { seq, event } => {
+                self.after = seq;
+                self.text.clear();
+                self.catching_up = false;
+                vec![Update::Saved { seq, event }]
+            }
+            Update::Waiting(texts) if texts == self.waiting => vec![],
+            Update::Waiting(texts) => {
+                self.waiting = texts.clone();
+                vec![Update::Waiting(texts)]
+            }
+            Update::Live(Live::Restart) => {
+                self.text.clear();
+                self.catching_up = false;
+                vec![Update::Live(Live::Restart)]
+            }
+            Update::Live(Live::Text(text)) if std::mem::take(&mut self.catching_up) => {
+                let mut pass = Vec::new();
+                let rest = match text.strip_prefix(self.text.as_str()) {
+                    Some(rest) => rest.to_owned(),
+                    None => {
+                        // The reply started again while the connection was lost.
+                        if !self.text.is_empty() {
+                            pass.push(Update::Live(Live::Restart));
+                        }
+                        text.clone()
+                    }
+                };
+                self.text = text;
+                if !rest.is_empty() {
+                    pass.push(Update::Live(Live::Text(rest)));
+                }
+                pass
+            }
+            Update::Live(Live::Text(text)) if text.is_empty() => vec![],
+            Update::Live(Live::Text(text)) => {
+                self.text.push_str(&text);
+                vec![Update::Live(Live::Text(text))]
+            }
+        };
+        Some(pass)
+    }
+
+    fn lost(&mut self) {
+        self.catching_up = true;
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn follow() -> Follow {
+        Follow {
+            url: Url::parse("http://127.0.0.1/v1/runs/r/watch").unwrap(),
+            after: 0,
+            waiting: Vec::new(),
+            text: String::new(),
+            catching_up: false,
+        }
+    }
+
+    fn text(text: &str) -> Update {
+        Update::Live(Live::Text(text.into()))
+    }
+
+    #[test]
+    fn a_reconnected_watch_repeats_no_text() {
+        let mut follow = follow();
+        assert_eq!(follow.pass(text("Hel")), Some(vec![text("Hel")]));
+        follow.lost();
+        assert_eq!(follow.pass(Update::Waiting(vec![])), Some(vec![]));
+        assert_eq!(follow.pass(text("Hello")), Some(vec![text("lo")]));
+        assert_eq!(follow.pass(text(" you")), Some(vec![text(" you")]));
+
+        // The reply started again while the connection was lost.
+        follow.lost();
+        let restart = Update::Live(Live::Restart);
+        assert_eq!(follow.pass(text("Hi")), Some(vec![restart, text("Hi")]));
+    }
+
+    #[test]
+    fn a_watch_neither_skips_nor_repeats_an_event() {
+        let mut follow = follow();
+        let saved = |seq| Update::Saved {
+            seq,
+            event: Event::User { text: "hi".into() },
+        };
+        assert_eq!(follow.pass(saved(1)), Some(vec![saved(1)]));
+        assert_eq!(follow.pass(saved(1)), Some(vec![]));
+        assert_eq!(follow.pass(saved(3)), None);
+        assert_eq!(follow.at().query(), Some("after=1"));
+    }
+
+    #[test]
+    fn routes_are_put_under_the_server_url() {
+        let http = Http::new(
+            "http://127.0.0.1:9/base/",
+            Token::Fixed("t".into()),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let url = http.url(routes::MESSAGES, Some("a/b"));
+        assert_eq!(url.path(), "/base/v1/runs/a%2Fb/messages");
+        assert!(Http::new("file:///x", Token::Fixed("t".into()), Duration::ZERO).is_err());
+    }
+}

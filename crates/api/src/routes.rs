@@ -1,0 +1,41 @@
+//! Every route, for [`crate::router`] and the clients alike. `{run}` stands
+//! for a run's id. Replies are JSON, or for a watch, one JSON value per line
+//! with a blank line every [`crate::HEARTBEAT`] when there is nothing else.
+
+// The app's, with the install token.
+
+/// GET: [`crate::LoginStatus`]. PUT [`crate::PushLogin`]: the same. DELETE:
+/// revoke the sign-in and forget it.
+pub const LOGIN: &str = "/v1/login";
+/// GET: an [`crate::AccessToken`], for runs on the desktop.
+pub const LOGIN_TOKEN: &str = "/v1/login/token";
+/// GET: the runs, newest activity first. POST [`crate::NewRun`]: the [`crate::Run`].
+pub const RUNS: &str = "/v1/runs";
+/// GET: the runs now, and again whenever one changes.
+pub const WATCH_RUNS: &str = "/v1/runs/watch";
+/// GET: the [`crate::Run`].
+pub const RUN: &str = "/v1/runs/{run}";
+/// GET `?after=N`: [`crate::Update`]s, from just after event N.
+pub const WATCH_RUN: &str = "/v1/runs/{run}/watch";
+/// POST [`crate::Message`]: leave it for the agent, starting the run again
+/// if it is idle.
+pub const MESSAGES: &str = "/v1/runs/{run}/messages";
+/// POST [`crate::AnswerTo`]: answer the question the run stopped at. Does
+/// nothing if it is no longer waiting for that.
+pub const ANSWER: &str = "/v1/runs/{run}/answer";
+/// POST: stop the run. Does nothing if it is not working or asking.
+pub const CANCEL: &str = "/v1/runs/{run}/cancel";
+
+// A runner's, with its pod's token, for its own run only.
+
+/// GET: [`crate::Loaded`].
+pub const RUNNER: &str = "/v1/runner/runs/{run}";
+/// POST [`crate::Save`]: [`crate::Saved`].
+pub const SAVE: &str = "/v1/runner/runs/{run}/save";
+/// POST [`crate::LiveText`]: show it to watchers.
+pub const LIVE: &str = "/v1/runner/runs/{run}/live";
+/// GET: [`crate::Stop`], as soon as the user presses Stop, or after
+/// [`crate::STOP_POLL`] if they did not.
+pub const STOP: &str = "/v1/runner/runs/{run}/stop";
+/// GET: an [`crate::AccessToken`].
+pub const RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/token";

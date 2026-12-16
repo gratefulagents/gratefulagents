@@ -1,0 +1,505 @@
+//! The one contract between the desktop app, the server and the runners in
+//! pods: plain HTTP and JSON. [`routes`] names every route, [`router`] serves
+//! them from any [`Server`], and [`Client`] and [`RunnerClient`] call them.
+//!
+//! The rules the types cannot say:
+//!
+//! - **Callers.** The app sends the install token. A runner sends its pod's own
+//!   token and reaches only its own run, which the router checks. A runner may
+//!   act only while it is its run's latest [`Runner`] and the run is running:
+//!   the server checks this in the same step as each change and otherwise
+//!   answers [`Code::Replaced`], after which the runner must stop. Starting a
+//!   run again always makes a new runner, and stops the one before.
+//! - **Events** are numbered from 1 without gaps, and only ever added. Only a
+//!   runner adds them. What the user says waits as an input until the runner
+//!   takes it. Changes to one run happen one at a time.
+//! - **Saving** is safe to repeat. Each [`Save`] names `after`, the last event
+//!   the runner knows is saved. If that is the run's last event, the change is
+//!   made. If there are more, they can only be from this same save, sent
+//!   before and its reply lost: if they are what it saves
+//!   ([`Change::repeated`]), the server answers as it did then and changes
+//!   nothing; otherwise [`Code::Conflict`].
+//! - `finish` with `done`, and `wait`, end or idle nothing if the user wrote in
+//!   the meantime: those inputs are saved and returned instead.
+//! - **Watching** a run sends the events after `after`, then what is waiting
+//!   (always, even if nothing), then the reply so far as one piece of live
+//!   text, then each change. Live text only ever follows the last event sent.
+//! - **Errors.** [`Code::Unavailable`] means nothing was done, so anything may
+//!   be sent again. With no complete reply, send again only what is safe to
+//!   repeat: everything except a message, and live text. Any other code
+//!   answers the same every time.
+//! - The ChatGPT refresh token goes in with `PUT /v1/login` and never comes
+//!   out. The server is the only place that refreshes.
+
+mod client;
+#[cfg(feature = "test-server")]
+pub mod contract;
+mod error;
+#[cfg(feature = "test-server")]
+mod memory;
+pub mod routes;
+mod server;
+#[cfg(feature = "test-server")]
+pub mod testing;
+
+use std::time::Duration;
+
+use runner_core::event::{Answer, Event, Live, Outcome};
+use serde::{Deserialize, Serialize};
+
+pub use client::{Client, RunnerClient};
+pub use error::{Code, Error};
+pub use server::{Caller, Launcher, Server, router};
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// How long the server holds a runner's stop request open before answering
+/// that nothing happened yet.
+pub const STOP_POLL: Duration = Duration::from_secs(20);
+
+/// How often a stream sends a blank line when there is nothing else to send.
+pub const HEARTBEAT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub title: String,
+    /// A public Git repository, by its https URL.
+    pub repo: String,
+    pub branch: String,
+    pub model: String,
+    pub mode: Mode,
+    pub status: Status,
+    /// Milliseconds since 1970.
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Ask,
+    Plan,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Running,
+    /// Idle until the user answers the question its events end with.
+    Asking,
+    Done,
+    Stopped,
+    Limit,
+    Failed,
+    /// Its runner went away while it was running.
+    Interrupted,
+}
+
+impl From<&Outcome> for Status {
+    fn from(outcome: &Outcome) -> Self {
+        match outcome {
+            Outcome::Done => Self::Done,
+            Outcome::Stopped => Self::Stopped,
+            Outcome::Limit => Self::Limit,
+            Outcome::Failed { .. } => Self::Failed,
+        }
+    }
+}
+
+/// A run to start. The client chooses its id, so that sending it again makes
+/// no second run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewRun {
+    pub id: String,
+    pub repo: String,
+    pub branch: String,
+    pub prompt: String,
+    pub model: String,
+    pub mode: Mode,
+}
+
+impl NewRun {
+    pub fn new(repo: &str, branch: &str, prompt: &str, model: &str, mode: Mode) -> Self {
+        Self {
+            id: uuid::Uuid::now_v7().to_string(),
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: prompt.into(),
+            model: model.into(),
+            mode,
+        }
+    }
+
+    /// This run trimmed, or what is wrong with it. Every server checks a new
+    /// run with this.
+    pub fn checked(self) -> Result<Self> {
+        let bad = |message: &str| Err(Error::new(Code::BadRequest, message));
+        let plain = |text: &str| {
+            !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+        };
+        let (repo, branch, model) = (self.repo.trim(), self.branch.trim(), self.model.trim());
+        if uuid::Uuid::parse_str(&self.id).is_err() {
+            return bad("The run's id must be a UUID.");
+        }
+        let host = repo
+            .strip_prefix("https://")
+            .and_then(|rest| rest.split('/').next());
+        if !plain(repo) || host.is_none_or(str::is_empty) || repo.len() > 2048 {
+            return bad("The repository must be a public Git URL starting with https://.");
+        }
+        if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
+            return bad("That is not a branch name.");
+        }
+        if self.prompt.trim().is_empty() {
+            return bad("Say what you want done.");
+        }
+        if !plain(model) {
+            return bad("Choose a model.");
+        }
+        Ok(Self {
+            repo: repo.into(),
+            branch: branch.into(),
+            prompt: self.prompt.trim().into(),
+            model: model.into(),
+            ..self
+        })
+    }
+}
+
+/// A run's title: the first line of its prompt, shortened.
+pub fn title(prompt: &str) -> String {
+    const MAX: usize = 80;
+    let line = prompt.lines().next().unwrap_or_default().trim();
+    if line.chars().count() <= MAX {
+        return line.to_owned();
+    }
+    let short: String = line.chars().take(MAX - 1).collect();
+    format!("{}…", short.trim_end())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Message {
+    pub text: String,
+}
+
+impl Message {
+    /// The text to leave for the agent, or why there is none.
+    pub fn checked(&self) -> Result<&str> {
+        let text = self.text.trim();
+        if text.is_empty() {
+            return Err(Error::new(Code::BadRequest, "The message is empty."));
+        }
+        Ok(text)
+    }
+}
+
+/// What the user says to the question a run stopped at.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerTo {
+    pub call_id: String,
+    pub answer: Answer,
+}
+
+/// What watching a run reports, in order, as `service::Update` does locally.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Update {
+    /// An event was saved. Any live text before it is now part of it.
+    Saved { seq: i64, event: Event },
+    /// Progress that is not saved yet.
+    Live(#[serde(with = "LiveForm")] Live),
+    /// The messages the agent has not read yet, replacing any reported before.
+    Waiting(Vec<String>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(
+    remote = "Live",
+    tag = "type",
+    content = "text",
+    rename_all = "snake_case"
+)]
+enum LiveForm {
+    Text(String),
+    Restart,
+}
+
+/// What the server holds of the ChatGPT sign-in. Never the tokens.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoginStatus {
+    pub signed_in: bool,
+    pub account_id: Option<String>,
+}
+
+/// A ChatGPT sign-in made on the desktop, handed to the server for good.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PushLogin {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub id_token: Option<String>,
+    /// When the access token expires, in seconds since 1970.
+    pub expires_at: i64,
+    pub account_id: Option<String>,
+}
+
+impl std::fmt::Debug for PushLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushLogin")
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A ChatGPT access token that works for at least another minute. Ask again
+/// before each model call rather than keeping it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessToken {
+    pub access_token: String,
+    pub account_id: Option<String>,
+    /// Seconds since 1970.
+    pub expires_at: i64,
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessToken")
+            .field("account_id", &self.account_id)
+            .field("expires_at", &self.expires_at)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One start of a run's agent. Each start of a run has a higher `attempt`
+/// than the one before, and only the latest may change the run.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Runner {
+    pub run: String,
+    pub attempt: i64,
+}
+
+/// What a runner starts from. Its events are numbered from 1.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Loaded {
+    pub run: Run,
+    pub events: Vec<Event>,
+}
+
+/// One change a runner makes, following the event numbered `after`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Save {
+    pub after: i64,
+    pub change: Change,
+}
+
+/// The changes of [`runner_core::Store`], one for each of its methods.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Change {
+    TakeInputs,
+    Append { events: Vec<Event> },
+    Wait { question: Option<Event> },
+    Finish { outcome: Outcome },
+}
+
+impl Change {
+    /// Whether a runner may make this change. What it saves never looks like
+    /// the user's inputs, which lets [`Change::repeated`] tell them apart.
+    pub fn check(&self) -> Result<()> {
+        let fits = match self {
+            Self::TakeInputs | Self::Finish { .. } | Self::Wait { question: None } => true,
+            Self::Append { events } => events
+                .iter()
+                .all(|event| matches!(event, Event::Assistant { .. } | Event::ToolResult { .. })),
+            Self::Wait {
+                question: Some(question),
+            } => matches!(question, Event::Asked { .. }),
+        };
+        if !fits {
+            return Err(Error::new(
+                Code::BadRequest,
+                "A runner cannot save that event.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// If `saved`, the events after the save's `after`, are what this change
+    /// saves, the inputs its reply returned. None if they are not: the save
+    /// conflicts with the run.
+    pub fn repeated(&self, saved: &[Event]) -> Option<Vec<Event>> {
+        let inputs = |events: &[Event]| {
+            events
+                .iter()
+                .all(|event| matches!(event, Event::User { .. } | Event::Answered { .. }))
+                .then(|| events.to_vec())
+        };
+        match self {
+            Self::TakeInputs => inputs(saved),
+            Self::Append { events } => (saved == events.as_slice()).then(Vec::new),
+            Self::Wait { question } => inputs(saved.strip_prefix(question.as_slice())?),
+            Self::Finish { outcome } => match saved.split_last()? {
+                (Event::Finished { outcome: ended }, before) if ended == outcome => {
+                    inputs(before).map(|_| Vec::new())
+                }
+                _ if *outcome == Outcome::Done => inputs(saved),
+                _ => None,
+            },
+        }
+    }
+}
+
+/// The reply to a [`Save`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Saved {
+    /// The number of the run's last event now.
+    pub last: i64,
+    /// What the [`runner_core::Store`] method returns: the user's inputs this
+    /// change moved into the events, for the agent to read now.
+    pub inputs: Vec<Event>,
+}
+
+/// Progress on the reply that follows the event numbered `after`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LiveText {
+    pub after: i64,
+    pub live: Vec<LiveItem>,
+}
+
+/// One piece of [`Live`] progress, as it crosses the network.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveItem(#[serde(with = "LiveForm")] pub Live);
+
+/// The reply to a runner asking whether to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stop {
+    pub stop: bool,
+}
+
+/// An empty JSON object, the reply when there is nothing more to say.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Empty {}
+
+#[cfg(test)]
+mod tests {
+    use runner_core::event::ToolStatus;
+
+    use super::*;
+
+    fn user(text: &str) -> Event {
+        Event::User { text: text.into() }
+    }
+
+    fn result() -> Event {
+        Event::ToolResult {
+            call_id: "c1".into(),
+            status: ToolStatus::Ok,
+            output: String::new(),
+        }
+    }
+
+    fn asked() -> Event {
+        Event::Asked {
+            call_id: "c1".into(),
+            tool: "shell".into(),
+            scope: "ls".into(),
+            reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_repeat_is_told_by_the_events_it_saved() {
+        let finished = |outcome| Event::Finished { outcome };
+        let append = Change::Append {
+            events: vec![result()],
+        };
+        assert_eq!(append.repeated(&[result()]), Some(vec![]));
+        assert_eq!(append.repeated(&[result(), result()]), None);
+        let take = Change::TakeInputs;
+        assert_eq!(take.repeated(&[user("a")]), Some(vec![user("a")]));
+        assert_eq!(take.repeated(&[result()]), None);
+
+        let wait = Change::Wait {
+            question: Some(asked()),
+        };
+        assert_eq!(wait.repeated(&[asked()]), Some(vec![]));
+        assert_eq!(wait.repeated(&[asked(), user("a")]), Some(vec![user("a")]));
+        assert_eq!(wait.repeated(&[user("a")]), None);
+
+        let done = Change::Finish {
+            outcome: Outcome::Done,
+        };
+        assert_eq!(done.repeated(&[user("a")]), Some(vec![user("a")]));
+        assert_eq!(done.repeated(&[finished(Outcome::Done)]), Some(vec![]));
+        assert_eq!(done.repeated(&[finished(Outcome::Stopped)]), None);
+        let stopped = Change::Finish {
+            outcome: Outcome::Stopped,
+        };
+        let ended = [user("a"), finished(Outcome::Stopped)];
+        assert_eq!(stopped.repeated(&ended), Some(vec![]));
+        // Not an append whose reply was lost and then given up on.
+        let after_append = [result(), finished(Outcome::Stopped)];
+        assert_eq!(stopped.repeated(&after_append), None);
+        assert_eq!(stopped.repeated(&[user("a")]), None);
+    }
+
+    #[test]
+    fn updates_read_back_as_they_were_written() {
+        for update in [
+            Update::Saved {
+                seq: 1,
+                event: user("hi"),
+            },
+            Update::Live(Live::Text("so far".into())),
+            Update::Live(Live::Restart),
+            Update::Waiting(vec!["more".into()]),
+        ] {
+            let json = serde_json::to_string(&update).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Update>(&json).unwrap(),
+                update,
+                "{json}"
+            );
+        }
+        let json = serde_json::to_string(&Update::Live(Live::Text("x".into()))).unwrap();
+        assert_eq!(json, r#"{"live":{"type":"text","text":"x"}}"#);
+    }
+
+    #[test]
+    fn a_new_run_is_checked() {
+        let good = NewRun::new(
+            "https://github.com/o/r",
+            "main",
+            " Fix it ",
+            "gpt-5",
+            Mode::Auto,
+        );
+        assert_eq!(good.clone().checked().unwrap().prompt, "Fix it");
+        for bad in [
+            NewRun {
+                id: "1".into(),
+                ..good.clone()
+            },
+            NewRun {
+                repo: "file:///etc".into(),
+                ..good.clone()
+            },
+            NewRun {
+                repo: "https:///x".into(),
+                ..good.clone()
+            },
+            NewRun {
+                branch: "--upload-pack=x".into(),
+                ..good.clone()
+            },
+            NewRun {
+                prompt: " ".into(),
+                ..good.clone()
+            },
+        ] {
+            assert_eq!(bad.checked().unwrap_err().code, Code::BadRequest);
+        }
+        assert_eq!(serde_json::to_string(&Mode::Plan).unwrap(), r#""plan""#);
+    }
+}

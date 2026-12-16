@@ -1,0 +1,393 @@
+//! The in-memory server: the contract, and whole runs of the real agent with
+//! a scripted model through the clients, while faults are injected.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use api::testing::TestServer;
+use api::{Client, Code, Mode, NewRun, PushLogin, Run, RunnerClient, Status, Update};
+use rig_core::http_client::DynHttpClient;
+use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::Store;
+use runner_core::agent::Agent;
+use runner_core::chatgpt::ChatGpt;
+use runner_core::event::{Event, Live, Outcome, ToolStatus};
+use runner_core::tools::Tools;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+api::contract_tests!(TestServer::start);
+
+/// An unsigned token for `acct_1` that expires in 2100.
+const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
+
+fn reply(output: &[Value]) -> MockHttpResponse {
+    let mut events = Vec::new();
+    for (index, item) in output.iter().enumerate() {
+        events.push(
+            json!({"type": "response.output_item.added", "output_index": index, "item": item}),
+        );
+        if item["type"] == "message" {
+            events.push(
+                json!({"type": "response.output_text.delta", "output_index": index,
+                "content_index": 0, "item_id": item["id"], "delta": item["content"][0]["text"]}),
+            );
+        }
+        events.push(
+            json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+        );
+    }
+    events.push(json!({"type": "response.completed", "response": {
+        "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
+        "model": "gpt-test", "output": output,
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+    }}));
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    MockHttpResponse::success_typed(body, "text/event-stream")
+}
+
+fn says(text: &str) -> Value {
+    json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+           "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+fn calls(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name,
+           "arguments": arguments.to_string(), "status": "completed"})
+}
+
+/// A server signed in to a scripted model, and an operator that runs the real
+/// agent for each runner the server starts, as a pod would.
+struct Fixture {
+    server: TestServer,
+    model: SequencedHttpClient,
+    workspace: TempDir,
+}
+
+impl Fixture {
+    async fn new(replies: impl IntoIterator<Item = MockHttpResponse>) -> Self {
+        let server = TestServer::start().await;
+        let login = PushLogin {
+            access_token: TOKEN.into(),
+            refresh_token: "refresh".into(),
+            id_token: None,
+            expires_at: 4_102_444_800,
+            account_id: Some("acct_1".into()),
+        };
+        server.client().push_login(&login).await.unwrap();
+        let model = SequencedHttpClient::new(replies);
+        let workspace = tempfile::tempdir().unwrap();
+        let operator = operate(server.clone(), model.clone(), workspace.path().into());
+        tokio::spawn(operator);
+        Self {
+            server,
+            model,
+            workspace,
+        }
+    }
+
+    async fn start(&self, prompt: &str) -> Run {
+        let new = new_run(prompt);
+        self.server.client().create_run(&new).await.unwrap()
+    }
+}
+
+fn new_run(prompt: &str) -> NewRun {
+    let repo = "https://example.com/team/repo.git";
+    NewRun::new(repo, "main", prompt, "gpt-test", Mode::Auto)
+}
+
+async fn operate(server: TestServer, model: SequencedHttpClient, workspace: PathBuf) {
+    while let Some((runner, run)) = server.launches().next_within(Duration::from_secs(60)).await {
+        let client = server.runner_client(&runner);
+        let model = DynHttpClient::new(model.clone());
+        tokio::spawn(drive(client, model, workspace.clone(), run.model));
+    }
+}
+
+/// What a pod does: run the agent, stop it when told to, and record a
+/// failure unless it was replaced.
+async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, model: String) {
+    let cancel = CancellationToken::new();
+    let stop = tokio::spawn({
+        let (client, cancel) = (client.clone(), cancel.clone());
+        async move {
+            if client.stopped().await.is_ok() {
+                cancel.cancel();
+            }
+        }
+    });
+    let agent = Agent {
+        store: client.clone(),
+        model: ChatGpt {
+            tokens: client.clone(),
+            http,
+            model,
+        },
+        tools: Tools {
+            outputs: workspace.join(".outputs"),
+            workspace,
+            sandbox: None,
+        },
+    };
+    if let Err(error) = agent.run(&cancel).await {
+        let replaced = error
+            .downcast_ref::<api::Error>()
+            .is_some_and(|error| error.code == Code::Replaced);
+        if !replaced {
+            let error = format!("{error:#}");
+            let _ = Store::finish(&client, Outcome::Failed { error }).await;
+        }
+    }
+    stop.abort();
+}
+
+/// Every update from the start until `done` accepts one, that one included.
+async fn until(client: &Client, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
+    let mut updates = client.watch_run(&run.id, 0).await.unwrap();
+    let mut seen = Vec::new();
+    let wait = async {
+        while let Some(update) = updates.recv().await {
+            let last = done(&update);
+            seen.push(update);
+            if last {
+                return;
+            }
+        }
+        panic!("the run's updates ended early: {seen:#?}");
+    };
+    if tokio::time::timeout(Duration::from_secs(30), wait)
+        .await
+        .is_err()
+    {
+        panic!("timed out");
+    }
+    seen
+}
+
+fn finished(update: &Update) -> bool {
+    matches!(
+        update,
+        Update::Saved {
+            event: Event::Finished { .. },
+            ..
+        }
+    )
+}
+
+/// The saved events in `updates`, which must be numbered from 1 in order.
+fn saved(updates: &[Update]) -> Vec<Event> {
+    let mut events = Vec::new();
+    for update in updates {
+        if let Update::Saved { seq, event } = update {
+            assert_eq!(*seq, events.len() as i64 + 1, "{updates:#?}");
+            events.push(event.clone());
+        }
+    }
+    events
+}
+
+/// Check that the live text shown for each reply is never more than what
+/// was then saved of it: none lost to a restart is shown twice.
+fn shows_no_text_twice(updates: &[Update]) {
+    let mut shown = String::new();
+    for update in updates {
+        match update {
+            Update::Live(Live::Text(text)) => shown.push_str(text),
+            Update::Live(Live::Restart) => shown.clear(),
+            Update::Saved { event, .. } => {
+                if let Event::Assistant { text, .. } = event {
+                    assert!(text.starts_with(&shown), "{shown:?} for {text:?}");
+                }
+                shown.clear();
+            }
+            Update::Waiting(_) => {}
+        }
+    }
+}
+
+fn user(text: &str) -> Event {
+    Event::User { text: text.into() }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_run_goes_through_the_clients_despite_faults() {
+    let patch = "*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch";
+    let fixture = Fixture::new([
+        reply(&[
+            says("Creating it."),
+            calls("c1", "apply_patch", json!({"patch": patch})),
+        ]),
+        reply(&[calls("c2", "read_file", json!({"path": "hello.txt"}))]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let faults = fixture.server.faults();
+    faults.lose_every_reply("/save", 2);
+    faults.cut_streams_after(Some(2));
+    let run = fixture.start("Make hello.txt\nsaying hi").await;
+    faults.away(Duration::from_millis(300));
+
+    let client = fixture.server.client();
+    let updates = until(&client, &run, finished).await;
+    shows_no_text_twice(&updates);
+    let events = saved(&updates);
+    let [
+        Event::User { .. },
+        Event::Assistant { text, .. },
+        Event::ToolResult {
+            status: ToolStatus::Ok,
+            ..
+        },
+        Event::Assistant { .. },
+        Event::ToolResult { output, .. },
+        Event::Assistant { text: last, .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!((text.as_str(), last.as_str()), ("Creating it.", "Done."));
+    assert!(output.contains("hi"), "{output}");
+    let file = std::fs::read_to_string(fixture.workspace.path().join("hello.txt"));
+    assert_eq!(file.unwrap(), "hi\n");
+    assert_eq!(
+        fixture.model.requests().len(),
+        3,
+        "no model call was repeated"
+    );
+    assert!(faults.injected() >= 6, "only {} faults", faults.injected());
+
+    // What a watch without faults sees is the same.
+    faults.clear();
+    assert_eq!(saved(&until(&client, &run, finished).await), events);
+    assert_eq!(client.run(&run.id).await.unwrap().status, Status::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_cut_anywhere_loses_and_repeats_nothing() {
+    for lines in 1..=5 {
+        let fixture = Fixture::new([
+            reply(&[
+                says("Looking."),
+                calls("c1", "read_file", json!({"path": "a"})),
+            ]),
+            reply(&[
+                says("Again."),
+                calls("c2", "read_file", json!({"path": "b"})),
+            ]),
+            reply(&[says("Neither is there.")]),
+        ])
+        .await;
+        fixture.server.faults().cut_streams_after(Some(lines));
+        let run = fixture.start("Read a and b").await;
+        let client = fixture.server.client();
+        let updates = until(&client, &run, finished).await;
+        shows_no_text_twice(&updates);
+        let events = saved(&updates);
+        assert_eq!(events.len(), 7, "{events:#?}");
+        assert_eq!(events[0], user("Read a and b"));
+        // Seven events need at least ⌈7 / lines⌉ connections.
+        assert!(fixture.server.faults().injected() >= 6 / lines);
+
+        fixture.server.faults().clear();
+        assert_eq!(saved(&until(&client, &run, finished).await), events);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_whose_reply_was_lost_is_saved_once() {
+    let server = TestServer::start().await;
+    let client = server.client();
+    let run = client.create_run(&new_run("go")).await.unwrap();
+    let (runner, _) = server.launches().next().await;
+    let store = server.runner_client(&runner);
+    let faults = server.faults();
+    Store::load(&store).await.unwrap();
+
+    faults.lose_next_reply("/save");
+    assert_eq!(Store::take_inputs(&store).await.unwrap(), [user("go")]);
+    let answer = |text: &str| Event::Assistant {
+        text: text.into(),
+        calls: Vec::new(),
+        usage: Default::default(),
+        compacted: false,
+        native: Default::default(),
+    };
+    let (answer, another) = (answer("one"), answer("two"));
+    faults.lose_next_reply("/save");
+    Store::append(&store, std::slice::from_ref(&answer))
+        .await
+        .unwrap();
+
+    // Every reply lost until the runner gives up: it was saved all the same,
+    // and the runner finds that out before its next save.
+    faults.lose_every_reply("/save", 1);
+    let impatient = store.clone().with_patience(Duration::from_millis(500));
+    let lost = Store::append(&impatient, std::slice::from_ref(&another)).await;
+    let code = lost.unwrap_err().downcast::<api::Error>().unwrap().code;
+    assert_eq!(code, Code::Unreachable);
+    faults.clear();
+    faults.lose_next_reply("/save");
+    assert!(
+        Store::finish(&store, Outcome::Done)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let events = saved(&until(&client, &run, finished).await);
+    let done = Event::Finished {
+        outcome: Outcome::Done,
+    };
+    assert_eq!(events, [user("go"), answer, another, done]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_reaches_a_working_agent_quickly() {
+    let command = json!({"command": "echo started; sleep 30"});
+    let fixture = Fixture::new([reply(&[calls("c1", "shell", command)])]).await;
+    let run = fixture.start("wait").await;
+    let client = fixture.server.client();
+    until(&client, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Assistant { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let pressed = Instant::now();
+    client.cancel_run(&run.id).await.unwrap();
+    let updates = until(&client, &run, finished).await;
+    assert!(
+        pressed.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        pressed.elapsed()
+    );
+    let events = saved(&updates);
+    let [
+        ..,
+        Event::ToolResult {
+            status: ToolStatus::Interrupted,
+            output,
+            ..
+        },
+        Event::Finished {
+            outcome: Outcome::Stopped,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert!(output.contains("started"), "{output}");
+    assert_eq!(client.run(&run.id).await.unwrap().status, Status::Stopped);
+}

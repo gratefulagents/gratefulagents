@@ -1,0 +1,655 @@
+//! What every server must do, as tests any server can be run against. A
+//! server's tests run them all with [`contract_tests!`](crate::contract_tests):
+//!
+//! ```ignore
+//! async fn subject() -> MySubject { /* a fresh server */ }
+//! api::contract_tests!(subject);
+//! ```
+//!
+//! Each test gets its own subject: a fresh server with no sign-in, which
+//! starts and stops runners through a [`Launches`]. The calling crate needs
+//! tokio with the `macros` and `rt-multi-thread` features.
+
+use std::time::Duration;
+
+use runner_core::event::{Answer, Event, Live, Outcome};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, timeout};
+
+use crate::testing::{Launches, TestServer};
+use crate::{
+    Change, Client, Code, Error, LiveItem, LiveText, LoginStatus, Mode, NewRun, PushLogin, Result,
+    Run, Runner, RunnerClient, Save, Saved, Status, Update, routes,
+};
+
+/// A server under test.
+pub trait Subject: Send + Sync {
+    fn url(&self) -> String;
+    fn install_token(&self) -> String;
+    /// A token the server takes as `runner`'s pod.
+    fn runner_token(&self, runner: &Runner) -> String;
+    fn launches(&self) -> &Launches;
+}
+
+impl Subject for TestServer {
+    fn url(&self) -> String {
+        TestServer::url(self).into()
+    }
+
+    fn install_token(&self) -> String {
+        TestServer::install_token(self).into()
+    }
+
+    fn runner_token(&self, runner: &Runner) -> String {
+        TestServer::runner_token(self, runner)
+    }
+
+    fn launches(&self) -> &Launches {
+        TestServer::launches(self)
+    }
+}
+
+/// One `#[tokio::test]` for each contract test, each with a subject from the
+/// async function `$subject`.
+#[macro_export]
+macro_rules! contract_tests {
+    ($subject:path) => {
+        $crate::contract_tests!(@each $subject;
+            callers_reach_only_what_is_theirs,
+            a_replaced_runner_may_do_nothing_more,
+            a_save_sent_again_saves_nothing_twice,
+            a_message_while_the_run_finishes_is_read,
+            a_message_while_the_run_asks_is_read,
+            stop_reaches_the_runner_quickly,
+            a_watch_carries_on_from_any_event,
+            the_refresh_token_never_comes_out,
+            a_run_is_made_once_and_listed,
+        );
+    };
+    (@each $subject:path; $($test:ident),* $(,)?) => {
+        $(
+            #[tokio::test(flavor = "multi_thread")]
+            async fn $test() {
+                $crate::contract::$test(&$subject().await).await;
+            }
+        )*
+    };
+}
+
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// A token's expiry long after any test.
+const FAR_OFF: i64 = 4_102_444_800;
+
+pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
+    let (a, runner_a) = start(subject, "a").await;
+    let (b, _) = start(subject, "b").await;
+    let url = subject.url();
+
+    let (status, body) = raw(subject, reqwest::Method::GET, routes::RUNS, None, None).await;
+    assert_eq!(status, 401, "{body}");
+    let error: Error = serde_json::from_str(&body).unwrap();
+    assert_eq!(error.code, Code::Unauthorized);
+    let stranger = Client::new(&url, "not-a-token").unwrap();
+    assert_eq!(code(stranger.runs().await), Code::Unauthorized);
+
+    // Each kind of caller on the other's routes.
+    let pod = subject.runner_token(&runner_a);
+    let pod_as_app = Client::new(&url, &pod).unwrap();
+    assert_eq!(code(pod_as_app.runs().await), Code::Forbidden);
+    assert_eq!(code(pod_as_app.run(&a.id).await), Code::Forbidden);
+    assert_eq!(code(pod_as_app.cancel_run(&a.id).await), Code::Forbidden);
+    let app_as_pod = RunnerClient::new(&url, &a.id, &subject.install_token()).unwrap();
+    assert_eq!(code(app_as_pod.load().await), Code::Forbidden);
+
+    // A pod for one run on another.
+    let elsewhere = RunnerClient::new(&url, &b.id, &pod).unwrap();
+    assert_eq!(code(elsewhere.load().await), Code::Forbidden);
+    let take = Save {
+        after: 0,
+        change: Change::TakeInputs,
+    };
+    assert_eq!(code(elsewhere.save(&take).await), Code::Forbidden);
+    let live = LiveText {
+        after: 0,
+        live: vec![],
+    };
+    assert_eq!(code(elsewhere.post_live(&live).await), Code::Forbidden);
+    assert_eq!(code(elsewhere.token().await), Code::Forbidden);
+    assert_eq!(code(elsewhere.stopped().await), Code::Forbidden);
+    assert!(events(subject, &b.id).await.is_empty());
+
+    let own = runner(subject, &runner_a).load().await.unwrap();
+    assert_eq!(own.run.id, a.id);
+}
+
+pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
+    let app = app(subject);
+    app.push_login(&login("access")).await.unwrap();
+    let (run, first) = start(subject, "go").await;
+    let old = runner(subject, &first);
+    assert!(old.load().await.unwrap().events.is_empty());
+    save(&old, 0, Change::TakeInputs).await.unwrap();
+    let question = Change::Wait {
+        question: Some(asked("c1")),
+    };
+    save(&old, 1, question.clone()).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Asking);
+
+    app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    assert_eq!(second.run, run.id);
+    assert!(second.attempt > first.attempt, "{first:?} then {second:?}");
+    assert!(subject.launches().stopped().contains(&first));
+
+    // Not even what it did before.
+    assert_eq!(code(old.load().await), Code::Replaced);
+    assert_eq!(code(save(&old, 1, question).await), Code::Replaced);
+    assert_eq!(
+        code(save(&old, 2, Change::TakeInputs).await),
+        Code::Replaced
+    );
+    let live = LiveText {
+        after: 2,
+        live: vec![LiveItem(Live::Text("old".into()))],
+    };
+    assert_eq!(code(old.post_live(&live).await), Code::Replaced);
+    assert_eq!(code(old.token().await), Code::Replaced);
+    let told = timeout(Duration::from_secs(2), old.stopped()).await;
+    assert!(matches!(told, Ok(Ok(()))), "the old runner is told to stop");
+
+    let new = runner(subject, &second);
+    assert_eq!(new.load().await.unwrap().events.len(), 2);
+    let answered = Event::Answered {
+        call_id: "c1".into(),
+        answer: Answer::Once,
+    };
+    let taken = save(&new, 2, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [answered]);
+    assert_eq!(new.token().await.unwrap().access_token, "access");
+    assert_eq!(
+        code(save(&old, 3, Change::TakeInputs).await),
+        Code::Replaced
+    );
+}
+
+pub async fn a_save_sent_again_saves_nothing_twice(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+
+    let taken = twice(&one, 0, Change::TakeInputs).await;
+    assert_eq!(taken, saved(1, [user("go")]));
+    let appended = twice(&one, 1, append([reply("one")])).await;
+    assert_eq!(appended, saved(2, []));
+    app.send_message(&run.id, "more").await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    assert_eq!(twice(&one, 2, done).await, saved(3, [user("more")]));
+    assert_eq!(status(subject, &run).await, Status::Running);
+    let question = Change::Wait {
+        question: Some(asked("c1")),
+    };
+    assert_eq!(twice(&one, 3, question).await, saved(4, []));
+    assert_eq!(status(subject, &run).await, Status::Asking);
+    let all = [user("go"), reply("one"), user("more"), asked("c1")];
+    assert_eq!(events(subject, &run.id).await, all);
+
+    // Something else after an event that already has a follower, or after
+    // one there is not.
+    let other = save(&one, 3, append([reply("two")])).await;
+    assert_eq!(code(other), Code::Conflict);
+    assert_eq!(
+        code(save(&one, 9, Change::TakeInputs).await),
+        Code::Conflict
+    );
+
+    let (run, first) = start(subject, "two").await;
+    let two = runner(subject, &first);
+    twice(&two, 0, Change::TakeInputs).await;
+    app.send_message(&run.id, "late").await.unwrap();
+    let stopped = Change::Finish {
+        outcome: Outcome::Stopped,
+    };
+    assert_eq!(twice(&two, 1, stopped).await, saved(3, []));
+    assert_eq!(status(subject, &run).await, Status::Stopped);
+    let ended = Event::Finished {
+        outcome: Outcome::Stopped,
+    };
+    assert_eq!(
+        events(subject, &run.id).await,
+        [user("two"), user("late"), ended]
+    );
+    let after_end = save(&two, 1, append([reply("x")])).await;
+    assert_eq!(code(after_end), Code::Conflict);
+}
+
+pub async fn a_message_while_the_run_finishes_is_read(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 1, append([reply("done")])).await.unwrap();
+    app.send_message(&run.id, "also this").await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    let carried_on = save(&one, 2, done.clone()).await.unwrap();
+    assert_eq!(carried_on, saved(3, [user("also this")]));
+    assert_eq!(status(subject, &run).await, Status::Running);
+    no_launch(subject).await;
+
+    save(&one, 3, append([reply("ok")])).await.unwrap();
+    assert_eq!(save(&one, 4, done).await.unwrap(), saved(5, []));
+    assert_eq!(status(subject, &run).await, Status::Done);
+
+    app.send_message(&run.id, "again").await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    assert!(second.attempt > first.attempt);
+    assert_eq!(status(subject, &run).await, Status::Running);
+    let two = runner(subject, &second);
+    assert_eq!(two.load().await.unwrap().events.len(), 5);
+    let taken = save(&two, 5, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [user("again")]);
+}
+
+pub async fn a_message_while_the_run_asks_is_read(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    let ask = |id: &str| Change::Wait {
+        question: Some(asked(id)),
+    };
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    app.send_message(&run.id, "wait").await.unwrap();
+    assert_eq!(
+        save(&one, 1, ask("c1")).await.unwrap(),
+        saved(3, [user("wait")])
+    );
+    assert_eq!(status(subject, &run).await, Status::Running);
+    no_launch(subject).await;
+    assert_eq!(save(&one, 3, ask("c2")).await.unwrap(), saved(4, []));
+    assert_eq!(status(subject, &run).await, Status::Asking);
+
+    // An answer to some other question does nothing.
+    app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Asking);
+    no_launch(subject).await;
+
+    // Writing instead starts a runner that reads it.
+    app.send_message(&run.id, "instead").await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    let two = runner(subject, &second);
+    let taken = save(&two, 4, Change::TakeInputs).await.unwrap();
+    assert_eq!(taken.inputs, [user("instead")]);
+
+    save(&two, 5, ask("c3")).await.unwrap();
+    app.answer(&run.id, "c3", Answer::Always).await.unwrap();
+    let (third, _) = subject.launches().next().await;
+    let taken = save(&runner(subject, &third), 6, Change::TakeInputs).await;
+    let answered = Event::Answered {
+        call_id: "c3".into(),
+        answer: Answer::Always,
+    };
+    assert_eq!(taken.unwrap().inputs, [answered]);
+    // Answering again starts nothing.
+    app.answer(&run.id, "c3", Answer::Once).await.unwrap();
+    no_launch(subject).await;
+}
+
+pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    let told = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!told.is_finished(), "nobody pressed Stop");
+    let pressed = Instant::now();
+    app.cancel_run(&run.id).await.unwrap();
+    let told = timeout(Duration::from_secs(1), told).await;
+    assert!(matches!(told, Ok(Ok(Ok(())))), "{told:?}");
+    assert!(pressed.elapsed() < Duration::from_secs(1));
+    // The runner records how it ended.
+    assert_eq!(status(subject, &run).await, Status::Running);
+    let stopped = Change::Finish {
+        outcome: Outcome::Stopped,
+    };
+    save(&one, 1, stopped).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Stopped);
+    app.cancel_run(&run.id).await.unwrap();
+    no_launch(subject).await;
+
+    // One that is asking gets a runner told to stop from the start.
+    let (run, first) = start(subject, "ask").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    let question = Change::Wait {
+        question: Some(asked("c1")),
+    };
+    save(&one, 1, question).await.unwrap();
+    app.cancel_run(&run.id).await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    let told = timeout(Duration::from_secs(1), runner(subject, &second).stopped()).await;
+    assert!(matches!(told, Ok(Ok(()))), "{told:?}");
+}
+
+pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    let mut all = app.watch_run(&run.id, 0).await.unwrap();
+    assert_eq!(next(&mut all).await, Update::Waiting(vec!["go".into()]));
+
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    assert_eq!(next(&mut all).await, saved_update(1, user("go")));
+    assert_eq!(next(&mut all).await, Update::Waiting(vec![]));
+    save(&one, 1, append([reply("one"), reply("two")]))
+        .await
+        .unwrap();
+    assert_eq!(next(&mut all).await, saved_update(2, reply("one")));
+    assert_eq!(next(&mut all).await, saved_update(3, reply("two")));
+
+    // Live text that follows the last event, and none that does not.
+    live(&one, 3, [Live::Text("Hel".into())]).await;
+    assert_eq!(next(&mut all).await, text("Hel"));
+    live(&one, 2, [Live::Text("stale".into())]).await;
+    live(&one, 3, [Live::Text("lo".into())]).await;
+    assert_eq!(next(&mut all).await, text("lo"));
+
+    // From the middle: the rest, then the reply so far.
+    let mut later = app.watch_run(&run.id, 2).await.unwrap();
+    assert_eq!(next(&mut later).await, saved_update(3, reply("two")));
+    assert_eq!(next(&mut later).await, text("Hello"));
+
+    live(&one, 3, [Live::Restart, Live::Text("Hi".into())]).await;
+    assert_eq!(next(&mut all).await, Update::Live(Live::Restart));
+    assert_eq!(next(&mut all).await, text("Hi"));
+    save(&one, 3, append([reply("Hi")])).await.unwrap();
+    assert_eq!(next(&mut all).await, saved_update(4, reply("Hi")));
+    live(&one, 3, [Live::Text("late".into())]).await;
+    app.send_message(&run.id, "more").await.unwrap();
+    assert_eq!(next(&mut all).await, Update::Waiting(vec!["more".into()]));
+    let quiet = timeout(Duration::from_millis(300), all.recv()).await;
+    assert!(quiet.is_err(), "{quiet:?}");
+}
+
+pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {
+    const SECRET: &str = "refresh-6c1d0e83-never-shown";
+    let app = app(subject);
+    assert_eq!(app.login().await.unwrap(), LoginStatus::default());
+    assert_eq!(code(app.access_token().await), Code::SignedOut);
+    let pushed = PushLogin {
+        refresh_token: SECRET.into(),
+        ..login("access")
+    };
+    assert!(!format!("{pushed:?}").contains(SECRET));
+    let (run, first) = start(subject, "go").await;
+    let pod = subject.runner_token(&first);
+    let install = subject.install_token();
+    let at = |route: &str| route.replace("{run}", &run.id);
+    let pushed = serde_json::to_value(&pushed).unwrap();
+    let wrong = json!({"access_token": SECRET, "refresh_token": SECRET, "expires_at": SECRET});
+    use reqwest::Method as M;
+    let requests = [
+        (M::PUT, at(routes::LOGIN), &install, Some(pushed.clone())),
+        (M::PUT, at(routes::LOGIN), &install, Some(wrong)),
+        (M::PUT, at(routes::LOGIN), &pod, Some(pushed)),
+        (M::GET, at(routes::LOGIN), &install, None),
+        (M::GET, at(routes::LOGIN_TOKEN), &install, None),
+        (M::GET, at(routes::RUNNER_TOKEN), &pod, None),
+        (M::GET, at(routes::RUNNER), &pod, None),
+        (M::GET, at(routes::RUNS), &install, None),
+    ];
+    for (method, path, token, body) in requests {
+        let (status, body) = raw(subject, method, &path, Some(token.as_str()), body).await;
+        assert!(!body.contains(SECRET), "{path} ({status}): {body}");
+    }
+    assert!(!format!("{:?}", events(subject, &run.id).await).contains(SECRET));
+
+    let signed_in = LoginStatus {
+        signed_in: true,
+        account_id: Some("acct_1".into()),
+    };
+    assert_eq!(app.login().await.unwrap(), signed_in);
+    assert_eq!(app.access_token().await.unwrap().access_token, "access");
+    let one = runner(subject, &first);
+    assert_eq!(one.token().await.unwrap().access_token, "access");
+    app.delete_login().await.unwrap();
+    assert_eq!(app.login().await.unwrap(), LoginStatus::default());
+    assert_eq!(code(app.access_token().await), Code::SignedOut);
+    assert_eq!(code(one.token().await), Code::SignedOut);
+}
+
+pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
+    let app = app(subject);
+    let mut list = app.watch_runs().await.unwrap();
+    assert!(next(&mut list).await.is_empty());
+
+    let new = new_run("Fix the build\nand the tests");
+    let run = app.create_run(&new).await.unwrap();
+    assert_eq!(run.title, "Fix the build");
+    assert_eq!((run.status, run.mode), (Status::Running, Mode::Auto));
+    assert_eq!(app.create_run(&new).await.unwrap().id, run.id);
+    let (runner, launched) = subject.launches().next().await;
+    assert_eq!(
+        (runner.run.as_str(), launched.id.as_str()),
+        (&*run.id, &*run.id)
+    );
+    no_launch(subject).await;
+    loop {
+        if let [listed] = &next(&mut list).await[..] {
+            assert_eq!(listed.id, run.id);
+            break;
+        }
+    }
+
+    // Newest activity first.
+    let other = start(subject, "other").await.0;
+    assert_eq!(app.runs().await.unwrap()[0].id, other.id);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    app.send_message(&run.id, "more").await.unwrap();
+    assert_eq!(app.runs().await.unwrap()[0].id, run.id);
+    no_launch(subject).await;
+
+    // What is wrong is said, and nothing is made.
+    for bad in [
+        NewRun {
+            prompt: " ".into(),
+            ..new_run("x")
+        },
+        NewRun {
+            repo: "git@github.com:team/repo.git".into(),
+            ..new_run("x")
+        },
+        NewRun {
+            id: "7".into(),
+            ..new_run("x")
+        },
+    ] {
+        assert_eq!(code(app.create_run(&bad).await), Code::BadRequest);
+    }
+    assert_eq!(code(app.send_message(&run.id, " ").await), Code::BadRequest);
+    let missing = uuid::Uuid::now_v7().to_string();
+    assert_eq!(code(app.run(&missing).await), Code::NotFound);
+    assert_eq!(code(app.send_message(&missing, "hi").await), Code::NotFound);
+    assert_eq!(
+        code(app.answer(&missing, "c1", Answer::No).await),
+        Code::NotFound
+    );
+    assert_eq!(code(app.cancel_run(&missing).await), Code::NotFound);
+    assert_eq!(code(app.watch_run(&missing, 0).await), Code::NotFound);
+    assert_eq!(app.runs().await.unwrap().len(), 2);
+}
+
+fn app(subject: &impl Subject) -> Client {
+    let client = Client::new(&subject.url(), &subject.install_token()).unwrap();
+    client.with_patience(PATIENCE)
+}
+
+fn runner(subject: &impl Subject, runner: &Runner) -> RunnerClient {
+    let token = subject.runner_token(runner);
+    let client = RunnerClient::new(&subject.url(), &runner.run, &token).unwrap();
+    client.with_patience(PATIENCE)
+}
+
+fn new_run(prompt: &str) -> NewRun {
+    let repo = "https://example.com/team/repo.git";
+    NewRun::new(repo, "main", prompt, "gpt-test", Mode::Auto)
+}
+
+fn login(access: &str) -> PushLogin {
+    PushLogin {
+        access_token: access.into(),
+        refresh_token: "refresh".into(),
+        id_token: None,
+        expires_at: FAR_OFF,
+        account_id: Some("acct_1".into()),
+    }
+}
+
+/// A new run, and the runner the server started for it.
+async fn start(subject: &impl Subject, prompt: &str) -> (Run, Runner) {
+    let run = app(subject).create_run(&new_run(prompt)).await.unwrap();
+    let (runner, _) = subject.launches().next().await;
+    assert_eq!(runner.run, run.id);
+    (run, runner)
+}
+
+async fn no_launch(subject: &impl Subject) {
+    let launched = subject.launches().next_within(Duration::from_millis(300));
+    assert_eq!(launched.await, None);
+}
+
+async fn status(subject: &impl Subject, run: &Run) -> Status {
+    app(subject).run(&run.id).await.unwrap().status
+}
+
+async fn save(runner: &RunnerClient, after: i64, change: Change) -> Result<Saved> {
+    runner.save(&Save { after, change }).await
+}
+
+/// Make a save, then make it again as if its reply was lost: the reply is
+/// the same, and nothing more is saved.
+async fn twice(runner: &RunnerClient, after: i64, change: Change) -> Saved {
+    let once = save(runner, after, change.clone()).await.unwrap();
+    assert_eq!(save(runner, after, change).await.unwrap(), once);
+    once
+}
+
+async fn live(runner: &RunnerClient, after: i64, live: impl IntoIterator<Item = Live>) {
+    let live = live.into_iter().map(LiveItem).collect();
+    runner.post_live(&LiveText { after, live }).await.unwrap();
+}
+
+async fn next<T>(updates: &mut mpsc::Receiver<T>) -> T {
+    let next = timeout(Duration::from_secs(5), updates.recv()).await;
+    next.expect("an update within 5 seconds")
+        .expect("the watch to go on")
+}
+
+fn code<T: std::fmt::Debug>(result: Result<T>) -> Code {
+    result.expect_err("an error").code
+}
+
+fn user(text: &str) -> Event {
+    Event::User { text: text.into() }
+}
+
+fn reply(text: &str) -> Event {
+    Event::Assistant {
+        text: text.into(),
+        calls: Vec::new(),
+        usage: Default::default(),
+        compacted: false,
+        native: Default::default(),
+    }
+}
+
+fn asked(call_id: &str) -> Event {
+    Event::Asked {
+        call_id: call_id.into(),
+        tool: "shell".into(),
+        scope: "git push".into(),
+        reason: "May I push?".into(),
+    }
+}
+
+fn append<const N: usize>(events: [Event; N]) -> Change {
+    Change::Append {
+        events: events.into(),
+    }
+}
+
+fn saved<const N: usize>(last: i64, inputs: [Event; N]) -> Saved {
+    Saved {
+        last,
+        inputs: inputs.into(),
+    }
+}
+
+fn saved_update(seq: i64, event: Event) -> Update {
+    Update::Saved { seq, event }
+}
+
+fn text(text: &str) -> Update {
+    Update::Live(Live::Text(text.into()))
+}
+
+/// A request as it goes over the wire, and the status and body of its reply.
+async fn raw(
+    subject: &impl Subject,
+    method: reqwest::Method,
+    path: &str,
+    token: Option<&str>,
+    body: Option<serde_json::Value>,
+) -> (u16, String) {
+    let mut request = reqwest::Client::new().request(method, format!("{}{path}", subject.url()));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        request = request
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(body.to_string());
+    }
+    let reply = request.send().await.unwrap();
+    let status = reply.status().as_u16();
+    (status, reply.text().await.unwrap())
+}
+
+/// Every event `run` has saved, as a new watch sends them before what is
+/// waiting, which it always sends.
+async fn events(subject: &impl Subject, run: &str) -> Vec<Event> {
+    let path = routes::WATCH_RUN.replace("{run}", run);
+    let url = format!("{}{path}?after=0", subject.url());
+    let request = reqwest::Client::new()
+        .get(url)
+        .bearer_auth(subject.install_token());
+    let mut reply = request.send().await.unwrap();
+    assert!(reply.status().is_success(), "{}", reply.status());
+    let (mut events, mut buffer) = (Vec::new(), Vec::new());
+    loop {
+        while let Some(end) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line: Vec<u8> = buffer.drain(..=end).collect();
+            if line.trim_ascii().is_empty() {
+                continue;
+            }
+            match serde_json::from_slice(&line).unwrap() {
+                Update::Saved { seq, event } => {
+                    assert_eq!(seq, events.len() as i64 + 1);
+                    events.push(event);
+                }
+                Update::Waiting(_) => return events,
+                Update::Live(live) => panic!("{live:?} came before what is waiting"),
+            }
+        }
+        let chunk = timeout(Duration::from_secs(5), reply.chunk()).await;
+        buffer.extend_from_slice(&chunk.unwrap().unwrap().expect("more of the watch"));
+    }
+}
