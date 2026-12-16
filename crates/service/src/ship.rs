@@ -87,7 +87,9 @@ impl Service {
             None => {
                 // Only what the run changed itself.
                 let idle = !self.at_work(run);
-                let (own, others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
+                let (own, mut others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
+                let alongside = self.alongside(&found, &repo, &scratch, &snapshots, &now);
+                others.extend(alongside.await);
                 let since = names(&repo, &scratch, &start, &now).await;
                 let changed: Vec<String> = since
                     .into_iter()

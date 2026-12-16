@@ -46,7 +46,11 @@ impl Service {
         let now = self.files_now(&repo, &scratch).await?;
         let mut changes = diff(&repo, &scratch, &start, &now, None).await?;
         let idle = !matches!(run.status, Status::Running) && !self.at_work(&run.id);
-        let (_, others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
+        let (_, mut others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
+        others.extend(
+            self.alongside(&run, &repo, &scratch, &snapshots, &now)
+                .await,
+        );
         for file in &mut changes.files {
             file.others = others.contains(&file.path);
         }
@@ -60,6 +64,7 @@ impl Service {
         self.idle(run).await?;
         let path = changes::checked(&seen.path)?;
         let (_, repo, _, start) = self.started(run).await?;
+        self.alone(run, &repo.root).await?;
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
         let changes = diff(&repo, &scratch, &start, &now, Some(path)).await?;
@@ -120,6 +125,72 @@ impl Service {
         Ok((run, repo, snapshots, start))
     }
 
+    /// The files other runs in the same folder changed in turns of theirs
+    /// that went on while one of `run`'s own did, when the files are as
+    /// `now` has them. Who changed those is not known, so they are not the
+    /// run's alone.
+    pub(crate) async fn alongside(
+        &self,
+        run: &Run,
+        repo: &Repo,
+        scratch: &Scratch,
+        snapshots: &[Snapshot],
+        now: &str,
+    ) -> HashSet<String> {
+        let time = clock();
+        let mine = turns(snapshots, time);
+        let mut theirs = HashSet::new();
+        let Ok(runs) = self.0.db.runs().await else {
+            return theirs;
+        };
+        let others = runs.iter().filter(|other| {
+            other.id != run.id && Path::new(&other.workspace).starts_with(&repo.root)
+        });
+        for other in others {
+            let Ok(kept) = self.0.db.snapshots(&other.id).await else {
+                continue;
+            };
+            let at_work = other.status == Status::Running;
+            for Turn {
+                from,
+                to,
+                before,
+                after,
+            } in turns(&kept, time)
+            {
+                let together = mine.iter().any(|turn| from <= turn.to && turn.from <= to);
+                let after = match after {
+                    Some(after) => after.tree.as_str(),
+                    None if at_work => now,
+                    None => continue,
+                };
+                if together {
+                    theirs.extend(names(repo, scratch, &before.tree, after).await);
+                }
+            }
+        }
+        theirs
+    }
+
+    /// Fails if another run is at work in the folder `top` is the top of,
+    /// saying which.
+    pub(crate) async fn alone(&self, run: &str, top: &Path) -> Result<()> {
+        let runs = self.0.db.runs().await?;
+        let other = runs.iter().find(|other| {
+            other.id != run
+                && other.status == Status::Running
+                && Path::new(&other.workspace).starts_with(top)
+        });
+        if let Some(other) = other {
+            bail!(
+                "Another run, “{}”, is at work in this folder. Wait until it is done, or stop it \
+                 first.",
+                other.title
+            );
+        }
+        Ok(())
+    }
+
     /// Whether an agent is at work on `run` now.
     pub fn at_work(&self, run: &str) -> bool {
         lock(&self.0.running).contains_key(run)
@@ -154,6 +225,52 @@ pub(crate) async fn kept_by_git(folder: &Path) -> Result<Repo> {
             folder.display()
         ),
     }
+}
+
+/// A run at work: when it began and ended, in milliseconds since 1970, and
+/// what the files were then. One still at work has no end yet.
+struct Turn<'a> {
+    from: i64,
+    to: i64,
+    before: &'a Snapshot,
+    after: Option<&'a Snapshot>,
+}
+
+/// The turns of a run, from the moments of its files, one not over ending
+/// `now`. Those whose times are not known are left out.
+fn turns(snapshots: &[Snapshot], now: i64) -> Vec<Turn<'_>> {
+    let mut turns = Vec::new();
+    for pair in snapshots.windows(2) {
+        if let [before, after] = pair
+            && !(before.ended && !after.ended)
+            && let (Some(from), Some(to)) = (before.taken, after.taken)
+        {
+            let after = Some(after);
+            turns.push(Turn {
+                from,
+                to,
+                before,
+                after,
+            });
+        }
+    }
+    if let Some(before) = snapshots.last().filter(|last| !last.ended)
+        && let Some(from) = before.taken
+    {
+        turns.push(Turn {
+            from,
+            to: now,
+            before,
+            after: None,
+        });
+    }
+    turns
+}
+
+/// Milliseconds since 1970.
+fn clock() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis() as i64)
 }
 
 /// Keep `tree`, whose new objects are in `scratch`, in the history of `repo`.

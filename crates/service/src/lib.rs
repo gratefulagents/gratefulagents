@@ -702,6 +702,7 @@ impl RunStore {
             ended,
             tree,
             head,
+            taken: None,
         };
         // Without it there is only less to show.
         if self

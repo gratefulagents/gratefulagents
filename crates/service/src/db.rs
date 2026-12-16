@@ -528,19 +528,23 @@ pub struct Snapshot {
     pub tree: String,
     /// The commit checked out then, if there was one.
     pub head: Option<String>,
+    /// When, in milliseconds since 1970, if that is known.
+    pub taken: Option<i64>,
 }
 
 impl Db {
     pub async fn add_snapshot(&self, run: &str, snapshot: &Snapshot) -> Result<()> {
         sqlx::query(
-            "INSERT INTO snapshots (run_id, n, seq, ended, tree, head)
-             SELECT $1, COALESCE(MAX(n), 0) + 1, $2, $3, $4, $5 FROM snapshots WHERE run_id = $1",
+            "INSERT INTO snapshots (run_id, n, seq, ended, tree, head, taken)
+             SELECT $1, COALESCE(MAX(n), 0) + 1, $2, $3, $4, $5, $6 FROM snapshots
+             WHERE run_id = $1",
         )
         .bind(run)
         .bind(snapshot.seq)
         .bind(snapshot.ended)
         .bind(&snapshot.tree)
         .bind(&snapshot.head)
+        .bind(snapshot.taken.unwrap_or_else(now))
         .execute(&self.0)
         .await?;
         Ok(())
@@ -569,20 +573,23 @@ impl Db {
 
     /// In the order they were taken.
     pub async fn snapshots(&self, run: &str) -> Result<Vec<Snapshot>> {
-        sqlx::query("SELECT seq, ended, tree, head FROM snapshots WHERE run_id = $1 ORDER BY n")
-            .bind(run)
-            .fetch_all(&self.0)
-            .await?
-            .iter()
-            .map(|row| {
-                Ok(Snapshot {
-                    seq: row.try_get("seq")?,
-                    ended: row.try_get("ended")?,
-                    tree: row.try_get("tree")?,
-                    head: row.try_get("head")?,
-                })
+        sqlx::query(
+            "SELECT seq, ended, tree, head, taken FROM snapshots WHERE run_id = $1 ORDER BY n",
+        )
+        .bind(run)
+        .fetch_all(&self.0)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(Snapshot {
+                seq: row.try_get("seq")?,
+                ended: row.try_get("ended")?,
+                tree: row.try_get("tree")?,
+                head: row.try_get("head")?,
+                taken: row.try_get("taken")?,
             })
-            .collect()
+        })
+        .collect()
     }
 }
 

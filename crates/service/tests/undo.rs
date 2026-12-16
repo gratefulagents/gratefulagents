@@ -285,3 +285,65 @@ async fn in_a_folder_git_does_not_keep_only_the_conversation_goes_back() {
     fixture.service.undo(&run.id, undoing.from).await.unwrap();
     assert_eq!(read(plain.path().join("plain.txt")), "one\ntwo\n");
 }
+
+#[tokio::test]
+async fn what_another_run_changed_in_the_folder_at_the_same_time_stays() {
+    let fixture = Fixture::new([
+        shell("echo a >> notes.txt && echo a > mine.txt && sleep 3"),
+        shell("echo b >> notes.txt"),
+        says("B is done."),
+        says("A is done."),
+    ])
+    .await;
+    let web = &fixture.web;
+    let first = fixture.service.create_run(web, "gpt-test", "Run A");
+    let first = first.await.unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let second = fixture.service.create_run(web, "gpt-test", "Run B");
+    let second = second.await.unwrap();
+    fixture.over(&second).await;
+    fixture.over(&first).await;
+
+    let undoing = fixture.service.undoing(&first.id).await.unwrap();
+    assert_eq!(undoing.files, ["mine.txt"]);
+    assert_eq!(undoing.kept, ["notes.txt"]);
+    let changes = fixture.service.changes(&first.id).await.unwrap();
+    let notes = changes.files.iter().find(|file| file.path == "notes.txt");
+    assert!(notes.unwrap().others, "{changes:?}");
+    fixture.service.undo(&first.id, undoing.from).await.unwrap();
+    assert!(!web.join("mine.txt").exists());
+    assert_eq!(read(web.join("notes.txt")), "notes\na\nb\n");
+}
+
+#[tokio::test]
+async fn nothing_is_undone_or_taken_back_while_another_run_works_in_the_folder() {
+    let fixture = Fixture::new([
+        shell("echo a >> notes.txt"),
+        says("A is done."),
+        shell("sleep 3"),
+        says("B is done."),
+    ])
+    .await;
+    let web = &fixture.web;
+    let first = fixture.service.create_run(web, "gpt-test", "Run A");
+    let first = first.await.unwrap();
+    fixture.over(&first).await;
+    let seen = fixture.service.changes(&first.id).await.unwrap().files;
+    let second = fixture.service.create_run(web, "gpt-test", "Run B");
+    let second = second.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let refused = fixture.service.undo(&first.id, 1).await.unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("Another run, “Run B”, is at work in this folder"),
+        "{refused}"
+    );
+    let refused = fixture.service.take_back(&first.id, &seen[0], None).await;
+    assert!(refused.unwrap_err().to_string().contains("Run B"));
+    assert_eq!(read(web.join("notes.txt")), "notes\na\n");
+    fixture.over(&second).await;
+    fixture.service.undo(&first.id, 1).await.unwrap();
+    assert_eq!(read(web.join("notes.txt")), "notes\n");
+}

@@ -163,7 +163,8 @@ fn what_undoing_does(undoing: &Undoing) -> String {
             .into(),
         (true, []) => "No file needs to go back.".into(),
         (true, files) => format!(
-            "These files go back to how they were before it: {}.",
+            "These files go back to how they were before it: {}. Anything you changed in them \
+             while it worked goes back too.",
             named(files)
         ),
     });
@@ -231,6 +232,7 @@ mod tests {
         for said in [
             "comes back to the box",
             "f1.rs, f2.rs, f3.rs, f4.rs and 2 more",
+            "Anything you changed in them while it worked goes back too",
             "you or another run changed them since: api/main.rs",
             "packages they installed",
             "The commit it made stays",

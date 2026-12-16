@@ -15,7 +15,7 @@ use runner_core::picture::Message;
 use crate::changes::{diff, keep, kept_by_git, names, whose};
 use crate::db::Snapshot;
 use crate::git::{self, Repo, Scratch, git, list, output};
-use crate::{Service, Status, lock};
+use crate::{Run, Service, Status, lock};
 
 const AT_WORK: &str = "The run is at work again. Wait until it is done, or stop it first.";
 
@@ -67,6 +67,7 @@ impl Service {
     /// what the run did to its files since. Returns the message.
     pub async fn undo(&self, run: &str, from: i64) -> Result<Message> {
         self.idle(run).await?;
+        self.alone_in_folder(run).await?;
         let events = self.all_events(run).await?;
         let (undoing, back) = self.plan(run, from, &events).await?;
         let undone = match &back {
@@ -101,6 +102,7 @@ impl Service {
     /// returned.
     pub async fn redo(&self, run: &str) -> Result<Vec<String>> {
         self.idle(run).await?;
+        self.alone_in_folder(run).await?;
         let events = self.all_events(run).await?;
         let undone = event::redoable(&events).map(|at| &events[at]);
         let Some(Event::Undone { from, files, tree }) = undone else {
@@ -109,7 +111,7 @@ impl Service {
         let mut back = None;
         let mut stayed = Vec::new();
         if let Some(tree) = tree.as_ref().filter(|_| !files.is_empty()) {
-            let (repo, snapshots) = self.kept_files_of(run).await?;
+            let (_, repo, snapshots) = self.kept_files_of(run).await?;
             let before = before_message(&snapshots, *from).context("the files were not kept")?;
             let scratch = Scratch::new()?;
             let now = self.files_now(&repo, &scratch).await?;
@@ -183,7 +185,7 @@ impl Service {
             running: running.unwrap_or_default(),
         };
         // Without the files as they were, only the conversation goes back.
-        let Ok((repo, snapshots)) = self.kept_files_of(run).await else {
+        let Ok((found, repo, snapshots)) = self.kept_files_of(run).await else {
             return Ok((undoing, None));
         };
         let Some(first) = snapshots.iter().rposition(|snapshot| snapshot.seq < from) else {
@@ -201,7 +203,11 @@ impl Service {
         let now = self.files_now(&repo, &scratch).await?;
         let changed = diff(&repo, &scratch, &before.tree, &now, None).await?;
         let idle = !self.at_work(run);
-        let (own, others) = whose(&repo, &scratch, &snapshots[first..], &now, idle).await;
+        let (own, mut others) = whose(&repo, &scratch, &snapshots[first..], &now, idle).await;
+        // Another run at work in the same folder at the same time may have
+        // changed them: they stay.
+        let alongside = self.alongside(&found, &repo, &scratch, &snapshots[first..], &now);
+        others.extend(alongside.await);
         let own = |file: &&Changed| own.contains(&file.path);
         let (kept, files): (Vec<Changed>, Vec<Changed>) = changed
             .files
@@ -251,10 +257,21 @@ impl Service {
 
     /// The repository of the run's folder, and the moments its files were
     /// kept at.
-    async fn kept_files_of(&self, run: &str) -> Result<(Repo, Vec<Snapshot>)> {
+    async fn kept_files_of(&self, run: &str) -> Result<(Run, Repo, Vec<Snapshot>)> {
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         let repo = kept_by_git(Path::new(&found.workspace)).await?;
-        Ok((repo, self.0.db.snapshots(run).await?))
+        let snapshots = self.0.db.snapshots(run).await?;
+        Ok((found, repo, snapshots))
+    }
+
+    /// Fails if another run is at work in the folder `run` works in.
+    async fn alone_in_folder(&self, run: &str) -> Result<()> {
+        let found = self.0.db.run(run).await?.context("there is no such run")?;
+        let top = match kept_by_git(Path::new(&found.workspace)).await {
+            Ok(repo) => repo.root,
+            Err(_) => found.workspace.into(),
+        };
+        self.alone(run, &top).await
     }
 
     async fn all_events(&self, run: &str) -> Result<Vec<Event>> {
