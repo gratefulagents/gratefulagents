@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use api::pod::AUDIENCE;
 use api::{Code, Error, Result, Runner};
 use futures_util::future::BoxFuture;
-use k8s_openapi::api::authentication::v1::{TokenReview, TokenReviewSpec};
+use k8s_openapi::api::authentication::v1::TokenReview;
 use kube::Api;
 use kube::api::PostParams;
 use tracing::warn;
@@ -118,11 +118,11 @@ impl Reviewer for TokenReviews {
     fn review<'a>(&'a self, token: &'a str) -> BoxFuture<'a, anyhow::Result<Option<Review>>> {
         Box::pin(async move {
             let reviews: Api<TokenReview> = Api::all(self.0.clone());
+            // As JSON, because the spec's types differ between the versions
+            // of Kubernetes that k8s-openapi can be built for.
+            let spec = serde_json::json!({"token": token, "audiences": [AUDIENCE]});
             let asked = TokenReview {
-                spec: TokenReviewSpec {
-                    token: token.into(),
-                    audiences: Some(vec![AUDIENCE.into()]),
-                },
+                spec: serde_json::from_value(spec)?,
                 ..TokenReview::default()
             };
             let reviewed = reviews.create(&PostParams::default(), &asked).await?;

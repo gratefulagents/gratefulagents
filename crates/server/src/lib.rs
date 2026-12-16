@@ -89,7 +89,11 @@ impl PgServer {
     pub async fn open(config: Config, pods: Pods) -> anyhow::Result<Self> {
         let options = PgConnectOptions::from_str(&config.database_url)
             .context("DATABASE_URL is not a Postgres URL")?
-            .application_name("grateful-server");
+            .application_name("grateful-server")
+            // A copy that vanishes mid-change, with no word to Postgres,
+            // does not keep its locks for long. No transaction of ours is
+            // idle for more than a minute, waiting for OpenAI or a launcher.
+            .options([("idle_in_transaction_session_timeout", "120s")]);
         let pool = PgPoolOptions::new()
             .max_connections(32)
             .acquire_timeout(Duration::from_secs(5))

@@ -1,0 +1,495 @@
+//! Copies of the server on one database, as a cluster runs them, and what
+//! the contract does not cover: refreshing the sign-in, sealing it, pods'
+//! tokens, launching in order, stopping by force and restarting.
+
+#[cfg(not(test_database))]
+#[test]
+fn skipped_set_test_database_url_to_run_these_on_postgres() {
+    eprintln!("Skipped: set TEST_DATABASE_URL to a Postgres database to run these.");
+}
+
+#[cfg(test_database)]
+mod common;
+
+#[cfg(test_database)]
+mod postgres {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use api::testing::Launches;
+    use api::{
+        Change, Code, Ended, Launcher, LiveItem, LiveText, NewRun, PushLogin, Run, Runner,
+        RunnerClient, Save, Server, Status, Update, pod,
+    };
+    use runner_core::event::{Event, Live};
+    use runner_core::mode::Mode;
+    use server::{Config, PgServer, Pods, TokenKey, fake_token};
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+
+    use crate::common::*;
+
+    fn new_run(prompt: &str) -> NewRun {
+        let repo = "https://example.com/team/repo.git";
+        NewRun::new(repo, "main", prompt, "gpt-test", Mode::Auto)
+    }
+
+    async fn next<T>(updates: &mut mpsc::Receiver<T>) -> T {
+        let next = timeout(Duration::from_secs(5), updates.recv()).await;
+        next.expect("an update within 5 seconds")
+            .expect("the watch goes on")
+    }
+
+    fn user(text: &str) -> Event {
+        Event::User { text: text.into() }
+    }
+
+    fn reply(text: &str) -> Event {
+        Event::Assistant {
+            text: text.into(),
+            calls: Vec::new(),
+            usage: Default::default(),
+            compacted: false,
+            native: Default::default(),
+        }
+    }
+
+    async fn save(runner: &RunnerClient, after: i64, change: Change) -> api::Result<api::Saved> {
+        runner.save(&Save { after, change }).await
+    }
+
+    fn login(access: &str, refresh: &str, expires_at: i64) -> PushLogin {
+        PushLogin {
+            access_token: access.into(),
+            refresh_token: refresh.into(),
+            id_token: None,
+            expires_at,
+            account_id: Some("acct_1".into()),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_on_one_copy_sees_what_another_changes() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let b = Replica::start(&database, &openai).await;
+
+        let mut list = a.client().watch_runs().await.unwrap();
+        assert!(next(&mut list).await.is_empty());
+        let run = b.client().create_run(&new_run("go")).await.unwrap();
+        let (first, _) = launches.next().await;
+        while next(&mut list).await.is_empty() {}
+
+        let mut watch = a.client().watch_run(&run.id, 0).await.unwrap();
+        assert_eq!(next(&mut watch).await, Update::Waiting(vec!["go".into()]));
+        let one = b.runner(&first);
+        save(&one, 0, Change::TakeInputs).await.unwrap();
+        let saved = Update::Saved {
+            seq: 1,
+            event: user("go"),
+        };
+        assert_eq!(next(&mut watch).await, saved);
+        assert_eq!(next(&mut watch).await, Update::Waiting(vec![]));
+        let live = LiveText {
+            after: 1,
+            live: vec![LiveItem(Live::Text("Hel".into()))],
+        };
+        one.post_live(&live).await.unwrap();
+        assert_eq!(
+            next(&mut watch).await,
+            Update::Live(Live::Text("Hel".into()))
+        );
+        b.client().send_message(&run.id, "more").await.unwrap();
+        let waiting = Update::Waiting(vec!["more".into()]);
+        assert_eq!(next(&mut watch).await, waiting);
+
+        // Stop, pressed on one copy, reaches the runner waiting on the other.
+        let told = tokio::spawn({
+            let one = one.clone();
+            async move { one.stopped().await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        a.client().cancel_run(&run.id).await.unwrap();
+        let told = timeout(Duration::from_secs(1), told).await;
+        assert!(matches!(told, Ok(Ok(Ok(())))), "{told:?}");
+
+        b.client().set_mode(&run.id, Mode::Plan).await.unwrap();
+        while next(&mut list).await[0].mode != Mode::Plan {}
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lost_listener_misses_nothing() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let b = Replica::start(&database, &openai).await;
+        let run = a.client().create_run(&new_run("go")).await.unwrap();
+        let (first, _) = launches.next().await;
+        let one = b.runner(&first);
+        save(&one, 0, Change::TakeInputs).await.unwrap();
+        let mut watch = a.client().watch_run(&run.id, 1).await.unwrap();
+
+        let mut connection = database.connect().await;
+        let mut cut = 0;
+        for i in 0..20 {
+            // Both copies' listeners are cut, and the run changes at once.
+            let mut cuts: Vec<bool> = Vec::new();
+            while cuts.len() < 2 {
+                cuts = sqlx::query_scalar(
+                    "WITH listening AS (SELECT pid FROM pg_stat_activity \
+                     WHERE application_name = 'grateful-listen' AND state = 'idle' \
+                     AND query LIKE 'LISTEN%' AND datname = current_database()) \
+                     SELECT pg_terminate_backend(pid) FROM listening \
+                     WHERE (SELECT count(*) FROM listening) = 2",
+                )
+                .fetch_all(&mut connection)
+                .await
+                .unwrap();
+            }
+            cut += cuts.into_iter().filter(|cut| *cut).count();
+            let append = Change::Append {
+                events: vec![reply(&i.to_string())],
+            };
+            save(&one, i + 1, append).await.unwrap();
+        }
+        let mut seen = Vec::new();
+        while seen.len() < 20 {
+            if let Update::Saved { seq, event } = next(&mut watch).await {
+                seen.push((seq, event));
+            }
+        }
+        let all: Vec<_> = (0..20).map(|i| (i + 2, reply(&i.to_string()))).collect();
+        assert_eq!(seen, all);
+        assert_eq!(cut, 40);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn twenty_callers_on_two_copies_cause_one_refresh() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &openai).await;
+        let b = Replica::start(&database, &openai).await;
+        let fresh = jwt(now() + 3600, "acct_1", "fresh");
+        openai.answer(Answer::Tokens {
+            access: fresh.clone(),
+            refresh: "refresh-2".into(),
+        });
+        let stale = jwt(now() - 10, "acct_1", "stale");
+        let pushed = login(&stale, "refresh-1", now() - 10);
+        a.client().push_login(&pushed).await.unwrap();
+
+        let callers: Vec<_> = (0..20)
+            .map(|i| {
+                let app = if i % 2 == 0 { a.client() } else { b.client() };
+                tokio::spawn(async move { app.access_token().await })
+            })
+            .collect();
+        for caller in callers {
+            let token = caller.await.unwrap().unwrap();
+            assert_eq!(token.access_token, fresh);
+            assert_eq!(token.account_id.as_deref(), Some("acct_1"));
+        }
+        assert_eq!(openai.refreshes(), ["refresh-1"]);
+
+        // The new refresh token was kept for the next time.
+        let mut connection = database.connect().await;
+        sqlx::query("UPDATE login SET expires_at = 0")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        let fresher = jwt(now() + 7200, "acct_1", "fresher");
+        openai.answer(Answer::Tokens {
+            access: fresher.clone(),
+            refresh: "refresh-3".into(),
+        });
+        let token = b.server.access_token().await.unwrap();
+        assert_eq!(token.access_token, fresher);
+        assert_eq!(token.expires_at, now() + 7200);
+        assert_eq!(openai.refreshes(), ["refresh-1", "refresh-2"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_refresh_signs_out_and_a_failed_one_does_not() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &openai).await;
+        let stale = jwt(now() - 10, "acct_1", "stale");
+        let code = |result: api::Result<api::AccessToken>| result.unwrap_err().code;
+
+        a.server.push_login(login(&stale, "r1", 0)).await.unwrap();
+        openai.answer(Answer::Status(503, "{}"));
+        assert_eq!(code(a.server.access_token().await), Code::Unavailable);
+        openai.answer(Answer::Status(400, r#"{"error":"invalid_request"}"#));
+        assert_eq!(code(a.server.access_token().await), Code::Unavailable);
+        assert!(a.server.login().await.unwrap().signed_in);
+        assert_eq!(openai.refreshes(), ["r1", "r1"]);
+
+        // Every way OpenAI says a refresh token will not do again.
+        for (status, body) in [
+            (400, r#"{"error":"invalid_grant","error_description":"no"}"#),
+            (401, r#"{"error":{"code":"token_expired"}}"#),
+            (
+                400,
+                r#"{"error":{"code":"refresh_token_reused","message":"used"}}"#,
+            ),
+            (403, r#"{"error":{"code":"refresh_token_invalidated"}}"#),
+        ] {
+            a.server
+                .push_login(login(&stale, "spent", 0))
+                .await
+                .unwrap();
+            openai.answer(Answer::Status(status, body));
+            let refreshes = openai.refreshes().len();
+            assert_eq!(
+                code(a.server.access_token().await),
+                Code::SignedOut,
+                "{body}"
+            );
+            assert!(!a.server.login().await.unwrap().signed_in);
+            // And it is not tried again.
+            assert_eq!(code(a.server.access_token().await), Code::SignedOut);
+            assert_eq!(openai.refreshes().len(), refreshes + 1);
+        }
+
+        // OpenAI out of reach: nothing listens where it should be.
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nowhere = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let c = Replica::serve(open(&database.url, &nowhere).await).await;
+        c.server.push_login(login(&stale, "r2", 0)).await.unwrap();
+        assert_eq!(code(c.server.access_token().await), Code::Unavailable);
+        assert!(c.server.login().await.unwrap().signed_in);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signing_out_revokes_and_forgets() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &openai).await;
+        a.server.delete_login().await.unwrap();
+        assert!(openai.revoked().is_empty());
+        let access = jwt(now() + 3600, "acct_1", "a");
+        a.client()
+            .push_login(&login(&access, "to-revoke", now() + 3600))
+            .await
+            .unwrap();
+        a.client().delete_login().await.unwrap();
+        assert_eq!(openai.revoked(), ["to-revoke"]);
+        assert!(!a.server.login().await.unwrap().signed_in);
+        let mut connection = database.connect().await;
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM login")
+            .fetch_one(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tokens_are_sealed_in_the_database() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &openai).await;
+        let access = jwt(now() + 3600, "acct_1", "access-secret-8d1f");
+        let refresh = "refresh-secret-5b2e";
+        a.client()
+            .push_login(&login(&access, refresh, now() + 3600))
+            .await
+            .unwrap();
+        a.client().create_run(&new_run("go")).await.unwrap();
+
+        let mut connection = database.connect().await;
+        let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        for table in ["login", "runs", "events", "inputs", "launches", "replies"] {
+            let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                "SELECT t::text FROM {table} t"
+            )))
+            .fetch_all(&mut connection)
+            .await
+            .unwrap();
+            for row in rows {
+                for secret in [access.as_str(), refresh, "access-secret-8d1f"] {
+                    assert!(!row.contains(secret), "{table}: {row}");
+                    assert!(!row.contains(&hex(secret)), "{table} holds it in hex");
+                }
+            }
+        }
+        assert_eq!(a.server.access_token().await.unwrap().access_token, access);
+
+        // Another key cannot read it, and asks for a new sign-in.
+        let config = Config {
+            database_url: database.url.clone(),
+            install_token: INSTALL.into(),
+            token_key: TokenKey::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+                .unwrap(),
+            openai: openai.url().into(),
+        };
+        let pods = Pods::new(server::FakeReviews, NAMESPACE, ACCOUNT);
+        let other = PgServer::open(config, pods).await.unwrap();
+        let unread = other.access_token().await.unwrap_err();
+        assert_eq!(unread.code, Code::SignedOut);
+        assert!(!unread.message.contains(refresh));
+        other
+            .push_login(login(&access, refresh, now() + 3600))
+            .await
+            .unwrap();
+        assert_eq!(other.access_token().await.unwrap().access_token, access);
+        other.close();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pod_is_known_only_by_a_token_for_its_audience_account_and_namespace() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let run = a.client().create_run(&new_run("go")).await.unwrap();
+        let (first, _) = launches.next().await;
+        let name = pod::name(&first);
+        for token in [
+            fake_token("other", NAMESPACE, ACCOUNT, &name),
+            fake_token(pod::AUDIENCE, "elsewhere", ACCOUNT, &name),
+            fake_token(pod::AUDIENCE, NAMESPACE, "default", &name),
+            fake_token(pod::AUDIENCE, NAMESPACE, ACCOUNT, "server-0"),
+            fake_token(pod::AUDIENCE, NAMESPACE, ACCOUNT, &format!("{name}x")),
+            "not-a-token".into(),
+        ] {
+            let pod = RunnerClient::new(&a.url, &run.id, &token).unwrap();
+            assert_eq!(
+                pod.load().await.unwrap_err().code,
+                Code::Unauthorized,
+                "{token}"
+            );
+        }
+        assert_eq!(a.runner(&first).load().await.unwrap().run.id, run.id);
+        // Nor does a pod reach another run.
+        let other = a.client().create_run(&new_run("other")).await.unwrap();
+        let elsewhere = RunnerClient::new(&a.url, &other.id, &pod_token(&first)).unwrap();
+        assert_eq!(elsewhere.load().await.unwrap_err().code, Code::Forbidden);
+    }
+
+    /// Records what it is asked, and holds the start of one run until told.
+    #[derive(Clone, Default)]
+    struct Slow {
+        done: Arc<Mutex<Vec<String>>>,
+        hold: Arc<Mutex<Option<String>>>,
+        release: Arc<Notify>,
+    }
+
+    impl Launcher for Slow {
+        async fn start(&self, runner: &Runner, _: &Run) -> anyhow::Result<()> {
+            let held = lock(&self.hold).clone();
+            if held.as_deref() == Some(runner.run.as_str()) {
+                self.release.notified().await;
+            }
+            lock(&self.done).push(format!("start {} {}", runner.run, runner.attempt));
+            Ok(())
+        }
+
+        async fn stop(&self, runner: &Runner) -> anyhow::Result<()> {
+            lock(&self.done).push(format!("stop {} {}", runner.run, runner.attempt));
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launches_go_in_order_and_a_slow_one_holds_up_no_other_run() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let slow = Slow::default();
+        let a = Replica::launching(&database, &openai, slow.clone()).await;
+        let x = new_run("x");
+        *lock(&slow.hold) = Some(x.id.clone());
+        a.client().create_run(&x).await.unwrap();
+        let y = a.client().create_run(&new_run("y")).await.unwrap();
+        let started_y = format!("start {} 1", y.id);
+        eventually("the other run starts", || async {
+            lock(&slow.done).contains(&started_y)
+        })
+        .await;
+
+        // While x's first start hangs, its runner goes and a message
+        // starts another: those wait their turn.
+        let first = Runner {
+            run: x.id.clone(),
+            attempt: 1,
+        };
+        a.server.ended(&first, "gone").await.unwrap();
+        a.client().send_message(&x.id, "again").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!lock(&slow.done).iter().any(|done| done.contains(&x.id)));
+        *lock(&slow.hold) = None;
+        slow.release.notify_one();
+        let want = [
+            format!("start {} 1", x.id),
+            format!("stop {} 1", x.id),
+            format!("start {} 2", x.id),
+        ];
+        eventually("x's launches are done", || async {
+            let done = lock(&slow.done).clone();
+            let of_x: Vec<_> = done
+                .into_iter()
+                .filter(|done| done.contains(&x.id))
+                .collect();
+            of_x == want
+        })
+        .await;
+        assert_eq!(a.client().run(&x.id).await.unwrap().status, Status::Running);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runner_that_ignores_stop_is_stopped_by_force() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let run = a.client().create_run(&new_run("go")).await.unwrap();
+        let (first, _) = launches.next().await;
+        let one = a.runner(&first);
+        save(&one, 0, Change::TakeInputs).await.unwrap();
+        a.client().cancel_run(&run.id).await.unwrap();
+        let mut connection = database.connect().await;
+        // As if Stop was pressed two minutes ago.
+        sqlx::query("UPDATE runs SET stop_asked_at = stop_asked_at - 120000")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        eventually("the run is interrupted", || async {
+            a.client().run(&run.id).await.unwrap().status == Status::Interrupted
+        })
+        .await;
+        let now = a.client().run(&run.id).await.unwrap();
+        let problem = now.problem.unwrap();
+        assert!(problem.contains("did not stop"), "{problem}");
+        eventually("its runner is stopped", || async {
+            launches.stopped().contains(&first)
+        })
+        .await;
+        let append = Change::Append {
+            events: vec![reply("late")],
+        };
+        assert_eq!(
+            save(&one, 1, append).await.unwrap_err().code,
+            Code::Replaced
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restart_interrupts_nothing_and_starts_nothing_twice() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let run = a.client().create_run(&new_run("go")).await.unwrap();
+        let (first, _) = launches.next().await;
+        save(&a.runner(&first), 0, Change::TakeInputs)
+            .await
+            .unwrap();
+        drop(a);
+
+        let b = Replica::launching(&database, &openai, launches.clone()).await;
+        let again = launches.next_within(Duration::from_millis(500)).await;
+        assert_eq!(again, None);
+        assert_eq!(
+            b.client().run(&run.id).await.unwrap().status,
+            Status::Running
+        );
+        let append = Change::Append {
+            events: vec![reply("on")],
+        };
+        let saved = save(&b.runner(&first), 1, append).await.unwrap();
+        assert_eq!(saved.last, 2);
+    }
+}

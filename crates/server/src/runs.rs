@@ -16,6 +16,10 @@ use crate::{PgServer, db, plain, run_id};
 
 pub(crate) type Tx = Transaction<'static, Postgres>;
 
+/// The most live text a reply keeps, in bytes. Every watcher reads it again
+/// as it grows.
+const LIVE_MAX: i32 = 1 << 20;
+
 /// A run as the server holds it.
 pub(crate) struct State {
     pub(crate) id: Uuid,
@@ -359,10 +363,12 @@ pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> 
     }
     let mut tx = begin(&server.0.pool).await?;
     // Only while it is this runner's reply, after the run's last event: the
-    // change that ends either rewrites the row.
+    // change that ends either rewrites the row. Past `LIVE_MAX`, the rest
+    // shows once it is saved.
     let shown = sqlx::query(
         "UPDATE replies SET text = CASE WHEN $4 > 0 THEN $5 ELSE text || $5 END, \
          restarts = restarts + $4 WHERE run_id = $1 AND attempt = $2 AND follows = $3 \
+         AND octet_length(CASE WHEN $4 > 0 THEN '' ELSE text END) + octet_length($5) <= $6 \
          RETURNING run_id",
     )
     .bind(id)
@@ -370,6 +376,7 @@ pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> 
     .bind(live.after)
     .bind(restarts)
     .bind(text)
+    .bind(LIVE_MAX)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
