@@ -57,11 +57,16 @@ pub struct Transcript {
     scroller: Entity<MessageScrollerState>,
     /// Whether a question is shown from its start, rather than the latest.
     at_question: bool,
+    /// The rows of each turn undone that can still be redone, the last last.
+    undone: Vec<Vec<Row>>,
+    /// Whether the run's agent is at work, when nothing can be undone.
+    pub working: bool,
     _updates: Task<()>,
 }
 
 enum Row {
-    User(SharedString, Vec<Image>),
+    /// What the user said, with the number of its event.
+    User(SharedString, Vec<Image>, i64),
     Reply(Entity<TextViewState>),
     /// The model's summary of its thinking before a reply.
     Thought(String),
@@ -70,7 +75,18 @@ enum Row {
     Compacted,
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
+    /// The turns from here on were undone.
+    Undone,
 }
+
+/// The user wants to undo their last message, numbered as the run's events
+/// are, or to bring back what they undid last.
+pub enum Undo {
+    From(i64),
+    Redo,
+}
+
+impl EventEmitter<Undo> for Transcript {}
 
 /// The user answered a question about a call.
 pub struct Answered {
@@ -114,6 +130,8 @@ impl Transcript {
             images: HashMap::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             at_question: false,
+            undone: Vec::new(),
+            working: false,
             _updates: task,
         }
     }
@@ -141,18 +159,45 @@ impl Transcript {
             Update::Live(Live::Restart) => self.drop_live(cx),
             Update::Saved { seq, event } => {
                 self.after = seq;
-                self.saved(event, cx);
+                self.saved(seq, event, cx);
                 self.refold(cx);
             }
         }
         cx.notify();
     }
 
-    fn saved(&mut self, event: Event, cx: &mut Context<Self>) {
+    fn saved(&mut self, seq: i64, event: Event, cx: &mut Context<Self>) {
         match event {
             Event::User { text, images } => {
                 self.drop_live(cx);
-                self.push(Row::User(text.into(), images), cx);
+                // What was undone stays so now.
+                self.undone.clear();
+                if let Some(Row::Undone) = self.rows.last() {
+                    self.cut(self.rows.len() - 1, cx);
+                }
+                self.push(Row::User(text.into(), images, seq), cx);
+            }
+            Event::Undone { from, .. } => {
+                self.drop_live(cx);
+                let at = self
+                    .rows
+                    .iter()
+                    .position(|row| matches!(row, Row::User(_, _, at) if *at == from));
+                if let Some(at) = at {
+                    let rows = self.cut(at, cx);
+                    self.undone.push(rows);
+                    self.push(Row::Undone, cx);
+                }
+            }
+            Event::Redone => {
+                if let (Some(Row::Undone), Some(rows)) = (self.rows.last(), self.undone.pop()) {
+                    self.cut(self.rows.len() - 1, cx);
+                    let (at, count) = (self.rows.len(), rows.len());
+                    self.rows.extend(rows);
+                    self.scroller.update(cx, |scroller, cx| {
+                        scroller.splice(at..at, count, cx);
+                    });
+                }
             }
             Event::Assistant {
                 text,
@@ -286,6 +331,17 @@ impl Transcript {
             Row::Tool(tool) => tool.left_running(session),
             _ => None,
         })
+    }
+
+    /// Take away the rows from `at` on, and return them.
+    fn cut(&mut self, at: usize, cx: &mut Context<Self>) -> Vec<Row> {
+        let rows = self.rows.split_off(at);
+        let end = at + rows.len();
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.splice(at..end, 0, cx);
+        });
+        self.thinking = self.thinking.filter(|thinking| *thinking < at);
+        rows
     }
 
     fn push(&mut self, row: Row, cx: &mut Context<Self>) {
@@ -531,7 +587,7 @@ impl Transcript {
         }
         let images = self.render_images(at, cx);
         let row = match &self.rows[at] {
-            Row::User(text, _) => self.render_said(at, text, images, cx),
+            Row::User(text, _, seq) => self.render_said(at, text, *seq, images, cx),
             Row::Thought(thought) => self.render_thought(at, thought, cx),
             Row::Reply(reply) => div()
                 .py_2()
@@ -580,6 +636,7 @@ impl Transcript {
                     .into_any_element()
             }
             Row::Ended(outcome) => ended(outcome, cx),
+            Row::Undone => self.render_undone(at, cx),
         };
         column().children(summary).child(row).into_any_element()
     }
@@ -713,7 +770,7 @@ impl Transcript {
     /// The images of the row `at`, small, if it has any.
     fn render_images(&mut self, at: usize, cx: &mut Context<Self>) -> Option<Div> {
         let images = match &self.rows[at] {
-            Row::User(_, images) => images.clone(),
+            Row::User(_, images, _) => images.clone(),
             Row::Tool(tool) => tool.images.clone(),
             _ => return None,
         };
@@ -771,14 +828,52 @@ impl Transcript {
         Small::Loading
     }
 
+    /// That the turns from here on were undone, and the way to bring them
+    /// back while that can be done.
+    fn render_undone(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
+        let last = at + 1 == self.rows.len() && !self.undone.is_empty();
+        theme::notice(
+            theme::icon(Extra::Undo2, cx),
+            cx.theme().muted_foreground,
+            "Undone. Your message is back in the box below.",
+            cx,
+        )
+        .py_2()
+        .when(last && !self.working, |this| {
+            this.child(
+                Button::new("redo")
+                    .outline()
+                    .xsmall()
+                    .label("Redo")
+                    .tooltip("Bring it back, files and all, until you send something new")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Undo::Redo))),
+            )
+        })
+        .into_any_element()
+    }
+
     /// What the user wrote. The start of it is enough when it is long.
     fn render_said(
         &self,
         at: usize,
         text: &SharedString,
+        seq: i64,
         images: Option<Div>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        // Only the last message is undone, with all that followed it.
+        let last = !self.rows[at + 1..]
+            .iter()
+            .any(|row| matches!(row, Row::User(..) | Row::Undone));
+        let undo = (last && !self.working).then(|| {
+            Button::new(("undo", at))
+                .ghost()
+                .xsmall()
+                .icon(theme::icon(Extra::Undo2, cx).xsmall())
+                .accessibility_label("Undo this message")
+                .tooltip("Undo this message and all that followed it, files and all")
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(Undo::From(seq))))
+        });
         let theme = cx.theme();
         let id = said_id(at);
         let long = text.lines().count() > 14 || text.len() > 1600;
@@ -787,11 +882,14 @@ impl Transcript {
             true => "Show all",
             false => "Show less",
         };
+        let shown_undo = undo.is_some();
         v_flex()
+            .relative()
             .w_full()
             .mt_4()
             .mb_2()
             .px(px(14.))
+            .when(shown_undo, |this| this.pr(px(40.)))
             .py(px(10.))
             .gap_2()
             .items_start()
@@ -801,6 +899,7 @@ impl Transcript {
             .bg(theme.muted)
             .text_size(theme::READING)
             .line_height(relative(1.55))
+            .children(undo.map(|undo| div().absolute().top(px(7.)).right(px(7.)).child(undo)))
             .children(images)
             .when(!text.is_empty(), |this| {
                 this.child(

@@ -73,6 +73,19 @@ pub enum Event {
     },
     /// A turn ended. The next user message starts another.
     Finished { outcome: Outcome },
+    /// The user undid the conversation from their message numbered `from` to
+    /// here, and put back as they were before it the `files` the run had
+    /// changed since, which were as `tree` has them. Until they say
+    /// something new, [`Event::Redone`] brings it all back.
+    Undone {
+        from: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tree: Option<String>,
+    },
+    /// The last [`Event::Undone`] that can be is taken back.
+    Redone,
 }
 
 /// An image that came with a message or a result. Its bytes are kept beside
@@ -243,10 +256,61 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             | Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
-            | Event::Finished { .. } => {}
+            | Event::Finished { .. }
+            | Event::Undone { .. }
+            | Event::Redone => {}
         }
     }
     open
+}
+
+/// Those of `events` the conversation still has: none the user undid, and
+/// neither the undoing nor the redoing itself. The model is never sent the
+/// rest, and nothing is decided by it.
+pub fn kept(events: &[Event]) -> Vec<Event> {
+    let (hidden, _) = undoing(events);
+    let kept = events.iter().zip(hidden).filter(|(_, hidden)| !hidden);
+    kept.map(|(event, _)| event.clone()).collect()
+}
+
+/// Which of `events` the conversation no longer has, as [`kept`] leaves them
+/// out.
+pub fn hidden(events: &[Event]) -> Vec<bool> {
+    undoing(events).0
+}
+
+/// Where in `events` the [`Event::Undone`] is that a redo would take back,
+/// if there is one.
+pub fn redoable(events: &[Event]) -> Option<usize> {
+    undoing(events).1
+}
+
+/// Which of `events` are hidden, and the undoing that can be redone.
+fn undoing(events: &[Event]) -> (Vec<bool>, Option<usize>) {
+    let mut hidden = vec![false; events.len()];
+    // Each undoing that can still be redone, with what was hidden before it.
+    let mut undone: Vec<(usize, Vec<bool>)> = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        match event {
+            Event::Undone { from, .. } => {
+                undone.push((at, hidden.clone()));
+                let from = usize::try_from(from - 1).unwrap_or(0).min(at);
+                hidden[from..at].fill(true);
+            }
+            Event::Redone => {
+                if let Some((was, before)) = undone.pop() {
+                    hidden[..was].copy_from_slice(&before[..was]);
+                }
+            }
+            Event::User { .. } => undone.clear(),
+            _ => {}
+        }
+        if matches!(event, Event::Undone { .. } | Event::Redone) {
+            hidden[at] = true;
+        }
+    }
+    let redoable = undone.last().map(|(at, _)| *at);
+    (hidden, redoable)
 }
 
 /// Where the user's permission for a call stands.
@@ -426,7 +490,9 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
             Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
-            | Event::Finished { .. } => {}
+            | Event::Finished { .. }
+            | Event::Undone { .. }
+            | Event::Redone => {}
         }
     }
     if !results.is_empty() {
@@ -700,6 +766,84 @@ mod tests {
             assert!(event.images().is_empty());
             assert_eq!(serde_json::to_string(&event).unwrap(), old);
         }
+    }
+
+    fn undone(from: i64) -> Event {
+        Event::Undone {
+            from,
+            files: Vec::new(),
+            tree: None,
+        }
+    }
+
+    fn finished() -> Event {
+        Event::Finished {
+            outcome: Outcome::Done,
+        }
+    }
+
+    fn said(events: &[Event]) -> Vec<String> {
+        kept(events)
+            .into_iter()
+            .map(|event| match event {
+                Event::User { text, .. } | Event::Assistant { text, .. } => text,
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_was_undone_is_gone_until_redone_and_for_good_once_more_is_said() {
+        let turn = |text: &str| {
+            [
+                user(text),
+                assistant(&text.to_uppercase(), false, Value::Null),
+                finished(),
+            ]
+        };
+        let events: Vec<Event> = [turn("one"), turn("two")].concat();
+        let all = said(&events);
+        assert_eq!(all.len(), 6);
+
+        // Event 4 is the message "two".
+        let mut events = [events, vec![undone(4)]].concat();
+        assert_eq!(said(&events), all[..3]);
+        assert_eq!(redoable(&events), Some(6));
+        events.push(Event::Redone);
+        assert_eq!(said(&events), all);
+        assert_eq!(redoable(&events), None);
+
+        // Two steps back, one at a time, and one forward again.
+        events.extend([undone(4), undone(1)]);
+        assert!(said(&events).is_empty());
+        events.push(Event::Redone);
+        assert_eq!(said(&events), all[..3]);
+        assert_eq!(redoable(&events), Some(8));
+
+        // Something new is said: what is undone stays so.
+        events.push(user("three"));
+        assert_eq!(said(&events), [&all[..3], &["three".to_owned()]].concat());
+        assert_eq!(redoable(&events), None);
+        events.push(Event::Redone);
+        assert_eq!(said(&events).len(), 4, "nothing to redo");
+    }
+
+    #[test]
+    fn an_undone_turn_is_never_sent_not_even_condensed() {
+        let native = |text| serde_json::to_value(rebuilt(text, &[])).unwrap();
+        let events = [
+            user("one"),
+            assistant("two", true, native("two")),
+            finished(),
+            user("secret plan"),
+            assistant("all of it", true, native("all of it, and the secret plan")),
+            finished(),
+            undone(4),
+            user("five"),
+        ];
+        let sent = serde_json::to_string(&messages(&kept(&events), &Pictures::new())).unwrap();
+        assert!(!sent.contains("secret"), "{sent}");
+        assert!(sent.contains("two") && sent.contains("five"), "{sent}");
     }
 
     #[test]

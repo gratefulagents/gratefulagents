@@ -10,6 +10,7 @@ mod git;
 mod mcp;
 mod rules;
 mod setup;
+mod undo;
 mod worktree;
 
 use std::collections::HashMap;
@@ -39,6 +40,7 @@ use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use setup::Opener;
+pub use undo::Undoing;
 pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
 /// The name of our folder among those of other apps.

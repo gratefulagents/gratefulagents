@@ -546,6 +546,27 @@ impl Db {
         Ok(())
     }
 
+    /// Save `event`, the user's undoing or redoing, with the run now
+    /// `status`. Nothing is done, and false returned, if the run is running.
+    pub async fn mark(&self, run: &str, event: &Event, status: Status) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        let idle = sqlx::query(
+            "UPDATE runs SET status = $2, updated_at = $3
+             WHERE id = $1 AND status <> 'running' RETURNING id",
+        )
+        .bind(run)
+        .bind(status.as_str())
+        .bind(now())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if idle.is_none() {
+            return Ok(false);
+        }
+        insert_events(&mut tx, run, std::slice::from_ref(event)).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// In the order they were taken.
     pub async fn snapshots(&self, run: &str) -> Result<Vec<Snapshot>> {
         sqlx::query("SELECT seq, ended, tree, head FROM snapshots WHERE run_id = $1 ORDER BY n")

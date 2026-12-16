@@ -39,7 +39,7 @@ use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::theme;
-use crate::transcript::{Answered, Transcript};
+use crate::transcript::{Answered, Transcript, Undo};
 use crate::usage::Plans;
 
 gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, Stop]);
@@ -108,6 +108,8 @@ pub struct App {
     /// place of its conversation.
     pub(crate) review: Option<Entity<Review>>,
     pub(crate) reviewing: bool,
+    /// What the message last undone said, while it is back in the box.
+    pub(crate) undone: Option<String>,
     /// A page, with its name, when one is shown instead.
     pub(crate) page: Option<(&'static str, AnyView)>,
     /// Whether the sidebar is out of the way.
@@ -123,6 +125,7 @@ pub struct App {
     pub(crate) effort: Option<String>,
     pub(crate) models: Models,
     _answers: Option<Subscription>,
+    _undo: Option<Subscription>,
     /// The folder for the next new run here.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) folders: Folders,
@@ -271,6 +274,7 @@ impl App {
             shown: None,
             review: None,
             reviewing: false,
+            undone: None,
             page: None,
             sidebar_hidden: false,
             folded: HashSet::new(),
@@ -281,6 +285,7 @@ impl App {
             effort: None,
             models: Models::default(),
             _answers: None,
+            _undo: None,
             folder: None,
             folders: Folders::new(window, cx),
             copies: Copies::new(window, cx),
@@ -352,6 +357,18 @@ impl App {
             self.read_limits(cx);
         }
         self.review_changed(turn_ended, cx);
+        // Undoing waits for the agent, not for an answer.
+        let working = self
+            .shown_run(cx)
+            .is_some_and(|run| run.status == Status::Running);
+        if let Some(shown) = &self.shown
+            && shown.read(cx).working != working
+        {
+            shown.update(cx, |shown, cx| {
+                shown.working = working;
+                cx.notify();
+            });
+        }
         if was_there && self.shown_run(cx).is_none() {
             // It was deleted, here or elsewhere.
             self.turn_to(None, window, cx);
@@ -460,6 +477,12 @@ impl App {
                 this.start(answered, cx);
             })
         });
+        self._undo = self.shown.as_ref().map(|shown| {
+            cx.subscribe_in(shown, window, |this, _, undo: &Undo, window, cx| {
+                this.undo_asked(undo, window, cx);
+            })
+        });
+        self.undone = None;
         self.error = None;
         self.note = None;
         self.looking = false;

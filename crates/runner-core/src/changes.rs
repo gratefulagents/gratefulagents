@@ -254,14 +254,15 @@ pub fn take_back_part(root: &Path, file: &Changed, part: usize) -> Result<()> {
     Ok(())
 }
 
-/// Delete `file` under `root`, which was not there when the run started.
-pub fn remove(root: &Path, file: &Changed) -> Result<()> {
-    let at = inside(root, &file.path)?;
+/// Delete the file `path` under `root`, which was not there when the run
+/// started.
+pub fn remove(root: &Path, path: &str) -> Result<()> {
+    let at = inside(root, path)?;
     let is = at.symlink_metadata();
     ensure!(
         !is.as_ref().is_ok_and(|is| is.is_dir()),
         "{} is a folder now.",
-        visible(&file.path)
+        visible(path)
     );
     if is.is_ok() {
         std::fs::remove_file(&at)?;

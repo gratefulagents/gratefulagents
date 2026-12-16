@@ -26,28 +26,13 @@ impl Service {
         let repo = kept_by_git(folder).await.ok()?;
         let scratch = Scratch::new().ok()?;
         let tree = self.files_now(&repo, &scratch).await.ok()?;
-        if scratch.has_objects() {
-            // Into the repository's own history, only what is new, in one step.
-            let packs = repo.shared.join("objects/pack");
-            let mut pack = scratch.collects(git(&repo.root), &repo).ok()?;
-            pack.args(["pack-objects", "--revs", "--local", "--quiet"])
-                .arg(packs.join("pack"));
-            let tree = format!("{tree}\n");
-            let made = git::finish(&mut pack, tree.as_bytes(), |_| {}).await.ok()?;
-            // One with nothing in it has its header and checksum alone.
-            let name = format!("pack-{}", String::from_utf8_lossy(&made).trim());
-            let pack = packs.join(format!("{name}.pack"));
-            if pack.metadata().is_ok_and(|pack| pack.len() <= 32) {
-                let _ = std::fs::remove_file(packs.join(format!("{name}.idx")));
-                let _ = std::fs::remove_file(pack);
-            }
-        }
+        keep(&repo, &scratch, &tree).await.ok()?;
         Some((tree, repo.commit("HEAD").await))
     }
 
     /// The files of the run's folder in `repo` now, as a tree whose new
     /// objects are in `scratch`.
-    async fn files_now(&self, repo: &Repo, scratch: &Scratch) -> Result<String> {
+    pub(crate) async fn files_now(&self, repo: &Repo, scratch: &Scratch) -> Result<String> {
         let snapshot = repo
             .snapshot(&self.0.home, scratch, true, &repo.inside)
             .await;
@@ -60,20 +45,8 @@ impl Service {
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
         let mut changes = diff(&repo, &scratch, &start, &now, None).await?;
-        let mut others = HashSet::new();
-        // While it was idle, from one turn to the next.
-        for pair in snapshots.windows(2) {
-            if let [before, after] = pair
-                && before.ended
-                && !after.ended
-            {
-                others.extend(names(&repo, &scratch, &before.tree, &after.tree).await);
-            }
-        }
         let idle = !matches!(run.status, Status::Running) && !self.at_work(&run.id);
-        if let Some(last) = snapshots.last().filter(|last| last.ended && idle) {
-            others.extend(names(&repo, &scratch, &last.tree, &now).await);
-        }
+        let (_, others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
         for file in &mut changes.files {
             file.others = others.contains(&file.path);
         }
@@ -98,7 +71,7 @@ impl Service {
         );
         match part {
             None if seen.was => self.restore(&repo, &start, &[path]).await,
-            None => changes::remove(&repo.root, seen),
+            None => changes::remove(&repo.root, &seen.path),
             Some(part) => changes::take_back_part(&repo.root, seen, part),
         }
     }
@@ -183,6 +156,58 @@ pub(crate) async fn kept_by_git(folder: &Path) -> Result<Repo> {
     }
 }
 
+/// Keep `tree`, whose new objects are in `scratch`, in the history of `repo`.
+pub(crate) async fn keep(repo: &Repo, scratch: &Scratch, tree: &str) -> Result<()> {
+    if !scratch.has_objects() {
+        return Ok(());
+    }
+    // Only what is new, in one step.
+    let packs = repo.shared.join("objects/pack");
+    let mut pack = scratch.collects(git(&repo.root), repo)?;
+    pack.args(["pack-objects", "--revs", "--local", "--quiet"])
+        .arg(packs.join("pack"));
+    let made = git::finish(&mut pack, format!("{tree}\n").as_bytes(), |_| {}).await?;
+    // One with nothing in it has its header and checksum alone.
+    let name = format!("pack-{}", String::from_utf8_lossy(&made).trim());
+    let pack = packs.join(format!("{name}.pack"));
+    if pack.metadata().is_ok_and(|pack| pack.len() <= 32) {
+        let _ = std::fs::remove_file(packs.join(format!("{name}.idx")));
+        let _ = std::fs::remove_file(pack);
+    }
+    Ok(())
+}
+
+/// The files the run changed in its turns from the first of `snapshots` on,
+/// and those someone else changed meanwhile: while it was idle, from the end
+/// of a turn to the next, and since the last if it is `idle` now, when the
+/// files are as `now` has them.
+pub(crate) async fn whose(
+    repo: &Repo,
+    scratch: &Scratch,
+    snapshots: &[Snapshot],
+    now: &str,
+    idle: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    let (mut own, mut others) = (HashSet::new(), HashSet::new());
+    for pair in snapshots.windows(2) {
+        if let [before, after] = pair {
+            let changed = names(repo, scratch, &before.tree, &after.tree).await;
+            match before.ended && !after.ended {
+                true => others.extend(changed),
+                false => own.extend(changed),
+            }
+        }
+    }
+    if let Some(last) = snapshots.last() {
+        let changed = names(repo, scratch, &last.tree, now).await;
+        match last.ended && idle {
+            true => others.extend(changed),
+            false => own.extend(changed),
+        }
+    }
+    (own, others)
+}
+
 /// Git, to compare two trees of `repo`, one of which may be in `scratch`.
 fn comparing(repo: &Repo, scratch: &Scratch) -> Result<tokio::process::Command> {
     let mut git = scratch.lends(git(&repo.root))?;
@@ -206,7 +231,7 @@ fn within(repo: &Repo, only: Option<&str>) -> Vec<String> {
 }
 
 /// What changed from `from` to `to`.
-async fn diff(
+pub(crate) async fn diff(
     repo: &Repo,
     scratch: &Scratch,
     from: &str,
@@ -225,7 +250,7 @@ async fn diff(
 
 /// The files of the run's folder that differ from `from` to `to`, or none if
 /// Git cannot tell.
-async fn names(repo: &Repo, scratch: &Scratch, from: &str, to: &str) -> Vec<String> {
+pub(crate) async fn names(repo: &Repo, scratch: &Scratch, from: &str, to: &str) -> Vec<String> {
     let Ok(mut names) = comparing(repo, scratch) else {
         return Vec::new();
     };

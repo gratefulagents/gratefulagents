@@ -81,9 +81,10 @@ fn next(events: &[Event]) -> Step {
                 Step::Finish(Outcome::Limit)
             }
         }
-        Some(Event::Assistant { .. } | Event::Finished { .. }) | None => {
-            Step::Finish(Outcome::Done)
-        }
+        Some(
+            Event::Assistant { .. } | Event::Finished { .. } | Event::Undone { .. } | Event::Redone,
+        )
+        | None => Step::Finish(Outcome::Done),
     }
 }
 
@@ -92,7 +93,8 @@ impl<S: Store, T: Tokens> Agent<S, T> {
     /// here means the run could not be saved; every other failure is saved as
     /// the turn's outcome.
     pub async fn run(&self, cancel: &CancellationToken) -> Result<()> {
-        let mut events = self.store.load().await?;
+        // What the user undid is as if it never was.
+        let mut events = event::kept(&self.store.load().await?);
 
         // Calls left open by a crash may have run in part. Running them again
         // could repeat their effects, so let the model look and decide.

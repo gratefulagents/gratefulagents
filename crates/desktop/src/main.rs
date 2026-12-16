@@ -28,6 +28,7 @@ mod testing;
 mod theme;
 mod tool;
 mod transcript;
+mod undo;
 mod usage;
 
 use std::sync::Arc;

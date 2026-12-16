@@ -91,7 +91,7 @@ async fn done(work: &Work, clone: &Path, folder: &Path, busy: bool) -> Result<Wo
             );
             match part {
                 None if seen.was => restore(clone, folder, &start, seen).await?,
-                None => changes::remove(clone, seen)?,
+                None => changes::remove(clone, &seen.path)?,
                 Some(part) => changes::take_back_part(clone, seen, *part)?,
             }
             Ok(Worked::Done)

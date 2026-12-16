@@ -10,7 +10,7 @@ use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
 use runner_core::picture::{Message, Picture};
-use service::{Service, Start, Status, Update, Worktree};
+use service::{Service, Start, Status, Undoing, Update, Worktree};
 use tokio::sync::mpsc;
 
 use crate::cloud::Cloud;
@@ -334,6 +334,32 @@ impl Runs {
         }
     }
 
+    /// What undoing the run's last turn would do.
+    pub async fn undoing(&self, run: &RunId) -> Result<Undoing> {
+        match run.place {
+            Place::Here => self.service.undoing(&run.id).await,
+            Place::Cloud => anyhow::bail!(NO_UNDO),
+        }
+    }
+
+    /// Undo the run's conversation from the user's message numbered `from`,
+    /// and what it did to the files since. Returns the message.
+    pub async fn undo(&self, run: &RunId, from: i64) -> Result<Message> {
+        match run.place {
+            Place::Here => self.service.undo(&run.id, from).await,
+            Place::Cloud => anyhow::bail!(NO_UNDO),
+        }
+    }
+
+    /// Bring back what was last undone. Returns the files that stayed as they
+    /// are, as they changed since.
+    pub async fn redo(&self, run: &RunId) -> Result<Vec<String>> {
+        match run.place {
+            Place::Here => self.service.redo(&run.id).await,
+            Place::Cloud => anyhow::bail!(NO_UNDO),
+        }
+    }
+
     /// How the run's MCP servers are, for runs here: the cloud has none yet.
     pub fn mcp_status(&self, run: &RunId) -> Vec<(String, mcp::Status)> {
         match run.place {
@@ -346,6 +372,9 @@ impl Runs {
         self.cloud.client().context("No server is set up.")
     }
 }
+
+const NO_UNDO: &str = "Runs in the cloud cannot be undone yet. Take back what you do not want \
+                       under Changes, or ask the agent to.";
 
 /// Whether sending failed without saying if it arrived.
 pub fn lost(error: &anyhow::Error) -> bool {
