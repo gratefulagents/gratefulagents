@@ -15,11 +15,15 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::event::{Answer, Answerer, Call, Event, Live, Outcome, ToolStatus};
 use runner_core::mcp::Status;
-use service::{Service, Update};
+use service::Update;
+
+use crate::runs::{RunId, Runs};
 
 pub struct Transcript {
-    pub run: String,
-    service: Service,
+    pub run: RunId,
+    runs: Runs,
+    /// The number of the last event shown.
+    after: i64,
     rows: Vec<Row>,
     /// Whether the last row is a reply still being written.
     live: bool,
@@ -62,8 +66,8 @@ pub struct Answered {
 impl EventEmitter<Answered> for Transcript {}
 
 impl Transcript {
-    pub fn new(service: &Service, run: String, cx: &mut Context<Self>) -> Self {
-        let mut updates = service.watch_run(&run, 0);
+    pub fn new(runs: &Runs, run: RunId, cx: &mut Context<Self>) -> Self {
+        let mut updates = runs.watch_run(&run);
         let task = cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
                 if this.update(cx, |this, cx| this.update(update, cx)).is_err() {
@@ -73,7 +77,8 @@ impl Transcript {
         });
         Self {
             run,
-            service: service.clone(),
+            runs: runs.clone(),
+            after: 0,
             rows: Vec::new(),
             live: false,
             waiting: Vec::new(),
@@ -99,7 +104,10 @@ impl Transcript {
                 }
             },
             Update::Live(Live::Restart) => self.drop_live(cx),
-            Update::Saved { event, .. } => self.saved(event, cx),
+            Update::Saved { seq, event } => {
+                self.after = seq;
+                self.saved(event, cx);
+            }
         }
         cx.notify();
     }
@@ -229,6 +237,15 @@ impl Transcript {
         self.scroller.update(cx, |scroller, cx| {
             scroller.remeasure_items(at..at + 1, cx);
         });
+    }
+
+    /// The last event shown, and how many of the messages waiting are `text`.
+    pub fn seen(&self, text: &str) -> (i64, usize) {
+        let waiting = self
+            .waiting
+            .iter()
+            .filter(|said| said.trim() == text.trim());
+        (self.after, waiting.count())
     }
 
     pub fn scroll_to_end(&self, cx: &mut Context<Self>) {
@@ -525,8 +542,8 @@ impl Render for Transcript {
         let this = cx.entity().downgrade();
         // MCP servers that are not there while the run works or asks.
         let missing: Vec<String> = self
-            .service
-            .run_mcp_status(&self.run)
+            .runs
+            .mcp_status(&self.run)
             .into_iter()
             .filter_map(|(name, status)| {
                 let name = runner_core::tools::visible(&name);

@@ -1,0 +1,783 @@
+//! A server to run tasks on as well as this Mac. Its address is kept in the
+//! app's data folder and its install token in the keychain. While one is set
+//! up it keeps the ChatGPT sign-in ([`crate::share`]), and runs here ask it
+//! for access tokens. Nothing here waits for it: a server that is away, slow
+//! or wrong only shows as such.
+
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow};
+use api::{Client, Code, LoginStatus};
+use rig_core::providers::auth::AuthContext;
+use runner_core::chatgpt::Login;
+use serde::{Deserialize, Serialize};
+use service::{Service, TokenSource};
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
+
+use crate::keychain::Keychain;
+use crate::share::{self, Sharing};
+
+/// How often the server is asked how it is while it answers.
+const CHECK: Duration = Duration::from_secs(5);
+/// And while it does not.
+const RECHECK: Duration = Duration::from_secs(2);
+/// How long a run here waits for an access token from the server.
+const ASK: Duration = Duration::from_secs(5);
+/// How long runs here use the token kept here instead, once the server failed
+/// to give one.
+const AWAY: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
+pub struct Cloud(Arc<Inner>);
+
+struct Inner {
+    home: PathBuf,
+    service: Service,
+    keychain: Arc<dyn Keychain>,
+    state: watch::Sender<State>,
+    runs: watch::Sender<Vec<api::Run>>,
+    /// Checking on the server and following its runs.
+    work: Mutex<Vec<tokio::task::AbortHandle>>,
+    /// Wakes the check to go again now.
+    poke: Arc<Notify>,
+    /// One change to the sign-in at a time.
+    sharing: tokio::sync::Mutex<()>,
+}
+
+/// What the app shows of the server.
+#[derive(Clone, Default)]
+pub struct State {
+    /// Its address, while one is set up.
+    pub server: Option<String>,
+    client: Option<Client>,
+    pub reach: Reach,
+    /// The ChatGPT sign-in it holds, as it last said.
+    pub login: Option<LoginStatus>,
+    pub sharing: Sharing,
+    /// Whether runs have a ChatGPT sign-in to use, here or there.
+    pub signed_in: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    #[default]
+    Checking,
+    Answering,
+    /// It does not answer now, and is asked again: why.
+    Away(String),
+    /// It answers, but refuses us: why.
+    Refused(String),
+}
+
+/// What is kept in the data folder. Never the token.
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    server: String,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Cloud {
+    /// The server set up in `home`, if any, checked from now on.
+    pub fn open(home: &Path, service: Service, keychain: Arc<dyn Keychain>) -> Self {
+        let cloud = Self(Arc::new(Inner {
+            home: home.to_owned(),
+            service,
+            keychain,
+            state: watch::Sender::new(State::default()),
+            runs: watch::Sender::new(Vec::new()),
+            work: Mutex::default(),
+            poke: Arc::default(),
+            sharing: tokio::sync::Mutex::new(()),
+        }));
+        let Some(Settings { server }) = std::fs::read(settings(home))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        else {
+            return cloud;
+        };
+        let why = match cloud.0.keychain.get(&server) {
+            Ok(Some(token)) => match Client::new(&server, &token) {
+                Ok(client) => {
+                    cloud.start(server, client);
+                    return cloud;
+                }
+                Err(error) => error.message,
+            },
+            Ok(None) => {
+                "Its install token is not in the keychain. Disconnect, then connect again.".into()
+            }
+            Err(error) => format!("{error:#}"),
+        };
+        cloud.0.state.send_replace(State {
+            server: Some(server),
+            reach: Reach::Refused(why),
+            signed_in: cloud.0.service.login().is_signed_in(),
+            ..State::default()
+        });
+        cloud
+    }
+
+    pub fn state(&self) -> watch::Receiver<State> {
+        self.0.state.subscribe()
+    }
+
+    /// The server's runs, as it last listed them.
+    pub fn runs(&self) -> watch::Receiver<Vec<api::Run>> {
+        self.0.runs.subscribe()
+    }
+
+    pub fn client(&self) -> Option<Client> {
+        self.0.state.borrow().client.clone()
+    }
+
+    /// Check on the server now: after signing in here, or to try handing
+    /// the sign-in over again.
+    pub fn check_now(&self) {
+        self.0.poke.notify_one();
+    }
+
+    /// Set up `server`, if it answers to `token`, or say what is wrong.
+    pub async fn connect(&self, server: &str, token: &str) -> std::result::Result<(), String> {
+        let server = server.trim().trim_end_matches('/').to_owned();
+        let token = token.trim().to_owned();
+        if server.is_empty() {
+            return Err("Give the server’s address.".into());
+        }
+        if token.is_empty() {
+            return Err("Give the server’s install token.".into());
+        }
+        let client = Client::new(&server, &token).map_err(|error| error.message)?;
+        let probe = client.clone().with_patience(Duration::from_secs(3));
+        if let Err(error) = probe.login().await {
+            return Err(explain(&server, &error));
+        }
+        let (keychain, at) = (self.0.keychain.clone(), server.clone());
+        let kept = tokio::task::spawn_blocking(move || keychain.set(&at, &token)).await;
+        kept.map_err(anyhow::Error::from)
+            .flatten()
+            .map_err(|error| format!("{error:#}"))?;
+        let saved = serde_json::to_vec(&Settings {
+            server: server.clone(),
+        })
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(std::fs::write(settings(&self.0.home), bytes)?));
+        saved.map_err(|error| format!("Could not keep the server’s address: {error:#}"))?;
+        self.start(server, client);
+        Ok(())
+    }
+
+    /// Forget the server. Its runs go on there, out of sight. A sign-in it
+    /// keeps stays there, so this Mac has to sign in again; one never handed
+    /// to it stays here.
+    pub async fn disconnect(&self) -> Result<()> {
+        let _one = self.0.sharing.lock().await;
+        self.stop();
+        let login = self.0.service.login();
+        if login.whole().await?.is_some() {
+            login.take_back().await?;
+        } else {
+            login.forget().await?;
+        }
+        self.0.service.set_tokens(None);
+        let server = self.0.state.borrow().server.clone();
+        if let Some(server) = server {
+            let keychain = self.0.keychain.clone();
+            tokio::task::spawn_blocking(move || keychain.delete(&server)).await??;
+        }
+        match std::fs::remove_file(settings(&self.0.home)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error)?,
+            _ => {}
+        }
+        self.0.state.send_replace(State::default());
+        self.0.runs.send_replace(Vec::new());
+        Ok(())
+    }
+
+    /// Sign out of ChatGPT here and on the server, which revokes its sign-in.
+    pub async fn sign_out(&self) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        let one = self.0.sharing.lock().await;
+        client.delete_login().await?;
+        let login = self.0.service.login();
+        // One being handed over that never arrived is revoked here.
+        login.take_back().await?;
+        if login.whole().await?.is_some() {
+            login.sign_out().await?;
+        } else {
+            login.forget().await?;
+        }
+        drop(one);
+        self.check_now();
+        Ok(())
+    }
+
+    /// Settle a server that has another account's sign-in: replace it with
+    /// the one here, or give up the one here and use the server's.
+    pub async fn choose(&self, mine: bool) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        let one = self.0.sharing.lock().await;
+        let login = self.0.service.login();
+        let sharing = if mine {
+            let server = client.login().await?;
+            share::share(login, &client, &server, true).await?
+        } else {
+            login.forget().await?;
+            Sharing::Done
+        };
+        self.0.state.send_modify(|state| state.sharing = sharing);
+        drop(one);
+        self.check_now();
+        Ok(())
+    }
+
+    fn start(&self, server: String, client: Client) {
+        self.stop();
+        self.0.state.send_replace(State {
+            server: Some(server),
+            client: Some(client.clone()),
+            signed_in: self.0.service.login().is_signed_in(),
+            ..State::default()
+        });
+        // Runs here ask the server for tokens from now on.
+        let tokens = ServerTokens {
+            client: client.clone().with_patience(Duration::from_secs(1)),
+            login: self.0.service.login().clone(),
+            away: Mutex::default(),
+            kept: Mutex::default(),
+        };
+        self.0.service.set_tokens(Some(Arc::new(tokens)));
+        let inner = Arc::downgrade(&self.0);
+        let checking = tokio::spawn(check(inner.clone(), self.0.poke.clone(), client.clone()));
+        let following = tokio::spawn(follow_runs(inner, client));
+        *lock(&self.0.work) = vec![checking.abort_handle(), following.abort_handle()];
+    }
+
+    fn stop(&self) {
+        for work in lock(&self.0.work).drain(..) {
+            work.abort();
+        }
+    }
+}
+
+fn settings(home: &Path) -> PathBuf {
+    home.join("cloud.json")
+}
+
+/// Why the server would not take us on, for the user.
+fn explain(server: &str, error: &api::Error) -> String {
+    match error.code {
+        Code::Unauthorized => "The server does not accept this install token.".into(),
+        Code::Forbidden => "That token is not the server’s install token.".into(),
+        Code::Unreachable => {
+            let why = error.message.strip_prefix("Could not reach the server: ");
+            format!(
+                "Could not reach {server}: {}",
+                why.unwrap_or(&error.message)
+            )
+        }
+        Code::Unavailable => format!("{server} is not ready. {}", error.message),
+        _ => format!(
+            "{server} does not answer as a Grateful server. {}",
+            error.message
+        ),
+    }
+}
+
+/// Ask the server how it is, again and again, and bring the sign-in here and
+/// its own together whenever it answers.
+async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
+    let quick = client.clone().with_patience(Duration::ZERO);
+    // A failure to hand the sign-in over is not tried again until asked.
+    let mut stuck = false;
+    loop {
+        let Some(this) = inner.upgrade() else { return };
+        let mut probed = quick.login().await;
+        let one = this.sharing.lock().await;
+        let login = this.service.login();
+        let had = has_login(login).await;
+        let mut sharing = None;
+        if let Ok(server) = &probed
+            && !stuck
+            && let Ok(now) = share::share(login, &client, server, false).await
+        {
+            stuck = matches!(now, Sharing::Kept(_));
+            sharing = Some(now);
+        }
+        if had && sharing == Some(Sharing::Done) {
+            // What the server holds now.
+            probed = quick.login().await;
+        }
+        let signed_in = match &probed {
+            Ok(server) => server.signed_in || has_login(login).await,
+            Err(_) => login.is_signed_in(),
+        };
+        let answering = probed.is_ok();
+        this.state.send_modify(|state| {
+            state.reach = match &probed {
+                Ok(_) => Reach::Answering,
+                Err(error) if error.code.is_transient() => Reach::Away(error.message.clone()),
+                Err(error) => {
+                    Reach::Refused(explain(state.server.as_deref().unwrap_or_default(), error))
+                }
+            };
+            if let Ok(server) = &probed {
+                state.login = Some(server.clone());
+            }
+            if let Some(sharing) = sharing.take() {
+                state.sharing = sharing;
+            }
+            state.signed_in = signed_in;
+        });
+        drop(one);
+        drop(this);
+        let wait = if answering { CHECK } else { RECHECK };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = poke.notified() => stuck = false,
+        }
+    }
+}
+
+/// Whether there is a sign-in here that can refresh itself, or one being
+/// handed over.
+async fn has_login(login: &Login) -> bool {
+    let whole = login.whole().await.ok().flatten();
+    let handing = login.handing().await.ok().flatten();
+    whole.is_some() || handing.is_some()
+}
+
+/// Follow the server's list of runs for as long as it is set up.
+async fn follow_runs(inner: Weak<Inner>, client: Client) {
+    loop {
+        if let Ok(mut runs) = client.watch_runs().await {
+            while let Some(runs) = runs.recv().await {
+                let Some(inner) = inner.upgrade() else { return };
+                inner.runs.send_replace(runs);
+            }
+        }
+        tokio::time::sleep(RECHECK).await;
+    }
+}
+
+/// Access tokens for runs here, from the server that keeps the sign-in,
+/// unless one of their own is kept here. While the server cannot be reached,
+/// the last one it gave works until it expires.
+struct ServerTokens {
+    client: Client,
+    login: Login,
+    /// When the server last failed to give one.
+    away: Mutex<Option<Instant>>,
+    /// The access token last kept here.
+    kept: Mutex<Option<String>>,
+}
+
+impl ServerTokens {
+    async fn ask(&self) -> Result<AuthContext> {
+        let away = *lock(&self.away);
+        if away.is_some_and(|since| since.elapsed() < AWAY) {
+            return Err(anyhow!("The server did not give an access token just now."));
+        }
+        let token = match tokio::time::timeout(ASK, self.client.access_token()).await {
+            Ok(Ok(token)) => token,
+            Ok(Err(error)) if error.code == Code::SignedOut => return Err(error.into()),
+            Ok(Err(error)) => {
+                *lock(&self.away) = Some(Instant::now());
+                return Err(error.into());
+            }
+            Err(_) => {
+                *lock(&self.away) = Some(Instant::now());
+                return Err(anyhow!("The server took too long to give an access token."));
+            }
+        };
+        *lock(&self.away) = None;
+        let context = AuthContext {
+            api_key: token.access_token.clone().into(),
+            account_id: token.account_id.clone(),
+            api_base: None,
+        };
+        let new = lock(&self.kept).as_ref() != Some(&token.access_token);
+        if new
+            && self
+                .login
+                .keep_access(&context, token.expires_at)
+                .await
+                .is_ok()
+        {
+            *lock(&self.kept) = Some(token.access_token);
+        }
+        Ok(context)
+    }
+}
+
+impl TokenSource for ServerTokens {
+    fn access_token(&self) -> Pin<Box<dyn Future<Output = Result<AuthContext>> + Send + '_>> {
+        Box::pin(async move {
+            if self.login.whole().await.ok().flatten().is_some() {
+                return Ok(self.login.access_token().await?);
+            }
+            match self.ask().await {
+                Ok(context) => Ok(context),
+                Err(error) if signed_out(&error) => Err(error),
+                // The token kept here, while it lasts.
+                Err(error) => self.login.access_token().await.map_err(|_| error),
+            }
+        })
+    }
+}
+
+fn signed_out(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<api::Error>()
+        .is_some_and(|error| error.code == Code::SignedOut)
+}
+
+#[cfg(test)]
+mod tests {
+    use rig_core::http_client::DynHttpClient;
+    use rig_core::test_utils::SequencedHttpClient;
+    use tempfile::TempDir;
+
+    use api::PushLogin;
+    use api::testing::TestServer;
+
+    use super::*;
+    use crate::keychain::Fake;
+    use crate::testing::{FAR_OFF, TOKEN, says, sign_in, until};
+
+    struct Fixture {
+        home: TempDir,
+        workspace: TempDir,
+        model: SequencedHttpClient,
+        service: Service,
+        keychain: Arc<Fake>,
+        cloud: Cloud,
+        server: TestServer,
+    }
+
+    impl Fixture {
+        async fn new(
+            replies: impl IntoIterator<Item = rig_core::test_utils::MockHttpResponse>,
+        ) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            sign_in(home.path(), "refresh-here");
+            let model = SequencedHttpClient::new(replies);
+            let http = DynHttpClient::new(model.clone());
+            let service = Service::open(home.path(), http).await.unwrap();
+            let keychain = Arc::new(Fake::default());
+            let cloud = Cloud::open(home.path(), service.clone(), keychain.clone());
+            Self {
+                home,
+                workspace: tempfile::tempdir().unwrap(),
+                model,
+                service,
+                keychain,
+                cloud,
+                server: TestServer::start().await,
+            }
+        }
+
+        async fn connect(&self) {
+            let (url, token) = (self.server.url(), self.server.install_token());
+            self.cloud.connect(url, token).await.unwrap();
+            self.settled().await;
+        }
+
+        /// The state once the server has answered and the sign-in is settled.
+        async fn settled(&self) -> State {
+            until(&mut self.cloud.state(), |state| {
+                state.reach == Reach::Answering && state.sharing == Sharing::Done
+            })
+            .await
+        }
+
+        /// The access token a run here sends to the model.
+        async fn run_here(&self, prompt: &str) -> Option<String> {
+            let run = self
+                .service
+                .create_run(self.workspace.path(), "gpt-test", prompt);
+            let run = run.await.unwrap();
+            let mut updates = self.service.watch_run(&run.id, 0);
+            let finished = async {
+                while let Some(update) = updates.recv().await {
+                    if let service::Update::Saved {
+                        event: runner_core::event::Event::Finished { outcome },
+                        ..
+                    } = update
+                    {
+                        return outcome;
+                    }
+                }
+                panic!("the run's updates ended");
+            };
+            let outcome = tokio::time::timeout(Duration::from_secs(20), finished)
+                .await
+                .unwrap();
+            match outcome {
+                runner_core::event::Outcome::Done => {
+                    let requests = self.model.requests();
+                    let sent = &requests.last().unwrap().headers["authorization"];
+                    Some(
+                        sent.to_str()
+                            .unwrap()
+                            .trim_start_matches("Bearer ")
+                            .to_owned(),
+                    )
+                }
+                _ => None,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_wrong_address_or_token_is_said_and_nothing_is_kept() {
+        let fixture = Fixture::new([]).await;
+        let cloud = &fixture.cloud;
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nowhere = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let token = fixture.server.install_token();
+        let why = cloud.connect(&nowhere, token).await.unwrap_err();
+        assert!(why.starts_with("Could not reach"), "{why}");
+        let why = cloud
+            .connect(fixture.server.url(), "wrong")
+            .await
+            .unwrap_err();
+        assert_eq!(why, "The server does not accept this install token.");
+        let why = cloud
+            .connect("http://grateful.example", token)
+            .await
+            .unwrap_err();
+        assert!(why.contains("https://"), "{why}");
+        assert!(cloud.connect(fixture.server.url(), " ").await.is_err());
+
+        assert_eq!(fixture.keychain.get(fixture.server.url()).unwrap(), None);
+        assert!(!fixture.home.path().join("cloud.json").exists());
+        assert!(cloud.state().borrow().server.is_none());
+        assert!(fixture.service.login().whole().await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn once_connected_runs_here_use_the_servers_sign_in_even_while_it_is_away() {
+        let fixture = Fixture::new([says("One."), says("Two."), says("Three.")]).await;
+        fixture.connect().await;
+        let (url, token) = (fixture.server.url(), fixture.server.install_token());
+        assert_eq!(fixture.keychain.get(url).unwrap().as_deref(), Some(token));
+        let kept = std::fs::read_to_string(fixture.home.path().join("cloud.json")).unwrap();
+        assert!(kept.contains(url) && !kept.contains(token), "{kept}");
+        let state = fixture.settled().await;
+        assert!(state.signed_in);
+        assert_eq!(state.login.unwrap().account_id.as_deref(), Some("acct_1"));
+        assert!(fixture.service.login().whole().await.unwrap().is_none());
+
+        // The server's token reaches the model, and is kept here for later.
+        let fresh = PushLogin {
+            access_token: "fresh-from-the-server".into(),
+            refresh_token: "r".into(),
+            id_token: None,
+            expires_at: FAR_OFF,
+            account_id: Some("acct_1".into()),
+        };
+        fixture.server.client().push_login(&fresh).await.unwrap();
+        assert_eq!(
+            fixture.run_here("one").await.as_deref(),
+            Some("fresh-from-the-server")
+        );
+
+        // Away: the token kept here still works.
+        fixture.server.faults().away(Duration::from_secs(60));
+        let mut state = fixture.cloud.state();
+        until(&mut state, |state| matches!(state.reach, Reach::Away(_))).await;
+        assert_eq!(
+            fixture.run_here("two").await.as_deref(),
+            Some("fresh-from-the-server")
+        );
+
+        // Until it expires.
+        fixture.service.login().forget().await.unwrap();
+        let old = rig_core::providers::auth::AuthContext {
+            api_key: "old".to_owned().into(),
+            account_id: None,
+            api_base: None,
+        };
+        fixture.service.login().keep_access(&old, 1).await.unwrap();
+        assert_eq!(fixture.run_here("three").await, None);
+        assert_eq!(fixture.model.requests().len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn disconnecting_forgets_the_server_and_the_sign_in_it_keeps() {
+        let fixture = Fixture::new([]).await;
+        fixture.connect().await;
+        fixture.cloud.disconnect().await.unwrap();
+        assert_eq!(fixture.keychain.get(fixture.server.url()).unwrap(), None);
+        assert!(!fixture.home.path().join("cloud.json").exists());
+        assert!(!fixture.service.login().is_signed_in());
+        assert!(fixture.cloud.client().is_none());
+        // The server still has it, for the runs there.
+        assert!(fixture.server.client().login().await.unwrap().signed_in);
+
+        // One never handed over stays.
+        sign_in(fixture.home.path(), "refresh-two");
+        let theirs = PushLogin {
+            access_token: "theirs".into(),
+            refresh_token: "r".into(),
+            id_token: None,
+            expires_at: FAR_OFF,
+            account_id: Some("acct_2".into()),
+        };
+        fixture.server.client().push_login(&theirs).await.unwrap();
+        let (url, token) = (fixture.server.url(), fixture.server.install_token());
+        fixture.cloud.connect(url, token).await.unwrap();
+        until(&mut fixture.cloud.state(), |state| {
+            state.sharing == Sharing::Other
+        })
+        .await;
+        fixture.cloud.disconnect().await.unwrap();
+        assert!(fixture.service.login().whole().await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_settles_a_server_with_another_accounts_sign_in() {
+        let fixture = Fixture::new([says("Mine.")]).await;
+        let theirs = PushLogin {
+            access_token: "theirs".into(),
+            refresh_token: "r".into(),
+            id_token: None,
+            expires_at: FAR_OFF,
+            account_id: Some("acct_2".into()),
+        };
+        fixture.server.client().push_login(&theirs).await.unwrap();
+        let (url, token) = (fixture.server.url(), fixture.server.install_token());
+        fixture.cloud.connect(url, token).await.unwrap();
+        let mut state = fixture.cloud.state();
+        until(&mut state, |state| state.sharing == Sharing::Other).await;
+        assert!(fixture.service.login().whole().await.unwrap().is_some());
+        // Until the user chooses, runs here use the sign-in kept here.
+        assert_eq!(fixture.run_here("mine").await.as_deref(), Some(TOKEN));
+
+        fixture.cloud.choose(false).await.unwrap();
+        until(&mut state, |state| {
+            state.sharing == Sharing::Done && state.signed_in
+        })
+        .await;
+        assert!(!fixture.service.login().is_signed_in());
+        let token = fixture.server.client().access_token().await.unwrap();
+        assert_eq!(token.access_token, "theirs");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signing_out_while_connected_signs_out_everywhere() {
+        let fixture = Fixture::new([]).await;
+        fixture.connect().await;
+        fixture.cloud.sign_out().await.unwrap();
+        assert!(!fixture.server.client().login().await.unwrap().signed_in);
+        assert!(!fixture.service.login().is_signed_in());
+        until(&mut fixture.cloud.state(), |state| !state.signed_in).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_server_that_lost_its_sign_in_asks_for_a_new_one_and_gets_it() {
+        let fixture = Fixture::new([]).await;
+        fixture.connect().await;
+        fixture.server.client().delete_login().await.unwrap();
+        fixture.cloud.check_now();
+        let mut state = fixture.cloud.state();
+        until(&mut state, |state| !state.signed_in).await;
+
+        sign_in(fixture.home.path(), "refresh-again");
+        fixture.cloud.check_now();
+        until(&mut state, |state| {
+            state.signed_in && state.sharing == Sharing::Done
+        })
+        .await;
+        assert!(fixture.server.client().login().await.unwrap().signed_in);
+        assert!(fixture.service.login().whole().await.unwrap().is_none());
+    }
+
+    /// A server on a local port that takes requests and answers them with
+    /// `reply`, or never.
+    async fn odd_server(reply: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                match reply {
+                    Some(reply) => drop(stream.write_all(reply.as_bytes()).await),
+                    None => open.push(stream),
+                }
+            }
+        });
+        url
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_here_do_not_wait_on_a_slow_or_wrong_server() {
+        let home = tempfile::tempdir().unwrap();
+        let login = Login::open(
+            home.path(),
+            DynHttpClient::new(SequencedHttpClient::default()),
+        );
+        let kept = rig_core::providers::auth::AuthContext {
+            api_key: "kept-here".to_owned().into(),
+            account_id: Some("acct_1".into()),
+            api_base: None,
+        };
+        login.keep_access(&kept, FAR_OFF).await.unwrap();
+        let wrong = "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello";
+        for reply in [None, Some(wrong)] {
+            let url = odd_server(reply).await;
+            let tokens = ServerTokens {
+                client: Client::new(&url, "t")
+                    .unwrap()
+                    .with_patience(Duration::from_secs(1)),
+                login: login.clone(),
+                away: Mutex::default(),
+                kept: Mutex::default(),
+            };
+            let started = Instant::now();
+            let token = tokens.access_token().await.unwrap();
+            assert_eq!(token.api_key.expose(), "kept-here");
+            assert!(
+                started.elapsed() < ASK + Duration::from_secs(1),
+                "{reply:?}"
+            );
+            // And it is not asked again for a while.
+            let started = Instant::now();
+            tokens.access_token().await.unwrap();
+            assert!(started.elapsed() < Duration::from_millis(500));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_server_is_found_again_after_a_restart() {
+        let fixture = Fixture::new([]).await;
+        fixture.connect().await;
+        let again = Cloud::open(
+            fixture.home.path(),
+            fixture.service.clone(),
+            fixture.keychain.clone(),
+        );
+        let mut state = again.state();
+        let state = until(&mut state, |state| state.reach == Reach::Answering).await;
+        assert_eq!(state.server.as_deref(), Some(fixture.server.url()));
+
+        // Without its token in the keychain, it says so.
+        fixture.keychain.delete(fixture.server.url()).unwrap();
+        let lost = Cloud::open(
+            fixture.home.path(),
+            fixture.service.clone(),
+            fixture.keychain.clone(),
+        );
+        assert!(matches!(lost.state().borrow().reach, Reach::Refused(_)));
+    }
+}

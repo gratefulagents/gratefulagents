@@ -1,0 +1,446 @@
+//! Runs on this Mac and in the cloud, offered the same way, so the screens
+//! need not tell them apart beyond showing which is which.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context as _, Result};
+use api::{Client, Code, NewRun};
+use runner_core::chatgpt::DEFAULT_MODEL;
+use runner_core::event::{Answer, Event};
+use runner_core::mcp;
+use service::{Service, Status, Update};
+use tokio::sync::mpsc;
+
+use crate::cloud::Cloud;
+
+/// Where a run works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// On this Mac, in a folder.
+    Here,
+    /// On the server, in a clone of a public repository.
+    Cloud,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RunId {
+    pub place: Place,
+    pub id: String,
+}
+
+/// A run as the list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Listed {
+    pub id: RunId,
+    pub title: String,
+    /// The folder, or the repository and branch, as shown.
+    pub source: String,
+    /// The folder of a run here.
+    pub folder: Option<PathBuf>,
+    pub status: Status,
+    /// Why it stopped unexpectedly, if it is interrupted and that is known.
+    pub problem: Option<String>,
+    /// Milliseconds since 1970.
+    pub updated_at: i64,
+}
+
+#[derive(Clone)]
+pub struct Runs {
+    service: Service,
+    cloud: Cloud,
+}
+
+impl Runs {
+    pub fn new(service: Service, cloud: Cloud) -> Self {
+        Self { service, cloud }
+    }
+
+    pub fn service(&self) -> &Service {
+        &self.service
+    }
+
+    pub fn cloud(&self) -> &Cloud {
+        &self.cloud
+    }
+
+    /// Every run, newest activity first: now, and again whenever one
+    /// changes. Those in the cloud stay as last seen while it is away.
+    pub fn watch(&self) -> mpsc::Receiver<Vec<Listed>> {
+        let (sender, receiver) = mpsc::channel(8);
+        let mut here = self.service.watch_runs();
+        let mut cloud = self.cloud.runs();
+        tokio::spawn(async move {
+            let mut local = Vec::new();
+            loop {
+                tokio::select! {
+                    () = sender.closed() => return,
+                    runs = here.recv() => match runs {
+                        Some(runs) => local = runs,
+                        None => return,
+                    },
+                    changed = cloud.changed() => if changed.is_err() {
+                        return;
+                    },
+                }
+                let mut all: Vec<Listed> = local.iter().map(listed_here).collect();
+                all.extend(cloud.borrow_and_update().iter().map(listed_in_cloud));
+                all.sort_by_key(|run| std::cmp::Reverse(run.updated_at));
+                if sender.send(all).await.is_err() {
+                    return;
+                }
+            }
+        });
+        receiver
+    }
+
+    /// Start a run in `folder` on this Mac.
+    pub async fn create_here(&self, folder: &Path, prompt: &str) -> Result<RunId> {
+        let run = self.service.create_run(folder, DEFAULT_MODEL, prompt);
+        Ok(here(run.await?.id))
+    }
+
+    /// A run to start in the cloud, where the agent works by itself.
+    /// Sending the same one again makes no second run.
+    pub fn new_in_cloud(repo: &str, branch: &str, prompt: &str) -> NewRun {
+        NewRun::new(repo, branch, prompt, DEFAULT_MODEL)
+    }
+
+    pub async fn create_in_cloud(&self, new: &NewRun) -> Result<RunId> {
+        let run = self.client()?.create_run(new).await?;
+        Ok(in_cloud(run.id))
+    }
+
+    /// Leave `text` for the run's agent. In the cloud, if no reply came it
+    /// may or may not have arrived: see [`lost`] and [`Runs::arrived`].
+    pub async fn send_message(&self, run: &RunId, text: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.send_message(&run.id, text).await,
+            Place::Cloud => Ok(self.client()?.send_message(&run.id, text).await?),
+        }
+    }
+
+    /// Whether `text`, sent when the run had saved `after` events and
+    /// `already` of the same text were waiting, has arrived since.
+    pub async fn arrived(
+        &self,
+        run: &RunId,
+        text: &str,
+        after: i64,
+        already: usize,
+    ) -> Result<bool> {
+        let client = self.client()?.with_patience(Duration::from_secs(2));
+        let (events, waiting) = client.look(&run.id, after).await?;
+        let text = text.trim();
+        let saved = events
+            .iter()
+            .filter(|event| matches!(event, Event::User { text: said } if said.trim() == text))
+            .count();
+        let waits = waiting.iter().filter(|said| said.trim() == text).count();
+        Ok(saved + waits > already)
+    }
+
+    pub async fn answer(&self, run: &RunId, call_id: &str, answer: Answer) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.answer(&run.id, call_id, answer).await,
+            Place::Cloud => Ok(self.client()?.answer(&run.id, call_id, answer).await?),
+        }
+    }
+
+    pub async fn cancel(&self, run: &RunId) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.cancel_run(&run.id).await,
+            Place::Cloud => Ok(self.client()?.cancel_run(&run.id).await?),
+        }
+    }
+
+    /// Follow a run from its start. One in the cloud catches up by itself
+    /// after the connection drops.
+    pub fn watch_run(&self, run: &RunId) -> mpsc::Receiver<Update> {
+        match (run.place, self.cloud.client()) {
+            (Place::Here, _) => self.service.watch_run(&run.id, 0),
+            (Place::Cloud, Some(client)) => follow(client, run.id.clone()),
+            (Place::Cloud, None) => mpsc::channel(1).1,
+        }
+    }
+
+    /// How the run's MCP servers are, for runs here: the cloud has none yet.
+    pub fn mcp_status(&self, run: &RunId) -> Vec<(String, mcp::Status)> {
+        match run.place {
+            Place::Here => self.service.run_mcp_status(&run.id),
+            Place::Cloud => Vec::new(),
+        }
+    }
+
+    fn client(&self) -> Result<Client> {
+        self.cloud.client().context("No server is set up.")
+    }
+}
+
+/// Whether sending failed without saying if it arrived.
+pub fn lost(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<api::Error>()
+        .is_some_and(|error| error.code == Code::Unreachable)
+}
+
+fn here(id: String) -> RunId {
+    RunId {
+        place: Place::Here,
+        id,
+    }
+}
+
+fn in_cloud(id: String) -> RunId {
+    RunId {
+        place: Place::Cloud,
+        id,
+    }
+}
+
+fn listed_here(run: &service::Run) -> Listed {
+    Listed {
+        id: here(run.id.clone()),
+        title: run.title.clone(),
+        source: crate::app::short(&PathBuf::from(&run.workspace)),
+        folder: Some(PathBuf::from(&run.workspace)),
+        status: run.status,
+        problem: None,
+        updated_at: run.updated_at,
+    }
+}
+
+fn listed_in_cloud(run: &api::Run) -> Listed {
+    let repo = run.repo.trim_start_matches("https://");
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    Listed {
+        id: in_cloud(run.id.clone()),
+        title: run.title.clone(),
+        source: format!("{repo} · {}", run.branch),
+        folder: None,
+        status: match run.status {
+            api::Status::Running => Status::Running,
+            api::Status::Asking => Status::Asking,
+            api::Status::Done => Status::Done,
+            api::Status::Stopped => Status::Stopped,
+            api::Status::Limit => Status::Limit,
+            api::Status::Failed => Status::Failed,
+            api::Status::Interrupted => Status::Interrupted,
+        },
+        problem: run.problem.clone(),
+        updated_at: run.updated_at,
+    }
+}
+
+/// A cloud run's updates, as a run here gives them, starting over until the
+/// server first answers.
+fn follow(client: Client, run: String) -> mpsc::Receiver<Update> {
+    let (sender, receiver) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut updates = loop {
+            let watched = tokio::select! {
+                () = sender.closed() => return,
+                watched = client.watch_run(&run, 0) => watched,
+            };
+            match watched {
+                Ok(updates) => break updates,
+                Err(error) if error.code.is_transient() => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Err(_) => return,
+            }
+        };
+        loop {
+            let update = tokio::select! {
+                () = sender.closed() => return,
+                update = updates.recv() => update,
+            };
+            let update = match update {
+                Some(api::Update::Saved { seq, event }) => Update::Saved { seq, event },
+                Some(api::Update::Live(live)) => Update::Live(live),
+                Some(api::Update::Waiting(texts)) => Update::Waiting(texts),
+                None => return,
+            };
+            if sender.send(update).await.is_err() {
+                return;
+            }
+        }
+    });
+    receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use api::testing::TestServer;
+    use api::{Change, Save};
+    use rig_core::http_client::DynHttpClient;
+    use rig_core::test_utils::SequencedHttpClient;
+    use runner_core::event::Answerer;
+
+    use super::*;
+    use crate::cloud::{Reach, State};
+    use crate::keychain::Fake;
+    use crate::testing::{says, sign_in, until};
+
+    async fn fixture() -> (tempfile::TempDir, Runs, TestServer) {
+        let home = tempfile::tempdir().unwrap();
+        sign_in(home.path(), "refresh-here");
+        let http = DynHttpClient::new(SequencedHttpClient::new([says("Done here.")]));
+        let service = Service::open(home.path(), http).await.unwrap();
+        let cloud = Cloud::open(home.path(), service.clone(), Arc::new(Fake::default()));
+        let server = TestServer::start().await;
+        cloud
+            .connect(server.url(), server.install_token())
+            .await
+            .unwrap();
+        until(&mut cloud.state(), |state: &State| {
+            state.reach == Reach::Answering
+        })
+        .await;
+        (home, Runs::new(service, cloud), server)
+    }
+
+    async fn next(
+        list: &mut mpsc::Receiver<Vec<Listed>>,
+        done: impl Fn(&[Listed]) -> bool,
+    ) -> Vec<Listed> {
+        let wait = async {
+            loop {
+                let runs = list.recv().await.unwrap();
+                if done(&runs) {
+                    return runs;
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), wait)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn runs_here_and_in_the_cloud_are_one_list_newest_first() {
+        let (_home, runs, server) = fixture().await;
+        let folder = tempfile::tempdir().unwrap();
+        let mut list = runs.watch();
+        let here = runs
+            .create_here(folder.path(), "Fix it here")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let new = Runs::new_in_cloud("https://github.com/acme/web.git", "main", "Fix it there");
+        let there = runs.create_in_cloud(&new).await.unwrap();
+        assert_eq!(
+            runs.create_in_cloud(&new).await.unwrap(),
+            there,
+            "made once"
+        );
+        let all = next(&mut list, |runs| runs.len() == 2).await;
+        assert_eq!(all[0].id, there);
+        assert_eq!(all[0].source, "github.com/acme/web · main");
+        assert_eq!(all[1].id, here);
+        assert!(runs.mcp_status(&there).is_empty());
+
+        // The run there asks; the answer and Stop reach it.
+        let (runner, _) = server.launches().next().await;
+        let store = server.runner_client(&runner);
+        let save = async |after, change| store.save(&Save { after, change }).await;
+        save(0, Change::TakeInputs).await.unwrap();
+        let asked = Event::Asked {
+            call_id: "c1".into(),
+            tool: "shell".into(),
+            scope: "git push".into(),
+            reason: "May I push?".into(),
+        };
+        save(
+            1,
+            Change::Wait {
+                question: Some(asked),
+            },
+        )
+        .await
+        .unwrap();
+        next(&mut list, |runs| {
+            runs.iter().any(|run| run.status == Status::Asking)
+        })
+        .await;
+        runs.answer(&there, "c1", Answer::Always).await.unwrap();
+        let (second, _) = server.launches().next().await;
+        let two = server.runner_client(&second);
+        let taken = two.save(&Save {
+            after: 2,
+            change: Change::TakeInputs,
+        });
+        let answered = Event::Answered {
+            call_id: "c1".into(),
+            answer: Answer::Always,
+            by: Answerer::User,
+            reason: None,
+        };
+        assert_eq!(taken.await.unwrap().inputs, [answered]);
+        runs.cancel(&there).await.unwrap();
+        let stop = two.stopped();
+        tokio::time::timeout(Duration::from_secs(2), stop)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // What it shows, from its start, as a run here does.
+        let mut updates = runs.watch_run(&there);
+        let first = updates.recv().await.unwrap();
+        assert!(
+            matches!(
+                first,
+                Update::Saved {
+                    seq: 1,
+                    event: Event::User { .. }
+                }
+            ),
+            "{first:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_whose_reply_was_lost_is_looked_for_not_sent_twice() {
+        let (_home, runs, server) = fixture().await;
+        let new = Runs::new_in_cloud("https://github.com/acme/web.git", "main", "go");
+        let run = runs.create_in_cloud(&new).await.unwrap();
+        let (runner, _) = server.launches().next().await;
+        let store = server.runner_client(&runner);
+        store
+            .save(&Save {
+                after: 0,
+                change: Change::TakeInputs,
+            })
+            .await
+            .unwrap();
+
+        server.faults().lose_next_reply("/messages");
+        let error = runs.send_message(&run, "yes").await.unwrap_err();
+        assert!(lost(&error), "{error:#}");
+        assert!(runs.arrived(&run, "yes", 1, 0).await.unwrap());
+        assert!(!runs.arrived(&run, "no", 1, 0).await.unwrap());
+
+        // The same words again: only a second one counts.
+        server.faults().lose_next_reply("/messages");
+        let error = runs.send_message(&run, "yes").await.unwrap_err();
+        assert!(lost(&error));
+        assert!(runs.arrived(&run, "yes", 1, 1).await.unwrap());
+        assert!(!runs.arrived(&run, "yes", 1, 2).await.unwrap());
+
+        // Once the agent took them, they are counted among its events.
+        store
+            .save(&Save {
+                after: 1,
+                change: Change::TakeInputs,
+            })
+            .await
+            .unwrap();
+        assert!(runs.arrived(&run, "yes", 1, 1).await.unwrap());
+
+        // A server that is away cannot say.
+        server.faults().away(Duration::from_secs(30));
+        assert!(runs.arrived(&run, "yes", 1, 1).await.is_err());
+    }
+}
