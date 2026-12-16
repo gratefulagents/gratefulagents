@@ -61,7 +61,7 @@ pub const ALL: &[Connector] = &[
         name: "cloudflare",
         title: "Cloudflare",
         by: "Cloudflare",
-        about: "Manage Workers, DNS, storage and the rest of your account",
+        about: "Work with Workers, DNS, storage and more",
         url: "https://mcp.cloudflare.com/mcp",
     },
     Connector {
