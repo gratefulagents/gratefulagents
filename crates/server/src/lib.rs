@@ -19,6 +19,7 @@ mod login;
 mod pods;
 mod runs;
 mod seal;
+mod setup;
 mod watch;
 
 use std::collections::HashMap;
@@ -30,8 +31,8 @@ use std::time::Duration;
 use anyhow::Context;
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
-    LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run,
-    Runner, Save, Saved, Update,
+    LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, PushSetup,
+    PushSignIn, Relay, Result, Run, Runner, Save, Saved, SetupChange, SetupStatus, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -81,6 +82,11 @@ pub struct Config {
     pub idle: Duration,
     /// How long a run's disk is kept once nothing happens to the run.
     pub keep_disks: Duration,
+    /// Whether runs' calls may reach the user's web servers on a private
+    /// network or this machine. Only tests, whose servers are on this
+    /// machine, allow it: a run would otherwise reach the cluster and the
+    /// cloud's own services.
+    pub private_web: bool,
 }
 
 /// The server, cheap to clone. It is also the [`Ended`] a launcher tells.
@@ -96,6 +102,7 @@ struct Inner {
     pods: Pods,
     login: login::Login,
     github: github::Access,
+    setup: setup::Kept,
     signals: broadcast::Sender<watch::Signal>,
     idle: Duration,
     keep_disks: Duration,
@@ -138,6 +145,7 @@ impl PgServer {
             pods,
             login: login::Login::new(&config.openai, &config.token_key)?,
             github: github::Access::new(&config.github, &config.token_key)?,
+            setup: setup::Kept::new(&config.token_key, config.private_web)?,
             signals: broadcast::channel(4096).0,
             idle: config.idle,
             keep_disks: config.keep_disks,
@@ -361,6 +369,7 @@ impl api::Server for PgServer {
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut loaded = runs::load(&self.0.pool, runner).await?;
         loaded.github = self.0.github.lend(&self.0.pool).await?;
+        loaded.setup = self.0.setup.loaded(&self.0.pool).await?;
         Ok(loaded)
     }
 
@@ -390,6 +399,42 @@ impl api::Server for PgServer {
             .await?
             .leads(runner)?;
         self.access_token().await
+    }
+
+    async fn setup(&self) -> Result<SetupStatus> {
+        self.0.setup.status(&self.0.pool).await
+    }
+
+    async fn push_setup(&self, push: PushSetup) -> Result<SetupStatus> {
+        self.0.setup.push(&self.0.pool, push).await
+    }
+
+    async fn setup_changes(&self) -> Result<Vec<SetupChange>> {
+        self.0.setup.changes(&self.0.pool).await
+    }
+
+    async fn forget_setup_changes(&self, through: i64) -> Result<()> {
+        self.0.setup.forget_changes(&self.0.pool, through).await
+    }
+
+    async fn push_sign_in(&self, sign_in: PushSignIn) -> Result<SetupStatus> {
+        self.0.setup.push_sign_in(&self.0.pool, sign_in).await
+    }
+
+    async fn forget_sign_in(&self, url: &str) -> Result<SetupStatus> {
+        self.0.setup.forget_sign_in(&self.0.pool, url).await
+    }
+
+    async fn change_setup(
+        &self,
+        runner: &Runner,
+        change: runner_core::setup::Change,
+    ) -> Result<SetupStatus> {
+        self.0.setup.change(&self.0.pool, runner, change).await
+    }
+
+    async fn relay(&self, runner: &Runner, name: &str) -> Result<Relay> {
+        self.0.setup.relay(&self.0.pool, runner, name).await
     }
 }
 

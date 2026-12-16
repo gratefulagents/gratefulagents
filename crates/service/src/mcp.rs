@@ -62,8 +62,9 @@ impl Service {
         self.0.home.join("secrets.json")
     }
 
-    /// The values the user typed in for `${NAME}`s.
-    pub(crate) fn values(&self) -> Result<Values> {
+    /// The values the user typed in for `${NAME}`s. Their own server gets
+    /// them too, to sign in the calls of runs in the cloud.
+    pub fn values(&self) -> Result<Values> {
         let file = self.values_file();
         match std::fs::read_to_string(&file) {
             Ok(text) => Ok(Arc::new(
@@ -302,6 +303,7 @@ impl Service {
                     server: server.server,
                     dir,
                     values,
+                    bearer: None,
                 };
                 match server.trusted {
                     true => (server.name, Ok(start)),

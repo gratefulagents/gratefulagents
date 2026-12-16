@@ -27,6 +27,7 @@ mod confine;
 mod gate;
 mod init;
 mod repo;
+mod setup;
 
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
@@ -46,8 +47,10 @@ use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt};
 use runner_core::commands::Commands;
 use runner_core::event::{Event, Image, Live, Outcome};
+use runner_core::mcp::{Bearer, Servers};
 use runner_core::picture::Picture;
 use runner_core::tools::Tools;
+use setup::PodSetup;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -191,6 +194,11 @@ impl Keeper {
 }
 
 async fn work(settings: Settings, keeper: Keeper) -> u8 {
+    let keeper = Arc::new(keeper);
+    let bearer: Bearer = Arc::new({
+        let keeper = keeper.clone();
+        move || keeper.token()
+    });
     let token = move || keeper.token();
     let client = match RunnerClient::with_token_source(&settings.server, &settings.run, token) {
         Ok(client) => client,
@@ -248,7 +256,12 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
                     return AGAIN;
                 }
             }
-            if let Err(code) = turn(&settings, &client, &commands, &gate, end.as_mut()).await {
+            let ours = Ours {
+                commands: &commands,
+                gate: &gate,
+                bearer: &bearer,
+            };
+            if let Err(code) = turn(&settings, &client, ours, end.as_mut()).await {
                 return code;
             }
         }
@@ -303,15 +316,14 @@ async fn hold(work: &Path) -> Result<Option<File>, String> {
 async fn turn(
     settings: &Settings,
     client: &RunnerClient,
-    commands: &Arc<Commands>,
-    gate: &Gate,
+    ours: Ours<'_>,
     end: impl Future<Output = ()>,
 ) -> Result<(), u8> {
     let cancel = CancellationToken::new();
     let (tell, mut told) = watch::channel(None);
     let listening = tokio::spawn(listen(client.clone(), cancel.clone(), tell));
     let _listening = AbortOnDropHandle::new(listening);
-    let job = run(settings, client, commands, gate, &cancel);
+    let job = run(settings, client, ours, &cancel);
     tokio::pin!(job);
     // Dropping the job stops the command it waits for, children and all.
     tokio::select! {
@@ -374,13 +386,26 @@ async fn listen(
 
 /// Clone the run's repository, if its disk has no clone yet, and let the
 /// agent work in it. An error is the code to exit with.
+/// What lasts from turn to turn in the pod.
+#[derive(Clone, Copy)]
+struct Ours<'a> {
+    commands: &'a Arc<Commands>,
+    gate: &'a Gate,
+    /// What signs in the pod's calls to the user's web servers.
+    bearer: &'a Bearer,
+}
+
 async fn run(
     settings: &Settings,
     client: &RunnerClient,
-    commands: &Arc<Commands>,
-    gate: &Gate,
+    ours: Ours<'_>,
     cancel: &CancellationToken,
 ) -> Result<(), u8> {
+    let Ours {
+        commands,
+        gate,
+        bearer,
+    } = ours;
     let loaded = match client.load().await {
         Ok(loaded) => loaded,
         Err(error) if error.code == Code::Replaced => return Ok(()),
@@ -416,6 +441,19 @@ async fn run(
     };
     let workspace = workspace.map_or_else(|| repo::path(&settings.work), |w| w.path);
     let said = Said::default();
+    let about = about(&loaded, &workspace);
+    let setup = loaded.setup.clone().map(|status| {
+        let setup = PodSetup::new(
+            client.clone(),
+            status,
+            &settings.work,
+            about,
+            bearer.clone(),
+        );
+        Arc::new(setup)
+    });
+    let instructions = loaded.setup.as_ref();
+    let instructions = instructions.and_then(|status| status.setup.instructions.clone());
     // Commands reach GitHub through the gate, which alone holds the token.
     let env = match &loaded.github {
         Some(github) => {
@@ -426,6 +464,7 @@ async fn run(
                 repo: loaded.run.repo.clone(),
                 branch: loaded.run.branch.clone(),
                 said: said.clone(),
+                instructions,
             });
             gate.variables(github)
         }
@@ -445,10 +484,13 @@ async fn run(
             // The pod is the limit.
             sandbox: None,
             rules: Vec::new(),
-            // Nobody has looked at what the repository would start.
-            mcp: Default::default(),
-            // The user's setup is not reachable from a pod yet.
-            setup: None,
+            // The user's own servers. Nobody has looked at what the
+            // repository would start, so none of its own.
+            mcp: Arc::new(match (&setup, cancel.is_cancelled()) {
+                (Some(setup), false) => Servers::start(setup.servers(), &settings.work),
+                _ => Servers::default(),
+            }),
+            setup: setup.map(|setup| setup as runner_core::setup::Shared),
             // As the server has it now, so a new token works from the user's
             // next message on.
             github: loaded.github.clone(),
@@ -483,6 +525,19 @@ async fn failed(client: &RunnerClient, why: String) -> Result<(), u8> {
             }
         },
     }
+}
+
+/// What the agent and the reviewer are told of where a run in the cloud
+/// works.
+fn about(loaded: &Loaded, workspace: &Path) -> String {
+    format!(
+        "This run works in the cloud: {} is a clone of {}, made from its branch {}, on a \
+         machine of its own. Commands run there without a sandbox, and nothing they do reaches \
+         the user's computer.",
+        workspace.display(),
+        runner_core::tools::visible(&loaded.run.repo),
+        runner_core::tools::visible(&loaded.run.branch),
+    )
 }
 
 /// What the agent is told when its workspace is a new clone, while the run's

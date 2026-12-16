@@ -81,6 +81,8 @@ pub struct Turn {
     pub repo: String,
     pub branch: String,
     pub said: Said,
+    /// The user's standing instructions.
+    pub instructions: Option<String>,
 }
 
 struct Shared {
@@ -432,7 +434,7 @@ impl Shared {
         let about = turn.about();
         let instructions = review::Instructions {
             workspace: Some(&about),
-            user: None,
+            user: turn.instructions.as_deref(),
             project: project.as_deref().ok(),
         };
         // A change cut off with its command is never made, so nothing stops this.

@@ -236,6 +236,7 @@ pub async fn open_with(database: &str, openai: &str, change: impl FnOnce(&mut Co
         github: openai.into(),
         idle: Duration::from_secs(60),
         keep_disks: Duration::from_secs(86400),
+        private_web: true,
     };
     change(&mut config);
     let pods = Pods::new(FakeReviews, NAMESPACE, ACCOUNT);

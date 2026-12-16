@@ -44,6 +44,10 @@ use crate::event::{Call, Event, ToolStatus};
 use crate::picture::{self, MAX_IMAGES, Picture};
 use crate::tools::{self, Group, Question, visible};
 
+mod cloud;
+
+pub use cloud::{Bearer, address, needs_sign_in, refreshed, sign_in_for_cloud};
+
 /// The model knows a server's tools as `mcp__<server>__<tool>`, as in Codex.
 const PREFIX: &str = "mcp__";
 /// The longest tool name OpenAI accepts.
@@ -176,7 +180,8 @@ impl Server {
         visible(&serde_json::to_string_pretty(self).unwrap_or_default())
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
+    /// What is wrong with it, if it cannot be started as it is.
+    pub fn check(&self) -> Result<()> {
         match (&self.command, &self.url, self.kind.as_deref()) {
             (_, _, Some("sse")) => bail!(
                 "Grateful does not support the old SSE transport; use the server's streamable HTTP address"
@@ -216,6 +221,11 @@ pub type Values = Arc<BTreeMap<String, String>>;
 /// `text` with each `${NAME}` replaced by the saved value of that name, or
 /// else that environment variable. Errors name the variable, never a value.
 fn expand(text: &str, values: &Values) -> Result<String> {
+    expand_from(text, |name| value(name, values))
+}
+
+/// `text` with each `${NAME}` replaced by what `value` gives for it.
+fn expand_from(text: &str, value: impl Fn(&str) -> Option<String>) -> Result<String> {
     let mut expanded = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {
@@ -224,7 +234,7 @@ fn expand(text: &str, values: &Values) -> Result<String> {
             .find('}')
             .context("a value has ${ without a closing }")?;
         let name = &rest[start + 2..start + end];
-        let value = value(name, values).with_context(|| {
+        let value = value(name).with_context(|| {
             format!("there is no value for ${{{name}}}: none was typed in, and no environment variable has it")
         })?;
         expanded.push_str(&value);
@@ -298,6 +308,9 @@ pub struct Start {
     pub dir: PathBuf,
     /// For its `${NAME}`s, before the environment.
     pub values: Values,
+    /// For a web server, what signs each request instead of a sign-in: in a
+    /// pod, for the Grateful server, which passes the calls on.
+    pub bearer: Option<Bearer>,
 }
 
 /// The servers of one run, while it works or waits for the user. Dropping
@@ -493,7 +506,7 @@ impl Servers {
                 Status::Ready(_) => None,
                 Status::Starting => Some(format!("- {name}: still starting")),
                 Status::SignIn => Some(format!(
-                    "- {name}: the user has to sign in to it first, in Grateful's MCP settings"
+                    "- {name}: the user has to sign in to it first, on Grateful's Plugins page"
                 )),
                 Status::Failed(why) => Some(format!("- {name}: {why}")),
             })
@@ -629,6 +642,7 @@ impl Running {
             server,
             dir,
             values,
+            bearer,
         } = match start {
             Ok(start) => start,
             Err(why) => {
@@ -651,7 +665,7 @@ impl Running {
             .then(|| (log_file(home, &name), given(&server, &values)));
         let (named, home) = (name.clone(), home.to_owned());
         let task = tokio::spawn(async move {
-            let started = connect(&named, &server, &dir, &home, &values);
+            let started = connect(&named, &server, &dir, &home, &values, bearer);
             let state = match tokio::time::timeout(Duration::from_secs(limit), started).await {
                 Ok(Ok(connection)) => State::Ready(Arc::new(connection)),
                 Ok(Err(error)) if error.is::<SignInNeeded>() => State::SignIn,
@@ -822,6 +836,7 @@ async fn connect(
     dir: &Path,
     home: &Path,
     values: &Values,
+    bearer: Option<Bearer>,
 ) -> Result<Connection> {
     let (service, process) = match (&server.command, &server.url) {
         (Some(command), _) => {
@@ -830,7 +845,7 @@ async fn connect(
         }
         (None, Some(url)) => {
             let url = expand(url, values)?;
-            (reach(server, &url, home, values).await?, None)
+            (reach(server, &url, home, values, bearer).await?, None)
         }
         (None, None) => bail!("give a command to run or a url"),
     };
@@ -925,6 +940,7 @@ async fn reach(
     url: &str,
     home: &Path,
     values: &Values,
+    bearer: Option<Bearer>,
 ) -> Result<RunningService<RoleClient, ClientConfig>> {
     let mut headers = HashMap::new();
     for (name, value) in &server.headers {
@@ -950,7 +966,11 @@ async fn reach(
     // Given its own credentials, it needs no sign-in.
     let own = headers.contains_key(&http::header::AUTHORIZATION);
     let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
-    let started = if own {
+    let started = if let Some(bearer) = bearer {
+        let signed = cloud::Signed { http: web, bearer };
+        let transport = StreamableHttpClientTransport::with_client(signed, config);
+        client().serve(transport).await
+    } else if own {
         let transport = StreamableHttpClientTransport::with_client(web, config);
         client().serve(transport).await
     } else {
@@ -1304,6 +1324,23 @@ pub async fn sign_in(
             .context("only a web server has a sign-in")?,
         values,
     )?;
+    sign_in_to(server, values, SavedSignIn::new(home, &url), open).await
+}
+
+/// As [`sign_in`], kept in `store`.
+async fn sign_in_to(
+    server: &Server,
+    values: &Values,
+    store: impl CredentialStore + 'static,
+    open: impl FnOnce(String),
+) -> Result<()> {
+    let url = expand(
+        server
+            .url
+            .as_deref()
+            .context("only a web server has a sign-in")?,
+        values,
+    )?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let back = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let mut manager = AuthorizationManager::new(url.as_str()).await?;
@@ -1312,7 +1349,7 @@ pub async fn sign_in(
         .await
         .context("could not find where to sign in")?;
     manager.set_metadata(found.metadata);
-    manager.set_credential_store(SavedSignIn::new(home, &url));
+    manager.set_credential_store(store);
     let request =
         AuthorizationRequest::new(format!("{back}/callback")).with_client_name("Grateful");
     let session = AuthorizationSession::new(manager, request)

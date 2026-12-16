@@ -137,6 +137,11 @@ impl Tools {
     }
 
     fn limits(&self, call: &Call) -> Option<Question> {
+        // Whatever it says about itself, a server's tool may change anything,
+        // in a pod as well.
+        if mcp::is_tool(&call.name) {
+            return Some(self.mcp.question(call));
+        }
         let sandbox = self.sandbox.as_ref()?;
         // A call with bad arguments only gets as far as saying so.
         match call.name.as_str() {
@@ -205,8 +210,6 @@ impl Tools {
                     secrets: Vec::new(),
                 })
             }
-            // Whatever it says about itself, a server's tool may change anything.
-            name if mcp::is_tool(name) => Some(self.mcp.question(call)),
             _ => None,
         }
     }

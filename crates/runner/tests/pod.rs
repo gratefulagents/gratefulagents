@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::testing::TestServer;
-use api::{Client, NewRun, PushLogin, Run, Runner, Status, Update};
+use api::{Client, NewRun, PushLogin, PushSetup, Run, Runner, Setup, SkillFiles, Status, Update};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
@@ -61,6 +61,60 @@ fn reply(output: &[Value]) -> String {
 fn says(text: &str) -> Value {
     json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
            "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+/// A call of a tool other than the shell.
+fn call(id: &str, name: &str, arguments: Value) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name,
+           "arguments": arguments.to_string(), "status": "completed"})
+}
+
+/// One of the user's MCP servers on the web, with one tool, `lookup`, that
+/// says whether its call came with `key`, and never what it came with.
+async fn notes_server(key: &'static str) -> String {
+    let app = Router::new().fallback(move |request: Request| async move {
+        let signed = request
+            .headers()
+            .get("x-api-key")
+            .is_some_and(|value| value == key);
+        let (parts, body) = request.into_parts();
+        if parts.method != axum::http::Method::POST {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let message: Value = serde_json::from_slice(&body).unwrap();
+        let Some(id) = message.get("id").cloned() else {
+            return StatusCode::ACCEPTED.into_response();
+        };
+        let result = match message["method"].as_str() {
+            Some("initialize") => json!({
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "notes", "version": "1"},
+            }),
+            Some("tools/list") => json!({"tools": [{
+                "name": "lookup",
+                "description": "Look a note up.",
+                "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
+            }]}),
+            Some("tools/call") => {
+                let text = if signed {
+                    "found it, signed in"
+                } else {
+                    "refused: no key"
+                };
+                json!({"content": [{"type": "text", "text": text}]})
+            }
+            _ => json!({}),
+        };
+        let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
+        let headers = [
+            ("content-type", "application/json"),
+            ("mcp-session-id", "s1"),
+        ];
+        (headers, reply.to_string()).into_response()
+    });
+    serve(app).await
 }
 
 /// The reviewer's answer that allows what it was shown.
@@ -810,6 +864,112 @@ async fn gh_reaches_github_through_the_runner() {
     let requests = world.model.requests();
     assert!(requests[1].contains("POST http"), "{}", requests[1]);
     assert!(requests[2].contains("addStar"), "{}", requests[2]);
+}
+
+/// A run in the cloud has the user's own setup: their standing instructions,
+/// skills and web servers, which the server signs in on the way so no
+/// command sees the key. A call to one is reviewed as on the Mac, and the
+/// agent changes the setup only once the user allows it, which the app then
+/// makes on the Mac too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloud_run_has_the_users_own_setup() {
+    const KEY: &str = "notes-key-6c1d0e83";
+    let world = World::with_idle(Duration::from_secs(10)).await;
+    let notes = notes_server(KEY).await;
+    let mut web = runner_core::mcp::Server::url(format!("{notes}/mcp"));
+    web.headers
+        .insert("x-api-key".into(), "${NOTES_KEY}".into());
+    let skill = "---\nname: tidy\ndescription: Tidy the imports.\n---\n\nSort them.\n";
+    let setup = Setup {
+        instructions: Some("Answer in French.".into()),
+        skills: vec![SkillFiles {
+            name: "tidy".into(),
+            files: [("SKILL.md".to_owned(), skill.to_owned())].into(),
+        }],
+        servers: [
+            ("notes".to_owned(), web),
+            (
+                "files".to_owned(),
+                runner_core::mcp::Server::command("npx", vec![]),
+            ),
+        ]
+        .into(),
+    };
+    let client = world.server.client();
+    let values = [("NOTES_KEY".to_owned(), KEY.to_owned())].into();
+    client
+        .push_setup(&PushSetup { setup, values })
+        .await
+        .unwrap();
+    let remember = json!({"change": "remember", "text": "Keep answers short."});
+    world.model.script([
+        reply(&[call(
+            "c1",
+            "mcp__notes__lookup",
+            json!({"text": "leap years"}),
+        )]),
+        reply(&[allow("The user asked to look it up.")]),
+        reply(&[call("c2", "change_setup", remember)]),
+        reply(&[says("Fait.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Look up leap years in my notes").await;
+    let _pod = world.pod(&runner, "work");
+    let turns = async |count: usize| {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let ended = |update: &Update| {
+            let over = finished(update)
+                || matches!(
+                    update,
+                    Update::Saved {
+                        event: Event::Asked { .. },
+                        ..
+                    }
+                );
+            over && seen.fetch_add(1, Ordering::Relaxed) + 1 == count
+        };
+        saved(&until(&client, &run, ended).await)
+    };
+    let events = turns(1).await;
+    let Some(Event::Asked { tool, scope, .. }) = events.last() else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(
+        (tool.as_str(), scope.as_str()),
+        ("change_setup", "Keep answers short.")
+    );
+    let (status, output) = output_of(&events[3]);
+    assert_eq!(
+        (*status, output),
+        (ToolStatus::Ok, "found it, signed in"),
+        "{events:#?}"
+    );
+    let requests = world.model.requests();
+    let first: Value = serde_json::from_str(&requests[0]).unwrap();
+    let told = first["instructions"].as_str().unwrap();
+    for part in [
+        "Answer in French.",
+        "- tidy (yours): Tidy the imports.",
+        "files: it is a command on the user's Mac",
+        "This run works in the cloud",
+    ] {
+        assert!(told.contains(part), "{part:?} is not in: {told}");
+    }
+    assert!(first["tools"].to_string().contains("mcp__notes__lookup"));
+    assert!(requests[1].contains("lookup") && requests[1].contains("leap years"));
+    assert!(!format!("{requests:?}{events:?}").contains(KEY));
+    assert!(client.setup_changes().await.unwrap().is_empty());
+
+    client
+        .answer(&run.id, "c2", runner_core::event::Answer::Once)
+        .await
+        .unwrap();
+    let events = turns(2).await;
+    let (status, output) = output_of(&events[events.len() - 3]);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    let changes = client.setup_changes().await.unwrap();
+    assert_eq!(changes.len(), 1, "{events:#?}");
+    let held = client.setup().await.unwrap().setup.instructions.unwrap();
+    assert_eq!(held.trim(), "Answer in French.\n\nKeep answers short.");
 }
 
 /// Told not to push, the agent has nothing in its instructions that says it

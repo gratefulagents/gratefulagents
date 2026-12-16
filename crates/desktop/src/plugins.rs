@@ -25,6 +25,7 @@ use runner_core::tools::visible;
 use service::{McpServer, Service};
 
 use crate::app::{Abort, short};
+use crate::cloud::Cloud;
 use crate::theme::{self, dot};
 
 /// What the page shows.
@@ -48,6 +49,11 @@ type Open = Box<dyn FnOnce(String) + Send>;
 
 pub struct PluginsPage {
     service: Service,
+    cloud: Cloud,
+    /// What the server holds of the setup, while one is set up.
+    in_cloud: Option<api::SetupStatus>,
+    /// The address of each of the user's web servers, its values in place.
+    addresses: std::collections::HashMap<String, String>,
     /// The project whose servers are shown with the user's own.
     folder: Option<PathBuf>,
     servers: Vec<McpServer>,
@@ -76,15 +82,33 @@ pub struct PluginsPage {
     target: Entity<InputState>,
     error: Option<SharedString>,
     _checking: Task<()>,
+    _following: Task<()>,
 }
 
 impl PluginsPage {
     pub fn new(
         service: Service,
+        cloud: Cloud,
         folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut states = cloud.state();
+        let following = cx.spawn(async move |this, cx| {
+            loop {
+                let state = states.borrow_and_update().clone();
+                let held = state.setup.filter(|_| state.server.is_some());
+                let shown = this.update(cx, |this, cx| {
+                    if this.in_cloud != held {
+                        this.in_cloud = held;
+                        cx.notify();
+                    }
+                });
+                if shown.is_err() || states.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
         let target = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Command to run, or https:// address")
@@ -93,6 +117,9 @@ impl PluginsPage {
         cx.observe(&search, |_, _, cx| cx.notify()).detach();
         let mut page = Self {
             service,
+            cloud,
+            in_cloud: None,
+            addresses: Default::default(),
             folder,
             servers: Vec::new(),
             values: Vec::new(),
@@ -111,6 +138,7 @@ impl PluginsPage {
             target,
             error: None,
             _checking: Task::ready(()),
+            _following: following,
         };
         page.reload(cx);
         page
@@ -126,6 +154,16 @@ impl PluginsPage {
             Ok(values) => self.values = values,
             Err(error) => self.error = Some(format!("{error:#}").into()),
         }
+        let values = self.service.values().unwrap_or_default();
+        self.addresses = self
+            .servers
+            .iter()
+            .filter(|entry| !entry.project)
+            .filter_map(|entry| {
+                let (url, _) = runner_core::mcp::address(&entry.server, &values).ok()?;
+                Some((entry.name.clone(), url))
+            })
+            .collect();
         match self
             .folder
             .as_deref()
@@ -188,6 +226,92 @@ impl PluginsPage {
         let service = self.service.clone();
         let work = move |open: Open| async move { service.sign_in_mcp_server(&server, open).await };
         self.in_browser(name, work, cx);
+    }
+
+    /// Sign in to one of the user's web servers for runs in the cloud.
+    fn sign_in_for_cloud(&mut self, name: String, server: Server, cx: &mut Context<Self>) {
+        let cloud = self.cloud.clone();
+        let work = move |open: Open| async move { cloud.sign_in_for_cloud(&server, open).await };
+        self.in_browser(name, work, cx);
+    }
+
+    /// Where one of the user's own servers stands in the cloud, if a server
+    /// is set up: in a line, and what the user can do about it.
+    fn render_cloud(&self, entry: &McpServer, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let held = self.in_cloud.as_ref().filter(|_| !entry.project)?;
+        let McpServer { name, server, .. } = entry;
+        let theme = cx.theme();
+        let id = |what: &str| SharedString::from(format!("{what}-{name}"));
+        let address = self.addresses.get(name);
+        let own_key = server
+            .headers
+            .keys()
+            .any(|header| header.eq_ignore_ascii_case("authorization"));
+        let signed_in = address.is_some_and(|url| held.signed_in.contains(url));
+        let needs = matches!(self.status_of(name), Some(Status::SignIn)) || entry.signed_in;
+        let (said, button): (SharedString, Option<Button>) = match () {
+            () if server.command.is_some() => (
+                "In the cloud: not used, as it is a command on this Mac.".into(),
+                None,
+            ),
+            () if address.is_none() => (
+                "In the cloud: not used, as a value its address needs was not typed in.".into(),
+                None,
+            ),
+            () if signed_in => {
+                let url = address.cloned().unwrap_or_default();
+                let button = Button::new(id("cloud-out"))
+                    .small()
+                    .ghost()
+                    .label("Sign out of the cloud")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let cloud = this.cloud.clone();
+                        let url = url.clone();
+                        let work = async move { cloud.forget_cloud_sign_in(&url).await };
+                        let done = tokio::spawn(work);
+                        cx.spawn(async move |this, cx| {
+                            let result = done.await.map_err(anyhow::Error::from).flatten();
+                            this.update(cx, |this, cx| this.change(result, cx)).ok();
+                        })
+                        .detach();
+                    }));
+                ("In the cloud: signed in there too.".into(), Some(button))
+            }
+            () if needs && !own_key => {
+                let (name, server) = (name.clone(), server.clone());
+                let button = Button::new(id("cloud-in"))
+                    .small()
+                    .label("Sign in for the cloud")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sign_in_for_cloud(name.clone(), server.clone(), cx);
+                    }));
+                (
+                    "In the cloud: needs a sign-in of its own, which your server keeps.".into(),
+                    Some(button),
+                )
+            }
+            () => (
+                "In the cloud: used too, through your server, which adds its keys.".into(),
+                None,
+            ),
+        };
+        Some(
+            h_flex()
+                .gap_2()
+                .pt(px(6.))
+                .child(crate::settings::cloud_icon().text_color(theme.muted_foreground))
+                .child(theme::note(cx).flex_1().min_w_0().child(said))
+                .children(button)
+                .into_any_element(),
+        )
+    }
+
+    fn status_of(&self, name: &str) -> Option<Status> {
+        let status = self.checked.status().into_iter();
+        status
+            .filter(|(started, _)| started == name)
+            .map(|(_, status)| status)
+            .next()
     }
 
     /// Sign in to a service in the directory, which adds it.
@@ -671,7 +795,12 @@ impl PluginsPage {
                     )
                 }))
         });
-        let rest = v_flex().child(header).children(trusting).children(tools);
+        let cloud = self.render_cloud(entry, cx);
+        let rest = v_flex()
+            .child(header)
+            .children(cloud)
+            .children(trusting)
+            .children(tools);
         theme::row(tile, rest, cx).into_any_element()
     }
 }
@@ -918,8 +1047,16 @@ impl Render for PluginsPage {
             parts
                 .child(theme::heading(
                     "Plugins",
-                    "What the agent can use besides its own tools, in every run on this Mac. The \
-                     reviewer checks each call it makes.",
+                    match self.in_cloud {
+                        Some(_) => {
+                            "What the agent can use besides its own tools, in every run on this \
+                             Mac and in the cloud. The reviewer checks each call it makes."
+                        }
+                        None => {
+                            "What the agent can use besides its own tools, in every run on this \
+                             Mac. The reviewer checks each call it makes."
+                        }
+                    },
                     cx,
                 ))
                 .child(

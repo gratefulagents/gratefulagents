@@ -121,6 +121,31 @@ impl Service {
             .with_context(|| format!("could not delete {}", folder.display()))
     }
 
+    /// Make here a change that a run in the cloud made to the server's copy
+    /// of the setup, which the user allowed there.
+    pub fn make_cloud_change(&self, change: &Change) -> Result<()> {
+        match change {
+            Change::AddServer { name, server } => self.set_mcp_server(name, server.clone()),
+            Change::RemoveServer { name } => self.remove_mcp_server(name),
+            Change::SwitchServer { name, on } => self.switch_mcp_server(name, *on),
+            Change::Remember { text } => {
+                self.change_instructions(|now| Ok(agent::remembered(now, text)))
+            }
+            Change::Forget { text } => self.change_instructions(|now| {
+                agent::forgotten(now, text)
+                    .context("the standing instructions have no such paragraph")
+            }),
+            Change::WriteSkill {
+                name,
+                description,
+                text,
+                files,
+            } => self.write_skill(name, description, text, files),
+            Change::RemoveSkill { name } => self.remove_skill(name),
+            other => anyhow::bail!("a run in the cloud cannot make {other:?}"),
+        }
+    }
+
     /// Open pages the user has to see with `open`, rather than in their
     /// browser.
     pub fn open_pages_with(&self, open: impl Fn(String) + Send + Sync + 'static) {

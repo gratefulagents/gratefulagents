@@ -207,8 +207,9 @@ impl Runs {
     }
 
     /// As [`Runs::answer`], with what the user typed into the question's
-    /// hidden fields. Only a change to the setup of this Mac asks for any, so
-    /// a run in the cloud never sends them.
+    /// hidden fields, which never reach the run. In the cloud they are kept
+    /// here, as all the user's values are, and the server is given them
+    /// before the run goes on.
     pub async fn answer_with(
         &self,
         run: &RunId,
@@ -221,7 +222,18 @@ impl Runs {
                 let answered = self.service.answer_with(&run.id, call_id, answer, values);
                 answered.await
             }
-            Place::Cloud => self.answer(run, call_id, answer).await,
+            Place::Cloud => {
+                let values: Vec<(String, Option<String>)> = values
+                    .into_iter()
+                    .filter(|(_, value)| !value.trim().is_empty())
+                    .map(|(name, value)| (name, Some(value.trim().to_owned())))
+                    .collect();
+                if answer != Answer::No && !values.is_empty() {
+                    self.service.save_values(&values)?;
+                    self.cloud.sync_setup().await?;
+                }
+                self.answer(run, call_id, answer).await
+            }
         }
     }
 

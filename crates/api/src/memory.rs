@@ -2,20 +2,23 @@
 //! desktop's database: one change at a time per run, events only added, and
 //! `finish` and `wait` ending nothing if the user wrote in the meantime.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_core::event::{Answerer, Event, Live, Outcome, said};
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
+use runner_core::setup;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
     GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message,
-    NewRun, PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, catch_up, title,
+    NewRun, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, Save, Saved, Server,
+    Setup, SetupChange, SetupStatus, Status, Update, allowed, catch_up, no_server, not_allowed,
+    reachable, title,
 };
 
 pub(crate) struct Memory {
@@ -30,6 +33,9 @@ struct Shared {
     state: Mutex<State>,
     /// Told of every change, live text included.
     changes: watch::Sender<()>,
+    /// Held while a sign-in to a server is refreshed: its refresh token is
+    /// used once.
+    refreshing: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -40,6 +46,31 @@ struct State {
     runs: HashMap<String, Entry>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
+    kept: Kept,
+}
+
+/// The user's setup, once the app gave one.
+#[derive(Default)]
+struct Kept {
+    setup: Option<Setup>,
+    values: BTreeMap<String, String>,
+    /// Sign-ins by address.
+    sign_ins: BTreeMap<String, String>,
+    /// What runs changed that the app has not made yet.
+    changes: Vec<SetupChange>,
+    /// The run and call of each change made, so none is made twice.
+    made: HashSet<(String, String)>,
+    last: i64,
+}
+
+impl Kept {
+    fn status(&self) -> SetupStatus {
+        SetupStatus {
+            setup: self.setup.clone().unwrap_or_default(),
+            values: self.values.keys().cloned().collect(),
+            signed_in: self.sign_ins.keys().cloned().collect(),
+        }
+    }
 }
 
 struct Entry {
@@ -94,6 +125,7 @@ impl Memory {
         let shared = Arc::new(Shared {
             state: Mutex::default(),
             changes: watch::Sender::new(()),
+            refreshing: tokio::sync::Mutex::new(()),
         });
         let (launches, queue) = mpsc::unbounded_channel();
         tokio::spawn(launch(shared.clone(), launcher, queue));
@@ -598,12 +630,14 @@ impl Server for Memory {
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut state = self.shared.lock();
         let github = state.github.clone();
+        let setup = state.kept.setup.is_some().then(|| state.kept.status());
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
         Ok(Loaded {
             run: entry.run.clone(),
             events: entry.events.clone(),
             github,
+            setup,
         })
     }
 
@@ -682,6 +716,125 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         state.entry(&runner.run)?.leads(runner)?;
         state.access_token()
+    }
+
+    async fn setup(&self) -> Result<SetupStatus> {
+        Ok(self.shared.lock().kept.status())
+    }
+
+    async fn push_setup(&self, PushSetup { mut setup, values }: PushSetup) -> Result<SetupStatus> {
+        let mut state = self.shared.lock();
+        let kept = &mut state.kept;
+        // The app may not have made them yet.
+        for made in &kept.changes {
+            let _ = setup.apply(&made.change);
+        }
+        kept.setup = Some(setup);
+        kept.values = values;
+        Ok(kept.status())
+    }
+
+    async fn setup_changes(&self) -> Result<Vec<SetupChange>> {
+        Ok(self.shared.lock().kept.changes.clone())
+    }
+
+    async fn forget_setup_changes(&self, through: i64) -> Result<()> {
+        let mut state = self.shared.lock();
+        state.kept.changes.retain(|made| made.id > through);
+        Ok(())
+    }
+
+    async fn push_sign_in(&self, PushSignIn { url, sign_in }: PushSignIn) -> Result<SetupStatus> {
+        let mut state = self.shared.lock();
+        state.kept.sign_ins.insert(url, sign_in);
+        Ok(state.kept.status())
+    }
+
+    async fn forget_sign_in(&self, url: &str) -> Result<SetupStatus> {
+        let mut state = self.shared.lock();
+        state.kept.sign_ins.remove(url);
+        Ok(state.kept.status())
+    }
+
+    async fn change_setup(&self, runner: &Runner, change: setup::Change) -> Result<SetupStatus> {
+        let mut state = self.shared.lock();
+        let entry = state.entry(&runner.run)?;
+        entry.leads(runner)?;
+        let calls = allowed(&entry.events, &change);
+        if calls.is_empty() {
+            return Err(not_allowed());
+        }
+        let kept = &mut state.kept;
+        let unmade = calls
+            .into_iter()
+            .map(|call| (runner.run.clone(), call))
+            .find(|call| !kept.made.contains(call));
+        // Made already, for each call that asked for it.
+        let Some(call) = unmade else {
+            return Ok(kept.status());
+        };
+        let mut setup = kept.setup.clone().unwrap_or_default();
+        setup
+            .apply(&change)
+            .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?;
+        kept.setup = Some(setup);
+        kept.last += 1;
+        kept.changes.push(SetupChange {
+            id: kept.last,
+            change,
+        });
+        kept.made.insert(call);
+        Ok(kept.status())
+    }
+
+    async fn relay(&self, runner: &Runner, name: &str) -> Result<Relay> {
+        let (url, mut headers) = {
+            let mut state = self.shared.lock();
+            state.entry(&runner.run)?.leads(runner)?;
+            let kept = &state.kept;
+            let server = kept
+                .setup
+                .as_ref()
+                .and_then(|setup| setup.servers.get(name));
+            let server = server
+                .filter(|server| !server.disabled && server.url.is_some())
+                .ok_or_else(|| Error::new(Code::BadRequest, no_server(name)))?;
+            runner_core::mcp::address(server, &kept.values)
+                .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?
+        };
+        let signs = |(name, _): &(String, String)| name.eq_ignore_ascii_case("authorization");
+        // Servers on this machine are what tests stand up.
+        let pinned = reachable(name, &url, true).await?;
+        if headers.iter().any(signs) {
+            return Ok(Relay {
+                url,
+                headers,
+                pinned,
+            });
+        }
+        let _one = self.shared.refreshing.lock().await;
+        let kept = self.shared.lock().kept.sign_ins.get(&url).cloned();
+        if let Some(kept) = kept {
+            match runner_core::mcp::refreshed(&url, &kept).await {
+                Ok((token, again)) => {
+                    if let Some(again) = again {
+                        self.shared.lock().kept.sign_ins.insert(url.clone(), again);
+                    }
+                    headers.push(("authorization".into(), format!("Bearer {token}")));
+                }
+                // The server then asks for one, which the user sees.
+                Err(error) if runner_core::mcp::needs_sign_in(&error) => {}
+                Err(error) => {
+                    let message = format!("Could not refresh the sign-in to {name}: {error:#}");
+                    return Err(Error::new(Code::Unavailable, message));
+                }
+            }
+        }
+        Ok(Relay {
+            url,
+            headers,
+            pinned,
+        })
     }
 }
 

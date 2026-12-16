@@ -14,10 +14,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use api::{Client, Code, GitHubAccount, GitHubStatus, LoginStatus, PushGitHub};
+use api::{
+    Client, Code, GitHubAccount, GitHubStatus, LoginStatus, PushGitHub, PushSignIn, SetupStatus,
+};
 use rig_core::providers::auth::AuthContext;
 use runner_core::chatgpt::Login;
 use runner_core::github::{self, GitHub};
+use runner_core::mcp::{self, Server};
 use serde::{Deserialize, Serialize};
 use service::{Service, TokenSource};
 use tokio::sync::{Notify, watch};
@@ -51,6 +54,8 @@ struct Inner {
     poke: Arc<Notify>,
     /// One change to the sign-in at a time.
     sharing: tokio::sync::Mutex<()>,
+    /// The setup the server was last given, one sync at a time.
+    given: tokio::sync::Mutex<Option<Vec<u8>>>,
     /// GitHub's API.
     github: String,
 }
@@ -70,6 +75,8 @@ pub struct State {
     pub sharing: Sharing,
     /// Whether runs have a ChatGPT sign-in to use, here or there.
     pub signed_in: bool,
+    /// What the server holds of the user's setup, as it last said.
+    pub setup: Option<SetupStatus>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -110,6 +117,7 @@ impl Cloud {
             work: Mutex::default(),
             poke: Arc::default(),
             sharing: tokio::sync::Mutex::new(()),
+            given: tokio::sync::Mutex::default(),
             github: github.into(),
         }));
         let Some(Settings { server }) = std::fs::read(settings(home))
@@ -330,6 +338,41 @@ impl Cloud {
         Ok(std::fs::remove_file(file)?)
     }
 
+    /// Give the server the setup here now, as before a run there goes on
+    /// with values the user just typed in.
+    pub async fn sync_setup(&self) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        let mut given = self.0.given.lock().await;
+        let status = crate::sync::sync(&self.0.service, &client, &mut given).await?;
+        self.0.state.send_modify(|state| state.setup = Some(status));
+        Ok(())
+    }
+
+    /// Sign in to the user's web server `server` for runs in the cloud. The
+    /// sign-in goes to the server, and nothing of it stays here: each place
+    /// refreshes its own, as a refresh token is used once.
+    pub async fn sign_in_for_cloud(
+        &self,
+        server: &Server,
+        open: impl FnOnce(String),
+    ) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        let values = self.0.service.values()?;
+        let (url, _) = mcp::address(server, &values)?;
+        let sign_in = mcp::sign_in_for_cloud(server, &values, open).await?;
+        let status = client.push_sign_in(&PushSignIn { url, sign_in }).await?;
+        self.0.state.send_modify(|state| state.setup = Some(status));
+        Ok(())
+    }
+
+    /// Have the server forget its sign-in to the server at `url`.
+    pub async fn forget_cloud_sign_in(&self, url: &str) -> Result<()> {
+        let client = self.client().context("No server is set up.")?;
+        let status = client.forget_sign_in(url).await?;
+        self.0.state.send_modify(|state| state.setup = Some(status));
+        Ok(())
+    }
+
     /// Have a server just set up keep the token kept here, if it has none.
     /// If that fails it stays here, and works here.
     async fn hand_github_over(&self, client: &Client) {
@@ -444,6 +487,16 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
             Err(_) => login.is_signed_in(),
         };
         let answering = probed.is_ok();
+        // One that does not keep a setup yet is simply left out.
+        let setup = match answering {
+            true => {
+                let mut given = this.given.lock().await;
+                crate::sync::sync(&this.service, &quick, &mut given)
+                    .await
+                    .ok()
+            }
+            false => None,
+        };
         this.state.send_modify(|state| {
             state.reach = match &probed {
                 Ok(_) => Reach::Answering,
@@ -458,6 +511,9 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
             }
             if let Some(sharing) = sharing.take() {
                 state.sharing = sharing;
+            }
+            if setup.is_some() {
+                state.setup = setup;
             }
             state.signed_in = signed_in;
         });
@@ -979,5 +1035,114 @@ mod tests {
             fixture.keychain.clone(),
         );
         assert!(matches!(lost.state().borrow().reach, Reach::Refused(_)));
+    }
+
+    /// The setup here goes to the server, its values where only the server
+    /// sees them, and a change a run in the cloud made there, once the user
+    /// allowed it, is made here too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_setup_here_and_the_servers_are_kept_in_step() {
+        use api::{Change, Save};
+        use runner_core::event::{Answer, Call, Event};
+        let fixture = Fixture::new([]).await;
+        let service = &fixture.service;
+        let mut notes = Server::url("https://notes.example.com/mcp");
+        notes
+            .headers
+            .insert("x-api-key".into(), "${NOTES_KEY}".into());
+        service.add_mcp_server("notes", notes.clone()).unwrap();
+        let key = ("NOTES_KEY".to_owned(), Some("key-6c1d0e83".to_owned()));
+        service.save_values(&[key]).unwrap();
+        std::fs::write(service.instructions_file(), "Use tabs.\n").unwrap();
+        let skill = service.skills_dir().join("tidy");
+        std::fs::create_dir_all(skill.join("more")).unwrap();
+        let skill_md = "---\nname: tidy\ndescription: Tidy up.\n---\n\nTidy.\n";
+        std::fs::write(skill.join("SKILL.md"), skill_md).unwrap();
+        std::fs::write(skill.join("more/notes.md"), "Sorted.").unwrap();
+        fixture.connect().await;
+        let mut state = fixture.cloud.state();
+        let held = until(&mut state, |state| state.setup.is_some())
+            .await
+            .setup
+            .unwrap();
+        assert_eq!(held.setup.servers["notes"], notes);
+        assert_eq!(held.values, ["NOTES_KEY"]);
+        assert_eq!(held.setup.instructions.as_deref(), Some("Use tabs.\n"));
+        let files: Vec<&String> = held.setup.skills[0].files.keys().collect();
+        assert_eq!(files, ["SKILL.md", "more/notes.md"]);
+
+        // A run in the cloud asks to remember something, and the user allows it.
+        let app = fixture.server.client();
+        let new = api::NewRun::new("https://example.com/r", "main", "go", "gpt-test");
+        let run = app.create_run(&new).await.unwrap();
+        let (first, _) = fixture.server.launches().next().await;
+        let pod = fixture.server.runner_client(&first);
+        let call = Call {
+            id: "c1".into(),
+            name: runner_core::setup::CHANGE.into(),
+            arguments: serde_json::json!({"change": "remember", "text": "Keep it short."}),
+        };
+        let made = Event::Assistant {
+            text: String::new(),
+            calls: vec![call],
+            usage: Default::default(),
+            compacted: false,
+            native: Default::default(),
+        };
+        let asked = Event::Asked {
+            call_id: "c1".into(),
+            tool: runner_core::setup::CHANGE.into(),
+            scope: "Keep it short.".into(),
+            reason: "Add this?".into(),
+            secrets: Vec::new(),
+        };
+        let save = |after, change| Save { after, change };
+        pod.save(&save(0, Change::TakeInputs)).await.unwrap();
+        let append = Change::Append {
+            events: vec![made],
+            images: Vec::new(),
+        };
+        pod.save(&save(1, append)).await.unwrap();
+        pod.save(&save(
+            2,
+            Change::Wait {
+                question: Some(asked),
+            },
+        ))
+        .await
+        .unwrap();
+        app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+        let (second, _) = fixture.server.launches().next().await;
+        let pod = fixture.server.runner_client(&second);
+        pod.save(&save(3, Change::TakeInputs)).await.unwrap();
+        let change = runner_core::setup::Change::Remember {
+            text: "Keep it short.".into(),
+        };
+        pod.change_setup(&change).await.unwrap();
+
+        fixture.cloud.check_now();
+        let both = "Use tabs.\n\nKeep it short.\n";
+        let here = async {
+            while service.instructions().unwrap().as_deref() != Some(both) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(10), here)
+            .await
+            .unwrap();
+        assert!(app.setup_changes().await.unwrap().is_empty());
+
+        // And what changes here goes there.
+        service.remove_mcp_server("notes").unwrap();
+        fixture.cloud.check_now();
+        until(&mut state, |state| {
+            state
+                .setup
+                .as_ref()
+                .is_some_and(|held| held.setup.servers.is_empty())
+        })
+        .await;
+        let held = app.setup().await.unwrap();
+        assert_eq!(held.setup.instructions.as_deref(), Some(both));
     }
 }

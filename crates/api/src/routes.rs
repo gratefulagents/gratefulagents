@@ -41,6 +41,15 @@ pub const ANSWER: &str = "/v1/runs/{run}/answer";
 /// POST: stop the run, with any commands it left running. Does nothing if it
 /// is not working or asking and left none.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
+/// GET: [`crate::SetupStatus`]. PUT [`crate::PushSetup`]: the same, once it
+/// is kept, with the changes in [`SETUP_CHANGES`] made on it again.
+pub const SETUP: &str = "/v1/setup";
+/// GET: the [`crate::SetupChange`]s runs in the cloud made, oldest first.
+/// DELETE `?through=N`: forget those up to N, which the app has made too.
+pub const SETUP_CHANGES: &str = "/v1/setup/changes";
+/// PUT [`crate::PushSignIn`]: [`crate::SetupStatus`]. DELETE
+/// [`crate::ForgetSignIn`]: the same.
+pub const SIGN_INS: &str = "/v1/setup/sign-ins";
 
 // A runner's, with its pod's token, for its own run only.
 
@@ -64,3 +73,9 @@ pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 pub const NEXT: &str = "/v1/runner/runs/{run}/next";
 /// GET: an [`crate::AccessToken`].
 pub const RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/token";
+/// POST [`crate::MakeChange`]: [`crate::SetupStatus`], once the change the
+/// user allowed is made. Making it again changes nothing.
+pub const RUNNER_SETUP: &str = "/v1/runner/runs/{run}/setup";
+/// Any method: passed on to the user's web server `{server}`, with what
+/// signs the user in to it, and its answer passed back.
+pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";

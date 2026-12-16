@@ -507,6 +507,7 @@ mod postgres {
             github: openai.url().into(),
             idle: Duration::from_secs(60),
             keep_disks: Duration::from_secs(86400),
+            private_web: true,
         };
         let pods = Pods::new(server::FakeReviews, NAMESPACE, ACCOUNT);
         let other = PgServer::open(config, pods).await.unwrap();

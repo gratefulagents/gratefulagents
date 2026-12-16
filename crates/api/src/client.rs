@@ -15,9 +15,10 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT,
-    LeftRunning, LentGitHub, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun,
-    NextWork, PushGitHub, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
+    AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus,
+    HEARTBEAT, LeftRunning, LentGitHub, Limits, LiveItem, LiveText, Loaded, LoginStatus,
+    MakeChange, Message, NewRun, NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Result,
+    Run, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -119,6 +120,52 @@ impl Client {
             .http
             .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
         deleted.await.map(|Empty {}| ())
+    }
+
+    /// The user's setup as the server holds it.
+    pub async fn setup(&self) -> Result<SetupStatus> {
+        self.http.get(routes::SETUP, None).await
+    }
+
+    /// Give the server the user's setup, and the values its `${NAME}`s stand
+    /// for, in place of what it holds.
+    pub async fn push_setup(&self, push: &PushSetup) -> Result<SetupStatus> {
+        let url = self.http.url(routes::SETUP, None);
+        self.http
+            .send(Method::PUT, url, Some(push), Repeat::Safe)
+            .await
+    }
+
+    /// The changes runs in the cloud made that the app has not made yet.
+    pub async fn setup_changes(&self) -> Result<Vec<SetupChange>> {
+        self.http.get(routes::SETUP_CHANGES, None).await
+    }
+
+    /// Have the server forget the changes up to `through`, made here too.
+    pub async fn forget_setup_changes(&self, through: i64) -> Result<()> {
+        let mut url = self.http.url(routes::SETUP_CHANGES, None);
+        url.query_pairs_mut()
+            .append_pair("through", &through.to_string());
+        let sent = self
+            .http
+            .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
+        sent.await.map(|Empty {}| ())
+    }
+
+    /// Give the server a sign-in of its own to one of the user's servers.
+    pub async fn push_sign_in(&self, sign_in: &PushSignIn) -> Result<SetupStatus> {
+        let url = self.http.url(routes::SIGN_INS, None);
+        self.http
+            .send(Method::PUT, url, Some(sign_in), Repeat::Safe)
+            .await
+    }
+
+    pub async fn forget_sign_in(&self, url: &str) -> Result<SetupStatus> {
+        let forget = ForgetSignIn { url: url.into() };
+        let route = self.http.url(routes::SIGN_INS, None);
+        self.http
+            .send(Method::DELETE, route, Some(&forget), Repeat::Safe)
+            .await
     }
 
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
@@ -384,6 +431,28 @@ impl RunnerClient {
     /// A ChatGPT access token, while this runner is in charge of its run.
     pub async fn token(&self) -> Result<AccessToken> {
         self.http.get(routes::RUNNER_TOKEN, Some(&self.run)).await
+    }
+
+    /// Make `change` to the user's setup, which the user allowed a call of
+    /// this run to make.
+    pub async fn change_setup(&self, change: &runner_core::setup::Change) -> Result<SetupStatus> {
+        let url = self.http.url(routes::RUNNER_SETUP, Some(&self.run));
+        let change = MakeChange {
+            change: change.clone(),
+        };
+        self.http
+            .send(Method::POST, url, Some(&change), Repeat::Safe)
+            .await
+    }
+
+    /// Where this runner reaches the user's web server `name`, through the
+    /// server, signed in with its own token.
+    pub fn mcp_url(&self, name: &str) -> String {
+        let mut url = self.http.url(routes::RUNNER_MCP, Some(&self.run));
+        if let Ok(mut segments) = url.path_segments_mut() {
+            segments.pop().push(name);
+        }
+        url.to_string()
     }
 
     /// Make `change` after the last event this runner knows of. If it is not

@@ -658,8 +658,9 @@ impl App {
 
     pub(crate) fn show_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let service = self.runs.service().clone();
+        let cloud = self.runs.cloud().clone();
         let folder = self.folder.clone();
-        let page = cx.new(|cx| PluginsPage::new(service, folder, window, cx));
+        let page = cx.new(|cx| PluginsPage::new(service, cloud, folder, window, cx));
         self.show_page("Plugins", page.into(), cx);
     }
 

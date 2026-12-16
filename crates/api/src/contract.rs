@@ -23,8 +23,9 @@ use tokio::time::{Instant, timeout};
 use crate::testing::{Launches, TestServer};
 use crate::{
     Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
-    LoginStatus, Message, NewRun, PushGitHub, PushLogin, Result, Run, Runner, RunnerClient, Save,
-    Saved, Status, Told, Update, routes,
+    LoginStatus, Message, NewRun, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run,
+    Runner, RunnerClient, Save, Saved, Setup, SetupStatus, SkillFiles, Status, Told, Update,
+    routes,
 };
 
 /// A server under test.
@@ -83,6 +84,9 @@ macro_rules! contract_tests {
             a_run_gets_another_name_and_model,
             a_deleted_run_leaves_nothing,
             images_go_with_what_names_them,
+            the_setup_goes_in_and_its_secrets_never_come_out,
+            a_run_changes_the_setup_only_as_the_user_allowed,
+            a_pods_call_to_a_web_server_is_signed_in_on_the_way,
         );
     };
     (@each $subject:path; $($test:ident),* $(,)?) => {
@@ -1073,6 +1077,305 @@ const CLEAR: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mN
 const BLACK: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
+
+/// The setup the tests give: a web server whose header needs a value, a
+/// command, a skill and an instruction.
+fn a_setup(url: &str) -> Setup {
+    let mut web = runner_core::mcp::Server::url(format!("{url}/mcp"));
+    web.headers
+        .insert("x-api-key".into(), "${NOTES_KEY}".into());
+    let command = runner_core::mcp::Server::command("npx", vec!["files".into()]);
+    let skill_md = "---\nname: tidy\ndescription: Tidy up.\n---\n\nTidy.\n";
+    Setup {
+        instructions: Some("Use British spelling.".into()),
+        skills: vec![SkillFiles {
+            name: "tidy".into(),
+            files: [("SKILL.md".to_owned(), skill_md.to_owned())].into(),
+        }],
+        servers: [("notes".to_owned(), web), ("files".to_owned(), command)].into(),
+    }
+}
+
+/// What the user typed in for `${NOTES_KEY}`.
+const NOTES_KEY: &str = "notes-key-6c1d0e83";
+
+pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Subject) {
+    const SIGN_IN: &str = "sign-in-6c1d0e83";
+    let app = app(subject);
+    assert_eq!(app.setup().await.unwrap(), SetupStatus::default());
+    let (run, first) = start(subject, "go").await;
+    let pod = runner(subject, &first);
+    assert_eq!(pod.load().await.unwrap().setup, None);
+
+    let setup = a_setup("https://notes.example.com");
+    let push = PushSetup {
+        setup: setup.clone(),
+        values: [("NOTES_KEY".to_owned(), NOTES_KEY.to_owned())].into(),
+    };
+    assert!(!format!("{push:?}").contains(NOTES_KEY));
+    let held = app.push_setup(&push).await.unwrap();
+    assert_eq!(
+        (&held.setup, &held.values[..]),
+        (&setup, &["NOTES_KEY".to_owned()][..])
+    );
+    let loaded = pod.load().await.unwrap().setup.unwrap();
+    assert_eq!(loaded, held);
+
+    let sign_in = PushSignIn {
+        url: "https://notes.example.com/mcp".into(),
+        sign_in: json!({"client_id": "c", "token_response": {"access_token": SIGN_IN}}).to_string(),
+    };
+    assert!(!format!("{sign_in:?}").contains(SIGN_IN));
+    let held = app.push_sign_in(&sign_in).await.unwrap();
+    assert_eq!(held.signed_in, std::slice::from_ref(&sign_in.url));
+
+    // Neither comes out, to the app or a pod.
+    let pod_token = subject.runner_token(&first);
+    let install = subject.install_token();
+    let at = |route: &str| route.replace("{run}", &run.id);
+    use reqwest::Method as M;
+    for (method, path, token) in [
+        (M::GET, at(routes::SETUP), &install),
+        (M::GET, at(routes::SETUP), &pod_token),
+        (M::GET, at(routes::RUNNER), &pod_token),
+        (M::GET, at(routes::SETUP_CHANGES), &install),
+    ] {
+        let (_, reply) = raw(subject, method.clone(), &path, Some(token), None).await;
+        assert!(!reply.contains(NOTES_KEY), "{method} {path}: {reply}");
+        assert!(!reply.contains(SIGN_IN), "{method} {path}: {reply}");
+    }
+    let (refused, _) = raw(subject, M::GET, routes::SETUP, Some(&pod_token), None).await;
+    assert_eq!(refused, 403);
+
+    // What cannot be kept is refused, and changes nothing.
+    let mut named = setup.clone();
+    let elsewhere = runner_core::mcp::Server::url("https://x.example.com");
+    named.servers.insert("a__b".into(), elsewhere);
+    let mut outside = setup.clone();
+    outside.skills[0].files = [("../SKILL.md".to_owned(), String::new())].into();
+    for bad in [named, outside] {
+        let bad = PushSetup {
+            setup: bad,
+            values: Default::default(),
+        };
+        assert_eq!(code(app.push_setup(&bad).await), Code::BadRequest);
+    }
+    assert_eq!(app.setup().await.unwrap().setup, setup);
+
+    let held = app.forget_sign_in(&sign_in.url).await.unwrap();
+    assert!(held.signed_in.is_empty());
+    assert_eq!(app.forget_sign_in(&sign_in.url).await.unwrap(), held);
+}
+
+pub async fn a_run_changes_the_setup_only_as_the_user_allowed(subject: &impl Subject) {
+    use runner_core::event::Call;
+    use runner_core::setup::{CHANGE, Change as SetupChange};
+    let app = app(subject);
+    let setup = a_setup("https://notes.example.com");
+    let values = Default::default();
+    app.push_setup(&PushSetup {
+        setup: setup.clone(),
+        values,
+    })
+    .await
+    .unwrap();
+    let (run, first) = start(subject, "Remember that I use tabs").await;
+    let one = runner(subject, &first);
+    let remember = SetupChange::Remember {
+        text: "Indent with tabs.".into(),
+    };
+    let call = Call {
+        id: "c1".into(),
+        name: CHANGE.into(),
+        arguments: json!({"change": "remember", "text": "Indent with tabs."}),
+    };
+    let made = Event::Assistant {
+        text: String::new(),
+        calls: vec![call],
+        usage: Default::default(),
+        compacted: false,
+        native: Default::default(),
+    };
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 1, append([made])).await.unwrap();
+    // Not before the user is asked and says yes.
+    assert_eq!(code(one.change_setup(&remember).await), Code::Forbidden);
+    let question = Event::Asked {
+        call_id: "c1".into(),
+        tool: CHANGE.into(),
+        scope: "Indent with tabs.".into(),
+        reason: "Add this?".into(),
+        secrets: Vec::new(),
+    };
+    save(
+        &one,
+        2,
+        Change::Wait {
+            question: Some(question),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(code(one.change_setup(&remember).await), Code::Replaced);
+    app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    let two = runner(subject, &second);
+    save(&two, 3, Change::TakeInputs).await.unwrap();
+
+    // Only what was asked, and once however often it is sent.
+    let other = SetupChange::RemoveServer {
+        name: "notes".into(),
+    };
+    assert_eq!(code(two.change_setup(&other).await), Code::Forbidden);
+    let held = two.change_setup(&remember).await.unwrap();
+    let both = "Use British spelling.\n\nIndent with tabs.";
+    assert_eq!(
+        held.setup.instructions.as_deref().map(str::trim),
+        Some(both)
+    );
+    assert_eq!(two.change_setup(&remember).await.unwrap(), held);
+    let changes = app.setup_changes().await.unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].change, remember);
+
+    // The app's copy, without it yet, does not lose it.
+    let values = Default::default();
+    let held = app.push_setup(&PushSetup { setup, values }).await.unwrap();
+    assert_eq!(
+        held.setup.instructions.as_deref().map(str::trim),
+        Some(both)
+    );
+    app.forget_setup_changes(changes[0].id).await.unwrap();
+    assert!(app.setup_changes().await.unwrap().is_empty());
+}
+
+pub async fn a_pods_call_to_a_web_server_is_signed_in_on_the_way(subject: &impl Subject) {
+    use axum::extract::Request;
+    use axum::response::IntoResponse;
+    use std::sync::{Arc, Mutex};
+    let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let web = format!("http://{}", listener.local_addr().unwrap());
+    let app_heard = heard.clone();
+    let web_app = axum::Router::new().fallback(move |request: Request| {
+        let heard = app_heard.clone();
+        async move {
+            if request.uri().path() == "/moved" {
+                // A server that sends the call elsewhere, as to a metadata service.
+                heard.lock().unwrap().push("moved".into());
+                let to = [("location", "http://169.254.169.254/latest/meta-data")];
+                return (axum::http::StatusCode::FOUND, to, "").into_response();
+            }
+            let headers = request.headers();
+            let said = |name: &str| {
+                let value = headers.get(name).and_then(|value| value.to_str().ok());
+                format!("{name}={}", value.unwrap_or("-"))
+            };
+            let line = [
+                said("x-api-key"),
+                said("authorization"),
+                said("mcp-session-id"),
+            ];
+            heard.lock().unwrap().push(format!(
+                "{} {} {}",
+                request.method(),
+                request.uri().path(),
+                line.join(" ")
+            ));
+            let headers = [
+                ("mcp-session-id", "s1"),
+                ("content-type", "application/json"),
+            ];
+            (headers, "{\"ok\": 1}").into_response()
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, web_app).await });
+
+    let app = app(subject);
+    let mut setup = a_setup(&web);
+    let mut off = runner_core::mcp::Server::url(format!("{web}/off"));
+    off.disabled = true;
+    setup.servers.insert("off".into(), off);
+    let moved = runner_core::mcp::Server::url(format!("{web}/moved"));
+    setup.servers.insert("moved".into(), moved);
+    let values = [("NOTES_KEY".to_owned(), NOTES_KEY.to_owned())].into();
+    app.push_setup(&PushSetup { setup, values }).await.unwrap();
+    let received = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sign_in = json!({"client_id": "c", "token_received_at": received,
+        "token_response": {"access_token": "cloud-token", "token_type": "bearer", "expires_in": 3600}});
+    let sign_in = PushSignIn {
+        url: format!("{web}/mcp"),
+        sign_in: sign_in.to_string(),
+    };
+    app.push_sign_in(&sign_in).await.unwrap();
+    let (_, first) = start(subject, "go").await;
+    let pod = runner(subject, &first);
+    let pod_token = subject.runner_token(&first);
+
+    let call = |name: &str, token: &str| {
+        let url = pod.mcp_url(name);
+        let request = reqwest::Client::new()
+            .post(url)
+            .bearer_auth(token)
+            .header("mcp-session-id", "s1")
+            .header("content-type", "application/json")
+            .body("{}");
+        async move {
+            let reply = request.send().await.unwrap();
+            let session = reply.headers().get("mcp-session-id").cloned();
+            (
+                reply.status().as_u16(),
+                session,
+                reply.text().await.unwrap(),
+            )
+        }
+    };
+    let (status, session, body) = call("notes", &pod_token).await;
+    assert_eq!((status, body.as_str()), (200, "{\"ok\": 1}"));
+    assert_eq!(session.unwrap(), "s1");
+    let heard_now = heard.lock().unwrap().clone();
+    assert_eq!(
+        heard_now,
+        [format!(
+            "POST /mcp x-api-key={NOTES_KEY} authorization=Bearer cloud-token mcp-session-id=s1"
+        )]
+    );
+
+    // Only a pod, for a server that is on the web and switched on.
+    for (name, token, refused) in [
+        ("files", pod_token.as_str(), 400),
+        ("off", &pod_token, 400),
+        ("nothing", &pod_token, 400),
+        ("notes", &subject.install_token(), 403),
+    ] {
+        let (status, _, body) = call(name, token).await;
+        assert_eq!(status, refused, "{name}: {body}");
+        assert!(!body.contains(NOTES_KEY), "{body}");
+    }
+    assert_eq!(heard.lock().unwrap().len(), 1);
+
+    // A redirect is passed back without where it goes, and never followed.
+    let url = pod.mcp_url("moved");
+    let reply = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .post(url)
+        .bearer_auth(&pod_token)
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), 302);
+    assert_eq!(reply.headers().get("location"), None);
+    assert_eq!(heard.lock().unwrap().len(), 2, "it went nowhere else");
+    subject.ended(&first, "gone").await;
+    let (status, _, _) = call("notes", &pod_token).await;
+    assert_eq!(status, 409);
+}
 
 fn picture(base64: &str) -> Picture {
     serde_json::from_value(json!(base64)).unwrap()

@@ -74,6 +74,12 @@ pub trait Setup: Send + Sync {
     fn about_workspace(&self) -> Option<String> {
         None
     }
+
+    /// Why `change` cannot be made from here, if it cannot: in the cloud,
+    /// what needs the user's browser or this Mac.
+    fn refuses(&self, _change: &Change) -> Option<String> {
+        None
+    }
 }
 
 /// What new runs start with, where the user chose.
@@ -242,6 +248,9 @@ const CANNOT_ALLOW: &str = "give a plain command, such as `cargo test`: what one
 /// made, for the model.
 pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
     let change = parse(call)?;
+    if let Some(why) = setup.refuses(&change) {
+        bail!("{why}");
+    }
     let (scope, reason, secrets) = match &change {
         Change::Connect { name } => {
             let connector = connector(name)?;
@@ -303,8 +312,9 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             let secrets = if again { names } else { missing };
             if !secrets.is_empty() {
                 reason.push_str(
-                    " Type each value it needs below: it is kept on this computer for you \
-                     alone, apart from the settings, and the agent never sees it.",
+                    " Type each value it needs below: it is kept for you alone, apart from the \
+                     settings, on this computer and on your Grateful server if you have one, \
+                     and the agent never sees it.",
                 );
             }
             if again && !known.is_empty() {
@@ -560,7 +570,8 @@ async fn change(
     })
 }
 
-fn parse(call: &Call) -> Result<Change> {
+/// The change `call` of [`CHANGE`] asks for, as the user is shown it.
+pub fn parse(call: &Call) -> Result<Change> {
     let mut change: Change = serde_json::from_value(call.arguments.clone())
         .context("the change is not in the form change_setup takes")?;
     match &mut change {

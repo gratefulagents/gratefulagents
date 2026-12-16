@@ -55,6 +55,12 @@
 //!   answers the same every time.
 //! - The ChatGPT refresh token goes in with `PUT /v1/login` and never comes
 //!   out. The server is the only place that refreshes.
+//! - **The user's setup**, as the app keeps it on the Mac, goes in with
+//!   `PUT /v1/setup`. The values its servers' `${NAME}`s stand for, and the
+//!   cloud's sign-ins to servers, never come out: a runner's call to one of
+//!   the user's web servers goes through the server, which adds them. A
+//!   runner changes the setup only as the user allowed a call of its run to,
+//!   and the app makes the same change on the Mac.
 //! - The GitHub token goes in with `PUT /v1/github` and comes out only to a
 //!   runner in charge of its run, with [`Loaded`], which adds it to what its
 //!   agent's commands send GitHub, once a change is allowed, and to the user's
@@ -69,6 +75,7 @@ mod memory;
 pub mod pod;
 pub mod routes;
 mod server;
+mod setup;
 #[cfg(feature = "test-server")]
 pub mod testing;
 
@@ -84,6 +91,10 @@ pub use error::{Code, Error};
 pub use runner_core::chatgpt::Limits;
 pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
+pub use setup::{
+    ForgetSignIn, MakeChange, PushSetup, PushSignIn, Relay, Setup, SetupChange, SetupStatus,
+    SkillFiles, allowed, cloud_refuses, no_server, not_allowed, reachable,
+};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -493,6 +504,9 @@ pub struct Loaded {
     /// The user's access to GitHub, if they gave the server any.
     #[serde(default)]
     pub github: Option<GitHub>,
+    /// The user's own setup, if the server has it.
+    #[serde(default)]
+    pub setup: Option<SetupStatus>,
 }
 
 /// One change a runner makes, following the event numbered `after`.

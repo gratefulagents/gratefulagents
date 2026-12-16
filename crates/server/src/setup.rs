@@ -1,0 +1,319 @@
+//! The user's setup, as the app gives it, and the changes runs in the cloud
+//! make to it. The values its servers' `${NAME}`s stand for, and the cloud's
+//! sign-ins to servers, are kept sealed, and come out only to sign in a
+//! pod's call, which passes through here. A sign-in is refreshed under a lock
+//! all copies share, as its refresh token is used once.
+
+use std::collections::BTreeMap;
+
+use api::{
+    Code, Error, PushSetup, PushSignIn, Relay, Result, Runner, Setup, SetupChange, SetupStatus,
+    allowed, no_server, not_allowed, reachable,
+};
+use runner_core::setup::Change;
+use sqlx::{PgExecutor, PgPool};
+use tracing::error;
+
+use crate::db;
+use crate::run_id;
+use crate::runs::{self, Tx};
+use crate::seal::{Sealer, TokenKey};
+
+const VALUES: &str = "setup.values";
+
+/// What a sealed sign-in is signed with, so one cannot stand for another.
+fn sign_in(url: &str) -> String {
+    format!("sign-in {url}")
+}
+
+pub(crate) struct Kept {
+    sealer: Sealer,
+    /// Whether runs may reach servers on private networks or this machine.
+    private: bool,
+}
+
+impl Kept {
+    pub(crate) fn new(key: &TokenKey, private: bool) -> anyhow::Result<Self> {
+        Ok(Self {
+            sealer: Sealer::new(key)?,
+            private,
+        })
+    }
+
+    /// The setup, if the app gave one, and its values.
+    async fn read(
+        &self,
+        executor: impl PgExecutor<'_>,
+        lock: bool,
+    ) -> Result<Option<(Setup, BTreeMap<String, String>)>> {
+        let query = match lock {
+            true => "SELECT body, sealed_values FROM setup FOR UPDATE",
+            false => "SELECT body, sealed_values FROM setup",
+        };
+        let row: Option<(String, Vec<u8>)> = sqlx::query_as(query)
+            .fetch_optional(executor)
+            .await
+            .map_err(db)?;
+        let Some((body, sealed)) = row else {
+            return Ok(None);
+        };
+        let setup = serde_json::from_str(&body).map_err(|error| broken(&error))?;
+        let values = match self.sealer.open(VALUES, &sealed) {
+            Some(values) => serde_json::from_str(&values).map_err(|error| broken(&error))?,
+            None => {
+                error!(
+                    "the setup's values cannot be opened: GRATEFUL_TOKEN_KEY is not the key they were sealed with"
+                );
+                BTreeMap::new()
+            }
+        };
+        Ok(Some((setup, values)))
+    }
+
+    async fn write(
+        &self,
+        tx: &mut Tx,
+        setup: &Setup,
+        values: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        let body = serde_json::to_string(setup).expect("plain data");
+        let values = serde_json::to_string(values).expect("plain data");
+        sqlx::query(
+            "INSERT INTO setup (only_one, body, sealed_values) VALUES (TRUE, $1, $2) \
+             ON CONFLICT (only_one) DO UPDATE SET body = EXCLUDED.body, \
+             sealed_values = EXCLUDED.sealed_values",
+        )
+        .bind(body)
+        .bind(self.sealer.seal(VALUES, &values))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+        Ok(())
+    }
+
+    async fn status_of(
+        &self,
+        executor: impl PgExecutor<'_>,
+        kept: Option<(Setup, BTreeMap<String, String>)>,
+    ) -> Result<SetupStatus> {
+        let signed_in: Vec<String> = sqlx::query_scalar("SELECT url FROM sign_ins ORDER BY url")
+            .fetch_all(executor)
+            .await
+            .map_err(db)?;
+        let (setup, values) = kept.unwrap_or_default();
+        Ok(SetupStatus {
+            setup,
+            values: values.into_keys().collect(),
+            signed_in,
+        })
+    }
+
+    pub(crate) async fn status(&self, pool: &PgPool) -> Result<SetupStatus> {
+        let kept = self.read(pool, false).await?;
+        self.status_of(pool, kept).await
+    }
+
+    /// What a runner starts from, if the app gave a setup.
+    pub(crate) async fn loaded(&self, pool: &PgPool) -> Result<Option<SetupStatus>> {
+        match self.read(pool, false).await? {
+            Some(kept) => self.status_of(pool, Some(kept)).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn push(&self, pool: &PgPool, push: PushSetup) -> Result<SetupStatus> {
+        let PushSetup { mut setup, values } = push;
+        let mut tx = runs::begin(pool).await?;
+        self.read(&mut *tx, true).await?;
+        // The app may not have made them yet.
+        for made in pending(&mut tx).await? {
+            let _ = setup.apply(&made.change);
+        }
+        self.write(&mut tx, &setup, &values).await?;
+        let status = self.status_of(&mut *tx, Some((setup, values))).await?;
+        runs::commit(tx).await?;
+        Ok(status)
+    }
+
+    pub(crate) async fn changes(&self, pool: &PgPool) -> Result<Vec<SetupChange>> {
+        let mut connection = pool.acquire().await.map_err(db)?;
+        pending(&mut connection).await
+    }
+
+    pub(crate) async fn forget_changes(&self, pool: &PgPool, through: i64) -> Result<()> {
+        sqlx::query("DELETE FROM setup_changes WHERE id <= $1")
+            .bind(through)
+            .execute(pool)
+            .await
+            .map_err(db)?;
+        Ok(())
+    }
+
+    pub(crate) async fn push_sign_in(
+        &self,
+        pool: &PgPool,
+        push: PushSignIn,
+    ) -> Result<SetupStatus> {
+        let PushSignIn { url, sign_in: kept } = push;
+        sqlx::query(
+            "INSERT INTO sign_ins (url, sealed) VALUES ($1, $2) \
+             ON CONFLICT (url) DO UPDATE SET sealed = EXCLUDED.sealed",
+        )
+        .bind(&url)
+        .bind(self.sealer.seal(&sign_in(&url), &kept))
+        .execute(pool)
+        .await
+        .map_err(db)?;
+        self.status(pool).await
+    }
+
+    pub(crate) async fn forget_sign_in(&self, pool: &PgPool, url: &str) -> Result<SetupStatus> {
+        sqlx::query("DELETE FROM sign_ins WHERE url = $1")
+            .bind(url)
+            .execute(pool)
+            .await
+            .map_err(db)?;
+        self.status(pool).await
+    }
+
+    /// Make `change` for `runner`, once for each call that asked for it and
+    /// that the user allowed.
+    pub(crate) async fn change(
+        &self,
+        pool: &PgPool,
+        runner: &Runner,
+        change: Change,
+    ) -> Result<SetupStatus> {
+        let id = run_id(&runner.run)?;
+        let mut tx = runs::begin(pool).await?;
+        runs::lock(&mut tx, id).await?.leads(runner)?;
+        let events = runs::events_after(&mut tx, id, 0).await?;
+        let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+        let calls = allowed(&events, &change);
+        if calls.is_empty() {
+            return Err(not_allowed());
+        }
+        let mut unmade = None;
+        for call in calls {
+            let made = sqlx::query(
+                "INSERT INTO setup_calls (run_id, call_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+            )
+            .bind(id)
+            .bind(&call)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+            if made.rows_affected() == 1 {
+                unmade = Some(call);
+                break;
+            }
+        }
+        let kept = self.read(&mut *tx, true).await?;
+        // Made already, for each call that asked for it.
+        if unmade.is_none() {
+            return self.status_of(&mut *tx, kept).await;
+        }
+        let (mut setup, values) = kept.unwrap_or_default();
+        setup
+            .apply(&change)
+            .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?;
+        self.write(&mut tx, &setup, &values).await?;
+        sqlx::query("INSERT INTO setup_changes (body) VALUES ($1)")
+            .bind(serde_json::to_string(&change).expect("plain data"))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let status = self.status_of(&mut *tx, Some((setup, values))).await?;
+        runs::commit(tx).await?;
+        Ok(status)
+    }
+
+    /// Where `runner`'s call to the web server `name` goes, signed in.
+    pub(crate) async fn relay(&self, pool: &PgPool, runner: &Runner, name: &str) -> Result<Relay> {
+        runs::read(pool, run_id(&runner.run)?)
+            .await?
+            .leads(runner)?;
+        let (setup, values) = self.read(pool, false).await?.unwrap_or_default();
+        let server = setup.servers.get(name);
+        let server = server
+            .filter(|server| !server.disabled && server.url.is_some())
+            .ok_or_else(|| Error::new(Code::BadRequest, no_server(name)))?;
+        let (url, mut headers) = runner_core::mcp::address(server, &values)
+            .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?;
+        let pinned = reachable(name, &url, self.private).await?;
+        if headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        {
+            return Ok(Relay {
+                url,
+                headers,
+                pinned,
+            });
+        }
+        // One refresh at a time, on every copy: its refresh token is used once.
+        let mut tx = runs::begin(pool).await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 30))")
+            .bind(sign_in(&url))
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        let sealed: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT sealed FROM sign_ins WHERE url = $1")
+                .bind(&url)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        let Some(kept) = sealed.and_then(|sealed| self.sealer.open(&sign_in(&url), &sealed)) else {
+            return Ok(Relay {
+                url,
+                headers,
+                pinned,
+            });
+        };
+        match runner_core::mcp::refreshed(&url, &kept).await {
+            Ok((token, again)) => {
+                if let Some(again) = again {
+                    sqlx::query("UPDATE sign_ins SET sealed = $2 WHERE url = $1")
+                        .bind(&url)
+                        .bind(self.sealer.seal(&sign_in(&url), &again))
+                        .execute(&mut *tx)
+                        .await
+                        .map_err(db)?;
+                    runs::commit(tx).await?;
+                }
+                headers.push(("authorization".into(), format!("Bearer {token}")));
+            }
+            // The server then asks for one, which the user sees.
+            Err(error) if runner_core::mcp::needs_sign_in(&error) => {}
+            Err(error) => {
+                let message = format!("Could not refresh the sign-in to {name}: {error:#}");
+                return Err(Error::new(Code::Unavailable, message));
+            }
+        }
+        Ok(Relay {
+            url,
+            headers,
+            pinned,
+        })
+    }
+}
+
+/// The changes the app has not made yet, oldest first.
+async fn pending(connection: &mut sqlx::PgConnection) -> Result<Vec<SetupChange>> {
+    let rows: Vec<(i64, String)> = sqlx::query_as("SELECT id, body FROM setup_changes ORDER BY id")
+        .fetch_all(connection)
+        .await
+        .map_err(db)?;
+    rows.into_iter()
+        .map(|(id, body)| {
+            let change = serde_json::from_str(&body).map_err(|error| broken(&error))?;
+            Ok(SetupChange { id, change })
+        })
+        .collect()
+}
+
+fn broken(error: &serde_json::Error) -> Error {
+    error!("the setup in the database cannot be read: {error}");
+    Error::new(Code::Internal, "The server failed; its log says why.")
+}

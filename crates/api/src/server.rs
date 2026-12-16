@@ -9,7 +9,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Reque
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use futures_util::stream;
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
@@ -18,9 +18,10 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::{
-    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LeftRunning,
-    LentGitHub, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub,
-    PushLogin, Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, checked, routes,
+    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus, HEARTBEAT,
+    LeftRunning, LentGitHub, Limits, LiveText, Loaded, LoginStatus, MakeChange, Message, NewRun,
+    NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, STOP_POLL,
+    Save, Saved, SetupChange, SetupStatus, Stop, Update, checked, routes, setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -63,6 +64,21 @@ pub trait Server: Send + Sync + 'static {
     fn push_github(&self, token: &str) -> impl Future<Output = Result<GitHubStatus>> + Send;
     /// Forget the GitHub token. Does nothing if there is none.
     fn delete_github(&self) -> impl Future<Output = Result<()>> + Send;
+
+    /// The user's setup, as it holds it.
+    fn setup(&self) -> impl Future<Output = Result<SetupStatus>> + Send;
+    /// Keep `push`, already checked, in place of the setup and the values it
+    /// holds, with the changes the app has not made yet made on it again.
+    fn push_setup(&self, push: PushSetup) -> impl Future<Output = Result<SetupStatus>> + Send;
+    /// The changes runs made that the app has not made yet, oldest first.
+    fn setup_changes(&self) -> impl Future<Output = Result<Vec<SetupChange>>> + Send;
+    /// Forget the changes up to `through`, which the app has made too.
+    fn forget_setup_changes(&self, through: i64) -> impl Future<Output = Result<()>> + Send;
+    /// Keep the cloud's sign-in to a server, replacing any to the same one.
+    fn push_sign_in(&self, sign_in: PushSignIn)
+    -> impl Future<Output = Result<SetupStatus>> + Send;
+    /// Forget the cloud's sign-in to the server at `url`, if there is one.
+    fn forget_sign_in(&self, url: &str) -> impl Future<Output = Result<SetupStatus>> + Send;
 
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
@@ -127,6 +143,16 @@ pub trait Server: Send + Sync + 'static {
     /// rest, `runner` may ask this while the run is not running.
     fn next(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
     fn runner_token(&self, runner: &Runner) -> impl Future<Output = Result<AccessToken>> + Send;
+    /// Make `change` for `runner`, once for each call of its run that asked
+    /// for it and that the user allowed ([`crate::allowed`]), and keep it for
+    /// the app.
+    fn change_setup(
+        &self,
+        runner: &Runner,
+        change: runner_core::setup::Change,
+    ) -> impl Future<Output = Result<SetupStatus>> + Send;
+    /// Where `runner`'s call to the user's web server `name` goes, signed in.
+    fn relay(&self, runner: &Runner, name: &str) -> impl Future<Output = Result<Relay>> + Send;
 }
 
 /// Starts and stops runners. In the cloud this is the operator, with a pod
@@ -221,6 +247,17 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
         .route(routes::RUNNER_TOKEN, get(runner_token::<S>))
+        .route(routes::SETUP, get(setup::<S>).put(push_setup::<S>))
+        .route(
+            routes::SETUP_CHANGES,
+            get(setup_changes::<S>).delete(forget_setup_changes::<S>),
+        )
+        .route(
+            routes::SIGN_INS,
+            axum::routing::put(push_sign_in::<S>).delete(forget_sign_in::<S>),
+        )
+        .route(routes::RUNNER_SETUP, post(change_setup::<S>))
+        .route(routes::RUNNER_MCP, any(relay::<S>))
         .fallback(|| async { Error::new(Code::NotFound, NO_ROUTE) })
         .method_not_allowed_fallback(|| async { Error::new(Code::BadRequest, NO_METHOD) })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -423,6 +460,70 @@ async fn runner_token<S: Server>(State(server): Shared<S>, Own(runner): Own) -> 
     Ok(ok(&token))
 }
 
+async fn setup<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.setup().await?))
+}
+
+async fn push_setup<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(push): Json<PushSetup>,
+) -> Result<Response> {
+    let push = PushSetup {
+        setup: push.setup.checked()?,
+        ..push
+    };
+    Ok(ok(&server.push_setup(push).await?))
+}
+
+async fn setup_changes<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.setup_changes().await?))
+}
+
+async fn forget_setup_changes<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Through(through): Through,
+) -> Result<Response> {
+    server.forget_setup_changes(through).await?;
+    Ok(ok(&Empty {}))
+}
+
+async fn push_sign_in<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(sign_in): Json<PushSignIn>,
+) -> Result<Response> {
+    Ok(ok(&server.push_sign_in(sign_in).await?))
+}
+
+async fn forget_sign_in<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(ForgetSignIn { url }): Json<ForgetSignIn>,
+) -> Result<Response> {
+    Ok(ok(&server.forget_sign_in(&url).await?))
+}
+
+async fn change_setup<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(MakeChange { change }): Json<MakeChange>,
+) -> Result<Response> {
+    let changed = server.change_setup(&runner, change).await;
+    Ok(ok(&changed.map_err(deleted)?))
+}
+
+async fn relay<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    ServerName(name): ServerName,
+    request: Request,
+) -> Result<Response> {
+    let relay = server.relay(&runner, &name).await.map_err(deleted)?;
+    Ok(setup::pass(relay, request).await)
+}
+
 /// What a runner hears about its own run: that the run is gone means that it
 /// is to go too.
 fn deleted(error: Error) -> Error {
@@ -522,6 +623,34 @@ impl<S: Send + Sync> FromRequestParts<S> for RunId {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
         named(parts, state, "run").await.map(Self)
+    }
+}
+
+struct ServerName(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ServerName {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        named(parts, state, "server").await.map(Self)
+    }
+}
+
+/// The change number in `?through=`.
+struct Through(i64);
+
+impl<S: Send + Sync> FromRequestParts<S> for Through {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        let query = parts.uri.query().unwrap_or_default();
+        let through = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("through="));
+        through
+            .and_then(|through| through.parse().ok())
+            .map(Self)
+            .ok_or_else(|| Error::new(Code::BadRequest, "`through` has to be a change number."))
     }
 }
 

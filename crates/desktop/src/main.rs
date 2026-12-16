@@ -22,6 +22,7 @@ mod settings;
 mod setup;
 mod share;
 mod sidebar;
+mod sync;
 #[cfg(test)]
 mod testing;
 mod theme;

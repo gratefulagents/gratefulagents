@@ -57,6 +57,7 @@ async fn serve() -> Result<()> {
         github: server::GITHUB.into(),
         idle: Duration::from_secs(60 * number("GRATEFUL_RUNNER_IDLE_MINUTES", 30)?),
         keep_disks: Duration::from_secs(86400 * number("GRATEFUL_RUNNER_DISK_DAYS", 7)?),
+        private_web: false,
     };
     let namespace = required("GRATEFUL_NAMESPACE")?;
     let account = optional("GRATEFUL_RUNNER_ACCOUNT", "grateful-runner")?;

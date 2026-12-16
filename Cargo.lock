@@ -7238,6 +7238,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "api",
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "clap",
@@ -7274,6 +7275,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sse-stream",
  "tempfile",
  "tokio",
  "tokio-util",
