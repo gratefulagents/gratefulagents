@@ -35,11 +35,20 @@ pub struct Tool {
     pub result: Option<(ToolStatus, SharedString)>,
     /// The images that came of it.
     pub images: Vec<Image>,
+    /// What the subagent it started did, in order.
+    pub work: Vec<Work>,
     line: Line,
     /// What its patch changes, if it is one that can be shown as a diff.
     files: Option<Vec<FilePatch>>,
     /// The files' lines, once they have been shown.
     diffs: Vec<Option<Entity<DiffState>>>,
+}
+
+/// A step of a subagent's work.
+pub enum Work {
+    /// Something it wrote.
+    Said(SharedString),
+    Call(Box<Tool>),
 }
 
 /// What kind of thing a call does.
@@ -60,6 +69,8 @@ pub enum Kind {
     Look,
     Set,
     Use,
+    /// Hand work to a subagent.
+    Hand,
 }
 
 /// What a call is doing, what it did, and what it did not.
@@ -74,7 +85,7 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Run,
         Self::Return,
         Self::Read,
@@ -86,6 +97,7 @@ impl Kind {
         Self::Look,
         Self::Set,
         Self::Use,
+        Self::Hand,
     ];
 
     fn icon(self) -> Icon {
@@ -98,6 +110,7 @@ impl Kind {
             Self::Web | Self::Page => Icon::new(Extra::Globe),
             Self::Look | Self::Set => Icon::new(IconName::Settings2),
             Self::Use => Icon::new(Extra::Plug),
+            Self::Hand => Icon::new(Extra::Bot),
         }
     }
 
@@ -126,6 +139,11 @@ impl Kind {
                 "change the setup",
             ),
             Self::Use => ("Using", "Used", "use"),
+            Self::Hand => (
+                "Asking a subagent to",
+                "Asked a subagent to",
+                "ask a subagent to",
+            ),
         }
     }
 
@@ -148,6 +166,8 @@ impl Kind {
             Self::Look => "looked at the setup".into(),
             Self::Set => "changed the setup".into(),
             Self::Use => some("made", "tool call"),
+            Self::Hand if count == 1 => "asked a subagent".into(),
+            Self::Hand => format!("asked {count} subagents"),
         }
     }
 }
@@ -188,6 +208,7 @@ impl Tool {
             answer: None,
             result: None,
             images: Vec::new(),
+            work: Vec::new(),
             line,
             files,
             diffs: Vec::new(),
@@ -221,6 +242,7 @@ impl Tool {
             answer: None,
             result: Some((ToolStatus::Ok, "".into())),
             images: Vec::new(),
+            work: Vec::new(),
             line: Line {
                 kind,
                 verbs,
@@ -301,8 +323,9 @@ impl Tool {
         let muted = theme.muted_foreground;
         let status = self.result.as_ref().map(|(status, _)| *status);
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
-        // A command or another server's tool did run, even if it failed.
-        let ran = matches!(kind, Kind::Run | Kind::Return | Kind::Use);
+        // A command, another server's tool or a subagent did run, even if it
+        // failed.
+        let ran = matches!(kind, Kind::Run | Kind::Return | Kind::Use | Kind::Hand);
         let did = SharedString::from(*did);
         let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
         let danger = || mark(Icon::new(IconName::CircleX), theme.danger);
@@ -362,11 +385,15 @@ impl Tool {
             )
             .child(div().flex_none().child(verb))
             .child(
-                theme::mono(cx)
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.sidebar_foreground)
-                    .child(subject.clone()),
+                // What a subagent is to do is in words, the rest is code.
+                match kind {
+                    Kind::Hand => div(),
+                    _ => theme::mono(cx),
+                }
+                .min_w_0()
+                .truncate()
+                .text_color(theme.sidebar_foreground)
+                .child(subject.clone()),
             )
             .children(self.files.as_deref().map(|files| {
                 let sum = |of: fn(&FilePatch) -> usize| files.iter().map(of).sum();
@@ -393,6 +420,9 @@ impl Tool {
                         .pb_2()
                         .gap_2()
                         .children(self.changes(cx))
+                        .when(*kind == Kind::Hand, |this| {
+                            this.child(theme::note(cx).child("Its task"))
+                        })
                         .when(self.files.is_none(), |this| {
                             this.children(detail.clone().map(|detail| {
                                 let id = format!("detail-{}", self.call.id);
@@ -409,13 +439,15 @@ impl Tool {
                             )
                         }))
                         // That it changed the files is said by showing how,
-                        // and a look at the web has nothing more to show.
+                        // a look at the web has nothing more to show, and a
+                        // subagent's report is the last it said.
                         .when(
                             !matches!(kind, Kind::Web | Kind::Page)
-                                && !(self.files.is_some() && status == Some(ToolStatus::Ok)),
+                                && !(self.files.is_some() && status == Some(ToolStatus::Ok))
+                                && !(*kind == Kind::Hand && status == Some(ToolStatus::Ok)),
                             |this| {
                                 this.children(self.result.as_ref().map(|(_, output)| {
-                                    let from_end = *kind != Kind::Read;
+                                    let from_end = !matches!(kind, Kind::Read | Kind::Hand);
                                     output_box(&self.call.id, output, from_end, whole, cx)
                                 }))
                             },
@@ -423,6 +455,52 @@ impl Tool {
                 )
             })
             .into_any_element()
+    }
+
+    /// The call of the subagent it started that is called `id`.
+    pub fn step(&mut self, id: &str) -> Option<&mut Tool> {
+        self.work.iter_mut().find_map(|step| match step {
+            Work::Call(tool) if tool.call.id == id => Some(&mut **tool),
+            _ => None,
+        })
+    }
+
+    /// What the subagent it started did, each call shown as the run's are,
+    /// open as `open` says, with all of its output as `whole` says.
+    pub fn render_work(
+        &self,
+        open: impl Fn(&str) -> bool,
+        whole: impl Fn(&str) -> bool,
+        cx: &Context<Transcript>,
+    ) -> Option<AnyElement> {
+        if self.work.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let steps = self.work.iter().map(|step| match step {
+            Work::Said(text) => div()
+                .py_1()
+                .text_sm()
+                .text_color(theme.foreground)
+                .child(text.clone())
+                .into_any_element(),
+            Work::Call(tool) => {
+                let id = &tool.call.id;
+                tool.render(true, open(id), whole(id), cx)
+            }
+        });
+        let work = v_flex()
+            .pl(px(21.))
+            .pb_2()
+            .child(theme::note(cx).pb_1().child("What it did"))
+            .child(
+                v_flex()
+                    .pl_3()
+                    .border_l_1()
+                    .border_color(theme.border)
+                    .children(steps),
+            );
+        Some(work.into_any_element())
     }
 
     /// What its patch changes, every line of it.
@@ -760,6 +838,10 @@ fn describe(call: &Call) -> Line {
             line(Kind::Edit, files.join(", "), Some(patch.clone()))
         }
         "find_tools" => line(Kind::Find, argument(call, "query"), None),
+        runner_core::subagents::TOOL => {
+            let task = argument(call, "task");
+            line(Kind::Hand, argument(call, "description"), Some(task))
+        }
         "setup" => line(Kind::Look, String::new(), None),
         "change_setup" => {
             let (name, text) = (argument(call, "name"), argument(call, "text"));

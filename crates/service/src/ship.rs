@@ -86,7 +86,7 @@ impl Service {
             }
             None => {
                 // Only what the run changed itself.
-                let idle = !self.at_work(run);
+                let idle = !self.at_work(run).await?;
                 let (own, mut others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
                 let alongside = self.alongside(&found, &repo, &scratch, &snapshots, &now);
                 others.extend(alongside.await);
@@ -164,7 +164,7 @@ impl Service {
     pub async fn commit(&self, run: &str, message: &str, branch: Option<&str>) -> Result<String> {
         let message = message.trim();
         ensure!(!message.is_empty(), "Write what the commit is for.");
-        self.idle(run).await?;
+        self.not_at_work(run).await?;
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         let repo = kept_by_git(Path::new(&found.workspace)).await?;
         ensure!(

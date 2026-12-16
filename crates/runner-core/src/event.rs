@@ -73,6 +73,9 @@ pub enum Event {
     },
     /// A turn ended. The next user message starts another.
     Finished { outcome: Outcome },
+    /// What a subagent that the call `call_id` started saved of its own
+    /// conversation ([`crate::subagents`]), which is no part of this one.
+    Subagent { call_id: String, event: Box<Event> },
     /// The user undid the conversation from their message numbered `from` to
     /// here, and put back as they were before it the `files` the run had
     /// changed since, which were as `tree` has them. Until they say
@@ -219,7 +222,7 @@ pub enum Outcome {
 }
 
 /// Progress shown while it happens and never saved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Live {
     /// More of the reply being written.
     Text(String),
@@ -257,6 +260,7 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. }
+            | Event::Subagent { .. }
             | Event::Undone { .. }
             | Event::Redone => {}
         }
@@ -491,6 +495,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. }
+            | Event::Subagent { .. }
             | Event::Undone { .. }
             | Event::Redone => {}
         }
@@ -826,6 +831,30 @@ mod tests {
         assert_eq!(redoable(&events), None);
         events.push(Event::Redone);
         assert_eq!(said(&events).len(), 4, "nothing to redo");
+    }
+
+    #[test]
+    fn a_subagents_part_goes_with_its_turn_and_its_messages_are_not_the_users() {
+        let theirs = || Event::Subagent {
+            call_id: "s1".into(),
+            event: Box::new(user("look into it")),
+        };
+        let mut events = vec![
+            user("one"),
+            assistant("ONE", false, Value::Null),
+            finished(),
+            user("two"),
+            theirs(),
+            assistant("TWO", false, Value::Null),
+            finished(),
+            undone(4),
+        ];
+        assert_eq!(said(&events), ["one", "ONE", "Finished { outcome: Done }"]);
+        // What a subagent is told does not make the undoing stay so.
+        events.push(theirs());
+        assert_eq!(redoable(&events), Some(7));
+        events.push(Event::Redone);
+        assert_eq!(kept(&events).len(), 8);
     }
 
     #[test]

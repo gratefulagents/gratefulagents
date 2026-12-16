@@ -119,7 +119,7 @@ impl Fixture {
             .await
             .unwrap();
         for _ in 0..500 {
-            if !self.service.at_work(&run.id) {
+            if !self.service.at_work(&run.id).await.unwrap() {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

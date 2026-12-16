@@ -15,7 +15,7 @@ use runner_core::picture::Message;
 use crate::changes::{diff, keep, kept_by_git, names, whose};
 use crate::db::Snapshot;
 use crate::git::{self, Repo, Scratch, git, list, output};
-use crate::{Run, Service, Status, lock};
+use crate::{Run, Service, Status};
 
 const AT_WORK: &str = "The run is at work again. Wait until it is done, or stop it first.";
 
@@ -66,7 +66,7 @@ impl Service {
     /// Undo the conversation from the user's message numbered `from`, and
     /// what the run did to its files since. Returns the message.
     pub async fn undo(&self, run: &str, from: i64) -> Result<Message> {
-        self.idle(run).await?;
+        self.not_at_work(run).await?;
         self.alone_in_folder(run).await?;
         let events = self.all_events(run).await?;
         let (undoing, back) = self.plan(run, from, &events).await?;
@@ -101,7 +101,7 @@ impl Service {
     /// files that changed since it was undone stay as they are: those are
     /// returned.
     pub async fn redo(&self, run: &str) -> Result<Vec<String>> {
-        self.idle(run).await?;
+        self.not_at_work(run).await?;
         self.alone_in_folder(run).await?;
         let events = self.all_events(run).await?;
         let undone = event::redoable(&events).map(|at| &events[at]);
@@ -165,12 +165,10 @@ impl Service {
             pictures.extend(self.0.db.image(run, &image.id).await?);
         }
         let since = events[at..].iter().zip(&hidden[at..]);
-        let commands = since.filter(|(_, hidden)| !**hidden).any(|(event, _)| {
-            matches!(event, Event::Assistant { calls, .. }
-                if calls.iter().any(|call| ["shell", "write_stdin"].contains(&&*call.name)))
-        });
-        let running = lock(&self.0.commands).get(run).cloned();
-        let running = running.map(|commands| commands.watch().borrow().clone());
+        let commands = since
+            .filter(|(_, hidden)| !**hidden)
+            .any(|(event, _)| runs_commands(event));
+        let running = self.left_running(run).await.ok();
         let mut undoing = Undoing {
             from,
             message: Message {
@@ -202,7 +200,7 @@ impl Service {
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
         let changed = diff(&repo, &scratch, &before.tree, &now, None).await?;
-        let idle = !self.at_work(run);
+        let idle = !self.at_work(run).await?;
         let (own, mut others) = whose(&repo, &scratch, &snapshots[first..], &now, idle).await;
         // Another run at work in the same folder at the same time may have
         // changed them: they stay.
@@ -278,6 +276,17 @@ impl Service {
         self.0.db.run(run).await?.context("there is no such run")?;
         let events = self.0.db.events(run, 0).await?;
         Ok(events.into_iter().map(|(_, event)| event).collect())
+    }
+}
+
+/// Whether the agent, or a subagent of its, asks in `event` to run commands.
+fn runs_commands(event: &Event) -> bool {
+    match event {
+        Event::Assistant { calls, .. } => calls
+            .iter()
+            .any(|call| ["shell", "write_stdin"].contains(&&*call.name)),
+        Event::Subagent { event, .. } => runs_commands(event),
+        _ => false,
     }
 }
 

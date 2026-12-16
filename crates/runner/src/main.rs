@@ -419,6 +419,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 }
                 // The command line follows a turn, which nothing undoes meanwhile.
                 Event::Answered { .. } | Event::Undone { .. } | Event::Redone => {}
+                // Its report comes as the result of the call that started it.
+                Event::Subagent { .. } => {}
                 Event::Finished { outcome } => {
                     match &outcome {
                         Outcome::Done => {}

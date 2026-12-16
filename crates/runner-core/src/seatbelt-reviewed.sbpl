@@ -6,6 +6,9 @@
 (allow default)
 (deny file-read* file-write* file-link (subpath (param "PRIVATE")))
 (deny file-write-unlink (path-ancestors (param "PRIVATE")))
+; Nor the socket there that apps use to work with runs: a command could answer
+; its own questions through it. Shutting files does not shut a socket.
+(deny network-outbound (remote unix-socket (subpath (param "PRIVATE"))))
 (allow file-read* (subpath (param "OUTPUTS")))
 (allow file-read* (subpath (param "SKILLS")))
 (allow file-read* file-write* (subpath (param "CACHE")))

@@ -126,7 +126,7 @@ impl Fixture {
         let run = run.unwrap();
         // Its last moment is kept as its agent ends.
         for _ in 0..500 {
-            if !self.service.at_work(&run.id) {
+            if !self.service.at_work(&run.id).await.unwrap() {
                 return run;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

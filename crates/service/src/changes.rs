@@ -8,7 +8,6 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use runner_core::changes::{self, Changed, Changes};
@@ -45,7 +44,7 @@ impl Service {
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
         let mut changes = diff(&repo, &scratch, &start, &now, None).await?;
-        let idle = !matches!(run.status, Status::Running) && !self.at_work(&run.id);
+        let idle = !matches!(run.status, Status::Running) && !self.at_work(&run.id).await?;
         let (_, mut others) = whose(&repo, &scratch, &snapshots, &now, idle).await;
         others.extend(
             self.alongside(&run, &repo, &scratch, &snapshots, &now)
@@ -61,7 +60,7 @@ impl Service {
     /// run started, or with `part` only that part of it. Nothing changes if
     /// the file is not as `seen` says any more.
     pub async fn take_back(&self, run: &str, seen: &Changed, part: Option<usize>) -> Result<()> {
-        self.idle(run).await?;
+        self.not_at_work(run).await?;
         let path = changes::checked(&seen.path)?;
         let (_, repo, _, start) = self.started(run).await?;
         self.alone(run, &repo.root).await?;
@@ -191,22 +190,30 @@ impl Service {
         Ok(())
     }
 
-    /// Whether an agent is at work on `run` now.
-    pub fn at_work(&self, run: &str) -> bool {
-        lock(&self.0.running).contains_key(run)
+    /// Whether an agent is at work on `run` now, wherever agents work.
+    pub async fn at_work(&self, run: &str) -> Result<bool> {
+        if let Some(background) = &self.0.background {
+            return background.at_work(run).await;
+        }
+        Ok(lock(&self.0.running).contains_key(run))
+    }
+
+    /// The commands `run` left running, each in a line.
+    pub(crate) async fn left_running(&self, run: &str) -> Result<Vec<String>> {
+        if let Some(background) = &self.0.background {
+            return background.left_running(run).await;
+        }
+        let commands = lock(&self.0.commands).get(run).cloned();
+        Ok(commands.map_or_else(Vec::new, |commands| commands.watch().borrow().clone()))
     }
 
     /// Fails if an agent is at work on `run`, after a moment for one that is
     /// about to end.
-    pub(crate) async fn idle(&self, run: &str) -> Result<()> {
-        let running = lock(&self.0.running).get(run).cloned();
-        if let Some(running) = running {
-            let over = tokio::time::timeout(Duration::from_secs(2), running.over.cancelled());
-            ensure!(
-                over.await.is_ok(),
-                "The run is still at work. Wait until it is done, or stop it first."
-            );
-        }
+    pub(crate) async fn not_at_work(&self, run: &str) -> Result<()> {
+        ensure!(
+            self.idle(run).await?,
+            "The run is still at work. Wait until it is done, or stop it first."
+        );
         Ok(())
     }
 }
