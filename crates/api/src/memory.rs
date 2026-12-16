@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use runner_core::event::{Event, Live, Outcome};
+use runner_core::event::{Answerer, Event, Live, Outcome};
+use runner_core::mode::Mode;
 use tokio::sync::{mpsc, watch};
 
 use crate::{
@@ -356,7 +357,12 @@ impl Server for Memory {
             if entry.run.status != Status::Asking || !open {
                 return Ok(((), None));
             }
-            entry.inputs.push(Event::Answered { call_id, answer });
+            entry.inputs.push(Event::Answered {
+                call_id,
+                answer,
+                by: Answerer::User,
+                reason: None,
+            });
             Ok(((), entry.relaunch(false)))
         })
     }
@@ -369,6 +375,13 @@ impl Server for Memory {
             }
             Status::Asking => Ok(((), entry.relaunch(true))),
             _ => Ok(((), None)),
+        })
+    }
+
+    async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
+        self.change(run, |entry| {
+            entry.run.mode = mode;
+            Ok(((), None))
         })
     }
 
@@ -433,6 +446,13 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         state.entry(&runner.run)?.leads(runner)?;
         state.access_token()
+    }
+
+    async fn mode(&self, runner: &Runner) -> Result<Mode> {
+        let mut state = self.shared.lock();
+        let entry = state.entry(&runner.run)?;
+        entry.leads(runner)?;
+        Ok(entry.run.mode)
     }
 }
 

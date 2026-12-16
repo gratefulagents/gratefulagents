@@ -5,13 +5,14 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use api::testing::TestServer;
-use api::{Client, Code, Mode, NewRun, PushLogin, Run, RunnerClient, Status, Update};
+use api::{Client, Code, NewRun, PushLogin, Run, RunnerClient, Status, Update};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::Store;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::ChatGpt;
 use runner_core::event::{Event, Live, Outcome, ToolStatus};
+use runner_core::mode::Mode;
 use runner_core::tools::Tools;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -345,6 +346,20 @@ async fn a_save_whose_reply_was_lost_is_saved_once() {
         outcome: Outcome::Done,
     };
     assert_eq!(events, [user("go"), answer, another, done]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_the_server_the_mode_is_an_error_not_a_guess() {
+    let server = TestServer::start().await;
+    server.client().create_run(&new_run("go")).await.unwrap();
+    let (runner, _) = server.launches().next().await;
+    let store = server.runner_client(&runner);
+    let store = store.with_patience(Duration::from_millis(300));
+    assert_eq!(Store::mode(&store).await.unwrap(), Mode::Auto);
+    server.faults().away(Duration::from_secs(5));
+    let error = Store::mode(&store).await.unwrap_err();
+    let code = error.downcast::<api::Error>().unwrap().code;
+    assert_eq!(code, Code::Unavailable);
 }
 
 #[tokio::test(flavor = "multi_thread")]

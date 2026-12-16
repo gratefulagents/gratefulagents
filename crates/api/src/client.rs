@@ -6,6 +6,7 @@ use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
 use rig_core::providers::auth::AuthContext;
 use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::mode::Mode;
 use runner_core::{Store, Tokens};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,8 +15,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Change, Code, Empty, Error, HEARTBEAT, LiveItem, LiveText, Loaded,
-    LoginStatus, Message, NewRun, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update,
-    routes,
+    LoginStatus, Message, NewRun, PushLogin, Result, Run, RunMode, STOP_POLL, Save, Saved, Stop,
+    Update, routes,
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -123,6 +124,15 @@ impl Client {
         let sent = self
             .http
             .send(Method::POST, url, None::<&Empty>, Repeat::Safe);
+        sent.await.map(|Empty {}| ())
+    }
+
+    /// Change how much the run's agent may do without the user, from its
+    /// next action.
+    pub async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
+        let url = self.http.url(routes::MODE, Some(run));
+        let body = RunMode { mode };
+        let sent = self.http.send(Method::PUT, url, Some(&body), Repeat::Safe);
         sent.await.map(|Empty {}| ())
     }
 
@@ -234,6 +244,12 @@ impl RunnerClient {
         self.http.get(routes::RUNNER_TOKEN, Some(&self.run)).await
     }
 
+    /// The run's mode now. An error, never a guess, if the server cannot say.
+    pub async fn mode(&self) -> Result<Mode> {
+        let now: RunMode = self.http.get(routes::RUNNER_MODE, Some(&self.run)).await?;
+        Ok(now.mode)
+    }
+
     /// Make `change` after the last event this runner knows of. If it is not
     /// sure what that is, because a save failed, it finds out first.
     async fn change(&self, change: Change) -> Result<Saved> {
@@ -261,6 +277,10 @@ impl Store for RunnerClient {
         let events = events.to_vec();
         self.change(Change::Append { events }).await?;
         Ok(())
+    }
+
+    async fn mode(&self) -> anyhow::Result<Mode> {
+        Ok(RunnerClient::mode(self).await?)
     }
 
     async fn finish(&self, outcome: Outcome) -> anyhow::Result<Vec<Event>> {

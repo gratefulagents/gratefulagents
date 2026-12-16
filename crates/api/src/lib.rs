@@ -21,6 +21,11 @@
 //!   nothing; otherwise [`Code::Conflict`].
 //! - `finish` with `done`, and `wait`, end or idle nothing if the user wrote in
 //!   the meantime: those inputs are saved and returned instead.
+//! - **Answers** from the app are always the user's. A runner saves its
+//!   reviewer's answers, and can never save the user's.
+//! - **Mode** limits what the agent may do, and the user can change it at any
+//!   time. The runner asks for it before every action and model call, and
+//!   without an answer it stops rather than guess.
 //! - **Watching** a run sends the events after `after`, then what is waiting
 //!   (always, even if nothing), then the reply so far as one piece of live
 //!   text, then each change. Live text only ever follows the last event sent.
@@ -44,7 +49,8 @@ pub mod testing;
 
 use std::time::Duration;
 
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::mode::Mode;
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient};
@@ -68,18 +74,11 @@ pub struct Run {
     pub repo: String,
     pub branch: String,
     pub model: String,
+    /// What the agent may do without the user. It can change at any time.
     pub mode: Mode,
     pub status: Status,
     /// Milliseconds since 1970.
     pub updated_at: i64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    Ask,
-    Plan,
-    Auto,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,11 +193,19 @@ impl Message {
     }
 }
 
-/// What the user says to the question a run stopped at.
+/// What the user says to the question a run stopped at. It is always saved
+/// as the user's: only a runner's reviewer answers for them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AnswerTo {
     pub call_id: String,
     pub answer: Answer,
+}
+
+/// A run's mode, to set or as it is now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunMode {
+    pub mode: Mode,
 }
 
 /// What watching a run reports, in order, as `service::Update` does locally.
@@ -304,14 +311,23 @@ pub enum Change {
 }
 
 impl Change {
-    /// Whether a runner may make this change. What it saves never looks like
-    /// the user's inputs, which lets [`Change::repeated`] tell them apart.
+    /// Whether a runner may make this change. It never saves what the user
+    /// said, so it cannot speak for them, and that lets [`Change::repeated`]
+    /// tell its events from the user's inputs.
     pub fn check(&self) -> Result<()> {
         let fits = match self {
             Self::TakeInputs | Self::Finish { .. } | Self::Wait { question: None } => true,
-            Self::Append { events } => events
-                .iter()
-                .all(|event| matches!(event, Event::Assistant { .. } | Event::ToolResult { .. })),
+            Self::Append { events } => events.iter().all(|event| {
+                matches!(
+                    event,
+                    Event::Assistant { .. }
+                        | Event::ToolResult { .. }
+                        | Event::Answered {
+                            by: Answerer::Reviewer,
+                            ..
+                        }
+                )
+            }),
             Self::Wait {
                 question: Some(question),
             } => matches!(question, Event::Asked { .. }),
@@ -329,12 +345,7 @@ impl Change {
     /// saves, the inputs its reply returned. None if they are not: the save
     /// conflicts with the run.
     pub fn repeated(&self, saved: &[Event]) -> Option<Vec<Event>> {
-        let inputs = |events: &[Event]| {
-            events
-                .iter()
-                .all(|event| matches!(event, Event::User { .. } | Event::Answered { .. }))
-                .then(|| events.to_vec())
-        };
+        let inputs = |events: &[Event]| events.iter().all(is_input).then(|| events.to_vec());
         match self {
             Self::TakeInputs => inputs(saved),
             Self::Append { events } => (saved == events.as_slice()).then(Vec::new),
@@ -348,6 +359,18 @@ impl Change {
             },
         }
     }
+}
+
+/// Whether `event` is one the user sends, which waits as an input.
+pub fn is_input(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::User { .. }
+            | Event::Answered {
+                by: Answerer::User,
+                ..
+            }
+    )
 }
 
 /// The reply to a [`Save`].
@@ -408,6 +431,30 @@ mod tests {
         }
     }
 
+    fn answered(by: Answerer) -> Event {
+        Event::Answered {
+            call_id: "c1".into(),
+            answer: Answer::Once,
+            by,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn a_runner_saves_only_its_own_events() {
+        let append = |event| Change::Append {
+            events: vec![event],
+        };
+        assert!(append(answered(Answerer::Reviewer)).check().is_ok());
+        for theirs in [answered(Answerer::User), user("hi"), asked()] {
+            assert_eq!(append(theirs).check().unwrap_err().code, Code::BadRequest);
+        }
+        let question = Change::Wait {
+            question: Some(user("hi")),
+        };
+        assert!(question.check().is_err());
+    }
+
     #[test]
     fn a_repeat_is_told_by_the_events_it_saved() {
         let finished = |outcome| Event::Finished { outcome };
@@ -442,6 +489,11 @@ mod tests {
         let after_append = [result(), finished(Outcome::Stopped)];
         assert_eq!(stopped.repeated(&after_append), None);
         assert_eq!(stopped.repeated(&[user("a")]), None);
+        // Nor is the reviewer's answer, which the runner saves.
+        let reviewed = [answered(Answerer::Reviewer)];
+        assert_eq!(Change::TakeInputs.repeated(&reviewed), None);
+        let mine = [answered(Answerer::User)];
+        assert_eq!(Change::TakeInputs.repeated(&mine), Some(mine.to_vec()));
     }
 
     #[test]
@@ -501,5 +553,7 @@ mod tests {
             assert_eq!(bad.checked().unwrap_err().code, Code::BadRequest);
         }
         assert_eq!(serde_json::to_string(&Mode::Plan).unwrap(), r#""plan""#);
+        let reviewer = r#"{"call_id":"c1","answer":"once","by":"reviewer"}"#;
+        assert!(serde_json::from_str::<AnswerTo>(reviewer).is_err());
     }
 }

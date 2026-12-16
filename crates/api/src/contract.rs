@@ -12,15 +12,16 @@
 
 use std::time::Duration;
 
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::mode::Mode;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, timeout};
 
 use crate::testing::{Launches, TestServer};
 use crate::{
-    Change, Client, Code, Error, LiveItem, LiveText, LoginStatus, Mode, NewRun, PushLogin, Result,
-    Run, Runner, RunnerClient, Save, Saved, Status, Update, routes,
+    Change, Client, Code, Error, LiveItem, LiveText, LoginStatus, NewRun, PushLogin, Result, Run,
+    Runner, RunnerClient, Save, Saved, Status, Update, routes,
 };
 
 /// A server under test.
@@ -65,6 +66,7 @@ macro_rules! contract_tests {
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             a_run_is_made_once_and_listed,
+            the_mode_can_change_at_any_time,
         );
     };
     (@each $subject:path; $($test:ident),* $(,)?) => {
@@ -156,17 +158,15 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
     };
     assert_eq!(code(old.post_live(&live).await), Code::Replaced);
     assert_eq!(code(old.token().await), Code::Replaced);
+    assert_eq!(code(old.mode().await), Code::Replaced);
     let told = timeout(Duration::from_secs(2), old.stopped()).await;
     assert!(matches!(told, Ok(Ok(()))), "the old runner is told to stop");
 
     let new = runner(subject, &second);
     assert_eq!(new.load().await.unwrap().events.len(), 2);
-    let answered = Event::Answered {
-        call_id: "c1".into(),
-        answer: Answer::Once,
-    };
     let taken = save(&new, 2, Change::TakeInputs).await.unwrap();
-    assert_eq!(taken.inputs, [answered]);
+    assert_eq!(taken.inputs, [answered("c1", Answer::Once, Answerer::User)]);
+    assert_eq!(new.mode().await.unwrap(), Mode::Auto);
     assert_eq!(new.token().await.unwrap().access_token, "access");
     assert_eq!(
         code(save(&old, 3, Change::TakeInputs).await),
@@ -209,20 +209,29 @@ pub async fn a_save_sent_again_saves_nothing_twice(subject: &impl Subject) {
     let (run, first) = start(subject, "two").await;
     let two = runner(subject, &first);
     twice(&two, 0, Change::TakeInputs).await;
+    // The reviewer's answer is the runner's to save, and the user's is not.
+    let reviewed = answered("c0", Answer::No, Answerer::Reviewer);
+    let saved_review = twice(&two, 1, append([reviewed.clone()])).await;
+    assert_eq!(saved_review, saved(2, []));
+    let forged = answered("c0", Answer::Once, Answerer::User);
+    for forged in [forged, user("from the runner")] {
+        assert_eq!(
+            code(save(&two, 2, append([forged])).await),
+            Code::BadRequest
+        );
+    }
     app.send_message(&run.id, "late").await.unwrap();
     let stopped = Change::Finish {
         outcome: Outcome::Stopped,
     };
-    assert_eq!(twice(&two, 1, stopped).await, saved(3, []));
+    assert_eq!(twice(&two, 2, stopped).await, saved(4, []));
     assert_eq!(status(subject, &run).await, Status::Stopped);
     let ended = Event::Finished {
         outcome: Outcome::Stopped,
     };
-    assert_eq!(
-        events(subject, &run.id).await,
-        [user("two"), user("late"), ended]
-    );
-    let after_end = save(&two, 1, append([reply("x")])).await;
+    let all = [user("two"), reviewed, user("late"), ended];
+    assert_eq!(events(subject, &run.id).await, all);
+    let after_end = save(&two, 2, append([reply("x")])).await;
     assert_eq!(code(after_end), Code::Conflict);
 }
 
@@ -273,8 +282,15 @@ pub async fn a_message_while_the_run_asks_is_read(subject: &impl Subject) {
     assert_eq!(save(&one, 3, ask("c2")).await.unwrap(), saved(4, []));
     assert_eq!(status(subject, &run).await, Status::Asking);
 
-    // An answer to some other question does nothing.
+    // An answer to some other question does nothing, and nobody may answer
+    // as the reviewer.
     app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+    let path = routes::ANSWER.replace("{run}", &run.id);
+    let as_reviewer = json!({"call_id": "c2", "answer": "once", "by": "reviewer"});
+    let token = subject.install_token();
+    let post = reqwest::Method::POST;
+    let (refused, body) = raw(subject, post, &path, Some(&token), Some(as_reviewer)).await;
+    assert_eq!(refused, 400, "{body}");
     assert_eq!(status(subject, &run).await, Status::Asking);
     no_launch(subject).await;
 
@@ -289,10 +305,7 @@ pub async fn a_message_while_the_run_asks_is_read(subject: &impl Subject) {
     app.answer(&run.id, "c3", Answer::Always).await.unwrap();
     let (third, _) = subject.launches().next().await;
     let taken = save(&runner(subject, &third), 6, Change::TakeInputs).await;
-    let answered = Event::Answered {
-        call_id: "c3".into(),
-        answer: Answer::Always,
-    };
+    let answered = answered("c3", Answer::Always, Answerer::User);
     assert_eq!(taken.unwrap().inputs, [answered]);
     // Answering again starts nothing.
     app.answer(&run.id, "c3", Answer::Once).await.unwrap();
@@ -487,6 +500,53 @@ pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
     assert_eq!(app.runs().await.unwrap().len(), 2);
 }
 
+pub async fn the_mode_can_change_at_any_time(subject: &impl Subject) {
+    let app = app(subject);
+    let new = NewRun {
+        mode: Mode::Plan,
+        ..new_run("Plan it")
+    };
+    let run = app.create_run(&new).await.unwrap();
+    assert_eq!(run.mode, Mode::Plan);
+    let (first, launched) = subject.launches().next().await;
+    assert_eq!(launched.mode, Mode::Plan);
+    let one = runner(subject, &first);
+    assert_eq!(one.mode().await.unwrap(), Mode::Plan);
+    let mut list = app.watch_runs().await.unwrap();
+    next(&mut list).await;
+
+    // The runner knows at once, and so does the list.
+    app.set_mode(&run.id, Mode::Auto).await.unwrap();
+    assert_eq!(one.mode().await.unwrap(), Mode::Auto);
+    assert_eq!(app.run(&run.id).await.unwrap().mode, Mode::Auto);
+    while next(&mut list).await[0].mode != Mode::Auto {}
+    no_launch(subject).await;
+
+    // Only the three modes, set only by the app.
+    let path = routes::MODE.replace("{run}", &run.id);
+    for (token, mode, refused) in [
+        (subject.install_token(), "yolo", 400),
+        (subject.runner_token(&first), "ask", 403),
+    ] {
+        let body = json!({ "mode": mode });
+        let put = raw(
+            subject,
+            reqwest::Method::PUT,
+            &path,
+            Some(&token),
+            Some(body),
+        );
+        let (status, body) = put.await;
+        assert_eq!(status, refused, "{body}");
+    }
+    assert_eq!(one.mode().await.unwrap(), Mode::Auto);
+    let missing = uuid::Uuid::now_v7().to_string();
+    assert_eq!(
+        code(app.set_mode(&missing, Mode::Ask).await),
+        Code::NotFound
+    );
+}
+
 fn app(subject: &impl Subject) -> Client {
     let client = Client::new(&subject.url(), &subject.install_token()).unwrap();
     client.with_patience(PATIENCE)
@@ -577,6 +637,16 @@ fn asked(call_id: &str) -> Event {
         tool: "shell".into(),
         scope: "git push".into(),
         reason: "May I push?".into(),
+    }
+}
+
+fn answered(call_id: &str, answer: Answer, by: Answerer) -> Event {
+    let reason = (by == Answerer::Reviewer).then(|| "Not what was asked for.".into());
+    Event::Answered {
+        call_id: call_id.into(),
+        answer,
+        by,
+        reason,
     }
 }
 
