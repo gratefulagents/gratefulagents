@@ -1,0 +1,124 @@
+{{- if not (or .Values.postgres.enabled .Values.database.existingSecret) }}
+{{- fail "Set postgres.enabled, or database.existingSecret to a Secret with the database's URL." }}
+{{- end }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-server
+  labels:
+    {{- include "grateful.labels" . | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-server
+  labels:
+    {{- include "grateful.labels" . | nindent 4 }}
+    {{- include "grateful.serverSelector" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.server.replicas }}
+  selector:
+    matchLabels:
+      {{- include "grateful.serverSelector" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "grateful.labels" . | nindent 8 }}
+        {{- include "grateful.serverSelector" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-server
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: {{ include "grateful.image" (dict "image" .Values.server.image "chart" .Chart) }}
+          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: GRATEFUL_LISTEN
+              value: "0.0.0.0:8080"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  {{- if .Values.database.existingSecret }}
+                  name: {{ .Values.database.existingSecret }}
+                  key: {{ .Values.database.existingSecretKey }}
+                  {{- else }}
+                  name: {{ include "grateful.secret" . }}
+                  key: database-url
+                  {{- end }}
+            - name: GRATEFUL_INSTALL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "grateful.secret" . }}
+                  key: install-token
+            - name: GRATEFUL_TOKEN_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "grateful.secret" . }}
+                  key: token-key
+            - name: GRATEFUL_NAMESPACE
+              value: {{ include "grateful.runnerNamespace" . }}
+            - name: GRATEFUL_RUNNER_ACCOUNT
+              value: grateful-runner
+            - name: GRATEFUL_RUNNER_IMAGE
+              value: {{ include "grateful.image" (dict "image" .Values.runner.image "chart" .Chart) }}
+            - name: GRATEFUL_SERVER_URL
+              value: {{ include "grateful.serverUrl" . }}
+            - name: GRATEFUL_RUNNER_CPU
+              value: {{ .Values.runner.cpu | quote }}
+            - name: GRATEFUL_RUNNER_CPU_REQUEST
+              value: {{ .Values.runner.cpuRequest | quote }}
+            - name: GRATEFUL_RUNNER_MEMORY
+              value: {{ .Values.runner.memory | quote }}
+            - name: GRATEFUL_RUNNER_DISK
+              value: {{ .Values.runner.disk | quote }}
+            {{- with .Values.runner.runtimeClass }}
+            - name: GRATEFUL_RUNTIME_CLASS
+              value: {{ . | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 20
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.server.resources | nindent 12 }}
+          securityContext:
+            {{- include "grateful.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-server
+  labels:
+    {{- include "grateful.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.server.service.type }}
+  selector:
+    {{- include "grateful.serverSelector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      {{- if and (eq .Values.server.service.type "NodePort") .Values.server.service.nodePort }}
+      nodePort: {{ .Values.server.service.nodePort }}
+      {{- end }}

@@ -1,0 +1,82 @@
+# The server, which is also the operator that starts runners.
+server:
+  image:
+    repository: grateful-server
+    # The chart's appVersion if empty.
+    tag: ""
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 512Mi}
+  service:
+    type: ClusterIP
+    # With type NodePort, the port on every node. Empty lets Kubernetes choose.
+    nodePort: ""
+
+# The runners: one pod for each start of a run's agent.
+runner:
+  image:
+    repository: grateful-runner
+    tag: ""
+  # Where runners run. "<release namespace>-runners" if empty. It is made
+  # by the chart, and enforces the "restricted" Pod Security level.
+  namespace: ""
+  # What one runner may use. It is set aside all but CPU, of which only
+  # cpuRequest is: agents mostly wait for the model.
+  cpu: "2"
+  cpuRequest: 500m
+  memory: 4Gi
+  # For the repository, temporary files and logs.
+  disk: 10Gi
+  # A RuntimeClass to run them in, such as gVisor's "gvisor", if the
+  # cluster has one.
+  runtimeClass: ""
+  # All runners together.
+  quota:
+    pods: "20"
+    requests.cpu: "10"
+    limits.cpu: "40"
+    requests.memory: 80Gi
+    limits.memory: 80Gi
+    requests.ephemeral-storage: 200Gi
+    limits.ephemeral-storage: 200Gi
+  # Runners reach DNS, the server and the internet, but none of these.
+  # They cover private networks, so the cluster's pods, services and nodes,
+  # and the link-local range with cloud metadata servers. Add the API
+  # server's address if it is public. A node-local DNS cache on a
+  # link-local address needs an exception of its own.
+  blockedCIDRs:
+    - 0.0.0.0/8
+    - 10.0.0.0/8
+    - 100.64.0.0/10
+    - 127.0.0.0/8
+    - 169.254.0.0/16
+    - 172.16.0.0/12
+    - 192.0.0.0/24
+    - 192.168.0.0/16
+    - 198.18.0.0/15
+    - 224.0.0.0/4
+    - 240.0.0.0/4
+
+# A Postgres for trying it out: one pod, with its data on a volume that is
+# deleted with the chart.
+postgres:
+  enabled: true
+  image: docker.io/library/postgres:18.7-alpine
+  storage: 1Gi
+  # The cluster's default if empty.
+  storageClass: ""
+
+# An existing database instead, with postgres.enabled false: a Secret in the
+# release namespace with the database's URL.
+database:
+  existingSecret: ""
+  existingSecretKey: DATABASE_URL
+
+# Uninstalling deletes every runner's pod first, and waits until the server
+# has recorded that each ended. Any kubectl image will do; by default the
+# one matching the cluster.
+kubectlImage: ""
+
+clusterDomain: cluster.local

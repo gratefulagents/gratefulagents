@@ -1,0 +1,54 @@
+{{- /*
+Before the chart goes: delete every runner's pod, and wait while the
+server records that each ended and lets it go. Otherwise their namespace
+could not be deleted once the server was gone. If the server is not
+running, this fails: start it, or remove the finalizers by hand.
+*/ -}}
+{{- $version := regexFind "^v[0-9]+\\.[0-9]+\\.[0-9]+" .Capabilities.KubeVersion.Version }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ .Release.Name }}-stop-runners
+  labels:
+    {{- include "grateful.labels" . | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-delete
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        {{- include "grateful.labels" . | nindent 8 }}
+    spec:
+      serviceAccountName: {{ .Release.Name }}-server
+      restartPolicy: Never
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kubectl
+          image: {{ .Values.kubectlImage | default (printf "registry.k8s.io/kubectl:%s" $version) }}
+          args:
+            - delete
+            - pods
+            - --namespace={{ include "grateful.runnerNamespace" . }}
+            - --selector=app.kubernetes.io/name=grateful-runner
+            - --ignore-not-found
+            - --timeout=2m
+          env:
+            - name: HOME
+              value: /tmp
+          securityContext:
+            {{- include "grateful.containerSecurity" . | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}

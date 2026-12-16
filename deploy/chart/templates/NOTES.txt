@@ -1,0 +1,4 @@
+The server is {{ .Release.Name }}-server in {{ .Release.Namespace }}, on port 8080. Runners run in {{ include "grateful.runnerNamespace" . }}.
+
+The install token the app needs:
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "grateful.secret" . }} -o jsonpath='{.data.install-token}' | base64 -d
