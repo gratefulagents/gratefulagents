@@ -114,22 +114,12 @@ pub fn warning(text: impl Into<SharedString>, cx: &App) -> Div {
 
 /// Exactly what would be allowed or saved. What does not fit can be scrolled
 /// to, and it says how much there is.
-pub fn exactly(call: &Call, text: SharedString, cx: &App) -> Div {
-    // Fewer fit in a narrow window, so this is said sooner than needed.
-    let unseen = theme::unseen(theme::rows(&text), 10, cx);
-    v_flex()
-        .w_full()
-        .gap_1()
-        .child(
-            theme::block(
-                SharedString::from(format!("scope-{}", call.id)),
-                text,
-                px(340.),
-                cx,
-            )
-            .bg(cx.theme().background),
-        )
-        .children(unseen)
+pub fn exactly(call: &Call, text: SharedString) -> theme::Whole {
+    theme::Whole {
+        id: format!("scope-{}", call.id).into(),
+        text,
+        height: px(340.),
+    }
 }
 
 /// A button that gives `answer`, with what is typed in `fields` if it is yes.
@@ -188,10 +178,10 @@ pub fn question(
             };
             this.child(theme::note(cx).child(place))
         })
-        .child(exactly(call, question.scope.clone(), cx))
+        .child(exactly(call, question.scope.clone()))
         // The question names the files; this is what would change in them.
         .when(is_patch, |this| {
-            let written = || Some(exactly(call, tool.detail()?, cx).into_any_element());
+            let written = || Some(exactly(call, tool.detail()?).into_any_element());
             this.children(tool.changes(cx).or_else(written))
         })
         .children(agent.map(|agent| {

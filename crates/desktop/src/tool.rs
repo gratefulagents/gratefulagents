@@ -180,7 +180,14 @@ impl Tool {
         }
     }
 
-    pub fn render(&self, open: bool, whole: bool, cx: &Context<Transcript>) -> AnyElement {
+    /// `started` is whether it is this call's turn: they run one by one.
+    pub fn render(
+        &self,
+        started: bool,
+        open: bool,
+        whole: bool,
+        cx: &Context<Transcript>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let Line {
             kind,
@@ -197,6 +204,10 @@ impl Tool {
         let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
         let danger = || mark(Icon::new(IconName::CircleX), theme.danger);
         let (icon, verb, note) = match status {
+            None if !started => {
+                let icon = mark(Icon::new(Extra::Clock), muted);
+                (icon, format!("Up next: {base}").into(), None)
+            }
             None => {
                 let spinner = Spinner::new().xsmall().into_any_element();
                 (spinner, (*doing).into(), None)
@@ -308,46 +319,22 @@ impl Tool {
                 What::Moved(to) => Some(format!("Moved to {to}").into()),
                 What::Changed => None,
             };
-            let unseen = diff.as_ref();
-            let unseen = unseen.and_then(|_| theme::unseen(file.rows, 19, cx));
-            let file = v_flex()
+            let header = h_flex()
                 .w_full()
-                .rounded(theme.radius)
-                .border_1()
-                .border_color(theme.border)
-                .overflow_hidden()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_h(px(28.))
-                        .px(px(10.))
-                        .py_1()
-                        .gap_2()
-                        .bg(theme.sidebar)
-                        .child(theme::mono(cx).min_w_0().child(file.path.clone()))
-                        .children(what.map(|what| theme::note(cx).min_w_0().child(what)))
-                        .child(div().flex_1())
-                        .child(counts(file.added, file.removed, cx)),
-                )
-                .children(diff.as_ref().map(|diff| {
-                    // As tall as its lines, until that gets in the way.
-                    let height = px(file.rows as f32 * 19.2 + file.places as f32 * 4. + 2.);
-                    div()
-                        .w_full()
-                        .h(height.min(px(380.)))
-                        .border_t_1()
-                        .border_color(theme.border)
-                        .child(
-                            Diff::new(diff)
-                                .border_0()
-                                .rounded_none()
-                                .line_number(false)
-                                .header_visible(false)
-                                .hunk_separator(DiffHunkSeparator::Simple)
-                                .soft_wrap(true),
-                        )
-                }));
-            v_flex().w_full().gap_1().child(file).children(unseen)
+                .min_h(px(28.))
+                .px(px(10.))
+                .py_1()
+                .gap_2()
+                .bg(theme.sidebar)
+                .child(theme::mono(cx).min_w_0().child(file.path.clone()))
+                .children(what.map(|what| theme::note(cx).min_w_0().child(what)))
+                .child(div().flex_1())
+                .child(counts(file.added, file.removed, cx));
+            FileBox {
+                header,
+                diff: diff.clone(),
+                places: file.places,
+            }
         });
         Some(v_flex().w_full().gap_2().children(diffs).into_any_element())
     }
@@ -356,6 +343,117 @@ impl Tool {
     pub fn detail(&self) -> Option<SharedString> {
         self.line.detail.clone()
     }
+}
+
+/// What a patch does to one file: a header, and its lines in a box as high as
+/// they need, until that gets in the way.
+#[derive(IntoElement)]
+struct FileBox {
+    header: Div,
+    diff: Option<Entity<DiffState>>,
+    places: usize,
+}
+
+impl RenderOnce for FileBox {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        const HIGHEST: Pixels = px(380.);
+        let mut unseen = None;
+        let lines = self.diff.map(|diff| {
+            // The width its rows were counted at, and how many there are.
+            let counted = window.use_keyed_state(("rows", diff.entity_id()), cx, |_, cx| {
+                let lines = diff.read(cx).files().iter();
+                (px(0.), lines.map(|file| file.source_lines().count()).sum())
+            });
+            let rows: usize = counted.read(cx).1;
+            let height = diff_text(window, cx).1 * rows as f32 + px(self.places as f32 * 4. + 2.);
+            unseen = (height > HIGHEST).then(|| theme::more(rows, cx));
+            let of = diff.clone();
+            let count = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
+                let width = bounds.size.width;
+                if counted.read(cx).0 != width {
+                    let rows = diff_rows(&of, width, window, cx);
+                    theme::set(&counted, (width, rows), cx);
+                }
+            };
+            div()
+                .relative()
+                .w_full()
+                .h(height.min(HIGHEST))
+                .border_t_1()
+                .border_color(cx.theme().border)
+                .child(canvas(count, |_, (), _, _| {}).absolute().inset_0())
+                .child(
+                    Diff::new(&diff)
+                        .border_0()
+                        .rounded_none()
+                        .line_number(false)
+                        .header_visible(false)
+                        .hunk_separator(DiffHunkSeparator::Simple)
+                        .soft_wrap(true),
+                )
+        });
+        let theme = cx.theme();
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                v_flex()
+                    .w_full()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .overflow_hidden()
+                    .child(self.header)
+                    .children(lines),
+            )
+            .children(unseen)
+    }
+}
+
+/// The size of the text in a diff, and how high its rows are, as the diff
+/// works them out.
+fn diff_text(window: &Window, cx: &App) -> (Pixels, Pixels) {
+    let size = window.rem_size() * (f32::from(cx.theme().mono_font_size) / 16.);
+    (size, size * 1.6)
+}
+
+/// How many rows the lines of `diff` take when it is `width` wide. The diff
+/// wraps them itself, and does not tell.
+fn diff_rows(diff: &Entity<DiffState>, width: Pixels, window: &Window, cx: &App) -> usize {
+    // The padding on both sides, and the column of signs.
+    let width = width - window.rem_size() * 2.;
+    let (size, _) = diff_text(window, cx);
+    let rows = |line: &SharedString| {
+        let text = SharedString::from(untabbed(line));
+        let run = TextRun {
+            len: text.len(),
+            font: font(cx.theme().mono_font_family.clone()),
+            ..TextRun::default()
+        };
+        let shaped = window
+            .text_system()
+            .shape_text(text, size, &[run], Some(width), None);
+        let rows = |line: &WrappedLine| 1 + line.wrap_boundaries().len();
+        shaped.map_or(1, |lines| lines.iter().map(rows).sum::<usize>().max(1))
+    };
+    let files = diff.read(cx).files();
+    let lines = files.iter().flat_map(|file| file.source_lines());
+    lines.map(|(_, line)| rows(line)).sum()
+}
+
+/// `line` as a diff draws it, where a tab goes on to the next fourth column.
+fn untabbed(line: &str) -> String {
+    let mut drawn = String::with_capacity(line.len());
+    let mut column = 0;
+    for letter in line.chars() {
+        let (letter, width) = match letter {
+            '\t' => (' ', 4 - column % 4),
+            letter => (letter, 1),
+        };
+        drawn.extend(std::iter::repeat_n(letter, width));
+        column += width;
+    }
+    drawn
 }
 
 fn chevron(open: bool) -> IconName {
@@ -574,7 +672,7 @@ mod tests {
 
     use runner_core::event::{Call, ToolStatus};
 
-    use super::{Tool, summary};
+    use super::{Tool, summary, untabbed};
 
     fn call(name: &str, arguments: serde_json::Value) -> Call {
         Call {
@@ -593,6 +691,12 @@ mod tests {
         let tool = Tool::new(call("mcp__notes__\u{200b}add", json!({"a": "\u{200b}"})));
         assert_eq!(tool.doing(), "Using notes · \\u{200b}add");
         assert!(tool.detail().unwrap().contains("\\u{200b}"));
+    }
+
+    #[test]
+    fn tabs_go_to_every_fourth_column() {
+        assert_eq!(untabbed("\ta\tb"), "    a   b");
+        assert_eq!(untabbed("abcd\te"), "abcd    e");
     }
 
     #[test]

@@ -76,6 +76,11 @@ pub fn mark(size: Pixels, cx: &App) -> Svg {
         .text_color(cx.theme().muted_foreground.opacity(0.55))
 }
 
+/// How high a row of text to be read letter by letter is.
+const BLOCK_ROW: Pixels = px(18.);
+/// The room over and under such text in its box.
+const BLOCK_PADDING: Pixels = px(8.);
+
 /// Quiet text: notes, hints and times.
 pub fn note(cx: &App) -> Div {
     div()
@@ -89,14 +94,35 @@ pub fn mono(cx: &App) -> Div {
     div()
         .font_family(theme.mono_font_family.clone())
         .text_size(theme.mono_font_size)
-        .line_height(px(18.))
+        .line_height(BLOCK_ROW)
 }
 
 /// A box around `text` to be read letter by letter, at most `height` high.
 /// `id` keeps its place when it is scrolled.
 pub fn block(id: impl Into<ElementId>, text: SharedString, height: Pixels, cx: &App) -> Div {
+    measured(id, text, height, |_, _| {}, cx)
+}
+
+/// Such a box, which tells `tell` how high its text is, all of it, each time
+/// it is laid out.
+fn measured(
+    id: impl Into<ElementId>,
+    text: SharedString,
+    height: Pixels,
+    tell: impl Fn(Pixels, &mut App) + 'static,
+    cx: &App,
+) -> Div {
     let theme = cx.theme();
-    let text = mono(cx).w_full().px(px(10.)).py(px(8.)).child(text);
+    let text = mono(cx)
+        .w_full()
+        .px(px(10.))
+        .py(BLOCK_PADDING)
+        .on_children_prepainted(move |children, _, cx| {
+            if let Some(text) = children.first() {
+                tell(text.size.height, cx);
+            }
+        })
+        .child(unbroken(&text));
     div()
         .w_full()
         .overflow_hidden()
@@ -107,17 +133,66 @@ pub fn block(id: impl Into<ElementId>, text: SharedString, height: Pixels, cx: &
         .child(text.max_h(height).overflow_y_scrollbar().id(id))
 }
 
-/// How many rows `text` takes in such a box, about.
-pub fn rows(text: &str) -> usize {
-    let long = |line: &str| 1 + line.chars().count() / 88;
-    text.lines().map(long).sum::<usize>().max(1)
+/// `text` as it is drawn letter by letter: it wraps at its spaces only, or
+/// where a word is longer than the box. GPUI also wraps after a hyphen or a
+/// slash, and then `rm -rf /` at the end of a row could go on in the next.
+/// What the agent wrote has none of the joiners this adds, as
+/// [`visible`](runner_core::tools::visible) spells them out.
+fn unbroken(text: &str) -> SharedString {
+    const JOINER: char = '\u{2060}';
+    let mut joined = String::with_capacity(text.len() + text.len() / 4);
+    let mut rest = text.chars().peekable();
+    while let Some(letter) = rest.next() {
+        joined.push(letter);
+        let goes_on = |next: &char| *next != letter && !next.is_whitespace();
+        if letter.is_ascii_punctuation() && rest.peek().is_some_and(goes_on) {
+            joined.push(JOINER);
+        }
+    }
+    joined.into()
 }
 
-/// Said under a box that is at most `most` rows high and may not show all of
-/// its `rows`.
-pub fn unseen(rows: usize, most: usize, cx: &App) -> Option<Div> {
-    let text = format!("About {rows} rows. Scroll in the box to read all of them.");
-    (rows > most).then(|| note(cx).child(text))
+/// A box like [`block`], which says so when there is more to read in it than
+/// it shows.
+#[derive(IntoElement)]
+pub struct Whole {
+    pub id: SharedString,
+    pub text: SharedString,
+    pub height: Pixels,
+}
+
+impl RenderOnce for Whole {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self { id, text, height } = self;
+        // How many rows there are, if they do not all fit.
+        let unseen = window.use_keyed_state(format!("unseen-{id}"), cx, |_, _| None);
+        let rows = *unseen.read(cx);
+        let tell = move |text: Pixels, cx: &mut App| {
+            let fits = text + BLOCK_PADDING * 2. <= height + px(0.5);
+            let rows = (!fits).then(|| (text / BLOCK_ROW).round() as usize);
+            set(&unseen, rows, cx);
+        };
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(measured(id, text, height, tell, cx).bg(cx.theme().background))
+            .children(rows.map(|rows| more(rows, cx)))
+    }
+}
+
+/// Said under a box that shows only some of its `rows`.
+pub fn more(rows: usize, cx: &App) -> Div {
+    note(cx).child(format!("Scroll in the box to read all {rows} rows."))
+}
+
+/// Keep `value`, and draw again only if it is new.
+pub fn set<T: PartialEq + 'static>(state: &Entity<T>, value: T, cx: &mut App) {
+    if *state.read(cx) != value {
+        state.update(cx, |state, cx| {
+            *state = value;
+            cx.notify();
+        });
+    }
 }
 
 /// How something is, as a small dot.
@@ -262,6 +337,15 @@ pub fn problem(
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    #[test]
+    fn a_command_wraps_only_at_its_spaces() {
+        let drawn = super::unbroken("ls --all a-b && rm -rf / home/x|y\n- é");
+        let shown = drawn.replace('\u{2060}', "·");
+        assert_eq!(shown, "ls --·all a-·b && rm -·rf / home/·x|·y\n- é");
+        // Nothing an agent writes passes for one of these.
+        assert!(!runner_core::tools::visible(&drawn).contains('\u{2060}'));
+    }
 
     #[test]
     fn a_quote_stays_in_its_line() {

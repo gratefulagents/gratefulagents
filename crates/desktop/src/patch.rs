@@ -6,16 +6,13 @@
 use gpui_kit::SharedString;
 use gpui_kit::component::diff::DiffFile;
 
-use crate::theme;
-
 /// What a patch does to one file.
 pub struct FilePatch {
     pub path: SharedString,
     pub what: What,
     pub added: usize,
     pub removed: usize,
-    /// How many rows its lines take, and in how many places they are.
-    pub rows: usize,
+    /// In how many places its lines are.
     pub places: usize,
     /// Its lines, unless there are none to show.
     pub diff: Option<DiffFile>,
@@ -114,7 +111,7 @@ impl FilePatch {
             What::Added => "--- /dev/null\n+++ b/file\n".to_owned(),
             _ => "--- a/file\n+++ b/file\n".to_owned(),
         };
-        let (mut old, mut new, mut shown, mut rows, mut shown_places) = (1, 1, 0, 0, 0);
+        let (mut old, mut new, mut shown, mut shown_places) = (1, 1, 0, 0);
         for place in places {
             // The line it comes after is part of what the patch says.
             let after = (!place.after.is_empty()).then(|| format!("@@ {}", place.after));
@@ -138,7 +135,6 @@ impl FilePatch {
                 text.push(*sign);
                 text.push_str(line);
                 text.push('\n');
-                rows += theme::rows(line);
             }
             // Apart from the next one, so they are not joined.
             old += olds + 10;
@@ -161,7 +157,6 @@ impl FilePatch {
             what,
             added,
             removed,
-            rows,
             places: shown_places,
             diff,
         })
@@ -196,7 +191,7 @@ mod tests {
         };
         assert_eq!(shown(changed), ["@@ fn one", "a", "b", "c", "", "d", "e"]);
         assert_eq!((changed.added, changed.removed), (2, 1));
-        assert_eq!((changed.rows, changed.places), (7, 2));
+        assert_eq!(changed.places, 2);
         assert_eq!((&*added.path, &added.what), ("new file.md", &What::Added));
         assert_eq!(shown(added), ["one", ""]);
         assert_eq!(deleted.what, What::Deleted);

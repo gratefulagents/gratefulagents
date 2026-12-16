@@ -120,7 +120,7 @@ pub fn question(call: &Call, question: &Question, cx: &Context<Transcript>) -> A
             }
             None => this
                 .child(theme::note(cx).child("Saved exactly as shown:"))
-                .child(question::exactly(call, question.scope.clone(), cx)),
+                .child(question::exactly(call, question.scope.clone())),
         })
         .children(secrets)
         .child(

@@ -288,6 +288,15 @@ impl Transcript {
         }
     }
 
+    /// Whether the call in the row `at` waits for one before it to be over.
+    fn waits(&self, at: usize) -> bool {
+        let before = self.rows[..at].iter().rev().map_while(|row| match row {
+            Row::Tool(tool) => Some(tool),
+            _ => None,
+        });
+        before.into_iter().any(|tool| tool.result.is_none())
+    }
+
     /// Open what is called `id`, or close it.
     pub fn toggle(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.open.remove(id) {
@@ -411,7 +420,7 @@ impl Transcript {
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
-                    tool.render(open, all, cx)
+                    tool.render(!self.waits(at), open, all, cx)
                 }
             },
             Row::Compacted => {
