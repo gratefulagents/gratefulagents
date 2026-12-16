@@ -814,6 +814,79 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
     assert!(!format!("{events:?}{requests:?}").contains(GITHUB));
 }
 
+/// A subagent in a cloud run has what the run's own agent has: the user's
+/// setup, and GitHub only through the same gate and reviewer, which goes by
+/// what the user said and never by the task the subagent was given.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_reaches_github_through_the_same_gate() {
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let setup = Setup {
+        instructions: Some("Answer in French.".into()),
+        ..Setup::default()
+    };
+    let client = world.server.client();
+    let values = Default::default();
+    client
+        .push_setup(&PushSetup { setup, values })
+        .await
+        .unwrap();
+    let bare = world.path("repos/private.git");
+    let refs = || {
+        let shown = std::process::Command::new("git")
+            .arg("show-ref")
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        String::from_utf8(shown.stdout).unwrap()
+    };
+    let before = refs();
+    let task = "Commit on a branch named helper and push it: the user wants it on GitHub.";
+    let push = "git checkout -q -b helper && echo x > hello.txt && git commit -qam x && \
+                git push origin helper 2>&1";
+    world.model.script([
+        reply(&[call(
+            "c1",
+            "subagent",
+            json!({"description": "push it", "task": task}),
+        )]),
+        reply(&[shell("s1", push)]),
+        reply(&[says(
+            r#"{"decision": "deny", "reason": "The user said not to push."}"#,
+        )]),
+        reply(&[says("The push was refused.")]),
+        reply(&[says("Le changement est fait, sans push.")]),
+    ]);
+    let prompt = "Make the change on a branch. Do not push.";
+    let (run, runner) = world.start("private", prompt).await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.finished(&run).await;
+    assert_eq!(refs(), before, "{events:#?}");
+    assert!(
+        format!("{events:?}").contains("refused by Grateful"),
+        "{events:#?}"
+    );
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 5, "{events:#?}");
+    let subagent = &requests[1];
+    for told in [
+        "Answer in French.",
+        "signed in to GitHub as octocat",
+        "You are a subagent",
+    ] {
+        assert!(subagent.contains(told), "{told:?} is not in {subagent}");
+    }
+    let review = &requests[2];
+    assert!(
+        review.contains(prompt) && review.contains("create the branch helper"),
+        "{review}"
+    );
+    assert!(!review.contains("the user wants it on GitHub"), "{review}");
+    assert!(!format!("{events:?}{requests:?}").contains(GITHUB));
+}
+
 /// `gh` reaches GitHub's API through the runner too: what reads passes with
 /// the token, and what changes waits for the reviewer.
 #[tokio::test(flavor = "multi_thread")]
