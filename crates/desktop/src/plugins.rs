@@ -261,7 +261,7 @@ impl PluginsPage {
     ) -> AnyElement {
         let finishing = self.finishing(connector.name, cx);
         let about = match finishing {
-            Some(_) => "Finish signing in in your browser",
+            Some(_) => "Finish in your browser",
             None => connector.about,
         };
         let action = finishing.unwrap_or_else(|| {
@@ -417,10 +417,7 @@ impl PluginsPage {
             .map(|(_, status)| status)
             .filter(|_| *trusted && !*shadowed && !server.disabled);
         let (icon, state): (AnyElement, SharedString) = match &status {
-            _ if finishing.is_some() => (
-                dot(theme.warning),
-                "Finish signing in in your browser".into(),
-            ),
+            _ if finishing.is_some() => (dot(theme.warning), "Finish in your browser".into()),
             _ if *shadowed => (
                 dot(theme.muted_foreground),
                 "Not used: yours of the same name starts instead".into(),

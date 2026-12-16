@@ -12,7 +12,7 @@ pub struct Connector {
     pub title: &'static str,
     /// The company that runs it.
     pub by: &'static str,
-    /// What the agent can do with it, in a few words.
+    /// What the agent can work with there, in a few words.
     pub about: &'static str,
     pub url: &'static str,
 }
@@ -33,42 +33,42 @@ pub const ALL: &[Connector] = &[
         name: "notion",
         title: "Notion",
         by: "Notion",
-        about: "Search, read and write pages and databases",
+        about: "Pages and databases",
         url: "https://mcp.notion.com/mcp",
     },
     Connector {
         name: "linear",
         title: "Linear",
         by: "Linear",
-        about: "Find, create and update issues and projects",
+        about: "Issues and projects",
         url: "https://mcp.linear.app/mcp",
     },
     Connector {
         name: "atlassian",
         title: "Atlassian",
         by: "Atlassian",
-        about: "Work with Jira issues and Confluence pages",
+        about: "Jira issues, Confluence pages",
         url: "https://mcp.atlassian.com/v1/mcp/authv2",
     },
     Connector {
         name: "clickup",
         title: "ClickUp",
         by: "ClickUp",
-        about: "Find, create and update tasks and docs",
+        about: "Tasks and docs",
         url: "https://mcp.clickup.com/mcp",
     },
     Connector {
         name: "cloudflare",
         title: "Cloudflare",
         by: "Cloudflare",
-        about: "Work with Workers, DNS, storage and more",
+        about: "Workers, DNS, storage and more",
         url: "https://mcp.cloudflare.com/mcp",
     },
     Connector {
         name: "sentry",
         title: "Sentry",
         by: "Sentry",
-        about: "Look into errors, traces and releases",
+        about: "Errors, traces and releases",
         url: "https://mcp.sentry.dev/mcp",
     },
 ];

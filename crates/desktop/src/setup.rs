@@ -5,6 +5,7 @@
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::connectors::{self, Connector};
 use runner_core::event::{Answer, Call};
@@ -141,25 +142,35 @@ pub fn question(
                 })
                 .child(div().flex_1().min_w_0().text_sm().child(reason)),
         )
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("Saved exactly as shown:"),
-        )
-        .child(
-            div()
-                .id(SharedString::from(format!("scope-{call_id}")))
-                .w_full()
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .p_2()
-                .rounded(theme.radius)
-                .bg(theme.muted)
-                .font_family(theme.mono_font_family.clone())
-                .text_xs()
-                .child(scope),
-        )
+        .map(|this| match connector {
+            // One of ours, so its address says all there is to save.
+            Some(connector) => this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("Address: {}", connector.url)),
+            ),
+            None => this
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Saved exactly as shown:"),
+                )
+                .child(
+                    div()
+                        .id(SharedString::from(format!("scope-{call_id}")))
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .p_2()
+                        .rounded(theme.radius)
+                        .bg(theme.muted)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .child(scope),
+                ),
+        })
         .children(secrets)
         .child(
             h_flex()
