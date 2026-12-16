@@ -103,9 +103,10 @@ impl Settings {
             cpu: or("GRATEFUL_RUNNER_CPU", "2"),
             cpu_request: or("GRATEFUL_RUNNER_CPU_REQUEST", "500m"),
             memory: or("GRATEFUL_RUNNER_MEMORY", "4Gi"),
-            disk: or("GRATEFUL_RUNNER_DISK", "10Gi"),
+            disk: or("GRATEFUL_RUNNER_DISK", "20Gi"),
             restarts: 3,
-            start_limit: Duration::from_secs(5 * 60),
+            // Room for a slow first pull of the runner's large image.
+            start_limit: Duration::from_secs(10 * 60),
             deadline: Duration::from_secs(12 * 3600),
             keep: Duration::from_secs(3600),
         })

@@ -7,13 +7,17 @@ use serde_json::json;
 
 use crate::{FINALIZER, LABEL, NAME, RUN_LABEL, Settings};
 
-/// The runner's user and group. Its image may have any other, or none.
-const USER: i64 = 1000;
-/// Where the pod's token is, and how long one lasts: the shortest Kubernetes
+/// The runner's user and group, as its image has them. The pod says so
+/// itself, so that no image runs a runner as root.
+const USER: i64 = 10001;
+/// Where the pod's token is, in a folder of its own that the runner hides
+/// from the agent's commands, and how long one lasts: the shortest Kubernetes
 /// allows. The kubelet replaces it well before then.
-const TOKEN_DIR: &str = "/var/run/grateful";
+const TOKEN_DIR: &str = "/var/run/secrets/grateful";
 const TOKEN_LIFE: i64 = 600;
 const WORK_DIR: &str = "/work";
+/// Long enough for the runner to save what it has, when its pod is deleted.
+const GRACE: i64 = 30;
 
 /// `runner`'s pod, which runs the image's own command, `runner pod`.
 ///
@@ -49,6 +53,7 @@ pub fn pod(runner: &Runner, settings: &Settings) -> Pod {
             "enableServiceLinks": false,
             "restartPolicy": "OnFailure",
             "activeDeadlineSeconds": settings.deadline.as_secs(),
+            "terminationGracePeriodSeconds": GRACE,
             "runtimeClassName": settings.runtime_class,
             "securityContext": {
                 "runAsNonRoot": true,
@@ -74,10 +79,10 @@ pub fn pod(runner: &Runner, settings: &Settings) -> Pod {
                 ],
             }],
             // They last as long as the pod, so across restarts of its
-            // container, and count against its disk limit.
+            // container. Together they also count against its disk limit.
             "volumes": [
-                {"name": "work", "emptyDir": {}},
-                {"name": "tmp", "emptyDir": {}},
+                {"name": "work", "emptyDir": {"sizeLimit": settings.disk}},
+                {"name": "tmp", "emptyDir": {"sizeLimit": settings.disk}},
                 {"name": "token", "projected": {"sources": [{
                     "serviceAccountToken": {
                         "audience": AUDIENCE,
@@ -132,7 +137,19 @@ mod tests {
         let limits = resources.limits.as_ref().unwrap();
         assert_eq!(limits.len(), 3);
         assert_eq!(resources.requests.as_ref().unwrap()["cpu"].0, "100m");
+        assert_eq!(spec.termination_grace_period_seconds, Some(GRACE));
+        let mounts = container.volume_mounts.as_ref().unwrap();
+        let token = mounts.iter().find(|m| m.name == "token").unwrap();
+        assert_eq!(token.read_only, Some(true));
+        for other in mounts.iter().filter(|m| m.name != "token") {
+            let (a, b) = (&token.mount_path, &other.mount_path);
+            assert!(!a.starts_with(b.as_str()) && !b.starts_with(a.as_str()));
+        }
         let volumes = spec.volumes.unwrap();
+        for folder in &volumes[..2] {
+            let limit = folder.empty_dir.as_ref().unwrap().size_limit.as_ref();
+            assert_eq!(limit.unwrap().0, "1Gi");
+        }
         let token = volumes[2]
             .projected
             .as_ref()

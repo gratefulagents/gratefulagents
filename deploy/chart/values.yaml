@@ -27,8 +27,9 @@ runner:
   cpu: "2"
   cpuRequest: 500m
   memory: 4Gi
-  # For the repository, temporary files and logs.
-  disk: 10Gi
+  # For the repository, temporary files and logs. A runner clones up to
+  # 4 GB, and builds take more.
+  disk: 20Gi
   # A RuntimeClass to run them in, such as gVisor's "gvisor", if the
   # cluster has one.
   runtimeClass: ""
@@ -39,8 +40,8 @@ runner:
     limits.cpu: "40"
     requests.memory: 80Gi
     limits.memory: 80Gi
-    requests.ephemeral-storage: 200Gi
-    limits.ephemeral-storage: 200Gi
+    requests.ephemeral-storage: 400Gi
+    limits.ephemeral-storage: 400Gi
   # Runners reach DNS, the server and the internet, but none of these.
   # They cover private networks, so the cluster's pods, services and nodes,
   # and the link-local range with cloud metadata servers. Add the API

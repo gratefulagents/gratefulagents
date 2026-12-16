@@ -90,8 +90,8 @@ helm upgrade --install "$release" "$root/deploy/chart" \
   --set server.service.nodePort=$node_port \
   --set runner.cpu=1 \
   --set runner.cpuRequest=100m \
-  --set runner.memory=1Gi \
-  --set runner.disk=2Gi \
+  --set runner.memory=2Gi \
+  --set runner.disk=8Gi \
   --wait --timeout 5m >/dev/null
 # The images may have changed under the same names.
 kc -n "$namespace" rollout restart deployment/$release-server >/dev/null

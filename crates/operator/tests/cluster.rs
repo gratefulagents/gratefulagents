@@ -357,7 +357,7 @@ impl Cluster {
         let inside = probe(&logs);
         eprintln!("inside a runner:\n{logs}\noutside:\n{outside:#?}");
 
-        assert_eq!(inside["uid"], "1000");
+        assert_eq!(inside["uid"], "10001");
         assert_eq!(inside["rootfs"], "no");
         assert_eq!((&*inside["work"], &*inside["tmp"]), ("yes", "yes"));
         assert_eq!(inside["default-token"], "no");
