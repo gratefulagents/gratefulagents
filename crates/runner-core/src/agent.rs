@@ -13,6 +13,11 @@ use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus}
 use crate::tools::{Question, Reach, Tools};
 use crate::{Store, Tokens, review, sandbox, skills};
 
+/// What a run that cannot reach the user's setup, as in a pod, is told.
+const NO_SETUP: &str = "\n\nThis run does not use the user's own Grateful setup (their MCP servers, \
+    standing instructions and skills), and cannot change it. If they ask you to, say so plainly: \
+    they can do it in a run on their own computer.";
+
 /// Model calls one turn may make before it stops and asks the user.
 const MAX_CALLS: usize = 200;
 
@@ -336,7 +341,10 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         }
         let user = match &self.tools.setup {
             Some(setup) => setup.skills().await.unwrap_or_default(),
-            None => Vec::new(),
+            None => {
+                text.push_str(NO_SETUP);
+                Vec::new()
+            }
         };
         let project = skills::find(&skills::project_dir(&self.tools.workspace));
         if let Some(skills) = skills::listing(&user, &project) {

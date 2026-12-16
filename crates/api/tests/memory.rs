@@ -265,6 +265,15 @@ async fn a_whole_run_goes_through_the_clients_despite_faults() {
         "no model call was repeated"
     );
     assert!(faults.injected() >= 6, "only {} faults", faults.injected());
+    // A pod cannot reach the user's setup, so it offers no way to change it.
+    let first: serde_json::Value =
+        serde_json::from_slice(&fixture.model.requests()[0].body).unwrap();
+    assert!(!first["tools"].to_string().contains("change_setup"));
+    assert!(
+        first["instructions"]
+            .to_string()
+            .contains("cannot change it")
+    );
 
     // What a watch without faults sees is the same.
     faults.clear();
