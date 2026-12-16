@@ -1,16 +1,18 @@
 //! Whole runs: the real loop, tools and database, with a scripted model.
 
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
+use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome, ToolStatus};
 use serde_json::{Value, json};
-use service::{Run, Service, Status, Update};
+use service::{Run, Service, Status, TokenSource, Update};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 
@@ -970,4 +972,52 @@ async fn opens_from(version: usize) {
         )
     })
     .await;
+}
+
+/// Tokens from somewhere other than the sign-in kept here.
+struct Elsewhere(&'static str);
+
+impl TokenSource for Elsewhere {
+    fn access_token(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<AuthContext>> + Send + '_>> {
+        Box::pin(async move {
+            Ok(AuthContext {
+                api_key: self.0.to_owned().into(),
+                account_id: Some("acct_1".into()),
+                api_base: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn runs_here_can_get_their_tokens_elsewhere() {
+    let fixture = Fixture::new([reply(&[says("One.")]), reply(&[says("Two.")])]).await;
+    fixture
+        .service
+        .set_tokens(Some(Arc::new(Elsewhere("from-the-server"))));
+    let run = fixture.start("go").await;
+    until(&fixture.service, &run, finished).await;
+
+    fixture.service.set_tokens(None);
+    fixture
+        .service
+        .send_message(&run.id, "again")
+        .await
+        .unwrap();
+    until(&fixture.service, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                seq: 5..,
+                event: Event::Finished { .. }
+            }
+        )
+    })
+    .await;
+    let requests = fixture.http.requests();
+    let sent = |at: usize| requests[at].headers["authorization"].clone();
+    assert_eq!(sent(0), "Bearer from-the-server");
+    assert_eq!(sent(1), format!("Bearer {TOKEN}"));
 }

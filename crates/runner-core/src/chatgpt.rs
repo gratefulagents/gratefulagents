@@ -14,12 +14,15 @@ use rig_core::completion::CompletionRequest;
 use rig_core::completion::message::AssistantContent;
 use rig_core::error::ProviderError;
 use rig_core::http_client::DynHttpClient;
-use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, FileTokenStore};
+use rig_core::providers::auth::{
+    AuthContext, AuthError, DeviceCodeHandler, FileTokenStore, TokenStore,
+};
 use rig_core::providers::chatgpt;
 use rig_core::providers::chatgpt::auth::{self, AuthSource, Authenticator};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::OpenAiWire;
 use rig_core::streaming::{Item, StreamEvent};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
@@ -106,6 +109,148 @@ impl Login {
     /// Revoke the sign-in and delete it from this machine.
     pub async fn sign_out(&self) -> Result<SignedOut, AuthError> {
         self.auth.sign_out(&self.http).await
+    }
+
+    /// The sign-in kept here if it is whole, so it refreshes itself here.
+    pub async fn whole(&self) -> Result<Option<Credential>> {
+        Ok(self.read(STORE).await?.and_then(Record::whole))
+    }
+
+    /// The sign-in being handed to a server, until [`Login::handed`] or
+    /// [`Login::take_back`].
+    pub async fn handing(&self) -> Result<Option<Credential>> {
+        Ok(self.read(HANDING).await?.and_then(Record::whole))
+    }
+
+    /// Start handing the whole sign-in to a server, which refreshes it from
+    /// then on: a refresh token is used once, so only one place may. Only
+    /// the access token stays here, and the rest waits apart until the
+    /// server is known to have it. A refresh already under way here
+    /// finishes first. None if there is no whole sign-in here.
+    pub async fn hand_over(&self) -> Result<Option<Credential>> {
+        let _held = self.store.lock(STORE).await.map_err(store)?;
+        let Some(text) = self.store.load(STORE).await.map_err(store)? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_str(&text)?;
+        let Some(whole) = record.clone().whole() else {
+            return Ok(None);
+        };
+        self.store.save(HANDING, &text).await.map_err(store)?;
+        let access = serde_json::to_string(&record.access_only())?;
+        self.store.save(STORE, &access).await.map_err(store)?;
+        Ok(Some(whole))
+    }
+
+    /// The server has the sign-in that was being handed over, so it is
+    /// forgotten here.
+    pub async fn handed(&self) -> Result<()> {
+        self.store.delete(HANDING).await.map_err(store)
+    }
+
+    /// The server surely did not get the sign-in being handed over, so it is
+    /// kept here again, unless a newer whole one took its place meanwhile.
+    pub async fn take_back(&self) -> Result<()> {
+        let _held = self.store.lock(STORE).await.map_err(store)?;
+        let Some(text) = self.store.load(HANDING).await.map_err(store)? else {
+            return Ok(());
+        };
+        if self.whole().await?.is_none() {
+            self.store.save(STORE, &text).await.map_err(store)?;
+        }
+        self.store.delete(HANDING).await.map_err(store)
+    }
+
+    /// Keep `access`, from the server that keeps the sign-in, for when it
+    /// cannot be reached. Never in place of a whole sign-in.
+    pub async fn keep_access(&self, access: &AuthContext, expires_at: i64) -> Result<()> {
+        let _held = self.store.lock(STORE).await.map_err(store)?;
+        if self.whole().await?.is_some() {
+            return Ok(());
+        }
+        let record = Record {
+            access_token: Some(access.api_key.expose().to_owned()),
+            expires_at: Some(expires_at),
+            account_id: access.account_id.clone(),
+            ..Record::default()
+        };
+        let text = serde_json::to_string(&record)?;
+        self.store.save(STORE, &text).await.map_err(store)
+    }
+
+    /// Forget every sign-in here, whole or not, and one being handed over,
+    /// without revoking them: a server may be using them.
+    pub async fn forget(&self) -> Result<()> {
+        let _held = self.store.lock(STORE).await.map_err(store)?;
+        self.store.delete(STORE).await.map_err(store)?;
+        self.store.delete(HANDING).await.map_err(store)?;
+        self.auth.forget();
+        Ok(())
+    }
+
+    async fn read(&self, key: &str) -> Result<Option<Record>> {
+        let text = self.store.load(key).await.map_err(store)?;
+        Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
+    }
+}
+
+/// Where rig keeps the sign-in.
+const STORE: &str = chatgpt::PROVIDER_NAME;
+/// Where a sign-in being handed to a server waits.
+const HANDING: &str = "chatgpt-handover";
+
+fn store(error: rig_core::error::BoxError) -> anyhow::Error {
+    anyhow::Error::from_boxed(error).context("could not use the stored ChatGPT sign-in")
+}
+
+/// A whole ChatGPT sign-in, its refresh token included, as it is handed to
+/// the server that keeps it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Credential {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub id_token: Option<String>,
+    /// When the access token expires, in seconds since 1970.
+    pub expires_at: i64,
+    pub account_id: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A sign-in as rig keeps it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Record {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    expires_at: Option<i64>,
+    account_id: Option<String>,
+}
+
+impl Record {
+    fn whole(self) -> Option<Credential> {
+        Some(Credential {
+            access_token: self.access_token?,
+            refresh_token: self.refresh_token?,
+            id_token: self.id_token,
+            expires_at: self.expires_at.unwrap_or_default(),
+            account_id: self.account_id,
+        })
+    }
+
+    fn access_only(self) -> Self {
+        Self {
+            refresh_token: None,
+            id_token: None,
+            ..self
+        }
     }
 }
 

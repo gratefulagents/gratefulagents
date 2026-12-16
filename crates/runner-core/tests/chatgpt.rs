@@ -1,12 +1,19 @@
 //! Sign-in and one model call against a scripted HTTP client; no network.
 
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
 use rig_core::completion::CompletionRequest;
 use rig_core::error::ProviderError;
-use rig_core::http_client::DynHttpClient;
+use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::chatgpt::{self, DEFAULT_MODEL, Login, SignInMethod, SignInPrompt};
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 
 /// An unsigned token for `acct_1` that expires in 2100. rig reads the expiry
 /// and the account from the token itself.
@@ -154,4 +161,131 @@ async fn signing_in_with_a_code_shows_the_code_and_keeps_the_login() {
     );
     assert!(login.is_signed_in());
     assert_eq!(login.access_token().await.unwrap().api_key.expose(), FRESH);
+}
+
+fn keep(dir: &Path, access: &str, refresh: &str, expires_at: i64) {
+    let record = json!({"access_token": access, "refresh_token": refresh, "id_token": null,
+                        "expires_at": expires_at, "account_id": "acct_1"});
+    std::fs::write(dir.join("chatgpt.json"), record.to_string()).unwrap();
+}
+
+#[tokio::test]
+async fn a_login_handed_over_keeps_only_its_access_token_until_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    keep(dir.path(), FRESH, "refresh-1", 4_102_444_800);
+    let mock = SequencedHttpClient::default();
+    let login = Login::open(dir.path(), DynHttpClient::new(mock.clone()));
+
+    let handed = login.hand_over().await.unwrap().unwrap();
+    assert_eq!(handed.refresh_token, "refresh-1");
+    assert!(!format!("{handed:?}").contains("refresh-1"));
+    assert!(login.whole().await.unwrap().is_none());
+    assert_eq!(login.handing().await.unwrap(), Some(handed.clone()));
+    let kept = std::fs::read_to_string(dir.path().join("chatgpt.json")).unwrap();
+    assert!(!kept.contains("refresh-1"), "{kept}");
+    // Still good for model calls until the access token expires.
+    assert_eq!(login.access_token().await.unwrap().api_key.expose(), FRESH);
+    assert!(login.hand_over().await.unwrap().is_none());
+
+    login.take_back().await.unwrap();
+    assert_eq!(login.whole().await.unwrap(), Some(handed));
+    assert!(login.handing().await.unwrap().is_none());
+
+    login.hand_over().await.unwrap().unwrap();
+    login.handed().await.unwrap();
+    assert!(login.handing().await.unwrap().is_none());
+    // Nothing left that could refresh, so nothing here does.
+    login.take_back().await.unwrap();
+    assert!(login.whole().await.unwrap().is_none());
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_newer_login_is_not_replaced_by_one_taken_back() {
+    let dir = tempfile::tempdir().unwrap();
+    keep(dir.path(), FRESH, "refresh-old", 4_102_444_800);
+    let login = Login::open(
+        dir.path(),
+        DynHttpClient::new(SequencedHttpClient::default()),
+    );
+    login.hand_over().await.unwrap().unwrap();
+    keep(dir.path(), FRESH, "refresh-new", 4_102_444_800);
+    login.take_back().await.unwrap();
+    assert_eq!(
+        login.whole().await.unwrap().unwrap().refresh_token,
+        "refresh-new"
+    );
+    assert!(login.handing().await.unwrap().is_none());
+
+    // An access token from the server never replaces it either.
+    let access = AuthContext {
+        api_key: "from-server".to_owned().into(),
+        ..access()
+    };
+    login.keep_access(&access, 4_102_444_800).await.unwrap();
+    assert_eq!(
+        login.whole().await.unwrap().unwrap().refresh_token,
+        "refresh-new"
+    );
+    login.forget().await.unwrap();
+    assert!(!login.is_signed_in());
+    login.keep_access(&access, 4_102_444_800).await.unwrap();
+    let kept = login.access_token().await.unwrap();
+    assert_eq!(kept.api_key.expose(), "from-server");
+    assert!(login.whole().await.unwrap().is_none());
+}
+
+/// Holds a refresh back until told to go on.
+#[derive(Clone, Default)]
+struct SlowRefresh {
+    started: Arc<AtomicBool>,
+    go_on: Arc<Notify>,
+}
+
+impl HttpMiddleware for SlowRefresh {
+    fn before_request_body<'a>(
+        &'a self,
+        _: Exchange<'a>,
+        _: &'a HeaderMap,
+        body: Bytes,
+    ) -> WasmBoxedFuture<'a, http_client::Result<Bytes>> {
+        Box::pin(async move {
+            if String::from_utf8_lossy(&body).contains("refresh_token") {
+                self.started.store(true, Ordering::SeqCst);
+                self.go_on.notified().await;
+            }
+            Ok(body)
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_under_way_finishes_before_the_login_is_handed_over() {
+    let dir = tempfile::tempdir().unwrap();
+    keep(dir.path(), "stale", "refresh-1", 1);
+    let mock = SequencedHttpClient::new([MockHttpResponse::success(
+        json!({"access_token": FRESH, "refresh_token": "refresh-2"}).to_string(),
+    )]);
+    let slow = SlowRefresh::default();
+    let http = DynHttpClient::new(mock).with_middleware(slow.clone());
+    let login = Login::open(dir.path(), http);
+
+    let refreshing = tokio::spawn({
+        let login = login.clone();
+        async move { login.access_token().await }
+    });
+    while !slow.started.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let handing = tokio::spawn({
+        let login = login.clone();
+        async move { login.hand_over().await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!handing.is_finished(), "it waits for the refresh");
+    slow.go_on.notify_one();
+    assert_eq!(refreshing.await.unwrap().unwrap().api_key.expose(), FRESH);
+    let handed = handing.await.unwrap().unwrap().unwrap();
+    assert_eq!(handed.refresh_token, "refresh-2");
+    assert_eq!(handed.access_token, FRESH);
 }

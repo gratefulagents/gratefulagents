@@ -10,12 +10,14 @@ mod mcp;
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
+use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{ChatGpt, Login};
 use runner_core::event::{Answer, Event, Live, Outcome};
@@ -41,6 +43,12 @@ pub enum Update {
     Waiting(Vec<String>),
 }
 
+/// Where runs here get their ChatGPT access tokens instead of from the
+/// sign-in kept here: a server that keeps the sign-in for this machine.
+pub trait TokenSource: Send + Sync + 'static {
+    fn access_token(&self) -> Pin<Box<dyn Future<Output = Result<AuthContext>> + Send + '_>>;
+}
+
 #[derive(Clone)]
 pub struct Service(Arc<Inner>);
 
@@ -49,6 +57,7 @@ struct Inner {
     home: PathBuf,
     http: DynHttpClient,
     login: Login,
+    tokens: Mutex<Option<Arc<dyn TokenSource>>>,
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// The MCP servers of each run that is working or asking.
     servers: Mutex<HashMap<String, Arc<Servers>>>,
@@ -104,6 +113,7 @@ impl Service {
             db,
             home: home.to_owned(),
             login: Login::open(home, http.clone()),
+            tokens: Mutex::default(),
             http,
             running: Mutex::default(),
             servers: Mutex::default(),
@@ -116,6 +126,13 @@ impl Service {
 
     pub fn login(&self) -> &Login {
         &self.0.login
+    }
+
+    /// Have runs here get their access tokens from `source`, or with None
+    /// from the sign-in kept here again. Runs under way switch at their next
+    /// model call.
+    pub fn set_tokens(&self, source: Option<Arc<dyn TokenSource>>) {
+        *lock(&self.0.tokens) = source;
     }
 
     /// Start a run in the directory `workspace`.
@@ -252,7 +269,7 @@ impl Service {
             running: running.clone(),
         };
         let model = ChatGpt {
-            tokens: self.0.login.clone(),
+            tokens: RunTokens(self.0.clone()),
             http: self.0.http.clone(),
             model: run.model.clone(),
         };
@@ -367,6 +384,19 @@ impl Inner {
                     },
                 }
             }
+        }
+    }
+}
+
+/// The access tokens of runs here, from wherever they come now.
+struct RunTokens(Arc<Inner>);
+
+impl runner_core::Tokens for RunTokens {
+    async fn access_token(&self) -> Result<AuthContext> {
+        let source = lock(&self.0.tokens).clone();
+        match source {
+            Some(source) => source.access_token().await,
+            None => Ok(self.0.login.access_token().await?),
         }
     }
 }
