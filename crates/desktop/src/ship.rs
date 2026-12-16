@@ -15,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::github::{self, Api, Checks, NewPull, Pull, SITE};
-use service::Shipping;
+use service::{Remote, Shipping};
 
 use crate::review::Review;
 use crate::theme;
@@ -72,9 +72,15 @@ impl Review {
         }
         let pushable =
             shipping.branch.is_some() && shipping.remote.is_some() && shipping.ahead != Some(0);
+        // Not from a fork, where it would be opened in the fork.
+        let follows = shipping
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.follows);
         let pull_offered = self.pulled.is_none()
             && shipping.ahead == Some(0)
             && shipping.branch != shipping.base
+            && follows
             && github_name(shipping).is_some();
         let working = self.working;
         let pulled = self.pulled.as_ref().map(|pulled| {
@@ -148,6 +154,8 @@ impl Review {
             return;
         };
         let about = SharedString::from(what_commits(&shipping));
+        // Exactly these, or nothing if they are not so any more.
+        let files: Vec<String> = service::committed(&shipping).into_iter().cloned().collect();
         let message = cx.new(|cx| {
             let mut message = TextareaState::new(window, cx).auto_grow(2, 8);
             message.set_value(self.title.clone(), window, cx);
@@ -164,6 +172,7 @@ impl Review {
                 message.update(cx, |message, cx| message.focus(window, cx));
             }
             let (this, typed, named) = (this.clone(), message.clone(), branch.clone());
+            let files = files.clone();
             dialog
                 .title("Commit the run’s work")
                 .w(px(480.))
@@ -195,17 +204,26 @@ impl Review {
                     if message.is_empty() || branch.as_ref().is_some_and(String::is_empty) {
                         return false;
                     }
-                    this.update(cx, |this, cx| this.commit(message, branch, cx))
+                    let files = files.clone();
+                    this.update(cx, |this, cx| this.commit(message, branch, files, cx))
                         .ok();
                     true
                 })
         });
     }
 
-    fn commit(&mut self, message: String, branch: Option<String>, cx: &mut Context<Self>) {
+    fn commit(
+        &mut self,
+        message: String,
+        branch: Option<String>,
+        files: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
         let (runs, run) = (self.runs.clone(), self.run.clone());
         let done =
-            tokio::spawn(async move { runs.commit(&run, &message, branch.as_deref()).await });
+            tokio::spawn(
+                async move { runs.commit(&run, &message, branch.as_deref(), &files).await },
+            );
         self.after(done, cx);
     }
 
@@ -221,30 +239,28 @@ impl Review {
             Some(many) => format!("{many} commits on "),
             None => String::new(),
         };
-        let words = SharedString::from(format!(
-            "Sends {commits}{branch} to {}, to its branch {}, at {}. It uses your own Git \
-             sign-in, as if you pushed.",
-            remote.name, remote.branch, remote.url
-        ));
+        let words = SharedString::from(what_pushes(&shipping, branch, remote, &commits));
         let title = SharedString::from(format!("Push {branch}?"));
         let this = cx.entity().downgrade();
+        let shown = shipping.clone();
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let this = this.clone();
+            let (this, shown) = (this.clone(), shown.clone());
             dialog
                 .title(title.clone())
                 .description(words.clone())
                 .ok_text("Push")
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
-                    this.update(cx, |this, cx| this.push(cx)).ok();
+                    let shown = shown.clone();
+                    this.update(cx, |this, cx| this.push(shown, cx)).ok();
                     true
                 })
         });
     }
 
-    fn push(&mut self, cx: &mut Context<Self>) {
+    fn push(&mut self, shown: Shipping, cx: &mut Context<Self>) {
         let (runs, run) = (self.runs.clone(), self.run.clone());
-        let done = tokio::spawn(async move { runs.push(&run).await.map(drop) });
+        let done = tokio::spawn(async move { runs.push(&run, &shown).await.map(drop) });
         self.after(done, cx);
     }
 
@@ -360,7 +376,7 @@ async fn pulled(runs: &crate::runs::Runs, shipping: &Shipping) -> Option<Pulled>
 
 /// The repository on GitHub the work is pushed to, such as `acme/web`.
 fn github_name(shipping: &Shipping) -> Option<String> {
-    let url = crate::git::public(&shipping.remote.as_ref()?.url)?;
+    let url = crate::git::public(shipping.remote.as_ref()?.urls.first()?)?;
     url.starts_with(&format!("{SITE}/"))
         .then(|| crate::git::name(&url).to_owned())
 }
@@ -407,8 +423,8 @@ fn what_commits(shipping: &Shipping) -> String {
     };
     if !shipping.left.is_empty() {
         words.push_str(&format!(
-            " {} also had changes of yours from before the run, so they are left for you to \
-             commit.",
+            " {} also had changes that are not the run's alone, yours or another run's, so they \
+             are left for you to commit.",
             shipping.left.join(", ")
         ));
     }
@@ -416,7 +432,28 @@ fn what_commits(shipping: &Shipping) -> String {
         " Your Git hooks do not run, as they could start what the agent changed outside its \
          limits.",
     );
+    if shipping.signs {
+        words.push_str(" You have Git sign your commits, but this one is not signed.");
+    }
     words
+}
+
+/// What the user is told before pushing `commits` on `branch` to `remote`.
+fn what_pushes(shipping: &Shipping, branch: &str, remote: &Remote, commits: &str) -> String {
+    let at = match &remote.urls[..] {
+        [one] => format!("at {one}"),
+        all => format!("at each of {}", all.join(", ")),
+    };
+    let head = shipping
+        .head
+        .as_deref()
+        .map_or("", |head| &head[..head.len().min(8)]);
+    format!(
+        "Sends {commits}{branch}, as at commit {head}, to the branch {} on {}, {at}. It uses \
+         your own Git sign-in, but your Git hooks do not run, so a pre-push hook does not \
+         either.",
+        remote.branch, remote.name
+    )
 }
 
 /// Cancel and `ok`, each as wide as its words.
@@ -439,7 +476,7 @@ mod tests {
     use runner_core::github::Checks;
     use service::{Remote, Shipping};
 
-    use super::{checked, github_name, what_commits};
+    use super::{checked, github_name, what_commits, what_pushes};
 
     #[test]
     fn what_goes_where_is_said_before_committing() {
@@ -457,7 +494,7 @@ mod tests {
         );
         assert!(words.contains("as Ada <ada@example.com>"), "{words}");
         assert!(
-            words.contains("README.md also had changes of yours"),
+            words.contains("README.md also had changes that are not the run's alone"),
             "{words}"
         );
         assert!(words.contains("hooks do not run"), "{words}");
@@ -465,13 +502,28 @@ mod tests {
         shipping.left.clear();
         assert!(what_commits(&shipping).contains("all of the copy’s work"));
 
-        shipping.remote = Some(Remote {
+        shipping.signs = true;
+        assert!(what_commits(&shipping).contains("this one is not signed"));
+
+        let remote = Remote {
             name: "origin".into(),
-            url: "git@github.com:acme/web.git".into(),
+            urls: vec!["git@github.com:acme/web.git".into()],
             branch: "feature".into(),
-        });
+            follows: true,
+        };
+        shipping.remote = Some(remote.clone());
+        shipping.head = Some("0123456789abcdef".into());
         assert_eq!(github_name(&shipping).as_deref(), Some("acme/web"));
-        shipping.remote.as_mut().unwrap().url = "https://gitlab.com/acme/web".into();
+        let words = what_pushes(&shipping, "feature", &remote, "1 commit on ");
+        assert!(words.starts_with("Sends 1 commit on feature, as at commit 01234567, to the branch feature on origin, at git@github.com:acme/web.git"), "{words}");
+        assert!(words.contains("pre-push hook does not"), "{words}");
+        let mut two = remote.clone();
+        two.urls.push("https://gitlab.com/acme/web".into());
+        let words = what_pushes(&shipping, "feature", &two, "");
+        assert!(
+            words.contains("at each of git@github.com:acme/web.git, https://gitlab.com/acme/web")
+        );
+        shipping.remote.as_mut().unwrap().urls = vec!["https://gitlab.com/acme/web".into()];
         assert_eq!(github_name(&shipping), None);
         let checks = Checks {
             passed: 2,

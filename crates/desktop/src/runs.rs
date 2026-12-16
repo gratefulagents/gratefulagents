@@ -344,17 +344,23 @@ impl Runs {
 
     /// Commit the run's work as the user, with `message`, on `branch` if it
     /// works in a copy. Returns the commit.
-    pub async fn commit(&self, run: &RunId, message: &str, branch: Option<&str>) -> Result<String> {
+    pub async fn commit(
+        &self,
+        run: &RunId,
+        message: &str,
+        branch: Option<&str>,
+        files: &[String],
+    ) -> Result<String> {
         match run.place {
-            Place::Here => self.service.commit(&run.id, message, branch).await,
+            Place::Here => self.service.commit(&run.id, message, branch, files).await,
             Place::Cloud => anyhow::bail!(NO_SHIPPING),
         }
     }
 
     /// Push the branch the run's work is on. Returns where it went.
-    pub async fn push(&self, run: &RunId) -> Result<Remote> {
+    pub async fn push(&self, run: &RunId, shown: &Shipping) -> Result<Remote> {
         match run.place {
-            Place::Here => self.service.push(&run.id).await,
+            Place::Here => self.service.push(&run.id, shown).await,
             Place::Cloud => anyhow::bail!(NO_SHIPPING),
         }
     }

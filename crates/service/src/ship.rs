@@ -32,8 +32,12 @@ pub struct Shipping {
     pub branch: Option<String>,
     /// For a copy, a name for the branch to put its work on.
     pub branch_name: Option<String>,
+    /// The commit the branch is at, which pushing sends.
+    pub head: Option<String>,
     /// Who commits are by, as Git knows it, if it does.
     pub author: Option<String>,
+    /// Whether the user has Git sign their commits, which these are not.
+    pub signs: bool,
     /// The files the run changed that are not committed as they are.
     pub changed: Vec<String>,
     /// Those of them left for the user to commit, as they also have changes
@@ -49,14 +53,21 @@ pub struct Shipping {
     pub ahead: Option<usize>,
 }
 
+/// Where a push goes, chosen as Git chooses it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Remote {
     pub name: String,
-    /// Its address, without any password in it.
-    pub url: String,
-    /// The branch there.
+    /// The addresses a push goes to, without any password in them.
+    pub urls: Vec<String>,
+    /// The branch there, which has the same name as the one here.
     pub branch: String,
+    /// Whether it is the remote the branch follows. If not, as for a fork,
+    /// a pull request would be opened in that one.
+    pub follows: bool,
 }
+
+/// What the user is told when what they were shown is no longer so.
+const CHANGED: &str = "This has changed since you looked. Look at it again.";
 
 impl Service {
     /// Where the work of `run` stands now.
@@ -130,6 +141,13 @@ impl Service {
             }
             _ => None,
         };
+        let head = match &branch {
+            Some(branch) => repo.commit(&format!("refs/heads/{branch}")).await,
+            None => None,
+        };
+        let mut signs = git(&repo.root);
+        signs.args(["config", "--bool", "--get", "commit.gpgsign"]);
+        let signs = text(&mut signs).await.is_ok_and(|signs| signs == "true");
         let base = match &remote {
             Some(remote) => {
                 let mut base = git(&repo.root);
@@ -150,6 +168,8 @@ impl Service {
             copy,
             branch,
             branch_name,
+            head,
+            signs,
             base,
             author: author(&repo).await,
             changed,
@@ -159,21 +179,35 @@ impl Service {
         })
     }
 
-    /// Commit the work of `run` with `message`, as the user. A copy's goes on
-    /// the branch `branch`, or one named after the run. Returns the commit.
-    pub async fn commit(&self, run: &str, message: &str, branch: Option<&str>) -> Result<String> {
+    /// Commit the work of `run` with `message`, as the user: `files`, as the
+    /// user was shown them. A copy's goes on the branch `branch`, or one named
+    /// after the run. Returns the commit.
+    pub async fn commit(
+        &self,
+        run: &str,
+        message: &str,
+        branch: Option<&str>,
+        files: &[String],
+    ) -> Result<String> {
         let message = message.trim();
         ensure!(!message.is_empty(), "Write what the commit is for.");
         self.not_at_work(run).await?;
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         let repo = kept_by_git(Path::new(&found.workspace)).await?;
+        self.alone(run, &repo.root).await?;
         ensure!(
             author(&repo).await.is_some(),
             "Git does not know your name and email, which your commit needs. Set them with git \
              config --global user.name and user.email."
         );
+        let shipping = self.shipping(run).await?;
+        let mut now: Vec<&String> = committed(&shipping);
+        let mut shown: Vec<&String> = files.iter().collect();
+        now.sort();
+        shown.sort();
+        ensure!(now == shown, CHANGED);
         if found.worktree.is_none() {
-            return self.commit_here(run, &repo, message).await;
+            return self.commit_here(run, &repo, message, &shipping).await;
         }
         let name = match branch {
             Some(branch) => branch.trim().to_owned(),
@@ -186,23 +220,24 @@ impl Service {
 
     /// Commit the run's changes in the user's own folder, on what is checked
     /// out there, leaving the rest of their index as it is.
-    async fn commit_here(&self, run: &str, repo: &Repo, message: &str) -> Result<String> {
+    async fn commit_here(
+        &self,
+        run: &str,
+        repo: &Repo,
+        message: &str,
+        shipping: &Shipping,
+    ) -> Result<String> {
         let head = repo.commit("HEAD").await;
         let head = head
             .context("Nothing is committed in this folder yet. Make its first commit yourself.")?;
-        let shipping = self.shipping(run).await?;
-        let files: Vec<&String> = shipping
-            .changed
-            .iter()
-            .filter(|file| !shipping.left.contains(file))
-            .collect();
+        let files = committed(shipping);
         ensure!(
             !files.is_empty(),
             "Nothing of the run's is left to commit.{}",
             match shipping.left.is_empty() {
                 true => "",
                 false =>
-                    " The rest has changes of yours from before the run, so it is yours to commit.",
+                    " The rest also has changes of yours, or another run's, so it is yours to commit.",
             }
         );
         // The files as they are now, in the repository's history.
@@ -218,34 +253,25 @@ impl Service {
             git
         };
         output(with(&index).args(["read-tree", &head])).await?;
-        git::finish(
-            with(&index).args(["update-index", "-z", "--index-info"]),
-            &entries,
-            |_| {},
-        )
-        .await?;
+        let info = ["update-index", "-z", "--index-info"];
+        git::finish(with(&index).args(info), &entries, |_| {}).await?;
         let tree = text(with(&index).arg("write-tree")).await?;
         let mut commit = git(&repo.root);
         commit.args(["commit-tree", "-p", &head, "-m", message, &tree]);
         let commit = text(&mut commit).await?;
 
-        // Their index has these as committed, and the rest as it was.
+        // Their index has these as committed, and the rest as it was: taken
+        // once nothing else can change it, as any Git does.
         let theirs = repo.own.join("index");
-        let copy = index.with_file_name("theirs");
-        if theirs.exists() {
-            std::fs::copy(&theirs, &copy)?;
-        }
-        git::finish(
-            with(&copy).args(["update-index", "-z", "--index-info"]),
-            &entries,
-            |_| {},
-        )
-        .await?;
         let held = theirs.with_extension("lock");
-        // As any Git does that changes it.
         std::fs::File::create_new(&held)
             .context("Git is at work in your folder. Try again in a moment.")?;
         let moved = async {
+            let copy = index.with_file_name("theirs");
+            if theirs.exists() {
+                std::fs::copy(&theirs, &copy)?;
+            }
+            git::finish(with(&copy).args(info), &entries, |_| {}).await?;
             let mut to = git(&repo.root);
             to.args(["update-ref", "-m", "grateful: commit"]);
             match repo.current().await {
@@ -267,36 +293,117 @@ impl Service {
         Ok(commit)
     }
 
-    /// Push the branch the work of `run` is on to its remote, with the user's
-    /// own Git settings and sign-ins, as if they did. Returns where it went.
-    pub async fn push(&self, run: &str) -> Result<Remote> {
-        let shipping = self.shipping(run).await?;
-        let branch = shipping
-            .branch
-            .context("Commit the work first: it is on no branch yet.")?;
-        let remote = shipping
-            .remote
-            .context("The repository has no remote to push to.")?;
+    /// Push the commit the user was `shown` to the branch of the same name on
+    /// the remote they were shown, with their own Git settings and sign-ins,
+    /// but none of their hooks. Nothing is pushed if any of that is not so any
+    /// more. Returns where it went.
+    pub async fn push(&self, run: &str, shown: &Shipping) -> Result<Remote> {
+        self.not_at_work(run).await?;
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         let repo = kept_by_git(Path::new(&found.workspace)).await?;
+        self.alone(run, &repo.root).await?;
+        let now = self.shipping(run).await?;
+        let (Some(branch), Some(remote), Some(head)) = (&now.branch, &now.remote, &now.head) else {
+            anyhow::bail!("Commit the work first: it is on no branch with a remote yet.");
+        };
+        let same =
+            (&shown.branch, &shown.remote, &shown.head) == (&now.branch, &now.remote, &now.head);
+        ensure!(same, CHANGED);
         ensure!(
-            !remote.name.starts_with('-'),
-            "That is not a remote's name."
+            !with_large_files(&repo, head, &remote.name).await?,
+            "This would push files Git LFS keeps, whose contents this push would not send. Push \
+             it yourself: git push {} {branch}",
+            remote.name
         );
         let mut push = git(&repo.root);
         // To wherever the user's remote is, but never through a command.
         push.env("GIT_ALLOW_PROTOCOL", "file:git:http:https:ssh")
             .env_remove("GIT_ASKPASS")
             .args(["push", "--quiet", &remote.name])
-            .arg(format!("refs/heads/{branch}:refs/heads/{}", remote.branch));
+            .arg(format!("{head}:refs/heads/{branch}"));
         let pushed = tokio::time::timeout(PUSH_TIME, output(&mut push)).await;
         let pushed = pushed.context("Pushing took too long, so it was given up.")?;
         if let Err(error) = pushed {
             anyhow::bail!("Git could not push: {}", hidden(&format!("{error:#}")));
         }
         self.0.changed(run);
-        Ok(remote)
+        Ok(remote.clone())
     }
+}
+
+/// The files a commit of `shipping` holds: all a copy changed, or those of
+/// the user's folder that are the run's alone.
+pub fn committed(shipping: &Shipping) -> Vec<&String> {
+    let left = |file: &&String| shipping.left.contains(*file);
+    shipping.changed.iter().filter(|file| !left(file)).collect()
+}
+
+/// Whether what pushing `head` to `remote` sends has files Git LFS keeps:
+/// pointers to contents that only its own hook would send.
+async fn with_large_files(repo: &Repo, head: &str, remote: &str) -> Result<bool> {
+    // Only a repository that says so has any.
+    let mut said = git(&repo.root);
+    said.args([
+        "grep",
+        "-q",
+        "filter=lfs",
+        head,
+        "--",
+        ":(glob)**/.gitattributes",
+    ]);
+    if output(&mut said).await.is_err() {
+        return Ok(false);
+    }
+    let mut sent = git(&repo.root);
+    sent.args([
+        "rev-list",
+        "--objects",
+        "--filter=object:type=blob",
+        head,
+        "--not",
+    ])
+    .arg(format!("--remotes={remote}"));
+    let sent = output(&mut sent).await?;
+    let ids: Vec<u8> = sent
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| line.split(|byte| *byte == b' ').next())
+        .filter(|id| !id.is_empty())
+        .flat_map(|id| [id, b"\n"].concat())
+        .collect();
+    // A pointer is a few lines; contents are not read.
+    let mut sizes = git(&repo.root);
+    sizes.args([
+        "cat-file",
+        "--batch-check=%(objectname) %(objecttype) %(objectsize)",
+    ]);
+    let sizes = git::finish(&mut sizes, &ids, |_| {}).await?;
+    let sizes = String::from_utf8_lossy(&sizes);
+    let small = sizes.lines().filter_map(|line| {
+        let mut parts = line.split(' ');
+        let (id, kind, size) = (parts.next()?, parts.next()?, parts.next()?);
+        let small = kind == "blob" && size.parse::<usize>().is_ok_and(|size| size < 1024);
+        small.then(|| format!("{id}\n"))
+    });
+    let blobs: String = small.collect();
+    let mut read = git(&repo.root);
+    read.args(["cat-file", "--batch"]);
+    let read = git::finish(&mut read, blobs.as_bytes(), |_| {}).await?;
+    // Each is a line saying what it is, its bytes, and an end of line.
+    let mut rest = &read[..];
+    while let Some(end) = rest.iter().position(|byte| *byte == b'\n') {
+        let said = String::from_utf8_lossy(&rest[..end]).into_owned();
+        let size: usize = said
+            .rsplit(' ')
+            .next()
+            .and_then(|size| size.parse().ok())
+            .unwrap_or(0);
+        let body = rest.get(end + 1..end + 1 + size).unwrap_or_default();
+        if body.starts_with(b"version https://git-lfs.github.com/spec/") {
+            return Ok(true);
+        }
+        rest = rest.get(end + 2 + size..).unwrap_or_default();
+    }
+    Ok(false)
 }
 
 /// Who Git takes the user to be, without the time.
@@ -309,26 +416,30 @@ async fn author(repo: &Repo) -> Option<String> {
     parts.next().map(str::to_owned)
 }
 
-/// Where pushing `branch` sends it.
+/// Where pushing `branch` sends it: to the branch of the same name on the
+/// remote Git pushes it to.
 async fn remote(repo: &Repo, branch: &str) -> Option<Remote> {
     let setting = |name: String| {
         let mut asked = git(&repo.root);
         asked.args(["config", "--get", &name]);
-        async move { text(&mut asked).await.ok() }
+        async move { text(&mut asked).await.ok().filter(|value| value != ".") }
     };
-    let name = setting(format!("branch.{branch}.remote")).await;
-    let name = name
-        .filter(|name| name != ".")
-        .unwrap_or_else(|| "origin".into());
-    let there = setting(format!("branch.{branch}.merge")).await;
-    let there = there.and_then(|there| there.strip_prefix("refs/heads/").map(str::to_owned));
-    let mut url = git(&repo.root);
-    url.args(["remote", "get-url", &name]);
-    let url = text(&mut url).await.ok()?;
-    Some(Remote {
+    let follows = setting(format!("branch.{branch}.remote")).await;
+    let follows = follows.unwrap_or_else(|| "origin".into());
+    let pushes = match setting(format!("branch.{branch}.pushRemote")).await {
+        Some(name) => Some(name),
+        None => setting("remote.pushDefault".into()).await,
+    };
+    let name = pushes.unwrap_or_else(|| follows.clone());
+    let mut urls = git(&repo.root);
+    urls.args(["remote", "get-url", "--push", "--all", &name]);
+    let urls = text(&mut urls).await.ok()?;
+    let urls: Vec<String> = urls.lines().map(hidden).collect();
+    (!urls.is_empty() && !name.starts_with('-')).then(|| Remote {
+        follows: name == follows,
         name,
-        url: hidden(&url),
-        branch: there.unwrap_or_else(|| branch.to_owned()),
+        urls,
+        branch: branch.to_owned(),
     })
 }
 
