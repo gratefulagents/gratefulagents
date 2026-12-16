@@ -20,7 +20,6 @@ CREATE TABLE runs (
     repo TEXT NOT NULL,
     branch TEXT NOT NULL,
     model TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK (mode IN ('ask', 'plan', 'auto')),
     status TEXT NOT NULL CHECK (
         status IN ('running', 'asking', 'done', 'stopped', 'limit', 'failed', 'interrupted')
     ),

@@ -33,7 +33,6 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use runner_core::mode::Mode;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
@@ -244,10 +243,6 @@ impl api::Server for PgServer {
         runs::cancel(self, run_id(run)?).await
     }
 
-    async fn set_mode(&self, run: &str, mode: Mode) -> Result<()> {
-        runs::set_mode(self, run_id(run)?, mode).await
-    }
-
     async fn watch_run(&self, run: &str, after: i64) -> Result<mpsc::Receiver<Update>> {
         let id = run_id(run)?;
         runs::read(&self.0.pool, id).await?;
@@ -276,12 +271,6 @@ impl api::Server for PgServer {
             .await?
             .leads(runner)?;
         self.access_token().await
-    }
-
-    async fn mode(&self, runner: &Runner) -> Result<Mode> {
-        let state = runs::read(&self.0.pool, run_id(&runner.run)?).await?;
-        state.leads(runner)?;
-        Ok(state.run.mode)
     }
 }
 

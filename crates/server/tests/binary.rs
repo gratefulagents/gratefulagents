@@ -98,7 +98,6 @@ mod postgres {
     use axum::extract::State;
     use axum::http::header;
     use axum::routing::post;
-    use runner_core::mode::Mode;
     use serde_json::{Value, json};
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpListener;
@@ -214,13 +213,7 @@ mod postgres {
 
         // It has no launcher yet, so a run says it could not start.
         let app = Client::new(&url, INSTALL).unwrap();
-        let new = NewRun::new(
-            "https://example.com/r.git",
-            "main",
-            "go",
-            "gpt-test",
-            Mode::Ask,
-        );
+        let new = NewRun::new("https://example.com/r.git", "main", "go", "gpt-test");
         let run = app.create_run(&new).await.unwrap();
         eventually("the run is interrupted", || async {
             app.run(&run.id).await.unwrap().status == Status::Interrupted

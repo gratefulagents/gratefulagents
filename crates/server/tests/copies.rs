@@ -19,10 +19,9 @@ mod postgres {
     use api::testing::Launches;
     use api::{
         Change, Code, Ended, Launcher, LiveItem, LiveText, NewRun, PushLogin, Run, Runner,
-        RunnerClient, Save, Server, Status, Update, pod,
+        RunnerClient, Save, Server, Status, Told, Update, pod,
     };
     use runner_core::event::{Event, Live};
-    use runner_core::mode::Mode;
     use server::{Config, PgServer, Pods, TokenKey, fake_token};
     use tokio::sync::{Notify, mpsc};
     use tokio::time::timeout;
@@ -31,7 +30,7 @@ mod postgres {
 
     fn new_run(prompt: &str) -> NewRun {
         let repo = "https://example.com/team/repo.git";
-        NewRun::new(repo, "main", prompt, "gpt-test", Mode::Auto)
+        NewRun::new(repo, "main", prompt, "gpt-test")
     }
 
     async fn next<T>(updates: &mut mpsc::Receiver<T>) -> T {
@@ -112,10 +111,12 @@ mod postgres {
         tokio::time::sleep(Duration::from_millis(200)).await;
         a.client().cancel_run(&run.id).await.unwrap();
         let told = timeout(Duration::from_secs(1), told).await;
-        assert!(matches!(told, Ok(Ok(Ok(())))), "{told:?}");
+        assert!(matches!(told, Ok(Ok(Ok(Told::Stop)))), "{told:?}");
 
-        b.client().set_mode(&run.id, Mode::Plan).await.unwrap();
-        while next(&mut list).await[0].mode != Mode::Plan {}
+        // And the list on one copy follows what the other changes.
+        b.client().send_message(&run.id, "last").await.unwrap();
+        let sent = b.client().run(&run.id).await.unwrap();
+        while next(&mut list).await[0] != sent {}
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -148,6 +149,42 @@ mod postgres {
         one.post_live(&live("b".repeat(1 << 20))).await.unwrap();
         one.post_live(&live("c".into())).await.unwrap();
         assert_eq!(next(&mut watch).await, Update::Live(Live::Text("c".into())));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_runner_waiting_to_be_told_hears_at_once_that_it_was_replaced() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let b = Replica::start(&database, &openai).await;
+        let run = a.client().create_run(&new_run("go")).await.unwrap();
+        let (first, _) = launches.next().await;
+        let one = b.runner(&first);
+        save(&one, 0, Change::TakeInputs).await.unwrap();
+        let waiting = |one: RunnerClient| tokio::spawn(async move { one.stopped().await });
+
+        // Its pod went away, as far as the launcher knows.
+        let told = waiting(one.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!told.is_finished());
+        a.server.ended(&first, "gone").await.unwrap();
+        let told = timeout(Duration::from_secs(1), told).await;
+        assert!(matches!(told, Ok(Ok(Ok(Told::Replaced)))), "{told:?}");
+
+        // Another runner took over.
+        a.client().send_message(&run.id, "again").await.unwrap();
+        let (second, _) = launches.next().await;
+        let two = b.runner(&second);
+        let told = waiting(two.clone());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        a.server.ended(&second, "gone").await.unwrap();
+        a.client().send_message(&run.id, "and again").await.unwrap();
+        let told = timeout(Duration::from_secs(1), told).await;
+        assert!(matches!(told, Ok(Ok(Ok(Told::Replaced)))), "{told:?}");
+        let (third, _) = launches.next().await;
+        let told = timeout(Duration::from_secs(1), b.runner(&first).stopped()).await;
+        assert!(matches!(told, Ok(Ok(Told::Replaced))), "{told:?}");
+        assert_eq!(third.attempt, 3);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -229,14 +266,15 @@ mod postgres {
             .execute(&mut connection)
             .await
             .unwrap();
-        let fresher = jwt(now() + 7200, "acct_1", "fresher");
+        let expires_at = now() + 7200;
+        let fresher = jwt(expires_at, "acct_1", "fresher");
         openai.answer(Answer::Tokens {
             access: fresher.clone(),
             refresh: "refresh-3".into(),
         });
         let token = b.server.access_token().await.unwrap();
         assert_eq!(token.access_token, fresher);
-        assert_eq!(token.expires_at, now() + 7200);
+        assert_eq!(token.expires_at, expires_at);
         assert_eq!(openai.refreshes(), ["refresh-1", "refresh-2"]);
     }
 

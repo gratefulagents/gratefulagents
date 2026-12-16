@@ -30,7 +30,6 @@ mod postgres {
     use axum::routing::post;
     use runner_core::Store;
     use runner_core::event::Event;
-    use runner_core::mode::Mode;
     use serde_json::{Value, json};
     use sqlx::Connection;
     use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -221,7 +220,7 @@ mod postgres {
 
     fn new_run(prompt: &str) -> NewRun {
         let repo = "https://example.com/team/repo.git";
-        NewRun::new(repo, "main", prompt, "gpt-test", Mode::Auto)
+        NewRun::new(repo, "main", prompt, "gpt-test")
     }
 
     fn reply(text: &str) -> Event {

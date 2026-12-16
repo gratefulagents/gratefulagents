@@ -6,7 +6,6 @@ use api::{
     Saved, Status, title,
 };
 use runner_core::event::{Answerer, Event, Live, Outcome};
-use runner_core::mode::Mode;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 use tracing::error;
@@ -64,9 +63,6 @@ fn read_state(row: &PgRow) -> Result<State> {
         .find(|(_, name)| *name == status)
         .map(|(status, _)| *status)
         .ok_or_else(|| corrupt(format!("run {id} has the unknown status {status:?}")))?;
-    let mode: Mode = get("mode")?
-        .parse()
-        .map_err(|error| corrupt(format!("run {id}: {error:#}")))?;
     let stop: Option<i64> = row.try_get("stop_asked_at").map_err(db)?;
     Ok(State {
         id,
@@ -76,7 +72,6 @@ fn read_state(row: &PgRow) -> Result<State> {
             repo: get("repo")?,
             branch: get("branch")?,
             model: get("model")?,
-            mode,
             status,
             problem: row.try_get("problem").map_err(db)?,
             updated_at: row.try_get("updated_at").map_err(db)?,
@@ -147,8 +142,8 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     let id = run_id(&new.id)?;
     let mut tx = begin(&server.0.pool).await?;
     let made = sqlx::query(
-        "INSERT INTO runs (id, title, repo, branch, model, mode, status, attempt, created_at, \
-         updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'running', 1, now_ms(), now_ms()) \
+        "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
+         updated_at) VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms()) \
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(id)
@@ -156,7 +151,6 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     .bind(&new.repo)
     .bind(&new.branch)
     .bind(&new.model)
-    .bind(new.mode.as_str())
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
@@ -239,19 +233,6 @@ pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
         Status::Asking => relaunch(&mut tx, &state, true).await?,
         _ => return Ok(()),
     }
-    notify(&mut tx, "run", id).await?;
-    commit(tx).await
-}
-
-pub(crate) async fn set_mode(server: &PgServer, id: Uuid, mode: Mode) -> Result<()> {
-    let mut tx = begin(&server.0.pool).await?;
-    sqlx::query("UPDATE runs SET mode = $2 WHERE id = $1 RETURNING id")
-        .bind(id)
-        .bind(mode.as_str())
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(db)?
-        .ok_or_else(|| Error::not_found(&id.to_string()))?;
     notify(&mut tx, "run", id).await?;
     commit(tx).await
 }
