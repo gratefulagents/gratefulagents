@@ -394,7 +394,7 @@ fn said(
         (Answerer::Reviewer, _) => "The reviewer allowed this",
     };
     let said = match reason {
-        Some(reason) => format!("{said}: {reason}"),
+        Some(reason) => format!("{said}: {}", theme::quoted(reason)),
         None => said.to_owned(),
     };
     let icon = match by {

@@ -420,7 +420,10 @@ impl PluginsPage {
                 },
             ),
             Some(Status::SignIn) => (mark(theme.warning), "Needs you to sign in".into()),
-            Some(Status::Failed(why)) => (mark(theme.danger), format!("Failed: {why}").into()),
+            Some(Status::Failed(why)) => (
+                mark(theme.danger),
+                format!("Failed: {}", theme::quoted(why)).into(),
+            ),
         };
         let id = |what: &str| SharedString::from(format!("{what}-{}-{name}", *project as u8));
         let open = self.open.contains(name);

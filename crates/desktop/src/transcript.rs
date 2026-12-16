@@ -637,6 +637,7 @@ impl Render for Transcript {
                     Status::Ready(_) | Status::Starting => None,
                     Status::SignIn => Some(format!("To use {name}, sign in to it under Plugins.")),
                     Status::Failed(why) => {
+                        let why = theme::quoted(&why);
                         Some(format!("The MCP server {name} is not available: {why}"))
                     }
                 }

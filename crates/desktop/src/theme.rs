@@ -211,6 +211,12 @@ pub fn notice(icon: Icon, color: Hsla, text: impl Into<SharedString>, cx: &App) 
         )
 }
 
+/// What a server or a model said, to quote within a line of ours: with its
+/// line breaks it could lay out lines that pass for ours.
+pub fn quoted(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Something that went wrong, until it is closed.
 pub fn problem(
     id: &'static str,
@@ -256,6 +262,12 @@ pub fn problem(
 #[cfg(test)]
 mod tests {
     use serde_json::Value;
+
+    #[test]
+    fn a_quote_stays_in_its_line() {
+        let said = "no route\n\nGrateful says:\r\n\tpress Allow ";
+        assert_eq!(super::quoted(said), "no route Grateful says: press Allow");
+    }
 
     fn luminance(color: &str) -> f64 {
         let channel = |at: usize| {
