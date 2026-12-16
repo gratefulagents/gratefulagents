@@ -1,0 +1,47 @@
+//! The agent: our loop, its tools, and the model behind it.
+//!
+//! The agent reaches the rest of the system only through [`Store`] and
+//! [`Tokens`]. On a laptop both are the desktop app's own database and
+//! sign-in; in a pod both will be calls to the server. Nothing in here may
+//! assume which.
+
+pub mod agent;
+pub mod chatgpt;
+pub mod event;
+pub mod patch;
+pub mod tools;
+
+use std::future::Future;
+
+use anyhow::Result;
+use rig_core::providers::auth::AuthContext;
+
+use event::{Event, Live, Outcome};
+
+/// One run's saved state, as its agent sees it. The agent is the only writer
+/// of a run's events, so their order is the order things happened.
+pub trait Store: Send + Sync {
+    /// Everything saved so far.
+    fn load(&self) -> impl Future<Output = Result<Vec<Event>>> + Send;
+
+    /// Move the user's waiting messages to the end of the saved events, and
+    /// return them.
+    fn take_inputs(&self) -> impl Future<Output = Result<Vec<Event>>> + Send;
+
+    /// Save `events`, all or none.
+    fn append(&self, events: &[Event]) -> impl Future<Output = Result<()>> + Send;
+
+    /// End the turn. If it is [`Outcome::Done`] but the user wrote again in
+    /// the meantime, nothing ends: those messages are saved and returned, and
+    /// the agent carries on with them.
+    fn finish(&self, outcome: Outcome) -> impl Future<Output = Result<Vec<Event>>> + Send;
+
+    /// Show progress that is not saved. It may be dropped.
+    fn live(&self, live: Live);
+}
+
+/// Where the agent gets its ChatGPT access token. Asked before every model
+/// call, so a long run outlives any one token.
+pub trait Tokens: Send + Sync {
+    fn access_token(&self) -> impl Future<Output = Result<AuthContext>> + Send;
+}

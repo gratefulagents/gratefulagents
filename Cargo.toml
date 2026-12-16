@@ -1,0 +1,10 @@
+[workspace]
+resolver = "3"
+members = ["crates/desktop","crates/runner","crates/runner-core", "crates/service"]
+
+# GPUI's debug info alone is several gigabytes. Keep it for our own code only.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

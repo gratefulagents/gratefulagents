@@ -1,0 +1,157 @@
+//! Sign-in and one model call against a scripted HTTP client; no network.
+
+use rig_core::completion::CompletionRequest;
+use rig_core::error::ProviderError;
+use rig_core::http_client::DynHttpClient;
+use rig_core::providers::auth::AuthContext;
+use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::chatgpt::{self, DEFAULT_MODEL, Login, SignInMethod, SignInPrompt};
+use serde_json::{Value, json};
+
+/// An unsigned token for `acct_1` that expires in 2100. rig reads the expiry
+/// and the account from the token itself.
+const FRESH: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
+
+fn sse(events: &[Value]) -> MockHttpResponse {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    MockHttpResponse::success_typed(body, "text/event-stream")
+}
+
+fn message(text: &str) -> Value {
+    json!({
+        "type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+        "content": [{"type": "output_text", "text": text, "annotations": []}],
+    })
+}
+
+fn reply(text: &str) -> Vec<Value> {
+    vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"type": "message", "id": "msg_1", "role": "assistant", "content": []}}),
+        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
+               "item_id": "msg_1", "delta": text}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": message(text)}),
+        json!({"type": "response.completed", "response": {
+            "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
+            "model": DEFAULT_MODEL, "output": [message(text)],
+            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+        }}),
+    ]
+}
+
+fn access() -> AuthContext {
+    AuthContext {
+        api_key: "access".to_owned().into(),
+        account_id: Some("acct_1".into()),
+        api_base: None,
+    }
+}
+
+#[tokio::test]
+async fn an_expired_login_refreshes_once_and_the_model_sees_only_the_access_token() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("chatgpt.json"),
+        json!({"access_token": "stale", "refresh_token": "refresh-1", "id_token": null,
+               "expires_at": 1, "account_id": "acct_1"})
+        .to_string(),
+    )
+    .unwrap();
+    let mock = SequencedHttpClient::new([
+        MockHttpResponse::success(
+            json!({"access_token": FRESH, "refresh_token": "refresh-2"}).to_string(),
+        ),
+        sse(&reply("pong")),
+    ]);
+    let http = DynHttpClient::new(mock.clone());
+    let login = Login::open(dir.path(), http.clone());
+
+    let (first, second) = tokio::join!(login.access_token(), login.access_token());
+    let access = first.unwrap();
+    assert_eq!(access, second.unwrap());
+    assert_eq!(access.api_key.expose(), FRESH);
+
+    let response = chatgpt::model(&access, DEFAULT_MODEL, http)
+        .stream(CompletionRequest::new("ping"))
+        .unwrap()
+        .finish()
+        .await
+        .unwrap();
+    assert_eq!(response.text(), "pong");
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2, "one refresh, one model call");
+    assert!(String::from_utf8_lossy(&requests[0].body).contains("refresh-1"));
+    let call = &requests[1];
+    assert_eq!(call.headers["authorization"], format!("Bearer {FRESH}"));
+    assert_eq!(call.headers["chatgpt-account-id"], "acct_1");
+    assert!(!format!("{call:?}").contains("refresh-"));
+
+    // The old refresh token is spent, so losing the new one would sign us out.
+    let stored = std::fs::read_to_string(dir.path().join("chatgpt.json")).unwrap();
+    assert!(
+        stored.contains("refresh-2"),
+        "the new refresh token is kept"
+    );
+}
+
+#[tokio::test]
+async fn without_a_login_nothing_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = SequencedHttpClient::default();
+    let login = Login::open(dir.path(), DynHttpClient::new(mock.clone()));
+
+    assert!(login.access_token().await.is_err());
+    assert!(mock.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_reply_that_stops_early_is_an_error() {
+    let mut events = reply("half an ans");
+    events.pop();
+    let http = DynHttpClient::new(SequencedHttpClient::new([sse(&events)]));
+
+    let result = chatgpt::model(&access(), DEFAULT_MODEL, http)
+        .stream(CompletionRequest::new("ping"))
+        .unwrap()
+        .finish()
+        .await;
+    assert!(
+        matches!(result, Err(ProviderError::Truncated)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn signing_in_with_a_code_shows_the_code_and_keeps_the_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = SequencedHttpClient::new([
+        MockHttpResponse::success(
+            r#"{"device_auth_id":"d1","user_code":"ABCD-1234","interval":1}"#,
+        ),
+        MockHttpResponse::success(r#"{"authorization_code":"code","code_verifier":"verifier"}"#),
+        MockHttpResponse::success(
+            json!({"access_token": FRESH, "refresh_token": "refresh-1", "id_token": FRESH})
+                .to_string(),
+        ),
+    ]);
+    let login = Login::open(dir.path(), DynHttpClient::new(mock));
+    assert!(!login.is_signed_in());
+
+    let (sender, prompts) = std::sync::mpsc::channel();
+    login
+        .sign_in(SignInMethod::DeviceCode, move |prompt| {
+            sender.send(prompt).unwrap();
+        })
+        .await
+        .unwrap();
+
+    let prompts: Vec<_> = prompts.try_iter().collect();
+    assert!(
+        matches!(&prompts[..], [SignInPrompt::Code { url, code }]
+            if code == "ABCD-1234" && url.starts_with("https://")),
+        "{prompts:?}"
+    );
+    assert!(login.is_signed_in());
+    assert_eq!(login.access_token().await.unwrap().api_key.expose(), FRESH);
+}

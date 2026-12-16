@@ -1,0 +1,11 @@
+[package]
+name = "runner"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+runner-core = { version = "0.1.0", path = "../runner-core" }
+service = { version = "0.1.0", path = "../service" }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "signal"] }
