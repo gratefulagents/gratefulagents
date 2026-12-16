@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
-use runner_core::chatgpt::{ChatGpt, Login};
+use runner_core::chatgpt::{self, ChatGpt, Login, ModelChoice};
 use runner_core::event::{Answer, Event, Live, Outcome};
 use runner_core::mcp::Servers;
 use runner_core::sandbox::Sandbox;
@@ -33,6 +33,11 @@ use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use setup::Opener;
+
+/// How long the models ChatGPT listed are taken to be all there are.
+const MODELS_FOR: Duration = Duration::from_secs(300);
+/// How long a run that is being deleted has to stop.
+const STOP_TIME: Duration = Duration::from_secs(10);
 
 /// What [`Service::watch_run`] reports, in order.
 #[derive(Clone, Debug, PartialEq)]
@@ -65,6 +70,8 @@ struct Inner {
     servers: Mutex<HashMap<String, Arc<Servers>>>,
     /// Those started to see how they are.
     checks: Mutex<Vec<Weak<Servers>>>,
+    /// The models ChatGPT last listed, and when.
+    models: tokio::sync::Mutex<Option<(Instant, Vec<ModelChoice>)>>,
     signals: broadcast::Sender<Signal>,
     tasks: TaskTracker,
     /// How a page the user has to see opens.
@@ -79,6 +86,8 @@ struct Running {
     reply: Mutex<Reply>,
     /// The agent left the run waiting for the user's answer.
     asking: AtomicBool,
+    /// Cancelled once the agent is done and nothing of it is left.
+    over: CancellationToken,
 }
 
 #[derive(Clone, Default)]
@@ -122,6 +131,7 @@ impl Service {
             running: Mutex::default(),
             servers: Mutex::default(),
             checks: Mutex::default(),
+            models: tokio::sync::Mutex::default(),
             signals: broadcast::channel(4096).0,
             tasks: TaskTracker::new(),
             opener: Mutex::new(Arc::new(setup::browse)),
@@ -138,6 +148,20 @@ impl Service {
     /// model call.
     pub fn set_tokens(&self, source: Option<Arc<dyn TokenSource>>) {
         *lock(&self.0.tokens) = source;
+    }
+
+    /// The models the user's plan offers, best first.
+    pub async fn models(&self) -> Result<Vec<ModelChoice>> {
+        let mut listed = self.0.models.lock().await;
+        if let Some((at, models)) = &*listed
+            && at.elapsed() < MODELS_FOR
+        {
+            return Ok(models.clone());
+        }
+        let access = runner_core::Tokens::access_token(&RunTokens(self.0.clone())).await?;
+        let models = chatgpt::models(&access, &self.0.http).await?;
+        *listed = Some((Instant::now(), models.clone()));
+        Ok(models)
     }
 
     /// Start a run in the directory `workspace`.
@@ -222,6 +246,57 @@ impl Service {
         Ok(())
     }
 
+    /// Give a run another name.
+    pub async fn rename_run(&self, run: &str, name: &str) -> Result<()> {
+        let title = db::title(name.trim());
+        ensure!(!title.is_empty(), "give the run a name");
+        self.0.db.change_run(run, Some(&title), None).await?;
+        self.0.changed(run);
+        Ok(())
+    }
+
+    /// Have a run use `model`. An agent at work goes on with the one it has
+    /// until it is done.
+    pub async fn set_run_model(&self, run: &str, model: &str) -> Result<()> {
+        let model = model.trim();
+        ensure!(!model.is_empty(), "choose a model");
+        self.0.db.change_run(run, None, Some(model)).await?;
+        self.0.changed(run);
+        Ok(())
+    }
+
+    /// Delete a run and all that was saved of it here, stopping it first if
+    /// it is at work. What it did in its folder stays as it is. Does nothing
+    /// if there is no such run.
+    pub async fn delete_run(&self, run: &str) -> Result<()> {
+        // Again if the user set it going meanwhile.
+        loop {
+            let running = lock(&self.0.running).get(run).cloned();
+            let Some(running) = running else { break };
+            running.cancel.cancel();
+            let stopped = tokio::time::timeout(STOP_TIME, running.over.cancelled());
+            if stopped.await.is_err() {
+                // It can save nothing more once the run is gone.
+                break;
+            }
+        }
+        // A run that asks has kept these.
+        let servers = lock(&self.0.servers).remove(run);
+        drop(servers);
+        if self.0.db.delete_run(run).await? {
+            self.0.changed(run);
+            let outputs = self.0.home.join("outputs").join(run);
+            match std::fs::remove_dir_all(&outputs) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error)
+                        .with_context(|| format!("could not delete {}", outputs.display()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// The runs, newest activity first: now, and again whenever one changes.
     pub fn watch_runs(&self) -> mpsc::Receiver<Vec<Run>> {
         let (sender, receiver) = mpsc::channel(8);
@@ -293,6 +368,7 @@ impl Service {
             cancel: cancel.clone(),
             reply: Mutex::default(),
             asking: AtomicBool::new(false),
+            over: CancellationToken::new(),
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
         self.0.changed(&run.id);
@@ -366,6 +442,7 @@ impl Service {
             }
             drop(all);
             drop(stopped);
+            running.over.cancel();
         });
     }
 }

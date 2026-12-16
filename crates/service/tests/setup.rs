@@ -204,6 +204,13 @@ fn changes(id: &str, change: Value) -> MockHttpResponse {
     calls(id, "change_setup", change)
 }
 
+/// The models ChatGPT lists.
+fn models() -> MockHttpResponse {
+    let model = |id: &str| json!({"slug": id, "display_name": id, "visibility": "list"});
+    let models = [model("gpt-test"), model("gpt-other")];
+    MockHttpResponse::success(json!({"models": models}).to_string())
+}
+
 fn reviewed(decision: &str, reason: &str) -> MockHttpResponse {
     says(&json!({"decision": decision, "reason": reason}).to_string())
 }
@@ -213,7 +220,11 @@ fn undecided() -> MockHttpResponse {
     says("I cannot tell.")
 }
 
+/// What was asked, which is nothing for the list of models.
 fn body(request: &CapturedHttpRequest) -> Value {
+    if request.body.is_empty() {
+        return Value::Null;
+    }
     serde_json::from_slice(&request.body).unwrap()
 }
 
@@ -468,6 +479,7 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
                 "c9",
                 json!({"change": "set_defaults", "model": "gpt-other"}),
             ),
+            models(),
             says("Nothing changed."),
         ],
         servers,
@@ -508,7 +520,7 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
         assert!(output.contains("did not allow"), "{output}");
     }
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 10);
+    assert_eq!(requests.len(), 11);
     assert!(!fixture.home.path().join("settings.json").exists());
     assert_eq!(fixture.file("AGENTS.md"), "Use tabs.\n");
     assert!(old.join("SKILL.md").exists());
@@ -1297,6 +1309,8 @@ async fn the_model_for_new_runs_changes_and_this_run_keeps_its_own() {
         [
             changes("c1", json!({"change": "set_mode", "mode": "auto"})),
             changes("c2", json!({"change": "set_defaults", "model": "gpt test"})),
+            changes("c4", json!({"change": "set_defaults", "model": "gpt-best"})),
+            models(),
             changes(
                 "c3",
                 json!({"change": "set_defaults", "model": "gpt-other"}),
@@ -1318,7 +1332,14 @@ async fn the_model_for_new_runs_changes_and_this_run_keeps_its_own() {
     assert_eq!(scope, "model: gpt-other");
     fixture.answer(&run, "c3", Answer::Once).await;
     let updates = finished(&fixture.service, &run).await;
-    for (id, why) in [("c1", "not in the form"), ("c2", "cannot name a model")] {
+    for (id, why) in [
+        ("c1", "not in the form"),
+        ("c2", "cannot name a model"),
+        (
+            "c4",
+            "there is no model gpt-best. There are: gpt-test, gpt-other",
+        ),
+    ] {
         assert!(!asked_about(&updates, id), "{id}");
         assert!(result(&updates, id).1.contains(why), "{id}");
     }

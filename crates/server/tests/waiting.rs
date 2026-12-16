@@ -306,4 +306,36 @@ mod postgres {
         let gone = a.runner(&second).load().await.unwrap_err();
         assert_eq!(gone.code, Code::Replaced);
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_deleted_runs_disk_is_deleted_though_it_fails_at_first() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let stubborn = Stubborn::default();
+        let launches = stubborn.launches.clone();
+        let a = Replica::launching(&database, &openai, stubborn).await;
+        let (run, first) = finished(&a, &launches, "go").await;
+        let (kept, _) = finished(&a, &launches, "kept").await;
+        a.client().delete_run(&run.id).await.unwrap();
+        eventually("the disk is deleted", || async {
+            launches.forgotten() == std::slice::from_ref(&run.id)
+        })
+        .await;
+        // Stopped each time, which is safe to repeat.
+        assert!(launches.stopped().iter().all(|stopped| *stopped == first));
+
+        let mut connection = database.connect().await;
+        for (table, left) in [("runs", 1), ("events", 2), ("inputs", 0), ("launches", 0)] {
+            let count = format!("SELECT COUNT(*) FROM {table}");
+            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
+                .fetch_one(&mut connection)
+                .await
+                .unwrap();
+            assert_eq!(count, left, "{table}");
+        }
+        // What other runs saved still cannot be taken away.
+        let erased = sqlx::query("DELETE FROM events").execute(&mut connection);
+        let why = erased.await.unwrap_err().to_string();
+        assert!(why.contains("events are only ever added"), "{why}");
+        assert_eq!(a.client().runs().await.unwrap()[0].id, kept.id);
+    }
 }

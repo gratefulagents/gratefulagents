@@ -21,6 +21,7 @@ use gpui_kit::*;
 use service::Status;
 
 use crate::app::{App, FindRun, NewRun, SignIn, ToggleSidebar};
+use crate::manage;
 use crate::runs::{Listed, Place};
 use crate::settings;
 use crate::theme;
@@ -244,6 +245,7 @@ impl App {
             None => run.title.clone(),
         };
         let marked = run.clone();
+        let (app, managed) = (cx.entity().downgrade(), run.id.clone());
         SidebarMenuItem::new(run.title.clone())
             .id(SharedString::from(run.id.id.clone()))
             .accessibility_label(how)
@@ -254,6 +256,7 @@ impl App {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.show(Some(id.clone()), window, cx);
             }))
+            .context_menu(move |menu, _, _| manage::run_menu(menu, &app, &managed))
             .suffix(move |_, cx| {
                 h_flex()
                     .flex_none()

@@ -343,10 +343,9 @@ impl Cluster {
         self.until_gone(&left).await;
         assert_eq!(again().await, "the disk holds what was left");
 
-        // The finished pod holds the disk until it is deleted.
+        // The finished pods that hold the disk go before it.
         self.operator.forget(&left.run).await.unwrap();
         assert_eq!(again().await, "the disk holds nothing");
-        self.until_gone(&finds).await;
         self.operator.forget(&left.run).await.unwrap();
         until("the disk to be gone", || async {
             let disk = self.disks().get_opt(&disk_name(&left.run)).await;

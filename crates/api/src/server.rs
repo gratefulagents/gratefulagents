@@ -15,10 +15,14 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::{
-    AccessToken, AnswerTo, Code, Empty, Error, GitHubStatus, HEARTBEAT, LiveText, Loaded,
-    LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run, Runner, STOP_POLL,
-    Save, Saved, Stop, Update, routes,
+    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LiveText,
+    Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run, Runner,
+    STOP_POLL, Save, Saved, Stop, Update, routes,
 };
+
+/// What a server says to a route, or a method on one, that it does not have.
+pub(crate) const NO_ROUTE: &str = "There is no such route.";
+pub(crate) const NO_METHOD: &str = "That route does not take this method.";
 
 /// Who sent a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +62,11 @@ pub trait Server: Send + Sync + 'static {
     /// Newest activity first.
     fn runs(&self) -> impl Future<Output = Result<Vec<Run>>> + Send;
     fn run(&self, run: &str) -> impl Future<Output = Result<Run>> + Send;
+    /// Make `change`, already checked. It does not count as activity.
+    fn change_run(&self, run: &str, change: ChangeRun) -> impl Future<Output = Result<Run>> + Send;
+    /// Delete the run and all it saved, then stop its runner and delete its
+    /// disk. Does nothing if there is no such run.
+    fn delete_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// The runs now, and again whenever one changes.
     fn watch_runs(&self) -> impl Future<Output = Result<mpsc::Receiver<Vec<Run>>>> + Send;
     /// Leave `text` for the agent. If the run is not running, it is now, with
@@ -81,7 +90,8 @@ pub trait Server: Send + Sync + 'static {
 
     // A runner's. Each checks, in the same step as what it does, that
     // `runner` is its run's latest and the run is running, or answers
-    // `Code::Replaced`. A repeated save is answered before the status check.
+    // `Code::Replaced`, as [`router`] does if the run was deleted. A repeated
+    // save is answered before the status check.
 
     fn load(&self, runner: &Runner) -> impl Future<Output = Result<Loaded>> + Send;
     /// Apply `save`, already checked, by the rule in the crate's comment.
@@ -171,7 +181,10 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         )
         .route(routes::RUNS, get(runs::<S>).post(create_run::<S>))
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
-        .route(routes::RUN, get(run::<S>))
+        .route(
+            routes::RUN,
+            get(run::<S>).patch(change_run::<S>).delete(delete_run::<S>),
+        )
         .route(routes::WATCH_RUN, get(watch_run::<S>))
         .route(routes::MESSAGES, post(send_message::<S>))
         .route(routes::ANSWER, post(answer::<S>))
@@ -182,10 +195,8 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
         .route(routes::RUNNER_TOKEN, get(runner_token::<S>))
-        .fallback(|| async { Error::new(Code::NotFound, "There is no such route.") })
-        .method_not_allowed_fallback(|| async {
-            Error::new(Code::BadRequest, "That route does not take this method.")
-        })
+        .fallback(|| async { Error::new(Code::NotFound, NO_ROUTE) })
+        .method_not_allowed_fallback(|| async { Error::new(Code::BadRequest, NO_METHOD) })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(server)
 }
@@ -250,6 +261,24 @@ async fn run<S: Server>(State(server): Shared<S>, _: User, RunId(run): RunId) ->
     Ok(ok(&server.run(&run).await?))
 }
 
+async fn change_run<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(change): Json<ChangeRun>,
+) -> Result<Response> {
+    Ok(ok(&server.change_run(&run, change.checked()?).await?))
+}
+
+async fn delete_run<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+) -> Result<Response> {
+    server.delete_run(&run).await?;
+    Ok(ok(&Empty {}))
+}
+
 async fn watch_run<S: Server>(
     State(server): Shared<S>,
     _: User,
@@ -289,7 +318,7 @@ async fn cancel_run<S: Server>(
 }
 
 async fn load<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
-    Ok(ok(&server.load(&runner).await?))
+    Ok(ok(&server.load(&runner).await.map_err(deleted)?))
 }
 
 async fn save<S: Server>(
@@ -298,7 +327,7 @@ async fn save<S: Server>(
     Json(save): Json<Save>,
 ) -> Result<Response> {
     save.change.check()?;
-    let saved: Saved = server.save(&runner, save).await?;
+    let saved: Saved = server.save(&runner, save).await.map_err(deleted)?;
     Ok(ok(&saved))
 }
 
@@ -307,13 +336,13 @@ async fn live<S: Server>(
     Own(runner): Own,
     Json(live): Json<LiveText>,
 ) -> Result<Response> {
-    server.live(&runner, live).await?;
+    server.live(&runner, live).await.map_err(deleted)?;
     Ok(ok(&Empty {}))
 }
 
 async fn stopped<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
     let stop = match tokio::time::timeout(STOP_POLL, server.stopped(&runner)).await {
-        Ok(stopped) => stopped.map(|()| true)?,
+        Ok(stopped) => stopped.map(|()| true).map_err(deleted)?,
         Err(_) => false,
     };
     Ok(ok(&Stop { stop }))
@@ -321,14 +350,24 @@ async fn stopped<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Resul
 
 async fn next<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
     let work = match tokio::time::timeout(STOP_POLL, server.next(&runner)).await {
-        Ok(next) => next.map(|()| true)?,
+        Ok(next) => next.map(|()| true).map_err(deleted)?,
         Err(_) => false,
     };
     Ok(ok(&NextWork { work }))
 }
 
 async fn runner_token<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
-    Ok(ok(&server.runner_token(&runner).await?))
+    let token = server.runner_token(&runner).await.map_err(deleted)?;
+    Ok(ok(&token))
+}
+
+/// What a runner hears about its own run: that the run is gone means that it
+/// is to go too.
+fn deleted(error: Error) -> Error {
+    match error.code {
+        Code::NotFound => Error::replaced(),
+        _ => error,
+    }
 }
 
 pub(crate) fn json(status: StatusCode, value: &impl Serialize) -> Response {

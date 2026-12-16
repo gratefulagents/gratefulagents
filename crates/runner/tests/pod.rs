@@ -949,6 +949,12 @@ async fn a_pod_waits_for_the_next_message() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert!(pod.child.try_wait().unwrap().is_none(), "it waits");
 
+    // Another model is used from the next turn on.
+    let other = api::ChangeRun {
+        model: Some("gpt-other".into()),
+        ..Default::default()
+    };
+    client.change_run(&run.id, &other).await.unwrap();
     client
         .send_message(&run.id, "What does it say?")
         .await
@@ -984,7 +990,13 @@ async fn a_pod_waits_for_the_next_message() {
     let another = world.server.launches().next_within(Duration::ZERO).await;
     assert_eq!(another, None, "one pod did it all");
     let requests = world.model.requests();
-    assert_eq!(requests.len(), 6);
+    let models: Vec<Value> = requests
+        .iter()
+        .map(|request| serde_json::from_str::<Value>(request).unwrap()["model"].clone())
+        .collect();
+    assert_eq!(models.len(), 6);
+    assert!(models[..2].iter().all(|model| *model != "gpt-other"));
+    assert!(models[2..].iter().all(|model| *model == "gpt-other"));
     assert!(!requests.iter().any(|r| r.contains("From Grateful")));
 }
 

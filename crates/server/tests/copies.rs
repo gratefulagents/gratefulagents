@@ -624,6 +624,32 @@ mod postgres {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_deleted_as_its_runner_starts_leaves_no_runner() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let slow = Slow::default();
+        let a = Replica::launching(&database, &openai, slow.clone()).await;
+        let b = Replica::launching(&database, &openai, slow.clone()).await;
+        let run = new_run("go");
+        *lock(&slow.hold) = Some(run.id.clone());
+        a.client().create_run(&run).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        b.client().delete_run(&run.id).await.unwrap();
+        assert!(a.client().runs().await.unwrap().is_empty());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(lock(&slow.done).is_empty(), "the start comes first");
+        slow.release.notify_one();
+        let want = [
+            format!("start {} 1", run.id),
+            format!("stop {} 1", run.id),
+            format!("forget {}", run.id),
+        ];
+        eventually("its runner is stopped and its disk deleted", || async {
+            *lock(&slow.done) == want
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_runner_that_ignores_stop_is_stopped_by_force() {
         let (database, openai) = (Database::new().await, OpenAi::start().await);
         let launches = Launches::default();

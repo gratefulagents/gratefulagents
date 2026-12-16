@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::chatgpt::ModelChoice;
 use crate::connectors::{self, Connector};
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
@@ -59,6 +60,9 @@ pub trait Setup: Send + Sync {
     async fn skills(&self) -> Result<Vec<Skill>>;
     /// What new runs start with.
     async fn defaults(&self) -> Result<Defaults>;
+
+    /// The models there are to choose from.
+    async fn models(&self) -> Result<Vec<ModelChoice>>;
 }
 
 /// What new runs start with, where the user chose.
@@ -336,6 +340,15 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             (scope, reason, Vec::new())
         }
         Change::SetDefaults { model } => {
+            // Without the list it is up to the user, who may know.
+            if let Ok(models) = setup.models().await {
+                let names: Vec<&str> = models.iter().map(|choice| &*choice.id).collect();
+                ensure!(
+                    names.contains(&&**model),
+                    "there is no model {model}. There are: {}",
+                    names.join(", ")
+                );
+            }
             let now = setup.defaults().await?;
             let reason = format!(
                 "Change the model new runs use, now {}? Runs under way keep their own.",

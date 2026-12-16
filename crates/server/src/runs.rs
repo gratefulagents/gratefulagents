@@ -2,8 +2,8 @@
 //! `api` crate's comment. Every change locks the run's row first.
 
 use api::{
-    AnswerTo, Change, Code, Error, LiveItem, LiveText, Loaded, NewRun, Result, Run, Runner, Save,
-    Saved, Status, title,
+    AnswerTo, Change, ChangeRun, Code, Error, LiveItem, LiveText, Loaded, NewRun, Result, Run,
+    Runner, Save, Saved, Status, title,
 };
 use runner_core::event::{Answerer, Event, Live, Outcome};
 use sqlx::postgres::PgRow;
@@ -173,6 +173,49 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     notify(&mut tx, "launch", id).await?;
     commit(tx).await?;
     Ok(state.run)
+}
+
+pub(crate) async fn change(server: &PgServer, id: Uuid, change: ChangeRun) -> Result<Run> {
+    let mut tx = begin(&server.0.pool).await?;
+    let changed = sqlx::query(
+        "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model) \
+         WHERE id = $1 RETURNING *",
+    )
+    .bind(id)
+    .bind(change.title.as_deref().map(plain))
+    .bind(change.model.as_deref().map(plain))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(db)?;
+    let changed = changed.ok_or_else(|| Error::not_found(&id.to_string()))?;
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await?;
+    Ok(read_state(&changed)?.run)
+}
+
+/// Delete the run with its events and inputs. Stopping its runner and then
+/// deleting its disk are saved in the same step, and outlast it.
+pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = match lock(&mut tx, id).await {
+        Err(error) if error.code == Code::NotFound => return Ok(()),
+        state => state?,
+    };
+    // Nothing that was still due matters now. A start underway comes before
+    // the stop.
+    for gone in [
+        "DELETE FROM launches WHERE run_id = $1",
+        "DELETE FROM replies WHERE run_id = $1",
+        "DELETE FROM runs WHERE id = $1",
+    ] {
+        let gone = sqlx::query(gone).bind(id).execute(&mut *tx);
+        gone.await.map_err(db)?;
+    }
+    queue(&mut tx, id, state.attempt, "stop").await?;
+    queue(&mut tx, id, state.attempt, "forget").await?;
+    notify(&mut tx, "run", id).await?;
+    notify(&mut tx, "launch", id).await?;
+    commit(tx).await
 }
 
 pub(crate) async fn send_message(server: &PgServer, id: Uuid, text: &str) -> Result<()> {
@@ -382,10 +425,14 @@ pub(crate) async fn ended(server: &PgServer, runner: &Runner, why: &str) -> Resu
 
 /// `runner` is gone, so it waits no more. If it was at work, the run is
 /// interrupted, and the user's next message starts it again. If it had not
-/// taken up its work yet, a new runner does.
+/// taken up its work yet, a new runner does. Nothing is left to do for a
+/// deleted run.
 pub(crate) async fn end(tx: &mut Tx, runner: &Runner, why: &str) -> Result<()> {
     let id = run_id(&runner.run)?;
-    let state = lock(tx, id).await?;
+    let state = match lock(tx, id).await {
+        Err(error) if error.code == Code::NotFound => return Ok(()),
+        state => state?,
+    };
     if runner.attempt != state.attempt {
         return Ok(());
     }
@@ -460,7 +507,11 @@ pub(crate) async fn next(server: &PgServer, runner: &Runner, idle: Duration) -> 
 /// is no longer needed.
 pub(crate) async fn crowded(server: &PgServer, runner: &Runner) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
-    let state = read(&mut *tx, run_id(&runner.run)?).await?;
+    let state = match read(&mut *tx, run_id(&runner.run)?).await {
+        // It is about to be stopped.
+        Err(error) if error.code == Code::NotFound => return Ok(()),
+        state => state?,
+    };
     if state.leads(runner).is_ok() {
         make_room(&mut tx).await?;
     }

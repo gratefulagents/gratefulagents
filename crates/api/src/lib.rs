@@ -19,6 +19,11 @@
 //! - **A runner that goes away** without ending its run leaves it interrupted,
 //!   with [`Run::problem`] saying why. The launcher tells the server through
 //!   [`Ended`]. The user's next message starts a new runner.
+//! - **A deleted run** is gone at once, with all it saved. Its runner is
+//!   stopped and its disk deleted after that, and whatever the runner still
+//!   asks for is answered [`Code::Replaced`].
+//! - **The model** of a run is read as each turn starts, so a change made
+//!   while its runner is at work counts from the next one.
 //! - **Events** are numbered from 1 without gaps, and only ever added. Only a
 //!   runner adds them. What the user says waits as an input until the runner
 //!   takes it. Changes to one run happen one at a time.
@@ -144,9 +149,6 @@ impl NewRun {
     /// run with this.
     pub fn checked(self) -> Result<Self> {
         let bad = |message: &str| Err(Error::new(Code::BadRequest, message));
-        let plain = |text: &str| {
-            !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control())
-        };
         let (repo, branch, model) = (self.repo.trim(), self.branch.trim(), self.model.trim());
         if uuid::Uuid::parse_str(&self.id).is_err() {
             return bad("The run's id must be a UUID.");
@@ -176,7 +178,39 @@ impl NewRun {
     }
 }
 
-/// A run's title: the first line of its prompt, shortened.
+fn plain(text: &str) -> bool {
+    !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// What to change about a run. What is left out stays as it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeRun {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// For its turns from the next one on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl ChangeRun {
+    /// This change as it is made, or what is wrong with it.
+    pub fn checked(self) -> Result<Self> {
+        let title = self.title.map(|text| title(text.trim()));
+        let model = self.model.map(|model| model.trim().to_owned());
+        let bad = |message: &str| Err(Error::new(Code::BadRequest, message));
+        if title.as_ref().is_some_and(String::is_empty) {
+            return bad("Give the run a name.");
+        }
+        if model.as_ref().is_some_and(|model| !plain(model)) {
+            return bad("Choose a model.");
+        }
+        Ok(Self { title, model })
+    }
+}
+
+/// A run's title: the first line of its prompt, or of the name the user gave
+/// it, shortened.
 pub fn title(prompt: &str) -> String {
     const MAX: usize = 80;
     let line = prompt.lines().next().unwrap_or_default().trim();

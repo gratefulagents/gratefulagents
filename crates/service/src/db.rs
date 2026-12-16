@@ -123,6 +123,43 @@ impl Db {
         Ok(run)
     }
 
+    /// Give the run another title or model, which does not count as activity.
+    pub async fn change_run(
+        &self,
+        run: &str,
+        title: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model)
+             WHERE id = $1 RETURNING id",
+        )
+        .bind(run)
+        .bind(title)
+        .bind(model)
+        .fetch_optional(&self.0)
+        .await?
+        .with_context(|| format!("there is no run {run}"))?;
+        Ok(())
+    }
+
+    /// Delete the run with its events and inputs. Whether there was one.
+    pub async fn delete_run(&self, run: &str) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        for of_run in [
+            "DELETE FROM inputs WHERE run_id = $1",
+            "DELETE FROM events WHERE run_id = $1",
+        ] {
+            sqlx::query(of_run).bind(run).execute(&mut *tx).await?;
+        }
+        let deleted = sqlx::query("DELETE FROM runs WHERE id = $1")
+            .bind(run)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(deleted.rows_affected() > 0)
+    }
+
     pub async fn runs(&self) -> Result<Vec<Run>> {
         sqlx::query("SELECT * FROM runs ORDER BY updated_at DESC, id DESC")
             .fetch_all(&self.0)
@@ -387,7 +424,9 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
     })
 }
 
-fn title(prompt: &str) -> String {
+/// A run's title: the first line of its prompt, or of the name the user gave
+/// it, shortened.
+pub fn title(prompt: &str) -> String {
     const MAX: usize = 80;
     let line = prompt.lines().next().unwrap_or_default().trim();
     if line.chars().count() <= MAX {

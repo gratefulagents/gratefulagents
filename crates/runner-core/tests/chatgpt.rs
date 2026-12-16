@@ -289,3 +289,52 @@ async fn a_refresh_under_way_finishes_before_the_login_is_handed_over() {
     assert_eq!(handed.refresh_token, "refresh-2");
     assert_eq!(handed.access_token, FRESH);
 }
+
+#[tokio::test]
+async fn the_models_to_choose_from_are_those_the_plan_lists() {
+    let model = |id: &str, visibility: &str, priority: i64, window: i64| {
+        json!({"slug": id, "display_name": id.to_uppercase(), "description": "For work.",
+               "visibility": visibility, "priority": priority, "context_window": window,
+               "supported_reasoning_levels": [{"effort": "low", "description": ""}]})
+    };
+    let list = json!({"models": [
+        model("second", "list", 2, 272_000),
+        model("hidden", "hide", 1, 272_000),
+        model("small", "list", 3, 128_000),
+        {"slug": "of another form"},
+        model("first", "list", 1, 500_000),
+    ]});
+    let mock = SequencedHttpClient::new([
+        MockHttpResponse::success(list.to_string()),
+        MockHttpResponse::success("<html>"),
+        MockHttpResponse::error(
+            http_client::StatusCode::SERVICE_UNAVAILABLE,
+            "<html>a whole page</html>",
+        ),
+    ]);
+    let http = DynHttpClient::new(mock.clone());
+    let models = chatgpt::models(&access(), &http).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|model| &*model.id).collect();
+    assert_eq!(ids, ["first", "second"]);
+    assert_eq!(
+        (&*models[0].name, &*models[0].about),
+        ("FIRST", "For work.")
+    );
+    let asked = &mock.requests()[0];
+    assert!(
+        asked
+            .uri
+            .starts_with("https://chatgpt.com/backend-api/codex/models?client_version=")
+    );
+    assert_eq!(asked.headers["authorization"], "Bearer access");
+    assert_eq!(asked.headers["chatgpt-account-id"], "acct_1");
+
+    // Not what came instead, which can be a whole web page.
+    for why in ["", "it answered 503 Service Unavailable"] {
+        let error = chatgpt::models(&access(), &http).await.unwrap_err();
+        let error = format!("{error:#}");
+        let start = "could not ask ChatGPT which models there are: ";
+        assert!(error.starts_with(start), "{error}");
+        assert!(error.ends_with(why) && !error.contains("<html>"), "{error}");
+    }
+}

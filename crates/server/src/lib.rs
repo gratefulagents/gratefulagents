@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use api::{
-    AccessToken, AnswerTo, Caller, Code, Ended, Error, GitHubStatus, Launcher, LiveText, Loaded,
-    LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Update,
+    AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher, LiveText,
+    Loaded, LoginStatus, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -299,6 +299,18 @@ impl api::Server for PgServer {
 
     async fn run(&self, run: &str) -> Result<Run> {
         Ok(runs::read(&self.0.pool, run_id(run)?).await?.run)
+    }
+
+    async fn change_run(&self, run: &str, change: ChangeRun) -> Result<Run> {
+        runs::change(self, run_id(run)?, change).await
+    }
+
+    async fn delete_run(&self, run: &str) -> Result<()> {
+        match run_id(run) {
+            Ok(id) => runs::delete(self, id).await,
+            // There is no such run.
+            Err(_) => Ok(()),
+        }
     }
 
     async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<Run>>> {

@@ -13,10 +13,12 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Change, Code, Empty, Error, GitHubStatus, HEARTBEAT, LiveItem, LiveText,
-    Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run, STOP_POLL,
-    Save, Saved, Stop, Update, routes,
+    AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT,
+    LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin,
+    Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
+
+use crate::server::{NO_METHOD, NO_ROUTE};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,6 +121,22 @@ impl Client {
 
     pub async fn run(&self, run: &str) -> Result<Run> {
         self.http.get(routes::RUN, Some(run)).await
+    }
+
+    pub async fn change_run(&self, run: &str, change: &ChangeRun) -> Result<Run> {
+        let url = self.http.url(routes::RUN, Some(run));
+        self.http
+            .send(Method::PATCH, url, Some(change), Repeat::Safe)
+            .await
+    }
+
+    /// Delete the run with all it saved, whatever it is doing.
+    pub async fn delete_run(&self, run: &str) -> Result<()> {
+        let url = self.http.url(routes::RUN, Some(run));
+        let deleted = self
+            .http
+            .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
+        deleted.await.map(|Empty {}| ())
     }
 
     /// The runs now, and again whenever one changes. Reconnects by itself
@@ -688,7 +706,10 @@ fn cause(error: &(dyn std::error::Error + 'static)) -> String {
 /// of ours in it says only that the server was out of reach, not whether the
 /// request got there first.
 fn refused(status: StatusCode, body: &[u8]) -> Failure {
-    if let Ok(error) = serde_json::from_slice::<Error>(body) {
+    if let Ok(mut error) = serde_json::from_slice::<Error>(body) {
+        if [NO_ROUTE, NO_METHOD].contains(&&*error.message) {
+            error.message = "The server is older than this app and cannot do this yet.".into();
+        }
         return Failure::Answered(error);
     }
     let message = format!("The server is out of reach ({status}).");

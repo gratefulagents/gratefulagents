@@ -1021,3 +1021,110 @@ async fn runs_here_can_get_their_tokens_elsewhere() {
     assert_eq!(sent(0), "Bearer from-the-server");
     assert_eq!(sent(1), format!("Bearer {TOKEN}"));
 }
+
+fn models(ids: &[&str]) -> MockHttpResponse {
+    let model = |id: &&str| {
+        json!({"slug": id, "display_name": id, "visibility": "list",
+                                     "context_window": 272_000})
+    };
+    let models: Vec<Value> = ids.iter().map(model).collect();
+    MockHttpResponse::success(json!({"models": models}).to_string())
+}
+
+#[tokio::test]
+async fn a_run_gets_another_name_and_goes_on_with_another_model() {
+    let fixture = Fixture::new([
+        models(&["gpt-test", "gpt-other"]),
+        reply(&[says("One.")]),
+        reply(&[says("Two.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    // The list is asked for once in a while only.
+    assert_eq!(service.models().await.unwrap()[1].id, "gpt-other");
+    service.models().await.unwrap();
+
+    let run = fixture.start("Say one").await;
+    until(service, &run, finished).await;
+    let before = now(service, &run).await;
+    service.rename_run(&run.id, " Counting\nup").await.unwrap();
+    service.set_run_model(&run.id, "gpt-other").await.unwrap();
+    let after = now(service, &run).await;
+    assert_eq!((&*after.title, &*after.model), ("Counting", "gpt-other"));
+    assert_eq!(after.updated_at, before.updated_at, "it is not activity");
+    service.send_message(&run.id, "and two").await.unwrap();
+    until(
+        service,
+        &run,
+        |update| matches!(update, Update::Saved { seq, .. } if *seq == 6),
+    )
+    .await;
+
+    let asked = fixture.http.requests();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(body(&asked[1])["model"], "gpt-test");
+    assert_eq!(body(&asked[2])["model"], "gpt-other");
+    assert!(body(&asked[2])["input"].to_string().contains("One."));
+
+    assert!(service.rename_run(&run.id, " ").await.is_err());
+    assert!(service.rename_run("none", "x").await.is_err());
+    assert!(service.set_run_model(&run.id, "").await.is_err());
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_run_deleted_at_work_is_stopped_and_leaves_only_its_work() {
+    let command = "echo kept > work.txt; seq 1 20000; echo $$ > pid.txt; sleep 60";
+    let fixture = Fixture::new([
+        reply(&[says("Hello.")]),
+        reply(&[calls("c1", "shell", json!({"command": "seq 1 20000"}))]),
+        reply(&[calls("c2", "shell", json!({"command": command}))]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let other = fixture.start("Stay").await;
+    until(service, &other, finished).await;
+    let run = fixture.start("Work").await;
+    let pid = fixture.workspace.path().join("pid.txt");
+    let working = async {
+        while std::fs::read_to_string(&pid).unwrap_or_default().is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), working)
+        .await
+        .expect("the command to start");
+    let outputs = fixture.home.path().join("outputs").join(&run.id);
+    assert!(outputs.exists(), "long output is kept in full there");
+
+    let mut runs = service.watch_runs();
+    assert_eq!(runs.recv().await.unwrap().len(), 2);
+    service.delete_run(&run.id).await.unwrap();
+    let left = async {
+        loop {
+            let runs = runs.recv().await.unwrap();
+            if runs.len() == 1 {
+                return runs;
+            }
+        }
+    };
+    let left = tokio::time::timeout(Duration::from_secs(5), left).await;
+    assert_eq!(left.unwrap()[0].id, other.id);
+    assert!(!outputs.exists());
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let alive = std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .unwrap();
+    assert!(!alive.status.success(), "its command is stopped");
+    let work = fixture.workspace.path().join("work.txt");
+    assert_eq!(std::fs::read_to_string(work).unwrap(), "kept\n");
+
+    assert!(service.send_message(&run.id, "more").await.is_err());
+    service.delete_run(&run.id).await.unwrap();
+    // Nothing but a run's own folder can be meant.
+    service.delete_run("").await.unwrap();
+    service.delete_run("..").await.unwrap();
+    assert!(fixture.home.path().join("grateful.db").exists());
+    assert!(!saved(&until(service, &other, finished).await).is_empty());
+}

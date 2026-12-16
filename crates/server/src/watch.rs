@@ -263,6 +263,8 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
         .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .await
         .map_err(db)?;
+    // A deleted run's watches end.
+    runs::read(&mut *tx, run).await?;
     let events = runs::events_after(&mut tx, run, after).await?;
     let waiting = runs::inputs(&mut tx, run)
         .await?

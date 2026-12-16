@@ -12,9 +12,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Caller, Change, Code, Ended, Error, GitHubAccount, GitHubStatus,
-    Launcher, LiveItem, LiveText, Loaded, LoginStatus, NewRun, PushLogin, Result, Run, Runner,
-    Save, Saved, Server, Status, Update, title,
+    AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
+    GitHubStatus, Launcher, LiveItem, LiveText, Loaded, LoginStatus, NewRun, PushLogin, Result,
+    Run, Runner, Save, Saved, Server, Status, Update, title,
 };
 
 pub(crate) struct Memory {
@@ -73,11 +73,16 @@ struct Reply {
     text: String,
 }
 
-/// A runner to start, once the one before it is stopped.
-struct Launch {
-    before: Option<Runner>,
-    runner: Runner,
-    run: Run,
+/// What the launcher is to do.
+enum Launch {
+    /// Start a runner, once the one before it is stopped.
+    Start {
+        before: Option<Runner>,
+        runner: Runner,
+        run: Run,
+    },
+    /// Stop the last runner of a deleted run, and delete its disk.
+    Delete(Runner),
 }
 
 impl Memory {
@@ -209,7 +214,7 @@ impl Entry {
         self.run.status = Status::Running;
         self.run.problem = None;
         self.touch();
-        Some(Launch {
+        Some(Launch::Start {
             before,
             runner: runner(self.attempt),
             run: self.run.clone(),
@@ -325,7 +330,11 @@ impl Entry {
 
 impl Ended for Memory {
     async fn ended(&self, runner: &Runner, why: &str) -> Result<()> {
-        self.change(&runner.run, |entry| Ok(((), entry.ended(runner, why))))
+        match self.change(&runner.run, |entry| Ok(((), entry.ended(runner, why)))) {
+            // Its run was deleted.
+            Err(error) if error.code == Code::NotFound => Ok(()),
+            ended => ended,
+        }
     }
 
     /// Nothing here runs out of room.
@@ -439,6 +448,31 @@ impl Server for Memory {
 
     async fn run(&self, run: &str) -> Result<Run> {
         Ok(self.shared.lock().entry(run)?.run.clone())
+    }
+
+    async fn change_run(&self, run: &str, change: ChangeRun) -> Result<Run> {
+        self.change(run, |entry| {
+            let run = &mut entry.run;
+            if let Some(title) = change.title {
+                run.title = title;
+            }
+            if let Some(model) = change.model {
+                run.model = model;
+            }
+            Ok((run.clone(), None))
+        })
+    }
+
+    async fn delete_run(&self, run: &str) -> Result<()> {
+        let Some(entry) = self.shared.lock().runs.remove(run) else {
+            return Ok(());
+        };
+        self.shared.changes.send_replace(());
+        let _ = self.launches.send(Launch::Delete(Runner {
+            run: run.into(),
+            attempt: entry.attempt,
+        }));
+        Ok(())
     }
 
     async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<Run>>> {
@@ -586,18 +620,25 @@ impl Server for Memory {
     }
 }
 
-/// Start each runner in turn, once the one before it is stopped.
+/// Do each launch in turn.
 async fn launch(
     shared: Arc<Shared>,
     launcher: impl Launcher,
     mut queue: mpsc::UnboundedReceiver<Launch>,
 ) {
-    while let Some(Launch {
-        before,
-        runner,
-        run,
-    }) = queue.recv().await
-    {
+    while let Some(launch) = queue.recv().await {
+        let (before, runner, run) = match launch {
+            Launch::Start {
+                before,
+                runner,
+                run,
+            } => (before, runner, run),
+            Launch::Delete(runner) => {
+                let _ = launcher.stop(&runner).await;
+                let _ = launcher.forget(&runner.run).await;
+                continue;
+            }
+        };
         if let Some(before) = before {
             let _ = launcher.stop(&before).await;
         }

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use runner_core::chatgpt::ModelChoice;
 use runner_core::connectors;
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::setup::{self as agent, Change, Defaults, Setup};
@@ -299,6 +300,10 @@ impl Setup for RunSetup {
 
     async fn defaults(&self) -> Result<Defaults> {
         self.service.defaults()
+    }
+
+    async fn models(&self) -> Result<Vec<ModelChoice>> {
+        self.service.models().await
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {

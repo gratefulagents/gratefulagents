@@ -19,12 +19,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::chatgpt::{DEFAULT_MODEL, SignInMethod, SignInPrompt};
+use runner_core::chatgpt::{SignInMethod, SignInPrompt};
 use runner_core::sandbox;
 use service::Status;
 
 use crate::cloud::{self, Reach};
 use crate::finder::{Chosen, Finder, Goal};
+use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::plugins::PluginsPage;
 use crate::repository::Repository;
 use crate::runs::{self, Listed, Place, RunId, Runs};
@@ -78,7 +79,7 @@ const ALLOWS: &str = if sandbox::ENFORCED {
 const IN_CLOUD: &str = "Grateful works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.";
 
 pub struct App {
-    runs: Runs,
+    pub(crate) runs: Runs,
     pub(crate) list: Vec<Listed>,
     /// When each run at work started, if that was seen.
     since: HashMap<RunId, Option<Instant>>,
@@ -93,8 +94,9 @@ pub struct App {
     pub(crate) listed_more: HashMap<SharedString, usize>,
     finder: Option<(Entity<Finder>, Subscription)>,
     focus: FocusHandle,
-    /// The model new runs here use.
-    model: SharedString,
+    /// The model new runs use.
+    pub(crate) model: SharedString,
+    pub(crate) models: Models,
     _answers: Option<Subscription>,
     /// The folder for the next new run here.
     folder: Option<PathBuf>,
@@ -153,13 +155,13 @@ impl App {
         composer.update(cx, |composer, cx| composer.focus(window, cx));
 
         let mut updates = runs.watch();
-        let listing = cx.spawn(async move |this, cx| {
+        let listing = cx.spawn_in(window, async move |this, cx| {
             while let Some(list) = updates.recv().await {
-                let shown = this.update(cx, |this, cx| {
+                let shown = this.update_in(cx, |this, window, cx| {
                     if this.folder.is_none() {
                         this.folder = list.iter().find_map(|run| run.folder.clone());
                     }
-                    this.listed(list, cx);
+                    this.listed(list, window, cx);
                 });
                 if shown.is_err() {
                     return;
@@ -207,6 +209,7 @@ impl App {
             finder: None,
             focus: cx.focus_handle(),
             model: SharedString::default(),
+            models: Models::default(),
             _answers: None,
             folder: None,
             place: Place::Here,
@@ -226,16 +229,17 @@ impl App {
             _clock: clock,
         };
         this.read_model();
+        this.read_models(cx);
         this
     }
 
     /// Read which model new runs use; the agent changes it when asked to.
-    fn read_model(&mut self) {
+    pub(crate) fn read_model(&mut self) {
         let defaults = self.runs.service().defaults().unwrap_or_default();
         self.model = defaults.model().to_owned().into();
     }
 
-    fn listed(&mut self, list: Vec<Listed>, cx: &mut Context<Self>) {
+    fn listed(&mut self, list: Vec<Listed>, window: &mut Window, cx: &mut Context<Self>) {
         let first = self.list.is_empty();
         let at_work = |run: &&Listed| matches!(run.status, Status::Running | Status::Asking);
         self.since = list
@@ -255,7 +259,16 @@ impl App {
                 (run.id.clone(), since)
             })
             .collect();
+        // One just started may not be listed yet.
+        let was_there = self.shown_run(cx).is_some();
         self.list = list;
+        if was_there && self.shown_run(cx).is_none() {
+            // It was deleted, here or elsewhere.
+            self.turn_to(None, window, cx);
+            if self.page.is_none() && self.finder.is_none() {
+                self.focus_again(window, cx);
+            }
+        }
         if let Some(run) = self.shown_run(cx) {
             let place = SharedString::from(run.source.clone());
             if let Some(shown) = &self.shown
@@ -284,7 +297,11 @@ impl App {
                 Some(_) => state.signed_in,
                 None => self.runs.service().login().is_signed_in(),
             };
+            let before = matches!(self.sign_in, SignIn::In);
             self.sign_in = if signed_in { SignIn::In } else { SignIn::Out };
+            if !before {
+                self.read_models(cx);
+            }
         }
         if state.server.is_none() {
             self.place = Place::Here;
@@ -297,7 +314,7 @@ impl App {
         cx.notify();
     }
 
-    fn shown_run(&self, cx: &gpui_kit::App) -> Option<&Listed> {
+    pub(crate) fn shown_run(&self, cx: &gpui_kit::App) -> Option<&Listed> {
         let id = &self.shown.as_ref()?.read(cx).run;
         self.list.iter().find(|run| run.id == *id)
     }
@@ -305,6 +322,14 @@ impl App {
     pub(crate) fn show(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
         self.finder = None;
+        self.turn_to(run, window, cx);
+        self.read_models(cx);
+        self.composer
+            .update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    /// Show `run`, or the start of a new one, where no page is in front.
+    fn turn_to(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = run.map(|run| {
             let listed = self.list.iter().find(|listed| listed.id == run);
             let place = listed.map(|listed| listed.source.clone());
@@ -342,13 +367,12 @@ impl App {
         };
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
-            composer.focus(window, cx);
         });
         cx.notify();
     }
 
     /// Do something in the background, and show it if it fails.
-    fn start(
+    pub(crate) fn start(
         &mut self,
         work: impl Future<Output = anyhow::Result<()>> + Send + 'static,
         cx: &mut Context<Self>,
@@ -410,14 +434,17 @@ impl App {
             }
             None if self.place == Place::Cloud => {
                 let (repo, branch) = self.repository.read(cx).value(cx);
-                let prompt = text.trim();
+                let new = runs.new_in_cloud(&repo, &branch, text.trim());
+                let Some(new) = self.done(new, cx) else {
+                    return;
+                };
+                let told = |new: &CloudRun| {
+                    let new = new.clone();
+                    (new.repo, new.branch, new.prompt, new.model)
+                };
                 let new = match self.new_in_cloud.take() {
-                    Some(new)
-                        if (&*new.repo, &*new.branch, &*new.prompt) == (&repo, &branch, prompt) =>
-                    {
-                        new
-                    }
-                    _ => Runs::new_in_cloud(&repo, &branch, prompt),
+                    Some(before) if told(&before) == told(&new) => before,
+                    _ => new,
                 };
                 if let Err(error) = new.clone().checked() {
                     self.error = Some(error.message.into());
@@ -1000,20 +1027,10 @@ impl App {
             Some(run) => run.id.place == Place::Cloud,
             None => home && self.place == Place::Cloud,
         };
-        let model: SharedString = match run {
-            Some(run) => run.model.clone().into(),
-            None if in_cloud => DEFAULT_MODEL.into(),
-            None if home => self.model.clone(),
-            None => "".into(),
-        };
         let empty = self.composer.read(cx).value().trim().is_empty();
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
-        let about_model = match home {
-            true => "The model new runs use. Ask the agent to change it.",
-            false => "The model this run uses",
-        };
         v_flex()
             .w_full()
             .gap_2()
@@ -1053,15 +1070,7 @@ impl App {
                             .pr(px(2.))
                             .gap_3()
                             .child(div().flex_1().min_w_0().overflow_hidden().children(doing))
-                            .child(
-                                theme::note(cx)
-                                    .id("model")
-                                    .flex_none()
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(about_model).build(window, cx)
-                                    })
-                                    .child(model),
-                            )
+                            .children(self.render_model(cx))
                             .when(working, |this| {
                                 this.child(
                                     Button::new("stop")
@@ -1200,6 +1209,7 @@ impl App {
                         .font_medium()
                         .child(run.title.clone()),
                 )
+                .child(self.render_run_menu(&run.id, cx))
                 .child(
                     h_flex()
                         .id("place")
@@ -1288,6 +1298,8 @@ impl Render for App {
                 .border_color(cx.theme().border)
                 .child(self.render_sign_in(cx)),
         });
+        let managed = self.shown_run(cx).filter(|_| self.page.is_none());
+        let managed = managed.map(|run| run.id.clone());
         h_flex()
             .size_full()
             .relative()
@@ -1297,6 +1309,16 @@ impl Render for App {
             .on_action(cx.listener(|this, _: &FindRun, window, cx| this.find_run(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            // Only with a run to do it to, so the menu bar offers it only then.
+            .when_some(managed, |this, run| {
+                let named = run.clone();
+                this.on_action(cx.listener(move |this, _: &RenameRun, window, cx| {
+                    this.ask_name(named.clone(), window, cx)
+                }))
+                .on_action(cx.listener(
+                    move |this, _: &DeleteRun, window, cx| this.ask_delete(run.clone(), window, cx),
+                ))
+            })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .child(self.render_sidebar(window, cx))

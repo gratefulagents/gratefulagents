@@ -16,7 +16,9 @@ pub const GITHUB: &str = "/v1/github";
 pub const RUNS: &str = "/v1/runs";
 /// GET: the runs now, and again whenever one changes.
 pub const WATCH_RUNS: &str = "/v1/runs/watch";
-/// GET: the [`crate::Run`].
+/// GET: the [`crate::Run`]. PATCH [`crate::ChangeRun`]: the same, changed.
+/// DELETE: delete the run and all it saved, stop its runner and delete its
+/// disk. Does nothing if there is no such run.
 pub const RUN: &str = "/v1/runs/{run}";
 /// GET `?after=N`: [`crate::Update`]s, from just after event N.
 pub const WATCH_RUN: &str = "/v1/runs/{run}/watch";

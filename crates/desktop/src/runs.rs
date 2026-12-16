@@ -5,8 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use api::{Client, Code, NewRun};
-use runner_core::chatgpt::DEFAULT_MODEL;
+use api::{ChangeRun, Client, Code, NewRun};
 use runner_core::event::{Answer, Event};
 use runner_core::mcp;
 use service::{Service, Status, Update};
@@ -102,10 +101,11 @@ impl Runs {
         Ok(here(run.await?.id))
     }
 
-    /// A run to start in the cloud, where the agent works by itself.
-    /// Sending the same one again makes no second run.
-    pub fn new_in_cloud(repo: &str, branch: &str, prompt: &str) -> NewRun {
-        NewRun::new(repo, branch, prompt, DEFAULT_MODEL)
+    /// A run to start in the cloud, where the agent works by itself, with
+    /// the model new runs use. Sending the same one again makes no second run.
+    pub fn new_in_cloud(&self, repo: &str, branch: &str, prompt: &str) -> Result<NewRun> {
+        let defaults = self.service.defaults()?;
+        Ok(NewRun::new(repo, branch, prompt, defaults.model()))
     }
 
     pub async fn create_in_cloud(&self, new: &NewRun) -> Result<RunId> {
@@ -172,6 +172,41 @@ impl Runs {
         match run.place {
             Place::Here => self.service.cancel_run(&run.id).await,
             Place::Cloud => Ok(self.client()?.cancel_run(&run.id).await?),
+        }
+    }
+
+    /// Give the run another name.
+    pub async fn rename(&self, run: &RunId, name: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.rename_run(&run.id, name).await,
+            Place::Cloud => {
+                let title = Some(name.to_owned());
+                let change = ChangeRun { title, model: None };
+                self.client()?.change_run(&run.id, &change).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Have the run use `model`, from its agent's next turn on.
+    pub async fn set_model(&self, run: &RunId, model: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.set_run_model(&run.id, model).await,
+            Place::Cloud => {
+                let model = Some(model.to_owned());
+                let change = ChangeRun { title: None, model };
+                self.client()?.change_run(&run.id, &change).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Delete the run with its conversation, and in the cloud its disk,
+    /// stopping it first if it is at work.
+    pub async fn delete(&self, run: &RunId) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.delete_run(&run.id).await,
+            Place::Cloud => Ok(self.client()?.delete_run(&run.id).await?),
         }
     }
 
@@ -352,7 +387,8 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let new = Runs::new_in_cloud("https://github.com/acme/web.git", "main", "Fix it there");
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Fix it there");
+        let new = new.unwrap();
         let there = runs.create_in_cloud(&new).await.unwrap();
         assert_eq!(
             runs.create_in_cloud(&new).await.unwrap(),
@@ -426,9 +462,44 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn runs_here_and_in_the_cloud_are_managed_alike() {
+        let (_home, runs, server) = fixture().await;
+        let chosen = runner_core::setup::Defaults {
+            model: Some("gpt-chosen".into()),
+        };
+        runs.service().set_defaults(&chosen).unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let here = runs.create_here(folder.path(), "Fix it").await.unwrap();
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Fix it");
+        let there = runs.create_in_cloud(&new.unwrap()).await.unwrap();
+        let mut list = runs.watch();
+        let all = next(&mut list, |runs| runs.len() == 2).await;
+        assert!(all.iter().all(|run| run.model == "gpt-chosen"), "{all:?}");
+
+        for run in [&here, &there] {
+            runs.rename(run, " Another name ").await.unwrap();
+            runs.set_model(run, "gpt-other").await.unwrap();
+            next(&mut list, |runs| {
+                let changed = runs.iter().find(|listed| listed.id == *run).unwrap();
+                (&*changed.title, &*changed.model) == ("Another name", "gpt-other")
+            })
+            .await;
+            assert!(runs.rename(run, " ").await.is_err());
+        }
+        runs.delete(&here).await.unwrap();
+        let left = next(&mut list, |runs| runs.len() == 1).await;
+        assert_eq!(left[0].id, there);
+        runs.delete(&there).await.unwrap();
+        next(&mut list, |runs| runs.is_empty()).await;
+        assert!(runs.send_message(&there, "more").await.is_err());
+        assert!(server.client().runs().await.unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_message_whose_reply_was_lost_is_looked_for_not_sent_twice() {
         let (_home, runs, server) = fixture().await;
-        let new = Runs::new_in_cloud("https://github.com/acme/web.git", "main", "go");
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "go");
+        let new = new.unwrap();
         let run = runs.create_in_cloud(&new).await.unwrap();
         let (runner, _) = server.launches().next().await;
         let store = server.runner_client(&runner);

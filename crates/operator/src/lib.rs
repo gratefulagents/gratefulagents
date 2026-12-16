@@ -28,7 +28,7 @@ use api::{Ended, Launcher, NoRoom, Run, Runner};
 use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::{PersistentVolumeClaim, Pod};
 use k8s_openapi::jiff::Timestamp;
-use kube::api::{DeleteParams, Patch, PatchParams, PostParams};
+use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::runtime::controller::{self, Action, Controller};
 use kube::runtime::watcher;
 use kube::{Api, Client, ResourceExt};
@@ -308,11 +308,15 @@ impl Launcher for Operator {
         Ok(retried(stop).await?)
     }
 
-    /// A pod that still has the disk, even a finished one, keeps it until
-    /// that pod is deleted too.
+    /// A pod that still has the disk, even a finished one, keeps it, so the
+    /// run's pods are deleted first.
     async fn forget(&self, run: &str) -> Result<()> {
         let name = disk_name(run);
+        let pods = ListParams::default().labels(&format!("{LABEL}={NAME},{RUN_LABEL}={run}"));
         let forget = || async {
+            for pod in self.pods.list_metadata(&pods).await?.items {
+                self.delete(&pod.name_any()).await?;
+            }
             let deleted = self.disks.delete(&name, &DeleteParams::default()).await;
             gone_is_fine(deleted.map(|_| ()))
         };

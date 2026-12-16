@@ -5,6 +5,7 @@ mod cloud;
 mod finder;
 mod git;
 mod keychain;
+mod manage;
 mod patch;
 mod plugins;
 mod question;
@@ -147,6 +148,9 @@ fn menus(cx: &mut App) {
             MenuItem::action("Find a Run…", app::FindRun),
             MenuItem::separator(),
             MenuItem::action("Stop", app::Stop),
+            MenuItem::separator(),
+            MenuItem::action("Rename…", manage::RenameRun),
+            MenuItem::action("Delete…", manage::DeleteRun),
         ]),
         Menu::new("Edit").items([
             MenuItem::os_action("Undo", input::Undo, OsAction::Undo),

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
-use api::{Launcher, NoRoom, Result, Runner};
+use api::{Code, Launcher, NoRoom, Result, Runner};
 use futures_util::FutureExt;
 use tokio::sync::Semaphore;
 use tokio::sync::broadcast::error::RecvError;
@@ -151,16 +151,24 @@ async fn next(server: &PgServer, launcher: &impl Launcher, run: Uuid) -> Result<
         "forget" => {
             if let Err(error) = within(launcher.forget(&runner.run)).await {
                 warn!(%run, "could not delete a run's disk: {error:#}");
-                // To be tried again.
-                sqlx::query("UPDATE runs SET disk = TRUE WHERE id = $1")
+                // To be tried again: by the run, or if that was deleted, by
+                // this launch at the next sweep.
+                let kept = sqlx::query("UPDATE runs SET disk = TRUE WHERE id = $1")
                     .bind(run)
                     .execute(&mut *tx)
                     .await
                     .map_err(db)?;
+                if kept.rows_affected() == 0 {
+                    return Ok(false);
+                }
             }
         }
         _ => {
-            let state = runs::read(&mut *tx, run).await?;
+            let state = match runs::read(&mut *tx, run).await {
+                // Deleted just now, and this launch with it.
+                Err(error) if error.code == Code::NotFound => return Ok(true),
+                state => state?,
+            };
             // Unless something since has replaced or ended it.
             if state.leads(&runner).is_ok()
                 && let Err(error) = within(launcher.start(&runner, &state.run)).await
@@ -196,8 +204,10 @@ async fn wait_for_room(tx: &mut runs::Tx, launch: i64) -> Result<bool> {
     .bind(launch)
     .bind(freed)
     .bind(ROOM_TIME.as_millis() as i64)
-    .fetch_one(&mut **tx)
+    .fetch_optional(&mut **tx)
     .await
+    // It goes if the run was deleted meanwhile.
+    .map(|again| again.unwrap_or(false))
     .map_err(db)
 }
 

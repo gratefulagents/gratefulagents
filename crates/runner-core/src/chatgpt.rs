@@ -13,7 +13,7 @@ use rig_core::Model;
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::message::AssistantContent;
 use rig_core::error::ProviderError;
-use rig_core::http_client::DynHttpClient;
+use rig_core::http_client::{self, Bytes, DynHttpClient, HttpClientExt as _};
 use rig_core::providers::auth::{
     AuthContext, AuthError, DeviceCodeHandler, FileTokenStore, TokenStore,
 };
@@ -268,6 +268,90 @@ pub fn model(access: &AuthContext, id: &str, http: DynHttpClient) -> Model<OpenA
         config = config.with_account_id(account_id);
     }
     config.connect(http).completion(id)
+}
+
+/// A model the user can choose.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// What runs know it by, such as `gpt-6.2-sol`.
+    pub id: String,
+    /// What the user knows it by.
+    pub name: String,
+    /// What it is for, in a few words.
+    pub about: String,
+}
+
+/// The version of Codex whose list of models this reads. ChatGPT leaves out
+/// the models that need a newer one, so with a low one it lists none.
+const CODEX_VERSION: &str = "0.178.0";
+/// How long ChatGPT may take to list its models.
+const LIST_TIME: Duration = Duration::from_secs(15);
+
+/// The models the user's plan offers, best first, as Codex offers them.
+pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
+    #[derive(Deserialize)]
+    struct List {
+        models: Vec<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct Listed {
+        slug: String,
+        display_name: String,
+        #[serde(default)]
+        description: Option<String>,
+        visibility: String,
+        #[serde(default)]
+        priority: i64,
+        #[serde(default)]
+        context_window: Option<u32>,
+    }
+    let url = format!(
+        "{}/models?client_version={CODEX_VERSION}",
+        chatgpt::DIALECT.base_url
+    );
+    let mut request = http::Request::get(url)
+        .header(
+            "authorization",
+            format!("Bearer {}", access.api_key.expose()),
+        )
+        .header("originator", "rig");
+    if let Some(account) = &access.account_id {
+        request = request.header("chatgpt-account-id", account);
+    }
+    let list = async {
+        let reply = http.send(request.body(Bytes::new())?).await;
+        // Without what came with it, which can be a whole web page.
+        let reply = reply.map_err(|error| match error.non_success_status() {
+            Some(status) => anyhow::anyhow!("it answered {status}"),
+            None => error.into(),
+        })?;
+        let text = http_client::text(reply).await?;
+        Ok(serde_json::from_str::<List>(&text)?)
+    };
+    let list = tokio::time::timeout(LIST_TIME, list)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")))
+        .context("could not ask ChatGPT which models there are")?;
+    let mut listed: Vec<Listed> = list
+        .models
+        .into_iter()
+        // One in a form not known here hides no other.
+        .filter_map(|model| serde_json::from_value(model).ok())
+        .filter(|model: &Listed| model.visibility == "list")
+        // A smaller window would be full before the conversation is condensed.
+        .filter(|model| {
+            model
+                .context_window
+                .is_none_or(|window| window > COMPACT_AT)
+        })
+        .collect();
+    listed.sort_by_key(|model| model.priority);
+    let choice = |model: Listed| ModelChoice {
+        id: model.slug,
+        name: model.display_name,
+        about: model.description.unwrap_or_default(),
+    };
+    Ok(listed.into_iter().map(choice).collect())
 }
 
 /// A ChatGPT model the agent can ask.

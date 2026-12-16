@@ -20,8 +20,9 @@ use tokio::time::{Instant, timeout};
 
 use crate::testing::{Launches, TestServer};
 use crate::{
-    Change, Client, Code, Error, GitHubStatus, LiveItem, LiveText, LoginStatus, NewRun, PushGitHub,
-    PushLogin, Result, Run, Runner, RunnerClient, Save, Saved, Status, Told, Update, routes,
+    Change, ChangeRun, Client, Code, Error, GitHubStatus, LiveItem, LiveText, LoginStatus, NewRun,
+    PushGitHub, PushLogin, Result, Run, Runner, RunnerClient, Save, Saved, Status, Told, Update,
+    routes,
 };
 
 /// A server under test.
@@ -76,6 +77,8 @@ macro_rules! contract_tests {
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod,
             a_run_is_made_once_and_listed,
+            a_run_gets_another_name_and_model,
+            a_deleted_run_leaves_nothing,
         );
     };
     (@each $subject:path; $($test:ident),* $(,)?) => {
@@ -742,6 +745,109 @@ pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
     assert_eq!(code(app.cancel_run(&missing).await), Code::NotFound);
     assert_eq!(code(app.watch_run(&missing, 0).await), Code::NotFound);
     assert_eq!(app.runs().await.unwrap().len(), 2);
+}
+
+pub async fn a_run_gets_another_name_and_model(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "Fix the build").await;
+    let other = start(subject, "other").await.0;
+    let mut list = app.watch_runs().await.unwrap();
+    next(&mut list).await;
+
+    let title = |title: &str| ChangeRun {
+        title: Some(title.into()),
+        ..ChangeRun::default()
+    };
+    let model = |model: &str| ChangeRun {
+        model: Some(model.into()),
+        ..ChangeRun::default()
+    };
+    let named = app.change_run(&run.id, &title("  Build\nfixes ")).await;
+    let named = named.unwrap();
+    assert_eq!((&*named.title, &*named.model), ("Build", "gpt-test"));
+    let changed = app.change_run(&run.id, &model("gpt-other")).await.unwrap();
+    assert_eq!(
+        (&*changed.title, &*changed.model, changed.updated_at),
+        ("Build", "gpt-other", named.updated_at)
+    );
+    assert_eq!(app.run(&run.id).await.unwrap(), changed);
+    // Watchers see it, and it does not count as activity.
+    loop {
+        let runs = next(&mut list).await;
+        if runs[1] == changed {
+            assert_eq!(runs[0].id, other.id);
+            break;
+        }
+    }
+    // The runner, at its next turn.
+    let loaded = runner(subject, &first).load().await.unwrap();
+    assert_eq!(loaded.run.model, "gpt-other");
+
+    for bad in [title(" \n "), model(" "), model("gpt 5")] {
+        assert_eq!(code(app.change_run(&run.id, &bad).await), Code::BadRequest);
+    }
+    let missing = uuid::Uuid::now_v7().to_string();
+    let lost = app.change_run(&missing, &title("x")).await;
+    assert_eq!(code(lost), Code::NotFound);
+    assert_eq!(app.run(&run.id).await.unwrap(), changed);
+    no_launch(subject).await;
+}
+
+pub async fn a_deleted_run_leaves_nothing(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let (kept, other) = start(subject, "other").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 1, append([reply("so far")])).await.unwrap();
+    live(&one, 2, [Live::Text("and".into())]).await;
+    app.send_message(&run.id, "unread").await.unwrap();
+    let mut list = app.watch_runs().await.unwrap();
+    assert_eq!(next(&mut list).await.len(), 2);
+    let mut watched = app.watch_run(&run.id, 0).await.unwrap();
+    next(&mut watched).await;
+    let stopped = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+
+    // Even while its agent is at work, and again if the reply is lost.
+    app.delete_run(&run.id).await.unwrap();
+    app.delete_run(&run.id).await.unwrap();
+    assert_eq!(code(app.run(&run.id).await), Code::NotFound);
+    assert_eq!(code(app.watch_run(&run.id, 0).await), Code::NotFound);
+    assert_eq!(code(app.send_message(&run.id, "x").await), Code::NotFound);
+    loop {
+        if let [left] = &next(&mut list).await[..] {
+            assert_eq!(left.id, kept.id);
+            break;
+        }
+    }
+    let ended = async { while watched.recv().await.is_some() {} };
+    timeout(PATIENCE, ended).await.expect("its watch to end");
+
+    // Its runner is to go, is stopped, and its disk is deleted.
+    let told = timeout(PATIENCE, stopped).await.unwrap().unwrap();
+    assert_eq!(told.unwrap(), Told::Replaced);
+    let after = save(&one, 2, append([reply("more")])).await;
+    assert_eq!(code(after), Code::Replaced);
+    assert_eq!(code(one.load().await), Code::Replaced);
+    assert_eq!(code(one.token().await), Code::Replaced);
+    assert!(!one.next().await.unwrap());
+    let deleted = async {
+        while subject.launches().forgotten() != [run.id.clone()] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    timeout(PATIENCE, deleted).await.expect("its disk to go");
+    assert_eq!(subject.launches().stopped(), std::slice::from_ref(&first));
+    subject.ended(&first, "It was stopped.").await;
+
+    // Other runs go on.
+    let two = runner(subject, &other);
+    save(&two, 0, Change::TakeInputs).await.unwrap();
+    assert_eq!(app.runs().await.unwrap().len(), 1);
+    no_launch(subject).await;
 }
 
 fn app(subject: &impl Subject) -> Client {
