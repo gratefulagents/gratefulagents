@@ -22,6 +22,7 @@ use crate::github::GitHub;
 use crate::mcp::{self, Servers};
 use crate::patch;
 use crate::picture::{self, Picture};
+use crate::plan;
 use crate::rules::{self, Rule};
 use crate::sandbox::{self, Sandbox};
 use crate::setup;
@@ -267,6 +268,7 @@ impl Tools {
             "read_file" => self.read_file(call).await,
             VIEW_IMAGE => self.view_image(call, &mut pictures).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
+            plan::TOOL => plan::update(call).map(|said| (ToolStatus::Ok, said)),
             other => match self.mcp.call(call, &self.outputs, cancel).await {
                 Some((status, output, shown)) => {
                     pictures = shown;

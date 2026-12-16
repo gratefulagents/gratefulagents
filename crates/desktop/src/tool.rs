@@ -15,6 +15,7 @@ use gpui_kit::*;
 use runner_core::chatgpt::is_web;
 use runner_core::commands::session_of;
 use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
+use runner_core::plan::{self, Status};
 use runner_core::tools::visible;
 
 use crate::patch::{self, FilePatch, What};
@@ -71,6 +72,8 @@ pub enum Kind {
     Use,
     /// Hand work to a subagent.
     Hand,
+    /// Keep the plan.
+    Plan,
 }
 
 /// What a call is doing, what it did, and what it did not.
@@ -85,7 +88,7 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::Run,
         Self::Return,
         Self::Read,
@@ -98,6 +101,7 @@ impl Kind {
         Self::Set,
         Self::Use,
         Self::Hand,
+        Self::Plan,
     ];
 
     fn icon(self) -> Icon {
@@ -111,6 +115,7 @@ impl Kind {
             Self::Look | Self::Set => Icon::new(IconName::Settings2),
             Self::Use => Icon::new(Extra::Plug),
             Self::Hand => Icon::new(Extra::Bot),
+            Self::Plan => Icon::new(Extra::ListTodo),
         }
     }
 
@@ -144,6 +149,7 @@ impl Kind {
                 "Asked a subagent to",
                 "ask a subagent to",
             ),
+            Self::Plan => ("Updating the plan:", "Updated the plan:", "update the plan"),
         }
     }
 
@@ -168,6 +174,7 @@ impl Kind {
             Self::Use => some("made", "tool call"),
             Self::Hand if count == 1 => "asked a subagent".into(),
             Self::Hand => format!("asked {count} subagents"),
+            Self::Plan => "updated the plan".into(),
         }
     }
 }
@@ -385,9 +392,10 @@ impl Tool {
             )
             .child(div().flex_none().child(verb))
             .child(
-                // What a subagent is to do is in words, the rest is code.
+                // What a subagent is to do and the plan are in words, the
+                // rest is code.
                 match kind {
-                    Kind::Hand => div(),
+                    Kind::Hand | Kind::Plan => div(),
                     _ => theme::mono(cx),
                 }
                 .min_w_0()
@@ -838,6 +846,13 @@ fn describe(call: &Call) -> Line {
             line(Kind::Edit, files.join(", "), Some(patch.clone()))
         }
         "find_tools" => line(Kind::Find, argument(call, "query"), None),
+        plan::TOOL => {
+            let steps = plan::of(call).unwrap_or_default();
+            let done = steps.iter().filter(|step| step.status == Status::Completed);
+            let subject = format!("{} of {} done", done.count(), steps.len());
+            let shown: Vec<String> = steps.iter().map(plan::shown).collect();
+            line(Kind::Plan, subject, Some(visible(&shown.join("\n"))))
+        }
         runner_core::subagents::TOOL => {
             let task = argument(call, "task");
             line(Kind::Hand, argument(call, "description"), Some(task))
