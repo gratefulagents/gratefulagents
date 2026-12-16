@@ -565,10 +565,13 @@ fn describe(call: &Call) -> (SharedString, SharedString, Option<SharedString>) {
                 "" => argument("text").lines().next().unwrap_or_default(),
                 name => name,
             };
+            // The model wrote all of it, so nothing in it may hide or reorder.
+            let visible = runner_core::tools::visible;
+            let change = argument("change").replace('_', " ");
             (
                 "Change setup".into(),
-                format!("{} {what}", argument("change").replace('_', " ")).into(),
-                Some(format!("{:#}", call.arguments).into()),
+                visible(&format!("{change} {what}")).into(),
+                Some(visible(&format!("{:#}", call.arguments)).into()),
             )
         }
         // A server's tool: mcp__<server>__<tool>.
