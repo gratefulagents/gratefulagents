@@ -5,8 +5,10 @@
 //! and a pod for each run, so they deal only in plain data.
 
 mod db;
+mod git;
 mod mcp;
 mod setup;
+mod worktree;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -33,7 +35,10 @@ use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use setup::Opener;
+pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
+/// The name of our folder among those of other apps.
+const HOME: &str = "grateful-next";
 /// How long the models ChatGPT listed are taken to be all there are.
 const MODELS_FOR: Duration = Duration::from_secs(300);
 /// How long a run that is being deleted has to stop.
@@ -62,6 +67,8 @@ pub struct Service(Arc<Inner>);
 struct Inner {
     db: Db,
     home: PathBuf,
+    /// Where the copies that runs work in are.
+    copies: PathBuf,
     http: DynHttpClient,
     login: Login,
     tokens: Mutex<Option<Arc<dyn TokenSource>>>,
@@ -74,6 +81,8 @@ struct Inner {
     models: tokio::sync::Mutex<Option<(Instant, Vec<ModelChoice>)>>,
     signals: broadcast::Sender<Signal>,
     tasks: TaskTracker,
+    /// Cancelled when the app ends.
+    closing: CancellationToken,
     /// How a page the user has to see opens.
     opener: Mutex<Opener>,
     /// Held for as long as the service is open.
@@ -122,9 +131,10 @@ impl Service {
         );
         let db = Db::open(&home.join("grateful.db")).await?;
         db.interrupt_running().await?;
-        Ok(Self(Arc::new(Inner {
+        let service = Self(Arc::new(Inner {
             db,
             home: home.to_owned(),
+            copies: worktree::copies_in(home),
             login: Login::open(home, http.clone()),
             tokens: Mutex::default(),
             http,
@@ -134,9 +144,12 @@ impl Service {
             models: tokio::sync::Mutex::default(),
             signals: broadcast::channel(4096).0,
             tasks: TaskTracker::new(),
+            closing: CancellationToken::new(),
             opener: Mutex::new(Arc::new(setup::browse)),
             _lock: lock,
-        })))
+        }));
+        service.clear_up().await?;
+        Ok(service)
     }
 
     pub fn login(&self) -> &Login {
@@ -166,17 +179,11 @@ impl Service {
 
     /// Start a run in the directory `workspace`.
     pub async fn create_run(&self, workspace: &Path, model: &str, prompt: &str) -> Result<Run> {
-        let prompt = prompt.trim();
-        ensure!(!prompt.is_empty(), "say what you want done");
-        ensure!(
-            workspace.is_absolute() && workspace.is_dir(),
-            "{} is not a folder",
-            workspace.display()
-        );
+        let prompt = checked(workspace, prompt)?;
         let workspace = workspace
             .to_str()
             .context("the folder's name is not valid text")?;
-        let run = self.0.db.create_run(workspace, model, prompt).await?;
+        let run = self.0.db.create_run(workspace, model, prompt, None).await?;
         self.launch(&run, CancellationToken::new());
         Ok(run)
     }
@@ -266,9 +273,11 @@ impl Service {
     }
 
     /// Delete a run and all that was saved of it here, stopping it first if
-    /// it is at work. What it did in its folder stays as it is. Does nothing
-    /// if there is no such run.
-    pub async fn delete_run(&self, run: &str) -> Result<()> {
+    /// it is at work. What it did in the user's own folder stays as it is. A
+    /// copy it works in goes with it: without `lose_work` only if there is
+    /// nothing [`Service::unsaved`] in it. Does nothing if there is no such
+    /// run.
+    pub async fn delete_run(&self, run: &str, lose_work: bool) -> Result<()> {
         // Again if the user set it going meanwhile.
         loop {
             let running = lock(&self.0.running).get(run).cloned();
@@ -280,9 +289,31 @@ impl Service {
                 break;
             }
         }
+        let worktree = self.0.db.run(run).await?.and_then(|run| run.worktree);
+        if let Some(worktree) = &worktree {
+            let root = Path::new(&worktree.root);
+            let others = self.0.db.runs().await?;
+            let other = others
+                .iter()
+                .find(|other| other.id != run && other.folder().starts_with(root));
+            if let Some(other) = other {
+                anyhow::bail!(
+                    "Another run, “{}”, works in this one’s copy. Delete that one first.",
+                    other.title
+                );
+            }
+            ensure!(
+                lose_work || self.unsaved(run).await?.is_empty(),
+                "The run was stopped but not deleted: there is work in its copy that is on no \
+                 branch. Delete it again to see what would be lost."
+            );
+        }
         // A run that asks has kept these.
         let servers = lock(&self.0.servers).remove(run);
         drop(servers);
+        if let Some(worktree) = worktree {
+            self.discard(Path::new(&worktree.root)).await?;
+        }
         if self.0.db.delete_run(run).await? {
             self.0.changed(run);
             let outputs = self.0.home.join("outputs").join(run);
@@ -347,6 +378,7 @@ impl Service {
 
     /// Stop every agent and wait for them to save where they got to.
     pub async fn shutdown(&self) {
+        self.0.closing.cancel();
         for running in lock(&self.0.running).values() {
             running.cancel.cancel();
         }
@@ -385,15 +417,18 @@ impl Service {
         };
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);
+        let folder = run.folder().to_owned();
         let outputs = home.join("outputs").join(&run.id);
         // An agent told to stop only records that it did.
         let mcp = match cancel.is_cancelled() {
             true => Arc::default(),
-            false => self.run_servers(&run.id, &workspace),
+            false => self.run_servers(&run.id, &workspace, &folder),
         };
         let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
             service: self.clone(),
             workspace: workspace.clone(),
+            folder,
+            about: run.worktree.as_ref().map(Worktree::about),
         });
         let agent = {
             let store = store.clone();
@@ -416,6 +451,7 @@ impl Service {
                 agent.run(&cancel).await
             }
         };
+        let service = self.clone();
         self.0.tasks.spawn(async move {
             let failure = match tokio::spawn(agent).await {
                 Ok(Ok(())) => None,
@@ -426,6 +462,8 @@ impl Service {
                 // If this fails too, the run shows as interrupted next time.
                 let _ = runner_core::Store::finish(&store, Outcome::Failed { error }).await;
             }
+            // Only to show it: that of a run whose repository is gone has none.
+            let _ = service.note_branch(&store.run).await;
             // The user may have started the run again already.
             let mut all = lock(&store.inner.running);
             let mut stopped = None;
@@ -584,6 +622,18 @@ impl runner_core::Store for RunStore {
     }
 }
 
+/// `prompt` without the space around it, if a run can start from it in `folder`.
+fn checked<'a>(folder: &Path, prompt: &'a str) -> Result<&'a str> {
+    let prompt = prompt.trim();
+    ensure!(!prompt.is_empty(), "say what you want done");
+    ensure!(
+        folder.is_absolute() && folder.is_dir(),
+        "{} is not a folder",
+        folder.display()
+    );
+    Ok(prompt)
+}
+
 /// Where a user's data lives unless they say otherwise with `GRATEFUL_HOME`.
 pub fn default_home() -> Result<PathBuf> {
     if let Some(home) = std::env::var_os("GRATEFUL_HOME") {
@@ -591,7 +641,7 @@ pub fn default_home() -> Result<PathBuf> {
     }
     let config =
         dirs::config_dir().context("this system has no config folder; set GRATEFUL_HOME")?;
-    Ok(config.join("grateful-next"))
+    Ok(config.join(HOME))
 }
 
 /// Create `dir` for the user alone: it holds conversations and the sign-in.

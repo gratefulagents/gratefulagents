@@ -139,6 +139,13 @@
   (require-all
     (subpath (param "WORKSPACE"))
     (regex #"/\.[gG][iI][tT](/|$)")))
+; The repository can also be elsewhere, such as in a temporary folder, when
+; the project is a part of it or a worktree. Nor may it be reached by renaming
+; a folder it is in.
+(deny file-write* (subpath (param "REPOSITORY")))
+(deny file-write-unlink (path-ancestors (param "REPOSITORY")))
+; Except what our own Git commands need, never the agent's.
+(allow file-write* (subpath (param "ALSO")))
 
 ; Our own data holds the user's sign-in and conversations.
 (deny file-read* file-write* file-link (subpath (param "PRIVATE")))

@@ -107,6 +107,16 @@ impl Service {
 
     /// The user's servers, and those of the project in `workspace`.
     pub fn mcp_servers(&self, workspace: Option<&Path>) -> Result<Vec<McpServer>> {
+        self.servers_in(workspace, workspace)
+    }
+
+    /// The same for a `workspace` that can be a copy of the user's `folder`,
+    /// which is the one they trust servers of.
+    pub(crate) fn servers_in(
+        &self,
+        workspace: Option<&Path>,
+        folder: Option<&Path>,
+    ) -> Result<Vec<McpServer>> {
         let home = &self.0.home;
         let own = Config::load(&self.mcp_file())?;
         let values = self.values()?;
@@ -123,7 +133,8 @@ impl Service {
             })
             .collect();
         if let Some(workspace) = workspace {
-            let trusted = self.trusted()?.remove(&key(workspace)).unwrap_or_default();
+            let trusted = self.trusted()?.remove(&key(folder.unwrap_or(workspace)));
+            let trusted = trusted.unwrap_or_default();
             for (name, server) in Config::load(&project_file(workspace))?.servers {
                 servers.push(McpServer {
                     trusted: trusted.get(&name) == Some(&server),
@@ -233,7 +244,10 @@ impl Service {
     /// Start the servers that may start for work in `workspace`, to see how
     /// they are. Dropping them stops them, as does shutting down.
     pub fn check_mcp_servers(&self, workspace: Option<&Path>) -> Arc<Servers> {
-        let servers = Arc::new(Servers::start(self.usable(workspace), &self.0.home));
+        let servers = Arc::new(Servers::start(
+            self.usable(workspace, workspace),
+            &self.0.home,
+        ));
         let mut checks = lock(&self.0.checks);
         checks.retain(|check| check.strong_count() > 0);
         checks.push(Arc::downgrade(&servers));
@@ -247,24 +261,25 @@ impl Service {
     }
 
     /// The servers of the run `id`, started if they are not running yet.
-    pub(crate) fn run_servers(&self, id: &str, workspace: &Path) -> Arc<Servers> {
+    pub(crate) fn run_servers(&self, id: &str, workspace: &Path, folder: &Path) -> Arc<Servers> {
         let mut all = lock(&self.0.servers);
         let servers = all.entry(id.to_owned()).or_insert_with(|| {
-            let usable = self.usable(Some(workspace));
+            let usable = self.usable(Some(workspace), Some(folder));
             Arc::new(Servers::start(usable, &self.0.home))
         });
         servers.clone()
     }
 
-    /// The servers for work in `workspace`, with why a project's server may
+    /// The servers for work in `workspace`, a copy of `folder` if it is not the
+    /// same, with why a project's server may
     /// not start, and a broken settings file in place of its servers.
-    pub(crate) fn usable(&self, workspace: Option<&Path>) -> Vec<ToStart> {
+    pub(crate) fn usable(&self, workspace: Option<&Path>, folder: Option<&Path>) -> Vec<ToStart> {
         let own = std::env::home_dir().unwrap_or_else(|| self.0.home.clone());
         let (values, unreadable) = match self.values() {
             Ok(values) => (values, None),
             Err(error) => (Values::default(), Some(format!("{error:#}"))),
         };
-        let (servers, broken) = match self.mcp_servers(workspace) {
+        let (servers, broken) = match self.servers_in(workspace, folder) {
             Ok(servers) => (servers, None),
             Err(error) => (
                 self.mcp_servers(None).unwrap_or_default(),

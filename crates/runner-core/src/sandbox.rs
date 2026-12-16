@@ -24,11 +24,15 @@ const REVIEWED: &str = include_str!("seatbelt-reviewed.sbpl");
 /// The folders that matter, as the system knows them: no links, no `..`.
 pub struct Sandbox {
     workspace: PathBuf,
+    /// The history, settings and hooks of the repository the workspace is in.
+    repository: PathBuf,
     private: PathBuf,
     outputs: PathBuf,
     /// The user's skills, in our data, which may be read.
     skills: PathBuf,
     cache: PathBuf,
+    /// One more folder that may be written to, if it is not the cache again.
+    also: PathBuf,
     temp: [PathBuf; 2],
 }
 
@@ -45,14 +49,24 @@ impl Sandbox {
             std::fs::create_dir_all(dir)?;
         }
         let private = real(private)?;
+        let workspace = real(workspace)?;
+        let cache = real(&cache)?;
         Ok(Self {
-            workspace: real(workspace)?,
+            repository: repository(&workspace).unwrap_or_else(|| workspace.join(".git")),
+            workspace,
             skills: private.join("skills"),
             private,
             outputs: real(outputs)?,
-            cache: real(&cache)?,
+            also: cache.clone(),
+            cache,
             temp: [real(&std::env::temp_dir())?, real(Path::new("/tmp"))?],
         })
+    }
+
+    /// Let commands write to `folder` too, even in the repository.
+    pub fn opening(mut self, folder: PathBuf) -> Self {
+        self.also = folder;
+        self
     }
 
     /// `shell` with the limits on it and on everything it starts.
@@ -70,10 +84,12 @@ impl Sandbox {
         command.args(["-p", policy]);
         for (name, path) in [
             ("WORKSPACE", &self.workspace),
+            ("REPOSITORY", &self.repository),
             ("PRIVATE", &self.private),
             ("OUTPUTS", &self.outputs),
             ("SKILLS", &self.skills),
             ("CACHE", &self.cache),
+            ("ALSO", &self.also),
             ("TEMP", &self.temp[0]),
         ] {
             let mut setting = OsString::from(format!("{name}="));
@@ -108,7 +124,7 @@ impl Sandbox {
         let Some(path) = real(path) else {
             return false;
         };
-        if path.starts_with(&self.private) {
+        if path.starts_with(&self.private) || path.starts_with(&self.repository) {
             return false;
         }
         if let Ok(inside) = path.strip_prefix(&self.workspace) {
@@ -118,6 +134,24 @@ impl Sandbox {
         }
         self.temp.iter().any(|temp| path.starts_with(temp))
     }
+}
+
+/// Where Git keeps what `folder`, which may be part of a repository or a
+/// worktree of one, shares with the rest of it.
+fn repository(folder: &Path) -> Option<PathBuf> {
+    let mut all = folder.ancestors().map(|folder| folder.join(".git"));
+    let git = all.find(|git| git.symlink_metadata().is_ok())?;
+    if git.is_dir() {
+        return git.canonicalize().ok();
+    }
+    let link = std::fs::read_to_string(&git).ok()?;
+    let own = git.with_file_name(link.strip_prefix("gitdir:")?.trim());
+    let shared = match std::fs::read_to_string(own.join("commondir")) {
+        Ok(shared) => own.join(shared.trim()),
+        // A submodule's is all its own.
+        Err(_) => own,
+    };
+    shared.canonicalize().ok()
 }
 
 /// Where `path`, which need not exist yet, really is. None if that cannot be

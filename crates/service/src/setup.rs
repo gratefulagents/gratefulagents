@@ -21,6 +21,10 @@ pub type Opener = Arc<dyn Fn(String) + Send + Sync>;
 pub(crate) struct RunSetup {
     pub(crate) service: Service,
     pub(crate) workspace: PathBuf,
+    /// The user's own folder, which the workspace can be a copy of.
+    pub(crate) folder: PathBuf,
+    /// What the agent has to know of such a copy.
+    pub(crate) about: Option<String>,
 }
 
 impl Service {
@@ -139,7 +143,7 @@ pub(crate) fn browse(page: String) {
 impl Setup for RunSetup {
     async fn show(&self) -> Result<String> {
         let service = &self.service;
-        let servers = service.mcp_servers(Some(&self.workspace))?;
+        let servers = service.servers_in(Some(&self.workspace), Some(&self.folder))?;
         let mut text = format!(
             "MCP servers. The user's own are in {}, this project's in {}.\n",
             service.mcp_file().display(),
@@ -306,8 +310,14 @@ impl Setup for RunSetup {
         self.service.models().await
     }
 
+    fn about_workspace(&self) -> Option<String> {
+        self.about.clone()
+    }
+
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
-        let usable = self.service.usable(Some(&self.workspace));
+        let usable = self
+            .service
+            .usable(Some(&self.workspace), Some(&self.folder));
         Ok(usable
             .into_iter()
             .find(|(started, _)| started == name)
