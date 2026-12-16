@@ -2,6 +2,8 @@
 //! the rest of it. The agent wrote the calls, so nothing in one may hide or
 //! reorder.
 
+use std::collections::HashSet;
+
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -10,8 +12,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::chatgpt::is_web;
 use runner_core::commands::session_of;
-use runner_core::event::{Answer, Answerer, Call, ToolStatus};
+use runner_core::event::{Answer, Answerer, Browse, Call, ToolStatus};
 use runner_core::tools::visible;
 
 use crate::patch::{self, FilePatch, What};
@@ -46,6 +49,10 @@ pub enum Kind {
     Read,
     Edit,
     Find,
+    /// A search of the web.
+    Web,
+    /// A page of the web.
+    Page,
     Look,
     Set,
     Use,
@@ -63,12 +70,14 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Run,
         Self::Return,
         Self::Read,
         Self::Edit,
         Self::Find,
+        Self::Web,
+        Self::Page,
         Self::Look,
         Self::Set,
         Self::Use,
@@ -80,6 +89,7 @@ impl Kind {
             Self::Read => Icon::new(IconName::FileText),
             Self::Edit => Icon::new(Extra::Pencil),
             Self::Find => Icon::new(IconName::Search),
+            Self::Web | Self::Page => Icon::new(Extra::Globe),
             Self::Look | Self::Set => Icon::new(IconName::Settings2),
             Self::Use => Icon::new(Extra::Plug),
         }
@@ -92,6 +102,12 @@ impl Kind {
             Self::Read => ("Reading", "Read", "read"),
             Self::Edit => ("Editing", "Edited", "edit"),
             Self::Find => ("Looking for tools", "Looked for tools", "look for tools"),
+            Self::Web => (
+                "Searching the web for",
+                "Searched the web for",
+                "search the web for",
+            ),
+            Self::Page => ("Opening", "Opened", "open"),
             Self::Look => (
                 "Looking at the setup",
                 "Looked at the setup",
@@ -118,6 +134,9 @@ impl Kind {
             Self::Read => some("read", "file"),
             Self::Edit => some("made", "edit"),
             Self::Find => "looked for tools".into(),
+            Self::Web if count == 1 => "searched the web".into(),
+            Self::Web => format!("searched the web {count} times"),
+            Self::Page => some("opened", "web page"),
             Self::Look => "looked at the setup".into(),
             Self::Set => "changed the setup".into(),
             Self::Use => some("made", "tool call"),
@@ -128,7 +147,12 @@ impl Kind {
 /// What several calls did, in a few words, and how many of them failed.
 pub fn summary<'a>(tools: impl Iterator<Item = &'a Tool>) -> (String, usize) {
     let (mut counts, mut failed) = ([0; Kind::ALL.len()], 0);
+    let mut pages = HashSet::new();
     for tool in tools {
+        // Looking for something in a page opens no other one.
+        if tool.line.kind == Kind::Page && !pages.insert(&tool.line.detail) {
+            continue;
+        }
         counts[tool.line.kind as usize] += 1;
         failed += usize::from(matches!(tool.result, Some((ToolStatus::Error, _))));
     }
@@ -159,6 +183,49 @@ impl Tool {
             files,
             diffs: Vec::new(),
         }
+    }
+
+    /// What the model did on the web, in the event numbered `seq`. It is over
+    /// by the time we hear of it.
+    pub fn browsed(seq: i64, step: &Browse) -> Self {
+        let verbs = ("Looking for", "Looked for", "look for");
+        let (kind, verbs, subject, detail) = match step {
+            Browse::Search { queries } => (
+                Kind::Web,
+                Kind::Web.verbs(),
+                queries.join(" · "),
+                queries.join("\n"),
+            ),
+            Browse::Open { url } => (Kind::Page, Kind::Page.verbs(), url.clone(), url.clone()),
+            Browse::Find { url, text } => {
+                let subject = format!("“{text}” in {url}");
+                (Kind::Page, verbs, subject, url.clone())
+            }
+        };
+        Self {
+            call: Call {
+                id: format!("web-{seq}"),
+                name: "web_search".into(),
+                arguments: Default::default(),
+            },
+            question: None,
+            answer: None,
+            result: Some((ToolStatus::Ok, "".into())),
+            line: Line {
+                kind,
+                verbs,
+                subject: theme::quoted(&visible(&subject)).into(),
+                detail: Some(visible(&detail).into()),
+            },
+            files: None,
+            diffs: Vec::new(),
+        }
+    }
+
+    /// The web page it is about.
+    fn page(&self) -> Option<SharedString> {
+        let page = self.line.detail.clone()?;
+        (self.line.kind == Kind::Page && is_web(&page)).then_some(page)
     }
 
     /// Which command left running it is about.
@@ -322,9 +389,20 @@ impl Tool {
                                 text_box(id, detail, cx)
                             }))
                         })
-                        // That it changed the files is said by showing how.
+                        .children(self.page().map(|page| {
+                            h_flex().child(
+                                Button::new(SharedString::from(format!("page-{}", self.call.id)))
+                                    .outline()
+                                    .xsmall()
+                                    .label("Open in the browser")
+                                    .on_click(move |_, _, cx| cx.open_url(&page)),
+                            )
+                        }))
+                        // That it changed the files is said by showing how,
+                        // and a look at the web has nothing more to show.
                         .when(
-                            !(self.files.is_some() && status == Some(ToolStatus::Ok)),
+                            !matches!(kind, Kind::Web | Kind::Page)
+                                && !(self.files.is_some() && status == Some(ToolStatus::Ok)),
                             |this| {
                                 this.children(self.result.as_ref().map(|(_, output)| {
                                     let from_end = *kind != Kind::Read;
@@ -717,7 +795,7 @@ fn describe(call: &Call) -> Line {
 mod tests {
     use serde_json::json;
 
-    use runner_core::event::{Call, ToolStatus};
+    use runner_core::event::{Browse, Call, ToolStatus};
 
     use super::{Tool, summary, untabbed};
 
@@ -764,6 +842,35 @@ mod tests {
             tool.name_session(started.left_running(tool.session().unwrap()).unwrap());
             assert_eq!(tool.doing(), doing);
         }
+    }
+
+    #[test]
+    fn a_look_at_the_web_says_what_was_looked_at() {
+        let looked = |step| Tool::browsed(7, &step);
+        let url = || "https://example.com/a\u{202e}b".to_owned();
+        let queries = vec!["gpui list".into(), "gpui\nscroll".into()];
+        let tools = [
+            looked(Browse::Search { queries }),
+            looked(Browse::Open { url: url() }),
+            looked(Browse::Find {
+                url: "file:///etc/passwd".into(),
+                text: "root".into(),
+            }),
+            looked(Browse::Find {
+                url: url(),
+                text: "b".into(),
+            }),
+        ];
+        assert_eq!(
+            tools[0].line.subject, "gpui list · gpui scroll",
+            "in one line"
+        );
+        assert_eq!(tools[1].line.subject, "https://example.com/a\\u{202e}b");
+        assert!(tools[1].page().is_some());
+        assert!(tools[0].page().is_none() && tools[2].page().is_none());
+        assert!(tools.iter().all(Tool::is_quiet));
+        let (text, _) = summary(tools.iter());
+        assert_eq!(text, "Searched the web, opened 2 web pages");
     }
 
     #[test]

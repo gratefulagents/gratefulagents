@@ -10,7 +10,7 @@ use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, Htt
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
-use runner_core::event::{Answer, Answerer, Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
 use serde_json::{Value, json};
 use service::{Run, Service, Status, TokenSource, Update};
 use tempfile::TempDir;
@@ -247,6 +247,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::User { .. } => "user",
             Event::Assistant { .. } => "assistant",
             Event::ToolResult { .. } => "result",
+            Event::Browsed { .. } => "browsed",
             Event::Asked { .. } => "asked",
             Event::Answered { .. } => "answered",
             Event::Finished { .. } => "finished",
@@ -1291,4 +1292,203 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
     }
     assert!(there(9));
     stop(&run, 9).await;
+}
+
+fn searched(id: &str, action: Value) -> Value {
+    json!({"type": "web_search_call", "id": id, "status": "completed", "action": action})
+}
+
+/// The items of one kind that `request` sends again.
+fn sent(request: &CapturedHttpRequest, kind: &str) -> Vec<Value> {
+    let input = body(request)["input"].as_array().unwrap().clone();
+    let of_kind = |item: &Value| item["type"] == kind;
+    input.into_iter().filter(of_kind).collect()
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_look_at_the_web_shows_as_it_happens_and_is_sent_again() {
+    let reasoning = |id: &str| {
+        json!({"type": "reasoning", "id": id, "summary": [],
+               "encrypted_content": format!("sealed {id}")})
+    };
+    let search = searched(
+        "ws_1",
+        json!({"type": "search", "query": "a", "queries": ["a", "b"]}),
+    );
+    let open = searched(
+        "ws_2",
+        json!({"type": "open_page", "url": "https://a.example/x"}),
+    );
+    let mut answer = says("See [A](https://a.example/x), and B.");
+    let cited = |url: &str, title: &str| {
+        json!({"type": "url_citation", "start_index": 0, "end_index": 3,
+               "url": url, "title": title})
+    };
+    answer["content"][0]["annotations"] = json!([
+        cited("https://a.example/x", "A"),
+        cited("https://b.example/(y)", "B](javascript:1) [c\n# d"),
+        cited("https://b.example/(y)", "B](javascript:1) [c\n# d"),
+        cited("javascript:alert(1)", "Bad"),
+        cited("file:///etc/passwd", "Worse"),
+    ]);
+    let escalated = json!({"command": "true", "justification": "May I?",
+                           "sandbox_permissions": "require_escalated"});
+    let find = searched(
+        "ws_3",
+        json!({"type": "find_in_page", "url": "https://a.example/x", "pattern": "z"}),
+    );
+    let condensed = json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "sealed"});
+    let fixture = Fixture::new([
+        reply(&[
+            reasoning("rs_1"),
+            search.clone(),
+            reasoning("rs_2"),
+            open.clone(),
+            answer,
+            calls("c1", "shell", escalated),
+        ]),
+        reply(&[says(r#"{"decision": "allow", "reason": "Harmless."}"#)]),
+        reply(&[says("Done.")]),
+        reply(&[says("Yes.")]),
+        reply(&[condensed, find.clone(), says("Found.")]),
+        reply(&[says("Sure.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let turn = async |run: &Run, count: usize| {
+        let turns = std::sync::atomic::AtomicUsize::new(0);
+        let over = |update: &Update| {
+            finished(update) && turns.fetch_add(1, Ordering::Relaxed) + 1 == count
+        };
+        until(service, run, over).await
+    };
+    let run = fixture.start("Look it up").await;
+    let updates = turn(&run, 1).await;
+    let events = saved(&updates);
+    let [
+        Event::User { .. },
+        Event::Browsed {
+            step: Browse::Search { queries },
+        },
+        Event::Browsed {
+            step: Browse::Open { url },
+        },
+        Event::Assistant { text, .. },
+        ..,
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(*queries, ["a", "b"]);
+    assert_eq!(url, "https://a.example/x");
+    // What it cites without a link has one, whatever the page calls itself.
+    let sources = "Sources:\n- [B (javascript:1) c d](https://b.example/%28y%29), b.example";
+    assert_eq!(
+        *text,
+        format!("See [A](https://a.example/x), and B.\n\n{sources}")
+    );
+
+    let requests = fixture.http.requests();
+    let searches = |request: &CapturedHttpRequest| {
+        let tools = body(request)["tools"].as_array().cloned();
+        let tools = tools.unwrap_or_default();
+        let hosted = json!({"type": "web_search", "external_web_access": false});
+        (tools.len(), tools.contains(&hosted))
+    };
+    assert!(searches(&requests[0]).1);
+    assert_eq!(searches(&requests[1]), (0, false), "the reviewer has none");
+    assert!(!body(&requests[1]).to_string().contains("a.example"));
+    // As it came, between what it was thinking.
+    let again = body(&requests[2])["input"].as_array().unwrap().clone();
+    let at = again.iter().position(|item| *item == search).unwrap();
+    assert_eq!(again[at - 1]["id"], "rs_1");
+    assert_eq!(again[at + 1]["id"], "rs_2");
+    assert_eq!(again[at + 2], open);
+    assert!(!body(&requests[2])["input"].to_string().contains("Sources:"));
+
+    // Another model gets the words alone, and the first one all of it again.
+    let other = service.set_run_model(&run.id, "gpt-other");
+    other.await.unwrap();
+    service.send_message(&run.id, "And you?").await.unwrap();
+    turn(&run, 2).await;
+    let first = service.set_run_model(&run.id, "gpt-test");
+    first.await.unwrap();
+    service.send_message(&run.id, "Find z").await.unwrap();
+    turn(&run, 3).await;
+    service.send_message(&run.id, "Sure?").await.unwrap();
+    turn(&run, 4).await;
+    let requests = fixture.http.requests();
+    assert!(sent(&requests[3], "web_search_call").is_empty());
+    assert!(body(&requests[3])["input"].to_string().contains("See [A]"));
+    assert_eq!(sent(&requests[4], "web_search_call"), [search, open]);
+
+    // Condensed, only what came with that or later is sent.
+    assert_eq!(sent(&requests[5], "web_search_call"), [find]);
+    assert_eq!(sent(&requests[5], "compaction").len(), 1);
+}
+
+#[tokio::test]
+async fn text_after_a_look_at_the_web_is_shown_live() {
+    let search = searched("ws_1", json!({"type": "search", "query": "a"}));
+    let item = |id: &str, text: &str| {
+        let mut item = says(text);
+        item["id"] = id.into();
+        item
+    };
+    let fixture = Fixture::new([reply(&[
+        item("msg_1", "Looking."),
+        search,
+        item("msg_2", "Found."),
+    ])])
+    .await;
+    let run = fixture.start("Look it up").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let at = |wanted: fn(&Update) -> bool| updates.iter().position(wanted).unwrap();
+    let browsed = at(|update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Browsed { .. },
+                ..
+            }
+        )
+    });
+    let after = at(|update| *update == Update::Live(Live::Text("Found.".into())));
+    let whole = at(|update| {
+        matches!(update, Update::Saved { event: Event::Assistant { text, .. }, .. }
+            if text == "Looking.Found.")
+    });
+    assert!(browsed < after && after < whole, "{updates:#?}");
+}
+
+#[tokio::test]
+async fn a_model_that_may_not_search_works_without() {
+    let refused = || {
+        let why = json!({"error": {"type": "invalid_request_error", "param": "tools",
+            "message": "Hosted tool 'web_search' is not supported with gpt-plain."}});
+        MockHttpResponse::error(reqwest::StatusCode::BAD_REQUEST, why.to_string())
+    };
+    let fixture = Fixture::new([
+        refused(),
+        reply(&[says("Hello.")]),
+        reply(&[says("Hello again.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let workspace = fixture.workspace.path();
+    let run = service.create_run(workspace, "gpt-plain", "Hi");
+    let run = run.await.unwrap();
+    until(service, &run, finished).await;
+    let again = service.create_run(workspace, "gpt-plain", "Hi");
+    let again = again.await.unwrap();
+    until(service, &again, finished).await;
+    let searches: Vec<bool> = fixture
+        .http
+        .requests()
+        .iter()
+        .map(|request| body(request)["tools"].to_string().contains("web_search"))
+        .collect();
+    assert_eq!(searches, [true, false, false]);
+    assert_eq!(status(service, &again).await, Status::Done);
 }

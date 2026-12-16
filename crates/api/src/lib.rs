@@ -430,6 +430,7 @@ impl Change {
                 matches!(
                     event,
                     Event::Assistant { .. }
+                        | Event::Browsed { .. }
                         | Event::ToolResult { .. }
                         | Event::Answered {
                             by: Answerer::Reviewer,

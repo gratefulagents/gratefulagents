@@ -35,6 +35,12 @@ pub enum Event {
         status: ToolStatus,
         output: String,
     },
+    /// The model looked at the web while writing the reply that follows.
+    /// OpenAI does that for it, and what it has to be sent again of it is in
+    /// that reply's `native`, so this is only to show.
+    Browsed {
+        step: Browse,
+    },
     /// A call needs the user's permission, and does not run until they give it.
     Asked {
         call_id: String,
@@ -71,6 +77,23 @@ pub struct Call {
     pub id: String,
     pub name: String,
     pub arguments: Value,
+}
+
+/// One thing the model did on the web.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "did", rename_all = "snake_case")]
+pub enum Browse {
+    Search {
+        queries: Vec<String>,
+    },
+    Open {
+        url: String,
+    },
+    /// Look for `text` in a page.
+    Find {
+        url: String,
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +161,7 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             Event::Assistant { calls, .. } => open.extend(calls.iter().cloned()),
             Event::ToolResult { call_id, .. } => open.retain(|call| call.id != *call_id),
             Event::User { .. }
+            | Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. } => {}
@@ -295,7 +319,10 @@ pub fn messages(events: &[Event]) -> Vec<Message> {
                     results.push(result);
                 }
             }
-            Event::Asked { .. } | Event::Answered { .. } | Event::Finished { .. } => {}
+            Event::Browsed { .. }
+            | Event::Asked { .. }
+            | Event::Answered { .. }
+            | Event::Finished { .. } => {}
         }
     }
     if !results.is_empty() {

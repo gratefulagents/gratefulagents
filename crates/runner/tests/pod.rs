@@ -20,7 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
-use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::event::{Browse, Event, Outcome, ToolStatus};
 use runner_core::github::GitHub;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1067,6 +1067,29 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     client.send_message(&run.id, "Still up?").await.unwrap();
     turns(&run, 4).await;
     assert!(world.model.requests()[5].contains("no longer running"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_web_reaches_the_app() {
+    let world = World::new().await;
+    let search = json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
+                        "action": {"type": "search", "query": "leap years"}});
+    world
+        .model
+        .script([reply(&[search, says("Every fourth, mostly.")])]);
+    let (run, runner) = world.start("demo", "Look it up").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let [_, Event::Browsed { step }, Event::Assistant { text, .. }, _] = &events[..] else {
+        panic!("{events:#?}");
+    };
+    let queries = vec!["leap years".into()];
+    assert_eq!(*step, Browse::Search { queries });
+    assert_eq!(text, "Every fourth, mostly.");
+    let request: Value = serde_json::from_str(&world.model.requests()[0]).unwrap();
+    let hosted = json!({"type": "web_search", "external_web_access": false});
+    assert!(request["tools"].as_array().unwrap().contains(&hosted));
 }
 
 /// Stop ends the processes themselves, children and all, not only the run:
