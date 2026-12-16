@@ -3,15 +3,16 @@
 //! This is the only module that knows how we sign in, so another sign-in
 //! route only has to replace what is here.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use futures_util::StreamExt;
 use rig_core::Model;
-use rig_core::completion::CompletionRequest;
-use rig_core::completion::message::AssistantContent;
+use rig_core::completion::message::{AssistantContent, SourceLocation};
+use rig_core::completion::{CompletionRequest, ProviderToolDefinition};
 use rig_core::error::ProviderError;
 use rig_core::http_client::{self, Bytes, DynHttpClient, HttpClientExt as _};
 use rig_core::providers::auth::{
@@ -23,11 +24,11 @@ use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::OpenAiWire;
 use rig_core::streaming::{Item, StreamEvent};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::Tokens;
-use crate::event::{Call, Event, Live, Usage};
+use crate::event::{Browse, Call, Event, Live, Usage};
 
 pub use rig_core::providers::chatgpt::DEFAULT_MODEL;
 pub use rig_core::providers::chatgpt::auth::{SignInMethod, SignedOut};
@@ -369,6 +370,26 @@ pub enum Reply {
     Stopped(String),
 }
 
+/// What there is to tell while the model writes its reply.
+pub enum Heard {
+    Live(Live),
+    /// It looked at the web. Unlike the text, that happened even if the
+    /// reply has to be asked for again.
+    Browsed(Browse),
+}
+
+/// OpenAI's own web search, as Codex asks for it. Only pages OpenAI already
+/// has: opening any other would send its address, and what a page may have
+/// talked the model into putting there, past the sandbox and the reviewer.
+pub fn web_search() -> ProviderToolDefinition {
+    ProviderToolDefinition::new(WEB_SEARCH).with_config("external_web_access", json!(false))
+}
+
+const WEB_SEARCH: &str = "web_search";
+
+/// The models that turned out not to take [`web_search`].
+static NO_SEARCH: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+
 /// The tokens of conversation at which OpenAI condenses it. Every model we can
 /// use has a window of at least 272,000, and above that each token costs more.
 const COMPACT_AT: u32 = 240_000;
@@ -382,18 +403,24 @@ const RETRIES: [Duration; 4] = [
 ];
 
 impl<T: Tokens> ChatGpt<T> {
-    /// Ask for the next turn, passing on the text as it is written. A reply
-    /// is saved only once whole, so a failed attempt can simply start over.
+    /// Ask for the next turn, passing on what there is to tell of it as it is
+    /// written. A reply is saved only once whole, so a failed attempt can
+    /// simply start over. If the model does not take [`web_search`], it goes
+    /// without.
     pub async fn ask(
         &self,
         request: CompletionRequest,
         cancel: &CancellationToken,
-        live: impl Fn(Live) + Send + Sync,
+        heard: impl Fn(Heard) + Send + Sync,
     ) -> Result<Reply> {
         // rig has no typed option for this on the ChatGPT route.
-        let request = request.additional_params(json!({
+        let mut request = request.additional_params(json!({
             "context_management": [{"type": "compaction", "compact_threshold": COMPACT_AT}],
         }));
+        if no_search().contains(&self.model) {
+            without_search(&mut request);
+        }
+        let mut searchless = false;
         let mut waits = RETRIES.iter();
         loop {
             let access = self
@@ -403,20 +430,31 @@ impl<T: Tokens> ChatGpt<T> {
                 .context("could not get a ChatGPT access token")?;
             let model = model(&access, &self.model, self.http.clone());
             let mut text = String::new();
-            let attempt = attempt(&model, request.clone(), &mut text, &live);
+            let attempt = attempt(&model, request.clone(), &mut text, &heard);
             let error = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Ok(Reply::Stopped(text)),
                 reply = attempt => match reply {
-                    Ok(reply) => return Ok(reply),
+                    Ok(reply) => {
+                        if searchless {
+                            no_search().insert(self.model.clone());
+                        }
+                        return Ok(reply);
+                    }
                     Err(error) => error,
                 },
             };
+            // Which models take the search is nowhere to be read, so one that
+            // refuses the request gets it once more without.
+            if !searchless && refuses_tools(&error) && without_search(&mut request) {
+                searchless = true;
+                continue;
+            }
             let wait = match waits.next() {
                 Some(wait) if error.is_retryable() => *wait,
                 _ => return Err(error).context("the model call failed"),
             };
-            live(Live::Restart);
+            heard(Heard::Live(Live::Restart));
             tokio::select! {
                 () = cancel.cancelled() => return Ok(Reply::Stopped(String::new())),
                 () = tokio::time::sleep(wait) => {}
@@ -425,23 +463,53 @@ impl<T: Tokens> ChatGpt<T> {
     }
 }
 
+fn no_search() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    NO_SEARCH.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `error` says that the request was wrong, and may mean its tools.
+fn refuses_tools(error: &ProviderError) -> bool {
+    let why = error.to_string();
+    !error.is_retryable() && (why.contains("tool") || why.contains(WEB_SEARCH))
+}
+
+/// Take the provider's own tools out of `request`. False if it had none.
+fn without_search(request: &mut CompletionRequest) -> bool {
+    let params = request.additional_params.as_mut();
+    let params = params.and_then(Value::as_object_mut);
+    params.is_some_and(|params| params.remove("tools").is_some())
+}
+
 async fn attempt(
     model: &Model<OpenAiWire>,
     request: CompletionRequest,
     text: &mut String,
-    live: &(impl Fn(Live) + Sync),
+    heard: &(impl Fn(Heard) + Sync),
 ) -> Result<Reply, Box<ProviderError>> {
     let mut stream = model.stream(request).map_err(Box::new)?;
     while let Some(item) = stream.next().await {
-        if let Item::Event(StreamEvent::Text { text: more, .. }) = item.map_err(Box::new)? {
-            text.push_str(&more);
-            live(Live::Text(more));
+        match item.map_err(Box::new)? {
+            Item::Event(StreamEvent::Text { text: more, .. }) => {
+                text.push_str(&more);
+                heard(Heard::Live(Live::Text(more)));
+            }
+            Item::Event(StreamEvent::End {
+                content: AssistantContent::Opaque(item),
+                ..
+            }) => {
+                if let Some(step) = browsed(&item.item) {
+                    heard(Heard::Browsed(step));
+                    // So that it is saved before any text after it is shown.
+                    tokio::task::yield_now().await;
+                }
+            }
+            _ => {}
         }
     }
     let response = stream.finish().await.map_err(Box::new)?;
     Ok(Reply::Whole {
         turn: Event::Assistant {
-            text: response.text(),
+            text: with_sources(response.text(), &response.choice),
             calls: response
                 .tool_calls()
                 .map(|call| Call {
@@ -467,6 +535,88 @@ async fn attempt(
             .map(|call| call.id.to_string())
             .collect(),
     })
+}
+
+/// What the model did on the web, if `item` is about that and it worked.
+fn browsed(item: &Value) -> Option<Browse> {
+    if item["type"] != "web_search_call" || item["status"] == "failed" {
+        return None;
+    }
+    let action = &item["action"];
+    let text = |name: &str| action[name].as_str().unwrap_or_default().to_owned();
+    let step = match action["type"].as_str()? {
+        "search" => {
+            let queries = action["queries"].as_array().into_iter().flatten();
+            let mut queries: Vec<String> = queries
+                .filter_map(|query| Some(query.as_str()?.to_owned()))
+                .collect();
+            if queries.is_empty() {
+                queries.push(text("query"));
+            }
+            Browse::Search { queries }
+        }
+        "open_page" => Browse::Open { url: text("url") },
+        "find_in_page" => Browse::Find {
+            url: text("url"),
+            text: text("pattern"),
+        },
+        _ => return None,
+    };
+    Some(step)
+}
+
+/// `text` with links to the web pages cited for it that it does not link to
+/// itself. Only to show: the model is sent its own words again.
+fn with_sources(mut text: String, choice: &[AssistantContent]) -> String {
+    let mut links: Vec<String> = Vec::new();
+    let sources = choice
+        .iter()
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(text.citations()),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|citation| &citation.sources);
+    for source in sources {
+        let SourceLocation::Url { url } = &source.location else {
+            continue;
+        };
+        let odd = |c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c);
+        if !is_web(url) || url.contains(odd) || text.contains(url.as_str()) {
+            continue;
+        }
+        // The page chose its title, so nothing in it may format the list, and
+        // where it really is stands beside it.
+        let title = source.title.as_deref().unwrap_or_default().chars();
+        let title: String = title
+            .map(|c| match c {
+                c if c.is_alphanumeric() || " .,:;-–—'/&()".contains(c) => c,
+                _ => ' ',
+            })
+            .take(100)
+            .collect();
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let site = url.split(['/', '?', '#']).nth(2).unwrap_or_default();
+        let site = site.rsplit('@').next().unwrap_or_default();
+        let title = match title.as_str() {
+            "" => site,
+            title => title,
+        };
+        let url = url.replace('(', "%28").replace(')', "%29");
+        let link = format!("\n- [{title}]({url}), {site}");
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    }
+    if !links.is_empty() {
+        text.push_str(&format!("\n\nSources:{}", links.concat()));
+    }
+    text
+}
+
+/// Whether `url` is of a web page, rather than something on this machine.
+pub fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// The HTTP client every request shares.

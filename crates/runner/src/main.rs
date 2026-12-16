@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
 use runner_core::chatgpt::{self, SignInMethod, SignInPrompt, SignedOut};
-use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome};
 use runner_core::mcp::{Server, Status};
 use service::{McpServer, Service, Update};
 
@@ -313,8 +313,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
     let run = service.create_run(dir, model, prompt).await?;
     let mut updates = service.watch_run(&run.id, 0);
     let mut out = std::io::stdout();
-    // Whether the reply being saved was already printed as it was written.
-    let mut printed = false;
+    // What was already printed of the reply being written.
+    let mut printed = String::new();
     let mut servers_told = false;
     loop {
         let update = tokio::select! {
@@ -328,11 +328,11 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
             Update::Live(Live::Text(text)) => {
                 write!(out, "{text}")?;
                 out.flush()?;
-                printed = true;
+                printed.push_str(&text);
             }
             Update::Live(Live::Restart) => {
                 writeln!(out, "\n[trying again]")?;
-                printed = false;
+                printed.clear();
             }
             Update::Waiting(_) => {}
             Update::Saved { event, .. } => match event {
@@ -357,12 +357,12 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                             }
                         }
                     }
-                    if printed {
-                        writeln!(out)?;
-                    } else if !text.is_empty() {
-                        writeln!(out, "{text}")?;
+                    // Also what was added to it, such as its sources.
+                    let rest = text.strip_prefix(&printed).unwrap_or_default();
+                    if !printed.is_empty() || !rest.is_empty() {
+                        writeln!(out, "{rest}")?;
                     }
-                    printed = false;
+                    printed.clear();
                     if compacted {
                         writeln!(out, "[condensed the earlier steps to make room]")?;
                     }
@@ -371,6 +371,16 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     }
                 }
                 Event::ToolResult { output, .. } => writeln!(out, "{output}\n")?,
+                Event::Browsed { step } => {
+                    let what = match step {
+                        Browse::Search { queries } => {
+                            format!("searched for {}", queries.join(", "))
+                        }
+                        Browse::Open { url } => format!("opened {url}"),
+                        Browse::Find { url, text } => format!("looked for {text} in {url}"),
+                    };
+                    writeln!(out, "\n[web: {}]", runner_core::tools::visible(&what))?;
+                }
                 Event::Asked {
                     call_id,
                     tool,
