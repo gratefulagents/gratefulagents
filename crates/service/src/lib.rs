@@ -140,11 +140,9 @@ impl Service {
     pub async fn open(home: &Path, http: DynHttpClient) -> Result<Self> {
         create_private(home).with_context(|| format!("could not create {}", home.display()))?;
         let lock = File::create(home.join("lock"))?;
-        ensure!(
-            lock.try_lock().is_ok(),
-            "Grateful is already running with the data in {}",
-            home.display()
-        );
+        if lock.try_lock().is_err() {
+            return Err(Busy(home.to_owned()).into());
+        }
         let db = Db::open(&home.join("grateful.db")).await?;
         db.interrupt_running().await?;
         let service = Self::with(home, http, db, Some(lock), None);
@@ -820,6 +818,19 @@ fn checked(folder: &Path, prompt: Message) -> Result<Message> {
     );
     prompt.checked()
 }
+
+/// Another process has the data open.
+#[derive(Debug)]
+struct Busy(PathBuf);
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let home = self.0.display();
+        write!(f, "Grateful is already running with the data in {home}")
+    }
+}
+
+impl std::error::Error for Busy {}
 
 /// Where a user's data lives unless they say otherwise with `GRATEFUL_HOME`.
 pub fn default_home() -> Result<PathBuf> {

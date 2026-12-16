@@ -50,8 +50,9 @@ const LOG: &str = "background.log";
 pub const LINGER: Duration = Duration::from_secs(60);
 /// How long an app waits for the background process it started.
 const STARTING: Duration = Duration::from_secs(20);
-/// How long it waits before starting another, in case that one ended.
-const START_AGAIN: Duration = Duration::from_secs(2);
+/// How long it waits before starting another, in case that one ended: longer
+/// than one waits to take over.
+const START_AGAIN: Duration = Duration::from_secs(12);
 /// How long a background process waits for the one before to let go of the
 /// data, as it does when it ends.
 const TAKING_OVER: Duration = Duration::from_secs(10);
@@ -184,10 +185,13 @@ pub async fn serve(
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
 ) -> Result<()> {
+    // From the start, so that it never ends without clearing up.
+    let mut ended = signal(SignalKind::terminate())?;
+    let mut interrupted = signal(SignalKind::interrupt())?;
     let since = Instant::now();
     let service = loop {
         match Service::open(home, http.clone()).await {
-            Err(_) if since.elapsed() < TAKING_OVER && held(home) => {
+            Err(error) if error.is::<crate::Busy>() && since.elapsed() < TAKING_OVER => {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
             opened => break opened?,
@@ -209,8 +213,6 @@ pub async fn serve(
         retire: AtomicBool::new(false),
         apps: AtomicUsize::new(0),
     });
-    let mut ended = signal(SignalKind::terminate())?;
-    let mut interrupted = signal(SignalKind::interrupt())?;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut alone = Instant::now();
     let mut connections = tokio::task::JoinSet::new();
@@ -242,15 +244,6 @@ pub async fn serve(
     connections.shutdown().await;
     service.shutdown().await;
     Ok(())
-}
-
-/// Whether another process has the data in `home` open.
-fn held(home: &Path) -> bool {
-    let lock = std::fs::File::open(home.join("lock"));
-    matches!(
-        lock.map(|lock| lock.try_lock()),
-        Ok(Err(std::fs::TryLockError::WouldBlock))
-    )
 }
 
 /// When the build of this program was made, in nanoseconds since 1970.
