@@ -1,0 +1,242 @@
+//! What a run changed in its folder, and taking some of it back.
+//!
+//! As its agent sets to work, and as the run goes idle, the files of the
+//! folder are kept as a Git tree in the repository's own history: nothing
+//! refers to it, so Git keeps it for two weeks at least once it tidies up, and
+//! neither the index nor a branch is touched. What changed while the run was
+//! idle was someone else's doing, the user's or another run's.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use runner_core::changes::{self, Changed, Changes};
+use runner_core::tools::visible;
+
+use crate::db::Snapshot;
+use crate::git::{self, Repo, Scratch, git, output};
+use crate::{Run, Service, Status, lock};
+
+impl Service {
+    /// The files of `folder` as they are now, kept as a tree in its
+    /// repository's history, with the commit checked out. None if it is in
+    /// no repository, or Git failed.
+    pub(crate) async fn keep_files(&self, folder: &Path) -> Option<(String, Option<String>)> {
+        let repo = kept_by_git(folder).await.ok()?;
+        let scratch = Scratch::new().ok()?;
+        let tree = self.files_now(&repo, &scratch).await.ok()?;
+        if scratch.has_objects() {
+            // Into the repository's own history, only what is new, in one step.
+            let packs = repo.shared.join("objects/pack");
+            let mut pack = scratch.collects(git(&repo.root), &repo).ok()?;
+            pack.args(["pack-objects", "--revs", "--local", "--quiet"])
+                .arg(packs.join("pack"));
+            let tree = format!("{tree}\n");
+            let made = git::finish(&mut pack, tree.as_bytes(), |_| {}).await.ok()?;
+            // One with nothing in it has its header and checksum alone.
+            let name = format!("pack-{}", String::from_utf8_lossy(&made).trim());
+            let pack = packs.join(format!("{name}.pack"));
+            if pack.metadata().is_ok_and(|pack| pack.len() <= 32) {
+                let _ = std::fs::remove_file(packs.join(format!("{name}.idx")));
+                let _ = std::fs::remove_file(pack);
+            }
+        }
+        Some((tree, repo.commit("HEAD").await))
+    }
+
+    /// The files of the run's folder in `repo` now, as a tree whose new
+    /// objects are in `scratch`.
+    async fn files_now(&self, repo: &Repo, scratch: &Scratch) -> Result<String> {
+        let snapshot = repo
+            .snapshot(&self.0.home, scratch, true, &repo.inside)
+            .await;
+        Ok(snapshot.context("Git could not read the files")?.tree)
+    }
+
+    /// All that `run` changed in its folder, from where it started to now.
+    pub async fn changes(&self, run: &str) -> Result<Changes> {
+        let (run, repo, snapshots, start) = self.started(run).await?;
+        let scratch = Scratch::new()?;
+        let now = self.files_now(&repo, &scratch).await?;
+        let mut changes = diff(&repo, &scratch, &start, &now, None).await?;
+        let mut others = HashSet::new();
+        // While it was idle, from one turn to the next.
+        for pair in snapshots.windows(2) {
+            if let [before, after] = pair
+                && before.ended
+                && !after.ended
+            {
+                others.extend(names(&repo, &scratch, &before.tree, &after.tree).await);
+            }
+        }
+        let idle = !matches!(run.status, Status::Running) && !self.at_work(&run.id);
+        if let Some(last) = snapshots.last().filter(|last| last.ended && idle) {
+            others.extend(names(&repo, &scratch, &last.tree, &now).await);
+        }
+        for file in &mut changes.files {
+            file.others = others.contains(&file.path);
+        }
+        Ok(changes)
+    }
+
+    /// Take `seen`, a file of what `run` changed, back to how it was when the
+    /// run started, or with `part` only that part of it. Nothing changes if
+    /// the file is not as `seen` says any more.
+    pub async fn take_back(&self, run: &str, seen: &Changed, part: Option<usize>) -> Result<()> {
+        self.idle(run).await?;
+        let path = changes::checked(&seen.path)?;
+        let (_, repo, _, start) = self.started(run).await?;
+        let scratch = Scratch::new()?;
+        let now = self.files_now(&repo, &scratch).await?;
+        let changes = diff(&repo, &scratch, &start, &now, Some(path)).await?;
+        let file = changes.files.iter().find(|file| file.path == seen.path);
+        ensure!(
+            changes::unchanged(file, seen),
+            "{} has changed since you looked. Look at the changes again.",
+            visible(path)
+        );
+        match part {
+            None if seen.was => self.restore(&repo, &start, &[path]).await,
+            None => changes::remove(&repo.root, seen),
+            Some(part) => changes::take_back_part(&repo.root, seen, part),
+        }
+    }
+
+    /// Put `paths` of `repo` back as they are in `tree`, through Git within
+    /// the agent's limits, as filters may run. The index stays as it is.
+    pub(crate) async fn restore(&self, repo: &Repo, tree: &str, paths: &[&str]) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let scratch = Scratch::new()?;
+        let mut read = scratch.lends(git(&repo.root))?;
+        output(read.args(["read-tree", tree])).await?;
+        let mut write = scratch.lends(repo.files(&self.0.home)?)?;
+        write.args(["checkout-index", "--force", "--"]).args(paths);
+        output(&mut write)
+            .await
+            .context("Git could not put the files back")?;
+        Ok(())
+    }
+
+    /// The run, its repository, the moments kept of it, and the tree it
+    /// started from.
+    pub(crate) async fn started(&self, run: &str) -> Result<(Run, Repo, Vec<Snapshot>, String)> {
+        let run = self.0.db.run(run).await?.context("there is no such run")?;
+        if let Some(worktree) = &run.worktree {
+            let root = &worktree.root;
+            ensure!(
+                Path::new(root).exists(),
+                "The copy is gone: there is no {root}."
+            );
+        }
+        let repo = kept_by_git(Path::new(&run.workspace)).await?;
+        let snapshots = self.0.db.snapshots(&run.id).await?;
+        let start = match (snapshots.first(), &run.worktree) {
+            (Some(first), _) => first.tree.clone(),
+            (None, Some(worktree)) if !worktree.changes => format!("{}^{{tree}}", worktree.start),
+            _ => bail!("This run started before Grateful kept track of what runs change."),
+        };
+        let mut there = git(&repo.root);
+        there.args(["cat-file", "-e", &start]);
+        ensure!(
+            output(&mut there).await.is_ok(),
+            "Git no longer has the files as they were when the run started."
+        );
+        Ok((run, repo, snapshots, start))
+    }
+
+    /// Whether an agent is at work on `run` now.
+    pub fn at_work(&self, run: &str) -> bool {
+        lock(&self.0.running).contains_key(run)
+    }
+
+    /// Fails if an agent is at work on `run`, after a moment for one that is
+    /// about to end.
+    pub(crate) async fn idle(&self, run: &str) -> Result<()> {
+        let running = lock(&self.0.running).get(run).cloned();
+        if let Some(running) = running {
+            let over = tokio::time::timeout(Duration::from_secs(2), running.over.cancelled());
+            ensure!(
+                over.await.is_ok(),
+                "The run is still at work. Wait until it is done, or stop it first."
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The repository that keeps the files of `folder`.
+pub(crate) async fn kept_by_git(folder: &Path) -> Result<Repo> {
+    let repo = Repo::of(folder).await.ok();
+    let ignored = match &repo {
+        Some(repo) => repo.ignores_folder().await,
+        None => false,
+    };
+    match repo.filter(|_| !ignored) {
+        Some(repo) => Ok(repo),
+        None => bail!(
+            "Git does not keep the files of {}, so Grateful cannot tell what the run changed.",
+            folder.display()
+        ),
+    }
+}
+
+/// Git, to compare two trees of `repo`, one of which may be in `scratch`.
+fn comparing(repo: &Repo, scratch: &Scratch) -> Result<tokio::process::Command> {
+    let mut git = scratch.lends(git(&repo.root))?;
+    git.args([
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
+    Ok(git)
+}
+
+/// What of `repo` is compared: the run's folder, or with `only`, that file.
+fn within(repo: &Repo, only: Option<&str>) -> Vec<String> {
+    match only {
+        Some(path) => vec![format!(":(literal){path}")],
+        None if repo.inside.as_os_str().is_empty() => Vec::new(),
+        None => vec![format!(":(literal){}", repo.inside.display())],
+    }
+}
+
+/// What changed from `from` to `to`.
+async fn diff(
+    repo: &Repo,
+    scratch: &Scratch,
+    from: &str,
+    to: &str,
+    only: Option<&str>,
+) -> Result<Changes> {
+    let mut listed = comparing(repo, scratch)?;
+    listed.args(["--raw", "--numstat", "-z", from, to, "--"]);
+    let listed = output(listed.args(within(repo, only))).await?;
+    let mut patch = comparing(repo, scratch)?;
+    patch.args(["-p", from, to, "--"]);
+    let patch = output(patch.args(within(repo, only))).await?;
+    let patch = String::from_utf8_lossy(&patch);
+    changes::read(&listed, &patch).context("Git's diff could not be read")
+}
+
+/// The files of the run's folder that differ from `from` to `to`, or none if
+/// Git cannot tell.
+async fn names(repo: &Repo, scratch: &Scratch, from: &str, to: &str) -> Vec<String> {
+    let Ok(mut names) = comparing(repo, scratch) else {
+        return Vec::new();
+    };
+    names.args(["--name-only", "-z", from, to, "--"]);
+    let Ok(names) = output(names.args(within(repo, None))).await else {
+        return Vec::new();
+    };
+    let names = names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty());
+    names
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect()
+}

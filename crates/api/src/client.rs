@@ -5,6 +5,7 @@ use std::time::Duration;
 use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
 use rig_core::providers::auth::AuthContext;
+use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, Image, Live, Outcome};
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
@@ -21,6 +22,7 @@ use crate::{
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
+use crate::work::{Asked, Did, NextAsked, WORK_TIME, Work, Worked};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -194,6 +196,36 @@ impl Client {
         let body = AnswerTo { call_id, answer };
         let sent = self.http.send(Method::POST, url, Some(&body), Repeat::Safe);
         sent.await.map(|Empty {}| ())
+    }
+
+    /// Have the run's runner do `work` on its files. It is sent once, as the
+    /// work may not be safe to repeat.
+    pub async fn work(&self, run: &str, work: &Work) -> Result<Worked> {
+        let url = self.http.url(routes::WORK, Some(run));
+        let wait = WORK_TIME + Duration::from_secs(10);
+        let worked: Worked = self
+            .http
+            .call(Method::POST, url, Some(work), Repeat::Never, wait)
+            .await?;
+        worked.into_result()
+    }
+
+    /// All the run changed in its files, from where it started to now.
+    pub async fn changes(&self, run: &str) -> Result<Changes> {
+        match self.work(run, &Work::Changes).await? {
+            Worked::Changes { changes } => Ok(changes),
+            _ => Err(Error::internal("the runner answered something else")),
+        }
+    }
+
+    /// Take `file`, as the user saw it, back to how it was when the run
+    /// started, or with `part` only that part of it.
+    pub async fn take_back(&self, run: &str, file: &Changed, part: Option<usize>) -> Result<()> {
+        let work = Work::TakeBack {
+            file: file.clone(),
+            part,
+        };
+        self.work(run, &work).await.map(drop)
     }
 
     pub async fn cancel_run(&self, run: &str) -> Result<()> {
@@ -379,6 +411,25 @@ impl RunnerClient {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// The next work the user asks of the run's files, if any comes within
+    /// [`STOP_POLL`].
+    pub async fn next_work(&self) -> Result<Option<Asked>> {
+        let url = self.http.url(routes::RUNNER_WORK, Some(&self.run));
+        let wait = STOP_POLL + Duration::from_secs(10);
+        let asked: NextAsked = self
+            .http
+            .call(Method::GET, url, None::<Empty>, Repeat::Safe, wait)
+            .await?;
+        Ok(asked.asked)
+    }
+
+    /// Pass what came of work on to the user.
+    pub async fn did(&self, did: &Did) -> Result<()> {
+        let url = self.http.url(routes::RUNNER_DID, Some(&self.run));
+        let sent = self.http.send(Method::POST, url, Some(did), Repeat::Safe);
+        sent.await.map(|Empty {}| ())
     }
 
     /// A ChatGPT access token, while this runner is in charge of its run.

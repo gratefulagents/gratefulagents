@@ -17,6 +17,7 @@ mod picker;
 mod plugins;
 mod question;
 mod repository;
+mod review;
 mod runs;
 mod settings;
 mod setup;
@@ -51,6 +52,7 @@ gpui_kit::assets::icon_assets!(
         Cloud,
         CloudOff,
         Compass,
+        FileDiff,
         FolderGit2,
         FlaskConical,
         GitBranch,
@@ -60,6 +62,7 @@ gpui_kit::assets::icon_assets!(
         ImagePlus,
         Laptop,
         Lock,
+        MessageSquareText,
         Pencil,
         Plug,
         ShieldAlert,

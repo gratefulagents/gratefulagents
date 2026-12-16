@@ -198,6 +198,7 @@ impl Db {
             "DELETE FROM inputs WHERE run_id = $1",
             "DELETE FROM events WHERE run_id = $1",
             "DELETE FROM images WHERE run_id = $1",
+            "DELETE FROM snapshots WHERE run_id = $1",
         ] {
             sqlx::query(of_run).bind(run).execute(&mut *tx).await?;
         }
@@ -515,6 +516,53 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
         commands: Vec::new(),
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// What the files of a run's folder were at one of its moments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The run's last event then.
+    pub seq: i64,
+    /// Whether the run had just gone idle, rather than its agent set to work.
+    pub ended: bool,
+    pub tree: String,
+    /// The commit checked out then, if there was one.
+    pub head: Option<String>,
+}
+
+impl Db {
+    pub async fn add_snapshot(&self, run: &str, snapshot: &Snapshot) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO snapshots (run_id, n, seq, ended, tree, head)
+             SELECT $1, COALESCE(MAX(n), 0) + 1, $2, $3, $4, $5 FROM snapshots WHERE run_id = $1",
+        )
+        .bind(run)
+        .bind(snapshot.seq)
+        .bind(snapshot.ended)
+        .bind(&snapshot.tree)
+        .bind(&snapshot.head)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// In the order they were taken.
+    pub async fn snapshots(&self, run: &str) -> Result<Vec<Snapshot>> {
+        sqlx::query("SELECT seq, ended, tree, head FROM snapshots WHERE run_id = $1 ORDER BY n")
+            .bind(run)
+            .fetch_all(&self.0)
+            .await?
+            .iter()
+            .map(|row| {
+                Ok(Snapshot {
+                    seq: row.try_get("seq")?,
+                    ended: row.try_get("ended")?,
+                    tree: row.try_get("tree")?,
+                    head: row.try_get("head")?,
+                })
+            })
+            .collect()
+    }
 }
 
 /// A run's title: the first line of its prompt, or of the name the user gave

@@ -70,6 +70,7 @@ pub mod routes;
 mod server;
 #[cfg(feature = "test-server")]
 pub mod testing;
+pub mod work;
 
 use std::time::Duration;
 

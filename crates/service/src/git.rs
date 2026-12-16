@@ -74,13 +74,26 @@ impl Repo {
     ///
     /// Repositories inside it stay as the last commit has them: a commit only
     /// notes which of their commits is meant, and that may be nowhere else.
-    pub async fn snapshot(&self, home: &Path, scratch: &Scratch, all: bool) -> Result<Snapshot> {
+    /// Of the folder `within`, from the top, alone if it is not empty: the
+    /// rest is as the index has it.
+    pub async fn snapshot(
+        &self,
+        home: &Path,
+        scratch: &Scratch,
+        all: bool,
+        within: &Path,
+    ) -> Result<Snapshot> {
         let index = self.own.join("index");
         if index.exists() {
             std::fs::copy(index, scratch.index())?;
         }
         let mut add = scratch.collects(self.files(home)?, self)?;
         add.args(["add", if all { "--all" } else { "--update" }]);
+        if !within.as_os_str().is_empty() {
+            let mut exactly = OsStr::new(":(literal)").to_owned();
+            exactly.push(within);
+            add.arg("--").arg(exactly);
+        }
         output(&mut add).await?;
         let mut changed = scratch.collects(git(&self.root), self)?;
         changed
@@ -107,6 +120,18 @@ impl Repo {
         let mut write = scratch.collects(self.files(home)?, self)?;
         let tree = text(write.arg("write-tree")).await?;
         Ok(Snapshot { tree, left })
+    }
+
+    /// Whether Git keeps nothing of the folder, as it ignores it.
+    pub async fn ignores_folder(&self) -> bool {
+        if self.inside.as_os_str().is_empty() {
+            return false;
+        }
+        let mut asked = git(&self.root);
+        asked
+            .args(["check-ignore", "--quiet", "--"])
+            .arg(&self.inside);
+        output(&mut asked).await.is_ok()
     }
 
     /// The commit `name` is, if it is one.
@@ -170,6 +195,12 @@ impl Scratch {
 
     pub fn index(&self) -> PathBuf {
         self.0.join("index")
+    }
+
+    /// Whether Git has added anything to the history here.
+    pub fn has_objects(&self) -> bool {
+        let objects = std::fs::read_dir(self.0.join("objects"));
+        objects.is_ok_and(|mut objects| objects.next().is_some())
     }
 
     /// Have `git` use the index here, and what is in this history as well.

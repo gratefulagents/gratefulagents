@@ -20,6 +20,7 @@ mod pods;
 mod runs;
 mod seal;
 mod watch;
+mod work;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,6 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use api::work::{Asked, Did, Work, Worked};
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
     LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run,
@@ -390,6 +392,18 @@ impl api::Server for PgServer {
             .await?
             .leads(runner)?;
         self.access_token().await
+    }
+
+    async fn ask_work(&self, run: &str, work: Work) -> Result<Worked> {
+        work::ask(self, run, work).await
+    }
+
+    async fn next_work(&self, runner: &Runner, wait: Duration) -> Result<Option<Asked>> {
+        work::next(self, runner, wait).await
+    }
+
+    async fn did_work(&self, runner: &Runner, did: Did) -> Result<()> {
+        work::did(self, runner, did).await
     }
 }
 

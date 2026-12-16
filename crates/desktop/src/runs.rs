@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use api::{ChangeRun, Client, Code, Limits, NewRun};
+use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
 use runner_core::picture::{Message, Picture};
@@ -313,6 +314,23 @@ impl Runs {
             (Place::Here, _) => self.service.watch_run(&run.id, 0),
             (Place::Cloud, Some(client)) => follow(client, run.id.clone()),
             (Place::Cloud, None) => mpsc::channel(1).1,
+        }
+    }
+
+    /// All the run changed in its files, from where it started to now.
+    pub async fn changes(&self, run: &RunId) -> Result<Changes> {
+        match run.place {
+            Place::Here => self.service.changes(&run.id).await,
+            Place::Cloud => Ok(self.client()?.changes(&run.id).await?),
+        }
+    }
+
+    /// Take `seen`, a file the run changed, back to how it was when the run
+    /// started, or with `part` only that part of it.
+    pub async fn take_back(&self, run: &RunId, seen: &Changed, part: Option<usize>) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.take_back(&run.id, seen, part).await,
+            Place::Cloud => Ok(self.client()?.take_back(&run.id, seen, part).await?),
         }
     }
 

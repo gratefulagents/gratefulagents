@@ -581,7 +581,7 @@ fn chevron(open: bool) -> IconName {
 }
 
 /// How many lines a patch adds and removes.
-fn counts(added: usize, removed: usize, cx: &App) -> Div {
+pub(crate) fn counts(added: usize, removed: usize, cx: &App) -> Div {
     let theme = cx.theme();
     let count = |sign: &str, count: usize, color: Hsla| {
         (count > 0).then(|| div().text_color(color).child(format!("{sign}{count}")))

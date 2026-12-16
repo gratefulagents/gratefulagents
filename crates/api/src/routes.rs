@@ -41,6 +41,9 @@ pub const ANSWER: &str = "/v1/runs/{run}/answer";
 /// POST: stop the run, with any commands it left running. Does nothing if it
 /// is not working or asking and left none.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
+/// POST [`crate::work::Work`]: [`crate::work::Worked`], once the run's runner
+/// has done it.
+pub const WORK: &str = "/v1/runs/{run}/work";
 
 // A runner's, with its pod's token, for its own run only.
 
@@ -64,3 +67,8 @@ pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 pub const NEXT: &str = "/v1/runner/runs/{run}/next";
 /// GET: an [`crate::AccessToken`].
 pub const RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/token";
+/// GET: [`crate::work::NextAsked`], as soon as the user asks for work on the
+/// run's files, or after [`crate::STOP_POLL`] if they did not.
+pub const RUNNER_WORK: &str = "/v1/runner/runs/{run}/work";
+/// POST [`crate::work::Did`]: pass it on to the user.
+pub const RUNNER_DID: &str = "/v1/runner/runs/{run}/did";

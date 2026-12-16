@@ -295,7 +295,7 @@ impl Service {
                     .output()
                     .await?;
                 let all = hidden.stdout.trim_ascii() != b"no";
-                let snapshot = repo.snapshot(home, &scratch, all).await;
+                let snapshot = repo.snapshot(home, &scratch, all, Path::new("")).await;
                 Some(snapshot.context("Git could not read the changes in the folder")?)
             }
             Start::Branch(_) => None,
@@ -450,7 +450,9 @@ impl Service {
             .context("the copy has no commit")?;
 
         let scratch = Scratch::new()?;
-        let snapshot = repo.snapshot(&self.0.home, &scratch, true).await;
+        let snapshot = repo
+            .snapshot(&self.0.home, &scratch, true, Path::new(""))
+            .await;
         let snapshot = snapshot.context("Git could not read the changes in the copy")?;
         let committed = text(git(&repo.root).args(["rev-parse", "HEAD^{tree}"])).await?;
         let commit = match snapshot.tree == committed {

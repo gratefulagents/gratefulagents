@@ -35,6 +35,7 @@ use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
+use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::theme;
@@ -103,6 +104,10 @@ pub struct App {
     since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
     pub(crate) shown: Option<Entity<Transcript>>,
+    /// What the run that is shown changed, and whether that is shown in
+    /// place of its conversation.
+    pub(crate) review: Option<Entity<Review>>,
+    pub(crate) reviewing: bool,
     /// A page, with its name, when one is shown instead.
     pub(crate) page: Option<(&'static str, AnyView)>,
     /// Whether the sidebar is out of the way.
@@ -246,6 +251,9 @@ impl App {
                 if window.is_window_active() && this.shown.is_none() {
                     this.read_starts(cx);
                 }
+                if window.is_window_active() {
+                    this.review_changed(true, cx);
+                }
             }),
             cx.subscribe_in(
                 &repository,
@@ -261,6 +269,8 @@ impl App {
             list: Vec::new(),
             since: HashMap::new(),
             shown: None,
+            review: None,
+            reviewing: false,
             page: None,
             sidebar_hidden: false,
             folded: HashSet::new(),
@@ -335,10 +345,13 @@ impl App {
         self.list = list;
         // A turn that ended used some of the plan, or found it used up.
         let ended = self.shown_run(cx).filter(|run| !at_work(run));
-        if let Some(run) = ended.filter(|run| Some(&run.id) == was_working.as_ref()) {
+        let ended = ended.filter(|run| Some(&run.id) == was_working.as_ref());
+        let turn_ended = ended.is_some();
+        if let Some(run) = ended {
             self.limits_changed(run.id.place);
             self.read_limits(cx);
         }
+        self.review_changed(turn_ended, cx);
         if was_there && self.shown_run(cx).is_none() {
             // It was deleted, here or elsewhere.
             self.turn_to(None, window, cx);
@@ -363,6 +376,9 @@ impl App {
             .shown_run(cx)
             .is_some_and(|run| run.status == Status::Running);
         let minute = crate::sidebar::now() / 1000 % 60 == 0;
+        if at_work && self.reviewing {
+            self.review_changed(false, cx);
+        }
         if at_work || minute {
             cx.notify();
         }
@@ -417,6 +433,10 @@ impl App {
             let place = place.unwrap_or_default().into();
             cx.new(|cx| Transcript::new(&self.runs, run, place, cx))
         });
+        // Read now, for what the button over it says.
+        self.review = None;
+        self.reviewing = false;
+        self.review(cx);
         match &self.shown {
             // What it is doing is also said beside the message box.
             Some(shown) => cx.observe(shown, |_, _, cx| cx.notify()).detach(),
@@ -493,7 +513,11 @@ impl App {
         let Some(images) = self.pictures() else {
             return;
         };
-        let nothing = text.trim().is_empty() && images.is_empty();
+        let review = self.review.clone().filter(|_| self.shown.is_some());
+        let comments = review
+            .as_ref()
+            .map_or(0, |review| review.read(cx).comments.len());
+        let nothing = text.trim().is_empty() && images.is_empty() && comments == 0;
         if nothing || !matches!(self.sign_in, SignIn::In) || self.looking {
             return;
         }
@@ -505,6 +529,11 @@ impl App {
             return;
         }
         let runs = self.runs.clone();
+        let typed = text.clone();
+        let text = match &review {
+            Some(review) => review.read(cx).message(&text),
+            None => text,
+        };
         let message = Message { text, images };
         // A message to look for if its reply is lost: the run, what it had
         // saved, and how many of the same were waiting.
@@ -565,6 +594,10 @@ impl App {
         };
         // Cleared now so typing can go on, and given back if sending fails.
         let attached = std::mem::take(&mut self.attached);
+        let comments = review.map(|review| {
+            let kept = review.update(cx, |review, _| std::mem::take(&mut review.comments));
+            (review, kept)
+        });
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -573,9 +606,14 @@ impl App {
                 let empty = this.composer.read(cx).value().is_empty() && this.attached.is_empty();
                 if sent.is_err() && empty {
                     this.attached = attached;
-                    let text = message.text.clone();
                     this.composer
-                        .update(cx, |composer, cx| composer.set_value(text, window, cx));
+                        .update(cx, |composer, cx| composer.set_value(typed, window, cx));
+                }
+                if let Some((review, kept)) = comments.filter(|_| sent.is_err()) {
+                    review.update(cx, |review, cx| {
+                        review.comments.splice(0..0, kept);
+                        cx.notify();
+                    });
                 }
                 match (sent, lookout) {
                     (Err(error), Some(lookout)) if runs::lost(&error) => {
@@ -1100,7 +1138,11 @@ impl App {
             Some(run) => run.id.place == Place::Cloud,
             None => home && self.place == Place::Cloud,
         };
-        let empty = self.composer.read(cx).value().trim().is_empty() && self.attached.is_empty();
+        let comments = self.review.as_ref().filter(|_| !home);
+        let comments = comments.is_some_and(|review| !review.read(cx).comments.is_empty());
+        let empty = self.composer.read(cx).value().trim().is_empty()
+            && self.attached.is_empty()
+            && !comments;
         let reading = self.pictures().is_none();
         let waiting = home && !in_cloud && (self.folders.is_cloning() || self.copies.is_making());
         let in_copy = match run {
@@ -1246,6 +1288,7 @@ impl App {
     /// Quiet lines above the message box: a server that does not answer, a
     /// message whose reply was lost, and why a run stopped unexpectedly.
     fn render_notes(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let comments = self.render_comments_note(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let run = self.shown_run(cx);
@@ -1256,6 +1299,7 @@ impl App {
                           by itself.";
             notes.push(theme::notice(settings::cloud_off_icon(), muted, behind, cx));
         }
+        notes.extend(comments);
         if let Some(note) = &self.note {
             notes.push(theme::notice(
                 Icon::new(IconName::Info),
@@ -1370,6 +1414,7 @@ impl App {
                         ),
                 )
                 .children(self.render_copy(run, cx))
+                .children(self.render_changes_button(cx))
         });
         TitleBar::new()
             .h(theme::BAR)
@@ -1412,11 +1457,13 @@ impl App {
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let signed_in = matches!(self.sign_in, SignIn::In);
-        let main = match (&self.page, &self.shown) {
-            (Some((_, page)), _) => page.clone().into_any_element(),
-            (None, Some(shown)) => shown.clone().into_any_element(),
-            (None, None) if signed_in => self.render_home(cx),
-            (None, None) => self.render_sign_in(cx),
+        let review = self.review.clone().filter(|_| self.reviewing);
+        let main = match (&self.page, &self.shown, review) {
+            (Some((_, page)), _, _) => page.clone().into_any_element(),
+            (None, Some(_), Some(review)) => review.into_any_element(),
+            (None, Some(shown), None) => shown.clone().into_any_element(),
+            (None, None, _) if signed_in => self.render_home(cx),
+            (None, None, _) => self.render_sign_in(cx),
         };
         // Under a run: the message box, or the way to sign in again.
         let below = (self.page.is_none() && self.shown.is_some()).then(|| match signed_in {
