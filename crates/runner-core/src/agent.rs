@@ -202,17 +202,21 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                     break review;
                 }
             };
-            match review {
-                Ok(Some(answered)) => {
-                    self.save(events, vec![answered]).await?;
-                    permission = event::permission(events, call, &question.scope);
-                }
-                Ok(None) => {
+            // A review takes a while, and the user may have left auto mode.
+            match (self.store.mode().await?, review) {
+                (_, Ok(None)) => {
                     let stopped = "The user stopped the run before this started.";
                     return Ok(Allowed::No(ToolStatus::Interrupted, stopped.into()));
                 }
+                (Mode::Plan, _) => {
+                    return Ok(Allowed::No(ToolStatus::Error, tools::PLAN_MODE.into()));
+                }
+                (Mode::Auto, Ok(Some(answered))) => {
+                    self.save(events, vec![answered]).await?;
+                    permission = event::permission(events, call, &question.scope);
+                }
                 // The user decides instead.
-                Err(_) => {}
+                (Mode::Ask, _) | (Mode::Auto, Err(_)) => {}
             }
         }
         Ok(match permission {

@@ -13,6 +13,7 @@ use runner_core::mode::Mode;
 use serde_json::{Value, json};
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
+use tokio::sync::Notify;
 
 /// An unsigned token for `acct_1` that expires in 2100.
 const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
@@ -828,9 +829,20 @@ async fn an_injected_approval_does_not_reach_the_reviewer_as_the_users() {
     assert_eq!(times_run(&fixture), 0);
 }
 
-/// Holds back the reviewer's request for a minute, once it says it started.
+/// Says when the reviewer is asked, and holds that back until told to go on.
 #[derive(Clone, Default)]
-struct SlowReview(Arc<AtomicBool>);
+struct SlowReview {
+    started: Arc<AtomicBool>,
+    go_on: Arc<Notify>,
+}
+
+impl SlowReview {
+    async fn started(&self) {
+        while !self.started.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
 
 impl HttpMiddleware for SlowReview {
     fn before_request_body<'a>(
@@ -841,8 +853,8 @@ impl HttpMiddleware for SlowReview {
     ) -> WasmBoxedFuture<'a, http_client::Result<Bytes>> {
         Box::pin(async move {
             if String::from_utf8_lossy(&body).contains("\"name\":\"review\"") {
-                self.0.store(true, Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                self.started.store(true, Ordering::SeqCst);
+                self.go_on.notified().await;
             }
             Ok(body)
         })
@@ -853,12 +865,10 @@ impl HttpMiddleware for SlowReview {
 async fn a_run_can_be_stopped_while_the_reviewer_decides() {
     let replies = [asks("c1"), reviewed("allow", "Fine.")];
     let slow = SlowReview::default();
-    let reviewing = slow.0.clone();
+    let reviewer = slow.clone();
     let fixture = Fixture::wrapped(replies, |http| http.with_middleware(slow)).await;
     let run = fixture.start_in(Mode::Auto, "go").await;
-    while !reviewing.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    reviewer.started().await;
     fixture.service.cancel_run(&run.id).await.unwrap();
     let stopped = Instant::now();
     let updates = until(&fixture.service, &run, finished).await;
@@ -867,6 +877,31 @@ async fn a_run_can_be_stopped_while_the_reviewer_decides() {
     assert!(answers(&updates).is_empty());
     assert_eq!(status(&fixture.service, &run).await, Status::Stopped);
     assert_eq!(times_run(&fixture), 0);
+}
+
+#[tokio::test]
+async fn leaving_auto_mode_while_the_reviewer_decides_overrules_it() {
+    for mode in [Mode::Plan, Mode::Ask] {
+        let replies = [
+            asks("c1"),
+            reviewed("allow", "Fine."),
+            reply(&[says("All right.")]),
+        ];
+        let slow = SlowReview::default();
+        let reviewer = slow.clone();
+        let fixture = Fixture::wrapped(replies, |http| http.with_middleware(slow)).await;
+        let run = fixture.start_in(Mode::Auto, "go").await;
+        reviewer.started().await;
+        fixture.service.set_mode(&run.id, mode).await.unwrap();
+        reviewer.go_on.notify_one();
+        if mode == Mode::Plan {
+            let updates = until(&fixture.service, &run, finished).await;
+            assert!(result(&updates, "c1").1.contains("plan mode"));
+        } else {
+            asked(&fixture.service, &run, "c1").await;
+        }
+        assert_eq!(times_run(&fixture), 0, "{mode}");
+    }
 }
 
 #[tokio::test]
