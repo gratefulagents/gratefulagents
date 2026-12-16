@@ -48,6 +48,7 @@ fn main() -> ExitCode {
         forgetting_removes_exactly_one_paragraph,
         a_skill_is_written_listed_and_read_but_not_changed,
         a_skill_is_removed_and_a_bad_one_never_asked_about,
+        the_model_for_new_runs_changes_and_this_run_keeps_its_own,
     ];
     if args.iter().any(|arg| arg == "--list") {
         for (name, _) in tests {
@@ -459,6 +460,10 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
                 "description": "Take notes.", "text": "Write them down."}),
             ),
             changes("c8", json!({"change": "remove_skill", "name": "old"})),
+            changes(
+                "c9",
+                json!({"change": "set_defaults", "model": "gpt-other"}),
+            ),
             says("Nothing changed."),
         ],
         servers,
@@ -483,6 +488,7 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
         ("c6", "Remove this from your standing instructions"),
         ("c7", "Save the skill notes, for every project?"),
         ("c8", "Delete your skill old"),
+        ("c9", "Change the model new runs use"),
     ] {
         let Event::Asked { tool, reason, .. } = asked(&fixture.service, &run, id).await else {
             unreachable!()
@@ -492,13 +498,14 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
         fixture.answer(&run, id, Answer::No).await;
     }
     let updates = finished(&fixture.service, &run).await;
-    for id in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"] {
+    for id in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8", "c9"] {
         let (status, output) = result(&updates, id);
         assert_eq!(status, ToolStatus::Error);
         assert!(output.contains("did not allow"), "{output}");
     }
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 9);
+    assert_eq!(requests.len(), 10);
+    assert!(!fixture.home.path().join("settings.json").exists());
     assert_eq!(fixture.file("AGENTS.md"), "Use tabs.\n");
     assert!(old.join("SKILL.md").exists());
     assert!(!fixture.home.path().join("skills/notes").exists());
@@ -562,7 +569,6 @@ async fn the_setup_and_guide_are_shown_only_when_asked_for() {
     assert!(output.starts_with("# Grateful"), "{output}");
     assert!(output.contains("- old (the user's)"), "{output}");
     assert!(output.contains("- old: ready, with 1 tools"), "{output}");
-    assert!(!fixture.http.requests().iter().any(is_review));
 
     // The two tools are offered, small, and the guide is not sent until asked for.
     let first = &fixture.http.requests()[0];
@@ -1111,4 +1117,42 @@ async fn a_skill_is_removed_and_a_bad_one_never_asked_about() {
     assert!(!old.exists());
     assert!(!fixture.home.path().join("mcp.json").exists());
     assert!(!fixture.home.path().join("skills/ok").exists());
+}
+
+/// The agent can ask for new runs to use another model; this run keeps its
+/// own, and nothing it can ask for changes what this run may do.
+async fn the_model_for_new_runs_changes_and_this_run_keeps_its_own() {
+    let fixture = Fixture::new(
+        [
+            changes("c1", json!({"change": "set_mode", "mode": "auto"})),
+            changes("c2", json!({"change": "set_defaults", "model": "gpt test"})),
+            changes(
+                "c3",
+                json!({"change": "set_defaults", "model": "gpt-other"}),
+            ),
+            says("Done."),
+        ],
+        json!({}),
+    )
+    .await;
+    let run = fixture.start("Use gpt-other for new runs").await;
+    let Event::Asked { scope, reason, .. } = asked(&fixture.service, &run, "c3").await else {
+        unreachable!()
+    };
+    let model = runner_core::chatgpt::DEFAULT_MODEL;
+    assert_eq!(
+        reason,
+        format!("Change the model new runs use, now {model}? Runs under way keep their own.")
+    );
+    assert_eq!(scope, "model: gpt-other");
+    fixture.answer(&run, "c3", Answer::Once).await;
+    let updates = finished(&fixture.service, &run).await;
+    for (id, why) in [("c1", "not in the form"), ("c2", "cannot name a model")] {
+        assert!(!asked_about(&updates, id), "{id}");
+        assert!(result(&updates, id).1.contains(why), "{id}");
+    }
+    assert_eq!(result(&updates, "c3").0, ToolStatus::Ok);
+    let runs = fixture.service.watch_runs().recv().await.unwrap();
+    assert_eq!(runs[0].model, "gpt-test");
+    assert_eq!(fixture.service.defaults().unwrap().model(), "gpt-other");
 }

@@ -94,9 +94,10 @@ impl Runs {
         receiver
     }
 
-    /// Start a run in `folder` on this Mac.
+    /// Start a run in `folder` on this Mac, with the model new runs use.
     pub async fn create_here(&self, folder: &Path, prompt: &str) -> Result<RunId> {
-        let run = self.service.create_run(folder, DEFAULT_MODEL, prompt);
+        let defaults = self.service.defaults()?;
+        let run = self.service.create_run(folder, defaults.model(), prompt);
         Ok(here(run.await?.id))
     }
 

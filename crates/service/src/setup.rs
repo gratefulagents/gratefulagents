@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use runner_core::mcp::{self, Config, Server, Start};
-use runner_core::setup::{self as agent, Change, Setup};
+use runner_core::setup::{self as agent, Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
 
@@ -26,6 +26,27 @@ impl Service {
     /// project's.
     pub fn instructions_file(&self) -> PathBuf {
         self.0.home.join("AGENTS.md")
+    }
+
+    fn settings_file(&self) -> PathBuf {
+        self.0.home.join("settings.json")
+    }
+
+    /// What new runs start with.
+    pub fn defaults(&self) -> Result<Defaults> {
+        let file = self.settings_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => serde_json::from_str(&text)
+                .with_context(|| format!("could not read {}", file.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Defaults::default()),
+            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+        }
+    }
+
+    /// Change what new runs start with.
+    pub fn set_defaults(&self, defaults: &Defaults) -> Result<()> {
+        let text = serde_json::to_string_pretty(defaults)?;
+        mcp::write_private(&self.settings_file(), &text)
     }
 
     /// Where the user's skills are, each in a folder of its own.
@@ -162,6 +183,11 @@ impl Setup for RunSetup {
                 false => lines.join("\n"),
             }
         ));
+        text.push_str(&format!(
+            "\nNew runs use the model {}, as {} has it.\n",
+            service.defaults()?.model(),
+            service.settings_file().display()
+        ));
         let file = service.instructions_file();
         let standing = self.instructions().await?;
         text.push_str(&format!(
@@ -220,6 +246,9 @@ impl Setup for RunSetup {
                 text,
                 files,
             } => service.write_skill(name, description, text, files),
+            Change::SetDefaults { model } => service.set_defaults(&Defaults {
+                model: Some(model.clone()),
+            }),
             Change::RemoveSkill { name } => {
                 let folder = service.skills_dir().join(name);
                 std::fs::remove_dir_all(&folder)
@@ -238,6 +267,10 @@ impl Setup for RunSetup {
 
     async fn skills(&self) -> Result<Vec<Skill>> {
         Ok(skills::find(&self.service.skills_dir()))
+    }
+
+    async fn defaults(&self) -> Result<Defaults> {
+        self.service.defaults()
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {

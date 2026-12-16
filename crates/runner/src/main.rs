@@ -36,8 +36,9 @@ enum Command {
         /// The folder to work in
         #[arg(long, default_value = ".")]
         dir: PathBuf,
-        #[arg(long, default_value = chatgpt::DEFAULT_MODEL)]
-        model: String,
+        /// The model, if not the one new runs use
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Manage MCP servers, which give the agent more tools
     Mcp {
@@ -119,7 +120,9 @@ async fn local(command: Command) -> Result<ExitCode> {
             let dir = dir
                 .canonicalize()
                 .with_context(|| format!("could not open {}", dir.display()))?;
-            let done = run(&service, &dir, &model, &prompt).await?;
+            let defaults = service.defaults()?;
+            let model = model.as_deref().unwrap_or(defaults.model());
+            let done = run(&service, &dir, model, &prompt).await?;
             return Ok(if done {
                 ExitCode::SUCCESS
             } else {

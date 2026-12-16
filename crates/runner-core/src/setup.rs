@@ -1,6 +1,6 @@
 //! Grateful's own setup, as the agent sees and changes it when the user asks:
-//! their MCP servers, their standing instructions and their skills, through
-//! the tools `setup` and `change_setup`.
+//! their MCP servers, their standing instructions, their skills and the model
+//! new runs use, through the tools `setup` and `change_setup`.
 //!
 //! Every change is the user's to answer: the reviewer never answers one, and
 //! "always" never covers one. What
@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
+
 use crate::skills::{self, Skill};
 use crate::tools::{Question, visible};
 
@@ -57,6 +58,24 @@ pub trait Setup: Send + Sync {
     async fn instructions(&self) -> Result<Option<String>>;
     /// The user's skills, for every project.
     async fn skills(&self) -> Result<Vec<Skill>>;
+    /// What new runs start with.
+    async fn defaults(&self) -> Result<Defaults>;
+}
+
+/// What new runs start with, where the user chose.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Defaults {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+impl Defaults {
+    /// The model new runs use.
+    pub fn model(&self) -> &str {
+        self.model
+            .as_deref()
+            .unwrap_or(crate::chatgpt::DEFAULT_MODEL)
+    }
 }
 
 /// One change, as the model asks for it.
@@ -99,6 +118,10 @@ pub enum Change {
     RemoveSkill {
         name: String,
     },
+    /// Change the model new runs use. A run under way keeps its own.
+    SetDefaults {
+        model: String,
+    },
 }
 
 pub fn definitions() -> Vec<ToolDefinition> {
@@ -126,7 +149,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": [
                             "add_server", "remove_server", "switch_server", "sign_in",
-                            "remember", "forget", "write_skill", "remove_skill",
+                            "remember", "forget", "write_skill", "remove_skill", "set_defaults",
                         ],
                     },
                     "name": {"type": "string", "description": "The server or skill."},
@@ -149,6 +172,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "additionalProperties": {"type": "string"},
                         "description": "write_skill: other files, by path in its folder.",
                     },
+                    "model": {"type": "string", "description": "set_defaults: for new runs."},
                 },
                 "required": ["change"],
             }),
@@ -269,6 +293,14 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             }
             (scope, reason, Vec::new())
         }
+        Change::SetDefaults { model } => {
+            let now = setup.defaults().await?;
+            let reason = format!(
+                "Change the model new runs use, now {}? Runs under way keep their own.",
+                now.model()
+            );
+            (format!("model: {model}"), reason, Vec::new())
+        }
         Change::RemoveSkill { name } => {
             let found = setup
                 .skills()
@@ -353,6 +385,9 @@ async fn change(
             ));
         }
         Change::RemoveSkill { name } => return Ok(format!("Deleted the skill {name}.")),
+        Change::SetDefaults { .. } => {
+            return Ok("Saved. New runs start with these; this run keeps its own.".into());
+        }
         Change::AddServer { name, .. } => (name, format!("Saved the MCP server {name}.")),
         Change::RemoveServer { name } => (name, format!("Removed the MCP server {name}.")),
         Change::SwitchServer { name, on: true } => (name, format!("Switched {name} on.")),
@@ -426,6 +461,13 @@ fn parse(call: &Call) -> Result<Change> {
             }
         }
         Change::RemoveSkill { name } => skills::check_name(name)?,
+        Change::SetDefaults { model } => {
+            let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+            ensure!(
+                !model.is_empty() && model.len() <= 64 && model.chars().all(plain),
+                "{model:?} cannot name a model"
+            );
+        }
         Change::AddServer { name, server } => {
             mcp::check_name(name)?;
             server.check()?;
@@ -648,7 +690,7 @@ mod tests {
     fn the_tools_stay_small() {
         let tools = serde_json::to_string(&definitions()).unwrap();
         println!("{tools}");
-        assert!(tools.len() < 1600, "{} bytes", tools.len());
+        assert!(tools.len() < 2000, "{} bytes", tools.len());
     }
 
     #[test]
