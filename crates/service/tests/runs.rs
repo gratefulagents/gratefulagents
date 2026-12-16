@@ -428,3 +428,43 @@ async fn one_home_is_open_once() {
     let http = DynHttpClient::new(fixture.http.clone());
     assert!(Service::open(fixture.home.path(), http).await.is_err());
 }
+
+#[tokio::test]
+async fn a_condensed_run_goes_on_from_the_condensed_part_alone() {
+    let condensed = json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "sealed"});
+    let fixture = Fixture::new([
+        reply(&[calls("c1", "shell", json!({"command": "echo first"}))]),
+        reply(&[
+            condensed.clone(),
+            says("Going on."),
+            calls("c2", "shell", json!({"command": "echo second"})),
+        ]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = fixture.start("A long task").await;
+    until(&fixture.service, &run, finished).await;
+
+    let requests = fixture.http.requests();
+    let [first, _, last] = &requests[..] else {
+        panic!("{} requests", requests.len());
+    };
+    let setting = &body(first)["context_management"][0];
+    assert_eq!(setting["type"], "compaction");
+    assert!(setting["compact_threshold"].as_u64().unwrap() < 272_000);
+
+    let sent = body(last)["input"].as_array().unwrap().clone();
+    let kinds: Vec<_> = sent.iter().map(|item| item["type"].as_str()).collect();
+    let expected = [
+        "compaction",
+        "message",
+        "function_call",
+        "function_call_output",
+    ];
+    assert_eq!(kinds, expected.map(Some), "{sent:#?}");
+    assert_eq!(sent[0], condensed);
+
+    // The user still sees everything.
+    let updates = until(&fixture.service, &run, finished).await;
+    assert!(matches!(saved(&updates)[0], Event::User { text } if text == "A long task"));
+}

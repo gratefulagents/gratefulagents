@@ -106,13 +106,21 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
             Update::Waiting(_) => {}
             Update::Saved { event, .. } => match event {
                 Event::User { .. } => {}
-                Event::Assistant { text, calls, .. } => {
+                Event::Assistant {
+                    text,
+                    calls,
+                    compacted,
+                    ..
+                } => {
                     if printed {
                         writeln!(out)?;
                     } else if !text.is_empty() {
                         writeln!(out, "{text}")?;
                     }
                     printed = false;
+                    if compacted {
+                        writeln!(out, "[condensed the earlier steps to make room]")?;
+                    }
                     for call in calls {
                         writeln!(out, "\n> {} {}", call.name, call.arguments)?;
                     }

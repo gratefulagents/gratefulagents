@@ -144,6 +144,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                 text,
                 calls: Vec::new(),
                 usage: Default::default(),
+                compacted: false,
                 native: Default::default(),
             }],
             Reply::Whole { turn, cut_off } => {
@@ -196,6 +197,7 @@ mod tests {
             text: String::new(),
             calls: ids.iter().map(|id| call(id)).collect(),
             usage: Default::default(),
+            compacted: false,
             native: Default::default(),
         }
     }

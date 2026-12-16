@@ -33,6 +33,8 @@ enum Row {
         call: Call,
         result: Option<(ToolStatus, SharedString)>,
     },
+    /// The model condensed what came before.
+    Compacted,
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
 }
@@ -85,7 +87,12 @@ impl Transcript {
                 self.drop_live(cx);
                 self.push(Row::User(text.into()), cx);
             }
-            Event::Assistant { text, calls, .. } => {
+            Event::Assistant {
+                text,
+                calls,
+                compacted,
+                ..
+            } => {
                 // Keep the row the user is reading, now with its final text.
                 match self.rows.last() {
                     Some(Row::Reply(reply)) if self.live && !text.is_empty() => {
@@ -99,6 +106,9 @@ impl Transcript {
                             self.push_reply(&text, cx);
                         }
                     }
+                }
+                if compacted {
+                    self.push(Row::Compacted, cx);
                 }
                 for call in calls {
                     self.push(Row::Tool { call, result: None }, cx);
@@ -182,6 +192,11 @@ impl Transcript {
                 .stream_fade(self.live && at + 1 == self.rows.len())
                 .into_any_element(),
             Row::Tool { call, result } => self.render_tool(call, result.as_ref(), cx),
+            Row::Compacted => div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Condensed the earlier steps to make room")
+                .into_any_element(),
             Row::Ended(outcome) => {
                 let (color, text) = match outcome {
                     Outcome::Failed { error } => (cx.theme().danger, error.clone()),

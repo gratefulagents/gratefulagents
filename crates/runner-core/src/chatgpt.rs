@@ -11,6 +11,7 @@ use anyhow::{Context as _, Result};
 use futures_util::StreamExt;
 use rig_core::Model;
 use rig_core::completion::CompletionRequest;
+use rig_core::completion::message::AssistantContent;
 use rig_core::error::ProviderError;
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, FileTokenStore};
@@ -19,6 +20,7 @@ use rig_core::providers::chatgpt::auth::{self, AuthSource, Authenticator};
 use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::OpenAiWire;
 use rig_core::streaming::{Item, StreamEvent};
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use crate::Tokens;
@@ -138,6 +140,10 @@ pub enum Reply {
     Stopped(String),
 }
 
+/// The tokens of conversation at which OpenAI condenses it. Every model we can
+/// use has a window of at least 272,000, and above that each token costs more.
+const COMPACT_AT: u32 = 240_000;
+
 /// Waits before asking again after a failure that may pass.
 const RETRIES: [Duration; 4] = [
     Duration::from_secs(1),
@@ -155,6 +161,10 @@ impl<T: Tokens> ChatGpt<T> {
         cancel: &CancellationToken,
         live: impl Fn(Live) + Send + Sync,
     ) -> Result<Reply> {
+        // rig has no typed option for this on the ChatGPT route.
+        let request = request.additional_params(json!({
+            "context_management": [{"type": "compaction", "compact_threshold": COMPACT_AT}],
+        }));
         let mut waits = RETRIES.iter();
         loop {
             let access = self
@@ -215,6 +225,9 @@ async fn attempt(
                 input_tokens: response.usage.input_tokens.unwrap_or(0),
                 output_tokens: response.usage.output_tokens.unwrap_or(0),
             },
+            compacted: response.choice.iter().any(|block| {
+                matches!(block, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))
+            }),
             native: response
                 .message()
                 .and_then(|message| serde_json::to_value(message).ok())

@@ -20,6 +20,10 @@ pub enum Event {
         calls: Vec<Call>,
         #[serde(default)]
         usage: Usage,
+        /// The provider condensed the conversation so far into items that
+        /// `native` holds, so nothing before this reply is sent again.
+        #[serde(default)]
+        compacted: bool,
         /// The reply as rig holds it, which keeps the provider's own items
         /// (such as encrypted reasoning) for the next request. If rig stops
         /// reading it, `text` and `calls` still tell the conversation.
@@ -95,6 +99,14 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
 
 /// The conversation `events` tell, as the model is sent it.
 pub fn messages(events: &[Event]) -> Vec<Message> {
+    // Without a readable `native` the condensed history is lost, so go back
+    // to the events it was made from.
+    let start = events.iter().rposition(|event| {
+        matches!(event, Event::Assistant { compacted: true, native, .. }
+            if Message::deserialize(native).is_ok())
+    });
+    let events = &events[start.unwrap_or(0)..];
+
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
@@ -156,4 +168,43 @@ fn rebuilt(text: &str, calls: &[Call]) -> Message {
         }
     }
     Message::from(content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn user(text: &str) -> Event {
+        Event::User { text: text.into() }
+    }
+
+    fn assistant(text: &str, compacted: bool, native: Value) -> Event {
+        Event::Assistant {
+            text: text.into(),
+            calls: Vec::new(),
+            usage: Usage::default(),
+            compacted,
+            native,
+        }
+    }
+
+    #[test]
+    fn a_conversation_starts_at_its_last_readable_compaction() {
+        let native = |text| serde_json::to_value(rebuilt(text, &[])).unwrap();
+        let events = [
+            user("one"),
+            assistant("two", true, native("two")),
+            user("three"),
+            assistant("four", true, native("four")),
+            user("five"),
+        ];
+        let rest = [rebuilt("four", &[]), Message::user("five")];
+        assert_eq!(messages(&events), rest);
+
+        let mut events = events.to_vec();
+        events[3] = assistant("four", true, Value::Null);
+        assert_eq!(messages(&events).len(), 4, "from the one before");
+        events[1] = assistant("two", true, Value::Null);
+        assert_eq!(messages(&events).len(), 5, "from the beginning");
+    }
 }
