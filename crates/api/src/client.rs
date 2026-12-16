@@ -42,9 +42,15 @@ pub struct Client {
 }
 
 impl Client {
+    /// `server` has to be `https`, unless it is on this machine: the install
+    /// token and the ChatGPT sign-in are sent to it.
     pub fn new(server: &str, install_token: &str) -> Result<Self> {
         let token = Token::Fixed(install_token.into());
         let http = Http::new(server, token, Duration::from_secs(15))?;
+        if http.base.scheme() != "https" && !is_local(&http.base) {
+            let message = "The server's address has to start with https://.";
+            return Err(Error::new(Code::BadRequest, message));
+        }
         Ok(Self { http })
     }
 
@@ -351,6 +357,12 @@ async fn send_live(http: Http, url: Url, mut receiver: mpsc::Receiver<(i64, Live
     }
 }
 
+fn is_local(url: &Url) -> bool {
+    let host = url.host_str().unwrap_or_default();
+    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
+    host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
+}
+
 /// When a request may be sent again.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Repeat {
@@ -396,6 +408,8 @@ impl Http {
             })?;
         let client = reqwest::Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
+            // What we send holds tokens, so it goes nowhere else.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(Error::internal)?;
         Ok(Self {
@@ -789,6 +803,56 @@ mod tests {
 
     fn text(text: &str) -> Update {
         Update::Live(Live::Text(text.into()))
+    }
+
+    #[test]
+    fn the_app_sends_its_tokens_in_the_clear_only_to_this_machine() {
+        for good in [
+            "https://grateful.example",
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            assert!(Client::new(good, "t").is_ok(), "{good}");
+        }
+        for bad in [
+            "http://grateful.example",
+            "http://localhost.example",
+            "http://127.0.0.1.example",
+            "http://10.0.0.1",
+        ] {
+            assert!(Client::new(bad, "t").is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_takes_nothing_elsewhere() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let here = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let elsewhere = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", here.local_addr().unwrap());
+        let to = elsewhere.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = here.accept().await {
+                let _ = stream.read(&mut [0; 4096]).await;
+                let reply = format!(
+                    "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://{to}/\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let client = Client::new(&url, "t").unwrap();
+        let client = client.with_patience(Duration::from_millis(300));
+        let login = PushLogin {
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            id_token: None,
+            expires_at: 0,
+            account_id: None,
+        };
+        assert!(client.push_login(&login).await.is_err());
+        let followed = tokio::time::timeout(Duration::from_millis(200), elsewhere.accept());
+        assert!(followed.await.is_err(), "the sign-in went elsewhere");
     }
 
     #[test]
