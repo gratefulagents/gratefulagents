@@ -209,6 +209,7 @@ mod tests {
             title: title.into(),
             source: source.into(),
             folder: None,
+            worktree: None,
             model: String::new(),
             status,
             problem: None,

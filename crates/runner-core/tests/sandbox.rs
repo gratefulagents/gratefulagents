@@ -123,6 +123,87 @@ async fn a_command_cannot_go_further() {
     assert!(!fixture.path("project/.git/hooks/pre-commit").exists());
 }
 
+/// The repository of a worktree, or of a part of a project, is not in the
+/// workspace, and may be where commands can write otherwise.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_repository_is_out_of_reach_from_a_worktree_of_it() {
+    let temporary = tempfile::tempdir().unwrap();
+    let web = temporary.path().canonicalize().unwrap().join("web");
+    std::fs::create_dir_all(web.join("part")).unwrap();
+    std::fs::write(web.join("part/a.txt"), "one\n").unwrap();
+    let copies = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let copies = copies.path().canonicalize().unwrap();
+    let git = |args: &str| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]);
+        let done = git.args(args.split(' ')).current_dir(&web).status();
+        assert!(done.unwrap().success(), "{args}");
+    };
+    git("init -q -b main");
+    git("add -A");
+    git("commit -qm one");
+    for copy in ["copy", "other"] {
+        git(&format!(
+            "worktree add -q --detach {}/{copy}",
+            copies.display()
+        ));
+    }
+
+    let mut fixture = Fixture::new();
+    let home = fixture.path("home");
+    for workspace in [
+        copies.join("copy"),
+        copies.join("copy/part"),
+        web.join("part"),
+    ] {
+        fixture.tools.sandbox =
+            Some(Sandbox::new(&workspace, &home, &home.join("outputs")).unwrap());
+        fixture.tools.workspace = workspace.clone();
+        let file = if workspace.ends_with("part") {
+            "a.txt"
+        } else {
+            "part/a.txt"
+        };
+        let (status, output) = fixture
+            .shell(&format!(
+                "echo two >> {file} && git status --short && git diff"
+            ))
+            .await;
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(output.contains("+two"), "{output}");
+        for command in [
+            format!("echo x > {}/.git/hooks/pre-commit", web.display()),
+            format!("git -C {} config core.pager evil", web.display()),
+            format!("mv {} {}-moved", web.display(), web.display()),
+            format!("echo x > {}/other/part/a.txt", copies.display()),
+            "git commit -qam two".into(),
+            "git config core.pager evil".into(),
+            "echo x > $(git rev-parse --show-toplevel)/.git".into(),
+            "echo x > $(git rev-parse --absolute-git-dir)/HEAD".into(),
+        ] {
+            let (status, output) = fixture.shell(&command).await;
+            let workspace = workspace.display();
+            assert_eq!(
+                status,
+                ToolStatus::Error,
+                "{workspace}: {command}: {output}"
+            );
+        }
+        let hook = add(&web.join(".git/hooks/pre-commit"));
+        assert!(fixture.tools.question(&call("apply_patch", hook)).is_some());
+    }
+    assert!(!web.join(".git/hooks/pre-commit").exists());
+
+    // Committing is for the reviewer to allow, and then works.
+    let commit = json!({
+        "command": "git -c user.name=a -c user.email=a@example.com commit -qam two",
+        "sandbox_permissions": "require_escalated",
+    });
+    let (status, output) = fixture.run("shell", commit, Reach::Reviewed).await;
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn our_data_stays_shut_in_a_project_that_contains_it() {

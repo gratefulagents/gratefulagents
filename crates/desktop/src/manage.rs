@@ -1,6 +1,7 @@
 //! Managing runs: what each is called, the model it uses, and deleting it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
@@ -10,7 +11,8 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as
 use gpui_kit::*;
 use runner_core::chatgpt::ModelChoice;
 use runner_core::setup::Defaults;
-use service::Status;
+use runner_core::tools::visible;
+use service::{Status, Unsaved};
 
 use crate::app::{App, SignIn};
 use crate::runs::{Listed, Place, RunId};
@@ -52,9 +54,26 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId) -> PopupMen
         )
 }
 
-/// What is lost with `run`, and what is not.
-fn what_goes(run: &Listed) -> String {
+/// What is lost with `run`, and what is not. For one that works in a copy,
+/// `copy` is what is only there, or why nobody can tell, once that is known.
+fn what_goes(run: &Listed, copy: Option<&anyhow::Result<Unsaved>>) -> String {
     let mut words = match run.id.place {
+        Place::Here if let Some(worktree) = &run.worktree => {
+            // What matters most comes first, by itself.
+            let found = match copy {
+                None => "Looking for work in the copy that would be lost…".into(),
+                Some(Err(error)) => format!(
+                    "Nobody can tell whether there is work in the copy that would be lost: \
+                     {error:#}."
+                ),
+                Some(Ok(unsaved)) => what_is_lost(unsaved, worktree.branch.as_deref()),
+            };
+            format!(
+                "{found}\n\n“{}”, its conversation and its copy of {} will be deleted for good. \
+                 Your own files stay as they are.",
+                run.title, run.source
+            )
+        }
         Place::Here => format!(
             "“{}” and its conversation will be deleted for good. The files in {} stay as they are.",
             run.title, run.source
@@ -69,6 +88,98 @@ fn what_goes(run: &Listed) -> String {
         words.push_str(" It is still at work, and will be stopped.");
     }
     words
+}
+
+/// What would be lost with a copy that has `unsaved` in it.
+fn what_is_lost(unsaved: &Unsaved, branch: Option<&str>) -> String {
+    let some = |names: &[String]| {
+        let shown = names.iter().take(3).map(|name| visible(name));
+        let shown = shown.collect::<Vec<_>>().join(", ");
+        match names.len().saturating_sub(3) {
+            0 => shown,
+            more => format!("{shown} and {more} more"),
+        }
+    };
+    let count = |many: usize, one: &str| match many {
+        1 => format!("1 {one}"),
+        _ => format!("{many} {one}s"),
+    };
+    let mut lost = Vec::new();
+    if !unsaved.files.is_empty() {
+        let (files, names) = (unsaved.files.len(), some(&unsaved.files));
+        lost.push(format!(
+            "{} not committed ({names})",
+            count(files, "change")
+        ));
+    }
+    if unsaved.commits > 0 {
+        lost.push(format!("{} on no branch", count(unsaved.commits, "commit")));
+    }
+    let mut words = match (lost.is_empty(), branch) {
+        (true, Some(branch)) => format!("Its work is on the branch {branch}, which stays."),
+        (true, None) => "There is no work in the copy that would be lost.".into(),
+        (false, _) => format!(
+            "This work would be lost: {}. To keep it, cancel and put it on a branch first.",
+            lost.join(", and ")
+        ),
+    };
+    if !unsaved.ignored.is_empty() {
+        let names = some(&unsaved.ignored);
+        words.push_str(&format!(" What Git ignores goes too: {names}."));
+    }
+    words
+}
+
+/// Ask for a line of text, with `text` to start from, and tell `done` what it
+/// is once the user agrees to it with `ok`.
+pub fn ask_text(
+    title: &'static str,
+    about: Option<SharedString>,
+    ok: &'static str,
+    text: String,
+    done: impl Fn(String, &mut gpui_kit::App) + 'static,
+    window: &mut Window,
+    cx: &mut Context<App>,
+) {
+    let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
+    let first = Cell::new(true);
+    let done = Rc::new(done);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            input.update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.select_all(window, cx);
+            });
+        }
+        let (done, typed) = (done.clone(), input.clone());
+        dialog
+            .title(title)
+            .w(px(420.))
+            .children(
+                about
+                    .clone()
+                    .map(|about| theme::note(cx).pb_2().child(about)),
+            )
+            .child(Input::new(&input).aria_label("Name"))
+            .footer(
+                // Each as wide as its words, as when asking to delete.
+                DialogFooter::new()
+                    .child(div().flex_none().child(
+                        DialogClose::new().trigger(|button| button.outline().label("Cancel")),
+                    ))
+                    .child(div().flex_none().child(
+                        DialogAction::new().child(Button::new("agree").primary().label(ok)),
+                    )),
+            )
+            .on_ok(move |_, _, cx| {
+                let text = typed.read(cx).value().trim().to_owned();
+                if text.is_empty() {
+                    return false;
+                }
+                done(text, cx);
+                true
+            })
+    });
 }
 
 impl App {
@@ -198,48 +309,17 @@ impl App {
         let Some(title) = self.title(&run) else {
             return;
         };
-        let input = cx.new(|cx| InputState::new(window, cx).default_value(title));
         let app = cx.entity().downgrade();
-        let first = Cell::new(true);
-        window.open_dialog(cx, move |dialog, window, cx| {
-            if first.replace(false) {
-                input.update(cx, |input, cx| {
-                    input.focus(window, cx);
-                    input.select_all(window, cx);
-                });
-            }
-            let (app, run, typed) = (app.clone(), run.clone(), input.clone());
-            dialog
-                .title("Rename this run")
-                .w(px(420.))
-                .child(Input::new(&input).aria_label("Name"))
-                .footer(
-                    // Each as wide as its words, as when asking to delete.
-                    DialogFooter::new()
-                        .child(div().flex_none().child(
-                            DialogClose::new().trigger(|button| button.outline().label("Cancel")),
-                        ))
-                        .child(
-                            div().flex_none().child(
-                                DialogAction::new()
-                                    .child(Button::new("rename").primary().label("Rename")),
-                            ),
-                        ),
-                )
-                .on_ok(move |_, _, cx| {
-                    let name = typed.read(cx).value().trim().to_owned();
-                    if name.is_empty() {
-                        return false;
-                    }
-                    let run = run.clone();
-                    app.update(cx, |this, cx| {
-                        let runs = this.runs.clone();
-                        this.start(async move { runs.rename(&run, &name).await }, cx);
-                    })
-                    .ok();
-                    true
-                })
-        });
+        let rename = move |name: String, cx: &mut gpui_kit::App| {
+            let run = run.clone();
+            app.update(cx, |this, cx| {
+                let runs = this.runs.clone();
+                this.start(async move { runs.rename(&run, &name).await }, cx);
+            })
+            .ok();
+        };
+        self.focus_again(window, cx);
+        ask_text("Rename this run", None, "Rename", title, rename, window, cx);
     }
 
     /// Delete the run once the user confirms it.
@@ -247,21 +327,38 @@ impl App {
         let Some(listed) = self.list.iter().find(|listed| listed.id == run) else {
             return;
         };
-        let words = SharedString::from(what_goes(listed));
+        // What the user is told, and whether that is that work may be lost. If
+        // not, it is looked at again, as the run can have gone on since.
+        let told = Rc::new(RefCell::new((what_goes(listed, None), false)));
+        if listed.worktree.is_some() {
+            let (listed, told) = (listed.clone(), told.clone());
+            let (service, id) = (self.runs.service().clone(), run.id.clone());
+            let unsaved = tokio::spawn(async move { service.unsaved(&id).await });
+            cx.spawn_in(window, async move |_, cx| {
+                let unsaved = unsaved.await.map_err(anyhow::Error::from).flatten();
+                let none = unsaved.as_ref().is_ok_and(Unsaved::is_empty);
+                *told.borrow_mut() = (what_goes(&listed, Some(&unsaved)), !none);
+                cx.update(|window, _| window.refresh()).ok();
+            })
+            .detach();
+        }
         let app = cx.entity().downgrade();
+        // Where the keys go again after the question.
+        self.focus_again(window, cx);
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (app, run) = (app.clone(), run.clone());
+            let (app, run, told) = (app.clone(), run.clone(), told.clone());
+            let words = SharedString::from(told.borrow().0.clone());
             dialog
                 .title("Delete this run?")
-                .description(words.clone())
+                .description(words)
                 .ok_text("Delete")
                 .ok_variant(ButtonVariant::Danger)
                 .show_cancel(true)
                 .on_ok(move |_, _, cx| {
-                    let run = run.clone();
+                    let (run, knows) = (run.clone(), told.borrow().1);
                     app.update(cx, |this, cx| {
                         let runs = this.runs.clone();
-                        this.start(async move { runs.delete(&run).await }, cx);
+                        this.start(async move { runs.delete(&run, knows).await }, cx);
                     })
                     .ok();
                     true
@@ -310,6 +407,8 @@ fn model_item(choice: &ModelChoice) -> PopupMenuItem {
 
 #[cfg(test)]
 mod tests {
+    use service::{Unsaved, Worktree};
+
     use super::{Listed, Place, RunId, Status, what_goes};
 
     #[test]
@@ -322,18 +421,49 @@ mod tests {
             title: "Fix it".into(),
             source: "~/web".into(),
             folder: None,
+            worktree: None,
             model: "gpt-test".into(),
             status: Status::Done,
             problem: None,
             updated_at: 0,
         };
-        let here = what_goes(&run);
+        let here = what_goes(&run, None);
         assert!(here.contains("“Fix it”"), "{here}");
         assert!(here.contains("files in ~/web stay"), "{here}");
         assert!(!here.contains("still at work"), "{here}");
+
+        run.worktree = Some(Worktree {
+            folder: "/code/web".into(),
+            root: "/copies/1/web".into(),
+            from: "main".into(),
+            start: "0".repeat(40),
+            changes: false,
+            empty: Vec::new(),
+            branch: Some("fix".into()),
+        });
+        let mut unsaved = Unsaved::default();
+        let saved = what_goes(&run, Some(&Ok(unsaved.clone())));
+        assert!(saved.contains("on the branch fix, which stays"), "{saved}");
+        let changed = ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"];
+        unsaved.files = changed.map(String::from).into();
+        unsaved.commits = 1;
+        unsaved.ignored = vec!["target/".into()];
+        let lost = what_goes(&run, Some(&Ok(unsaved)));
+        for words in [
+            "lost: 5 changes not committed (a.rs, b.rs, c.rs and 2 more), and 1 commit on no",
+            "What Git ignores goes too: target/.",
+            "Your own files stay",
+        ] {
+            assert!(lost.contains(words), "{lost}");
+        }
+        let unknown = what_goes(&run, Some(&Err(anyhow::anyhow!("no such repository"))));
+        assert!(unknown.contains("Nobody can tell"), "{unknown}");
+        assert!(unknown.contains("no such repository"), "{unknown}");
+
+        run.worktree = None;
         run.id.place = Place::Cloud;
         run.status = Status::Running;
-        let cloud = what_goes(&run);
+        let cloud = what_goes(&run, None);
         assert!(cloud.contains("not pushed is lost"), "{cloud}");
         assert!(cloud.contains("still at work"), "{cloud}");
     }

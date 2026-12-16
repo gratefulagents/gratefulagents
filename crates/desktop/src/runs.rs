@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 use api::{ChangeRun, Client, Code, NewRun};
 use runner_core::event::{Answer, Event};
 use runner_core::mcp;
-use service::{Service, Status, Update};
+use service::{Service, Start, Status, Update, Worktree};
 use tokio::sync::mpsc;
 
 use crate::cloud::Cloud;
@@ -37,12 +37,24 @@ pub struct Listed {
     pub source: String,
     /// The folder of a run here.
     pub folder: Option<PathBuf>,
+    /// The separate copy of that folder it works in, if it has one.
+    pub worktree: Option<Worktree>,
     pub model: String,
     pub status: Status,
     /// Why it stopped unexpectedly, if it is interrupted and that is known.
     pub problem: Option<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
+}
+
+impl Listed {
+    /// Where its agent works, as its questions say it.
+    pub fn place(&self) -> String {
+        match self.worktree {
+            Some(_) => format!("a copy of {}", self.source),
+            None => self.source.clone(),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -98,6 +110,23 @@ impl Runs {
     pub async fn create_here(&self, folder: &Path, prompt: &str) -> Result<RunId> {
         let defaults = self.service.defaults()?;
         let run = self.service.create_run(folder, defaults.model(), prompt);
+        Ok(here(run.await?.id))
+    }
+
+    /// Start a run in a separate copy of `folder`, telling how many hundredths
+    /// of it are there. Dropping this gives it up.
+    pub async fn create_in_copy(
+        &self,
+        folder: &Path,
+        start: &Start,
+        prompt: &str,
+        told: impl Fn(u8) + Send + Sync + 'static,
+    ) -> Result<RunId> {
+        let defaults = self.service.defaults()?;
+        let model = defaults.model();
+        let run = self
+            .service
+            .create_run_in_copy(folder, start, model, prompt, told);
         Ok(here(run.await?.id))
     }
 
@@ -201,11 +230,12 @@ impl Runs {
         }
     }
 
-    /// Delete the run with its conversation, and in the cloud its disk,
-    /// stopping it first if it is at work.
-    pub async fn delete(&self, run: &RunId) -> Result<()> {
+    /// Delete the run with its conversation, its copy of the folder here and
+    /// its disk in the cloud, stopping it first if it is at work. Work that is
+    /// only in the copy has to be lost knowingly, with `lose_work`.
+    pub async fn delete(&self, run: &RunId, lose_work: bool) -> Result<()> {
         match run.place {
-            Place::Here => self.service.delete_run(&run.id).await,
+            Place::Here => self.service.delete_run(&run.id, lose_work).await,
             Place::Cloud => Ok(self.client()?.delete_run(&run.id).await?),
         }
     }
@@ -258,8 +288,9 @@ fn listed_here(run: &service::Run) -> Listed {
     Listed {
         id: here(run.id.clone()),
         title: run.title.clone(),
-        source: crate::app::short(&PathBuf::from(&run.workspace)),
-        folder: Some(PathBuf::from(&run.workspace)),
+        source: crate::app::short(run.folder()),
+        folder: Some(run.folder().to_owned()),
+        worktree: run.worktree.clone(),
         model: run.model.clone(),
         status: run.status,
         problem: None,
@@ -275,6 +306,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         title: run.title.clone(),
         source: format!("{repo} · {}", run.branch),
         folder: None,
+        worktree: None,
         model: run.model.clone(),
         status: match run.status {
             api::Status::Running => Status::Running,
@@ -486,10 +518,10 @@ mod tests {
             .await;
             assert!(runs.rename(run, " ").await.is_err());
         }
-        runs.delete(&here).await.unwrap();
+        runs.delete(&here, false).await.unwrap();
         let left = next(&mut list, |runs| runs.len() == 1).await;
         assert_eq!(left[0].id, there);
-        runs.delete(&there).await.unwrap();
+        runs.delete(&there, false).await.unwrap();
         next(&mut list, |runs| runs.is_empty()).await;
         assert!(runs.send_message(&there, "more").await.is_err());
         assert!(server.client().runs().await.unwrap().is_empty());

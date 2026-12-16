@@ -190,8 +190,10 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             let workspace = &self.tools.workspace;
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
             let standing = self.standing().await;
+            let about = self.about_workspace();
             let review = loop {
                 let instructions = review::Instructions {
+                    workspace: about.as_deref(),
                     user: standing.as_deref(),
                     project: project.as_deref().ok(),
                 };
@@ -299,6 +301,10 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         setup.instructions().await.ok().flatten()
     }
 
+    fn about_workspace(&self) -> Option<String> {
+        self.tools.setup.as_ref()?.about_workspace()
+    }
+
     async fn instructions(&self) -> String {
         let mut text = format!(
             "You are Grateful, an agent that does software work by using tools on a real machine.\n\
@@ -312,6 +318,9 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             workspace = self.tools.workspace.display(),
             os = std::env::consts::OS,
         );
+        if let Some(about) = self.about_workspace() {
+            text.push_str(&format!("\n\n{about}"));
+        }
         if self.tools.sandbox.is_some() {
             text.push_str(if sandbox::ENFORCED {
                 "\n\n\

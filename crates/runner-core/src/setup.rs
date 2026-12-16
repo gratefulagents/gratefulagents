@@ -63,6 +63,12 @@ pub trait Setup: Send + Sync {
 
     /// The models there are to choose from.
     async fn models(&self) -> Result<Vec<ModelChoice>>;
+
+    /// What the agent and the reviewer have to know of the folder this run
+    /// works in, if it is not simply the user's own.
+    fn about_workspace(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What new runs start with, where the user chose.

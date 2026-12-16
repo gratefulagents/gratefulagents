@@ -2,6 +2,7 @@
 
 mod app;
 mod cloud;
+mod copies;
 mod finder;
 mod folders;
 mod fuzzy;

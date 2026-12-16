@@ -897,8 +897,8 @@ async fn a_run_can_be_stopped_while_the_reviewer_decides() {
 
 #[tokio::test]
 async fn an_older_database_opens_and_its_runs_go_on() {
-    // Without modes yet, and with a run in one that is gone.
-    for version in [2, 3] {
+    // Without modes yet, with a run in one that is gone, and without copies.
+    for version in [2, 3, 4] {
         opens_from(version).await;
     }
 }
@@ -957,6 +957,7 @@ async fn opens_from(version: usize) {
         panic!("{runs:#?}")
     };
     assert_eq!(old.id, "r1");
+    assert_eq!((old.folder(), &old.worktree), (workspace.path(), &None));
     let updates = until(&service, old, finished).await;
     let answered = ("c1".to_owned(), Answer::Once, Answerer::User, None);
     assert_eq!(answers(&updates), [answered]);
@@ -1099,7 +1100,7 @@ async fn a_run_deleted_at_work_is_stopped_and_leaves_only_its_work() {
 
     let mut runs = service.watch_runs();
     assert_eq!(runs.recv().await.unwrap().len(), 2);
-    service.delete_run(&run.id).await.unwrap();
+    service.delete_run(&run.id, false).await.unwrap();
     let left = async {
         loop {
             let runs = runs.recv().await.unwrap();
@@ -1121,10 +1122,10 @@ async fn a_run_deleted_at_work_is_stopped_and_leaves_only_its_work() {
     assert_eq!(std::fs::read_to_string(work).unwrap(), "kept\n");
 
     assert!(service.send_message(&run.id, "more").await.is_err());
-    service.delete_run(&run.id).await.unwrap();
+    service.delete_run(&run.id, false).await.unwrap();
     // Nothing but a run's own folder can be meant.
-    service.delete_run("").await.unwrap();
-    service.delete_run("..").await.unwrap();
+    service.delete_run("", false).await.unwrap();
+    service.delete_run("..", false).await.unwrap();
     assert!(fixture.home.path().join("grateful.db").exists());
     assert!(!saved(&until(service, &other, finished).await).is_empty());
 }
