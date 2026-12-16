@@ -48,6 +48,8 @@ spec:
       containers:
         - name: postgres
           image: {{ .Values.postgres.image }}
+          # Each copy of the server holds up to 40 connections.
+          args: [-c, max_connections=200]
           ports:
             - name: postgres
               containerPort: 5432
