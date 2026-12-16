@@ -12,6 +12,18 @@ use runner_core::tools::visible;
 
 use crate::transcript::{Answered, Transcript};
 
+/// What the user is told before a message that looks like it holds a key
+/// goes to the model.
+pub const SECRET_IN_MESSAGE: &str = "This looks like it holds a key or a token. What you send \
+    goes to the model and stays in the run's history. To give a server a key, ask the agent to \
+    set the server up: it asks you for the key in a hidden field that the agent never sees. To \
+    send this anyway, press Enter again.";
+
+/// Whether `text` looks like it holds a key.
+pub fn holds_secret(text: &str) -> bool {
+    runner_core::setup::looks_secret(text)
+}
+
 /// Whether a call of `tool` changes the setup.
 pub fn is_change(tool: &str) -> bool {
     tool == CHANGE

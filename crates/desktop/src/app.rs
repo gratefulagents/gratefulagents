@@ -64,6 +64,8 @@ pub struct App {
     composer: Entity<TextareaState>,
     sign_in: SignIn,
     error: Option<SharedString>,
+    /// A message the user was told looks like it holds a secret.
+    warned: Option<String>,
     _subscriptions: Vec<Subscription>,
     _runs: Task<()>,
     _cloud: Task<()>,
@@ -151,6 +153,7 @@ impl App {
             composer,
             sign_in,
             error: None,
+            warned: None,
             _subscriptions: vec![subscription],
             _runs: listing,
             _cloud: watching,
@@ -248,6 +251,13 @@ impl App {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         if text.trim().is_empty() || !matches!(self.sign_in, SignIn::In) || self.looking {
+            return;
+        }
+        // Once, before it goes to the model; sending it again sends it.
+        if crate::setup::holds_secret(&text) && self.warned.as_ref() != Some(&text) {
+            self.error = Some(crate::setup::SECRET_IN_MESSAGE.into());
+            self.warned = Some(text);
+            cx.notify();
             return;
         }
         let runs = self.runs.clone();
