@@ -23,8 +23,7 @@ mod transcript;
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
-use gpui_kit::component::{TitleBar, input};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, input, v_flex};
 use gpui_kit::*;
 use service::Service;
 
@@ -182,13 +181,29 @@ fn keychain(home: &std::path::Path) -> Arc<dyn keychain::Keychain> {
 struct Failed(SharedString);
 
 impl Render for Failed {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(TitleBar::new()).child(
-            Empty::new().header(
-                EmptyHeader::new()
-                    .title(EmptyTitle::new().child("Grateful could not start"))
-                    .description(EmptyDescription::new().child(self.0.clone())),
-            ),
-        )
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let why = theme::block("why", self.0.clone(), px(220.), cx).max_w(px(560.));
+        v_flex()
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(TitleBar::new().h(theme::BAR))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .px_6()
+                    .pb(theme::BAR)
+                    .gap_4()
+                    .child(theme::mark(px(44.), cx))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_semibold()
+                            .child("Grateful could not start"),
+                    )
+                    .child(why),
+            )
     }
 }

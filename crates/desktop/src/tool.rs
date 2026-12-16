@@ -48,9 +48,13 @@ pub enum Kind {
     Use,
 }
 
+/// What a call is doing, what it did, and what it did not.
+type Verbs = (&'static str, &'static str, &'static str);
+
 /// A call in one line, with more to show when it is opened.
 struct Line {
     kind: Kind,
+    verbs: Verbs,
     subject: SharedString,
     detail: Option<SharedString>,
 }
@@ -77,16 +81,23 @@ impl Kind {
         }
     }
 
-    /// What it is doing, and what it did.
-    fn verbs(self) -> (&'static str, &'static str) {
+    fn verbs(self) -> Verbs {
         match self {
-            Self::Run => ("Running", "Ran"),
-            Self::Read => ("Reading", "Read"),
-            Self::Edit => ("Editing", "Edited"),
-            Self::Find => ("Looking for tools", "Looked for tools"),
-            Self::Look => ("Looking at the setup", "Looked at the setup"),
-            Self::Set => ("Changing the setup", "Changed the setup"),
-            Self::Use => ("Using", "Used"),
+            Self::Run => ("Running", "Ran", "run"),
+            Self::Read => ("Reading", "Read", "read"),
+            Self::Edit => ("Editing", "Edited", "edit"),
+            Self::Find => ("Looking for tools", "Looked for tools", "look for tools"),
+            Self::Look => (
+                "Looking at the setup",
+                "Looked at the setup",
+                "look at the setup",
+            ),
+            Self::Set => (
+                "Changing the setup",
+                "Changed the setup",
+                "change the setup",
+            ),
+            Self::Use => ("Using", "Used", "use"),
         }
     }
 
@@ -152,8 +163,8 @@ impl Tool {
 
     /// What it is doing now, in one line.
     pub fn doing(&self) -> SharedString {
-        let Line { kind, subject, .. } = &self.line;
-        format!("{} {subject}", kind.verbs().0).into()
+        let Line { verbs, subject, .. } = &self.line;
+        format!("{} {subject}", verbs.0).into()
     }
 
     /// Have the diffs ready to draw.
@@ -173,36 +184,42 @@ impl Tool {
         let theme = cx.theme();
         let Line {
             kind,
+            verbs: (doing, did, base),
             subject,
             detail,
         } = &self.line;
         let muted = theme.muted_foreground;
         let status = self.result.as_ref().map(|(status, _)| *status);
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
-        let (verb, state) = match status {
-            None => (kind.verbs().0, Spinner::new().xsmall().into_any_element()),
-            Some(status) => {
-                let (icon, color, verb) = match status {
-                    _ if refused => (Icon::new(Extra::Ban), theme.warning, "Did not run"),
-                    ToolStatus::Ok => (kind.icon(), muted, kind.verbs().1),
-                    ToolStatus::Error => {
-                        (Icon::new(IconName::CircleX), theme.danger, kind.verbs().1)
-                    }
-                    ToolStatus::Interrupted => (
-                        Icon::new(IconName::CircleAlert),
-                        theme.warning,
-                        kind.verbs().1,
-                    ),
-                };
-                (verb, icon.xsmall().text_color(color).into_any_element())
+        // A command or another server's tool did run, even if it failed.
+        let ran = matches!(kind, Kind::Run | Kind::Use);
+        let did = SharedString::from(*did);
+        let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
+        let danger = || mark(Icon::new(IconName::CircleX), theme.danger);
+        let (icon, verb, note) = match status {
+            None => {
+                let spinner = Spinner::new().xsmall().into_any_element();
+                (spinner, (*doing).into(), None)
+            }
+            Some(_) if refused => {
+                let icon = mark(Icon::new(Extra::Ban), theme.warning);
+                (icon, format!("Did not {base}").into(), None)
+            }
+            Some(ToolStatus::Ok) => (mark(kind.icon(), muted), did, None),
+            Some(ToolStatus::Error) if ran => (danger(), did, Some("failed")),
+            Some(ToolStatus::Error) => (danger(), format!("Could not {base}").into(), None),
+            Some(ToolStatus::Interrupted) => {
+                let icon = mark(Icon::new(IconName::CircleAlert), theme.warning);
+                (icon, did, Some("interrupted"))
             }
         };
+        let label = [&verb, " ", subject, " ", note.unwrap_or_default()].concat();
         let id = self.call.id.clone();
         let row = h_flex()
             .id(SharedString::from(format!("tool-{id}")))
             .group("tool")
             .role(Role::Button)
-            .aria_label(format!("{verb} {subject}"))
+            .aria_label(label.trim_end().to_owned())
             .aria_expanded(open)
             .tab_index(0)
             .h(px(26.))
@@ -224,7 +241,7 @@ impl Tool {
                     .flex_none()
                     .w(px(14.))
                     .justify_center()
-                    .child(state),
+                    .child(icon),
             )
             .child(div().flex_none().child(verb))
             .child(
@@ -238,12 +255,7 @@ impl Tool {
                 let sum = |of: fn(&FilePatch) -> usize| files.iter().map(of).sum();
                 counts(sum(|file| file.added), sum(|file| file.removed), cx)
             }))
-            .when(status == Some(ToolStatus::Error) && !refused, |this| {
-                this.child(theme::note(cx).flex_none().child("failed"))
-            })
-            .when(status == Some(ToolStatus::Interrupted), |this| {
-                this.child(theme::note(cx).flex_none().child("interrupted"))
-            })
+            .children(note.map(|note| theme::note(cx).flex_none().child(note)))
             .child(div().flex_1())
             .child(
                 div()
@@ -378,8 +390,8 @@ fn said(
         (Answerer::User, Answer::Once) => "You allowed this",
         (Answerer::User, Answer::Always) => "You allowed this for the rest of the run",
         (Answerer::User, Answer::No) => "You did not allow this",
-        (Answerer::Reviewer, Answer::No) => "Auto-review refused this",
-        (Answerer::Reviewer, _) => "Auto-review allowed this",
+        (Answerer::Reviewer, Answer::No) => "The reviewer refused this",
+        (Answerer::Reviewer, _) => "The reviewer allowed this",
     };
     let said = match reason {
         Some(reason) => format!("{said}: {reason}"),
@@ -474,8 +486,9 @@ fn argument(call: &Call, name: &str) -> String {
 }
 
 fn describe(call: &Call) -> Line {
-    let line = |kind, subject: String, detail: Option<String>| Line {
+    let line = |kind: Kind, subject: String, detail: Option<String>| Line {
         kind,
+        verbs: kind.verbs(),
         subject: subject.into(),
         detail: detail.map(Into::into),
     };
@@ -513,12 +526,36 @@ fn describe(call: &Call) -> Line {
         "setup" => line(Kind::Look, String::new(), None),
         "change_setup" => {
             let (name, text) = (argument(call, "name"), argument(call, "text"));
-            let what = match &*name {
-                "" => text.lines().next().unwrap_or_default(),
-                name => name,
+            let text = || text.lines().next().unwrap_or_default().to_owned();
+            let (verbs, what) = match &*argument(call, "change") {
+                "connect" => (("Connecting", "Connected", "connect"), name),
+                "add_server" => (("Adding", "Added", "add"), name),
+                "remove_server" | "remove_skill" => (("Removing", "Removed", "remove"), name),
+                "switch_server" => match call.arguments["on"] == true {
+                    true => (("Turning on", "Turned on", "turn on"), name),
+                    false => (("Turning off", "Turned off", "turn off"), name),
+                },
+                "sign_in" => (("Signing in to", "Signed in to", "sign in to"), name),
+                "remember" => (("Remembering", "Remembered", "remember"), text()),
+                "forget" => (("Forgetting", "Forgot", "forget"), text()),
+                "write_skill" => (
+                    ("Saving the skill", "Saved the skill", "save the skill"),
+                    name,
+                ),
+                "set_defaults" => {
+                    let verbs = (
+                        "Setting the model of new runs to",
+                        "Set the model of new runs to",
+                        "set the model of new runs to",
+                    );
+                    (verbs, argument(call, "model"))
+                }
+                _ => (Kind::Set.verbs(), name),
             };
-            let change = argument(call, "change").replace('_', " ");
-            line(Kind::Set, format!("{change} {what}"), Some(arguments()))
+            Line {
+                verbs,
+                ..line(Kind::Set, what, Some(arguments()))
+            }
         }
         // A server's tool: mcp__<server>__<tool>.
         other => {

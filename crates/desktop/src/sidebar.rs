@@ -287,7 +287,7 @@ impl App {
                 .group("project")
                 .h(px(26.))
                 .w_full()
-                .px_2()
+                .pr_2()
                 .gap_1()
                 .child(
                     h_flex()
@@ -298,13 +298,17 @@ impl App {
                         .tab_index(0)
                         .flex_1()
                         .min_w_0()
+                        .h_full()
+                        .px(px(7.))
                         .gap_1()
                         .rounded(theme.radius)
+                        .border_1()
+                        .border_color(transparent_black())
                         .text_size(theme::SMALL)
                         .text_color(theme.muted_foreground)
                         .cursor_pointer()
                         .hover(|this| this.text_color(theme.sidebar_accent_foreground))
-                        .focus_visible(|this| this.text_color(theme.sidebar_accent_foreground))
+                        .focus_visible(|this| this.border_color(theme.ring))
                         .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
                         .on_click(move |_, _, cx| {
                             let key = key.clone();
@@ -490,7 +494,7 @@ impl App {
                             .small()
                             .icon(theme::icon(IconName::CircleUser, cx))
                             .label("ChatGPT")
-                            .dropdown_menu(move |menu, _, _| {
+                            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                                 let app = app.clone();
                                 menu.item(PopupMenuItem::new("Sign out of ChatGPT").on_click(
                                     move |_, _, cx| {

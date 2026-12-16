@@ -226,7 +226,9 @@ impl CloudSettings {
                     })),
             )
         });
-        let address = theme::mono(cx).child(server.to_owned());
+        let address = theme::mono(cx)
+            .line_height(px(22.))
+            .child(server.to_owned());
         let login = v_flex()
             .gap_2()
             .child(how(login_color, login))

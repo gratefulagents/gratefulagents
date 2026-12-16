@@ -728,7 +728,7 @@ impl App {
                 "Sign in to start",
                 match self.cloud.server {
                     Some(_) => "Grateful uses your ChatGPT plan. The sign-in is kept on your server, for runs here and in the cloud.",
-                    None => "Grateful uses your ChatGPT plan. The sign-in is kept on this computer.",
+                    None => "Grateful uses your ChatGPT plan. The sign-in stays on this computer.",
                 }
                 .into(),
                 actions
@@ -790,7 +790,7 @@ impl App {
             )
             .child(
                 div()
-                    .max_w(px(400.))
+                    .max_w(px(440.))
                     .text_center()
                     .text_sm()
                     .text_color(muted)
@@ -957,7 +957,7 @@ impl App {
                 let menu = folders.iter().fold(menu, |menu, folder| {
                     let (app, to) = (app.clone(), folder.clone());
                     menu.item(
-                        PopupMenuItem::new(short(folder))
+                        PopupMenuItem::new(end_of(&short(folder), 56))
                             .checked(chosen.as_ref() == Some(folder))
                             .on_click(move |_, _, cx| {
                                 let to = to.clone();
@@ -1203,8 +1203,9 @@ impl App {
                 .child(
                     h_flex()
                         .id("place")
-                        .flex_shrink_0()
-                        .max_w(relative(0.5))
+                        // Gives way before the title does, down to its end.
+                        .flex_shrink(1000.)
+                        .min_w(px(120.))
                         .gap_1()
                         .text_size(theme::SMALL)
                         .text_color(theme.muted_foreground)
@@ -1213,7 +1214,14 @@ impl App {
                             move |window, cx| Tooltip::new(place.clone()).build(window, cx)
                         })
                         .child(theme::icon(mark, cx))
-                        .child(div().min_w_0().truncate().child(place)),
+                        // Its end says which folder it is.
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_ellipsis_start()
+                                .child(place),
+                        ),
                 )
         });
         TitleBar::new()
@@ -1231,8 +1239,9 @@ impl App {
             })
             .child(
                 h_flex()
-                    .w_full()
-                    .min_w_0()
+                    // Never wider than the bar, however long the title.
+                    .w_0()
+                    .flex_1()
                     .gap_2()
                     .pr_4()
                     .when(self.sidebar_hidden, |this| {
@@ -1334,6 +1343,22 @@ pub(crate) fn short(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// The end of a path, which tells folders apart, in about `most` letters.
+fn end_of(path: &str, most: usize) -> String {
+    if path.chars().count() <= most {
+        return path.to_owned();
+    }
+    let starts = path.char_indices().filter(|(_, letter)| *letter == '/');
+    let mut ends = starts.map(|(at, _)| &path[at..]);
+    let end = ends.find(|end| end.chars().count() < most);
+    // One long name is shown whole.
+    format!(
+        "…{}",
+        end.or(path.rfind('/').map(|at| &path[at..]))
+            .unwrap_or(path)
+    )
+}
+
 pub(crate) struct Abort(pub(crate) tokio::task::AbortHandle);
 
 impl Drop for Abort {
@@ -1346,7 +1371,7 @@ impl Drop for Abort {
 mod tests {
     use std::time::Duration;
 
-    use super::lasted;
+    use super::{end_of, lasted};
 
     #[test]
     fn how_long_it_took_is_short() {
@@ -1354,6 +1379,19 @@ mod tests {
         assert_eq!(
             [said(7), said(65), said(3600), said(5000)],
             ["7s", "1m 05s", "1h 00m", "1h 23m"]
+        );
+    }
+
+    #[test]
+    fn a_long_path_is_told_by_its_end() {
+        assert_eq!(end_of("~/code/almanac", 20), "~/code/almanac");
+        assert_eq!(
+            end_of("/private/tmp/work/almanac", 20),
+            "…/tmp/work/almanac"
+        );
+        assert_eq!(
+            end_of("~/a-very-long-name-of-a-folder", 20),
+            "…/a-very-long-name-of-a-folder"
         );
     }
 }

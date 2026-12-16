@@ -541,10 +541,23 @@ impl PluginsPage {
                 .children(menu);
         let toggle = name.clone();
         let opens = tools.is_some();
+        let failed = matches!(status, Some(Status::Failed(_)));
         let about = h_flex()
             .gap(px(6.))
-            .child(icon)
-            .child(div().min_w_0().truncate().child(state))
+            // What went wrong is shown whole.
+            .when(failed, |this| this.items_start())
+            .child(
+                div()
+                    .flex_none()
+                    .when(failed, |this| this.mt(px(8.)))
+                    .child(icon),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .when(!failed, |this| this.truncate())
+                    .child(state),
+            )
             .when(opens, |this| {
                 let chevron = match open {
                     true => IconName::ChevronDown,
@@ -554,14 +567,17 @@ impl PluginsPage {
             });
         let words = words(title.clone().into(), about.into_any_element(), kind, cx)
             .id(id("row"))
+            .m(px(-1.))
             .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
             .when(opens, |this| {
                 this.role(Role::Button)
                     .aria_label(format!("Tools of {title}"))
                     .aria_expanded(open)
                     .tab_index(0)
                     .cursor_pointer()
-                    .focus_visible(|this| this.bg(theme.list_hover))
+                    .focus_visible(|this| this.border_color(theme.ring))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.open.remove(&toggle) {
                             this.open.insert(toggle.clone());

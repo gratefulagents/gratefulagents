@@ -642,23 +642,31 @@ impl Render for Transcript {
                 }
             })
             .collect();
+        let scroller = MessageScroller::new(
+            "transcript",
+            self.scroller.clone(),
+            move |at, window, cx| {
+                this.update(cx, |this, cx| this.render_row(at, window, cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            },
+        )
+        .with_row_style(StyleRefinement::default().pb_0())
+        .with_list_style(StyleRefinement::default().pt_2().pb_4());
+        // Nothing may lie over a question or its buttons.
+        let top = self.scroller.read(cx).logical_scroll_top().item_ix;
+        let asking = self
+            .rows
+            .iter()
+            .skip(top)
+            .take(4)
+            .any(|row| matches!(row, Row::Tool(tool) if tool.question.is_some()));
+        let scroller = match asking {
+            true => scroller.jump_button(false),
+            false => scroller.with_bottom_fade(cx.theme().background),
+        };
         v_flex()
             .size_full()
-            .child(
-                div().flex_1().min_h_0().child(
-                    MessageScroller::new(
-                        "transcript",
-                        self.scroller.clone(),
-                        move |at, window, cx| {
-                            this.update(cx, |this, cx| this.render_row(at, window, cx))
-                                .unwrap_or_else(|_| div().into_any_element())
-                        },
-                    )
-                    .with_row_style(StyleRefinement::default().pb_0())
-                    .with_list_style(StyleRefinement::default().pt_2().pb_4())
-                    .with_bottom_fade(cx.theme().background),
-                ),
-            )
+            .child(div().flex_1().min_h_0().child(scroller))
             .when(!missing.is_empty() || !self.waiting.is_empty(), |this| {
                 let warning = cx.theme().warning;
                 let muted = cx.theme().muted_foreground;

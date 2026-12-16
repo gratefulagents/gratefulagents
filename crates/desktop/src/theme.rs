@@ -47,6 +47,8 @@ pub fn init(home: &Path, cx: &mut App) {
     Theme::update(cx, |theme| {
         theme.dark_theme = Rc::new(dark);
         theme.light_theme = Rc::new(light);
+        // A line inside the edge, which a list that scrolls cannot cut off.
+        theme.focus_ring = false;
     });
     Theme::change(mode, None, cx);
 }
