@@ -13,15 +13,18 @@ mod images;
 mod keychain;
 mod manage;
 mod mention;
+mod notify;
 mod patch;
 mod picker;
 mod plugins;
 mod question;
 mod repository;
+mod review;
 mod runs;
 mod settings;
 mod setup;
 mod share;
+mod ship;
 mod sidebar;
 mod sync;
 #[cfg(test)]
@@ -29,6 +32,7 @@ mod testing;
 mod theme;
 mod tool;
 mod transcript;
+mod undo;
 mod usage;
 
 use std::ffi::OsStr;
@@ -48,23 +52,30 @@ gpui_kit::assets::icon_assets!(
     Icons,
     [
         Ban,
+        BellOff,
         BookOpen,
         Bot,
+        Circle,
+        CircleDot,
         CircleGauge,
         CircleStop,
         Clock,
         Cloud,
         CloudOff,
         Compass,
+        FileDiff,
         FolderGit2,
         FlaskConical,
         GitBranch,
         GitCompare,
+        GitPullRequest,
         Image,
         ImageOff,
         ImagePlus,
+        ListTodo,
         Laptop,
         Lock,
+        MessageSquareText,
         Pencil,
         Plug,
         ShieldAlert,

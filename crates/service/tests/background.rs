@@ -331,3 +331,32 @@ async fn only_this_users_programs_outside_the_sandbox_may_connect() {
     open.args(["-p", "(version 1)(allow default)", "/bin/sh"]);
     assert_eq!(fixture.ask_as(open, &idle).await, (String::new(), true));
 }
+
+/// The app asks the background process whether an agent is at work, so
+/// nothing is undone under it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn nothing_is_undone_while_an_agent_works_in_the_background() {
+    let fixture = Fixture::new([runs("c1", "sleep 60")], Duration::from_secs(60));
+    let app = fixture.app().await;
+    let run = app.create_run(fixture.workspace.path(), "gpt-test", "Wait");
+    let run = run.await.unwrap();
+    until(&app, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Assistant { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    assert!(app.at_work(&run.id).await.unwrap());
+    let refused = app.undo(&run.id, 1).await.unwrap_err();
+    assert!(refused.to_string().contains("still at work"), "{refused}");
+
+    app.cancel_run(&run.id).await.unwrap();
+    listed(&app, &run, |run| run.status == Status::Stopped).await;
+    let message = app.undo(&run.id, 1).await.unwrap();
+    assert_eq!(message.text, "Wait");
+}

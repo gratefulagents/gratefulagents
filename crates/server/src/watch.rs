@@ -126,7 +126,7 @@ pub(crate) async fn ping(server: PgServer) {
 
 /// Wait for a signal that `cares` about, or a broadcast missed: true. False
 /// once `closed` ends or the server stops.
-async fn changed(
+pub(crate) async fn changed(
     server: &PgServer,
     signals: &mut broadcast::Receiver<Signal>,
     closed: impl Future<Output = ()>,

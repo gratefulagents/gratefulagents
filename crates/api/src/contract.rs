@@ -13,6 +13,7 @@
 use std::time::Duration;
 
 use runner_core::Store;
+use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, ToolStatus};
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde_json::json;
@@ -21,6 +22,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout};
 
 use crate::testing::{Launches, TestServer};
+use crate::work::{Did, Work, Worked};
 use crate::{
     Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
     LoginStatus, Message, NewRun, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run,
@@ -92,6 +94,7 @@ macro_rules! contract_tests {
             the_setup_goes_in_and_its_secrets_never_come_out,
             a_run_changes_the_setup_only_as_the_user_allowed,
             a_pods_call_to_a_web_server_is_signed_in_on_the_way,
+            work_on_the_files_goes_to_the_runner_and_back,
         );
     };
     (@each $subject:path; $($test:ident),* $(,)?) => {
@@ -1463,6 +1466,57 @@ fn login(access: &str) -> PushLogin {
         expires_at: FAR_OFF,
         account_id: Some("acct_1".into()),
     }
+}
+
+/// The user's work on a run's files reaches its runner, also between turns,
+/// and what came of it comes back. With no runner asking for work, the app
+/// hears so at once.
+pub async fn work_on_the_files_goes_to_the_runner_and_back(subject: &impl Subject) {
+    let (run, first) = start(subject, "Change things").await;
+    let app = app(subject);
+    let away = app.changes(&run.id).await.unwrap_err();
+    assert_eq!(away.code, Code::Unavailable, "{away:?}");
+
+    let pod = runner(subject, &first);
+    let serving = tokio::spawn(async move {
+        for answer in [Ok(()), Err("It is not a plain file.")] {
+            let asked = pod.next_work().await.unwrap().expect("work");
+            let worked = match (&asked.work, answer) {
+                (Work::Changes, _) => Worked::Changes {
+                    changes: Changes::default(),
+                },
+                (Work::TakeBack { .. }, Err(why)) => Worked::Failed { why: why.into() },
+                (Work::TakeBack { .. }, Ok(())) => Worked::Done,
+            };
+            pod.did(&Did {
+                id: asked.id,
+                worked,
+            })
+            .await
+            .unwrap();
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(app.changes(&run.id).await.unwrap(), Changes::default());
+    let file = Changed {
+        path: "a.txt".into(),
+        lines: Some((1, 0)),
+        was: true,
+        is: true,
+        now: "abc".into(),
+        others: false,
+        patch: None,
+    };
+    let refused = app.take_back(&run.id, &file, None).await.unwrap_err();
+    assert_eq!(refused.message, "It is not a plain file.");
+    timeout(Duration::from_secs(5), serving)
+        .await
+        .unwrap()
+        .unwrap();
+
+    app.delete_run(&run.id).await.unwrap();
+    let gone = app.changes(&run.id).await.unwrap_err();
+    assert_eq!(gone.code, Code::NotFound);
 }
 
 /// A new run, and the runner the server started for it.

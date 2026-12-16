@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -17,6 +18,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
+use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
     AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus, HEARTBEAT,
     LeftRunning, LentGitHub, Limits, LiveText, Loaded, LoginStatus, MakeChange, Message, NewRun,
@@ -154,6 +156,22 @@ pub trait Server: Send + Sync + 'static {
     ) -> impl Future<Output = Result<RunnerSetup>> + Send;
     /// Where `runner`'s call to the user's web server `name` goes, signed in.
     fn relay(&self, runner: &Runner, name: &str) -> impl Future<Output = Result<Relay>> + Send;
+
+    // The user's own work on a run's files, which only its runner can reach.
+
+    /// Have a runner of `run` do `work`, and say what came of it within
+    /// [`crate::work::WORK_TIME`]. [`Code::Unavailable`] at once if no runner of the run
+    /// has asked for work lately, and if none answers in time.
+    fn ask_work(&self, run: &str, work: Work) -> impl Future<Output = Result<Worked>> + Send;
+    /// The next work asked of `runner`'s run, waiting up to `wait` for it.
+    /// Any runner of the run may ask, also while it is not running.
+    fn next_work(
+        &self,
+        runner: &Runner,
+        wait: Duration,
+    ) -> impl Future<Output = Result<Option<Asked>>> + Send;
+    /// Pass what came of work `runner` took on to whoever asked.
+    fn did_work(&self, runner: &Runner, did: Did) -> impl Future<Output = Result<()>> + Send;
 }
 
 /// Starts and stops runners. In the cloud this is the operator, with a pod
@@ -259,6 +277,9 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         )
         .route(routes::RUNNER_SETUP, post(change_setup::<S>))
         .route(routes::RUNNER_MCP, any(relay::<S>))
+        .route(routes::WORK, post(ask_work::<S>))
+        .route(routes::RUNNER_WORK, get(next_work::<S>))
+        .route(routes::RUNNER_DID, post(did_work::<S>))
         .fallback(|| async { Error::new(Code::NotFound, NO_ROUTE) })
         .method_not_allowed_fallback(|| async { Error::new(Code::BadRequest, NO_METHOD) })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
@@ -523,6 +544,32 @@ async fn relay<S: Server>(
 ) -> Result<Response> {
     let relay = server.relay(&runner, &name).await.map_err(deleted)?;
     Ok(setup::pass(relay, request).await)
+}
+
+async fn ask_work<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(work): Json<Work>,
+) -> Result<Response> {
+    Ok(ok(&server.ask_work(&run, work).await?))
+}
+
+async fn next_work<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
+    let asked = server
+        .next_work(&runner, STOP_POLL)
+        .await
+        .map_err(deleted)?;
+    Ok(ok(&NextAsked { asked }))
+}
+
+async fn did_work<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(did): Json<Did>,
+) -> Result<Response> {
+    server.did_work(&runner, did).await.map_err(deleted)?;
+    Ok(ok(&Empty {}))
 }
 
 /// What a runner hears about its own run: that the run is gone means that it

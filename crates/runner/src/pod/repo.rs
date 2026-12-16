@@ -84,6 +84,7 @@ pub async fn prepare(
             Err(Failure::Passing(why) | Failure::Lasting(why)) => return Err(why),
         }
     }
+    super::work::note_start(&partial, work).await;
     let written = std::fs::write(work.join("cloned-after.new"), events.to_string())
         .and_then(|()| std::fs::rename(work.join("cloned-after.new"), &marker))
         .and_then(|()| std::fs::rename(&partial, &path));

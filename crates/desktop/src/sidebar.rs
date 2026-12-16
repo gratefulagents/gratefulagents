@@ -478,8 +478,29 @@ impl App {
             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
     }
 
+    /// The switch for telling the user about runs while they are away.
+    fn render_notices(&self, cx: &mut Context<Self>) -> Button {
+        let (icon, label) = match self.notices.on {
+            true => (
+                Icon::new(IconName::Bell),
+                "Stop telling me when a run is done or needs me",
+            ),
+            false => (
+                Icon::new(Extra::BellOff),
+                "Tell me when a run is done or needs me",
+            ),
+        };
+        Button::new("notices")
+            .ghost()
+            .small()
+            .icon(theme::icon(icon, cx))
+            .accessibility_label(label)
+            .tooltip(label)
+            .on_click(cx.listener(|this, _, _, cx| this.switch_notices(cx)))
+    }
+
     /// The bottom of the sidebar: the server if it is away, whose plan is
-    /// used, and the look.
+    /// used, notifications and the look.
     fn render_account(&self, cx: &mut Context<Self>) -> Div {
         let app = cx.entity().downgrade();
         let dark = cx.theme().is_dark();
@@ -522,22 +543,24 @@ impl App {
                             .into_any_element(),
                     })
                     .child(
-                        Button::new("look")
-                            .ghost()
-                            .small()
-                            .icon(theme::icon(
-                                match dark {
-                                    true => IconName::Sun,
-                                    false => IconName::Moon,
-                                },
-                                cx,
-                            ))
-                            .accessibility_label(look)
-                            .tooltip(look)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let switched = theme::switch(cx).map_err(anyhow::Error::from);
-                                this.done(switched, cx);
-                            })),
+                        h_flex().child(self.render_notices(cx)).child(
+                            Button::new("look")
+                                .ghost()
+                                .small()
+                                .icon(theme::icon(
+                                    match dark {
+                                        true => IconName::Sun,
+                                        false => IconName::Moon,
+                                    },
+                                    cx,
+                                ))
+                                .accessibility_label(look)
+                                .tooltip(look)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let switched = theme::switch(cx).map_err(anyhow::Error::from);
+                                    this.done(switched, cx);
+                                })),
+                        ),
                     ),
             )
             .font_normal()

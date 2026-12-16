@@ -28,12 +28,14 @@ mod gate;
 mod init;
 mod repo;
 mod setup;
+mod work;
 
 use std::fs::{File, TryLockError};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -242,6 +244,13 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     let commands = Arc::new(Commands::default());
     let showing = tokio::spawn(show_running(client.clone(), commands.watch()));
     let _showing = AbortOnDropHandle::new(showing);
+    // The user's own work on the files, also between turns.
+    let busy = Arc::new(AtomicBool::new(false));
+    let serving = {
+        let (client, work, busy) = (client.clone(), settings.work.clone(), busy.clone());
+        tokio::spawn(async move { work::serve(client, &repo::path(&work), &work, busy).await })
+    };
+    let _serving = AbortOnDropHandle::new(serving);
     let code = async {
         loop {
             let next = tokio::select! {
@@ -261,7 +270,10 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
                 gate: &gate,
                 bearer: &bearer,
             };
-            if let Err(code) = turn(&settings, &client, ours, end.as_mut()).await {
+            busy.store(true, Ordering::Relaxed);
+            let turned = turn(&settings, &client, ours, end.as_mut()).await;
+            busy.store(false, Ordering::Relaxed);
+            if let Err(code) = turned {
                 return code;
             }
         }

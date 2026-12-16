@@ -13,6 +13,7 @@ use runner_core::setup;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
     GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message,
@@ -27,6 +28,7 @@ pub(crate) struct Memory {
     install_token: String,
     /// How long a runner waits for what the user does next.
     idle: Duration,
+    work: Desks,
 }
 
 struct Shared {
@@ -141,6 +143,7 @@ impl Memory {
             launches,
             install_token: format!("install-{}", uuid::Uuid::now_v7().simple()),
             idle,
+            work: Desks::default(),
         }
     }
 
@@ -547,6 +550,7 @@ impl Server for Memory {
         let Some(entry) = self.shared.lock().runs.remove(run) else {
             return Ok(());
         };
+        self.work.forget(run);
         self.shared.changes.send_replace(());
         let _ = self.launches.send(Launch::Delete(Runner {
             run: run.into(),
@@ -842,6 +846,22 @@ impl Server for Memory {
             headers,
             pinned,
         })
+    }
+
+    async fn ask_work(&self, run: &str, work: Work) -> Result<Worked> {
+        self.shared.lock().entry(run).map(drop)?;
+        self.work.ask(run, work).await
+    }
+
+    async fn next_work(&self, runner: &Runner, wait: Duration) -> Result<Option<Asked>> {
+        self.shared.lock().entry(&runner.run).map(drop)?;
+        Ok(self.work.next(&runner.run, wait).await)
+    }
+
+    async fn did_work(&self, runner: &Runner, did: Did) -> Result<()> {
+        self.shared.lock().entry(&runner.run).map(drop)?;
+        self.work.answer(&runner.run, did);
+        Ok(())
     }
 }
 

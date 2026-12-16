@@ -255,6 +255,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::Asked { .. } => "asked",
             Event::Answered { .. } => "answered",
             Event::Finished { .. } => "finished",
+            Event::Undone { .. } | Event::Redone => "undo",
             Event::Subagent { .. } => "subagent",
         })
         .collect();

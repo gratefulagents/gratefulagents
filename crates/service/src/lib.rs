@@ -6,11 +6,14 @@
 //! and a pod for each run, so they deal only in plain data.
 
 mod background;
+mod changes;
 mod db;
 mod git;
 mod mcp;
 mod rules;
 mod setup;
+mod ship;
+mod undo;
 mod worktree;
 
 use std::collections::HashMap;
@@ -42,6 +45,8 @@ use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use setup::Opener;
+pub use ship::{Remote, Shipping, committed};
+pub use undo::Undoing;
 pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
 /// The name of our folder among those of other apps.
@@ -564,6 +569,8 @@ impl Service {
             inner: self.0.clone(),
             run: run.id.clone(),
             running: running.clone(),
+            workspace: PathBuf::from(&run.workspace),
+            noted: Arc::default(),
         };
         let model = ChatGpt {
             tokens: RunTokens(self.0.clone()),
@@ -740,9 +747,64 @@ struct RunStore {
     inner: Arc<Inner>,
     run: String,
     running: Arc<Running>,
+    workspace: PathBuf,
+    /// The event the files were last kept at, by this agent.
+    noted: Arc<Mutex<Option<i64>>>,
 }
 
 impl RunStore {
+    /// The files as they are now, kept: see [`changes`].
+    async fn keep(&self) -> Option<(String, Option<String>)> {
+        Service(self.inner.clone())
+            .keep_files(&self.workspace)
+            .await
+    }
+
+    /// Note `tree` as what the files were at event `seq`.
+    async fn note(&self, kept: Option<(String, Option<String>)>, seq: i64, ended: bool) {
+        let Some((tree, head)) = kept else { return };
+        let snapshot = db::Snapshot {
+            seq,
+            ended,
+            tree,
+            head,
+            taken: None,
+        };
+        // Without it there is only less to show.
+        if self
+            .inner
+            .db
+            .add_snapshot(&self.run, &snapshot)
+            .await
+            .is_ok()
+        {
+            *lock(&self.noted) = Some(seq);
+        }
+    }
+
+    /// Note what the files are as the user's messages in `moved`, the last
+    /// of which is event `last`, reach the agent, unless that is known.
+    async fn note_messages(
+        &self,
+        tree: Option<(String, Option<String>)>,
+        last: i64,
+        moved: &[Event],
+    ) {
+        let first = moved
+            .iter()
+            .position(|event| matches!(event, Event::User { .. }));
+        let Some(first) = first else { return };
+        let before = last - moved.len() as i64 + first as i64;
+        if lock(&self.noted).is_some_and(|noted| noted >= before) {
+            return;
+        }
+        let tree = match tree {
+            Some(tree) => Some(tree),
+            None => self.keep().await,
+        };
+        self.note(tree, before, false).await;
+    }
+
     /// Events up to number `last` are saved, so a new reply begins.
     fn saved(&self, last: i64) {
         *lock(&self.running.reply) = Reply {
@@ -756,13 +818,17 @@ impl RunStore {
 impl runner_core::Store for RunStore {
     async fn load(&self) -> Result<Vec<Event>> {
         let events = self.inner.db.events(&self.run, 0).await?;
-        self.saved(events.last().map_or(0, |(seq, _)| *seq));
+        let last = events.last().map_or(0, |(seq, _)| *seq);
+        // What the files were as the agent set to work.
+        self.note(self.keep().await, last, false).await;
+        self.saved(last);
         Ok(events.into_iter().map(|(_, event)| event).collect())
     }
 
     async fn take_inputs(&self) -> Result<Vec<Event>> {
         let (last, taken) = self.inner.db.take_inputs(&self.run).await?;
         if !taken.is_empty() {
+            self.note_messages(None, last, &taken).await;
             self.saved(last);
         }
         Ok(taken)
@@ -778,7 +844,13 @@ impl runner_core::Store for RunStore {
     }
 
     async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
+        // Before the run is idle, when the user may change the files.
+        let tree = self.keep().await;
         let (last, more) = self.inner.db.wait(&self.run, question).await?;
+        match more.is_empty() {
+            true => self.note(tree, last, true).await,
+            false => self.note_messages(tree, last, &more).await,
+        }
         self.running
             .asking
             .store(more.is_empty(), Ordering::Relaxed);
@@ -787,7 +859,12 @@ impl runner_core::Store for RunStore {
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
+        let tree = self.keep().await;
         let (last, more) = self.inner.db.finish(&self.run, outcome).await?;
+        match more.is_empty() {
+            true => self.note(tree, last, true).await,
+            false => self.note_messages(tree, last, &more).await,
+        }
         self.saved(last);
         Ok(more)
     }

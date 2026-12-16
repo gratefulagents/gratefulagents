@@ -50,6 +50,9 @@ pub const SETUP_CHANGES: &str = "/v1/setup/changes";
 /// PUT [`crate::PushSignIn`]: [`crate::SetupStatus`]. DELETE
 /// [`crate::ForgetSignIn`]: the same.
 pub const SIGN_INS: &str = "/v1/setup/sign-ins";
+/// POST [`crate::work::Work`]: [`crate::work::Worked`], once the run's runner
+/// has done it.
+pub const WORK: &str = "/v1/runs/{run}/work";
 
 // A runner's, with its pod's token, for its own run only.
 
@@ -79,3 +82,8 @@ pub const RUNNER_SETUP: &str = "/v1/runner/runs/{run}/setup";
 /// Any method: passed on to the user's web server `{server}`, with what
 /// signs the user in to it, and its answer passed back.
 pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";
+/// GET: [`crate::work::NextAsked`], as soon as the user asks for work on the
+/// run's files, or after [`crate::STOP_POLL`] if they did not.
+pub const RUNNER_WORK: &str = "/v1/runner/runs/{run}/work";
+/// POST [`crate::work::Did`]: pass it on to the user.
+pub const RUNNER_DID: &str = "/v1/runner/runs/{run}/did";

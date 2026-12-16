@@ -417,7 +417,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     let reason = reason.unwrap_or_default();
                     writeln!(out, "[the reviewer {verdict} this: {reason}]")?;
                 }
-                Event::Answered { .. } => {}
+                // The command line follows a turn, which nothing undoes meanwhile.
+                Event::Answered { .. } | Event::Undone { .. } | Event::Redone => {}
                 // Its report comes as the result of the call that started it.
                 Event::Subagent { .. } => {}
                 Event::Finished { outcome } => {

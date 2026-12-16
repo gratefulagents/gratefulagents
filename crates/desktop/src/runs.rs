@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use api::{ChangeRun, Client, Code, Limits, NewRun};
+use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
 use runner_core::picture::{Message, Picture};
-use service::{Service, Start, Status, Update, Worktree};
+use service::{Remote, Service, Shipping, Start, Status, Undoing, Update, Worktree};
 use tokio::sync::mpsc;
 
 use crate::cloud::Cloud;
@@ -328,6 +329,80 @@ impl Runs {
         }
     }
 
+    /// All the run changed in its files, from where it started to now.
+    pub async fn changes(&self, run: &RunId) -> Result<Changes> {
+        match run.place {
+            Place::Here => self.service.changes(&run.id).await,
+            Place::Cloud => Ok(self.client()?.changes(&run.id).await?),
+        }
+    }
+
+    /// Take `seen`, a file the run changed, back to how it was when the run
+    /// started, or with `part` only that part of it.
+    pub async fn take_back(&self, run: &RunId, seen: &Changed, part: Option<usize>) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.take_back(&run.id, seen, part).await,
+            Place::Cloud => Ok(self.client()?.take_back(&run.id, seen, part).await?),
+        }
+    }
+
+    /// Where the run's work stands, for committing and pushing it.
+    pub async fn shipping(&self, run: &RunId) -> Result<Shipping> {
+        match run.place {
+            Place::Here => self.service.shipping(&run.id).await,
+            Place::Cloud => anyhow::bail!(NO_SHIPPING),
+        }
+    }
+
+    /// Commit the run's work as the user, with `message`, on `branch` if it
+    /// works in a copy. Returns the commit.
+    pub async fn commit(
+        &self,
+        run: &RunId,
+        message: &str,
+        branch: Option<&str>,
+        files: &[String],
+    ) -> Result<String> {
+        match run.place {
+            Place::Here => self.service.commit(&run.id, message, branch, files).await,
+            Place::Cloud => anyhow::bail!(NO_SHIPPING),
+        }
+    }
+
+    /// Push the branch the run's work is on. Returns where it went.
+    pub async fn push(&self, run: &RunId, shown: &Shipping) -> Result<Remote> {
+        match run.place {
+            Place::Here => self.service.push(&run.id, shown).await,
+            Place::Cloud => anyhow::bail!(NO_SHIPPING),
+        }
+    }
+
+    /// What undoing the run's last turn would do.
+    pub async fn undoing(&self, run: &RunId) -> Result<Undoing> {
+        match run.place {
+            Place::Here => self.service.undoing(&run.id).await,
+            Place::Cloud => anyhow::bail!(NO_UNDO),
+        }
+    }
+
+    /// Undo the run's conversation from the user's message numbered `from`,
+    /// and what it did to the files since. Returns the message.
+    pub async fn undo(&self, run: &RunId, from: i64) -> Result<Message> {
+        match run.place {
+            Place::Here => self.service.undo(&run.id, from).await,
+            Place::Cloud => anyhow::bail!(NO_UNDO),
+        }
+    }
+
+    /// Bring back what was last undone. Returns the files that stayed as they
+    /// are, as they changed since.
+    pub async fn redo(&self, run: &RunId) -> Result<Vec<String>> {
+        match run.place {
+            Place::Here => self.service.redo(&run.id).await,
+            Place::Cloud => anyhow::bail!(NO_UNDO),
+        }
+    }
+
     /// How the run's MCP servers are, for runs here: the cloud has none yet.
     pub fn mcp_status(&self, run: &RunId) -> Vec<(String, mcp::Status)> {
         match run.place {
@@ -340,6 +415,11 @@ impl Runs {
         self.cloud.client().context("No server is set up.")
     }
 }
+
+const NO_SHIPPING: &str = "Runs in the cloud commit and push through their agent: ask it to.";
+
+const NO_UNDO: &str = "Runs in the cloud cannot be undone yet. Take back what you do not want \
+                       under Changes, or ask the agent to.";
 
 /// Whether sending failed without saying if it arrived.
 pub fn lost(error: &anyhow::Error) -> bool {

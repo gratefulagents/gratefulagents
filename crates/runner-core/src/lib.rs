@@ -6,6 +6,7 @@
 //! assume which.
 
 pub mod agent;
+pub mod changes;
 pub mod chatgpt;
 pub mod commands;
 pub mod connectors;
@@ -14,6 +15,7 @@ pub mod github;
 pub mod mcp;
 pub mod patch;
 pub mod picture;
+pub mod plan;
 pub mod public;
 pub mod review;
 pub mod rules;

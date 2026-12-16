@@ -19,7 +19,7 @@ use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus}
 use crate::picture::{self, Picture, Pictures};
 use crate::subagents::{self, Kept, Save};
 use crate::tools::{Decider, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Store, Tokens, review, sandbox, skills};
+use crate::{Store, Tokens, plan, review, sandbox, skills};
 
 /// What a run that cannot reach the user's setup, as in a pod, is told.
 const NO_SETUP: &str = "\n\nThis run does not use the user's own Grateful setup (their MCP servers, \
@@ -92,9 +92,14 @@ fn next(events: &[Event]) -> Step {
                 Step::Finish(Outcome::Limit)
             }
         }
-        Some(Event::Assistant { .. } | Event::Finished { .. } | Event::Subagent { .. }) | None => {
-            Step::Finish(Outcome::Done)
-        }
+        Some(
+            Event::Assistant { .. }
+            | Event::Finished { .. }
+            | Event::Subagent { .. }
+            | Event::Undone { .. }
+            | Event::Redone,
+        )
+        | None => Step::Finish(Outcome::Done),
     }
 }
 
@@ -103,7 +108,8 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     /// here means the run could not be saved; every other failure is saved as
     /// the turn's outcome.
     pub async fn run(&self, cancel: &CancellationToken) -> Result<()> {
-        let mut events = self.store.load().await?;
+        // What the user undid is as if it never was.
+        let mut events = event::kept(&self.store.load().await?);
 
         // Calls left open by a crash may have run in part. Running them again
         // could repeat their effects, so let the model look and decide.
@@ -485,10 +491,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let mut history = event::messages(events, &sight.pictures);
         // Last, so that everything before it stays as the provider cached it.
         history.extend(self.tools.commands.note(events).map(Message::user));
+        history.extend(plan::note(events).map(Message::user));
         let last = history.pop().expect("a step that asks follows a message");
         let mut tools = self.tools.definitions(events);
         tools.retain(|tool| sight.sees != Some(false) || tool.name.as_str() != VIEW_IMAGE);
+        // A subagent's part of the work is short, and the plan is the run's.
         if self.store.works_for().is_none() {
+            tools.push(plan::definition());
             tools.push(subagents::definition());
         }
         CompletionRequest::new(last)

@@ -215,6 +215,7 @@ impl Db {
             "DELETE FROM inputs WHERE run_id = $1",
             "DELETE FROM events WHERE run_id = $1",
             "DELETE FROM images WHERE run_id = $1",
+            "DELETE FROM snapshots WHERE run_id = $1",
         ] {
             sqlx::query(of_run).bind(run).execute(&mut *tx).await?;
         }
@@ -532,6 +533,81 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
         commands: Vec::new(),
         updated_at: row.try_get("updated_at")?,
     })
+}
+
+/// What the files of a run's folder were at one of its moments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The run's last event then.
+    pub seq: i64,
+    /// Whether the run had just gone idle, rather than its agent set to work.
+    pub ended: bool,
+    pub tree: String,
+    /// The commit checked out then, if there was one.
+    pub head: Option<String>,
+    /// When, in milliseconds since 1970, if that is known.
+    pub taken: Option<i64>,
+}
+
+impl Db {
+    pub async fn add_snapshot(&self, run: &str, snapshot: &Snapshot) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO snapshots (run_id, n, seq, ended, tree, head, taken)
+             SELECT $1, COALESCE(MAX(n), 0) + 1, $2, $3, $4, $5, $6 FROM snapshots
+             WHERE run_id = $1",
+        )
+        .bind(run)
+        .bind(snapshot.seq)
+        .bind(snapshot.ended)
+        .bind(&snapshot.tree)
+        .bind(&snapshot.head)
+        .bind(snapshot.taken.unwrap_or_else(now))
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// Save `event`, the user's undoing or redoing, with the run now
+    /// `status`. Nothing is done, and false returned, if the run is running.
+    pub async fn mark(&self, run: &str, event: &Event, status: Status) -> Result<bool> {
+        let mut tx = self.0.begin().await?;
+        let idle = sqlx::query(
+            "UPDATE runs SET status = $2, updated_at = $3
+             WHERE id = $1 AND status <> 'running' RETURNING id",
+        )
+        .bind(run)
+        .bind(status.as_str())
+        .bind(now())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if idle.is_none() {
+            return Ok(false);
+        }
+        insert_events(&mut tx, run, std::slice::from_ref(event)).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// In the order they were taken.
+    pub async fn snapshots(&self, run: &str) -> Result<Vec<Snapshot>> {
+        sqlx::query(
+            "SELECT seq, ended, tree, head, taken FROM snapshots WHERE run_id = $1 ORDER BY n",
+        )
+        .bind(run)
+        .fetch_all(&self.0)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(Snapshot {
+                seq: row.try_get("seq")?,
+                ended: row.try_get("ended")?,
+                tree: row.try_get("tree")?,
+                head: row.try_get("head")?,
+                taken: row.try_get("taken")?,
+            })
+        })
+        .collect()
+    }
 }
 
 /// A run's title: the first line of its prompt, or of the name the user gave

@@ -109,6 +109,14 @@ enum Request {
     Idle {
         run: String,
     },
+    /// Whether an agent works on the run now.
+    AtWork {
+        run: String,
+    },
+    /// The commands the run's agent left running.
+    LeftRunning {
+        run: String,
+    },
     Server {
         server: Option<Server>,
     },
@@ -362,6 +370,10 @@ impl Host {
             Request::Cancel { run } => service.cancel_run(&run).await?,
             Request::Delete { run, lose_work } => service.delete_run(&run, lose_work).await?,
             Request::Idle { run } => return Ok(Value::Bool(service.idle(&run).await?)),
+            Request::AtWork { run } => return Ok(Value::Bool(service.at_work(&run).await?)),
+            Request::LeftRunning { run } => {
+                return Ok(serde_json::to_value(service.left_running(&run).await?)?);
+            }
             Request::Server { server } => {
                 let tokens = server.and_then(|server| (self.tokens)(&server, service.login()));
                 service.set_tokens(tokens);
@@ -561,6 +573,18 @@ impl Background {
         let run = run.to_owned();
         let idle = self.ask(Request::Idle { run }).await?;
         Ok(idle.as_bool().unwrap_or_default())
+    }
+
+    pub(crate) async fn at_work(&self, run: &str) -> Result<bool> {
+        let run = run.to_owned();
+        let at_work = self.ask(Request::AtWork { run }).await?;
+        Ok(at_work.as_bool().unwrap_or_default())
+    }
+
+    pub(crate) async fn left_running(&self, run: &str) -> Result<Vec<String>> {
+        let run = run.to_owned();
+        let left = self.ask(Request::LeftRunning { run }).await?;
+        Ok(serde_json::from_value(left).unwrap_or_default())
     }
 
     pub(crate) fn mcp_status(&self, run: &str) -> Vec<(String, mcp::Status)> {

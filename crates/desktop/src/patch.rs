@@ -164,7 +164,7 @@ impl FilePatch {
 }
 
 /// The name to color a file's code by: its extension, or its own name.
-fn language(path: &str) -> String {
+pub(crate) fn language(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit('.').next().unwrap_or(name).to_lowercase()
 }

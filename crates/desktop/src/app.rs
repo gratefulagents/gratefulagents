@@ -33,12 +33,14 @@ use crate::github::Repos;
 use crate::images::{Attached, Given};
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
+use crate::notify::Notices;
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
+use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::theme;
-use crate::transcript::{Answered, Transcript};
+use crate::transcript::{Answered, Transcript, Undo};
 use crate::usage::Plans;
 
 gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, Stop]);
@@ -103,6 +105,12 @@ pub struct App {
     since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
     pub(crate) shown: Option<Entity<Transcript>>,
+    /// What the run that is shown changed, and whether that is shown in
+    /// place of its conversation.
+    pub(crate) review: Option<Entity<Review>>,
+    pub(crate) reviewing: bool,
+    /// What the message last undone said, while it is back in the box.
+    pub(crate) undone: Option<String>,
     /// A page, with its name, when one is shown instead.
     pub(crate) page: Option<(&'static str, AnyView)>,
     /// Whether the sidebar is out of the way.
@@ -118,6 +126,7 @@ pub struct App {
     pub(crate) effort: Option<String>,
     pub(crate) models: Models,
     _answers: Option<Subscription>,
+    _undo: Option<Subscription>,
     /// The folder for the next new run here.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) folders: Folders,
@@ -147,6 +156,8 @@ pub struct App {
     /// What is known of the ChatGPT plan.
     pub(crate) plans: Plans,
     pub(crate) sign_in: SignIn,
+    /// What the user is told of runs while away.
+    pub(crate) notices: Notices,
     pub(crate) error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
     warned: Option<String>,
@@ -233,6 +244,18 @@ impl App {
         };
         let sign_in = if signed_in { SignIn::In } else { SignIn::Out };
         let home = service::default_home().unwrap_or_default();
+        let notices = Notices::new(&home);
+        // A notification opens its run.
+        let (app, handle) = (cx.entity().downgrade(), window.window_handle());
+        cx.on_system_notification_response(move |response, cx| {
+            let open = |_: AnyView, window: &mut Window, cx: &mut gpui_kit::App| {
+                let opened = |this: &mut Self, cx: &mut Context<Self>| {
+                    this.open_notified(&response.tag, window, cx);
+                };
+                app.update(cx, opened).ok();
+            };
+            handle.update(cx, open).ok();
+        });
         let repos = cx.new(|_| Repos::new(runs.cloud().clone()));
         let repository = cx.new(|cx| {
             let cloud = runs.cloud().clone();
@@ -246,6 +269,10 @@ impl App {
                 if window.is_window_active() && this.shown.is_none() {
                     this.read_starts(cx);
                 }
+                if window.is_window_active() {
+                    this.review_changed(true, cx);
+                }
+                this.looked(window, cx);
             }),
             cx.subscribe_in(
                 &repository,
@@ -261,6 +288,9 @@ impl App {
             list: Vec::new(),
             since: HashMap::new(),
             shown: None,
+            review: None,
+            reviewing: false,
+            undone: None,
             page: None,
             sidebar_hidden: false,
             folded: HashSet::new(),
@@ -271,6 +301,7 @@ impl App {
             effort: None,
             models: Models::default(),
             _answers: None,
+            _undo: None,
             folder: None,
             folders: Folders::new(window, cx),
             copies: Copies::new(window, cx),
@@ -287,6 +318,7 @@ impl App {
             mentions: Mentions::default(),
             plans: Plans::default(),
             sign_in,
+            notices,
             error: None,
             warned: None,
             _subscriptions: subscriptions,
@@ -332,12 +364,28 @@ impl App {
         let was_there = self.shown_run(cx).is_some();
         let was_working = self.shown_run(cx).filter(|run| at_work(run));
         let was_working = was_working.map(|run| run.id.clone());
+        self.notice(&list, window, cx);
         self.list = list;
         // A turn that ended used some of the plan, or found it used up.
         let ended = self.shown_run(cx).filter(|run| !at_work(run));
-        if let Some(run) = ended.filter(|run| Some(&run.id) == was_working.as_ref()) {
+        let ended = ended.filter(|run| Some(&run.id) == was_working.as_ref());
+        let turn_ended = ended.is_some();
+        if let Some(run) = ended {
             self.limits_changed(run.id.place);
             self.read_limits(cx);
+        }
+        self.review_changed(turn_ended, cx);
+        // Undoing waits for the agent, not for an answer.
+        let working = self
+            .shown_run(cx)
+            .is_some_and(|run| run.status == Status::Running);
+        if let Some(shown) = &self.shown
+            && shown.read(cx).working != working
+        {
+            shown.update(cx, |shown, cx| {
+                shown.working = working;
+                cx.notify();
+            });
         }
         if was_there && self.shown_run(cx).is_none() {
             // It was deleted, here or elsewhere.
@@ -363,6 +411,9 @@ impl App {
             .shown_run(cx)
             .is_some_and(|run| run.status == Status::Running);
         let minute = crate::sidebar::now() / 1000 % 60 == 0;
+        if at_work && self.reviewing {
+            self.review_changed(false, cx);
+        }
         if at_work || minute {
             cx.notify();
         }
@@ -417,6 +468,10 @@ impl App {
             let place = place.unwrap_or_default().into();
             cx.new(|cx| Transcript::new(&self.runs, run, place, cx))
         });
+        // Read now, for what the button over it says.
+        self.review = None;
+        self.reviewing = false;
+        self.review(cx);
         match &self.shown {
             // What it is doing is also said beside the message box.
             Some(shown) => cx.observe(shown, |_, _, cx| cx.notify()).detach(),
@@ -440,10 +495,17 @@ impl App {
                 this.start(answered, cx);
             })
         });
+        self._undo = self.shown.as_ref().map(|shown| {
+            cx.subscribe_in(shown, window, |this, _, undo: &Undo, window, cx| {
+                this.undo_asked(undo, window, cx);
+            })
+        });
+        self.undone = None;
         self.error = None;
         self.note = None;
         self.looking = false;
         self._note = Task::ready(());
+        self.looked(window, cx);
         let placeholder = if self.shown.is_some() {
             "Send a message"
         } else {
@@ -493,7 +555,11 @@ impl App {
         let Some(images) = self.pictures() else {
             return;
         };
-        let nothing = text.trim().is_empty() && images.is_empty();
+        let review = self.review.clone().filter(|_| self.shown.is_some());
+        let comments = review
+            .as_ref()
+            .map_or(0, |review| review.read(cx).comments.len());
+        let nothing = text.trim().is_empty() && images.is_empty() && comments == 0;
         if nothing || !matches!(self.sign_in, SignIn::In) || self.looking {
             return;
         }
@@ -505,6 +571,11 @@ impl App {
             return;
         }
         let runs = self.runs.clone();
+        let typed = text.clone();
+        let text = match &review {
+            Some(review) => review.read(cx).message(&text),
+            None => text,
+        };
         let message = Message { text, images };
         // A message to look for if its reply is lost: the run, what it had
         // saved, and how many of the same were waiting.
@@ -565,6 +636,10 @@ impl App {
         };
         // Cleared now so typing can go on, and given back if sending fails.
         let attached = std::mem::take(&mut self.attached);
+        let comments = review.map(|review| {
+            let kept = review.update(cx, |review, _| std::mem::take(&mut review.comments));
+            (review, kept)
+        });
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -573,9 +648,14 @@ impl App {
                 let empty = this.composer.read(cx).value().is_empty() && this.attached.is_empty();
                 if sent.is_err() && empty {
                     this.attached = attached;
-                    let text = message.text.clone();
                     this.composer
-                        .update(cx, |composer, cx| composer.set_value(text, window, cx));
+                        .update(cx, |composer, cx| composer.set_value(typed, window, cx));
+                }
+                if let Some((review, kept)) = comments.filter(|_| sent.is_err()) {
+                    review.update(cx, |review, cx| {
+                        review.comments.splice(0..0, kept);
+                        cx.notify();
+                    });
                 }
                 match (sent, lookout) {
                     (Err(error), Some(lookout)) if runs::lost(&error) => {
@@ -1101,7 +1181,11 @@ impl App {
             Some(run) => run.id.place == Place::Cloud,
             None => home && self.place == Place::Cloud,
         };
-        let empty = self.composer.read(cx).value().trim().is_empty() && self.attached.is_empty();
+        let comments = self.review.as_ref().filter(|_| !home);
+        let comments = comments.is_some_and(|review| !review.read(cx).comments.is_empty());
+        let empty = self.composer.read(cx).value().trim().is_empty()
+            && self.attached.is_empty()
+            && !comments;
         let reading = self.pictures().is_none();
         let waiting = home && !in_cloud && (self.folders.is_cloning() || self.copies.is_making());
         let in_copy = match run {
@@ -1247,6 +1331,7 @@ impl App {
     /// Quiet lines above the message box: a server that does not answer, a
     /// message whose reply was lost, and why a run stopped unexpectedly.
     fn render_notes(&self, cx: &mut Context<Self>) -> Vec<Div> {
+        let comments = self.render_comments_note(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let run = self.shown_run(cx);
@@ -1257,6 +1342,7 @@ impl App {
                           by itself.";
             notes.push(theme::notice(settings::cloud_off_icon(), muted, behind, cx));
         }
+        notes.extend(comments);
         if let Some(note) = &self.note {
             notes.push(theme::notice(
                 Icon::new(IconName::Info),
@@ -1371,6 +1457,7 @@ impl App {
                         ),
                 )
                 .children(self.render_copy(run, cx))
+                .children(self.render_changes_button(cx))
         });
         TitleBar::new()
             .h(theme::BAR)
@@ -1413,11 +1500,13 @@ impl App {
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let signed_in = matches!(self.sign_in, SignIn::In);
-        let main = match (&self.page, &self.shown) {
-            (Some((_, page)), _) => page.clone().into_any_element(),
-            (None, Some(shown)) => shown.clone().into_any_element(),
-            (None, None) if signed_in => self.render_home(cx),
-            (None, None) => self.render_sign_in(cx),
+        let review = self.review.clone().filter(|_| self.reviewing);
+        let main = match (&self.page, &self.shown, review) {
+            (Some((_, page)), _, _) => page.clone().into_any_element(),
+            (None, Some(_), Some(review)) => review.into_any_element(),
+            (None, Some(shown), None) => shown.clone().into_any_element(),
+            (None, None, _) if signed_in => self.render_home(cx),
+            (None, None, _) => self.render_sign_in(cx),
         };
         // Under a run: the message box, or the way to sign in again.
         let below = (self.page.is_none() && self.shown.is_some()).then(|| match signed_in {

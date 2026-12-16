@@ -1529,6 +1529,45 @@ async fn a_pod_waits_for_the_next_message() {
     assert!(!requests.iter().any(|r| r.contains("From Grateful")));
 }
 
+/// What a run in the cloud changed reaches the app through its pod, which
+/// also takes it back, between turns.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_cloud_run_changed_is_seen_and_taken_back() {
+    let world = World::with_idle(Duration::from_secs(30)).await;
+    let command = "echo bye > hello.txt && echo new > added.txt && rm later.txt";
+    world
+        .model
+        .script([reply(&[shell("c1", command)]), reply(&[says("Changed.")])]);
+    let client = world.server.client();
+    let (run, runner) = world.start("demo", "Change things").await;
+    let _pod = world.pod(&runner, "work");
+    world.finished(&run).await;
+
+    let files = client.changes(&run.id).await.unwrap().files;
+    let paths: Vec<&str> = files.iter().map(|file| &*file.path).collect();
+    assert_eq!(paths, ["added.txt", "hello.txt", "later.txt"]);
+    let hello = &files[1];
+    assert_eq!(hello.lines, Some((1, 1)));
+    assert!(hello.patch.as_ref().unwrap().contains("-hi\n+bye\n"));
+    for file in &files {
+        client.take_back(&run.id, file, None).await.unwrap();
+    }
+    let clone = world.path("work/repo");
+    assert_eq!(
+        std::fs::read_to_string(clone.join("hello.txt")).unwrap(),
+        "hi\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(clone.join("later.txt")).unwrap(),
+        "later\n"
+    );
+    assert!(!clone.join("added.txt").exists());
+    assert!(client.changes(&run.id).await.unwrap().is_empty());
+    // What was seen before that is not so any more.
+    let stale = client.take_back(&run.id, hello, None).await.unwrap_err();
+    assert!(stale.message.contains("changed since"), "{stale:?}");
+}
+
 /// A command left running goes on beside the pod as it waits, until Stop or
 /// the pod's end, however that comes.
 #[tokio::test(flavor = "multi_thread")]

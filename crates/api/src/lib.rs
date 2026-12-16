@@ -78,6 +78,7 @@ mod server;
 mod setup;
 #[cfg(feature = "test-server")]
 pub mod testing;
+pub mod work;
 
 use std::time::Duration;
 
