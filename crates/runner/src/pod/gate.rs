@@ -56,6 +56,13 @@ const MAX_BODY: usize = 256 << 10;
 const MAX_REFUSED: usize = 3;
 /// What one band of a push's answer may hold, as git's oldest side band has it.
 const BAND: usize = 995;
+/// Headers that say a request is another method, which GitHub's kind of
+/// server may go by: the reviewer would be shown one thing, and another done.
+const OVERRIDES: [&str; 3] = [
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+];
 
 /// The run's events as this runner loaded them, and each message and answer
 /// of the user's since. The reviewer reads only what the user said of them.
@@ -296,8 +303,22 @@ impl Shared {
         let url = target(&base, path)
             .ok_or_else(|| refusal(StatusCode::BAD_REQUEST, "That is not an address on GitHub."))?;
         let method = parts.method.clone();
+        if OVERRIDES
+            .iter()
+            .any(|name| parts.headers.contains_key(*name))
+        {
+            let message = "Grateful does not pass on a request that says it is another method.";
+            return Err(refusal(StatusCode::BAD_REQUEST, message));
+        }
+        let graphql = part == Part::Api && url.path().ends_with("/graphql");
+        if graphql && method != Method::POST {
+            let message = "Grateful passes on GraphQL only as GitHub takes it: posted.";
+            return Err(refusal(StatusCode::BAD_REQUEST, message));
+        }
         let mut body = body.into_data_stream();
         let mut read = Vec::new();
+        // Whether `read` is written out again, with a length of its own.
+        let mut rewritten = false;
         let mut told = None;
         let pushing = part == Part::Site
             && method == Method::POST
@@ -336,6 +357,9 @@ impl Shared {
                             "Grateful did not let this through: it is too large to check.";
                         return Err(refusal(StatusCode::PAYLOAD_TOO_LARGE, message));
                     }
+                    if let Some(again) = again(&read, graphql)? {
+                        (read, rewritten) = (again, true);
+                    }
                     api_action(&method, &url, &read)
                 }
             };
@@ -349,9 +373,17 @@ impl Shared {
 
         let mut forwarded = self.http.request(method, url);
         for (name, value) in &parts.headers {
-            if !hop(name) && name != header::AUTHORIZATION && name != header::ACCEPT_ENCODING {
+            let sized = rewritten && name == header::CONTENT_LENGTH;
+            if !hop(name)
+                && !sized
+                && name != header::AUTHORIZATION
+                && name != header::ACCEPT_ENCODING
+            {
                 forwarded = forwarded.header(name, value);
             }
+        }
+        if rewritten {
+            forwarded = forwarded.header(header::CONTENT_LENGTH, read.len());
         }
         let token = &turn.github.token;
         let signed = match part {
@@ -741,6 +773,22 @@ fn upload_action(method: &Method, url: &reqwest::Url, headers: &axum::http::Head
     }
 }
 
+/// `body` written out again as what it parses to, if it is JSON, so that
+/// GitHub reads what the reviewer was shown: a key given twice is then given
+/// once, as it was read. GraphQL has to come as one JSON object.
+fn again(body: &[u8], graphql: bool) -> Result<Option<Vec<u8>>, Response> {
+    let parsed: Option<Value> = serde_json::from_slice(body).ok();
+    match parsed {
+        Some(object @ Value::Object(_)) => Ok(serde_json::to_vec(&object).ok()),
+        Some(value) if !graphql => Ok(serde_json::to_vec(&value).ok()),
+        _ if graphql => Err(refusal(
+            StatusCode::BAD_REQUEST,
+            "Grateful passes on GraphQL only as one JSON object, which it checks.",
+        )),
+        _ => Ok(None),
+    }
+}
+
 /// Whether a GraphQL document may change something. One that names a
 /// mutation or a subscription anywhere counts, even in a string or a comment:
 /// a parser here that a document could fool would let a change pass.
@@ -1078,5 +1126,107 @@ mod tests {
             &Method::POST,
             "/o/r.git/git-receive-pack"
         ));
+    }
+
+    /// GitHub's API, standing in: what it was sent, as method, path, length
+    /// and body.
+    async fn github_api() -> (String, Arc<Mutex<Vec<String>>>) {
+        let heard: Arc<Mutex<Vec<String>>> = Arc::default();
+        let kept = heard.clone();
+        let app = Router::new().fallback(move |request: Request| {
+            let kept = kept.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let length = parts.headers.get(header::CONTENT_LENGTH);
+                let length = length.and_then(|value| value.to_str().ok()).unwrap_or("-");
+                let line = format!("{} {} {length}", parts.method, parts.uri.path());
+                let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                let body = String::from_utf8_lossy(&body);
+                kept.lock().unwrap().push(format!("{line} {body}"));
+                "{}"
+            }
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (url, heard)
+    }
+
+    /// The gate in `work`, going by a turn on the GitHub at `site`. Its
+    /// reviewer cannot be reached: what these tests send needs none.
+    async fn gate(work: &Path, site: &str) -> Gate {
+        let gate = Gate::start(work).await.unwrap();
+        let client = RunnerClient::new("http://127.0.0.1:9", "run", "token").unwrap();
+        let model = ChatGpt {
+            tokens: client,
+            http: runner_core::chatgpt::http(),
+            model: "gpt-test".into(),
+            effort: None,
+        };
+        gate.turn(Turn {
+            github: github(site),
+            model,
+            workspace: work.into(),
+            repo: "https://github.com/o/r".into(),
+            branch: "main".into(),
+            said: Said::default(),
+            instructions: None,
+        });
+        gate
+    }
+
+    /// A request for GitHub's API, as `gh` sends one.
+    fn to_api(method: &str, path: &str, headers: &[(&str, String)], body: &str) -> Request {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "api.github.com");
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        request.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn github_gets_what_was_checked_and_nothing_else() {
+        let work = tempfile::tempdir().unwrap();
+        let (site, heard) = github_api().await;
+        let gate = gate(work.path(), &site).await;
+        let turn = lock(&gate.shared.turn).clone().unwrap();
+        let send = async |request: Request| match gate.shared.forward(&turn, request).await {
+            Ok(response) | Err(response) => response.status().as_u16(),
+        };
+
+        // A header that makes it another method is refused, whatever the
+        // request's own, a read too.
+        for (method, name) in [
+            ("POST", "X-HTTP-Method-Override"),
+            ("GET", "X-HTTP-Method"),
+            ("GET", "X-Method-Override"),
+        ] {
+            let request = to_api(method, "/repos/o/r", &[(name, "DELETE".into())], "");
+            assert_eq!(send(request).await, 400, "{method} {name}");
+        }
+
+        // GraphQL comes posted, as one JSON object, and goes on as it was
+        // read: here the last of two queries, which is only a read.
+        let twice =
+            r#"{"query": "mutation { deleteRepository }", "query": "query { viewer { login } }"}"#;
+        let length = [("content-length", twice.len().to_string())];
+        assert_eq!(send(to_api("POST", "/graphql", &length, twice)).await, 200);
+        for (method, body) in [
+            ("POST", r#"[{"query": "mutation { x }"}]"#),
+            ("POST", "mutation { x }"),
+            ("GET", ""),
+        ] {
+            let request = to_api(method, "/graphql?query=mutation%7Bx%7D", &[], body);
+            assert_eq!(send(request).await, 400, "{method} {body}");
+        }
+        let sent = r#"{"query":"query { viewer { login } }"}"#;
+        let heard = heard.lock().unwrap().clone();
+        assert_eq!(
+            heard,
+            [format!("POST /api/v3/graphql {} {sent}", sent.len())]
+        );
     }
 }
