@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
+use runner_core::connectors::Connector;
 use runner_core::event::{Answer, Call, Event, Outcome, ToolStatus};
 use runner_core::mcp::{Server, Status};
 use serde_json::{Value, json};
@@ -55,6 +56,7 @@ fn main() -> ExitCode {
         a_changed_command_has_to_be_trusted_again,
         only_a_trusted_project_server_starts_in_the_project,
         signing_in_and_refreshing,
+        connecting_saves_only_what_was_finished,
         a_header_comes_from_the_environment,
         a_redirect_takes_no_secret_elsewhere,
     ];
@@ -995,7 +997,8 @@ struct Authority {
     issued: usize,
 }
 
-async fn signing_in_and_refreshing() {
+/// Where it answers, and what it was asked.
+async fn authority() -> (String, Arc<Mutex<Authority>>) {
     let authority = Arc::new(Mutex::new(Authority::default()));
     let held = authority.clone();
     let base = Arc::new(Mutex::new(String::new()));
@@ -1104,7 +1107,28 @@ async fn signing_in_and_refreshing() {
     })
     .await;
     *base.lock().unwrap() = address.clone();
+    (address, authority)
+}
 
+/// The user's browser: it follows the sign-in page back to Grateful, with
+/// `error` in place of the code if the user refuses there.
+fn browse(page: String, error: Option<&'static str>) {
+    tokio::spawn(async move {
+        let browser = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let response = browser.get(&page).send().await.unwrap();
+        let mut back = response.headers()["location"].to_str().unwrap().to_owned();
+        if let Some(error) = error {
+            back = back.replace("code=code-1", &format!("error={error}"));
+        }
+        browser.get(&back).send().await.unwrap();
+    });
+}
+
+async fn signing_in_and_refreshing() {
+    let (address, authority) = authority().await;
     let fixture = Fixture::new([], json!({"web": {"url": format!("{address}/mcp")}})).await;
     let service = &fixture.service;
     let checked = service.check_mcp_servers(None);
@@ -1112,20 +1136,9 @@ async fn signing_in_and_refreshing() {
     assert_eq!(checked.status(), [("web".to_owned(), Status::SignIn)]);
     drop(checked);
 
-    // The user's browser: it follows the sign-in page back to Grateful.
-    let browse = |page: String| {
-        tokio::spawn(async move {
-            let browser = reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .unwrap();
-            let response = browser.get(&page).send().await.unwrap();
-            let back = response.headers()["location"].to_str().unwrap().to_owned();
-            browser.get(&back).send().await.unwrap();
-        });
-    };
     let web = Server::url(format!("{address}/mcp"));
-    service.sign_in_mcp_server(&web, browse).await.unwrap();
+    let open = |page| browse(page, None);
+    service.sign_in_mcp_server(&web, open).await.unwrap();
     let [web_server] = &service.mcp_servers(None).unwrap()[..] else {
         unreachable!()
     };
@@ -1158,6 +1171,70 @@ async fn signing_in_and_refreshing() {
     let grants = authority.lock().unwrap().grants.clone();
     assert_eq!(grants, ["authorization_code", "refresh_token"]);
     assert!(log(&saved).contains("access-2") && !log(&saved).contains("access-1"));
+}
+
+async fn connecting_saves_only_what_was_finished() {
+    let (address, _) = authority().await;
+    let connector = Connector {
+        name: "tracker",
+        title: "Tracker",
+        by: "Tracker",
+        about: "Find issues",
+        url: format!("{address}/mcp").leak(),
+    };
+    let fixture = Fixture::new([], json!({})).await;
+    let (home, service) = (fixture.home.path(), &fixture.service);
+    let nothing_saved = || {
+        assert_eq!(service.mcp_servers(None).unwrap(), []);
+        assert!(!log(&home.join("mcp-sign-ins.json")).contains("access-"));
+    };
+
+    // Given up with the page open.
+    let (opened, open) = tokio::sync::oneshot::channel();
+    tokio::select! {
+        _ = service.connect(&connector, |page| opened.send(page).unwrap()) => unreachable!(),
+        page = open => assert!(page.unwrap().starts_with(&address)),
+    }
+    nothing_saved();
+
+    // Refused on the page.
+    let refuse = |page| browse(page, Some("access_denied"));
+    let error = service.connect(&connector, refuse).await.unwrap_err();
+    assert!(error.to_string().contains("did not go through"), "{error}");
+    nothing_saved();
+
+    let finish = |page| browse(page, None);
+    service.connect(&connector, finish).await.unwrap();
+    let ready = || async {
+        let servers = service.mcp_servers(None).unwrap();
+        assert!(matches!(&servers[..], [one] if one.signed_in && !one.server.disabled));
+        let checked = service.check_mcp_servers(None);
+        checked.ready().await;
+        let status = checked.status();
+        assert!(
+            matches!(&status[..], [(name, Status::Ready(_))] if name == "tracker"),
+            "{status:?}"
+        );
+    };
+    ready().await;
+
+    // Again, as when it was switched off or the sign-in has run out.
+    service.switch_mcp_server("tracker", false).unwrap();
+    service.connect(&connector, finish).await.unwrap();
+    ready().await;
+
+    // Gone, with its sign-in. Then another server has its name.
+    service.remove_mcp_server("tracker").unwrap();
+    nothing_saved();
+    let other = Server::url("https://example.com/mcp");
+    service.add_mcp_server("tracker", other.clone()).unwrap();
+    let never = |page| panic!("opened {page}");
+    let error = service.connect(&connector, never).await.unwrap_err();
+    assert!(
+        error.to_string().contains("another server named tracker"),
+        "{error}"
+    );
+    assert_eq!(service.mcp_servers(None).unwrap()[0].server, other);
 }
 
 async fn a_header_comes_from_the_environment() {

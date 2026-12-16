@@ -42,6 +42,7 @@ fn main() -> ExitCode {
         a_server_that_does_not_start_is_told_why,
         settings_that_hide_something_or_hold_a_secret_are_not_asked_about,
         a_sign_in_opens_the_page_only_once_allowed,
+        a_service_is_connected_only_if_the_user_allows,
         a_hostile_file_cannot_set_itself_up,
         a_command_the_reviewer_allowed_cannot_change_the_setup,
         a_command_that_sandboxes_itself_is_the_users_to_allow,
@@ -793,6 +794,50 @@ async fn a_sign_in_opens_the_page_only_once_allowed() {
     assert!(output.contains("has no server named nothere"), "{output}");
     assert!(!asked_about(&updates, "c2"));
     assert!(opened.lock().unwrap().is_empty());
+}
+
+async fn a_service_is_connected_only_if_the_user_allows() {
+    let connect = |id: &str, name: &str| changes(id, json!({"change": "connect", "name": name}));
+    let fixture = Fixture::new(
+        [
+            connect("c1", "linear"),
+            connect("c2", "figma"),
+            connect("c3", "notion"),
+            calls("c4", "setup", json!({})),
+            says("You did not want it."),
+        ],
+        json!({"notion": {"url": "https://example.com/mcp", "disabled": true}}),
+    )
+    .await;
+    let run = fixture.start("What is LIN-12 about?").await;
+    let Event::Asked { reason, scope, .. } = asked(&fixture.service, &run, "c1").await else {
+        unreachable!()
+    };
+    assert!(
+        reason.starts_with("Connect Linear, for every run?"),
+        "{reason}"
+    );
+    assert!(scope.contains("https://mcp.linear.app/mcp"), "{scope}");
+    let before = fixture.file("mcp.json");
+    // The fixture fails the test if a page opens.
+    fixture.answer(&run, "c1", Answer::No).await;
+    let updates = finished(&fixture.service, &run).await;
+    assert_eq!(fixture.file("mcp.json"), before);
+    for (id, why) in [
+        ("c2", "not in the directory, which has notion, linear,"),
+        ("c3", "already has another server named notion"),
+    ] {
+        let (status, output) = result(&updates, id);
+        assert_eq!(status, ToolStatus::Error);
+        assert!(output.contains(why), "{output}");
+        assert!(!asked_about(&updates, id));
+    }
+    let (_, output) = result(&updates, "c4");
+    assert!(output.contains("\n- linear: Linear."), "{output}");
+    assert!(!output.contains("(connected)"), "{output}");
+    // The agent knows which there are without looking.
+    let first = body(&fixture.http.requests()[0]).to_string();
+    assert!(first.contains("offer it with connect: notion, linear,"));
 }
 
 /// A file in the project tells the agent to set itself up. The model is made
