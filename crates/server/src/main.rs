@@ -9,6 +9,9 @@
 //! - `GRATEFUL_NAMESPACE`: the runners' namespace.
 //! - `GRATEFUL_RUNNER_ACCOUNT`: their service account, `grateful-runner` by
 //!   default.
+//! - `GRATEFUL_RUNNER_IMAGE` and `GRATEFUL_SERVER_URL`, the server's address
+//!   as runners' pods reach it, and the optional ones `operator::Settings`
+//!   reads: the runners' sizes and runtime class.
 //!
 //! It finds the cluster as `kubectl` does, from inside a pod or through
 //! `KUBECONFIG`, and stops cleanly on SIGTERM.
@@ -16,10 +19,10 @@
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail, ensure};
-use api::{Launcher, Run, Runner};
+use operator::Operator;
 use server::{Config, PgServer, Pods, TokenKey, TokenReviews};
 use tokio::signal::unix::{SignalKind, signal};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -49,34 +52,28 @@ async fn serve() -> Result<()> {
     let namespace = required("GRATEFUL_NAMESPACE")?;
     let account = optional("GRATEFUL_RUNNER_ACCOUNT", "grateful-runner")?;
     let listen = optional("GRATEFUL_LISTEN", "0.0.0.0:8080")?;
+    let runners = operator::Settings::from_env()?;
 
     let cluster = kube::Client::try_default()
         .await
         .context("could not find the Kubernetes cluster, which vouches for pods")?;
-    let pods = Pods::new(TokenReviews::new(cluster), &namespace, &account);
+    let pods = Pods::new(TokenReviews::new(cluster.clone()), &namespace, &account);
     let server = PgServer::open(config, pods).await?;
-    // What starts and stops runners. The operator goes here.
-    server.launch(NoLauncher);
+    // What starts and stops runners, and tells the server when one is gone.
+    let (launcher, watching) = Operator::new(cluster, runners, server.clone());
+    if let Err(problem) = launcher.check().await {
+        warn!("runners may not start: {problem:#}");
+    }
+    server.launch(launcher);
+    let watching = tokio::spawn(watching);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .with_context(|| format!("could not listen on {listen}"))?;
     info!("serving on {}", listener.local_addr()?);
     server.serve(listener, stop_signal()?).await?;
+    watching.abort();
     info!("stopped");
     Ok(())
-}
-
-/// Until the operator joins: every start fails, so the run says why.
-struct NoLauncher;
-
-impl Launcher for NoLauncher {
-    async fn start(&self, _: &Runner, _: &Run) -> anyhow::Result<()> {
-        bail!("This server cannot start runs yet.")
-    }
-
-    async fn stop(&self, _: &Runner) -> anyhow::Result<()> {
-        Ok(())
-    }
 }
 
 /// A variable's value, which is never shown.

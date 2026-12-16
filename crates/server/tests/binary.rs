@@ -3,13 +3,15 @@
 
 use std::time::Duration;
 
-const VARIABLES: [&str; 6] = [
+const VARIABLES: [&str; 8] = [
     "DATABASE_URL",
     "GRATEFUL_INSTALL_TOKEN",
     "GRATEFUL_TOKEN_KEY",
     "GRATEFUL_LISTEN",
     "GRATEFUL_NAMESPACE",
     "GRATEFUL_RUNNER_ACCOUNT",
+    "GRATEFUL_RUNNER_IMAGE",
+    "GRATEFUL_SERVER_URL",
 ];
 
 fn server() -> tokio::process::Command {
@@ -30,7 +32,7 @@ fn server() -> tokio::process::Command {
 async fn it_will_not_start_without_what_it_needs() {
     let token = "a-long-enough-install-token-0123456789";
     let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
-    let cases: [(&[(&str, &str)], &str); 6] = [
+    let cases: [(&[(&str, &str)], &str); 7] = [
         (&[], "GRATEFUL_INSTALL_TOKEN is not set"),
         (
             &[("GRATEFUL_INSTALL_TOKEN", "short")],
@@ -62,6 +64,15 @@ async fn it_will_not_start_without_what_it_needs() {
                 ("GRATEFUL_TOKEN_KEY", key),
             ],
             "GRATEFUL_NAMESPACE is not set",
+        ),
+        (
+            &[
+                ("GRATEFUL_INSTALL_TOKEN", token),
+                ("DATABASE_URL", "postgres://x/y"),
+                ("GRATEFUL_TOKEN_KEY", key),
+                ("GRATEFUL_NAMESPACE", "runners"),
+            ],
+            "GRATEFUL_SERVER_URL is not set",
         ),
     ];
     for (set, said) in cases {
@@ -96,6 +107,7 @@ mod postgres {
     use axum::Router;
     use axum::body::Bytes;
     use axum::extract::State;
+    use axum::http::StatusCode;
     use axum::http::header;
     use axum::routing::post;
     use serde_json::{Value, json};
@@ -149,6 +161,24 @@ mod postgres {
         )
     }
 
+    /// Refuse a runner's pod, as a cluster with no room would.
+    async fn no_pods() -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
+        let refused = json!({
+            "apiVersion": "v1",
+            "kind": "Status",
+            "metadata": {},
+            "status": "Failure",
+            "message": "no pods here",
+            "reason": "Forbidden",
+            "code": 403,
+        });
+        (
+            StatusCode::FORBIDDEN,
+            [(header::CONTENT_TYPE, "application/json")],
+            refused.to_string(),
+        )
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn it_serves_knows_pods_through_kubernetes_and_stops_on_sigterm() {
         let database = Database::new().await;
@@ -157,6 +187,10 @@ mod postgres {
         let api_url = format!("http://{}", api.local_addr().unwrap());
         let app = Router::new()
             .route("/apis/authentication.k8s.io/v1/tokenreviews", post(review))
+            .route(
+                &format!("/api/v1/namespaces/{NAMESPACE}/pods"),
+                post(no_pods),
+            )
             .with_state(cluster.clone());
         tokio::spawn(async move { axum::serve(api, app).await });
         let kubeconfig =
@@ -178,6 +212,8 @@ mod postgres {
             .env("GRATEFUL_TOKEN_KEY", KEY)
             .env("GRATEFUL_LISTEN", "127.0.0.1:0")
             .env("GRATEFUL_NAMESPACE", NAMESPACE)
+            .env("GRATEFUL_RUNNER_IMAGE", "grateful-runner:test")
+            .env("GRATEFUL_SERVER_URL", "http://server:8080")
             .env("KUBECONFIG", &kubeconfig)
             .env("RUST_LOG", "trace")
             .stdout(Stdio::null())
@@ -211,7 +247,8 @@ mod postgres {
             assert_eq!(reply.text().await.unwrap(), answer);
         }
 
-        // It has no launcher yet, so a run says it could not start.
+        // The cluster takes no runner's pod, so a run says why it could
+        // not start.
         let app = Client::new(&url, INSTALL).unwrap();
         let new = NewRun::new("https://example.com/r.git", "main", "go", "gpt-test");
         let run = app.create_run(&new).await.unwrap();
@@ -222,7 +259,7 @@ mod postgres {
         let problem = app.run(&run.id).await.unwrap().problem;
         assert_eq!(
             problem.as_deref(),
-            Some("This server cannot start runs yet.")
+            Some("Kubernetes would not start it: no pods here")
         );
 
         // Kubernetes says which runner a pod is, for this audience only.

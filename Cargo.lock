@@ -7756,6 +7756,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "nix",
+ "operator",
  "reqwest 0.13.5",
  "runner-core",
  "serde",
