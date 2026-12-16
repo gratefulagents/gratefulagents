@@ -36,6 +36,7 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
+use runner_core::github::GitHub;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
@@ -53,7 +54,7 @@ pub use seal::TokenKey;
 /// OpenAI's sign-in service, which refreshes and revokes ChatGPT tokens.
 pub const OPENAI: &str = "https://auth.openai.com";
 /// GitHub's API, which says whose a token is.
-pub const GITHUB: &str = "https://api.github.com";
+pub const GITHUB: &str = runner_core::github::API;
 
 /// How long a stopping copy waits for requests to finish.
 const DRAIN: Duration = Duration::from_secs(20);
@@ -279,6 +280,10 @@ impl api::Server for PgServer {
 
     async fn github(&self) -> Result<GitHubStatus> {
         self.0.github.status(&self.0.pool).await
+    }
+
+    async fn github_token(&self) -> Result<Option<GitHub>> {
+        self.0.github.lend(&self.0.pool).await
     }
 
     async fn push_github(&self, token: &str) -> Result<GitHubStatus> {

@@ -455,11 +455,11 @@ pub(crate) fn output_file(outputs: &Path, call: &Call, extension: &str) -> PathB
 }
 
 /// A process group, stopped as a whole when this is dropped.
-pub(crate) struct Group(Option<i32>);
+pub struct Group(Option<i32>);
 
 impl Group {
     /// The group `child` leads.
-    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+    pub fn of(child: &tokio::process::Child) -> Self {
         Self(child.id().and_then(|id| i32::try_from(id).ok()))
     }
 }

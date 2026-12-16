@@ -3,10 +3,14 @@
 mod app;
 mod cloud;
 mod finder;
+mod folders;
+mod fuzzy;
 mod git;
+mod github;
 mod keychain;
 mod manage;
 mod patch;
+mod picker;
 mod plugins;
 mod question;
 mod repository;
@@ -42,6 +46,7 @@ gpui_kit::assets::icon_assets!(
         Cloud,
         CloudOff,
         Compass,
+        FolderGit2,
         FlaskConical,
         GitBranch,
         GitCompare,

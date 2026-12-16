@@ -6,6 +6,7 @@ use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
 use rig_core::providers::auth::AuthContext;
 use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::github::GitHub;
 use runner_core::{Store, Tokens};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,8 +15,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT,
-    LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin,
-    Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
+    LentGitHub, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub,
+    PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -90,6 +91,12 @@ impl Client {
 
     pub async fn github(&self) -> Result<GitHubStatus> {
         self.http.get(routes::GITHUB, None).await
+    }
+
+    /// The access to GitHub the server holds, if any, for one use.
+    pub async fn github_token(&self) -> Result<Option<GitHub>> {
+        let lent: LentGitHub = self.http.get(routes::GITHUB_TOKEN, None).await?;
+        Ok(lent.github)
     }
 
     /// Give the server a GitHub token for the user's runs.

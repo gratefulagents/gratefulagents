@@ -75,7 +75,7 @@ macro_rules! contract_tests {
             a_waiting_runner_that_is_gone_is_replaced,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
-            the_github_token_goes_only_to_the_runs_pod,
+            the_github_token_goes_only_to_the_runs_pod_and_the_app,
             a_run_is_made_once_and_listed,
             a_run_gets_another_name_and_model,
             a_deleted_run_leaves_nothing,
@@ -584,12 +584,13 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
 
 /// The subject's GitHub takes any token as `octocat`'s, except one that ends
 /// in `refused`.
-pub async fn the_github_token_goes_only_to_the_runs_pod(subject: &impl Subject) {
+pub async fn the_github_token_goes_only_to_the_runs_pod_and_the_app(subject: &impl Subject) {
     const SECRET: &str = "github_pat_6c1d0e83";
     let app = app(subject);
     let (run, first) = start(subject, "go").await;
     let pod = runner(subject, &first);
     assert_eq!(app.github().await.unwrap(), GitHubStatus::default());
+    assert_eq!(app.github_token().await.unwrap(), None);
     assert_eq!(pod.load().await.unwrap().github, None);
 
     let push = |token: &str| PushGitHub {
@@ -605,7 +606,13 @@ pub async fn the_github_token_goes_only_to_the_runs_pod(subject: &impl Subject) 
     let account = app.push_github(&pushed).await.unwrap().account.unwrap();
     assert_eq!((account.login.as_str(), account.limited), ("octocat", true));
 
-    // Only the run's own pod gets it, and only while it is in charge.
+    // The app gets it on asking, and a pod only with its own run, while it is
+    // in charge.
+    let lent = app.github_token().await.unwrap().unwrap();
+    assert_eq!(
+        (lent.token.as_str(), lent.login.as_str()),
+        (SECRET, "octocat")
+    );
     let github = pod.load().await.unwrap().github.unwrap();
     assert_eq!(
         (github.token.as_str(), github.login.as_str()),
@@ -618,6 +625,7 @@ pub async fn the_github_token_goes_only_to_the_runs_pod(subject: &impl Subject) 
     for (method, path, token) in [
         (M::GET, at(routes::GITHUB), &install),
         (M::GET, at(routes::GITHUB), &token),
+        (M::GET, at(routes::GITHUB_TOKEN), &token),
         (M::PUT, at(routes::GITHUB), &token),
         (M::DELETE, at(routes::GITHUB), &token),
         (M::GET, at(routes::RUN), &install),
@@ -637,6 +645,7 @@ pub async fn the_github_token_goes_only_to_the_runs_pod(subject: &impl Subject) 
     app.delete_github().await.unwrap();
     app.delete_github().await.unwrap();
     assert_eq!(app.github().await.unwrap(), GitHubStatus::default());
+    assert_eq!(app.github_token().await.unwrap(), None);
 }
 
 pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {

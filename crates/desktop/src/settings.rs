@@ -34,6 +34,8 @@ pub struct CloudSettings {
     github: Entity<InputState>,
     /// The field for a GitHub token is open.
     giving: bool,
+    /// Where the keyboard goes once that field is gone.
+    focus: FocusHandle,
     /// Connecting, choosing or disconnecting now.
     busy: bool,
     /// Disconnecting was asked for, and waits to be confirmed.
@@ -77,6 +79,7 @@ impl CloudSettings {
             token,
             github,
             giving: false,
+            focus: cx.focus_handle(),
             busy: false,
             confirming: false,
             error: None,
@@ -154,8 +157,16 @@ impl CloudSettings {
         cx.notify();
     }
 
+    /// Open the field for a GitHub token, to type in.
+    pub fn open_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.giving = true;
+        self.github.update(cx, |token, cx| token.focus(window, cx));
+        cx.notify();
+    }
+
     fn close_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.giving = false;
+        self.focus.focus(window, cx);
         self.error = None;
         self.github
             .update(cx, |token, cx| token.set_value("", window, cx));
@@ -311,8 +322,9 @@ impl CloudSettings {
     fn render_github(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.theme();
         let account = self.state.github.as_ref().map(|github| &github.account);
+        let alone = self.state.server.is_none();
         let (color, text): (Hsla, SharedString) = match account {
-            _ if self.state.reach != Reach::Answering => (
+            _ if !alone && self.state.reach != Reach::Answering => (
                 theme.muted_foreground,
                 "Not known while the server does not answer.".into(),
             ),
@@ -320,9 +332,17 @@ impl CloudSettings {
                 theme.warning,
                 "This server is too old for private repositories. Upgrade it.".into(),
             ),
+            Some(None) if alone => (
+                theme.muted_foreground,
+                "No token. With one you can choose from your repositories, and have them cloned \
+                 here."
+                    .into(),
+            ),
             Some(None) => (
                 theme.muted_foreground,
-                "No token, so runs in the cloud can only read public repositories.".into(),
+                "No token, so runs in the cloud can only read public repositories, and yours are \
+                 not listed."
+                    .into(),
             ),
             Some(Some(account)) => {
                 let reach = match account.limited {
@@ -338,12 +358,9 @@ impl CloudSettings {
                 (color, text.into())
             }
         };
-        let known = self.state.reach == Reach::Answering && account.is_some();
+        let known = (alone || self.state.reach == Reach::Answering) && account.is_some();
         let has = matches!(account, Some(Some(_)));
-        let open = cx.listener(|this, _, _, cx| {
-            this.giving = true;
-            cx.notify();
-        });
+        let open = cx.listener(|this, _, window, cx| this.open_github(window, cx));
         let buttons = (known && !self.giving).then(|| {
             h_flex()
                 .gap_2()
@@ -387,12 +404,21 @@ impl CloudSettings {
         v_flex()
             .gap_3()
             .pt_1()
-            .child(theme::note(cx).child(
-                "Make a token on GitHub: choose who owns the repositories, then “Only select \
-                 repositories”, and paste it here. Commands in a run can use it, and a run can \
-                 reach the whole internet, so let it reach no more than you need. The server \
-                 keeps it encrypted.",
-            ))
+            .child(theme::note(cx).child(match self.state.server {
+                Some(_) => {
+                    "Make a token on GitHub: choose who owns the repositories, then “Only select \
+                     repositories”, and paste it here. Commands in a run in the cloud can use \
+                     it, and a run can reach the whole internet, so let it reach no more than \
+                     you need. The server keeps it encrypted, and this app asks for it to list \
+                     and clone your repositories."
+                }
+                None => {
+                    "Make a token on GitHub: choose who owns the repositories, then “Only select \
+                     repositories”, and paste it here. It is kept in your keychain, and used to \
+                     list and clone your repositories. Once you connect a server, that keeps it \
+                     instead, and runs there can use it."
+                }
+            }))
             .child(
                 h_flex().child(
                     Button::new("github-new")
@@ -528,7 +554,17 @@ impl Render for CloudSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.state.server.clone() {
             Some(server) => self.render_server(&server, cx),
-            None => self.render_connect(cx),
+            None => v_flex()
+                .gap(px(28.))
+                .child(self.render_connect(cx))
+                .child(
+                    v_flex()
+                        .max_w(px(460.))
+                        .gap(px(6.))
+                        .child(div().text_sm().font_medium().child("GitHub"))
+                        .child(self.render_github(cx).text_sm()),
+                )
+                .into_any_element(),
         };
         let error = self.error.clone().map(|error| {
             let close = cx.listener(|this, _, _, cx| {
@@ -538,7 +574,7 @@ impl Render for CloudSettings {
             theme::problem("cloud-error", error, close, cx)
         });
         let (page, parts) = theme::page("cloud");
-        page.child(
+        page.track_focus(&self.focus).child(
             parts
                 .child(theme::heading(
                     "Cloud",

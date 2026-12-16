@@ -10,14 +10,15 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post};
 use futures_util::stream;
+use runner_core::github::GitHub;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::{
-    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LiveText,
-    Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run, Runner,
-    STOP_POLL, Save, Saved, Stop, Update, routes,
+    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LentGitHub,
+    LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run,
+    Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -50,6 +51,8 @@ pub trait Server: Send + Sync + 'static {
     fn access_token(&self) -> impl Future<Output = Result<AccessToken>> + Send;
 
     fn github(&self) -> impl Future<Output = Result<GitHubStatus>> + Send;
+    /// The access to GitHub it is, if there is any.
+    fn github_token(&self) -> impl Future<Output = Result<Option<GitHub>>> + Send;
     /// Keep the GitHub token `token`, already checked, replacing any other,
     /// if GitHub takes it.
     fn push_github(&self, token: &str) -> impl Future<Output = Result<GitHubStatus>> + Send;
@@ -173,6 +176,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                 .delete(delete_login::<S>),
         )
         .route(routes::LOGIN_TOKEN, get(access_token::<S>))
+        .route(routes::GITHUB_TOKEN, get(github_token::<S>))
         .route(
             routes::GITHUB,
             get(github::<S>)
@@ -226,6 +230,11 @@ async fn access_token<S: Server>(State(server): Shared<S>, _: User) -> Result<Re
 
 async fn github<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
     Ok(ok(&server.github().await?))
+}
+
+async fn github_token<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    let github = server.github_token().await?;
+    Ok(ok(&LentGitHub { github }))
 }
 
 async fn push_github<S: Server>(

@@ -5,11 +5,26 @@
 //!
 //! It is given to commands as variables, so it is never written to the disk,
 //! and [`GitHub::hide`] keeps it out of what the model and the user read.
+//!
+//! [`Api`] is what the app and the server ask GitHub with it themselves.
 
+use std::time::Duration;
+
+use http::HeaderMap;
+use http::StatusCode;
+use http::header::{AUTHORIZATION, LINK};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Where GitHub is.
 pub const SITE: &str = "https://github.com";
+/// Where GitHub's API is.
+pub const API: &str = "https://api.github.com";
+
+/// How long GitHub has to answer.
+const TIME: Duration = Duration::from_secs(15);
+/// How many repositories are read at a time, the most GitHub gives.
+const PAGE: usize = 100;
 
 /// Answers git with the token, from the variable that holds it.
 const HELPER: &str =
@@ -71,6 +86,12 @@ impl GitHub {
         variables
     }
 
+    /// Whether it is a fine-grained token, which reaches only what the user
+    /// chose for it. Any other reaches all that the account does.
+    pub fn limited(&self) -> bool {
+        self.token.starts_with("github_pat_")
+    }
+
     /// `text` without the token.
     pub fn hide(&self, text: &str) -> String {
         match self.token.is_empty() {
@@ -94,10 +115,254 @@ impl GitHub {
     }
 }
 
+/// A repository the user can choose for a run.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Repo {
+    /// Its owner and name, such as `octocat/hello-world`.
+    #[serde(rename = "full_name")]
+    pub name: String,
+    pub private: bool,
+    pub default_branch: String,
+    /// When it was last pushed to, if ever.
+    pub pushed_at: Option<jiff::Timestamp>,
+}
+
+/// Why GitHub did not give what was asked for, for the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    /// It does not take the token.
+    Refused(String),
+    /// It could not be asked, or not now.
+    Away(String),
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Refused(why) | Self::Away(why)) = self;
+        f.write_str(why)
+    }
+}
+
+impl std::error::Error for Problem {}
+
+/// GitHub's API.
+#[derive(Clone)]
+pub struct Api {
+    http: reqwest::Client,
+    url: String,
+}
+
+#[derive(Deserialize)]
+struct User {
+    login: String,
+    id: i64,
+}
+
+impl Api {
+    /// `url` is [`API`], except in tests.
+    pub fn new(url: &str) -> anyhow::Result<Self> {
+        let http = reqwest::Client::builder()
+            // What is sent holds the token, so it goes nowhere else.
+            .redirect(reqwest::redirect::Policy::none())
+            // GitHub answers nobody who does not say what they are.
+            .user_agent("grateful")
+            .timeout(TIME)
+            .build()?;
+        Ok(Self {
+            http,
+            url: url.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    /// The access `token` gives, and when that expires, in seconds since
+    /// 1970, if it does.
+    pub async fn whose(&self, token: &str) -> Result<(GitHub, Option<i64>), Problem> {
+        let (user, headers): (User, _) = self.get("/user", token).await?;
+        // It goes into git's settings and the agent's instructions.
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+        if user.login.is_empty() || !user.login.chars().all(plain) {
+            return Err(away("its answer names no account."));
+        }
+        let github = GitHub {
+            token: token.into(),
+            login: user.login,
+            id: user.id,
+            site: SITE.into(),
+        };
+        Ok((github, expiry(&headers)))
+    }
+
+    /// One page of the repositories `token` lists, counted from 1, the last
+    /// pushed to first, and whether there are more.
+    pub async fn repos(&self, token: &str, page: usize) -> Result<(Vec<Repo>, bool), Problem> {
+        let path = format!("/user/repos?sort=pushed&direction=desc&per_page={PAGE}&page={page}");
+        let (repos, headers) = self.get(&path, token).await?;
+        let links = headers.get_all(LINK).iter();
+        let more = links
+            .filter_map(|links| links.to_str().ok())
+            .any(|links| links.contains("rel=\"next\""));
+        Ok((repos, more))
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+    ) -> Result<(T, HeaderMap), Problem> {
+        let reply = self
+            .http
+            .get(format!("{}{path}", self.url))
+            .header(AUTHORIZATION, format!("Bearer {token}"))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .map_err(|error| away(&cause(&error)))?;
+        let limited = || {
+            let left = reply.headers().get("x-ratelimit-remaining");
+            left.is_some_and(|left| left == "0") || reply.headers().contains_key("retry-after")
+        };
+        match reply.status() {
+            status if status.is_success() => {}
+            StatusCode::UNAUTHORIZED => {
+                return Err(Problem::Refused(
+                    "GitHub does not accept this token. Check that all of it was pasted, and \
+                     that it has not expired."
+                        .into(),
+                ));
+            }
+            StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS if limited() => {
+                return Err(away("it was asked too often. Try again in a while."));
+            }
+            status if status.is_server_error() => {
+                return Err(away(&format!("it answered {status}.")));
+            }
+            status => {
+                let why = format!("GitHub would not say what this token reaches: {status}.");
+                return Err(Problem::Refused(why));
+            }
+        }
+        let headers = reply.headers().clone();
+        let bytes = reply.bytes().await.map_err(|error| away(&cause(&error)))?;
+        let read = serde_json::from_slice(&bytes);
+        let read = read.map_err(|_| away("its answer could not be read."))?;
+        Ok((read, headers))
+    }
+}
+
+fn away(why: &str) -> Problem {
+    Problem::Away(format!("Could not ask GitHub: {why}"))
+}
+
+/// What lies under `error`, which says more than it does itself.
+fn cause(error: &reqwest::Error) -> String {
+    if error.is_timeout() {
+        return "it took too long.".into();
+    }
+    let mut error: &dyn std::error::Error = error;
+    while let Some(under) = error.source() {
+        error = under;
+    }
+    format!("{error}.")
+}
+
+/// When a token expires, in seconds since 1970, as GitHub says with every
+/// answer to one that does: `2026-12-31 09:30:00 UTC`, or with an offset.
+fn expiry(headers: &HeaderMap) -> Option<i64> {
+    let said = headers
+        .get("github-authentication-token-expiration")?
+        .to_str()
+        .ok()?
+        .replace("UTC", "+0000");
+    let at = jiff::Timestamp::strptime("%Y-%m-%d %H:%M:%S %z", said).ok()?;
+    Some(at.as_second())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    #[test]
+    fn a_tokens_expiry_is_read_in_either_form() {
+        let at = |said: &'static str| {
+            let mut headers = HeaderMap::new();
+            let value = http::HeaderValue::from_static(said);
+            headers.insert("github-authentication-token-expiration", value);
+            expiry(&headers)
+        };
+        assert_eq!(at("2026-12-31 09:30:00 UTC"), Some(1_798_709_400));
+        assert_eq!(at("2026-12-31 10:30:00 +0100"), Some(1_798_709_400));
+        assert_eq!(at("soon"), None);
+        assert_eq!(expiry(&HeaderMap::new()), None);
+    }
+
+    /// A GitHub that answers one request with `reply`, and what it was asked.
+    async fn asked(reply: String) -> (Api, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let asked = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let length = stream.read(&mut request).await.unwrap();
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&request[..length]).into_owned()
+        });
+        (Api::new(&url).unwrap(), asked)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        let length = body.len();
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}content-length: {length}\r\nconnection: close\r\n\r\n{body}"
+        )
+    }
+
+    #[tokio::test]
+    async fn repositories_come_a_page_at_a_time() {
+        let body = r#"[{"id": 1, "full_name": "acme/web", "private": true, "default_branch": "main",
+                        "pushed_at": "2026-12-15T09:30:00Z", "archived": false},
+                       {"full_name": "octocat/new", "private": false, "default_branch": "trunk",
+                        "pushed_at": null}]"#;
+        let next = "link: <https://api.github.com/user/repos?page=3>; rel=\"next\", \
+                    <https://api.github.com/user/repos?page=9>; rel=\"last\"\r\n";
+        let (api, request) = asked(reply("200 OK", next, body)).await;
+        let (repos, more) = api.repos("github_pat_secret", 2).await.unwrap();
+        assert!(more);
+        assert_eq!((&*repos[0].name, repos[0].private), ("acme/web", true));
+        assert_eq!((&*repos[1].name, repos[1].pushed_at), ("octocat/new", None));
+        let request = request.await.unwrap();
+        assert!(
+            request.contains("sort=pushed") && request.contains("page=2 "),
+            "{request}"
+        );
+        assert!(
+            request.contains("authorization: Bearer github_pat_secret"),
+            "{request}"
+        );
+
+        let last = "link: <https://api.github.com/user/repos?page=1>; rel=\"prev\"\r\n";
+        let (api, _) = asked(reply("200 OK", last, "[]")).await;
+        assert_eq!(api.repos("t", 3).await.unwrap(), (Vec::new(), false));
+    }
+
+    #[tokio::test]
+    async fn a_token_github_refuses_is_told_from_one_it_could_not_check() {
+        for (status, headers, refused) in [
+            ("401 Unauthorized", "", true),
+            ("403 Forbidden", "", true),
+            ("403 Forbidden", "x-ratelimit-remaining: 0\r\n", false),
+            ("429 Too Many Requests", "retry-after: 60\r\n", false),
+            ("502 Bad Gateway", "", false),
+            ("200 OK", "", false),
+        ] {
+            let (api, _) = asked(reply(status, headers, "<html>")).await;
+            let problem = api.repos("t", 1).await.unwrap_err();
+            let said = matches!(problem, Problem::Refused(_));
+            assert_eq!(said, refused, "{status} {headers}: {problem}");
+            assert!(!problem.to_string().contains("html"), "{problem}");
+        }
+    }
 
     fn github() -> GitHub {
         GitHub {

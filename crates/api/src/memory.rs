@@ -381,12 +381,13 @@ impl Server for Memory {
 
     async fn github(&self) -> Result<GitHubStatus> {
         let state = self.shared.lock();
-        let account = state.github.as_ref().map(|github| GitHubAccount {
-            login: github.login.clone(),
-            limited: github.token.starts_with("github_pat_"),
-            expires_at: None,
-        });
+        let github = state.github.as_ref();
+        let account = github.map(|github| GitHubAccount::of(github, None));
         Ok(GitHubStatus { account })
+    }
+
+    async fn github_token(&self) -> Result<Option<GitHub>> {
+        Ok(self.shared.lock().github.clone())
     }
 
     /// Any token is `octocat`'s, except one that ends in `refused`.

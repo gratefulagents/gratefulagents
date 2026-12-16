@@ -1,10 +1,11 @@
-//! Where the server's install token is kept: the system's keychain, never a
-//! file or a log.
+//! Where the server's install token is kept, and a GitHub token while there is
+//! no server to keep it: the system's keychain, never a file or a log.
 
 use anyhow::{Context, Result};
 
 pub trait Keychain: Send + Sync + 'static {
-    /// The install token kept for `server`, if there is one.
+    /// The install token kept for `server`, or the access kept for
+    /// [`GITHUB`], if there is one.
     fn get(&self, server: &str) -> Result<Option<String>>;
     fn set(&self, server: &str, token: &str) -> Result<()>;
     /// Forget it; forgetting one that is not there succeeds.
@@ -13,12 +14,17 @@ pub trait Keychain: Send + Sync + 'static {
 
 /// The keychain item's name. Its account is the server's address.
 const ITEM: &str = "Grateful server install token";
+/// Its name for GitHub, whose account is [`GITHUB`].
+const GITHUB_ITEM: &str = "Grateful GitHub token";
+/// What stands for GitHub in place of a server's address.
+pub const GITHUB: &str = "github.com";
 
 /// Keychain Services on macOS, and the system's own store elsewhere.
 pub struct System;
 
 fn entry(server: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(ITEM, server).context("could not use the keychain")
+    let item = if server == GITHUB { GITHUB_ITEM } else { ITEM };
+    keyring::Entry::new(item, server).context("could not use the keychain")
 }
 
 impl Keychain for System {
@@ -26,7 +32,7 @@ impl Keychain for System {
         match entry(server)?.get_password() {
             Ok(token) => Ok(Some(token)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error).context("could not read the install token from the keychain"),
+            Err(error) => Err(error).context("could not read the token from the keychain"),
         }
     }
 
@@ -34,15 +40,13 @@ impl Keychain for System {
         let entry = entry(server)?;
         entry
             .set_password(token)
-            .context("could not keep the install token in the keychain")
+            .context("could not keep the token in the keychain")
     }
 
     fn delete(&self, server: &str) -> Result<()> {
         match entry(server)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => {
-                Err(error).context("could not remove the install token from the keychain")
-            }
+            Err(error) => Err(error).context("could not remove the token from the keychain"),
         }
     }
 }

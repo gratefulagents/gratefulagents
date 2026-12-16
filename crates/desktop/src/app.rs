@@ -25,9 +25,11 @@ use service::Status;
 
 use crate::cloud::{self, Reach};
 use crate::finder::{Chosen, Finder, Goal};
+use crate::folders::Folders;
+use crate::github::Repos;
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::plugins::PluginsPage;
-use crate::repository::Repository;
+use crate::repository::{self, Repository};
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::theme;
@@ -99,7 +101,12 @@ pub struct App {
     pub(crate) models: Models,
     _answers: Option<Subscription>,
     /// The folder for the next new run here.
-    folder: Option<PathBuf>,
+    pub(crate) folder: Option<PathBuf>,
+    pub(crate) folders: Folders,
+    /// The repositories the user's GitHub token lists.
+    pub(crate) repos: Entity<Repos>,
+    /// The app's own folder.
+    pub(crate) home: PathBuf,
     /// Where the next new run works, while a server is set up.
     place: Place,
     repository: Entity<Repository>,
@@ -114,7 +121,7 @@ pub struct App {
     looking: bool,
     composer: Entity<TextareaState>,
     pub(crate) sign_in: SignIn,
-    error: Option<SharedString>,
+    pub(crate) error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
     warned: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -196,7 +203,23 @@ impl App {
         };
         let sign_in = if signed_in { SignIn::In } else { SignIn::Out };
         let home = service::default_home().unwrap_or_default();
-        let repository = cx.new(|cx| Repository::new(home, window, cx));
+        let repos = cx.new(|_| Repos::new(runs.cloud().clone()));
+        let repository = cx.new(|cx| {
+            let cloud = runs.cloud().clone();
+            Repository::new(home.clone(), cloud, repos.clone(), window, cx)
+        });
+        let subscriptions = vec![
+            subscription,
+            cx.observe(&repos, |_, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &repository,
+                window,
+                |this, _, event, window, cx| match event {
+                    repository::Event::Chosen => this.focus_again(window, cx),
+                    repository::Event::Token => this.ask_for_token(window, cx),
+                },
+            ),
+        ];
         let mut this = Self {
             runs,
             list: Vec::new(),
@@ -212,6 +235,9 @@ impl App {
             models: Models::default(),
             _answers: None,
             folder: None,
+            folders: Folders::new(window, cx),
+            repos,
+            home,
             place: Place::Here,
             repository,
             new_in_cloud: None,
@@ -222,7 +248,7 @@ impl App {
             sign_in,
             error: None,
             warned: None,
-            _subscriptions: vec![subscription],
+            _subscriptions: subscriptions,
             _runs: listing,
             _cloud: watching,
             _note: Task::ready(()),
@@ -309,6 +335,9 @@ impl App {
             if shown == Some(Place::Cloud) {
                 self.shown = None;
             }
+        }
+        if state.server != self.cloud.server || state.github != self.cloud.github {
+            self.repos.update(cx, |repos, cx| repos.forget(cx));
         }
         self.cloud = state;
         cx.notify();
@@ -433,7 +462,7 @@ impl App {
                 })
             }
             None if self.place == Place::Cloud => {
-                let (repo, branch) = self.repository.read(cx).value(cx);
+                let (repo, branch) = self.repository.read(cx).value();
                 let new = runs.new_in_cloud(&repo, &branch, text.trim());
                 let Some(new) = self.done(new, cx) else {
                     return;
@@ -454,6 +483,8 @@ impl App {
                 self.new_in_cloud = Some(new.clone());
                 tokio::spawn(async move { Ok(Some(runs.create_in_cloud(&new).await?)) })
             }
+            // The folder it is for is not there yet.
+            None if self.folders.is_cloning() => return,
             None => {
                 let Some(folder) = self.folder.clone() else {
                     self.choose_folder(window, cx);
@@ -533,13 +564,13 @@ impl App {
         cx.notify();
     }
 
-    fn switch_place(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+    fn switch_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.place = place;
         if self.place == Place::Cloud {
             let folder = self.folder.clone();
-            self.repository.update(cx, |repository, cx| {
-                repository.offer_from(folder, window, cx)
-            });
+            self.repository
+                .update(cx, |repository, cx| repository.offer_from(folder, cx));
+            self.repos.update(cx, |repos, cx| repos.refresh(cx));
         }
         self.error = None;
         cx.notify();
@@ -561,6 +592,14 @@ impl App {
     pub(crate) fn show_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let cloud = self.runs.cloud().clone();
         let page = cx.new(|cx| CloudSettings::new(cloud, window, cx));
+        self.show_page("Cloud", page.into(), cx);
+    }
+
+    /// Show where a GitHub token is given, ready for it.
+    pub(crate) fn ask_for_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cloud = self.runs.cloud().clone();
+        let page = cx.new(|cx| CloudSettings::new(cloud, window, cx));
+        page.update(cx, |page, cx| page.open_github(window, cx));
         self.show_page("Cloud", page.into(), cx);
     }
 
@@ -607,7 +646,7 @@ impl App {
         cx.notify();
     }
 
-    fn focus_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.page {
             Some(_) => self.focus.focus(window, cx),
             None => self
@@ -626,7 +665,7 @@ impl App {
         }
     }
 
-    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -916,96 +955,39 @@ impl App {
             Place::Here => (settings::here_icon(), "This Mac"),
             Place::Cloud => (settings::cloud_icon(), "Cloud"),
         };
-        let quiet = |button: Button, cx: &gpui_kit::App| {
-            button
-                .ghost()
-                .small()
-                .text_color(cx.theme().muted_foreground)
-                .dropdown_caret(true)
-        };
-        let places = quiet(
-            Button::new("place")
-                .icon(icon)
-                .label(label)
-                .tooltip("Where the run works"),
-            cx,
-        )
-        .dropdown_menu({
-            let app = app.clone();
-            move |menu, _, _| {
-                let to = |place: Place| {
-                    let app = app.clone();
-                    move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
-                        app.update(cx, |this, cx| match place {
-                            Place::Cloud if !connected => this.show_cloud(window, cx),
-                            _ => this.switch_place(place, window, cx),
-                        })
-                        .ok();
-                    }
-                };
-                let cloud = match connected {
-                    true => "Cloud",
-                    false => "Set up the cloud…",
-                };
-                menu.item(
-                    PopupMenuItem::new("This Mac")
-                        .checked(place == Place::Here)
-                        .on_click(to(Place::Here)),
-                )
-                .item(
-                    PopupMenuItem::new(cloud)
-                        .checked(place == Place::Cloud)
-                        .on_click(to(Place::Cloud)),
-                )
-            }
-        });
-        let folder = (place == Place::Here).then(|| {
-            let label: SharedString = match &self.folder {
-                Some(folder) => folder_name(folder).into(),
-                None => "Choose a folder".into(),
-            };
-            let full = self.folder.as_deref().map(short);
-            let mut folders: Vec<PathBuf> = Vec::new();
-            for folder in self.list.iter().filter_map(|run| run.folder.as_ref()) {
-                if folders.len() < 8 && !folders.contains(folder) {
-                    folders.push(folder.clone());
-                }
-            }
-            let chosen = self.folder.clone();
-            quiet(
-                Button::new("folder")
-                    .icon(IconName::Folder)
-                    .label(label)
-                    .tooltip(full.unwrap_or_else(|| "The folder it works in".into())),
-                cx,
-            )
-            .dropdown_menu(move |menu, _, _| {
-                let other = app.clone();
-                let menu = folders.iter().fold(menu, |menu, folder| {
-                    let (app, to) = (app.clone(), folder.clone());
+        let places = repository::quiet("place", icon, cx)
+            .label(label)
+            .tooltip("Where the run works")
+            .dropdown_menu({
+                let app = app.clone();
+                move |menu, _, _| {
+                    let to = |place: Place| {
+                        let app = app.clone();
+                        move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                            app.update(cx, |this, cx| match place {
+                                Place::Cloud if !connected => this.show_cloud(window, cx),
+                                _ => this.switch_place(place, cx),
+                            })
+                            .ok();
+                        }
+                    };
+                    let cloud = match connected {
+                        true => "Cloud",
+                        false => "Set up the cloud…",
+                    };
                     menu.item(
-                        PopupMenuItem::new(end_of(&short(folder), 56))
-                            .checked(chosen.as_ref() == Some(folder))
-                            .on_click(move |_, _, cx| {
-                                let to = to.clone();
-                                app.update(cx, |this, cx| {
-                                    this.folder = Some(to);
-                                    cx.notify();
-                                })
-                                .ok();
-                            }),
+                        PopupMenuItem::new("This Mac")
+                            .checked(place == Place::Here)
+                            .on_click(to(Place::Here)),
                     )
-                });
-                menu.when(!folders.is_empty(), |menu| menu.separator())
                     .item(
-                        PopupMenuItem::new("Choose a folder…").on_click(move |_, window, cx| {
-                            other
-                                .update(cx, |this, cx| this.choose_folder(window, cx))
-                                .ok();
-                        }),
+                        PopupMenuItem::new(cloud)
+                            .checked(place == Place::Cloud)
+                            .on_click(to(Place::Cloud)),
                     )
-            })
-        });
+                }
+            });
+        let folder = (place == Place::Here).then(|| self.render_folder(cx));
         h_flex()
             .w_full()
             .min_w_0()
@@ -1028,6 +1010,7 @@ impl App {
             None => home && self.place == Place::Cloud,
         };
         let empty = self.composer.read(cx).value().trim().is_empty();
+        let cloning = home && !in_cloud && self.folders.is_cloning();
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
@@ -1088,7 +1071,7 @@ impl App {
                                     .icon(IconName::ArrowUp)
                                     .accessibility_label("Send")
                                     .tooltip("Send (Return)")
-                                    .disabled(empty || self.looking)
+                                    .disabled(empty || self.looking || cloning)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send(window, cx);
                                     })),
@@ -1366,7 +1349,7 @@ pub(crate) fn short(path: &Path) -> String {
 }
 
 /// The end of a path, which tells folders apart, in about `most` letters.
-fn end_of(path: &str, most: usize) -> String {
+pub(crate) fn end_of(path: &str, most: usize) -> String {
     if path.chars().count() <= most {
         return path.to_owned();
     }

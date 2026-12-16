@@ -47,8 +47,8 @@
 //! - The ChatGPT refresh token goes in with `PUT /v1/login` and never comes
 //!   out. The server is the only place that refreshes.
 //! - The GitHub token goes in with `PUT /v1/github` and comes out only to a
-//!   runner in charge of its run, with [`Loaded`]: the agent's commands use
-//!   it.
+//!   runner in charge of its run, with [`Loaded`], whose agent's commands use
+//!   it, and to the user's app, which lists and clones repositories with it.
 
 mod client;
 #[cfg(feature = "test-server")]
@@ -332,6 +332,23 @@ pub struct GitHubAccount {
     pub limited: bool,
     /// When it expires, in seconds since 1970, if it does.
     pub expires_at: Option<i64>,
+}
+
+impl GitHubAccount {
+    pub fn of(github: &GitHub, expires_at: Option<i64>) -> Self {
+        Self {
+            login: github.login.clone(),
+            limited: github.limited(),
+            expires_at,
+        }
+    }
+}
+
+/// The user's access to GitHub itself, if they gave the server any. Ask
+/// again for each use rather than keeping it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LentGitHub {
+    pub github: Option<GitHub>,
 }
 
 /// A GitHub token for the user's runs, replacing any other.

@@ -3,6 +3,10 @@
 //! up it keeps the ChatGPT sign-in ([`crate::share`]), and runs here ask it
 //! for access tokens. Nothing here waits for it: a server that is away, slow
 //! or wrong only shows as such.
+//!
+//! It keeps the user's GitHub token too, and lends it to this app to list and
+//! clone repositories with. Without a server the keychain keeps it, until one
+//! is set up that has none.
 
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -10,15 +14,16 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, anyhow};
-use api::{Client, Code, GitHubStatus, LoginStatus, PushGitHub};
+use api::{Client, Code, GitHubAccount, GitHubStatus, LoginStatus, PushGitHub};
 use rig_core::providers::auth::AuthContext;
 use runner_core::chatgpt::Login;
+use runner_core::github::{self, GitHub};
 use serde::{Deserialize, Serialize};
 use service::{Service, TokenSource};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
-use crate::keychain::Keychain;
+use crate::keychain::{self, Keychain};
 use crate::share::{self, Sharing};
 
 /// How often the server is asked how it is while it answers.
@@ -46,6 +51,8 @@ struct Inner {
     poke: Arc<Notify>,
     /// One change to the sign-in at a time.
     sharing: tokio::sync::Mutex<()>,
+    /// GitHub's API.
+    github: String,
 }
 
 /// What the app shows of the server.
@@ -57,7 +64,8 @@ pub struct State {
     pub reach: Reach,
     /// The ChatGPT sign-in it holds, as it last said.
     pub login: Option<LoginStatus>,
-    /// The GitHub access it last said it holds for runs there.
+    /// The GitHub access it last said it holds, or while none is set up, the
+    /// one kept here.
     pub github: Option<GitHubStatus>,
     pub sharing: Sharing,
     /// Whether runs have a ChatGPT sign-in to use, here or there.
@@ -88,15 +96,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 impl Cloud {
     /// The server set up in `home`, if any, checked from now on.
     pub fn open(home: &Path, service: Service, keychain: Arc<dyn Keychain>) -> Self {
+        Self::open_with(home, service, keychain, github::API)
+    }
+
+    /// As [`Cloud::open`], with GitHub's API at `github`.
+    fn open_with(home: &Path, service: Service, keychain: Arc<dyn Keychain>, github: &str) -> Self {
         let cloud = Self(Arc::new(Inner {
             home: home.to_owned(),
             service,
             keychain,
-            state: watch::Sender::new(State::default()),
+            state: watch::Sender::new(alone(home)),
             runs: watch::Sender::new(Vec::new()),
             work: Mutex::default(),
             poke: Arc::default(),
             sharing: tokio::sync::Mutex::new(()),
+            github: github.into(),
         }));
         let Some(Settings { server }) = std::fs::read(settings(home))
             .ok()
@@ -171,6 +185,7 @@ impl Cloud {
         .map_err(anyhow::Error::from)
         .and_then(|bytes| Ok(std::fs::write(settings(&self.0.home), bytes)?));
         saved.map_err(|error| format!("Could not keep the server’s address: {error:#}"))?;
+        self.hand_github_over(&client).await;
         self.start(server, client);
         Ok(())
     }
@@ -197,7 +212,7 @@ impl Cloud {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error)?,
             _ => {}
         }
-        self.0.state.send_replace(State::default());
+        self.0.state.send_replace(alone(&self.0.home));
         self.0.runs.send_replace(Vec::new());
         Ok(())
     }
@@ -239,25 +254,92 @@ impl Cloud {
         Ok(())
     }
 
-    /// Give the server a GitHub token for the runs there, in place of any
-    /// other. It is not kept here.
+    /// Take a GitHub token in place of any other. The server keeps it, and
+    /// this Mac only while there is none.
     pub async fn give_github(&self, token: String) -> Result<()> {
-        let client = self.client().context("No server is set up.")?;
-        let github = client.push_github(&PushGitHub { token }).await?;
+        let push = PushGitHub { token };
+        let github = match self.client() {
+            Some(client) => client.push_github(&push).await?,
+            None => {
+                let api = github::Api::new(&self.0.github)?;
+                let (github, expires_at) = api.whose(push.checked()?).await?;
+                let account = GitHubAccount::of(&github, expires_at);
+                let kept = serde_json::to_string(&github)?;
+                let keychain = self.0.keychain.clone();
+                tokio::task::spawn_blocking(move || keychain.set(keychain::GITHUB, &kept))
+                    .await??;
+                std::fs::write(github_file(&self.0.home), serde_json::to_vec(&account)?)?;
+                GitHubStatus {
+                    account: Some(account),
+                }
+            }
+        };
         self.0
             .state
             .send_modify(|state| state.github = Some(github));
         Ok(())
     }
 
-    /// Have the server forget its GitHub token.
+    /// Forget the GitHub token, on the server and here.
     pub async fn forget_github(&self) -> Result<()> {
-        let client = self.client().context("No server is set up.")?;
-        client.delete_github().await?;
+        if let Some(client) = self.client() {
+            client.delete_github().await?;
+        }
+        self.drop_github().await?;
         self.0
             .state
             .send_modify(|state| state.github = Some(GitHubStatus::default()));
         Ok(())
+    }
+
+    /// The user's access to GitHub, for one use here, if they gave any: the
+    /// server's, or the one kept here.
+    pub async fn borrow_github(&self) -> Result<Option<GitHub>> {
+        let lent = match self.client() {
+            Some(client) => client.with_patience(ASK).github_token().await,
+            None => Ok(None),
+        };
+        match lent {
+            Ok(Some(github)) => Ok(Some(github)),
+            Ok(None) => self.kept_github().await,
+            Err(error) => match self.kept_github().await {
+                Ok(Some(github)) => Ok(Some(github)),
+                _ => Err(error.into()),
+            },
+        }
+    }
+
+    /// The access kept here. The keychain is asked only if there is one,
+    /// because it may ask the user.
+    async fn kept_github(&self) -> Result<Option<GitHub>> {
+        if !github_file(&self.0.home).exists() {
+            return Ok(None);
+        }
+        let keychain = self.0.keychain.clone();
+        let kept = tokio::task::spawn_blocking(move || keychain.get(keychain::GITHUB)).await??;
+        Ok(kept.and_then(|kept| serde_json::from_str(&kept).ok()))
+    }
+
+    async fn drop_github(&self) -> Result<()> {
+        let file = github_file(&self.0.home);
+        if !file.exists() {
+            return Ok(());
+        }
+        let keychain = self.0.keychain.clone();
+        tokio::task::spawn_blocking(move || keychain.delete(keychain::GITHUB)).await??;
+        Ok(std::fs::remove_file(file)?)
+    }
+
+    /// Have a server just set up keep the token kept here, if it has none.
+    /// If that fails it stays here, and works here.
+    async fn hand_github_over(&self, client: &Client) {
+        let Ok(Some(GitHub { token, .. })) = self.kept_github().await else {
+            return;
+        };
+        let has_none = client.github().await.is_ok_and(|it| it.account.is_none());
+        if has_none && client.push_github(&PushGitHub { token }).await.is_ok() {
+            let _ = self.drop_github().await;
+        }
     }
 
     fn start(&self, server: String, client: Client) {
@@ -291,6 +373,22 @@ impl Cloud {
 
 fn settings(home: &Path) -> PathBuf {
     home.join("cloud.json")
+}
+
+/// Whose GitHub token the keychain holds. Never the token.
+fn github_file(home: &Path) -> PathBuf {
+    home.join("github.json")
+}
+
+/// What there is without a server.
+fn alone(home: &Path) -> State {
+    let account = std::fs::read(github_file(home))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    State {
+        github: Some(GitHubStatus { account }),
+        ..State::default()
+    }
 }
 
 /// Why the server would not take us on, for the user.
@@ -739,6 +837,49 @@ mod tests {
 
         cloud.forget_github().await.unwrap();
         assert_eq!(account(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_server_the_keychain_keeps_the_github_token_until_there_is_one() {
+        let fixture = Fixture::new([]).await;
+        let github = "HTTP/1.1 200 OK\r\ncontent-length: 31\r\nconnection: close\r\n\r\n\
+                      {\"login\": \"octocat\", \"id\": 583}";
+        let cloud = Cloud::open_with(
+            fixture.home.path(),
+            fixture.service.clone(),
+            fixture.keychain.clone(),
+            &odd_server(Some(github)).await,
+        );
+        assert_eq!(cloud.borrow_github().await.unwrap(), None);
+        assert!(cloud.give_github("not a token".into()).await.is_err());
+        let token = "github_pat_0123456789";
+        cloud.give_github(token.into()).await.unwrap();
+        let kept = std::fs::read_to_string(fixture.home.path().join("github.json")).unwrap();
+        assert!(kept.contains("octocat") && !kept.contains(token), "{kept}");
+
+        // It is there again after a restart.
+        let cloud = &Cloud::open(
+            fixture.home.path(),
+            fixture.service.clone(),
+            fixture.keychain.clone(),
+        );
+        let account = |cloud: &Cloud| cloud.state().borrow().github.clone().unwrap().account;
+        assert_eq!(account(cloud).unwrap().login, "octocat");
+        assert_eq!(cloud.borrow_github().await.unwrap().unwrap().token, token);
+
+        // A server takes it over, and lends it.
+        let (url, install) = (fixture.server.url(), fixture.server.install_token());
+        cloud.connect(url, install).await.unwrap();
+        assert_eq!(fixture.keychain.get(keychain::GITHUB).unwrap(), None);
+        assert_eq!(cloud.borrow_github().await.unwrap().unwrap().token, token);
+        until(&mut cloud.state(), |state| {
+            state.github.as_ref().is_some_and(|it| it.account.is_some())
+        })
+        .await;
+        cloud.forget_github().await.unwrap();
+        assert_eq!(cloud.borrow_github().await.unwrap(), None);
+        cloud.disconnect().await.unwrap();
+        assert_eq!(account(cloud), None);
     }
 
     #[tokio::test(flavor = "multi_thread")]
