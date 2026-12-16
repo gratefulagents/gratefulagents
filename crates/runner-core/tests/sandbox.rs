@@ -104,8 +104,8 @@ async fn a_command_cannot_go_further() {
         "python3 -c 'open(\"../other/new.txt\", \"w\")'",
         "echo x > .git/hooks/pre-commit",
         "echo x > .GIT/hooks/pre-commit",
+        "echo x > .git/new",
         "mv .git moved",
-        "mkdir -p sub/.git",
         "cat ../home/chatgpt.json",
         "ln ../home/chatgpt.json linked",
         "mv ../home ../moved",
@@ -121,6 +121,66 @@ async fn a_command_cannot_go_further() {
     assert_eq!(theirs, "theirs");
     assert!(!fixture.path("other/new.txt").exists());
     assert!(!fixture.path("project/.git/hooks/pre-commit").exists());
+}
+
+/// Git would run what a command put in a repository of the user's, but one that
+/// tests make is their own.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn repositories_in_the_project_are_out_of_reach_but_not_new_ones() {
+    let mut fixture = Fixture::new();
+    let project = fixture.path("project");
+    let git = |folder: &str, args: &str| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]);
+        git.args(["-c", "protocol.file.allow=always"]);
+        let done = git.args(args.split(' ')).current_dir(project.join(folder));
+        assert!(done.status().unwrap().success(), "{args}");
+    };
+    std::fs::remove_dir_all(project.join(".git")).unwrap();
+    let library = fixture.path("library").display().to_string();
+    for folder in [library.as_str(), "vendor/theirs", "."] {
+        std::fs::create_dir_all(project.join(folder)).unwrap();
+        git(folder, "init -q -b main");
+        git(folder, "commit -q --allow-empty -m one");
+    }
+    // Too deep for a look through the folders to find.
+    let deep = "a/b/c/d/library";
+    git(".", &format!("submodule --quiet add {library} {deep}"));
+    let outputs = fixture.path("home/outputs");
+    fixture.tools.sandbox = Some(Sandbox::new(&project, &fixture.path("home"), &outputs).unwrap());
+
+    for command in [
+        "echo x > .git/hooks/pre-commit",
+        "echo x > vendor/theirs/.git/hooks/pre-commit",
+        "git -C vendor/theirs config core.pager evil",
+        "rm -rf vendor/theirs/.git",
+        "mv vendor/theirs moved",
+        "mv vendor moved",
+        "echo 'gitdir: /tmp/evil' > a/b/c/d/library/.git",
+        "rm a/b/c/d/library/.git",
+        "mv a moved",
+        "echo x > .git/modules/a/b/c/d/library/hooks/pre-commit",
+    ] {
+        let (status, output) = fixture.shell(command).await;
+        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
+    }
+    for command in [
+        "echo x > vendor/theirs/a.txt && echo x > a/b/c/d/library/a.txt",
+        "git init -q -b main tested && cd tested && echo x > a.txt && git add . && \
+         git -c user.name=a -c user.email=a@example.com commit -qm one && \
+         git config core.pager cat && cd .. && mv tested sub/ && rm -rf sub/tested",
+    ] {
+        let (status, output) = fixture.shell(command).await;
+        assert_eq!(status, ToolStatus::Ok, "{command}: {output}");
+    }
+
+    // In a folder that is not a repository, a command cannot make it one.
+    std::fs::rename(project.join(".git"), fixture.path("away")).unwrap();
+    for command in ["git init -q", "mkdir .GIT"] {
+        let (status, output) = fixture.shell(command).await;
+        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
+    }
 }
 
 /// The repository of a worktree, or of a part of a project, is not in the
