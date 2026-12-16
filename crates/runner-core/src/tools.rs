@@ -1,5 +1,6 @@
-//! What the agent can do: run a command, read a file, edit files, use the
-//! tools of MCP servers, and see and change Grateful's own setup.
+//! What the agent can do: run a command, read a file, look at an image, edit
+//! files, use the tools of MCP servers, and see and change Grateful's own
+//! setup.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -20,6 +21,7 @@ use crate::event::{Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
 use crate::patch;
+use crate::picture::{self, Picture};
 use crate::sandbox::{self, Sandbox};
 use crate::setup;
 
@@ -182,41 +184,49 @@ impl Tools {
             .collect())
     }
 
-    /// Run `call` as far as `reach`. Whatever goes wrong is told to the
-    /// model, never the caller.
+    /// Run `call` as far as `reach`, and return what the model is told and
+    /// shown. Whatever goes wrong is told to the model, never the caller.
     pub async fn run(
         &self,
         call: &Call,
         reach: Reach,
         cancel: &CancellationToken,
-    ) -> (ToolStatus, String) {
+    ) -> (ToolStatus, String, Vec<Picture>) {
         if cancel.is_cancelled() {
             return (
                 ToolStatus::Interrupted,
                 "The user stopped the run before this started.".into(),
+                Vec::new(),
             );
         }
         if let (Some(setup), setup::SHOW | setup::CHANGE) = (&self.setup, call.name.as_str()) {
             // Never the reviewer: it does not answer for changes.
             let allowed = reach == Reach::Full;
-            return setup::run(setup.as_ref(), &self.mcp, call, allowed, cancel).await;
+            let (status, output) =
+                setup::run(setup.as_ref(), &self.mcp, call, allowed, cancel).await;
+            return (status, output, Vec::new());
         }
         let sandbox = self
             .sandbox
             .as_ref()
             .filter(|_| !matches!(reach, Reach::Full | Reach::Reviewed));
+        let mut pictures = Vec::new();
         let result = match call.name.as_str() {
             "shell" => self.shell(call, sandbox, reach, cancel).await,
             "read_file" => self.read_file(call).await,
+            VIEW_IMAGE => self.view_image(call, &mut pictures).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
             other => match self.mcp.call(call, &self.outputs, cancel).await {
-                Some(result) => Ok(result),
+                Some((status, output, shown)) => {
+                    pictures = shown;
+                    Ok((status, output))
+                }
                 None => Err(anyhow::anyhow!("there is no tool named {other:?}")),
             },
         };
         let (status, output) =
             result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")));
-        (status, self.hide(output))
+        (status, self.hide(output), pictures)
     }
 
     /// `output` without the GitHub token, which a command can print.
@@ -282,6 +292,18 @@ impl Tools {
                 }),
             ),
             tool(
+                VIEW_IMAGE,
+                "Look at an image file, such as a screenshot you took to check your work, or a \
+                 picture in the project. PNG, JPEG, WebP, GIF, BMP or TIFF.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute, or relative to the workspace."},
+                    },
+                    "required": ["path"],
+                }),
+            ),
+            tool(
                 "apply_patch",
                 patch::DESCRIPTION,
                 json!({
@@ -321,6 +343,9 @@ fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
     serde_json::from_value(call.arguments.clone())
         .with_context(|| format!("invalid arguments for {}", call.name))
 }
+
+/// What Codex calls it, so OpenAI's models know it.
+pub(crate) const VIEW_IMAGE: &str = "view_image";
 
 const ESCALATED: &str = "require_escalated";
 /// For a command that cannot run where the reviewer may let it: see
@@ -507,13 +532,14 @@ struct ReadFile {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct ViewImage {
+    path: String,
+}
+
 impl Tools {
-    async fn read_file(&self, call: &Call) -> Result<(ToolStatus, String)> {
-        let ReadFile {
-            path,
-            offset,
-            limit,
-        } = arguments(call)?;
+    /// Where the file the model calls `path` is, if it may read it.
+    fn readable(&self, path: &str) -> Result<PathBuf> {
         let path = self.workspace.join(path);
         if let Some(sandbox) = &self.sandbox {
             ensure!(
@@ -522,11 +548,48 @@ impl Tools {
                 path.display()
             );
         }
+        Ok(path)
+    }
+
+    async fn view_image(
+        &self,
+        call: &Call,
+        pictures: &mut Vec<Picture>,
+    ) -> Result<(ToolStatus, String)> {
+        let ViewImage { path } = arguments(call)?;
+        let path = self.readable(&path)?;
+        let (picture, (width, height)) = async { Picture::make(picture::read(&path).await?).await }
+            .await
+            .with_context(|| format!("could not look at {}", path.display()))?;
+        let mut output = format!("{} is {width} x {height} pixels", path.display());
+        let image = &picture.image;
+        if (image.width, image.height) != (width, height) {
+            output.push_str(&format!(
+                ", shown to you at {} x {}. To see a part of it closely, cut that out into a \
+                 file of its own and look at that",
+                image.width, image.height
+            ));
+        }
+        output.push('.');
+        pictures.push(picture);
+        Ok((ToolStatus::Ok, output))
+    }
+
+    async fn read_file(&self, call: &Call) -> Result<(ToolStatus, String)> {
+        let ReadFile {
+            path,
+            offset,
+            limit,
+        } = arguments(call)?;
+        let path = self.readable(&path)?;
         let bytes = tokio::fs::read(&path)
             .await
             .with_context(|| format!("could not read {}", path.display()))?;
         let Ok(text) = String::from_utf8(bytes) else {
-            bail!("{} is not a text file", path.display());
+            bail!(
+                "{} is not a text file; if it is an image, use {VIEW_IMAGE}",
+                path.display()
+            );
         };
         let total = text.lines().count();
         let start = offset.unwrap_or(1).max(1);
@@ -627,7 +690,55 @@ mod tests {
                 site: crate::github::SITE.into(),
             }),
         };
-        tools.run(&call, Reach::Sandbox, cancel).await
+        let (status, output, _) = tools.run(&call, Reach::Sandbox, cancel).await;
+        (status, output)
+    }
+
+    #[tokio::test]
+    async fn an_image_is_looked_at_for_what_its_bytes_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8]| std::fs::write(dir.path().join(name), bytes).unwrap();
+        file("wide.txt", &picture::sample(4000, 100));
+        file("notes.png", b"not an image");
+        std::fs::create_dir(dir.path().join("folder.png")).unwrap();
+        // Reading this would wait for someone to write to it.
+        let pipe = dir.path().join("pipe.png");
+        let made = std::process::Command::new("mkfifo").arg(pipe).status();
+        assert!(made.unwrap().success());
+        let tools = Tools {
+            workspace: dir.path().into(),
+            outputs: dir.path().join("outputs"),
+            sandbox: None,
+            mcp: Default::default(),
+            setup: None,
+            github: None,
+        };
+        let look = async |path: &str| {
+            let call = Call {
+                id: "c".into(),
+                name: VIEW_IMAGE.into(),
+                arguments: json!({"path": path}),
+            };
+            let cancel = CancellationToken::new();
+            tools.run(&call, Reach::Sandbox, &cancel).await
+        };
+        let (status, output, pictures) = look("wide.txt").await;
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(
+            output.contains("4000 x 100 pixels, shown to you at 2048 x 51"),
+            "{output}"
+        );
+        assert_eq!(pictures[0].image.width, 2048);
+        for (path, why) in [
+            ("notes.png", "not a PNG"),
+            ("folder.png", "not a file"),
+            ("pipe.png", "not a file"),
+            ("none.png", "could not look at"),
+        ] {
+            let (status, output, pictures) = look(path).await;
+            assert_eq!(status, ToolStatus::Error);
+            assert!(output.contains(why) && pictures.is_empty(), "{output}");
+        }
     }
 
     #[tokio::test]

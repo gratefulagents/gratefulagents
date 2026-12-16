@@ -27,6 +27,11 @@ pub const WATCH_RUN: &str = "/v1/runs/{run}/watch";
 /// POST [`crate::Message`]: leave it for the agent, setting the run going
 /// again if it is idle.
 pub const MESSAGES: &str = "/v1/runs/{run}/messages";
+/// GET: the image `{image}` of the run's as a
+/// [`runner_core::picture::Picture`], or null if there is no such run or
+/// image. An app that is to send images asks this first, since a server from
+/// before there were any would drop them without a word.
+pub const IMAGE: &str = "/v1/runs/{run}/images/{image}";
 /// POST [`crate::AnswerTo`]: answer the question the run stopped at. Does
 /// nothing if it is no longer waiting for that.
 pub const ANSWER: &str = "/v1/runs/{run}/answer";
@@ -39,6 +44,8 @@ pub const CANCEL: &str = "/v1/runs/{run}/cancel";
 pub const RUNNER: &str = "/v1/runner/runs/{run}";
 /// POST [`crate::Save`]: [`crate::Saved`].
 pub const SAVE: &str = "/v1/runner/runs/{run}/save";
+/// GET: as [`IMAGE`].
+pub const RUNNER_IMAGE: &str = "/v1/runner/runs/{run}/images/{image}";
 /// POST [`crate::LiveText`]: show it to watchers.
 pub const LIVE: &str = "/v1/runner/runs/{run}/live";
 /// GET: [`crate::Stop`], as soon as the user presses Stop, or after

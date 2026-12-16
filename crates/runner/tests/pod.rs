@@ -749,7 +749,7 @@ async fn a_pod_told_to_end_leaves_the_run_for_a_new_one() {
         Event::User { .. },
         Event::Assistant { .. },
         result,
-        Event::User { text },
+        Event::User { text, .. },
         Event::Assistant { .. },
         Event::Finished {
             outcome: Outcome::Done,

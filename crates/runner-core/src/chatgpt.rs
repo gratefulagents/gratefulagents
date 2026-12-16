@@ -279,6 +279,8 @@ pub struct ModelChoice {
     pub name: String,
     /// What it is for, in a few words.
     pub about: String,
+    /// Whether it can see images.
+    pub images: bool,
 }
 
 /// The version of Codex whose list of models this reads. ChatGPT leaves out
@@ -304,6 +306,9 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         priority: i64,
         #[serde(default)]
         context_window: Option<u32>,
+        /// Left out for a model that takes text and images, as Codex reads it.
+        #[serde(default)]
+        input_modalities: Option<Vec<String>>,
     }
     let url = format!(
         "{}/models?client_version={CODEX_VERSION}",
@@ -350,6 +355,9 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         id: model.slug,
         name: model.display_name,
         about: model.description.unwrap_or_default(),
+        images: model
+            .input_modalities
+            .is_none_or(|kinds| kinds.iter().any(|kind| kind == "image")),
     };
     Ok(listed.into_iter().map(choice).collect())
 }
@@ -382,6 +390,17 @@ const RETRIES: [Duration; 4] = [
 ];
 
 impl<T: Tokens> ChatGpt<T> {
+    /// Whether the model can see images, as ChatGPT lists it. Taken to, if
+    /// that cannot be found out: nearly all of them can.
+    pub async fn sees_images(&self) -> bool {
+        let Ok(access) = self.tokens.access_token().await else {
+            return true;
+        };
+        let models = models(&access, &self.http).await.unwrap_or_default();
+        let own = models.into_iter().find(|model| model.id == self.model);
+        own.is_none_or(|model| model.images)
+    }
+
     /// Ask for the next turn, passing on the text as it is written. A reply
     /// is saved only once whole, so a failed attempt can simply start over.
     pub async fn ask(

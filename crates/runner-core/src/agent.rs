@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus};
-use crate::tools::{Decider, Question, Reach, Tools};
+use crate::picture::{self, Picture, Pictures};
+use crate::tools::{Decider, Question, Reach, Tools, VIEW_IMAGE};
 use crate::{Store, Tokens, review, sandbox, skills};
 
 /// What a run that cannot reach the user's setup, as in a pod, is told.
@@ -33,6 +34,15 @@ enum Allowed {
     No(ToolStatus, String),
     /// The run waits for the user. True if they already answered or wrote.
     Waiting(bool),
+}
+
+/// The images of one turn.
+#[derive(Default)]
+struct Sight {
+    /// Those the model was last shown, so each is read only once.
+    pictures: Pictures,
+    /// Whether the model can be shown any, once that had to be known.
+    sees: Option<bool>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -95,9 +105,11 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                 call_id: call.id,
                 status: ToolStatus::Interrupted,
                 output: "The runner stopped before this finished. It may have run in part; check before repeating it.".into(),
+                images: Vec::new(),
             })
             .collect();
-        self.save(&mut events, cut_off).await?;
+        self.save(&mut events, cut_off, &[]).await?;
+        let mut sight = Sight::default();
 
         loop {
             events.extend(self.store.take_inputs().await?);
@@ -113,8 +125,8 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                         return Ok(());
                     }
                 }
-                Step::Ask => match self.ask(&events, cancel).await {
-                    Ok(new) => self.save(&mut events, new).await?,
+                Step::Ask => match self.ask(&events, &mut sight, cancel).await {
+                    Ok(new) => self.save(&mut events, new, &[]).await?,
                     Err(error) => {
                         let error = format!("{error:#}");
                         self.store.finish(Outcome::Failed { error }).await?;
@@ -145,14 +157,14 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                 true => None,
                 false => self.tools.asks(&call).await,
             };
-            let (status, output) = match question {
+            let (status, output, pictures) = match question {
                 None => self.tools.run(&call, Reach::Sandbox, cancel).await,
                 Some(question) => match self.allowed(events, &call, question, cancel).await? {
                     Allowed::Yes if reviewed(events, &call) => {
                         self.tools.run(&call, Reach::Reviewed, cancel).await
                     }
                     Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
-                    Allowed::No(status, why) => (status, why),
+                    Allowed::No(status, why) => (status, why, Vec::new()),
                     Allowed::Waiting(answered) => return Ok(answered),
                 },
             };
@@ -160,8 +172,12 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                 call_id: call.id,
                 status,
                 output,
+                images: pictures
+                    .iter()
+                    .map(|picture| picture.image.clone())
+                    .collect(),
             };
-            self.save(events, vec![result]).await?;
+            self.save(events, vec![result], &pictures).await?;
         }
         Ok(true)
     }
@@ -219,7 +235,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                     return Ok(Allowed::No(ToolStatus::Interrupted, stopped.into()));
                 }
                 Ok(Some(answered)) => {
-                    self.save(events, vec![answered]).await?;
+                    self.save(events, vec![answered], &[]).await?;
                     permission_now = permission(events);
                 }
                 // The user decides instead.
@@ -246,31 +262,80 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         })
     }
 
-    async fn save(&self, events: &mut Vec<Event>, new: Vec<Event>) -> Result<()> {
+    async fn save(
+        &self,
+        events: &mut Vec<Event>,
+        new: Vec<Event>,
+        pictures: &[Picture],
+    ) -> Result<()> {
         if !new.is_empty() {
-            self.store.append(&new).await?;
+            self.store.append(&new, pictures).await?;
             events.extend(new);
         }
         Ok(())
     }
 
+    /// Have at hand just the images of `events` the model is to be shown.
+    async fn look(&self, events: &[Event], sight: &mut Sight) -> Result<()> {
+        let mut shown = picture::shown(event::current(events));
+        if !shown.is_empty() && sight.sees.is_none() {
+            sight.sees = Some(self.model.sees_images().await);
+        }
+        if sight.sees == Some(false) {
+            shown.clear();
+        }
+        let mut pictures = Pictures::new();
+        for image in shown {
+            let picture = match sight.pictures.remove(&image.id) {
+                Some(picture) => Some(picture),
+                None if pictures.contains_key(&image.id) => None,
+                None => self.store.picture(image).await?,
+            };
+            pictures.extend(picture.map(|picture| (image.id.clone(), picture)));
+        }
+        sight.pictures = pictures;
+        Ok(())
+    }
+
     /// The model's next turn, as events to save.
-    async fn ask(&self, events: &[Event], cancel: &CancellationToken) -> Result<Vec<Event>> {
-        let mut history = event::messages(events);
-        let last = history.pop().expect("a step that asks follows a message");
+    async fn ask(
+        &self,
+        events: &[Event],
+        sight: &mut Sight,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Event>> {
+        self.look(events, sight).await?;
         // Servers still starting have until their time limit.
         tokio::select! {
             () = cancel.cancelled() => {}
             () = self.tools.mcp.ready() => {}
         }
-        let request = CompletionRequest::new(last)
-            .messages(history)
-            .preamble(self.instructions().await)
-            .tools(self.tools.definitions(events));
-        let reply = self
-            .model
-            .ask(request, cancel, |live| self.store.live(live))
-            .await?;
+        let instructions = self.instructions().await;
+        let request = |sight: &Sight| {
+            let mut history = event::messages(events, &sight.pictures);
+            let last = history.pop().expect("a step that asks follows a message");
+            let mut tools = self.tools.definitions(events);
+            tools.retain(|tool| sight.sees != Some(false) || tool.name.as_str() != VIEW_IMAGE);
+            CompletionRequest::new(last)
+                .messages(history)
+                .preamble(instructions.clone())
+                .tools(tools)
+        };
+        let live = |live| self.store.live(live);
+        let mut reply = self.model.ask(request(sight), cancel, live).await;
+        if let Err(error) = &reply
+            && !sight.pictures.is_empty()
+            && format!("{error:#}").to_lowercase().contains("image")
+        {
+            // An image it does not take would keep the run from ever going
+            // on, so it goes on without them.
+            *sight = Sight {
+                pictures: Pictures::new(),
+                sees: Some(false),
+            };
+            reply = self.model.ask(request(sight), cancel, live).await;
+        }
+        let reply = reply?;
         Ok(match reply {
             // Keep what the user already read of a reply they stopped.
             Reply::Stopped(text) if text.is_empty() => Vec::new(),
@@ -287,6 +352,7 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                     call_id,
                     status: ToolStatus::Error,
                     output: "The reply was cut off before this call was complete, so it did not run.".into(),
+                    images: Vec::new(),
                 }));
                 new
             }
@@ -405,7 +471,7 @@ mod tests {
     use serde_json::json;
 
     fn user() -> Event {
-        Event::User { text: "hi".into() }
+        Event::user("hi")
     }
 
     fn assistant(ids: &[&str]) -> Event {
@@ -431,6 +497,7 @@ mod tests {
             call_id: id.into(),
             status: ToolStatus::Ok,
             output: String::new(),
+            images: Vec::new(),
         }
     }
 

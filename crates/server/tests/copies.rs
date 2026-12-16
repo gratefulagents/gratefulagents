@@ -40,7 +40,7 @@ mod postgres {
     }
 
     fn user(text: &str) -> Event {
-        Event::User { text: text.into() }
+        Event::user(text)
     }
 
     fn reply(text: &str) -> Event {
@@ -134,6 +134,7 @@ mod postgres {
         assert_eq!(taken.inputs, [user("a\0b\nmore"), user("x\0y")]);
         let append = Change::Append {
             events: vec![reply("\0")],
+            images: Vec::new(),
         };
         save(&one, 2, append).await.unwrap();
         assert_eq!(one.load().await.unwrap().events[2], reply("\0"));
@@ -219,6 +220,7 @@ mod postgres {
             cut += cuts.into_iter().filter(|cut| *cut).count();
             let append = Change::Append {
                 events: vec![reply(&i.to_string())],
+                images: Vec::new(),
             };
             save(&one, i + 1, append).await.unwrap();
         }
@@ -678,6 +680,7 @@ mod postgres {
         .await;
         let append = Change::Append {
             events: vec![reply("late")],
+            images: Vec::new(),
         };
         assert_eq!(
             save(&one, 1, append).await.unwrap_err().code,
@@ -706,6 +709,7 @@ mod postgres {
         );
         let append = Change::Append {
             events: vec![reply("on")],
+            images: Vec::new(),
         };
         let saved = save(&b.runner(&first), 1, append).await.unwrap();
         assert_eq!(saved.last, 2);

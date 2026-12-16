@@ -49,9 +49,9 @@ impl Fixture {
 
     async fn run(&self, name: &str, arguments: Value, reach: Reach) -> (ToolStatus, String) {
         let call = call(name, arguments);
-        self.tools
-            .run(&call, reach, &CancellationToken::new())
-            .await
+        let cancel = CancellationToken::new();
+        let (status, output, _) = self.tools.run(&call, reach, &cancel).await;
+        (status, output)
     }
 
     #[cfg(target_os = "macos")]
@@ -277,11 +277,16 @@ async fn our_data_cannot_be_read_but_saved_output_can() {
     let fixture = Fixture::new();
     std::fs::write(fixture.path("home/outputs/a.log"), "log").unwrap();
     let read = |path: &str| json!({"path": fixture.path(path)});
-    let (status, output) = fixture
-        .run("read_file", read("home/chatgpt.json"), Reach::Sandbox)
-        .await;
-    assert_eq!(status, ToolStatus::Error);
-    assert!(!output.contains("SECRET"), "{output}");
+    // Nor through a link to it.
+    let link = fixture.path("project/link.png");
+    std::os::unix::fs::symlink(fixture.path("home/chatgpt.json"), link).unwrap();
+    for tool in ["read_file", "view_image"] {
+        for path in ["home/chatgpt.json", "project/link.png"] {
+            let (status, output) = fixture.run(tool, read(path), Reach::Sandbox).await;
+            assert_eq!(status, ToolStatus::Error);
+            assert!(output.contains("may not read"), "{output}");
+        }
+    }
     let (status, _) = fixture
         .run("read_file", read("home/outputs/a.log"), Reach::Sandbox)
         .await;

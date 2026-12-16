@@ -20,6 +20,8 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::{SignInMethod, SignInPrompt};
+use runner_core::event::said;
+use runner_core::picture::{MAX_IMAGES, Message};
 use runner_core::sandbox;
 use service::Status;
 
@@ -27,6 +29,7 @@ use crate::cloud::{self, Reach};
 use crate::finder::{Chosen, Finder, Goal};
 use crate::folders::Folders;
 use crate::github::Repos;
+use crate::images::{Attached, Given};
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
@@ -69,6 +72,9 @@ const STARTS: [(Extra, &str, &str); 3] = [
          anything left behind. Do not change any files.",
     ),
 ];
+
+/// What images are dropped on: the message box and all that is over it.
+const PANE: &str = "pane";
 
 /// What the agent may do, shown under the message box.
 const ALLOWS: &str = if sandbox::ENFORCED {
@@ -120,6 +126,8 @@ pub struct App {
     /// Finding out whether it arrived, so it is not sent again meanwhile.
     looking: bool,
     composer: Entity<TextareaState>,
+    /// The images that go with what is in it.
+    pub(crate) attached: Vec<Attached>,
     pub(crate) sign_in: SignIn,
     pub(crate) error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
@@ -245,6 +253,7 @@ impl App {
             note: None,
             looking: false,
             composer,
+            attached: Vec::new(),
             sign_in,
             error: None,
             warned: None,
@@ -435,7 +444,11 @@ impl App {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
-        if text.trim().is_empty() || !matches!(self.sign_in, SignIn::In) || self.looking {
+        let Some(images) = self.pictures() else {
+            return;
+        };
+        let nothing = text.trim().is_empty() && images.is_empty();
+        if nothing || !matches!(self.sign_in, SignIn::In) || self.looking {
             return;
         }
         // Once, before it goes to the model; sending it again sends it.
@@ -446,30 +459,36 @@ impl App {
             return;
         }
         let runs = self.runs.clone();
+        let message = Message { text, images };
         // A message to look for if its reply is lost: the run, what it had
         // saved, and how many of the same were waiting.
         let mut lookout = None;
         let work = match &self.shown {
             Some(shown) => {
                 let run = shown.read(cx).run.clone();
-                let (after, already) = shown.read(cx).seen(&text);
-                lookout = Some((run.clone(), after, already));
+                let wanted = said(message.text.trim(), message.images.len());
+                let (after, already) = shown.read(cx).seen(&wanted);
+                lookout = Some((run.clone(), wanted, after, already));
                 shown.update(cx, |shown, cx| shown.scroll_to_end(cx));
-                let text = text.clone();
+                let message = message.clone();
                 tokio::spawn(async move {
-                    runs.send_message(&run, &text).await?;
+                    runs.send_message(&run, message).await?;
                     anyhow::Ok(None)
                 })
             }
             None if self.place == Place::Cloud => {
                 let (repo, branch) = self.repository.read(cx).value();
-                let new = runs.new_in_cloud(&repo, &branch, text.trim());
+                let new = Message {
+                    text: message.text.trim().into(),
+                    ..message.clone()
+                };
+                let new = runs.new_in_cloud(&repo, &branch, new);
                 let Some(new) = self.done(new, cx) else {
                     return;
                 };
                 let told = |new: &CloudRun| {
                     let new = new.clone();
-                    (new.repo, new.branch, new.prompt, new.model)
+                    (new.repo, new.branch, new.prompt, new.images, new.model)
                 };
                 let new = match self.new_in_cloud.take() {
                     Some(before) if told(&before) == told(&new) => before,
@@ -490,24 +509,27 @@ impl App {
                     self.choose_folder(window, cx);
                     return;
                 };
-                let text = text.clone();
-                tokio::spawn(async move { Ok(Some(runs.create_here(&folder, &text).await?)) })
+                let message = message.clone();
+                tokio::spawn(async move { Ok(Some(runs.create_here(&folder, message).await?)) })
             }
         };
         // Cleared now so typing can go on, and given back if sending fails.
+        let attached = std::mem::take(&mut self.attached);
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
             let sent = work.await.map_err(anyhow::Error::from).flatten();
             this.update_in(cx, |this, window, cx| {
-                if sent.is_err() && this.composer.read(cx).value().is_empty() {
-                    let text = text.clone();
+                let empty = this.composer.read(cx).value().is_empty() && this.attached.is_empty();
+                if sent.is_err() && empty {
+                    this.attached = attached;
+                    let text = message.text.clone();
                     this.composer
                         .update(cx, |composer, cx| composer.set_value(text, window, cx));
                 }
                 match (sent, lookout) {
                     (Err(error), Some(lookout)) if runs::lost(&error) => {
-                        this.look_for(lookout, text, window, cx);
+                        this.look_for(lookout, message, window, cx);
                     }
                     (sent, _) => {
                         if let Some(Some(run)) = this.done(sent, cx) {
@@ -526,8 +548,8 @@ impl App {
     /// send it twice or lose it. It stays in the message box until known.
     fn look_for(
         &mut self,
-        (run, after, already): (RunId, i64, usize),
-        text: String,
+        (run, wanted, after, already): (RunId, String, i64, usize),
+        message: Message,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -536,7 +558,6 @@ impl App {
         );
         self.looking = true;
         let runs = self.runs.clone();
-        let wanted = text.clone();
         let found = tokio::spawn(async move {
             loop {
                 match runs.arrived(&run, &wanted, after, already).await {
@@ -553,7 +574,10 @@ impl App {
                 if !arrived {
                     this.note =
                         Some("Your message did not arrive. It is still here to send again.".into());
-                } else if this.composer.read(cx).value().trim() == text.trim() {
+                } else if this.composer.read(cx).value().trim() == message.text.trim()
+                    && this.pictures().as_ref() == Some(&message.images)
+                {
+                    this.attached.clear();
                     this.composer
                         .update(cx, |composer, cx| composer.set_value("", window, cx));
                 }
@@ -931,16 +955,19 @@ impl App {
                             .font_semibold()
                             .child("What should get done?"),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_stretch()
-                            .gap(px(10.))
-                            .pb(px(10.))
-                            // Kept in place while typing, so nothing jumps.
-                            .when(!first, |this| this.invisible())
-                            .children(starts),
-                    )
+                    // Images need the room in a small window.
+                    .when(self.attached.is_empty(), |this| {
+                        this.child(
+                            h_flex()
+                                .w_full()
+                                .items_stretch()
+                                .gap(px(10.))
+                                .pb(px(10.))
+                                // Kept in place while typing, so nothing jumps.
+                                .when(!first, |this| this.invisible())
+                                .children(starts),
+                        )
+                    })
                     .child(self.render_composer(cx)),
             )
             .into_any_element()
@@ -1003,13 +1030,15 @@ impl App {
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let run = self.shown_run(cx);
+        let app = cx.entity().downgrade();
         let home = self.shown.is_none();
         let working = run.is_some_and(at_work);
         let in_cloud = match run {
             Some(run) => run.id.place == Place::Cloud,
             None => home && self.place == Place::Cloud,
         };
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let empty = self.composer.read(cx).value().trim().is_empty() && self.attached.is_empty();
+        let reading = self.pictures().is_none();
         let cloning = home && !in_cloud && self.folders.is_cloning();
         let doing = run
             .filter(|_| working)
@@ -1039,11 +1068,17 @@ impl App {
                         this.composer
                             .update(cx, |composer, cx| composer.focus(window, cx));
                     }))
+                    .group_drag_over::<ExternalPaths>(PANE, |this| this.border_color(theme.ring))
+                    .children(self.render_attached(cx))
                     .child(
                         div().w_full().when(home, |this| this.min_h(px(64.))).child(
                             Textarea::new(&self.composer)
                                 .appearance(false)
-                                .aria_label("Your message"),
+                                .aria_label("Your message")
+                                .on_paste(move |item, _, cx| {
+                                    app.update(cx, |this, cx| this.paste(item, cx))
+                                        .unwrap_or_default()
+                                }),
                         ),
                     )
                     .child(
@@ -1052,6 +1087,17 @@ impl App {
                             .pl_2()
                             .pr(px(2.))
                             .gap_3()
+                            .child(
+                                Button::new("add-images")
+                                    .ghost()
+                                    .small()
+                                    .ml(px(-4.))
+                                    .icon(theme::icon(Extra::ImagePlus, cx).small())
+                                    .accessibility_label("Add images")
+                                    .tooltip("Add images, or paste or drop them here")
+                                    .disabled(self.attached.len() >= MAX_IMAGES)
+                                    .on_click(cx.listener(|this, _, _, cx| this.choose_images(cx))),
+                            )
                             .child(div().flex_1().min_w_0().overflow_hidden().children(doing))
                             .children(self.render_model(cx))
                             .when(working, |this| {
@@ -1071,7 +1117,7 @@ impl App {
                                     .icon(IconName::ArrowUp)
                                     .accessibility_label("Send")
                                     .tooltip("Send (Return)")
-                                    .disabled(empty || self.looking || cloning)
+                                    .disabled(empty || reading || self.looking || cloning)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send(window, cx);
                                     })),
@@ -1135,6 +1181,11 @@ impl App {
                 note.clone(),
                 cx,
             ));
+        }
+        if let Some(model) = self.blind_model(cx).filter(|_| !self.attached.is_empty()) {
+            let blind =
+                format!("{model} cannot see images. It will only know that they are there.");
+            notes.push(theme::notice(Icon::new(Extra::ImageOff), muted, blind, cx));
         }
         if let Some(run) = run.filter(|run| run.status == Status::Interrupted) {
             let why = match &run.problem {
@@ -1281,6 +1332,7 @@ impl Render for App {
                 .border_color(cx.theme().border)
                 .child(self.render_sign_in(cx)),
         });
+        let writing = self.page.is_none() && signed_in;
         let managed = self.shown_run(cx).filter(|_| self.page.is_none());
         let managed = managed.map(|run| run.id.clone());
         h_flex()
@@ -1310,6 +1362,24 @@ impl Render for App {
                     .h_full()
                     .flex_1()
                     .min_w_0()
+                    .when(writing, |this| {
+                        this.group(PANE)
+                            .on_drag_move(|drag: &DragMoveEvent<ExternalPaths>, window, cx| {
+                                // After typing, GPUI takes nothing to be under
+                                // the mouse until it moves, and would drop the
+                                // files nowhere.
+                                if window.last_input_was_keyboard() {
+                                    let moved = PlatformInput::MouseMove(drag.event.clone());
+                                    window.defer(cx, |window, cx| {
+                                        window.dispatch_event(moved, cx);
+                                    });
+                                }
+                            })
+                            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                                let files = files.paths().iter().cloned();
+                                this.attach(files.map(Given::File).collect(), cx);
+                            }))
+                    })
                     .child(self.render_bar(cx))
                     .child(v_flex().flex_1().min_h_0().justify_center().child(main))
                     .children(self.render_error(cx))

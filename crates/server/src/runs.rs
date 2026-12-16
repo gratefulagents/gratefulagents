@@ -2,10 +2,11 @@
 //! `api` crate's comment. Every change locks the run's row first.
 
 use api::{
-    AnswerTo, Change, ChangeRun, Code, Error, LiveItem, LiveText, Loaded, NewRun, Result, Run,
-    Runner, Save, Saved, Status, title,
+    AnswerTo, Change, ChangeRun, Code, Error, LiveItem, LiveText, Loaded, Message, NewRun, Result,
+    Run, Runner, Save, Saved, Status, title,
 };
 use runner_core::event::{Answerer, Event, Live, Outcome};
+use runner_core::picture::Picture;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
 use std::time::Duration;
@@ -145,6 +146,7 @@ pub(crate) async fn notify(connection: &mut PgConnection, kind: &str, run: Uuid)
 
 pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     let id = run_id(&new.id)?;
+    let prompt = new.message();
     let mut tx = begin(&server.0.pool).await?;
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
@@ -153,7 +155,7 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(id)
-    .bind(plain(&title(&new.prompt)))
+    .bind(plain(&title(&prompt.title())))
     .bind(&new.repo)
     .bind(&new.branch)
     .bind(&new.model)
@@ -165,8 +167,8 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
         return Ok(read(&server.0.pool, id).await?.run);
     };
     let state = read_state(&made)?;
-    let prompt = Event::User { text: new.prompt };
-    insert_input(&mut tx, id, &prompt).await?;
+    insert_images(&mut tx, id, &prompt.images).await?;
+    insert_input(&mut tx, id, &prompt.event()).await?;
     queue(&mut tx, id, state.attempt, "start").await?;
     reset_reply(&mut tx, id).await?;
     notify(&mut tx, "run", id).await?;
@@ -193,7 +195,7 @@ pub(crate) async fn change(server: &PgServer, id: Uuid, change: ChangeRun) -> Re
     Ok(read_state(&changed)?.run)
 }
 
-/// Delete the run with its events and inputs. Stopping its runner and then
+/// Delete the run with its events, inputs and images. Stopping its runner and then
 /// deleting its disk are saved in the same step, and outlast it.
 pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
@@ -218,10 +220,11 @@ pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
     commit(tx).await
 }
 
-pub(crate) async fn send_message(server: &PgServer, id: Uuid, text: &str) -> Result<()> {
+pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     let state = lock(&mut tx, id).await?;
-    insert_input(&mut tx, id, &Event::User { text: text.into() }).await?;
+    insert_images(&mut tx, id, &message.images).await?;
+    insert_input(&mut tx, id, &message.event()).await?;
     touch(&mut tx, id).await?;
     if state.run.status != Status::Running {
         resume(&mut tx, &state, false).await?;
@@ -236,6 +239,19 @@ pub(crate) async fn send_message(server: &PgServer, id: Uuid, text: &str) -> Res
         ),
         error => error,
     })
+}
+
+/// The image `image` of the run's, if there are such a run and image.
+pub(crate) async fn image(pool: &PgPool, id: Uuid, image: &str) -> Result<Option<Picture>> {
+    let bytes: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT bytes FROM images WHERE run_id = $1 AND id = $2")
+            .bind(id)
+            .bind(plain(image))
+            .fetch_optional(pool)
+            .await
+            .map_err(db)?;
+    // A damaged one is as good as none: the run can go on without it.
+    Ok(bytes.and_then(|bytes| Picture::kept(bytes).ok()))
 }
 
 pub(crate) async fn answer(server: &PgServer, id: Uuid, answer: AnswerTo) -> Result<()> {
@@ -348,7 +364,8 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
 async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<Event>, Status)> {
     Ok(match change {
         Change::TakeInputs => (move_inputs(tx, id, last).await?.0, Status::Running),
-        Change::Append { events } => {
+        Change::Append { events, images } => {
+            insert_images(tx, id, &images).await?;
             insert_events(tx, id, last, &events).await?;
             (Vec::new(), Status::Running)
         }
@@ -694,6 +711,22 @@ fn event(id: Uuid, body: &str) -> Result<Event> {
 
 fn json(event: &Event) -> String {
     serde_json::to_string(event).expect("events are plain data")
+}
+
+/// Keep `images`, those the run already has only once.
+async fn insert_images(tx: &mut Tx, id: Uuid, images: &[Picture]) -> Result<()> {
+    for picture in images {
+        sqlx::query(
+            "INSERT INTO images (run_id, id, bytes) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(&picture.image.id)
+        .bind(picture.bytes())
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    }
+    Ok(())
 }
 
 async fn insert_input(tx: &mut Tx, id: Uuid, input: &Event) -> Result<()> {

@@ -11,6 +11,7 @@ use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::event::{Answer, Answerer, Event, Live, Outcome, ToolStatus};
+use runner_core::picture::{MAX_IMAGES, Message, Picture};
 use serde_json::{Value, json};
 use service::{Run, Service, Status, TokenSource, Update};
 use tempfile::TempDir;
@@ -497,7 +498,7 @@ async fn a_condensed_run_goes_on_from_the_condensed_part_alone() {
 
     // The user still sees everything.
     let updates = until(&fixture.service, &run, finished).await;
-    assert!(matches!(saved(&updates)[0], Event::User { text } if text == "A long task"));
+    assert!(matches!(saved(&updates)[0], Event::User { text, .. } if text == "A long task"));
 }
 
 /// A reply with one command that needs permission. It leaves a line in `log`
@@ -533,6 +534,7 @@ fn result(updates: &[Update], id: &str) -> (ToolStatus, String) {
             call_id,
             status,
             output,
+            ..
         } if call_id == id => Some((*status, output.clone())),
         _ => None,
     });
@@ -895,10 +897,149 @@ async fn a_run_can_be_stopped_while_the_reviewer_decides() {
     assert_eq!(times_run(&fixture), 0);
 }
 
+/// A PNG of one red pixel.
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn red() -> Picture {
+    serde_json::from_value(json!(RED)).unwrap()
+}
+
+fn with_image(text: &str) -> Message {
+    Message {
+        text: text.into(),
+        images: vec![red()],
+    }
+}
+
+/// How many images `request` shows the model.
+fn images_in(request: &CapturedHttpRequest) -> usize {
+    body(request)["input"]
+        .to_string()
+        .matches("input_image")
+        .count()
+}
+
+/// The models ChatGPT lists: the run's, which takes `kinds` of input.
+fn takes(kinds: &[&str]) -> MockHttpResponse {
+    let model = json!({"slug": "gpt-test", "display_name": "Test", "visibility": "list",
+                       "context_window": 272_000, "input_modalities": kinds});
+    MockHttpResponse::success(json!({"models": [model]}).to_string())
+}
+
+fn ended(update: &Update, at: i64) -> bool {
+    finished(update) && matches!(update, Update::Saved { seq, .. } if *seq >= at)
+}
+
+#[tokio::test]
+async fn an_image_stays_with_its_run_until_that_is_deleted() {
+    let mut fixture = Fixture::new([
+        reply(&[says("Hello.")]),
+        takes(&["text", "image"]),
+        reply(&[says("It is red.")]),
+        takes(&["text", "image"]),
+        reply(&[says("Still red.")]),
+    ])
+    .await;
+    let run = fixture.start("Hi").await;
+    until(&fixture.service, &run, finished).await;
+    // Nothing else is a message, but an image alone is.
+    assert!(fixture.service.send_message(&run.id, " ").await.is_err());
+    fixture
+        .service
+        .send_message(&run.id, with_image(""))
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, |update| ended(update, 6)).await;
+    let sent = Event::User {
+        text: String::new(),
+        images: vec![red().image],
+    };
+    assert_eq!(saved(&updates)[3], &sent);
+
+    // Nothing of it is in memory any more.
+    restart(&mut fixture).await;
+    fixture
+        .service
+        .send_message(&run.id, "Sure?")
+        .await
+        .unwrap();
+    until(&fixture.service, &run, |update| ended(update, 9)).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 5);
+    assert_eq!((images_in(&requests[2]), images_in(&requests[4])), (1, 1));
+
+    let id = red().image.id;
+    let kept = fixture.service.image(&run.id, &id).await.unwrap();
+    assert_eq!(kept, Some(red()));
+    assert_eq!(fixture.service.image("other", &id).await.unwrap(), None);
+    fixture.service.delete_run(&run.id).await.unwrap();
+    assert_eq!(fixture.service.image(&run.id, &id).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_run_can_start_with_an_image_alone() {
+    let fixture = Fixture::new([takes(&["text", "image"]), reply(&[says("Red.")])]).await;
+    let workspace = fixture.workspace.path();
+    let start = |message| fixture.service.create_run(workspace, "gpt-test", message);
+    let run = start(with_image(" ")).await.unwrap();
+    assert_eq!(run.title, "1 image");
+    until(&fixture.service, &run, finished).await;
+    assert_eq!(images_in(&fixture.http.requests()[1]), 1);
+    let many = Message {
+        text: "look".into(),
+        images: vec![red(); MAX_IMAGES + 1],
+    };
+    assert!(start(many).await.is_err());
+}
+
+#[tokio::test]
+async fn a_model_that_sees_no_images_is_told_of_them() {
+    let fixture = Fixture::new([takes(&["text"]), reply(&[says("I cannot see it.")])]).await;
+    let workspace = fixture.workspace.path();
+    let run = fixture
+        .service
+        .create_run(workspace, "gpt-test", with_image("What is this?"))
+        .await
+        .unwrap();
+    until(&fixture.service, &run, finished).await;
+    let asked = &fixture.http.requests()[1];
+    assert_eq!(images_in(asked), 0);
+    let asked = body(asked);
+    assert!(
+        asked["input"]
+            .to_string()
+            .contains("which you cannot see now")
+    );
+    assert!(!asked["tools"].to_string().contains("view_image"));
+}
+
+#[tokio::test]
+async fn an_image_the_service_refuses_does_not_end_the_run() {
+    let refused = json!({"error": {"code": "invalid_value",
+        "message": "The image data you provided does not represent a valid image."}});
+    let fixture = Fixture::new([
+        takes(&["text", "image"]),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST, refused.to_string()),
+        reply(&[calls("c1", "read_file", json!({"path": "none"}))]),
+        reply(&[says("I went on without it.")]),
+    ])
+    .await;
+    let workspace = fixture.workspace.path();
+    let run = fixture
+        .service
+        .create_run(workspace, "gpt-test", with_image("What is this?"))
+        .await
+        .unwrap();
+    until(&fixture.service, &run, finished).await;
+    assert_eq!(status(&fixture.service, &run).await, Status::Done);
+    let shown: Vec<usize> = fixture.http.requests()[1..].iter().map(images_in).collect();
+    assert_eq!(shown, [1, 0, 0], "and not again in this turn");
+}
+
 #[tokio::test]
 async fn an_older_database_opens_and_its_runs_go_on() {
-    // Without modes yet, and with a run in one that is gone.
-    for version in [2, 3] {
+    // Without modes yet, with a run in one that is gone, and without images.
+    for version in [2, 3, 4] {
         opens_from(version).await;
     }
 }

@@ -1,9 +1,10 @@
 //! One run's conversation. What the user and the agent said is easy to read,
 //! and what the agent did in between takes as little room as it can.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
+use anyhow::{Context as _, Result};
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -12,10 +13,12 @@ use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{Answer, Event, Image, Live, Outcome};
 use runner_core::mcp::Status;
+use runner_core::picture::Picture;
 use service::Update;
 
+use crate::images::{self, Small};
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
@@ -42,6 +45,8 @@ pub struct Transcript {
     folds: Vec<Range<usize>>,
     /// What the user opened, by the ids of the calls.
     open: HashSet<String>,
+    /// The images drawn so far, by their ids.
+    images: HashMap<String, Small>,
     scroller: Entity<MessageScrollerState>,
     /// Whether a question is shown from its start, rather than the latest.
     at_question: bool,
@@ -49,7 +54,7 @@ pub struct Transcript {
 }
 
 enum Row {
-    User(SharedString),
+    User(SharedString, Vec<Image>),
     Reply(Entity<TextViewState>),
     Tool(Box<Tool>),
     /// The model condensed what came before.
@@ -78,6 +83,12 @@ impl Transcript {
                 }
             }
         });
+        cx.on_release(|this, cx| {
+            for (_, small) in this.images.drain() {
+                small.forget(cx);
+            }
+        })
+        .detach();
         Self {
             run,
             runs: runs.clone(),
@@ -88,6 +99,7 @@ impl Transcript {
             waiting: Vec::new(),
             folds: Vec::new(),
             open: HashSet::new(),
+            images: HashMap::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             at_question: false,
             _updates: task,
@@ -122,9 +134,9 @@ impl Transcript {
 
     fn saved(&mut self, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::User { text } => {
+            Event::User { text, images } => {
                 self.drop_live(cx);
-                self.push(Row::User(text.into()), cx);
+                self.push(Row::User(text.into(), images), cx);
             }
             Event::Assistant {
                 text,
@@ -157,10 +169,12 @@ impl Transcript {
                 call_id,
                 status,
                 output,
+                images,
             } => {
                 self.leave_question(cx);
                 self.change_tool(&call_id, cx, |tool| {
                     tool.question = None;
+                    tool.images = images;
                     tool.result = Some((status, output.trim().to_owned().into()));
                 });
             }
@@ -261,12 +275,9 @@ impl Transcript {
         });
     }
 
-    /// The last event shown, and how many of the messages waiting are `text`.
+    /// The last event shown, and how many of the messages waiting read `text`.
     pub fn seen(&self, text: &str) -> (i64, usize) {
-        let waiting = self
-            .waiting
-            .iter()
-            .filter(|said| said.trim() == text.trim());
+        let waiting = self.waiting.iter().filter(|said| said.trim() == text);
         (self.after, waiting.count())
     }
 
@@ -321,7 +332,7 @@ impl Transcript {
                 .enumerate()
                 .position(|(at, row)| match row {
                     Row::Tool(tool) => tool.call.id == id,
-                    Row::User(_) => said_id(at) == id,
+                    Row::User(..) => said_id(at) == id,
                     _ => false,
                 })?;
             Some(at..at + 1)
@@ -393,8 +404,9 @@ impl Transcript {
                 question.fields = Some(Fields::new(&question.secrets, window, cx));
             }
         }
+        let images = self.render_images(at, cx);
         let row = match &self.rows[at] {
-            Row::User(text) => self.render_said(at, text, cx),
+            Row::User(text, _) => self.render_said(at, text, images, cx),
             Row::Reply(reply) => div()
                 .py_2()
                 .text_size(theme::READING)
@@ -420,7 +432,10 @@ impl Transcript {
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
-                    tool.render(!self.waits(at), open, all, cx)
+                    let call = tool.render(!self.waits(at), open, all, cx);
+                    // In line with what a call shows when it is opened.
+                    let images = images.map(|images| images.pl(px(21.)).pt_1().pb_2());
+                    v_flex().child(call).children(images).into_any_element()
                 }
             },
             Row::Compacted => {
@@ -485,8 +500,75 @@ impl Transcript {
             .into_any_element()
     }
 
+    /// The images of the row `at`, small, if it has any.
+    fn render_images(&mut self, at: usize, cx: &mut Context<Self>) -> Option<Div> {
+        let images = match &self.rows[at] {
+            Row::User(_, images) => images.clone(),
+            Row::Tool(tool) => tool.images.clone(),
+            _ => return None,
+        };
+        if images.is_empty() {
+            return None;
+        }
+        let many = images.len();
+        let tiles = images.into_iter().enumerate().map(|(n, image)| {
+            let name = SharedString::from(match many {
+                1 => "Image".to_owned(),
+                _ => format!("Image {} of {many}", n + 1),
+            });
+            let small = self.small(&image, cx);
+            let id = SharedString::from(format!("image-{at}-{n}"));
+            let room = images::room(&image);
+            images::tile(id, name.clone(), &small, room, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    let (runs, run, image) = (this.runs.clone(), this.run.clone(), image.clone());
+                    if let Some(Small::Broken) = this.images.get(&image.id) {
+                        // It may have been the server that was away.
+                        this.images.remove(&image.id);
+                        cx.notify();
+                        return;
+                    }
+                    let id = image.id.clone();
+                    let picture = async move { fetch(&runs, &run, &id).await };
+                    images::open(name.clone(), &image, picture, window, cx);
+                },
+            ))
+        });
+        Some(h_flex().w_full().flex_wrap().gap_2().children(tiles))
+    }
+
+    /// How `image` is drawn small, which is first worked out.
+    fn small(&mut self, image: &Image, cx: &mut Context<Self>) -> Small {
+        if let Some(small) = self.images.get(&image.id) {
+            return small.clone();
+        }
+        self.images.insert(image.id.clone(), Small::Loading);
+        let (runs, run) = (self.runs.clone(), self.run.clone());
+        let (id, room) = (image.id.clone(), images::room(image));
+        let made = tokio::spawn({
+            let id = id.clone();
+            async move { Small::of(fetch(&runs, &run, &id).await?, room).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let made = made.await.map_err(anyhow::Error::from).flatten();
+            this.update(cx, |this, cx| {
+                this.images.insert(id, made.unwrap_or(Small::Broken));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        Small::Loading
+    }
+
     /// What the user wrote. The start of it is enough when it is long.
-    fn render_said(&self, at: usize, text: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+    fn render_said(
+        &self,
+        at: usize,
+        text: &SharedString,
+        images: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let id = said_id(at);
         let long = text.lines().count() > 14 || text.len() > 1600;
@@ -509,12 +591,15 @@ impl Transcript {
             .bg(theme.muted)
             .text_size(theme::READING)
             .line_height(relative(1.55))
-            .child(
-                div()
-                    .w_full()
-                    .when(folded, |this| this.line_clamp(10).text_ellipsis())
-                    .child(text.clone()),
-            )
+            .children(images)
+            .when(!text.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .when(folded, |this| this.line_clamp(10).text_ellipsis())
+                        .child(text.clone()),
+                )
+            })
             .when(long, |this| {
                 this.child(
                     Button::new(SharedString::from(id.clone()))
@@ -550,6 +635,12 @@ fn folds(rows: &[Option<bool>]) -> Vec<Range<usize>> {
         at += quiet.max(1);
     }
     folds
+}
+
+/// The image called `id` of `run`.
+async fn fetch(runs: &Runs, run: &RunId, id: &str) -> Result<Picture> {
+    let picture = runs.image(run, id).await?;
+    picture.context("The image is not there.")
 }
 
 fn whole(id: &str) -> String {

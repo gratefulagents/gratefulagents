@@ -350,6 +350,7 @@ mod postgres {
             async move {
                 let append = Change::Append {
                     events: vec![reply("once")],
+                    images: Vec::new(),
                 };
                 one.save(&Save {
                     after: 1,
@@ -366,7 +367,7 @@ mod postgres {
         let server = Process::start(&database, &openai, &operator, &addr, "info").await;
         let saved = saving.await.unwrap().unwrap();
         assert_eq!((saved.last, saved.inputs), (2, vec![]));
-        let user = Event::User { text: "go".into() };
+        let user = Event::user("go");
         assert_eq!(
             events(&database, &run.id).await,
             [(1, user), (2, reply("once"))]
@@ -392,7 +393,9 @@ mod postgres {
         let writing = tokio::spawn(async move {
             Store::take_inputs(&one).await.unwrap();
             for i in 0..60 {
-                Store::append(&one, &[reply(&i.to_string())]).await.unwrap();
+                Store::append(&one, &[reply(&i.to_string())], &[])
+                    .await
+                    .unwrap();
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
         });
@@ -407,7 +410,7 @@ mod postgres {
             .expect("the runner saves everything")
             .unwrap();
 
-        let user = Event::User { text: "go".into() };
+        let user = Event::user("go");
         let mut all = vec![(1, user)];
         all.extend((0..60).map(|i| (i + 2, reply(&i.to_string()))));
         assert_eq!(events(&database, &run.id).await, all);

@@ -35,6 +35,12 @@
 //!   nothing; otherwise [`Code::Conflict`].
 //! - `finish` with `done`, and `wait`, end or idle nothing if the user wrote in
 //!   the meantime: those inputs are saved and returned instead.
+//! - **Images** go with the message or the save that names them, as
+//!   [`Picture`]s, and are saved in the same step. The events hold only what
+//!   each [`Image`] is, and whoever shows one asks for its bytes by its id,
+//!   which is made from them and so never means another. A server keeps
+//!   nothing but what [`Picture::kept`] takes, and no image without an event
+//!   that names it. They go with their run.
 //! - **Answers** from the app are always the user's. A runner saves its
 //!   reviewer's answers, and can never save the user's.
 //! - **Watching** a run sends the events after `after`, then what is waiting
@@ -64,12 +70,14 @@ pub mod testing;
 
 use std::time::Duration;
 
-use runner_core::event::{Answer, Answerer, Event, Live, Outcome};
+use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome};
 use runner_core::github::GitHub;
+use runner_core::picture::{MAX_IMAGES, Picture};
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient, Told};
 pub use error::{Code, Error};
+pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -131,6 +139,9 @@ pub struct NewRun {
     pub repo: String,
     pub branch: String,
     pub prompt: String,
+    /// Those that come with the prompt, which may then be empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<Picture>,
     pub model: String,
 }
 
@@ -141,7 +152,16 @@ impl NewRun {
             repo: repo.into(),
             branch: branch.into(),
             prompt: prompt.into(),
+            images: Vec::new(),
             model: model.into(),
+        }
+    }
+
+    /// What its agent is to read first.
+    pub fn message(&self) -> Message {
+        Message {
+            text: self.prompt.clone(),
+            images: self.images.clone(),
         }
     }
 
@@ -162,16 +182,18 @@ impl NewRun {
         if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
             return bad("That is not a branch name.");
         }
-        if self.prompt.trim().is_empty() {
+        if self.prompt.trim().is_empty() && self.images.is_empty() {
             return bad("Say what you want done.");
         }
+        let Message { text, images } = checked(self.message())?;
         if !plain(model) {
             return bad("Choose a model.");
         }
         Ok(Self {
             repo: repo.into(),
             branch: branch.into(),
-            prompt: self.prompt.trim().into(),
+            prompt: text,
+            images,
             model: model.into(),
             ..self
         })
@@ -221,20 +243,10 @@ pub fn title(prompt: &str) -> String {
     format!("{}…", short.trim_end())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Message {
-    pub text: String,
-}
-
-impl Message {
-    /// The text to leave for the agent, or why there is none.
-    pub fn checked(&self) -> Result<&str> {
-        let text = self.text.trim();
-        if text.is_empty() {
-            return Err(Error::new(Code::BadRequest, "The message is empty."));
-        }
-        Ok(text)
-    }
+/// `message` as it is left for the agent, or what is wrong with it.
+pub(crate) fn checked(message: Message) -> Result<Message> {
+    let wrong = |error: anyhow::Error| Error::new(Code::BadRequest, error.to_string());
+    message.checked().map_err(wrong)
 }
 
 /// What the user says to the question a run stopped at. It is always saved
@@ -254,7 +266,8 @@ pub enum Update {
     Saved { seq: i64, event: Event },
     /// Progress that is not saved yet.
     Live(#[serde(with = "LiveForm")] Live),
-    /// The messages the agent has not read yet, replacing any reported before.
+    /// The messages the agent has not read yet, with their images only
+    /// counted, replacing any reported before.
     Waiting(Vec<String>),
 }
 
@@ -408,9 +421,18 @@ pub struct Save {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
     TakeInputs,
-    Append { events: Vec<Event> },
-    Wait { question: Option<Event> },
-    Finish { outcome: Outcome },
+    Append {
+        events: Vec<Event>,
+        /// The images the events name, and no others.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Picture>,
+    },
+    Wait {
+        question: Option<Event>,
+    },
+    Finish {
+        outcome: Outcome,
+    },
 }
 
 impl Change {
@@ -420,17 +442,28 @@ impl Change {
     pub fn check(&self) -> Result<()> {
         let fits = match self {
             Self::TakeInputs | Self::Finish { .. } | Self::Wait { question: None } => true,
-            Self::Append { events } => events.iter().all(|event| {
-                matches!(
-                    event,
-                    Event::Assistant { .. }
-                        | Event::ToolResult { .. }
-                        | Event::Answered {
-                            by: Answerer::Reviewer,
-                            ..
-                        }
-                )
-            }),
+            Self::Append { events, images } => {
+                let named: Vec<&Image> = events.iter().flat_map(Event::images).collect();
+                let given = |image: &Image| images.iter().any(|picture| picture.image == *image);
+                if events.iter().any(|event| event.images().len() > MAX_IMAGES)
+                    || !named.iter().all(|image| given(image))
+                    || !images.iter().all(|picture| named.contains(&&picture.image))
+                {
+                    let message = "The images are too many, or not those the events name.";
+                    return Err(Error::new(Code::BadRequest, message));
+                }
+                events.iter().all(|event| {
+                    matches!(
+                        event,
+                        Event::Assistant { .. }
+                            | Event::ToolResult { .. }
+                            | Event::Answered {
+                                by: Answerer::Reviewer,
+                                ..
+                            }
+                    )
+                })
+            }
             Self::Wait {
                 question: Some(question),
             } => matches!(question, Event::Asked { .. }),
@@ -451,7 +484,7 @@ impl Change {
         let inputs = |events: &[Event]| events.iter().all(is_input).then(|| events.to_vec());
         match self {
             Self::TakeInputs => inputs(saved),
-            Self::Append { events } => (saved == events.as_slice()).then(Vec::new),
+            Self::Append { events, .. } => (saved == events.as_slice()).then(Vec::new),
             Self::Wait { question } => inputs(saved.strip_prefix(question.as_slice())?),
             Self::Finish { outcome } => match saved.split_last()? {
                 (Event::Finished { outcome: ended }, before) if ended == outcome => {
@@ -521,7 +554,7 @@ mod tests {
     use super::*;
 
     fn user(text: &str) -> Event {
-        Event::User { text: text.into() }
+        Event::user(text)
     }
 
     fn result() -> Event {
@@ -529,6 +562,7 @@ mod tests {
             call_id: "c1".into(),
             status: ToolStatus::Ok,
             output: String::new(),
+            images: Vec::new(),
         }
     }
 
@@ -555,6 +589,7 @@ mod tests {
     fn a_runner_saves_only_its_own_events() {
         let append = |event| Change::Append {
             events: vec![event],
+            images: Vec::new(),
         };
         assert!(append(answered(Answerer::Reviewer)).check().is_ok());
         for theirs in [answered(Answerer::User), user("hi"), asked()] {
@@ -571,6 +606,7 @@ mod tests {
         let finished = |outcome| Event::Finished { outcome };
         let append = Change::Append {
             events: vec![result()],
+            images: Vec::new(),
         };
         assert_eq!(append.repeated(&[result()]), Some(vec![]));
         assert_eq!(append.repeated(&[result(), result()]), None);

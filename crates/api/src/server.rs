@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use futures_util::stream;
 use runner_core::github::GitHub;
+use runner_core::picture::Picture;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -18,7 +20,7 @@ use tokio::sync::mpsc;
 use crate::{
     AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LentGitHub,
     LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run,
-    Runner, STOP_POLL, Save, Saved, Stop, Update, routes,
+    Runner, STOP_POLL, Save, Saved, Stop, Update, checked, routes,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -72,9 +74,12 @@ pub trait Server: Send + Sync + 'static {
     fn delete_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// The runs now, and again whenever one changes.
     fn watch_runs(&self) -> impl Future<Output = Result<mpsc::Receiver<Vec<Run>>>> + Send;
-    /// Leave `text` for the agent. If the run is not running, it is now, with
-    /// the runner that waits for it, or else a new one.
-    fn send_message(&self, run: &str, text: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Leave `message`, already checked, for the agent. If the run is not
+    /// running, it is now, with the runner that waits for it, or else a new
+    /// one.
+    fn send_message(&self, run: &str, message: Message) -> impl Future<Output = Result<()>> + Send;
+    /// The image `id` of the run's, if there are such a run and image.
+    fn image(&self, run: &str, id: &str) -> impl Future<Output = Result<Option<Picture>>> + Send;
     /// If the run is asking that question, leave the answer for the agent, as
     /// the user's, and set the run going as a message does. Otherwise do
     /// nothing.
@@ -94,7 +99,8 @@ pub trait Server: Send + Sync + 'static {
     // A runner's. Each checks, in the same step as what it does, that
     // `runner` is its run's latest and the run is running, or answers
     // `Code::Replaced`, as [`router`] does if the run was deleted. A repeated
-    // save is answered before the status check.
+    // save is answered before the status check. An image never changes, so
+    // any runner of its run may see it, and the router asks `image` for it.
 
     fn load(&self, runner: &Runner) -> impl Future<Output = Result<Loaded>> + Send;
     /// Apply `save`, already checked, by the rule in the crate's comment.
@@ -163,7 +169,8 @@ pub trait Ended: Send + Sync + 'static {
     fn crowded(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
 }
 
-/// The largest request body: a save can carry a long reply.
+/// The largest request body: a save can carry a long reply, or as many images
+/// as go together.
 const BODY_LIMIT: usize = 16 << 20;
 
 /// Every route in [`routes`], served from `server`.
@@ -191,10 +198,12 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         )
         .route(routes::WATCH_RUN, get(watch_run::<S>))
         .route(routes::MESSAGES, post(send_message::<S>))
+        .route(routes::IMAGE, get(image::<S>))
         .route(routes::ANSWER, post(answer::<S>))
         .route(routes::CANCEL, post(cancel_run::<S>))
         .route(routes::RUNNER, get(load::<S>))
         .route(routes::SAVE, post(save::<S>))
+        .route(routes::RUNNER_IMAGE, get(runner_image::<S>))
         .route(routes::LIVE, post(live::<S>))
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
@@ -303,8 +312,17 @@ async fn send_message<S: Server>(
     RunId(run): RunId,
     Json(message): Json<Message>,
 ) -> Result<Response> {
-    server.send_message(&run, message.checked()?).await?;
+    server.send_message(&run, checked(message)?).await?;
     Ok(ok(&Empty {}))
+}
+
+async fn image<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    ImageId(image): ImageId,
+) -> Result<Response> {
+    Ok(ok(&server.image(&run, &image).await?))
 }
 
 async fn answer<S: Server>(
@@ -338,6 +356,14 @@ async fn save<S: Server>(
     save.change.check()?;
     let saved: Saved = server.save(&runner, save).await.map_err(deleted)?;
     Ok(ok(&saved))
+}
+
+async fn runner_image<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    ImageId(image): ImageId,
+) -> Result<Response> {
+    Ok(ok(&server.image(&runner.run, &image).await?))
 }
 
 async fn live<S: Server>(
@@ -468,11 +494,30 @@ impl<S: Send + Sync> FromRequestParts<S> for RunId {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
-        let Path(run) = Path::<String>::from_request_parts(parts, state)
-            .await
-            .map_err(|_| Error::new(Code::BadRequest, "The route needs a run's id."))?;
-        Ok(Self(run))
+        named(parts, state, "run").await.map(Self)
     }
+}
+
+struct ImageId(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ImageId {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        named(parts, state, "image").await.map(Self)
+    }
+}
+
+/// The part of the route called `name`.
+async fn named(parts: &mut Parts, state: &(impl Send + Sync), name: &str) -> Result<String> {
+    let found = Path::<HashMap<String, String>>::from_request_parts(parts, state).await;
+    let found = found.ok().and_then(|Path(mut parts)| parts.remove(name));
+    found.ok_or_else(|| {
+        Error::new(
+            Code::BadRequest,
+            format!("The route needs the {name}'s id."),
+        )
+    })
 }
 
 /// The event number in `?after=`, or 0.

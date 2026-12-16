@@ -12,6 +12,7 @@ pub mod event;
 pub mod github;
 pub mod mcp;
 pub mod patch;
+pub mod picture;
 pub mod review;
 pub mod sandbox;
 pub mod setup;
@@ -23,7 +24,8 @@ use std::future::Future;
 use anyhow::Result;
 use rig_core::providers::auth::AuthContext;
 
-use event::{Event, Live, Outcome};
+use event::{Event, Image, Live, Outcome};
+use picture::Picture;
 
 /// One run's saved state, as its agent sees it. The agent is the only writer
 /// of a run's events, so their order is the order things happened.
@@ -35,8 +37,16 @@ pub trait Store: Send + Sync {
     /// return them.
     fn take_inputs(&self) -> impl Future<Output = Result<Vec<Event>>> + Send;
 
-    /// Save `events`, all or none.
-    fn append(&self, events: &[Event]) -> impl Future<Output = Result<()>> + Send;
+    /// Save `events` with the `pictures` of their images, all or none.
+    fn append(
+        &self,
+        events: &[Event],
+        pictures: &[Picture],
+    ) -> impl Future<Output = Result<()>> + Send;
+
+    /// An image that one of the saved events names. None if it was never
+    /// saved, which must not keep the run from going on.
+    fn picture(&self, image: &Image) -> impl Future<Output = Result<Option<Picture>>> + Send;
 
     /// End the turn. If it is [`Outcome::Done`] but the user wrote again in
     /// the meantime, nothing ends: those messages are saved and returned, and

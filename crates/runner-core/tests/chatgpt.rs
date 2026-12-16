@@ -297,12 +297,15 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
                "visibility": visibility, "priority": priority, "context_window": window,
                "supported_reasoning_levels": [{"effort": "low", "description": ""}]})
     };
+    let mut blind = model("blind", "list", 4, 272_000);
+    blind["input_modalities"] = json!(["text"]);
     let list = json!({"models": [
         model("second", "list", 2, 272_000),
         model("hidden", "hide", 1, 272_000),
         model("small", "list", 3, 128_000),
         {"slug": "of another form"},
         model("first", "list", 1, 500_000),
+        blind,
     ]});
     let mock = SequencedHttpClient::new([
         MockHttpResponse::success(list.to_string()),
@@ -315,7 +318,9 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
     let http = DynHttpClient::new(mock.clone());
     let models = chatgpt::models(&access(), &http).await.unwrap();
     let ids: Vec<&str> = models.iter().map(|model| &*model.id).collect();
-    assert_eq!(ids, ["first", "second"]);
+    assert_eq!(ids, ["first", "second", "blind"]);
+    let see: Vec<bool> = models.iter().map(|model| model.images).collect();
+    assert_eq!(see, [true, true, false]);
     assert_eq!(
         (&*models[0].name, &*models[0].about),
         ("FIRST", "For work.")

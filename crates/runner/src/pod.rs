@@ -40,7 +40,8 @@ use rig_core::http_client::DynHttpClient;
 use runner_core::Store;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt};
-use runner_core::event::{Event, Live, Outcome};
+use runner_core::event::{Event, Image, Live, Outcome};
+use runner_core::picture::Picture;
 use runner_core::tools::Tools;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
@@ -440,7 +441,7 @@ fn note(loaded: &Loaded, workspace: &repo::Workspace) -> Option<(usize, Event)> 
         loaded.run.repo,
         loaded.run.branch,
     );
-    worked.then_some((workspace.cloned_after, Event::User { text }))
+    worked.then_some((workspace.cloned_after, Event::user(text)))
 }
 
 /// The run's events through the server, with the note about a new clone put
@@ -465,8 +466,12 @@ impl Store for PodStore {
         self.client.take_inputs().await
     }
 
-    async fn append(&self, events: &[Event]) -> Result<()> {
-        self.client.append(events).await
+    async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
+        self.client.append(events, pictures).await
+    }
+
+    async fn picture(&self, image: &Image) -> Result<Option<Picture>> {
+        self.client.picture(image).await
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {

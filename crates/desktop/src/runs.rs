@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use api::{ChangeRun, Client, Code, NewRun};
-use runner_core::event::{Answer, Event};
+use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
+use runner_core::picture::{Message, Picture};
 use service::{Service, Status, Update};
 use tokio::sync::mpsc;
 
@@ -95,17 +96,26 @@ impl Runs {
     }
 
     /// Start a run in `folder` on this Mac, with the model new runs use.
-    pub async fn create_here(&self, folder: &Path, prompt: &str) -> Result<RunId> {
+    pub async fn create_here(&self, folder: &Path, message: impl Into<Message>) -> Result<RunId> {
         let defaults = self.service.defaults()?;
-        let run = self.service.create_run(folder, defaults.model(), prompt);
+        let run = self.service.create_run(folder, defaults.model(), message);
         Ok(here(run.await?.id))
     }
 
     /// A run to start in the cloud, where the agent works by itself, with
     /// the model new runs use. Sending the same one again makes no second run.
-    pub fn new_in_cloud(&self, repo: &str, branch: &str, prompt: &str) -> Result<NewRun> {
+    pub fn new_in_cloud(
+        &self,
+        repo: &str,
+        branch: &str,
+        message: impl Into<Message>,
+    ) -> Result<NewRun> {
         let defaults = self.service.defaults()?;
-        Ok(NewRun::new(repo, branch, prompt, defaults.model()))
+        let Message { text, images } = message.into();
+        Ok(NewRun {
+            images,
+            ..NewRun::new(repo, branch, &text, defaults.model())
+        })
     }
 
     pub async fn create_in_cloud(&self, new: &NewRun) -> Result<RunId> {
@@ -113,33 +123,42 @@ impl Runs {
         Ok(in_cloud(run.id))
     }
 
-    /// Leave `text` for the run's agent. In the cloud, if no reply came it
+    /// Leave `message` for the run's agent. In the cloud, if no reply came it
     /// may or may not have arrived: see [`lost`] and [`Runs::arrived`].
-    pub async fn send_message(&self, run: &RunId, text: &str) -> Result<()> {
+    pub async fn send_message(&self, run: &RunId, message: impl Into<Message>) -> Result<()> {
         match run.place {
-            Place::Here => self.service.send_message(&run.id, text).await,
-            Place::Cloud => Ok(self.client()?.send_message(&run.id, text).await?),
+            Place::Here => self.service.send_message(&run.id, message).await,
+            Place::Cloud => Ok(self.client()?.send_message(&run.id, message).await?),
         }
     }
 
-    /// Whether `text`, sent when the run had saved `after` events and
-    /// `already` of the same text were waiting, has arrived since.
+    /// An image of the run's conversation, if it is there.
+    pub async fn image(&self, run: &RunId, id: &str) -> Result<Option<Picture>> {
+        match run.place {
+            Place::Here => self.service.image(&run.id, id).await,
+            Place::Cloud => Ok(self.client()?.image(&run.id, id).await?),
+        }
+    }
+
+    /// Whether a message that reads `wanted`, sent when the run had saved
+    /// `after` events and `already` that read the same were waiting, has
+    /// arrived since. See [`said`] for how one with images reads.
     pub async fn arrived(
         &self,
         run: &RunId,
-        text: &str,
+        wanted: &str,
         after: i64,
         already: usize,
     ) -> Result<bool> {
         let client = self.client()?.with_patience(Duration::from_secs(2));
         let (events, waiting) = client.look(&run.id, after).await?;
-        let text = text.trim();
-        let saved = events
-            .iter()
-            .filter(|event| matches!(event, Event::User { text: said } if said.trim() == text))
-            .count();
-        let waits = waiting.iter().filter(|said| said.trim() == text).count();
-        Ok(saved + waits > already)
+        let saved = events.iter().filter_map(|event| match event {
+            Event::User { text, images } => Some(said(text, images.len())),
+            _ => None,
+        });
+        let all = saved.chain(waiting);
+        let same = all.filter(|said| said.trim() == wanted);
+        Ok(same.count() > already)
     }
 
     pub async fn answer(&self, run: &RunId, call_id: &str, answer: Answer) -> Result<()> {
@@ -336,6 +355,7 @@ mod tests {
     use rig_core::http_client::DynHttpClient;
     use rig_core::test_utils::SequencedHttpClient;
     use runner_core::event::Answerer;
+    use runner_core::picture::MAX_IMAGES;
 
     use super::*;
     use crate::cloud::{Reach, State};
@@ -493,6 +513,38 @@ mod tests {
         next(&mut list, |runs| runs.is_empty()).await;
         assert!(runs.send_message(&there, "more").await.is_err());
         assert!(server.client().runs().await.unwrap().is_empty());
+    }
+
+    /// A PNG of one red pixel.
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn images_go_with_messages_here_and_in_the_cloud() {
+        let (_home, runs, server) = fixture().await;
+        let red: Picture = serde_json::from_value(serde_json::json!(RED)).unwrap();
+        let message = |text: &str, images| Message {
+            text: text.into(),
+            images: vec![red.clone(); images],
+        };
+        let folder = tempfile::tempdir().unwrap();
+        let here = runs.create_here(folder.path(), message("", 1)).await;
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", message("", 1));
+        let new = new.unwrap();
+        let there = runs.create_in_cloud(&new).await.unwrap();
+        for run in [&here.unwrap(), &there] {
+            let kept = runs.image(run, &red.image.id).await.unwrap();
+            assert_eq!(kept.as_ref(), Some(&red));
+            assert_eq!(runs.image(run, "other").await.unwrap(), None);
+        }
+        let many = message("look", MAX_IMAGES + 1);
+        assert!(runs.send_message(&there, many).await.is_err());
+
+        // One that differs only in its images is another message.
+        server.faults().lose_next_reply("/messages");
+        let error = runs.send_message(&there, message("look", 1)).await;
+        assert!(lost(&error.unwrap_err()));
+        assert!(runs.arrived(&there, "look [1 image]", 0, 0).await.unwrap());
+        assert!(!runs.arrived(&there, "look", 0, 0).await.unwrap());
     }
 
     #[tokio::test(flavor = "multi_thread")]

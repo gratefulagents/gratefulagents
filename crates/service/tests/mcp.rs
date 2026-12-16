@@ -16,13 +16,16 @@ use std::time::{Duration, Instant};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use runner_core::connectors::Connector;
-use runner_core::event::{Answer, Call, Event, Outcome, ToolStatus};
+use runner_core::event::{Answer, Call, Event, Image, Outcome, ToolStatus};
 use runner_core::mcp::{Server, Status};
 use serde_json::{Value, json};
 use service::{Run, Service, Update, project_file};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
+
+/// A PNG of one red pixel.
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -49,6 +52,7 @@ fn main() -> ExitCode {
         servers_that_never_start_do_not_hold_up_the_run,
         stopping_during_a_call_leaves_no_process,
         long_output_is_shortened_and_kept,
+        an_image_from_a_tool_is_shown_to_the_model,
         clashing_names_reach_their_own_tools,
         many_tools_are_found_rather_than_listed,
         each_call_goes_to_the_reviewer,
@@ -141,7 +145,7 @@ fn serve(kind: &str, log: &Path) {
     let tools: Vec<String> = match kind {
         "many" => (0..60).map(|n| format!("tool{n}")).collect(),
         _ => [
-            "echo", "other", "hang", "crash", "sleep", "long", "do.it", "do_it",
+            "echo", "other", "hang", "crash", "sleep", "long", "image", "do.it", "do_it",
         ]
         .map(String::from)
         .into_iter()
@@ -169,6 +173,20 @@ fn serve(kind: &str, log: &Path) {
                         .unwrap();
                     std::fs::write(path.as_str().unwrap(), child.id().to_string()).unwrap();
                     started.push(child);
+                    continue;
+                }
+                "image" => {
+                    let uri = "shot://2";
+                    let result = json!({"content": [
+                        {"type": "text", "text": "Here it is."},
+                        {"type": "image", "mimeType": "image/jpeg", "data": RED},
+                        {"type": "image", "mimeType": "image/png", "data": "aGVsbG8="},
+                        {"type": "resource",
+                         "resource": {"uri": uri, "mimeType": "image/png", "blob": RED}},
+                    ]});
+                    let reply = json!({"jsonrpc": "2.0", "id": message["id"], "result": result});
+                    writeln!(out, "{reply}").unwrap();
+                    out.flush().unwrap();
                     continue;
                 }
                 "long" => {
@@ -496,6 +514,7 @@ fn result(updates: &[Update], id: &str) -> (ToolStatus, String) {
             call_id,
             status,
             output,
+            ..
         } if call_id == id => Some((*status, output.clone())),
         _ => None,
     });
@@ -766,6 +785,42 @@ async fn long_output_is_shortened_and_kept() {
     assert!(log(&full).contains("\n10000\n"));
 }
 
+async fn an_image_from_a_tool_is_shown_to_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(
+        [
+            calls("c1", "mcp__t__image", json!({})),
+            undecided(),
+            MockHttpResponse::success(json!({"models": []}).to_string()),
+            says("It is red."),
+        ],
+        json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
+    )
+    .await;
+    let run = fixture.start("go").await;
+    asked(&fixture.service, &run, "c1").await;
+    fixture.answer(&run, "c1", Answer::Once).await;
+    let updates = finished(&fixture.service, &run).await;
+    let (status, output) = result(&updates, "c1");
+    assert_eq!(status, ToolStatus::Ok);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines[..2], ["Here it is.", "[image 1]"]);
+    assert!(lines[2].contains("not a PNG"), "{output}");
+    assert_eq!(lines[3..], ["[shot://2]", "[image 2]"]);
+
+    let images: Vec<&Image> = saved(&updates)
+        .into_iter()
+        .flat_map(Event::images)
+        .collect();
+    assert_eq!(images.len(), 2);
+    let kept = fixture.service.image(&run.id, &images[0].id).await.unwrap();
+    assert_eq!(kept.unwrap().image, *images[0]);
+    let last: Value = serde_json::from_slice(&fixture.http.requests()[3].body).unwrap();
+    let output = &last["input"].as_array().unwrap().last().unwrap()["output"];
+    assert_eq!(output[1]["type"], "input_image", "{output:#}");
+    assert_eq!(output[2]["type"], "input_image", "{output:#}");
+}
+
 async fn clashing_names_reach_their_own_tools() {
     let dir = tempfile::tempdir().unwrap();
     let (t_log, u_log) = (dir.path().join("t"), dir.path().join("u"));
@@ -793,7 +848,7 @@ async fn clashing_names_reach_their_own_tools() {
         .iter()
         .filter(|name| name.starts_with("mcp__"))
         .collect();
-    assert_eq!(mcp.len(), 18, "{names:#?}");
+    assert_eq!(mcp.len(), 20, "{names:#?}");
     assert_eq!(
         names.iter().collect::<HashSet<_>>().len(),
         names.len(),
@@ -1158,7 +1213,7 @@ async fn signing_in_and_refreshing() {
     };
     let outputs = fixture.home.path().join("outputs");
     let never = CancellationToken::new();
-    let (status, output) = checked.call(&call("c1"), &outputs, &never).await.unwrap();
+    let (status, output, _) = checked.call(&call("c1"), &outputs, &never).await.unwrap();
     assert_eq!(
         (status, output.as_str()),
         (ToolStatus::Ok, r#"echo {"text":"c1"}"#)
@@ -1166,7 +1221,7 @@ async fn signing_in_and_refreshing() {
 
     // Past its two seconds, the token is refreshed before the next call.
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    let (status, output) = checked.call(&call("c2"), &outputs, &never).await.unwrap();
+    let (status, output, _) = checked.call(&call("c2"), &outputs, &never).await.unwrap();
     assert_eq!(status, ToolStatus::Ok, "{output}");
     let grants = authority.lock().unwrap().grants.clone();
     assert_eq!(grants, ["authorization_code", "refresh_token"]);

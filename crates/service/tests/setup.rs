@@ -358,6 +358,7 @@ fn result(updates: &[Update], id: &str) -> (ToolStatus, String) {
             call_id,
             status,
             output,
+            ..
         } if call_id == id => Some((*status, output.clone())),
         _ => None,
     });
