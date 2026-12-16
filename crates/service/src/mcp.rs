@@ -4,13 +4,17 @@
 //! can list servers in `.grateful/mcp.json`, but starting one runs a command
 //! the project chose, so one starts only once the user trusts it exactly as
 //! it is written: a changed command has to be trusted again.
+//!
+//! Only those start in the project's folder. The user's own start in their
+//! home folder, or a project could replace what they run: `npx` prefers a
+//! package in the folder it starts in, and reads where to get others there.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use runner_core::mcp::{self, Config, Server, Servers, Status};
+use runner_core::mcp::{self, Config, Server, Servers, Status, ToStart};
 
 use crate::{Service, lock};
 
@@ -155,11 +159,7 @@ impl Service {
     /// Start the servers that may start for work in `workspace`, to see how
     /// they are. Dropping them stops them, as does shutting down.
     pub fn check_mcp_servers(&self, workspace: Option<&Path>) -> Arc<Servers> {
-        let dir = workspace
-            .map(Path::to_owned)
-            .or_else(std::env::home_dir)
-            .unwrap_or_else(|| self.0.home.clone());
-        let servers = Arc::new(Servers::start(self.usable(workspace), &dir, &self.0.home));
+        let servers = Arc::new(Servers::start(self.usable(workspace), &self.0.home));
         let mut checks = lock(&self.0.checks);
         checks.retain(|check| check.strong_count() > 0);
         checks.push(Arc::downgrade(&servers));
@@ -177,15 +177,15 @@ impl Service {
         let mut all = lock(&self.0.servers);
         let servers = all.entry(id.to_owned()).or_insert_with(|| {
             let usable = self.usable(Some(workspace));
-            Arc::new(Servers::start(usable, workspace, &self.0.home))
+            Arc::new(Servers::start(usable, &self.0.home))
         });
         servers.clone()
     }
 
-    /// The servers that may start for work in `workspace`, with why a
-    /// project's server may not, and a broken settings file in place of its
-    /// servers.
-    fn usable(&self, workspace: Option<&Path>) -> Vec<(String, Result<Server, String>)> {
+    /// The servers for work in `workspace`, with why a project's server may
+    /// not start, and a broken settings file in place of its servers.
+    fn usable(&self, workspace: Option<&Path>) -> Vec<ToStart> {
+        let own = std::env::home_dir().unwrap_or_else(|| self.0.home.clone());
         let (servers, broken) = match self.mcp_servers(workspace) {
             Ok(servers) => (servers, None),
             Err(error) => (
@@ -196,9 +196,15 @@ impl Service {
         servers
             .into_iter()
             .filter(|server| !server.shadowed && !server.server.disabled)
-            .map(|server| match server.trusted {
-                true => (server.name, Ok(server.server)),
-                false => (server.name, Err(UNTRUSTED.to_owned())),
+            .map(|server| {
+                let dir = match workspace {
+                    Some(workspace) if server.project => workspace.to_owned(),
+                    _ => own.clone(),
+                };
+                match server.trusted {
+                    true => (server.name, Ok((server.server, dir))),
+                    false => (server.name, Err(UNTRUSTED.to_owned())),
+                }
             })
             .chain(broken.map(|why| ("settings".to_owned(), Err(why))))
             .collect()

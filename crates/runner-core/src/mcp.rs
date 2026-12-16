@@ -237,6 +237,9 @@ pub fn parts(name: &str) -> Option<(&str, &str)> {
     name.strip_prefix(PREFIX)?.split_once("__")
 }
 
+/// A server by name, with the folder to start it in, or why it cannot start.
+pub type ToStart = (String, Result<(Server, PathBuf), String>);
+
 /// The servers of one run, while it works or waits for the user. Dropping
 /// them stops them, and every process they started.
 #[derive(Default)]
@@ -301,18 +304,17 @@ impl Drop for Running {
 }
 
 impl Servers {
-    /// Start `servers` for work in `workspace`, or say why one cannot start.
-    /// Each starts in its own time; see [`Servers::ready`]. What a program
-    /// writes to its error output goes to `logs`.
-    pub fn start(
-        servers: Vec<(String, Result<Server, String>)>,
-        workspace: &Path,
-        home: &Path,
-    ) -> Self {
+    /// Start `servers`. Each starts in its own time; see [`Servers::ready`].
+    /// What a program writes to its error output goes to the logs in `home`.
+    ///
+    /// The folder matters: `npx` and others run a package that is in it
+    /// rather than the one they are asked for. So a server may start in a
+    /// project only if the user trusts the project with that.
+    pub fn start(servers: Vec<ToStart>, home: &Path) -> Self {
         Self(
             servers
                 .into_iter()
-                .map(|(name, server)| Running::start(name, server, workspace, home))
+                .map(|(name, server)| Running::start(name, server, home))
                 .collect(),
         )
     }
@@ -523,17 +525,17 @@ impl Servers {
 }
 
 impl Running {
-    fn start(name: String, server: Result<Server, String>, workspace: &Path, home: &Path) -> Self {
-        let server = server.and_then(|server| {
+    fn start(name: String, server: Result<(Server, PathBuf), String>, home: &Path) -> Self {
+        let server = server.and_then(|(server, dir)| {
             check_name(&name)
                 .and_then(|()| server.check())
                 .map_err(|error| format!("{error:#}"))?;
             match server.disabled {
                 true => Err("the user switched it off".to_owned()),
-                false => Ok(server),
+                false => Ok((server, dir)),
             }
         });
-        let server = match server {
+        let (server, dir) = match server {
             Ok(server) => server,
             Err(why) => {
                 return Self {
@@ -548,9 +550,9 @@ impl Running {
         let limit = server.startup_timeout_seconds.unwrap_or(STARTUP_TIMEOUT);
         let state = watch::Sender::new(State::Starting);
         let setting = state.clone();
-        let (named, workspace, home) = (name.clone(), workspace.to_owned(), home.to_owned());
+        let (named, home) = (name.clone(), home.to_owned());
         let task = tokio::spawn(async move {
-            let started = connect(&named, &server, &workspace, &home);
+            let started = connect(&named, &server, &dir, &home);
             let state = match tokio::time::timeout(Duration::from_secs(limit), started).await {
                 Ok(Ok(connection)) => State::Ready(Arc::new(connection)),
                 Ok(Err(error)) if error.is::<SignInNeeded>() => State::SignIn,
@@ -680,10 +682,10 @@ fn client() -> ClientConfig {
     ClientConfig::new(ClientCapabilities::default(), us)
 }
 
-async fn connect(name: &str, server: &Server, workspace: &Path, home: &Path) -> Result<Connection> {
+async fn connect(name: &str, server: &Server, dir: &Path, home: &Path) -> Result<Connection> {
     let (service, process) = match (&server.command, &server.url) {
         (Some(command), _) => {
-            let (service, process) = run(name, server, command, workspace, home).await?;
+            let (service, process) = run(name, server, command, dir, home).await?;
             (service, Some(process))
         }
         (None, Some(url)) => (reach(server, &expand(url)?, home).await?, None),
@@ -708,13 +710,13 @@ async fn connect(name: &str, server: &Server, workspace: &Path, home: &Path) -> 
     })
 }
 
-/// Start the program a server is, through the user's shell, so that it finds
-/// the same programs they do.
+/// Start the program a server is in `dir`, through the user's shell, so that
+/// it finds the same programs they do.
 async fn run(
     name: &str,
     server: &Server,
     command: &str,
-    workspace: &Path,
+    dir: &Path,
     home: &Path,
 ) -> Result<(RunningService<RoleClient, ClientConfig>, Process)> {
     let command = expand(command)?;
@@ -740,7 +742,7 @@ async fn run(
         .args(&args)
         .env_clear()
         .envs(env)
-        .current_dir(workspace)
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(errors)
@@ -788,11 +790,24 @@ async fn reach(
             .with_context(|| format!("the value of {name} cannot be sent"))?;
         headers.insert(name, value);
     }
+    // The headers may hold secrets, so a redirect may not take them elsewhere.
+    let web = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            let from = attempt.previous().last().map(reqwest::Url::origin);
+            if from.is_some_and(|from| from == attempt.url().origin())
+                && attempt.previous().len() <= 5
+            {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
+        .build()?;
     // Given its own credentials, it needs no sign-in.
     let own = headers.contains_key(&http::header::AUTHORIZATION);
     let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers);
     let started = if own {
-        let transport = StreamableHttpClientTransport::with_client(reqwest::Client::new(), config);
+        let transport = StreamableHttpClientTransport::with_client(web, config);
         client().serve(transport).await
     } else {
         let mut manager = AuthorizationManager::new(url).await?;
@@ -801,7 +816,7 @@ async fn reach(
             .initialize_from_store()
             .await
             .context("could not use the saved sign-in")?;
-        let client_with_auth = AuthClient::new(reqwest::Client::new(), manager);
+        let client_with_auth = AuthClient::new(web, manager);
         let transport = StreamableHttpClientTransport::with_client(client_with_auth, config);
         client().serve(transport).await
     };
@@ -1121,7 +1136,11 @@ pub async fn sign_in(server: &Server, home: &Path, open: impl FnOnce(String)) ->
     let answer = loop {
         let (mut stream, _) = listener.accept().await?;
         let mut request = vec![0; 16 * 1024];
-        let read = stream.read(&mut request).await.unwrap_or(0);
+        // A browser may open connections that it then sends nothing on.
+        let read = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut request));
+        let Ok(Ok(read)) = read.await else {
+            continue;
+        };
         let request = String::from_utf8_lossy(&request[..read]);
         let target = request
             .strip_prefix("GET ")

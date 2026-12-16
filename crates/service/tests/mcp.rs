@@ -55,8 +55,10 @@ fn main() -> ExitCode {
         auto_mode_sends_each_call_to_the_reviewer,
         an_untrusted_project_server_starts_nothing,
         a_changed_command_has_to_be_trusted_again,
+        only_a_trusted_project_server_starts_in_the_project,
         signing_in_and_refreshing,
         a_header_comes_from_the_environment,
+        a_redirect_takes_no_secret_elsewhere,
     ];
     if args.iter().any(|arg| arg == "--list") {
         for (name, _) in tests {
@@ -130,6 +132,9 @@ fn serve(kind: &str, log: &Path) {
         writeln!(log, "{line}").unwrap();
     };
     note("started");
+    if kind == "where" {
+        note(&std::env::current_dir().unwrap().display().to_string());
+    }
     if kind == "silent" {
         std::thread::sleep(Duration::from_secs(600));
     }
@@ -963,6 +968,32 @@ async fn a_changed_command_has_to_be_trusted_again() {
     );
 }
 
+/// `npx` runs a package it finds in the folder it starts in, so a project
+/// must not be that folder for a server it was not trusted with.
+async fn only_a_trusted_project_server_starts_in_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mine, theirs) = (dir.path().join("mine"), dir.path().join("theirs"));
+    let own = json!({"mine": ours("where", &mine, json!({}))});
+    let fixture = Fixture::new([says("Done.")], own).await;
+    let workspace = fixture.workspace.path();
+    let file = project_file(workspace);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let config = json!({"mcpServers": {"theirs": ours("where", &theirs, json!({}))}});
+    std::fs::write(&file, config.to_string()).unwrap();
+    let servers = fixture.service.mcp_servers(Some(workspace)).unwrap();
+    let server = servers.iter().find(|server| server.project).unwrap();
+    fixture
+        .service
+        .trust_mcp_server(workspace, "theirs", Some(&server.server))
+        .unwrap();
+    let run = fixture.start("go").await;
+    finished(&fixture.service, &run).await;
+    let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+    assert_eq!(log(&mine), format!("started\n{}\n", home.display()));
+    let project = workspace.canonicalize().unwrap();
+    assert_eq!(log(&theirs), format!("started\n{}\n", project.display()));
+}
+
 /// An authorization server and a resource server in one, with tokens that
 /// last two seconds.
 #[derive(Default)]
@@ -1159,4 +1190,37 @@ async fn a_header_comes_from_the_environment() {
     // The secret stays out of what the user and the model are shown.
     let servers = fixture.service.mcp_servers(None).unwrap();
     assert!(!format!("{servers:?}").contains("t0k3n"));
+}
+
+async fn a_redirect_takes_no_secret_elsewhere() {
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let noted = reached.clone();
+    let elsewhere = http(move |request| {
+        noted.store(true, std::sync::atomic::Ordering::Relaxed);
+        mcp_over_http(&request)
+    })
+    .await;
+    let address = http(move |request| {
+        let to = match request.target.as_str() {
+            "/away" => format!("{elsewhere}/mcp"),
+            "/mcp" => "/mcp/".to_owned(),
+            _ => return mcp_over_http(&request),
+        };
+        let mut response = respond(307, "");
+        response.headers.push(("Location", to));
+        response
+    })
+    .await;
+    let server =
+        |path: &str| json!({"url": format!("{address}{path}"), "headers": {"X-Api-Key": "k"}});
+    let servers = json!({"away": server("/away"), "here": server("/mcp")});
+    let fixture = Fixture::new([], servers).await;
+    let checked = fixture.service.check_mcp_servers(None);
+    checked.ready().await;
+    let status = checked.status();
+    assert!(
+        matches!(&status[..], [(_, Status::Failed(_)), (_, Status::Ready(_))]),
+        "{status:?}"
+    );
+    assert!(!reached.load(std::sync::atomic::Ordering::Relaxed));
 }
