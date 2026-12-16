@@ -107,6 +107,10 @@ pub fn repository(repo: &str) -> String {
     }
 }
 
+/// The shortest secret: a shorter one would be hidden wherever its letters
+/// show, all over what commands print.
+const MIN_SECRET: usize = 6;
+
 impl PushEnvironment {
     /// This environment with its repository as runs name it, or what is wrong
     /// with it.
@@ -140,6 +144,17 @@ impl PushEnvironment {
             if self.variables.contains_key(name) && self.secrets.contains_key(name) {
                 return Err(bad(format!("{name} is both a variable and a secret.")));
             }
+        }
+        let short = self.secrets.iter().find(|(_, value)| {
+            value
+                .as_ref()
+                .is_some_and(|value| value.chars().count() < MIN_SECRET)
+        });
+        if let Some((name, _)) = short {
+            return Err(bad(format!(
+                "{name} is too short to hide wherever it shows: a secret has at least \
+                 {MIN_SECRET} characters. Make it a variable instead."
+            )));
         }
         let values = self
             .variables
@@ -193,7 +208,7 @@ mod tests {
             repo: "https://github.com/acme/web.git".into(),
             script: "cargo fetch".into(),
             variables: [("RUST_LOG".to_owned(), "debug".to_owned())].into(),
-            secrets: [("NPM_TOKEN".to_owned(), Some("npm_x".to_owned()))].into(),
+            secrets: [("NPM_TOKEN".to_owned(), Some("npm_x1".to_owned()))].into(),
         };
         assert_eq!(
             good.clone().checked().unwrap().repo,
@@ -217,6 +232,14 @@ mod tests {
         ] {
             assert_eq!(bad.checked().unwrap_err().code, Code::BadRequest);
         }
-        assert!(!format!("{good:?}").contains("npm_x"));
+        assert!(!format!("{good:?}").contains("npm_x1"));
+        // Too short to hide wherever its letters show; kept as it is, it is.
+        let short = |value: Option<&str>| PushEnvironment {
+            secrets: [("FLAG".to_owned(), value.map(str::to_owned))].into(),
+            ..good.clone()
+        };
+        let said = short(Some("true")).checked().unwrap_err().message;
+        assert!(said.contains("Make it a variable"), "{said}");
+        assert!(short(None).checked().is_ok());
     }
 }

@@ -306,7 +306,7 @@ impl Tools {
     fn hidden(&self) -> Vec<(String, String)> {
         let github = self.github.iter();
         let token = github.map(|github| ("GitHub token".to_owned(), github.token.clone()));
-        token.chain(self.secrets.iter().cloned()).collect()
+        crate::commands::to_hide(token.chain(self.secrets.iter().cloned()))
     }
 
     /// The tools to offer the model after `events`.
@@ -903,7 +903,10 @@ mod tests {
             }),
             // As if a command could find the token after all.
             env: vec![("GH_TOKEN".into(), "github_pat_secret".into())],
-            secrets: vec![("DEPLOY_KEY".into(), "deploy-6c1d0e83".into())],
+            secrets: vec![
+                ("DEPLOY_KEY".into(), "deploy-6c1d0e83".into()),
+                ("SSH_KEY".into(), SSH_KEY.into()),
+            ],
         }
     }
 
@@ -971,6 +974,26 @@ mod tests {
         std::fs::write(dir.path().join("kept"), "t=github_pat_secret\n").unwrap();
         let (_, output) = call(dir.path(), "read_file", json!({"path": "kept"}), &cancel).await;
         assert!(output.contains("t=[GitHub token]"), "{output}");
+    }
+
+    /// A secret of several lines, as a key file has.
+    const SSH_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\nAAAAC3NzaC1lZDI1NTE5AAAAIOlook\n-----END OPENSSH PRIVATE KEY-----\n";
+
+    #[tokio::test]
+    async fn a_secret_of_several_lines_is_hidden_line_by_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        std::fs::write(dir.path().join("id"), SSH_KEY).unwrap();
+        let (_, read) = call(dir.path(), "read_file", json!({"path": "id"}), &cancel).await;
+        // As a terminal shows it, each line ends with a return as well.
+        let command = "sed 's/$/\\r/' id; printf '%s' \"$SSH_KEY\" | head -c 20";
+        let (_, shown) = call(dir.path(), "shell", json!({"command": command}), &cancel).await;
+        for output in [&read, &shown] {
+            for line in SSH_KEY.lines().filter(|line| line.len() >= 16) {
+                assert!(!output.contains(line), "{line:?} shows in {output}");
+            }
+            assert!(output.contains("[SSH_KEY]"), "{output}");
+        }
     }
 
     #[test]

@@ -15,6 +15,8 @@ use tokio::process::Command;
 const TIME: Duration = Duration::from_secs(20 * 60);
 /// How much of the end of a failed script's output the user is shown.
 const SHOWN: usize = 20;
+/// How much of the end of what a script printed is kept, in bytes.
+const KEPT: u64 = 16 << 20;
 
 /// Run the setup script of `environment` in `workspace`, unless it ran on
 /// this disk already as it is now. Its commands get `env` and the
@@ -54,8 +56,7 @@ pub async fn set_up(
     // Stops what it started too, however this ends.
     let _group = runner_core::tools::Group::of(&child);
     let ended = tokio::time::timeout(TIME, child.wait()).await;
-    let printed = std::fs::read_to_string(&log).unwrap_or_default();
-    let printed = runner_core::commands::hide(&printed, hidden);
+    let printed = runner_core::commands::hide(&end_of(&log), hidden);
     let _ = std::fs::write(&log, &printed);
     let how = match ended {
         Ok(Ok(status)) if status.success() => {
@@ -71,4 +72,67 @@ pub async fn set_up(
         "The repository's setup script failed, so the agent did not start: {how}. Change it \
          under Cloud in the app, then send a message to try again. The end of what it printed:\n{last}"
     ))
+}
+
+/// The last [`KEPT`] bytes of the file at `log`, as text even where they are
+/// not.
+fn end_of(log: &Path) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(log) else {
+        return String::new();
+    };
+    let size = file.metadata().map_or(0, |meta| meta.len());
+    let _ = file.seek(SeekFrom::Start(size.saturating_sub(KEPT)));
+    let mut bytes = Vec::new();
+    let _ = file.take(KEPT).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn environment(script: &str) -> Environment {
+        Environment {
+            repo: "https://example.com/team/repo".into(),
+            script: script.into(),
+            variables: Default::default(),
+            secrets: [("TOKEN".to_owned(), "token-6c1d0e83".to_owned())].into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_script_that_prints_what_is_not_text_still_says_why_it_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "printf 'bad \\377 byte\\n'; echo \"cannot install with $TOKEN\"; exit 3";
+        let hidden = [("TOKEN".to_owned(), "token-6c1d0e83".to_owned())];
+        let why = set_up(&environment(script), dir.path(), dir.path(), &[], &hidden)
+            .await
+            .unwrap_err();
+        assert!(why.contains("cannot install with [TOKEN]"), "{why}");
+        assert!(why.contains("exit status: 3"), "{why}");
+        let log = std::fs::read_to_string(dir.path().join("outputs/setup.log")).unwrap();
+        assert!(
+            log.contains("bad \u{fffd} byte") && !log.contains("token-6c1d"),
+            "{log}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_long_output_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = format!(
+            "head -c {} /dev/zero | tr '\\0' x; echo; echo the end",
+            KEPT + 4096
+        );
+        set_up(&environment(&script), dir.path(), dir.path(), &[], &[])
+            .await
+            .unwrap();
+        let log = std::fs::read_to_string(dir.path().join("outputs/setup.log")).unwrap();
+        assert!(
+            log.len() as u64 <= KEPT && log.ends_with("the end\n"),
+            "{}",
+            log.len()
+        );
+    }
 }

@@ -545,6 +545,26 @@ async fn copy(terminal: Arc<AsyncFd<OwnedFd>>, mut file: File) {
 
 /// `text` with each value in `hidden` written as `[its name]`, the longest
 /// first, as one may hold another.
+/// What to hide of the values `named`: each whole, and each line of 16
+/// characters or more of one of several lines, so that it is hidden too
+/// where it shows a line at a time, as with line numbers or a terminal's.
+pub fn to_hide(named: impl IntoIterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let mut hidden = Vec::new();
+    for (name, value) in named {
+        let lines: Vec<String> = match value.contains('\n') {
+            true => value
+                .lines()
+                .map(|line| line.trim_end_matches('\r').trim().to_owned())
+                .filter(|line| line.chars().count() >= 16)
+                .collect(),
+            false => Vec::new(),
+        };
+        hidden.push((name.clone(), value));
+        hidden.extend(lines.into_iter().map(|line| (name.clone(), line)));
+    }
+    hidden
+}
+
 pub fn hide(text: &str, hidden: &[(String, String)]) -> String {
     let mut hidden: Vec<&(String, String)> = hidden
         .iter()

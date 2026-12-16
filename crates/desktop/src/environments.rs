@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use api::{EnvironmentStatus, PushEnvironment};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter, DialogId};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
@@ -31,8 +31,13 @@ pub struct Environments {
     kept: Option<Vec<EnvironmentStatus>>,
     busy: bool,
     error: Option<SharedString>,
-    /// What is wrong with what is written in the dialog.
+    /// What is wrong with what is written in the dialog, or why the server
+    /// would not keep it.
     wrong: Option<SharedString>,
+    /// The dialog open now, which closes once the server has what it says.
+    dialog: Option<DialogId>,
+    /// Whether the server is being given what the dialog says.
+    saving: bool,
     _watching: Task<()>,
 }
 
@@ -64,6 +69,8 @@ impl Environments {
             busy: false,
             error: None,
             wrong: None,
+            dialog: None,
+            saving: false,
             _watching: watching,
         }
     }
@@ -101,17 +108,61 @@ impl Environments {
         cx.notify();
     }
 
-    fn push(&mut self, push: PushEnvironment, cx: &mut Context<Self>) {
+    /// Give the server what the dialog says, and close it once the server
+    /// has it. If it fails, what was typed stays, with why.
+    fn save(&mut self, push: PushEnvironment, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.cloud.client() else {
             return;
         };
-        self.work(
-            async move {
-                client.push_environment(&push).await?;
-                client.environments().await
-            },
-            cx,
-        );
+        self.saving = true;
+        self.wrong = None;
+        let work = tokio::spawn(async move {
+            client.push_environment(&push).await?;
+            client.environments().await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let done = work.await;
+            this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                match done {
+                    Ok(Ok(kept)) => {
+                        this.kept = Some(kept);
+                        if let Some(dialog) = this.dialog.take() {
+                            window.close_dialog_by_id(dialog, cx);
+                        }
+                    }
+                    Ok(Err(error)) => this.wrong = Some(error.message.into()),
+                    Err(error) => this.wrong = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ask before forgetting `repo`'s, as its secrets go for good.
+    fn ask_forget(&mut self, repo: String, window: &mut Window, cx: &mut Context<Self>) {
+        let words = SharedString::from(format!(
+            "The setup script, variables and secrets of {repo} are deleted from the server for \
+             good: nobody can read the secrets back. Runs on it then start on the image as it is."
+        ));
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (this, repo) = (this.clone(), repo.clone());
+            dialog
+                .title("Forget this repository’s machine?")
+                .description(words.clone())
+                .ok_text("Forget")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.forget(repo.clone(), cx))
+                        .ok();
+                    true
+                })
+        });
     }
 
     fn forget(&mut self, repo: String, cx: &mut Context<Self>) {
@@ -154,14 +205,17 @@ impl Environments {
         let variables = old
             .variables
             .iter()
-            .map(|(name, value)| format!("{name}={value}\n"));
+            .map(|(name, value)| match value.contains('\n') {
+                true => format!("{name}=\"{value}\"\n"),
+                false => format!("{name}={value}\n"),
+            });
         let variables = area(variables.collect(), "NODE_ENV=test", window, cx);
         let secrets = old.secrets.iter().map(|name| format!("{name}\n"));
         let secrets = area(secrets.collect(), "NPM_TOKEN=…", window, cx);
         let kept = old.secrets.clone();
         self.wrong = None;
         let this = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        let dialog = window.open_dialog(cx, move |dialog, _, cx| {
             let wrong = this.upgrade().and_then(|this| this.read(cx).wrong.clone());
             let field = |name: &'static str, about: Option<&'static str>, cx: &App| {
                 v_flex()
@@ -210,8 +264,9 @@ impl Environments {
                 .child(field(
                     "Secrets",
                     Some(
-                        "One NAME=value a line. A name alone keeps the value the server has; one \
-                         left out is forgotten.",
+                        "One NAME=value a line, or a value of several lines in quotes, such as \
+                         a key: NAME=\"-----BEGIN… up to the closing quote. A name alone keeps \
+                         the value the server has; one left out is forgotten.",
                     ),
                     cx,
                 ).child(boxed(&secrets, "Secrets", cx)))
@@ -231,7 +286,7 @@ impl Environments {
                             DialogAction::new().child(Button::new("keep").primary().label("Save")),
                         )),
                 )
-                .on_ok(move |_, _, cx| {
+                .on_ok(move |_, window, cx| {
                     let (repo, script, variables, secrets) = &typed;
                     let push = written(
                         repo.read(cx).value().as_ref(),
@@ -240,23 +295,44 @@ impl Environments {
                         secrets.read(cx).value().as_ref(),
                         &kept,
                     );
-                    this.update(cx, |this, cx| match push {
-                        Ok(push) => {
-                            this.wrong = None;
-                            this.push(push, cx);
-                            true
+                    // It stays open until the server has it.
+                    this.update(cx, |this, cx| {
+                        if this.saving {
+                            return;
                         }
-                        Err(wrong) => {
-                            this.wrong = Some(wrong.into());
-                            cx.notify();
-                            false
+                        match push.and_then(|push| new_one(this.kept.as_deref(), push, changing)) {
+                            Ok(push) => this.save(push, window, cx),
+                            Err(wrong) => {
+                                this.wrong = Some(wrong.into());
+                                cx.notify();
+                            }
                         }
                     })
-                    .unwrap_or(true)
+                    .ok();
+                    false
                 })
         });
+        self.dialog = Some(dialog);
         cx.notify();
     }
+}
+
+/// `push`, unless it is a new one for a repository in `kept`, the list just
+/// read: saving it would replace that one, its secrets and all.
+fn new_one(
+    kept: Option<&[EnvironmentStatus]>,
+    push: PushEnvironment,
+    changing: bool,
+) -> Result<PushEnvironment, String> {
+    let mut there = kept.unwrap_or_default().iter();
+    if !changing && there.any(|status| api::repository(&status.repo) == api::repository(&push.repo))
+    {
+        return Err(format!(
+            "{} is in the list already. Change it there.",
+            push.repo
+        ));
+    }
+    Ok(push)
 }
 
 /// What the user wrote in the dialog as what the server is given, or what is
@@ -291,11 +367,14 @@ fn written(
     push.checked().map_err(|error| error.message)
 }
 
-/// Each line `NAME=value`, or `NAME` alone, of `text`. Blank lines and those
-/// that start with # are left out.
+/// Each line `NAME=value`, or `NAME` alone, of `text`. A value that opens
+/// a quote it does not close goes on over the lines up to the one that ends
+/// with it, as in a `.env` file, and is what is between the quotes. Blank
+/// lines and those that start with # are left out.
 fn lines(text: &str, what: &str) -> Result<BTreeMap<String, Option<String>>, String> {
     let mut named = BTreeMap::new();
-    for line in text.lines().map(|line| line.trim_end_matches('\r')) {
+    let mut lines = text.lines().map(|line| line.trim_end_matches('\r'));
+    while let Some(line) = lines.next() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
@@ -303,11 +382,35 @@ fn lines(text: &str, what: &str) -> Result<BTreeMap<String, Option<String>>, Str
             Some((name, value)) => (name.trim(), Some(value.to_owned())),
             None => (line.trim(), None),
         };
+        let value = match value {
+            Some(value) if value.starts_with('"') && !closed(&value[1..]) => {
+                let mut whole = vec![value[1..].to_owned()];
+                loop {
+                    let Some(next) = lines.next() else {
+                        return Err(format!(
+                            "The value of the {what} {name} opens a quote it does not close."
+                        ));
+                    };
+                    if let Some(last) = next.strip_suffix('"') {
+                        whole.push(last.to_owned());
+                        break;
+                    }
+                    whole.push(next.to_owned());
+                }
+                Some(whole.join("\n"))
+            }
+            value => value,
+        };
         if named.insert(name.to_owned(), value).is_some() {
             return Err(format!("The {what} {name} is given twice."));
         }
     }
     Ok(named)
+}
+
+/// Whether the rest of a value that opened a quote closes it on its line.
+fn closed(rest: &str) -> bool {
+    rest.contains('"')
 }
 
 /// What a repository's machine has, in a line.
@@ -375,8 +478,8 @@ impl Render for Environments {
                                 .ghost()
                                 .label("Forget")
                                 .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.forget(forget.clone(), cx);
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.ask_forget(forget.clone(), window, cx);
                                 })),
                         )
                 });
@@ -422,7 +525,7 @@ impl Render for Environments {
 
 #[cfg(test)]
 mod tests {
-    use super::{lines, summary, written};
+    use super::{lines, new_one, summary, written};
 
     #[test]
     fn what_is_written_is_what_the_server_is_given() {
@@ -431,7 +534,7 @@ mod tests {
             " https://github.com/team/repo.git ",
             "npm ci\n",
             "# for tests\nNODE_ENV=test\n\nURL=https://x.test/?a=b\n",
-            "OLD\nNEW=n=1 \n",
+            "OLD\nNEW=n=1 long \n",
             &kept,
         )
         .unwrap();
@@ -439,7 +542,7 @@ mod tests {
         assert_eq!(push.script, "npm ci");
         assert_eq!(push.variables["URL"], "https://x.test/?a=b");
         assert_eq!(push.secrets["OLD"], None);
-        assert_eq!(push.secrets["NEW"].as_deref(), Some("n=1 "));
+        assert_eq!(push.secrets["NEW"].as_deref(), Some("n=1 long "));
 
         let wrong = |variables: &str, secrets: &str| {
             written(
@@ -471,5 +574,53 @@ mod tests {
             summary(&status),
             "A setup script of 2 lines. Variables: NODE_ENV. Secrets: NPM_TOKEN."
         );
+    }
+
+    #[test]
+    fn a_value_of_several_lines_is_taken_in_quotes_and_hidden_line_by_line() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU\nAAAAC3NzaC1lZDI1NTE5AAAAIOlook\n-----END OPENSSH PRIVATE KEY-----";
+        let secrets = format!("SSH_KEY=\"{key}\"\nAPI=\"quoted\" as typed\nTOKEN=\"one line\"\n");
+        let push = written("https://github.com/team/repo", "", "", &secrets, &[]).unwrap();
+        assert_eq!(push.secrets["SSH_KEY"].as_deref(), Some(key));
+        // One line is as it was typed, quotes and all.
+        assert_eq!(push.secrets["API"].as_deref(), Some("\"quoted\" as typed"));
+        assert_eq!(push.secrets["TOKEN"].as_deref(), Some("\"one line\""));
+        let open = written(
+            "https://github.com/team/repo",
+            "",
+            "",
+            "KEY=\"never closed\nmore",
+            &[],
+        );
+        assert!(open.unwrap_err().contains("does not close"));
+
+        // Shown a line at a time, as read_file numbers them, no line shows.
+        let value = push.secrets["SSH_KEY"].clone().unwrap();
+        let hidden = runner_core::commands::to_hide([("SSH_KEY".to_owned(), value)]);
+        let numbered: String = key
+            .lines()
+            .enumerate()
+            .map(|(at, line)| format!("{:>6}\t{line}\r\n", at + 1))
+            .collect();
+        let shown = runner_core::commands::hide(&numbered, &hidden);
+        for line in key.lines() {
+            assert!(!shown.contains(line), "{line:?} shows in {shown}");
+        }
+    }
+
+    #[test]
+    fn a_repository_in_the_list_is_not_added_again() {
+        let push = written("https://GitHub.com/team/repo.git", "", "", "", &[]).unwrap();
+        let kept = [api::EnvironmentStatus {
+            repo: "https://github.com/team/repo".into(),
+            ..Default::default()
+        }];
+        let refused = new_one(Some(&kept), push.clone(), false).unwrap_err();
+        assert!(
+            refused.contains("is in the list already. Change it there."),
+            "{refused}"
+        );
+        assert!(new_one(Some(&kept), push.clone(), true).is_ok());
+        assert!(new_one(Some(&[]), push, false).is_ok());
     }
 }

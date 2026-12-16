@@ -397,8 +397,6 @@ async fn listen(
     tell.send_replace(Some(why));
 }
 
-/// Clone the run's repository, if its disk has no clone yet, and let the
-/// agent work in it. An error is the code to exit with.
 /// What lasts from turn to turn in the pod.
 #[derive(Clone, Copy)]
 struct Ours<'a> {
@@ -408,6 +406,8 @@ struct Ours<'a> {
     bearer: &'a Bearer,
 }
 
+/// Clone the run's repository, if its disk has no clone yet, and let the
+/// agent work in it. An error is the code to exit with.
 async fn run(
     settings: &Settings,
     client: &RunnerClient,
@@ -504,7 +504,7 @@ async fn run(
     if cloned && !cancel.is_cancelled() {
         let token = loaded.github.iter();
         let token = token.map(|github| ("GitHub token".to_owned(), github.token.clone()));
-        let hidden: Vec<_> = token.chain(secrets.iter().cloned()).collect();
+        let hidden = runner_core::commands::to_hide(token.chain(secrets.iter().cloned()));
         let set_up = machine::set_up(&environment, &workspace, &settings.work, &env, &hidden);
         tokio::select! {
             // The agent then records that the user stopped the run.
