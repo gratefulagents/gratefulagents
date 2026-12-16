@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use crate::memory::Memory;
 use crate::server::LINES;
-use crate::{Client, Ended, Launcher, NoRoom, Run, Runner, RunnerClient, router};
+use crate::{Client, Ended, Launcher, Limits, NoRoom, Run, Runner, RunnerClient, router};
 
 /// The in-memory server, serving on 127.0.0.1 until the last clone is dropped.
 #[derive(Clone)]
@@ -83,6 +83,11 @@ impl TestServer {
     /// Lend runs `github` as it is, with no one asked.
     pub fn lend_github(&self, github: GitHub) {
         self.0.memory.lend_github(github);
+    }
+
+    /// Say `limits` is what is left of the ChatGPT plan.
+    pub fn set_limits(&self, limits: Limits) {
+        self.0.memory.set_limits(limits);
     }
 
     /// What the server asked its launcher to do.

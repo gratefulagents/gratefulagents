@@ -16,8 +16,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT,
-    LeftRunning, LentGitHub, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork,
-    PushGitHub, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
+    LeftRunning, LentGitHub, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun,
+    NextWork, PushGitHub, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -92,6 +92,11 @@ impl Client {
 
     pub async fn github(&self) -> Result<GitHubStatus> {
         self.http.get(routes::GITHUB, None).await
+    }
+
+    /// What is left of the ChatGPT plan the server's sign-in is on.
+    pub async fn limits(&self) -> Result<Limits> {
+        self.http.get(routes::LIMITS, None).await
     }
 
     /// The access to GitHub the server holds, if any, for one use.

@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::event::{self, Answer, Event, Image, Live, Outcome};
+use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
 use service::Update;
@@ -43,6 +43,10 @@ pub struct Transcript {
     live: bool,
     /// The row of the thinking before the reply, while it is written.
     thinking: Option<usize>,
+    /// The tokens of all the run's model calls so far.
+    pub spent: Usage,
+    /// How many tokens the conversation was at its last model call.
+    pub context: Option<u64>,
     waiting: Vec<SharedString>,
     /// The rows that are summed up in one line, unless it is opened.
     folds: Vec<Range<usize>>,
@@ -102,6 +106,8 @@ impl Transcript {
             rows: Vec::new(),
             live: false,
             thinking: None,
+            spent: Usage::default(),
+            context: None,
             waiting: Vec::new(),
             folds: Vec::new(),
             open: HashSet::new(),
@@ -153,8 +159,9 @@ impl Transcript {
                 calls,
                 compacted,
                 native,
-                ..
+                usage,
             } => {
+                self.count(usage);
                 self.thought(&event::thinking(&native), cx);
                 // Keep the row the user is reading, now with its final text.
                 match self.rows.last() {
@@ -291,6 +298,20 @@ impl Transcript {
     fn push_reply(&mut self, text: &str, cx: &mut Context<Self>) {
         let reply = cx.new(|cx| TextViewState::markdown(text, cx));
         self.push(Row::Reply(reply), cx);
+    }
+
+    /// Add the tokens of a model call. One the user stopped counts none.
+    fn count(&mut self, usage: Usage) {
+        if usage.input_tokens == 0 {
+            return;
+        }
+        let spent = &mut self.spent;
+        spent.input_tokens += usage.input_tokens;
+        spent.output_tokens += usage.output_tokens;
+        spent.cached_input_tokens += usage.cached_input_tokens;
+        spent.reasoning_tokens += usage.reasoning_tokens;
+        // What it wrote is read again with the rest next time.
+        self.context = Some(usage.input_tokens + usage.output_tokens);
     }
 
     /// Drop what is shown of a reply and the thinking before it that is

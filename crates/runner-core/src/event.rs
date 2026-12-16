@@ -145,10 +145,22 @@ pub enum Browse {
     },
 }
 
+/// The tokens of one model call.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// All it read, the conversation so far included.
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Of those read, the ones ChatGPT had kept from before.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cached_input_tokens: u64,
+    /// Of those written, the ones it thought with.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reasoning_tokens: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -556,6 +568,24 @@ mod tests {
             panic!("a reviewer's no is a no");
         };
         assert!(why.contains("not asked for"), "{why}");
+    }
+
+    #[test]
+    fn tokens_saved_before_their_details_still_count() {
+        let old = r#"{"type":"assistant","text":"hi","calls":[],"usage":{"input_tokens":3,"output_tokens":1}}"#;
+        let Event::Assistant { usage, .. } = serde_json::from_str(old).unwrap() else {
+            panic!("an assistant event");
+        };
+        let counted = (
+            usage.input_tokens,
+            usage.cached_input_tokens,
+            usage.reasoning_tokens,
+        );
+        assert_eq!(counted, (3, 0, 0));
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            serde_json::json!({"input_tokens": 3, "output_tokens": 1})
+        );
     }
 
     #[test]

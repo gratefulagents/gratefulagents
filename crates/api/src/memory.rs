@@ -14,8 +14,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
-    GitHubStatus, Launcher, LeftRunning, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun,
-    PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, catch_up, title,
+    GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message,
+    NewRun, PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, catch_up, title,
 };
 
 pub(crate) struct Memory {
@@ -36,6 +36,7 @@ struct Shared {
 struct State {
     login: Option<PushLogin>,
     github: Option<GitHub>,
+    limits: Option<Limits>,
     runs: HashMap<String, Entry>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
@@ -121,6 +122,10 @@ impl Memory {
 
     pub(crate) fn lend_github(&self, github: GitHub) {
         self.shared.lock().github = Some(github);
+    }
+
+    pub(crate) fn set_limits(&self, limits: Limits) {
+        self.shared.lock().limits = Some(limits);
     }
 
     /// Apply `change` to `run`, then tell watchers and start what it needs.
@@ -396,6 +401,14 @@ impl Server for Memory {
 
     async fn access_token(&self) -> Result<AccessToken> {
         self.shared.lock().access_token()
+    }
+
+    /// As it was given, for no ChatGPT is asked here.
+    async fn limits(&self) -> Result<Limits> {
+        let state = self.shared.lock();
+        state.access_token()?;
+        let limits = state.limits.clone();
+        limits.ok_or_else(|| Error::new(Code::Unavailable, "ChatGPT did not say."))
     }
 
     async fn github(&self) -> Result<GitHubStatus> {

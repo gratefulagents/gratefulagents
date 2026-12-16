@@ -12,6 +12,9 @@ pub const LOGIN_TOKEN: &str = "/v1/login/token";
 /// GET: [`crate::GitHubStatus`]. PUT [`crate::PushGitHub`]: the same, once
 /// GitHub says whose token it is. DELETE: forget the token.
 pub const GITHUB: &str = "/v1/github";
+/// GET: [`crate::Limits`], what is left of the ChatGPT plan the server's
+/// sign-in is on, as ChatGPT says now.
+pub const LIMITS: &str = "/v1/limits";
 /// GET: [`crate::LentGitHub`], for the app on the desktop.
 pub const GITHUB_TOKEN: &str = "/v1/github/token";
 /// GET: the runs, newest activity first. POST [`crate::NewRun`]: the [`crate::Run`].

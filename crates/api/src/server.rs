@@ -19,8 +19,8 @@ use tokio::sync::mpsc;
 
 use crate::{
     AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LeftRunning,
-    LentGitHub, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin,
-    Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, checked, routes,
+    LentGitHub, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub,
+    PushLogin, Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, checked, routes,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -51,6 +51,9 @@ pub trait Server: Send + Sync + 'static {
     /// An access token that works for at least another minute, refreshed
     /// first if need be, or [`Code::SignedOut`].
     fn access_token(&self) -> impl Future<Output = Result<AccessToken>> + Send;
+    /// What is left of the plan the sign-in is on, or [`Code::Unavailable`]
+    /// if ChatGPT could not say.
+    fn limits(&self) -> impl Future<Output = Result<Limits>> + Send;
 
     fn github(&self) -> impl Future<Output = Result<GitHubStatus>> + Send;
     /// The access to GitHub it is, if there is any.
@@ -191,6 +194,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                 .delete(delete_login::<S>),
         )
         .route(routes::LOGIN_TOKEN, get(access_token::<S>))
+        .route(routes::LIMITS, get(limits::<S>))
         .route(routes::GITHUB_TOKEN, get(github_token::<S>))
         .route(
             routes::GITHUB,
@@ -244,6 +248,10 @@ async fn delete_login<S: Server>(State(server): Shared<S>, _: User) -> Result<Re
 
 async fn access_token<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
     Ok(ok(&server.access_token().await?))
+}
+
+async fn limits<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.limits().await?))
 }
 
 async fn github<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {

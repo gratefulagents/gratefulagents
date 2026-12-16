@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use api::{ChangeRun, Client, Code, NewRun};
+use api::{ChangeRun, Client, Code, Limits, NewRun};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
 use runner_core::picture::{Message, Picture};
@@ -271,6 +271,15 @@ impl Runs {
         }
     }
 
+    /// What is left of the ChatGPT plan that runs in `place` use, as their
+    /// own sign-in there has it.
+    pub async fn limits(&self, place: Place) -> Result<Limits> {
+        match place {
+            Place::Here => self.service.limits().await,
+            Place::Cloud => Ok(self.client()?.limits().await?),
+        }
+    }
+
     /// Have the run's model think as hard as `effort` says, from its agent's
     /// next turn on.
     pub async fn set_effort(&self, run: &RunId, effort: &str) -> Result<()> {
@@ -437,6 +446,23 @@ mod tests {
     use crate::cloud::{Reach, State};
     use crate::keychain::Fake;
     use crate::testing::{says, sign_in, until};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_plan_of_runs_in_the_cloud_is_the_servers_to_tell() {
+        let (_home, runs, server) = fixture().await;
+        let window = runner_core::chatgpt::Window {
+            minutes: Some(300),
+            used_percent: 23.0,
+            resets_at: Some(1_798_700_000),
+        };
+        let limits = Limits {
+            windows: vec![window],
+            reached: false,
+            at: 1_798_699_000,
+        };
+        server.set_limits(limits.clone());
+        assert_eq!(runs.limits(Place::Cloud).await.unwrap(), limits);
+    }
 
     async fn fixture() -> (tempfile::TempDir, Runs, TestServer) {
         let home = tempfile::tempdir().unwrap();

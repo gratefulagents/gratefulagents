@@ -39,6 +39,7 @@ use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::theme;
 use crate::transcript::{Answered, Transcript};
+use crate::usage::Plans;
 
 gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, Stop]);
 
@@ -143,6 +144,8 @@ pub struct App {
     pub(crate) attached: Vec<Attached>,
     /// The files and folders the message points at, as it is written.
     pub(crate) mentions: Mentions,
+    /// What is known of the ChatGPT plan.
+    pub(crate) plans: Plans,
     pub(crate) sign_in: SignIn,
     pub(crate) error: Option<SharedString>,
     /// A message the user was told looks like it holds a secret.
@@ -282,6 +285,7 @@ impl App {
             composer,
             attached: Vec::new(),
             mentions: Mentions::default(),
+            plans: Plans::default(),
             sign_in,
             error: None,
             warned: None,
@@ -293,6 +297,7 @@ impl App {
         };
         this.read_model();
         this.read_models(cx);
+        this.read_limits(cx);
         this
     }
 
@@ -325,7 +330,15 @@ impl App {
             .collect();
         // One just started may not be listed yet.
         let was_there = self.shown_run(cx).is_some();
+        let was_working = self.shown_run(cx).filter(|run| at_work(run));
+        let was_working = was_working.map(|run| run.id.clone());
         self.list = list;
+        // A turn that ended used some of the plan, or found it used up.
+        let ended = self.shown_run(cx).filter(|run| !at_work(run));
+        if let Some(run) = ended.filter(|run| Some(&run.id) == was_working.as_ref()) {
+            self.limits_changed(run.id.place);
+            self.read_limits(cx);
+        }
         if was_there && self.shown_run(cx).is_none() {
             // It was deleted, here or elsewhere.
             self.turn_to(None, window, cx);
@@ -365,6 +378,7 @@ impl App {
             self.sign_in = if signed_in { SignIn::In } else { SignIn::Out };
             if !before {
                 self.read_models(cx);
+                self.read_limits(cx);
             }
         }
         if state.server.is_none() {
@@ -1160,6 +1174,7 @@ impl App {
                                 h_flex()
                                     .flex_none()
                                     .gap_1()
+                                    .children(self.render_usage(cx))
                                     .children(self.render_model(cx))
                                     .children(self.render_effort(cx)),
                             )

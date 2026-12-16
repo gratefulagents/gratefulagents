@@ -27,6 +27,7 @@ mod testing;
 mod theme;
 mod tool;
 mod transcript;
+mod usage;
 
 use std::sync::Arc;
 
@@ -44,6 +45,7 @@ gpui_kit::assets::icon_assets!(
     [
         Ban,
         BookOpen,
+        CircleGauge,
         CircleStop,
         Clock,
         Cloud,

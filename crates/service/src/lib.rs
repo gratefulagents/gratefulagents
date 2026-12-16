@@ -23,7 +23,7 @@ use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
-use runner_core::chatgpt::{self, ChatGpt, Login, ModelChoice};
+use runner_core::chatgpt::{self, ChatGpt, Limits, Login, ModelChoice};
 use runner_core::commands::Commands;
 use runner_core::event::{Answer, Event, Image, Live, Outcome, said};
 use runner_core::mcp::Servers;
@@ -184,6 +184,13 @@ impl Service {
         let models = chatgpt::models(&access, &self.0.http).await?;
         *listed = Some((Instant::now(), models.clone()));
         Ok(models)
+    }
+
+    /// What is left of the user's ChatGPT plan, as ChatGPT says now.
+    pub async fn limits(&self) -> Result<Limits> {
+        let access = runner_core::Tokens::access_token(&RunTokens(self.0.clone())).await?;
+        let (token, account) = (access.api_key.expose(), access.account_id.as_deref());
+        chatgpt::limits(token, account, &self.0.http).await
     }
 
     /// How hard a new run with `model` thinks: the level last chosen, if the

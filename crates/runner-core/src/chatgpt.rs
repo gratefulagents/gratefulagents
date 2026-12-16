@@ -446,7 +446,7 @@ static NO_SEARCH: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::defaul
 
 /// The tokens of conversation at which OpenAI condenses it. Every model we can
 /// use has a window of at least 272,000, and above that each token costs more.
-const COMPACT_AT: u32 = 240_000;
+pub const COMPACT_AT: u32 = 240_000;
 
 /// Waits before asking again after a failure that may pass.
 const RETRIES: [Duration; 4] = [
@@ -527,6 +527,9 @@ impl<T: Tokens> ChatGpt<T> {
                 searchless = true;
                 continue;
             }
+            if let Some(reached) = limit_reached(&error) {
+                return Err(anyhow::anyhow!(reached));
+            }
             let wait = match waits.next() {
                 Some(wait) if error.is_retryable() => *wait,
                 _ => return Err(error).context("the model call failed"),
@@ -537,6 +540,121 @@ impl<T: Tokens> ChatGpt<T> {
                 () = tokio::time::sleep(wait) => {}
             }
         }
+    }
+}
+
+/// What to tell the user if `error` is ChatGPT saying that the plan's limit
+/// is reached, which asking again does not change until it resets.
+fn limit_reached(error: &ProviderError) -> Option<String> {
+    if error.provider_response_status()? != http::StatusCode::TOO_MANY_REQUESTS {
+        return None;
+    }
+    let body: Value = serde_json::from_str(error.provider_response_body()?).ok()?;
+    let error = &body["error"];
+    if error["type"] != "usage_limit_reached" {
+        return None;
+    }
+    let mut said =
+        "The usage limit of your ChatGPT plan is reached, so the agent stopped.".to_owned();
+    let resets = error["resets_at"].as_i64().or_else(|| {
+        let after = error["resets_in_seconds"].as_i64()?;
+        Some(jiff::Timestamp::now().as_second() + after)
+    });
+    if let Some(when) = resets.and_then(when) {
+        said.push_str(&format!(
+            " It resets at {when}; send a message then to carry on."
+        ));
+    }
+    Some(said)
+}
+
+/// `at`, in seconds since 1970, as the user reads a time.
+pub fn when(at: i64) -> Option<String> {
+    let at = jiff::Timestamp::from_second(at).ok()?;
+    let zoned = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let utc = zoned.offset() == jiff::tz::Offset::UTC;
+    let time = zoned.strftime(if utc { "%H:%M UTC" } else { "%H:%M" });
+    Some(format!("{time} on {}", zoned.strftime("%A %-d %B")))
+}
+
+/// What is left of the user's ChatGPT plan, as last found out.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    /// The windows of time over which use is counted, the shortest first.
+    /// Any of them may be missing.
+    pub windows: Vec<Window>,
+    /// Whether a limit is reached, so nothing more can be asked for now.
+    pub reached: bool,
+    /// When this was found out, in seconds since 1970.
+    pub at: i64,
+}
+
+/// A window of time over which use is counted, such as five hours.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    /// How long it is, if known.
+    pub minutes: Option<i64>,
+    /// How much of it is used, from 0 to 100.
+    pub used_percent: f64,
+    /// When it starts over, in seconds since 1970, if known.
+    pub resets_at: Option<i64>,
+}
+
+/// How long ChatGPT may take to say what is left of the plan.
+const LIMITS_TIME: Duration = Duration::from_secs(15);
+
+/// What is left of the plan of the sign-in with `access`, its access token,
+/// in `account`, as ChatGPT says, where Codex asks for it (its
+/// backend-client, `rate_limit_status_url`).
+pub async fn limits(access: &str, account: Option<&str>, http: &DynHttpClient) -> Result<Limits> {
+    let base = chatgpt::DIALECT.base_url;
+    let url = format!("{}/wham/usage", base.strip_suffix("/codex").unwrap_or(base));
+    let mut request = http::Request::get(url).header("authorization", format!("Bearer {access}"));
+    if let Some(account) = account {
+        request = request.header("chatgpt-account-id", account);
+    }
+    let asked = async {
+        let reply = http.send(request.body(Bytes::new())?).await;
+        let reply = reply.map_err(|error| match error.non_success_status() {
+            Some(status) => anyhow::anyhow!("it answered {status}"),
+            None => error.into(),
+        })?;
+        let text = http_client::text(reply).await?;
+        anyhow::Ok(serde_json::from_str::<Value>(&text)?)
+    };
+    let said = tokio::time::timeout(LIMITS_TIME, asked)
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")))
+        .context("could not ask ChatGPT what is left of the plan")?;
+    Ok(read_limits(&said, jiff::Timestamp::now().as_second()))
+}
+
+/// The limits in what ChatGPT `said` at `now`: its `rate_limit`, in the form
+/// of Codex's `RateLimitStatusPayload`.
+fn read_limits(said: &Value, now: i64) -> Limits {
+    let limit = &said["rate_limit"];
+    let window = |window: &Value| {
+        let used_percent = window["used_percent"].as_f64()?;
+        let seconds = window["limit_window_seconds"].as_i64().filter(|s| *s > 0);
+        let resets_at = window["reset_at"].as_i64().filter(|at| *at > 0);
+        let after = window["reset_after_seconds"]
+            .as_i64()
+            .map(|after| now + after);
+        Some(Window {
+            minutes: seconds.map(|seconds| seconds / 60),
+            used_percent: used_percent.clamp(0.0, 100.0),
+            resets_at: resets_at.or(after),
+        })
+    };
+    let mut windows: Vec<Window> = ["primary_window", "secondary_window"]
+        .iter()
+        .filter_map(|name| window(&limit[name]))
+        .collect();
+    windows.sort_by_key(|window| window.minutes.unwrap_or(i64::MAX));
+    Limits {
+        windows,
+        reached: limit["limit_reached"] == true || limit["allowed"] == false,
+        at: now,
     }
 }
 
@@ -601,6 +719,8 @@ async fn attempt(
             usage: Usage {
                 input_tokens: response.usage.input_tokens.unwrap_or(0),
                 output_tokens: response.usage.output_tokens.unwrap_or(0),
+                cached_input_tokens: response.usage.cached_input_tokens.unwrap_or(0),
+                reasoning_tokens: response.usage.reasoning_tokens.unwrap_or(0),
             },
             compacted: response.choice.iter().any(|block| {
                 matches!(block, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))
@@ -702,4 +822,80 @@ pub fn is_web(url: &str) -> bool {
 /// The HTTP client every request shares.
 pub fn http() -> DynHttpClient {
     rig_reqwest::shared()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_798_700_000;
+
+    #[test]
+    fn the_plan_is_read_as_codex_reads_it() {
+        // As Codex's app-server tests give it (codex-rs/app-server/tests/suite/v2/rate_limits.rs).
+        let said = json!({
+            "plan_type": "pro",
+            "rate_limit": {
+                "allowed": true, "limit_reached": false,
+                "primary_window": {"used_percent": 42, "limit_window_seconds": 18000,
+                                   "reset_after_seconds": 120, "reset_at": NOW + 120},
+                "secondary_window": {"used_percent": 5, "limit_window_seconds": 604800,
+                                     "reset_after_seconds": 43200, "reset_at": NOW + 43200},
+            },
+            "additional_rate_limits": [{"limit_name": "codex_other", "metered_feature": "codex_other",
+                                        "rate_limit": {"allowed": true, "limit_reached": false}}],
+            "rate_limit_reset_credits": {"available_count": 3},
+        });
+        let limits = read_limits(&said, NOW);
+        let windows: Vec<(Option<i64>, f64, Option<i64>)> = limits
+            .windows
+            .iter()
+            .map(|window| (window.minutes, window.used_percent, window.resets_at))
+            .collect();
+        assert_eq!(
+            windows,
+            [
+                (Some(300), 42.0, Some(NOW + 120)),
+                (Some(10_080), 5.0, Some(NOW + 43200))
+            ]
+        );
+        assert!(!limits.reached);
+        assert_eq!(limits.at, NOW);
+
+        // Only what is known: no window, one, or one of an unknown length.
+        let none = json!({"plan_type": "plus", "rate_limit": null});
+        assert_eq!(read_limits(&none, NOW).windows, []);
+        let odd = json!({"rate_limit": {"allowed": false, "limit_reached": true,
+            "secondary_window": {"used_percent": 100, "limit_window_seconds": 0,
+                                 "reset_after_seconds": 60}}});
+        let odd = read_limits(&odd, NOW);
+        assert!(odd.reached);
+        let window = Window {
+            minutes: None,
+            used_percent: 100.0,
+            resets_at: Some(NOW + 60),
+        };
+        assert_eq!(odd.windows, [window]);
+    }
+
+    #[test]
+    fn a_reached_limit_is_told_plainly() {
+        // As Codex's own test has ChatGPT say it (codex-rs/core/tests/suite/client.rs).
+        let body = json!({"error": {"type": "usage_limit_reached", "message": "limit reached",
+                                    "resets_at": 1704067242, "plan_type": "pro"}});
+        let reached = |status: u16, body: &Value| {
+            let status = http::StatusCode::from_u16(status).unwrap();
+            limit_reached(&ProviderError::from_http_response(status, body.to_string()))
+        };
+        let said = reached(429, &body).unwrap();
+        assert!(
+            said.starts_with("The usage limit of your ChatGPT plan is reached"),
+            "{said}"
+        );
+        assert!(said.contains(&when(1704067242).unwrap()), "{said}");
+        assert!(reached(429, &json!({"error": {"type": "rate_limit_exceeded"}})).is_none());
+        assert!(reached(500, &body).is_none());
+        let unknown = json!({"error": {"type": "usage_limit_reached"}});
+        assert!(!reached(429, &unknown).unwrap().contains("resets"));
+    }
 }

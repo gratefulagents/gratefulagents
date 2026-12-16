@@ -80,6 +80,7 @@ use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient, Told};
 pub use error::{Code, Error};
+pub use runner_core::chatgpt::Limits;
 pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
 

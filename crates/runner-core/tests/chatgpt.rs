@@ -441,6 +441,11 @@ fn thoughtful(summary: [&str; 2], text: &str) -> Vec<Value> {
     }
     let done = rest.last_mut().unwrap();
     done["response"]["output"] = json!([reasoning, message(text)]);
+    done["response"]["usage"] = json!({
+        "input_tokens": 51234, "input_tokens_details": {"cached_tokens": 40960},
+        "output_tokens": 812, "output_tokens_details": {"reasoning_tokens": 512},
+        "total_tokens": 52046,
+    });
     events.extend(rest);
     events
 }
@@ -484,10 +489,23 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
     assert_eq!(thought, "**Reading the code**\n\nIt starts in main.");
     let first_text = heard.iter().position(|live| matches!(live, Live::Text(_)));
     assert_eq!(first_text, Some(heard.len() - 1), "{heard:?}");
-    let Event::Assistant { text, native, .. } = &turn else {
+    let Event::Assistant {
+        text,
+        native,
+        usage,
+        ..
+    } = &turn
+    else {
         panic!("{turn:?}");
     };
     assert_eq!(text, "Done.");
+    let counted = (
+        usage.input_tokens,
+        usage.cached_input_tokens,
+        usage.output_tokens,
+        usage.reasoning_tokens,
+    );
+    assert_eq!(counted, (51234, 40960, 812, 512));
     assert_eq!(
         event::thinking(native),
         "**Reading the code**\n\nIt starts in main."
@@ -517,4 +535,60 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
         ..model
     };
     assert_eq!(plain.thinking(), json!({"reasoning": {"summary": "auto"}}));
+}
+
+#[tokio::test]
+async fn a_reached_limit_is_not_asked_again() {
+    // As Codex's own test has ChatGPT say it (codex-rs/core/tests/suite/client.rs).
+    let body = json!({"error": {"type": "usage_limit_reached", "message": "limit reached",
+                                "resets_at": 1704067242, "plan_type": "pro"}});
+    let mock = SequencedHttpClient::new([MockHttpResponse::error(
+        http_client::StatusCode::TOO_MANY_REQUESTS,
+        body.to_string(),
+    )]);
+    let model = ChatGpt {
+        tokens: Fixed,
+        http: DynHttpClient::new(mock.clone()),
+        model: "gpt-test".into(),
+        effort: None,
+    };
+    let cancel = CancellationToken::new();
+    let asked = model.ask(CompletionRequest::new("hi"), &cancel, |_| {});
+    let error = tokio::time::timeout(Duration::from_millis(500), asked)
+        .await
+        .expect("no waiting to ask again")
+        .err()
+        .expect("an error");
+    let said = format!("{error:#}");
+    assert!(
+        said.starts_with("The usage limit of your ChatGPT plan is reached"),
+        "{said}"
+    );
+    assert!(said.contains("It resets at"), "{said}");
+    assert!(!said.contains("usage_limit_reached"), "{said}");
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn what_is_left_of_the_plan_is_asked_where_codex_asks() {
+    let said = json!({"plan_type": "plus", "rate_limit": {"allowed": true, "limit_reached": false,
+        "primary_window": {"used_percent": 23, "limit_window_seconds": 18000,
+                           "reset_after_seconds": 600, "reset_at": 1798700600}}});
+    let mock = SequencedHttpClient::new([
+        MockHttpResponse::success(said.to_string()),
+        MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "<html>no</html>"),
+    ]);
+    let http = DynHttpClient::new(mock.clone());
+    let limits = chatgpt::limits("access", Some("acct_1"), &http)
+        .await
+        .unwrap();
+    assert_eq!(limits.windows.len(), 1);
+    assert_eq!(limits.windows[0].used_percent, 23.0);
+    let asked = &mock.requests()[0];
+    assert_eq!(asked.uri, "https://chatgpt.com/backend-api/wham/usage");
+    assert_eq!(asked.headers["authorization"], "Bearer access");
+    assert_eq!(asked.headers["chatgpt-account-id"], "acct_1");
+    let error = chatgpt::limits("access", Some("acct_1"), &http).await;
+    let error = format!("{:#}", error.unwrap_err());
+    assert!(error.ends_with("it answered 401 Unauthorized"), "{error}");
 }

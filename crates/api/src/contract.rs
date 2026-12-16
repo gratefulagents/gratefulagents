@@ -118,6 +118,7 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     assert_eq!(code(pod_as_app.runs().await), Code::Forbidden);
     assert_eq!(code(pod_as_app.run(&a.id).await), Code::Forbidden);
     assert_eq!(code(pod_as_app.cancel_run(&a.id).await), Code::Forbidden);
+    assert_eq!(code(pod_as_app.limits().await), Code::Forbidden);
     let app_as_pod = RunnerClient::new(&url, &a.id, &subject.install_token()).unwrap();
     assert_eq!(code(app_as_pod.load().await), Code::Forbidden);
 

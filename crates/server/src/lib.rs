@@ -30,8 +30,8 @@ use std::time::Duration;
 use anyhow::Context;
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
-    LeftRunning, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run, Runner,
-    Save, Saved, Update,
+    LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run,
+    Runner, Save, Saved, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -278,6 +278,15 @@ impl api::Server for PgServer {
         let server = self.clone();
         self.finish(async move { server.0.login.refreshed(&server.0.pool).await })
             .await
+    }
+
+    async fn limits(&self) -> Result<Limits> {
+        let token = self.access_token().await?;
+        let account = token.account_id.as_deref();
+        let http = runner_core::chatgpt::http();
+        let asked = runner_core::chatgpt::limits(&token.access_token, account, &http);
+        let unknown = |error: anyhow::Error| Error::new(Code::Unavailable, format!("{error:#}"));
+        asked.await.map_err(unknown)
     }
 
     async fn github(&self) -> Result<GitHubStatus> {
