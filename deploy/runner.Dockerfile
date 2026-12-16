@@ -13,6 +13,8 @@
 
 ARG RUST=1.100.1
 ARG DEBIAN=trixie
+# The long-term version. Debian's own gets no more fixes from Node.
+ARG NODE=26
 
 FROM --platform=$BUILDPLATFORM rust:${RUST}-slim-${DEBIAN} AS build
 ARG RUST
@@ -47,6 +49,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     out=$PROFILE; [ "$PROFILE" = dev ] && out=debug; \
     cp "target/$triple/$out/runner" /runner
 
+FROM node:${NODE}-${DEBIAN}-slim AS node
+
 FROM debian:${DEBIAN}-slim
 # What most projects need to build and test, as Codex's and others' images
 # have it, without their many language versions: git, a C toolchain, Python
@@ -55,13 +59,17 @@ RUN set -eu; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       bash bzip2 ca-certificates curl file g++ gcc git jq less libc6-dev make \
-      nodejs npm openssh-client patch pkg-config procps python3 python3-pip \
+      libatomic1 openssh-client patch pkg-config procps python3 python3-pip \
       python3-venv ripgrep unzip xz-utils zip; \
     rm -rf /var/lib/apt/lists/*; \
     # A bare repository inside a project must not bring its own settings,
     # which can name commands git then runs.
     git config --system safe.bareRepository explicit; \
     useradd --uid 10001 --user-group --create-home --shell /bin/bash runner
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
+COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
+    ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
 COPY --from=build /runner /usr/local/bin/runner
 USER 10001:10001
 ENV SHELL=/bin/bash LANG=C.UTF-8

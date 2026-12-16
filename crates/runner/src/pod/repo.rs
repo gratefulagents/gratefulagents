@@ -330,7 +330,7 @@ fn explain(source: &Source, said: &str) -> Failure {
         || has("returned error: 403")
     {
         return Failure::Lasting(format!(
-            "{repo} asks for a sign-in. Only public repositories can be cloned for now."
+            "{repo} asks for a sign-in, so it is private, or there is no such repository. Only public ones can be cloned for now."
         ));
     }
     if has("returned error: 30") {
@@ -560,6 +560,43 @@ mod tests {
             let source = Source::new(repo, "main", None).unwrap();
             let refused = source.pinned().await;
             assert!(matches!(refused, Err(Failure::Lasting(_))), "{repo}");
+        }
+    }
+
+    /// The whole way, address rules and all, which the other tests stand in
+    /// for.
+    #[tokio::test]
+    #[ignore = "needs the internet"]
+    async fn a_public_repository_is_cloned() {
+        let work = tempfile::tempdir().unwrap();
+        let run = |repo: &str, branch: &str| Run {
+            id: String::new(),
+            title: String::new(),
+            repo: repo.into(),
+            branch: branch.into(),
+            model: String::new(),
+            mode: runner_core::mode::Mode::Ask,
+            status: api::Status::Running,
+            problem: None,
+            updated_at: 0,
+        };
+        let public = "https://github.com/octocat/Hello-World";
+        let made = prepare(&run(public, "master"), 3, work.path(), None).await;
+        let made = made.unwrap_or_else(|why| panic!("{why}"));
+        assert!(made.path.join("README").is_file());
+        assert_eq!(made.cloned_after, 3);
+
+        for (repo, branch, why) in [
+            (public, "no-such-branch", "has no branch named"),
+            ("https://github.com/octocat/no-such-repo", "main", "public"),
+            ("https://github.com/octocat", "main", "public repository"),
+        ] {
+            let work = tempfile::tempdir().unwrap();
+            let Err(said) = prepare(&run(repo, branch), 0, work.path(), None).await else {
+                panic!("{repo} {branch} was cloned");
+            };
+            println!("{said}");
+            assert!(said.contains(why), "{said}");
         }
     }
 }
