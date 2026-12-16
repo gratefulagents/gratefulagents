@@ -5,7 +5,21 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+api = { version = "0.1.0", path = "../api" }
 clap = { version = "4.6.10", features = ["derive", "env"] }
+nix = { version = "0.32.0", features = ["process", "signal", "poll", "fs"] }
+rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }
 service = { version = "0.1.0", path = "../service" }
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1.54.2", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
+tokio-util = "0.7.20"
+url = "2.5.9"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = "0.4.8"
+
+[dev-dependencies]
+api = { path = "../api", features = ["test-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"

@@ -1,0 +1,565 @@
+//! The run's repository, cloned once per pod into the work folder.
+//!
+//! The address comes from the user and the repository from anyone, so the
+//! clone takes nothing from either but files: https to a public address only,
+//! no redirects, no prompts, no settings but ours, no hooks, filters, LFS or
+//! submodules, within a time and a size.
+//!
+//! It is a partial clone: every commit and folder of the branch, but only the
+//! files of its last commit. That keeps a huge repository within reach. Git
+//! fetches older contents when a command needs them (`git log -p`, `git
+//! blame`, checking out an old commit), which then takes the network and a
+//! moment, and fails without it.
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use api::Run;
+use nix::sys::signal::{Signal, killpg};
+use nix::unistd::Pid;
+use runner_core::tools::visible;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::time::Instant;
+use url::{Host, Url};
+
+/// How long a clone may take, all tries together.
+const TIME: Duration = Duration::from_secs(10 * 60);
+/// How large it may grow.
+const SIZE: u64 = 4 << 30;
+/// Waits before trying again after a failure that may pass.
+const AGAIN: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
+
+/// The clone the agent works in.
+pub struct Workspace {
+    pub path: PathBuf,
+    /// How many of the run's events were saved before the clone was made.
+    /// Any work they record was done in another copy.
+    pub cloned_after: usize,
+}
+
+/// Where the clone is in `work`.
+pub fn path(work: &Path) -> PathBuf {
+    work.join("repo")
+}
+
+/// The clone in `work`, made now if this pod has none yet, when the run has
+/// `events` saved. A failure says what the user can do about it.
+pub async fn prepare(
+    run: &Run,
+    events: usize,
+    work: &Path,
+    test: Option<&str>,
+) -> Result<Workspace, String> {
+    let path = path(work);
+    let marker = work.join("cloned-after");
+    let made = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|after| after.trim().parse().ok());
+    if let Some(cloned_after) = made.filter(|_| path.is_dir()) {
+        return Ok(Workspace { path, cloned_after });
+    }
+    let source = Source::new(&run.repo, &run.branch, test)?;
+    let partial = work.join("repo.partial");
+    let deadline = Instant::now() + TIME;
+    let mut waits = AGAIN.iter();
+    loop {
+        for old in [&partial, &path] {
+            if old.exists() {
+                let removed = std::fs::remove_dir_all(old);
+                removed.map_err(|error| local(&error))?;
+            }
+        }
+        match clone(&source, &partial, deadline).await {
+            Ok(()) => break,
+            Err(Failure::Passing(_)) if let Some(wait) = waits.next() => {
+                tokio::time::sleep(*wait).await;
+            }
+            Err(Failure::Passing(why) | Failure::Lasting(why)) => return Err(why),
+        }
+    }
+    let written = std::fs::write(work.join("cloned-after.new"), events.to_string())
+        .and_then(|()| std::fs::rename(work.join("cloned-after.new"), &marker))
+        .and_then(|()| std::fs::rename(&partial, &path));
+    written.map_err(|error| local(&error))?;
+    Ok(Workspace {
+        path,
+        cloned_after: events,
+    })
+}
+
+fn local(error: &std::io::Error) -> String {
+    format!("The pod could not keep the repository: {error}")
+}
+
+/// How a try failed, as the user is told.
+enum Failure {
+    /// It may pass if tried again.
+    Passing(String),
+    Lasting(String),
+}
+
+/// What to clone, and how.
+struct Source {
+    /// As the user gave it.
+    repo: String,
+    url: String,
+    host: Host,
+    port: u16,
+    branch: String,
+    /// Settings that let a test clone from this machine.
+    test: Vec<String>,
+}
+
+impl Source {
+    fn new(repo: &str, branch: &str, test: Option<&str>) -> Result<Self, String> {
+        let shown = visible(repo);
+        let url = Url::parse(repo)
+            .ok()
+            .filter(|url| {
+                url.scheme() == "https"
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+            })
+            .ok_or_else(|| {
+                format!("{shown} is not the https address of a public Git repository.")
+            })?;
+        let host = url
+            .host()
+            .map(|host| host.to_owned())
+            .ok_or_else(|| format!("{shown} names no host."))?;
+        if !branch_ok(branch) {
+            return Err(format!(
+                "{} is not a branch name Git takes.",
+                visible(branch)
+            ));
+        }
+        let source = Self {
+            repo: shown,
+            url: url.to_string(),
+            host,
+            port: url.port_or_known_default().unwrap_or(443),
+            branch: branch.into(),
+            test: Vec::new(),
+        };
+        #[cfg(debug_assertions)]
+        let source = match test {
+            Some(base) => Self {
+                url: format!("{}{}", base.trim_end_matches('/'), url.path()),
+                test: vec!["protocol.http.allow=always".into()],
+                ..source
+            },
+            None => source,
+        };
+        #[cfg(not(debug_assertions))]
+        let _ = test;
+        Ok(source)
+    }
+
+    /// The setting that has git connect only to where the host is now, once
+    /// that is known to be on the public internet: not this pod, its
+    /// cluster or its cloud.
+    async fn pinned(&self) -> Result<Option<String>, Failure> {
+        if !self.test.is_empty() {
+            return Ok(None);
+        }
+        let name = match &self.host {
+            Host::Domain(name) => name.clone(),
+            Host::Ipv4(ip) => ip.to_string(),
+            Host::Ipv6(ip) => ip.to_string(),
+        };
+        let found: Vec<IpAddr> = match tokio::net::lookup_host((name.as_str(), self.port)).await {
+            Ok(found) => found.map(|address| address.ip()).collect(),
+            Err(_) => Vec::new(),
+        };
+        if found.is_empty() {
+            let why = format!("Could not find the host {}. Check the address.", self.host);
+            return Err(Failure::Passing(why));
+        }
+        if !found.iter().copied().all(public) {
+            let why = format!(
+                "{} is not on the public internet, and only public repositories can be cloned.",
+                self.host
+            );
+            return Err(Failure::Lasting(why));
+        }
+        let Host::Domain(name) = &self.host else {
+            return Ok(None);
+        };
+        let addresses: Vec<String> = found
+            .iter()
+            .map(|ip| match ip {
+                IpAddr::V4(ip) => ip.to_string(),
+                IpAddr::V6(ip) => format!("[{ip}]"),
+            })
+            .collect();
+        let pin = format!(
+            "http.curloptResolve={name}:{}:{}",
+            self.port,
+            addresses.join(",")
+        );
+        Ok(Some(pin))
+    }
+}
+
+/// Clone `source` into `into`, before `deadline`.
+async fn clone(source: &Source, into: &Path, deadline: Instant) -> Result<(), Failure> {
+    let pinned = source.pinned().await?;
+    let mut git = Command::new("git");
+    git.env_clear();
+    for name in [
+        "PATH",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            git.env(name, value);
+        }
+    }
+    git.envs([
+        ("LC_ALL", "C"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+        ("GIT_CONFIG_GLOBAL", "/dev/null"),
+        ("GIT_LFS_SKIP_SMUDGE", "1"),
+    ]);
+    if let Some(parent) = into.parent() {
+        git.env("HOME", parent);
+    }
+    let settings = [
+        "protocol.allow=never",
+        "protocol.https.allow=always",
+        "http.followRedirects=false",
+        // Give up on a connection that has all but stopped.
+        "http.lowSpeedLimit=1000",
+        "http.lowSpeedTime=60",
+        "credential.helper=",
+        "core.askPass=",
+        "core.hooksPath=/dev/null",
+        "core.fsmonitor=false",
+        "submodule.recurse=false",
+    ];
+    let settings = settings
+        .into_iter()
+        .map(String::from)
+        .chain(source.test.iter().cloned())
+        .chain(pinned);
+    for setting in settings {
+        git.arg("-c").arg(setting);
+    }
+    git.args([
+        "clone",
+        "--quiet",
+        "--filter=blob:none",
+        "--single-branch",
+        "--no-recurse-submodules",
+        "--template=",
+    ])
+    .arg(format!("--branch={}", source.branch))
+    .arg("--")
+    .arg(&source.url)
+    .arg(into)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .process_group(0)
+    .kill_on_drop(true);
+    let mut child = git
+        .spawn()
+        .map_err(|error| Failure::Lasting(format!("The pod could not run git: {error}")))?;
+    // Stops git and all it started, however this ends.
+    let _group = Group(child.id().and_then(|id| i32::try_from(id).ok()));
+    let mut stderr = child.stderr.take().expect("it is piped");
+    let finished = async {
+        let mut said = Vec::new();
+        let _ = (&mut stderr).take(64 << 10).read_to_end(&mut said).await;
+        // Whatever else it says is let go.
+        let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        (child.wait().await, said)
+    };
+    let (status, said) = tokio::select! {
+        finished = finished => finished,
+        () = tokio::time::sleep_until(deadline) => {
+            return Err(Failure::Lasting(format!(
+                "Cloning {} took longer than {} minutes, so it was given up.",
+                source.repo,
+                TIME.as_secs() / 60
+            )));
+        }
+        () = too_big(into) => {
+            return Err(Failure::Lasting(format!(
+                "{} is larger than {} GB, more than a run can hold.",
+                source.repo,
+                SIZE >> 30
+            )));
+        }
+    };
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(explain(source, &String::from_utf8_lossy(&said))),
+    }
+}
+
+/// What git's complaint means for the user.
+fn explain(source: &Source, said: &str) -> Failure {
+    let repo = &source.repo;
+    let has = |text: &str| said.contains(text);
+    if has("Remote branch") && has("not found") {
+        let branch = visible(&source.branch);
+        return Failure::Lasting(format!("{repo} has no branch named {branch}."));
+    }
+    if has("returned error: 404") || has("not found") {
+        return Failure::Lasting(format!(
+            "There is no public repository at {repo}. Check the address, and that the repository is public."
+        ));
+    }
+    if has("terminal prompts disabled")
+        || has("could not read Username")
+        || has("Authentication failed")
+        || has("returned error: 401")
+        || has("returned error: 403")
+    {
+        return Failure::Lasting(format!(
+            "{repo} asks for a sign-in. Only public repositories can be cloned for now."
+        ));
+    }
+    if has("returned error: 30") {
+        return Failure::Lasting(format!(
+            "{repo} sends the clone elsewhere. Use the repository's own address, such as the one it moved to."
+        ));
+    }
+    if has("Could not resolve host") {
+        return Failure::Passing(format!(
+            "Could not find the host of {repo}. Check the address."
+        ));
+    }
+    // Git's last words, which may come from the server, so shown as text.
+    let last = said
+        .lines()
+        .rev()
+        .find(|line| line.starts_with("fatal:") || line.starts_with("error:"))
+        .or_else(|| said.lines().rev().find(|line| !line.trim().is_empty()))
+        .unwrap_or("git gave no reason");
+    let last: String = visible(last.trim()).chars().take(300).collect();
+    let why = format!("Could not clone {repo}: {last}");
+    let passing = [
+        "Failed to connect",
+        "Connection timed out",
+        "Connection reset",
+        "Could not connect",
+        "early EOF",
+        "RPC failed",
+        "returned error: 5",
+        "unexpected disconnect",
+        "Operation timed out",
+        "Operation too slow",
+    ];
+    if passing.iter().any(|text| has(text)) {
+        Failure::Passing(why)
+    } else {
+        Failure::Lasting(why)
+    }
+}
+
+/// Return once `dir` holds more than [`SIZE`].
+async fn too_big(dir: &Path) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let dir = dir.to_path_buf();
+        let size = tokio::task::spawn_blocking(move || size(&dir)).await;
+        if size.is_ok_and(|size| size > SIZE) {
+            return;
+        }
+    }
+}
+
+fn size(path: &Path) -> u64 {
+    let Ok(meta) = path.symlink_metadata() else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return meta.len();
+    }
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    entries.map(|entry| size(&entry.path())).sum()
+}
+
+/// A process group, stopped as a whole when this is dropped.
+struct Group(Option<i32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            let _ = killpg(Pid::from_raw(id), Signal::SIGKILL);
+        }
+    }
+}
+
+/// Whether Git takes `branch` as a branch name, by `git check-ref-format`.
+fn branch_ok(branch: &str) -> bool {
+    let bad_char = |c: char| c.is_control() || c.is_whitespace() || "~^:?*[\\".contains(c);
+    !branch.is_empty()
+        && branch.len() <= 255
+        && branch != "@"
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.ends_with(".lock")
+        && !["..", "@{", "//", "/.", ".lock/"]
+            .iter()
+            .any(|bad| branch.contains(bad))
+        && !branch.chars().any(bad_char)
+}
+
+/// Whether `ip` is on the public internet: not this machine, a private or
+/// shared network, a link, or a block set aside.
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => public_v4(ip),
+        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+            Some(ip) => public_v4(ip),
+            None => public_v6(ip),
+        },
+    }
+}
+
+fn public_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_multicast()
+        || a == 0
+        || a >= 240
+        // Shared by carriers, and inside some clouds.
+        || (a == 100 && (64..128).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 198 && (b == 18 || b == 19)))
+}
+
+fn public_v6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    let embedded = |high: u16, low: u16| {
+        let [a, b] = high.to_be_bytes();
+        let [c, d] = low.to_be_bytes();
+        public_v4(Ipv4Addr::new(a, b, c, d))
+    };
+    if s[0] == 0x64 && s[1] == 0xff9b {
+        return embedded(s[6], s[7]);
+    }
+    if s[0] == 0x2002 {
+        return embedded(s[1], s[2]);
+    }
+    !(ip.is_unspecified()
+        || ip.is_loopback()
+        || ip.is_multicast()
+        || ip.is_unique_local()
+        || ip.is_unicast_link_local()
+        // Site-local, Teredo, documentation, discard, and the old v4 form.
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] == 0x2001 && (s[1] == 0 || s[1] == 0x0db8))
+        || (s[0] == 0x0100 && s[1..4] == [0, 0, 0])
+        || s[..6] == [0; 6])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_public_addresses_are_cloned_from() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fd00::1",
+            "fe80::1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::",
+            "::10.0.0.1",
+        ] {
+            assert!(!public(private.parse().unwrap()), "{private}");
+        }
+        for open in ["140.82.112.3", "2606:50c0:8000::153", "64:ff9b::8c52:7003"] {
+            assert!(public(open.parse().unwrap()), "{open}");
+        }
+    }
+
+    #[test]
+    fn a_branch_is_checked_as_git_would() {
+        for good in ["main", "feature/x-1", "release-2.0", "ünïcode"] {
+            assert!(branch_ok(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-x",
+            "--upload-pack=x",
+            "a..b",
+            "a b",
+            "a\tb",
+            "x.lock",
+            "a/.b",
+            "a//b",
+            "a@{1}",
+            "@",
+            "x:y",
+            "x~1",
+            "x^",
+            "x?",
+            "a\\b",
+            "end/",
+            "end.",
+        ] {
+            assert!(!branch_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_plain_https_address_is_taken() {
+        let ok = |repo: &str| Source::new(repo, "main", None).is_ok();
+        assert!(ok("https://github.com/o/r.git"));
+        for bad in [
+            "http://github.com/o/r",
+            "file:///etc",
+            "ssh://git@github.com/o/r",
+            "ext::sh -c touch% /tmp/x",
+            "https://user:pass@github.com/o/r",
+            "https://github.com/o/r?x=1",
+            "https://github.com/o/r#x",
+            "-u https://x",
+        ] {
+            assert!(!ok(bad), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_on_a_private_network_is_refused() {
+        for repo in [
+            "https://127.0.0.1/r",
+            "https://localhost/r",
+            "https://[::1]/r",
+        ] {
+            let source = Source::new(repo, "main", None).unwrap();
+            let refused = source.pinned().await;
+            assert!(matches!(refused, Err(Failure::Lasting(_))), "{repo}");
+        }
+    }
+}

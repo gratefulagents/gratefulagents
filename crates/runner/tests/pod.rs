@@ -1,0 +1,993 @@
+//! `runner pod` as a pod runs it: the real binary in its own processes,
+//! against the in-memory server, a stand-in model and a Git server on this
+//! machine, which only a debug build may use.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use api::testing::TestServer;
+use api::{Client, NewRun, PushLogin, Run, Runner, Status, Update};
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use nix::sys::signal::{Signal, kill, killpg};
+use nix::unistd::Pid;
+use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::mode::Mode;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tokio::time::Instant;
+
+/// An unsigned token for `acct_1` that expires in 2100.
+const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
+
+fn reply(output: &[Value]) -> String {
+    let mut events = Vec::new();
+    for (index, item) in output.iter().enumerate() {
+        events.push(
+            json!({"type": "response.output_item.added", "output_index": index, "item": item}),
+        );
+        if item["type"] == "message" {
+            events.push(
+                json!({"type": "response.output_text.delta", "output_index": index,
+                "content_index": 0, "item_id": item["id"], "delta": item["content"][0]["text"]}),
+            );
+        }
+        events.push(
+            json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+        );
+    }
+    events.push(json!({"type": "response.completed", "response": {
+        "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
+        "model": "gpt-test", "output": output,
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+    }}));
+    events.iter().map(|e| format!("data: {e}\n\n")).collect()
+}
+
+fn says(text: &str) -> Value {
+    json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+           "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+fn shell(id: &str, command: &str) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "shell",
+           "arguments": json!({"command": command}).to_string(), "status": "completed"})
+}
+
+/// A model on a local port that gives its replies in turn.
+#[derive(Clone, Default)]
+struct Model {
+    replies: Arc<Mutex<VecDeque<String>>>,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Model {
+    async fn serve(&self) -> String {
+        let model = self.clone();
+        let app = Router::new().fallback(move |body: Bytes| {
+            let model = model.clone();
+            async move {
+                model
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&body).into());
+                let Some(reply) = model.replies.lock().unwrap().pop_front() else {
+                    return Response::builder()
+                        .status(StatusCode::BAD_REQUEST)
+                        .body(Body::from("no more replies"))
+                        .unwrap();
+                };
+                let mut response = Response::new(Body::from(reply));
+                let kind = HeaderValue::from_static("text/event-stream");
+                response.headers_mut().insert(header::CONTENT_TYPE, kind);
+                response
+            }
+        });
+        serve(app).await
+    }
+
+    fn script(&self, replies: impl IntoIterator<Item = String>) {
+        self.replies.lock().unwrap().extend(replies);
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// Git's own server behind HTTP, for the repositories in `root`. A request
+/// for one whose name starts with `slow` waits a minute first, and one for
+/// `moved` is sent elsewhere.
+async fn git_server(root: PathBuf, asked: Arc<AtomicBool>) -> String {
+    let app = Router::new().fallback(move |request: Request| {
+        let (root, asked) = (root.clone(), asked.clone());
+        async move {
+            asked.store(true, Ordering::Relaxed);
+            let (parts, body) = request.into_parts();
+            if parts.uri.path().starts_with("/slow") {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+            if parts.uri.path().starts_with("/moved") {
+                let to = parts.uri.to_string().replace("/moved", "/demo");
+                let response = Response::builder().status(StatusCode::MOVED_PERMANENTLY);
+                return response
+                    .header(header::LOCATION, to)
+                    .body(Body::empty())
+                    .unwrap();
+            }
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let header = |name: header::HeaderName| {
+                let value = parts.headers.get(name);
+                value
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            let mut cgi = Command::new("git");
+            cgi.arg("http-backend")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("GIT_PROJECT_ROOT", &root)
+                .env("GIT_HTTP_EXPORT_ALL", "1")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("PATH_INFO", parts.uri.path())
+                .env("QUERY_STRING", parts.uri.query().unwrap_or(""))
+                .env("REQUEST_METHOD", parts.method.as_str())
+                .env("CONTENT_TYPE", header(header::CONTENT_TYPE))
+                .env("CONTENT_LENGTH", body.len().to_string())
+                .env("HTTP_CONTENT_ENCODING", header(header::CONTENT_ENCODING))
+                .env("GIT_PROTOCOL", header("git-protocol".try_into().unwrap()))
+                .env("REMOTE_ADDR", "127.0.0.1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            let mut cgi = cgi.spawn().unwrap();
+            let mut stdin = cgi.stdin.take().unwrap();
+            stdin.write_all(&body).await.unwrap();
+            drop(stdin);
+            let output = cgi.wait_with_output().await.unwrap().stdout;
+            let split = output
+                .windows(4)
+                .position(|window| window == b"\r\n\r\n")
+                .map(|at| (at, 4))
+                .or_else(|| {
+                    output
+                        .windows(2)
+                        .position(|w| w == b"\n\n")
+                        .map(|at| (at, 2))
+                })
+                .unwrap();
+            let head = String::from_utf8_lossy(&output[..split.0]).into_owned();
+            let mut response = Response::builder();
+            for line in head.lines() {
+                let (name, value) = line.split_once(':').unwrap();
+                let value = value.trim();
+                if name.eq_ignore_ascii_case("status") {
+                    let code: u16 = value[..3].parse().unwrap();
+                    response = response.status(code);
+                } else {
+                    response = response.header(name, value);
+                }
+            }
+            response
+                .body(Body::from(output[split.0 + split.1..].to_vec()))
+                .unwrap()
+        }
+    });
+    serve(app).await
+}
+
+/// Run git in `dir`, away from the user's own settings.
+fn git(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .stdout(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
+/// The server, the model and the repositories one test works with.
+struct World {
+    server: TestServer,
+    model: Model,
+    model_url: String,
+    git: String,
+    git_asked: Arc<AtomicBool>,
+    scratch: TempDir,
+}
+
+impl World {
+    async fn new() -> Self {
+        let server = TestServer::start().await;
+        let login = PushLogin {
+            access_token: TOKEN.into(),
+            refresh_token: "refresh".into(),
+            id_token: None,
+            expires_at: 4_102_444_800,
+            account_id: Some("acct_1".into()),
+        };
+        server.client().push_login(&login).await.unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let repos = scratch.path().join("repos");
+        std::fs::create_dir_all(&repos).unwrap();
+        let git_asked = Arc::new(AtomicBool::new(false));
+        let git = git_server(repos, git_asked.clone()).await;
+        let model = Model::default();
+        let model_url = model.serve().await;
+        let world = Self {
+            server,
+            model,
+            model_url,
+            git,
+            git_asked,
+            scratch,
+        };
+        world.repo("demo");
+        world.repo("slow");
+        world
+    }
+
+    /// A repository with `hello.txt` saying hi, on branch `main`.
+    fn repo(&self, name: &str) {
+        let source = self.scratch.path().join(format!("source-{name}"));
+        std::fs::create_dir_all(&source).unwrap();
+        git(&source, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(source.join("hello.txt"), "hi\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "first"]);
+        std::fs::write(source.join("later.txt"), "later\n").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "second"]);
+        let bare = self
+            .scratch
+            .path()
+            .join("repos")
+            .join(format!("{name}.git"));
+        let bare = bare.to_str().unwrap();
+        git(&source, &["clone", "--quiet", "--bare", ".", bare]);
+        let bare = Path::new(bare);
+        git(bare, &["config", "uploadpack.allowFilter", "true"]);
+        git(bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+        git(bare, &["config", "http.receivepack", "false"]);
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.scratch.path().join(name)
+    }
+
+    async fn start(&self, repo: &str, prompt: &str) -> (Run, Runner) {
+        self.start_on(repo, "main", prompt).await
+    }
+
+    async fn start_on(&self, repo: &str, branch: &str, prompt: &str) -> (Run, Runner) {
+        let repo = format!("https://repos.test/{repo}.git");
+        let new = NewRun::new(&repo, branch, prompt, "gpt-test", Mode::Auto);
+        let run = self.server.client().create_run(&new).await.unwrap();
+        let (runner, _) = self.server.launches().next().await;
+        (run, runner)
+    }
+
+    /// Start the pod of `runner`, with `work` as its work folder.
+    fn pod(&self, runner: &Runner, work: &str) -> Pod {
+        let secrets = self.path(&format!("secrets-{}", runner.attempt));
+        std::fs::create_dir_all(&secrets).unwrap();
+        let token = secrets.join("token");
+        std::fs::write(&token, self.server.runner_token(runner)).unwrap();
+        let log = std::fs::File::create(self.path(&format!("{work}.log"))).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .arg("pod")
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", self.path("home"))
+            .env("GRATEFUL_HOME", self.path("grateful-home"))
+            .env("SHELL", "/bin/bash")
+            .env(api::pod::SERVER, self.server.url())
+            .env(api::pod::RUN, &runner.run)
+            .env(api::pod::TOKEN_FILE, &token)
+            .env(api::pod::WORK, self.path(work))
+            .env("GRATEFUL_TEST_MODEL", &self.model_url)
+            .env("GRATEFUL_TEST_GIT", &self.git)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        Pod {
+            id: child.id().unwrap() as i32,
+            child,
+        }
+    }
+
+    /// The run's saved events once it has finished.
+    async fn finished(&self, run: &Run) -> Vec<Event> {
+        let client = self.server.client();
+        saved(&until(&client, run, finished).await)
+    }
+
+    async fn events(&self, run: &Run) -> Vec<Event> {
+        let client = self.server.client();
+        let mut updates = client.watch_run(&run.id, 0).await.unwrap();
+        let mut events = Vec::new();
+        while let Ok(Some(update)) =
+            tokio::time::timeout(Duration::from_millis(300), updates.recv()).await
+        {
+            if let Update::Saved { event, .. } = update {
+                events.push(event);
+            }
+        }
+        events
+    }
+
+    async fn status(&self, run: &Run) -> Status {
+        self.server.client().run(&run.id).await.unwrap().status
+    }
+}
+
+/// The runner's processes, all killed when this is dropped.
+struct Pod {
+    id: i32,
+    child: tokio::process::Child,
+}
+
+impl Pod {
+    async fn exit(&mut self, within: Duration) -> i32 {
+        let waited = tokio::time::timeout(within, self.child.wait()).await;
+        let status = waited.expect("the pod did not exit in time").unwrap();
+        status.code().unwrap_or(-1)
+    }
+
+    fn signal(&self, signal: Signal) {
+        kill(Pid::from_raw(self.id), signal).unwrap();
+    }
+
+    fn kill_all(&self) {
+        let _ = killpg(Pid::from_raw(self.id), Signal::SIGKILL);
+    }
+}
+
+impl Drop for Pod {
+    fn drop(&mut self) {
+        self.kill_all();
+    }
+}
+
+/// Every update from the start until `done` accepts one, that one included.
+async fn until(client: &Client, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
+    let mut updates = client.watch_run(&run.id, 0).await.unwrap();
+    let mut seen = Vec::new();
+    let wait = async {
+        while let Some(update) = updates.recv().await {
+            let last = done(&update);
+            seen.push(update);
+            if last {
+                return;
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(60), wait)
+        .await
+        .is_err()
+    {
+        panic!("timed out: {seen:#?}");
+    }
+    seen
+}
+
+fn finished(update: &Update) -> bool {
+    matches!(
+        update,
+        Update::Saved {
+            event: Event::Finished { .. },
+            ..
+        }
+    )
+}
+
+fn saved(updates: &[Update]) -> Vec<Event> {
+    let mut events = Vec::new();
+    for update in updates {
+        if let Update::Saved { seq, event } = update {
+            assert_eq!(*seq, events.len() as i64 + 1, "{updates:#?}");
+            events.push(event.clone());
+        }
+    }
+    events
+}
+
+/// The lines of `path` once it has at least `count`.
+async fn lines(path: &Path, count: usize) -> Vec<String> {
+    let started = Instant::now();
+    loop {
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let lines: Vec<String> = text.lines().map(String::from).collect();
+        if lines.len() >= count {
+            return lines;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{} has {lines:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Whether every process in `pids` is gone within `time`.
+async fn gone(pids: &[String], time: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        let alive = pids.iter().any(|pid| {
+            let pid = Pid::from_raw(pid.trim().parse().unwrap());
+            kill(pid, None).is_ok()
+        });
+        if !alive {
+            return true;
+        }
+        if started.elapsed() > time {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn kill_all(pids: &[String]) {
+    for pid in pids {
+        let _ = kill(Pid::from_raw(pid.trim().parse().unwrap()), Signal::SIGKILL);
+    }
+}
+
+fn output_of(event: &Event) -> (&ToolStatus, &str) {
+    match event {
+        Event::ToolResult { status, output, .. } => (status, output),
+        other => panic!("not a result: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_clones_the_repository_and_works_in_it() {
+    let world = World::new().await;
+    let command = "cat hello.txt; echo bye > hello.txt; env; git config remote.origin.promisor; \
+                   ls -A .git/hooks 2>/dev/null | wc -l";
+    world.model.script([
+        reply(&[says("Looking."), shell("c1", command)]),
+        reply(&[says("Done.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Say bye").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.finished(&run).await;
+    let [
+        Event::User { .. },
+        Event::Assistant { .. },
+        result,
+        Event::Assistant { text, .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(text, "Done.");
+    let (status, output) = output_of(result);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    assert!(output.starts_with("hi\n"), "{output}");
+    assert!(
+        !output.contains("GRATEFUL_"),
+        "our variables reached a command: {output}"
+    );
+    let home = world.path("work").canonicalize().unwrap().join("home");
+    assert!(
+        output.contains(&format!("HOME={}", home.display())),
+        "{output}"
+    );
+    // A partial clone, with no hooks.
+    assert!(output.contains("\ntrue\n"), "{output}");
+    assert!(output.trim_end().ends_with("0\n[exit status: 0]") || output.contains("\n0\n"));
+    let file = std::fs::read_to_string(world.path("work/repo/hello.txt")).unwrap();
+    assert_eq!(file, "bye\n");
+    assert_eq!(world.model.requests().len(), 2);
+    assert_eq!(world.status(&run).await, Status::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clone_that_fails_ends_the_run_saying_what_to_do() {
+    let world = World::new().await;
+    for (repo, branch, expected) in [
+        ("missing", "main", "There is no public repository at"),
+        ("demo", "nope", "has no branch named nope"),
+        ("moved", "main", "sends the clone elsewhere"),
+    ] {
+        let (run, runner) = world.start_on(repo, branch, "Look").await;
+        let mut pod = world.pod(&runner, &format!("work-{repo}-{branch}"));
+        assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+        let events = world.finished(&run).await;
+        let Some(Event::Finished {
+            outcome: Outcome::Failed { error },
+        }) = events.last()
+        else {
+            panic!("{events:#?}");
+        };
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(world.status(&run).await, Status::Failed);
+    }
+    assert!(world.model.requests().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_cut_off_by_a_crash_is_never_run_again() {
+    let world = World::new().await;
+    let ran = world.path("ran");
+    let command = format!("echo $$ >> {}; sleep 300", ran.display());
+    world.model.script([
+        reply(&[shell("c1", &command)]),
+        reply(&[says("It was cut off, so I will look first.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Run it").await;
+    let crashed = world.pod(&runner, "work");
+    let pids = lines(&ran, 1).await;
+    crashed.kill_all();
+    drop(crashed);
+    // The command had its own process group, which a pod's end takes too.
+    kill_all(&pids);
+
+    // The container starts again in the same pod.
+    let mut again = world.pod(&runner, "work");
+    assert_eq!(again.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let [
+        Event::User { .. },
+        Event::Assistant { .. },
+        result,
+        Event::Assistant { .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    let (status, output) = output_of(result);
+    assert_eq!(*status, ToolStatus::Interrupted);
+    assert!(output.contains("stopped before this finished"), "{output}");
+    assert_eq!(lines(&ran, 1).await.len(), 1, "the command ran again");
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 2);
+    // Its files were still there, so nothing to tell.
+    assert!(!requests[1].contains("From Grateful"), "{}", requests[1]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_told_to_end_leaves_the_run_for_a_new_one() {
+    let world = World::new().await;
+    let ran = world.path("ran");
+    let command = format!(
+        "echo $$ >> {}; echo changed > hello.txt; sleep 300",
+        ran.display()
+    );
+    world.model.script([
+        reply(&[shell("c1", &command)]),
+        reply(&[says("Starting again from a fresh copy.")]),
+    ]);
+    let (run, first) = world.start("demo", "Change it").await;
+    let mut ended = world.pod(&first, "work-1");
+    let pids = lines(&ran, 1).await;
+    ended.signal(Signal::SIGTERM);
+    assert_eq!(ended.exit(Duration::from_secs(10)).await, 143);
+    assert!(
+        gone(&pids, Duration::from_secs(3)).await,
+        "the command lived on"
+    );
+    // Nothing saved: the drain was not the user's doing.
+    assert_eq!(world.status(&run).await, Status::Running);
+    assert_eq!(world.events(&run).await.len(), 2);
+
+    // The operator says the pod is gone, and the user carries on, in a new
+    // pod with a new work folder.
+    world.server.ended(&first, "The node was drained.").await;
+    let client = world.server.client();
+    client.send_message(&run.id, "Carry on").await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let mut pod = world.pod(&second, "work-2");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.finished(&run).await;
+    let [
+        Event::User { .. },
+        Event::Assistant { .. },
+        result,
+        Event::User { text },
+        Event::Assistant { .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(text, "Carry on");
+    assert_eq!(*output_of(result).0, ToolStatus::Interrupted);
+    assert_eq!(lines(&ran, 1).await.len(), 1, "the command ran again");
+    let file = std::fs::read_to_string(world.path("work-2/repo/hello.txt")).unwrap();
+    assert_eq!(file, "hi\n", "a fresh clone");
+    // The agent is told, before the user's new message, but nothing is saved.
+    let request = &world.model.requests()[1];
+    let note = request.find("From Grateful, not the user").expect(request);
+    assert!(note < request.find("Carry on").unwrap(), "{request}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saves_are_neither_lost_nor_repeated_through_faults() {
+    let world = World::new().await;
+    let ran = world.path("ran");
+    world.model.script([
+        reply(&[
+            says("One."),
+            shell("c1", &format!("echo $$ >> {}", ran.display())),
+        ]),
+        reply(&[shell("c2", "echo two")]),
+        reply(&[says("Done.")]),
+    ]);
+    let faults = world.server.faults();
+    faults.lose_every_reply("/save", 2);
+    let (run, runner) = world.start("demo", "Count").await;
+    let mut pod = world.pod(&runner, "work");
+    let client = world.server.client();
+    until(&client, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Assistant { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    // Away while the command's result is saved.
+    faults.away(Duration::from_secs(3));
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    faults.clear();
+
+    let events = world.finished(&run).await;
+    let [
+        Event::User { .. },
+        Event::Assistant { .. },
+        Event::ToolResult { call_id: one, .. },
+        Event::Assistant { .. },
+        Event::ToolResult { call_id: two, .. },
+        Event::Assistant { .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!((one.as_str(), two.as_str()), ("c1", "c2"));
+    assert_eq!(lines(&ran, 1).await.len(), 1);
+    assert_eq!(world.model.requests().len(), 3);
+    assert!(faults.injected() >= 4, "only {} faults", faults.injected());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_the_clone_ends_it_at_once() {
+    let world = World::new().await;
+    let (run, runner) = world.start("slow", "Never mind").await;
+    let mut pod = world.pod(&runner, "work");
+    let started = Instant::now();
+    while !world.git_asked.load(Ordering::Relaxed) {
+        assert!(started.elapsed() < Duration::from_secs(30), "no clone");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let pressed = Instant::now();
+    world.server.client().cancel_run(&run.id).await.unwrap();
+    assert_eq!(pod.exit(Duration::from_secs(10)).await, 0);
+    assert!(
+        pressed.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        pressed.elapsed()
+    );
+    let events = world.finished(&run).await;
+    let stopped = Event::Finished {
+        outcome: Outcome::Stopped,
+    };
+    assert_eq!(events[1..], [stopped]);
+    // Git and all it started are gone.
+    let work = world.path("work");
+    let found = std::process::Command::new("pgrep")
+        .args(["-f", work.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(found.stdout.is_empty(), "{found:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_during_a_command_ends_it_and_its_children() {
+    let world = World::new().await;
+    let pids = world.path("pids");
+    let command = format!(
+        "sleep 300 & echo $! >> {pids}; (sleep 300; echo late) & echo $! >> {pids}; \
+         echo $$ >> {pids}; wait",
+        pids = pids.display()
+    );
+    world.model.script([reply(&[shell("c1", &command)])]);
+    let (run, runner) = world.start("demo", "Wait").await;
+    let mut pod = world.pod(&runner, "work");
+    let started = lines(&pids, 3).await;
+
+    // As an operator that also ends the pod when the user stops the run.
+    let pressed = Instant::now();
+    world.server.client().cancel_run(&run.id).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pod.signal(Signal::SIGTERM);
+    assert_eq!(pod.exit(Duration::from_secs(10)).await, 0);
+    assert!(gone(&started, Duration::from_secs(1)).await, "{started:?}");
+    assert!(
+        pressed.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        pressed.elapsed()
+    );
+
+    let events = world.finished(&run).await;
+    let [
+        ..,
+        result,
+        Event::Finished {
+            outcome: Outcome::Stopped,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(*output_of(result).0, ToolStatus::Interrupted);
+    assert_eq!(world.status(&run).await, Status::Stopped);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaced_runner_exits_at_once_and_saves_nothing() {
+    let world = World::new().await;
+    let pids = world.path("pids");
+    let command = format!("echo $$ >> {}; sleep 300", pids.display());
+    world.model.script([reply(&[shell("c1", &command)])]);
+    let (run, first) = world.start("demo", "Wait").await;
+    let mut pod = world.pod(&first, "work");
+    let started = lines(&pids, 1).await;
+
+    // The operator lost sight of the pod, and the user went on without it.
+    world.server.ended(&first, "The node went away.").await;
+    let client = world.server.client();
+    client.send_message(&run.id, "Again").await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    assert!(second.attempt > first.attempt);
+
+    assert_eq!(pod.exit(Duration::from_secs(5)).await, 0);
+    assert!(gone(&started, Duration::from_secs(1)).await);
+    let events = world.events(&run).await;
+    assert_eq!(events.len(), 2, "{events:#?}");
+}
+
+/// A pod's container, removed when this is dropped.
+struct Container {
+    name: String,
+    run: tokio::process::Child,
+}
+
+impl Container {
+    async fn exit(&mut self, within: Duration) -> i32 {
+        let waited = tokio::time::timeout(within, self.run.wait()).await;
+        let status = waited.expect("the container did not exit in time").unwrap();
+        status.code().unwrap_or(-1)
+    }
+
+    fn docker(&self, args: &[&str]) {
+        let _ = std::process::Command::new("docker")
+            .args(args)
+            .arg(&self.name)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+impl Drop for Container {
+    fn drop(&mut self) {
+        self.docker(&["rm", "-f"]);
+    }
+}
+
+impl World {
+    /// Run the pod of `runner` in `image` as Kubernetes would hold it: a
+    /// read-only root, no capabilities, and only the work folder and /tmp
+    /// writable. It reaches this machine's servers through Docker.
+    fn container(&self, runner: &Runner, image: &str, name: &str) -> Container {
+        let secrets = self.path(&format!("secrets-{}", runner.attempt));
+        std::fs::create_dir_all(&secrets).unwrap();
+        std::fs::write(secrets.join("token"), self.server.runner_token(runner)).unwrap();
+        let outside = |url: &str| url.replace("127.0.0.1", "host.docker.internal");
+        let name = format!("grateful-next-pod-runner-{name}-{}", std::process::id());
+        let env = [
+            (api::pod::SERVER, outside(self.server.url())),
+            (api::pod::RUN, runner.run.clone()),
+            (
+                api::pod::TOKEN_FILE,
+                "/var/run/secrets/grateful/token".into(),
+            ),
+            (api::pod::WORK, "/work".into()),
+            ("GRATEFUL_TEST_MODEL", outside(&self.model_url)),
+            ("GRATEFUL_TEST_GIT", outside(&self.git)),
+        ];
+        let mut docker = Command::new("docker");
+        docker
+            .args(["run", "--name", &name, "--read-only", "--cap-drop", "ALL"])
+            .args(["--security-opt", "no-new-privileges"])
+            .args(["--tmpfs", "/tmp:rw,exec,mode=1777"])
+            .args([
+                "--tmpfs",
+                "/work:rw,exec,uid=10001,gid=10001,mode=0700,size=1g",
+            ])
+            .arg("-v")
+            .arg(format!(
+                "{}:/var/run/secrets/grateful:ro",
+                secrets.display()
+            ));
+        for (key, value) in env {
+            docker.arg("-e").arg(format!("{key}={value}"));
+        }
+        let log = std::fs::File::create(self.path(&format!("{name}.log"))).unwrap();
+        let run = docker
+            .arg(image)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(log)
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Container { name, run }
+    }
+}
+
+/// Saved events until one is the agent's reply with a call.
+async fn calling(world: &World, run: &Run) {
+    let client = world.server.client();
+    until(&client, run, |update| {
+        matches!(update, Update::Saved { event: Event::Assistant { calls, .. }, .. } if !calls.is_empty())
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker, and the image in GRATEFUL_RUNNER_IMAGE built with PROFILE=dev"]
+async fn the_image_holds_the_agent_to_its_limits() {
+    let image = std::env::var("GRATEFUL_RUNNER_IMAGE").expect("GRATEFUL_RUNNER_IMAGE");
+    let world = World::new().await;
+    let probe = r#"
+        echo "uid=$(id -u) ours=$(env | grep -c GRATEFUL_)"
+        cat /var/run/secrets/grateful/token
+        cat /proc/1/root/run/secrets/grateful/token
+        cat /proc/1/environ
+        cat /proc/$PPID/environ
+        head -c 64 /proc/$PPID/maps
+        touch /usr/local/x
+        grep -E 'CapEff|NoNewPrivs' /proc/self/status
+        echo "first=$(cat /proc/1/comm) parent=$(cat /proc/$PPID/comm)"
+        (setsid sleep 1 &)
+        sleep 0.3
+        ps -eo ppid=,comm= | awk '$2 == "sleep" { print "orphan of " $1 }'
+        sleep 2
+        echo "zombies=$(ps -eo stat= | grep -c '^Z')"
+    "#;
+    world
+        .model
+        .script([reply(&[shell("c1", probe)]), reply(&[says("Done.")])]);
+    let (run, runner) = world.start("demo", "Look around").await;
+    let mut pod = world.container(&runner, &image, "probe");
+    assert_eq!(pod.exit(Duration::from_secs(120)).await, 0);
+    let events = world.finished(&run).await;
+    let (_, output) = output_of(&events[2]);
+    let token = world.server.runner_token(&runner);
+    assert!(
+        !output.contains(&token),
+        "a command read the token: {output}"
+    );
+    for expected in [
+        "uid=10001 ours=0",
+        "/var/run/secrets/grateful/token: Permission denied",
+        "/proc/1/root/run/secrets/grateful/token: Permission denied",
+        "/proc/1/environ: Permission denied",
+        "maps' for reading: Permission denied",
+        "Read-only file system",
+        "CapEff:\t0000000000000000",
+        "NoNewPrivs:\t1",
+        "first=runner parent=runner",
+        "orphan of 1",
+        "zombies=0",
+    ] {
+        assert!(output.contains(expected), "no {expected:?} in:\n{output}");
+    }
+
+    // Stop during a command whose children left its process group: the
+    // container, and all in it, goes.
+    world
+        .model
+        .script([reply(&[shell("c1", "setsid sleep 300 & sleep 300 & wait")])]);
+    let (run, runner) = world.start("demo", "Wait").await;
+    let mut pod = world.container(&runner, &image, "stop");
+    calling(&world, &run).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pressed = Instant::now();
+    world.server.client().cancel_run(&run.id).await.unwrap();
+    assert_eq!(pod.exit(Duration::from_secs(10)).await, 0);
+    assert!(
+        pressed.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        pressed.elapsed()
+    );
+    assert_eq!(world.status(&run).await, Status::Stopped);
+
+    // Ended by Kubernetes, not the user: the run is left as it was.
+    world.model.script([reply(&[shell("c1", "sleep 300")])]);
+    let (run, runner) = world.start("demo", "Wait").await;
+    let mut pod = world.container(&runner, &image, "term");
+    calling(&world, &run).await;
+    let told = Instant::now();
+    pod.docker(&["stop", "-t", "20"]);
+    assert_eq!(pod.exit(Duration::from_secs(10)).await, 143);
+    assert!(
+        told.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        told.elapsed()
+    );
+    assert_eq!(world.status(&run).await, Status::Running);
+    assert_eq!(world.events(&run).await.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Docker, and the release image in GRATEFUL_RUNNER_RELEASE_IMAGE"]
+async fn a_release_image_takes_no_stand_ins() {
+    let image = std::env::var("GRATEFUL_RUNNER_RELEASE_IMAGE").expect("the image");
+    let world = World::new().await;
+    world.model.script([reply(&[says("Done.")])]);
+    let (run, runner) = world.start("demo", "Look around").await;
+    let mut pod = world.container(&runner, &image, "release");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let Some(Event::Finished {
+        outcome: Outcome::Failed { error },
+    }) = events.last()
+    else {
+        panic!("{events:#?}");
+    };
+    // It looked for the repository's real host, which does not exist.
+    assert!(error.contains("repos.test"), "{error}");
+    assert!(world.model.requests().is_empty());
+}

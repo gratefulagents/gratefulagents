@@ -1,5 +1,7 @@
 //! The agent from a command line.
 
+mod pod;
+
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -47,6 +49,8 @@ enum Command {
         #[command(subcommand)]
         command: Mcp,
     },
+    /// Work on one run in a Kubernetes pod, as the pod's variables say
+    Pod,
 }
 
 #[derive(Subcommand)]
@@ -77,9 +81,16 @@ enum Mcp {
     Trust { name: String },
 }
 
-#[tokio::main]
-async fn main() -> Result<ExitCode> {
+fn main() -> Result<ExitCode> {
     let command = Cli::parse().command;
+    // Before any thread starts: it splits into two processes.
+    if let Command::Pod = command {
+        return Ok(pod::main());
+    }
+    tokio::runtime::Runtime::new()?.block_on(local(command))
+}
+
+async fn local(command: Command) -> Result<ExitCode> {
     let service = Service::open(&service::default_home()?, chatgpt::http()).await?;
     let login = service.login();
     match command {
@@ -119,6 +130,7 @@ async fn main() -> Result<ExitCode> {
             });
         }
         Command::Mcp { command } => mcp(&service, command).await?,
+        Command::Pod => unreachable!("handled before"),
     }
     Ok(ExitCode::SUCCESS)
 }
