@@ -289,6 +289,69 @@ async fn a_whole_run_goes_through_the_clients_despite_faults() {
 /// A PNG of one red pixel.
 const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
+/// Subagents work in a pod as here, and what they save reaches the server
+/// in order, one save at a time, despite lost replies.
+#[tokio::test(flavor = "multi_thread")]
+async fn subagents_work_in_the_cloud_too() {
+    let hand = |id: &str, file: &str| {
+        let task = format!("Read {file} and say what it holds");
+        calls(
+            id,
+            "subagent",
+            json!({"description": "read it", "task": task}),
+        )
+    };
+    let read = |id: &str, file: &str| reply(&[calls(id, "read_file", json!({"path": file}))]);
+    let fixture = Fixture::new([
+        reply(&[hand("h1", "a.txt"), hand("h2", "b.txt")]),
+        read("c1", "a.txt"),
+        read("c2", "b.txt"),
+        reply(&[says("It holds what it holds.")]),
+        reply(&[says("It holds that too.")]),
+        reply(&[says("Both read.")]),
+    ])
+    .await;
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(fixture.workspace.path().join(file), file).unwrap();
+    }
+    fixture.server.faults().lose_every_reply("/save", 3);
+    let run = fixture.start("Read both, with subagents").await;
+    let updates = until(&fixture.server.client(), &run, finished).await;
+    let events = saved(&updates);
+    let theirs = |id: &str| {
+        let theirs = events.iter().filter_map(|event| match event {
+            Event::Subagent { call_id, event } if call_id == id => Some(&**event),
+            _ => None,
+        });
+        theirs.cloned().collect::<Vec<_>>()
+    };
+    for id in ["h1", "h2"] {
+        let theirs = theirs(id);
+        assert!(
+            matches!(
+                &theirs[..],
+                [
+                    Event::User { .. },
+                    Event::Assistant { .. },
+                    Event::ToolResult {
+                        status: ToolStatus::Ok,
+                        ..
+                    },
+                    Event::Assistant { .. },
+                    Event::Finished {
+                        outcome: Outcome::Done
+                    },
+                ]
+            ),
+            "{events:#?}"
+        );
+    }
+    let Some(Event::Assistant { text, .. }) = events.iter().rev().nth(1) else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(text, "Both read.");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn images_reach_the_model_and_the_app_whole() {
     let fixture = Fixture::new([

@@ -719,6 +719,7 @@ impl Inner {
 }
 
 /// The access tokens of runs here, from wherever they come now.
+#[derive(Clone)]
 struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {

@@ -418,6 +418,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     writeln!(out, "[the reviewer {verdict} this: {reason}]")?;
                 }
                 Event::Answered { .. } => {}
+                // Its report comes as the result of the call that started it.
+                Event::Subagent { .. } => {}
                 Event::Finished { outcome } => {
                     match &outcome {
                         Outcome::Done => {}

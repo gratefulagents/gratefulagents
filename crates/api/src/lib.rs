@@ -537,17 +537,14 @@ impl Change {
                     let message = "The images are too many, or not those the events name.";
                     return Err(Error::new(Code::BadRequest, message));
                 }
-                events.iter().all(|event| {
-                    matches!(
-                        event,
-                        Event::Assistant { .. }
-                            | Event::Browsed { .. }
-                            | Event::ToolResult { .. }
-                            | Event::Answered {
-                                by: Answerer::Reviewer,
-                                ..
-                            }
-                    )
+                events.iter().all(|event| match event {
+                    // What a subagent saves of its own conversation: its task,
+                    // from the agent, and how its turn ended, too.
+                    Event::Subagent { event, .. } => {
+                        matches!(**event, Event::User { .. } | Event::Finished { .. })
+                            || by_runner(event)
+                    }
+                    event => by_runner(event),
                 })
             }
             Self::Wait {
@@ -581,6 +578,21 @@ impl Change {
             },
         }
     }
+}
+
+/// Whether a runner may append `event` to its run's conversation: what the
+/// agent and the reviewer say, never what the user does.
+fn by_runner(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Assistant { .. }
+            | Event::Browsed { .. }
+            | Event::ToolResult { .. }
+            | Event::Answered {
+                by: Answerer::Reviewer,
+                ..
+            }
+    )
 }
 
 /// Whether `event` is one the user sends, which waits as an input.

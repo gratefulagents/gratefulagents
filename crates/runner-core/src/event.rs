@@ -73,6 +73,9 @@ pub enum Event {
     },
     /// A turn ended. The next user message starts another.
     Finished { outcome: Outcome },
+    /// What a subagent that the call `call_id` started saved of its own
+    /// conversation ([`crate::subagents`]), which is no part of this one.
+    Subagent { call_id: String, event: Box<Event> },
 }
 
 /// An image that came with a message or a result. Its bytes are kept beside
@@ -243,7 +246,8 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             | Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
-            | Event::Finished { .. } => {}
+            | Event::Finished { .. }
+            | Event::Subagent { .. } => {}
         }
     }
     open
@@ -426,7 +430,8 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
             Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
-            | Event::Finished { .. } => {}
+            | Event::Finished { .. }
+            | Event::Subagent { .. } => {}
         }
     }
     if !results.is_empty() {

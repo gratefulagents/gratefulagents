@@ -39,6 +39,7 @@ const MAX_LINES: usize = 2000;
 const MAX_READ: usize = 64 * 1024;
 
 /// The agent's tools, and where they work.
+#[derive(Clone)]
 pub struct Tools {
     pub workspace: PathBuf,
     /// Where the full output of commands is kept.

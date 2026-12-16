@@ -22,6 +22,7 @@ const POLICY: &str = include_str!("seatbelt.sbpl");
 const REVIEWED: &str = include_str!("seatbelt-reviewed.sbpl");
 
 /// The folders that matter, as the system knows them: no links, no `..`.
+#[derive(Clone)]
 pub struct Sandbox {
     workspace: PathBuf,
     /// The history, settings and hooks of the repository the workspace is in.

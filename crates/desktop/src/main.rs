@@ -48,6 +48,7 @@ gpui_kit::assets::icon_assets!(
     [
         Ban,
         BookOpen,
+        Bot,
         CircleGauge,
         CircleStop,
         Clock,
