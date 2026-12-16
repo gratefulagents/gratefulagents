@@ -147,6 +147,33 @@ impl Client {
         let lines = self.http.open(follow.at()).await?;
         Ok(watch(self.http.clone(), lines, follow))
     }
+
+    /// One look at a run: the events it saved after the one numbered
+    /// `after`, and the messages waiting for its agent now. Tells whether a
+    /// message whose reply was lost arrived.
+    pub async fn look(&self, run: &str, after: i64) -> Result<(Vec<Event>, Vec<String>)> {
+        let mut url = self.http.url(routes::WATCH_RUN, Some(run));
+        url.query_pairs_mut()
+            .append_pair("after", &after.to_string());
+        let mut lines = self.http.open(url).await?;
+        let mut events = Vec::new();
+        loop {
+            match lines.next().await {
+                Some(Update::Saved { seq, event }) if seq == after + events.len() as i64 + 1 => {
+                    events.push(event);
+                }
+                Some(Update::Waiting(waiting)) => return Ok((events, waiting)),
+                Some(_) => {
+                    let message = "The server sent the run's events out of order.";
+                    return Err(Error::new(Code::Internal, message));
+                }
+                None => {
+                    let message = "The server stopped answering partway.";
+                    return Err(Error::new(Code::Unreachable, message));
+                }
+            }
+        }
+    }
 }
 
 /// Runs on the desktop get their tokens from the server too.

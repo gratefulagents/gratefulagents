@@ -392,3 +392,36 @@ async fn stop_reaches_a_working_agent_quickly() {
     assert!(output.contains("started"), "{output}");
     assert_eq!(client.run(&run.id).await.unwrap().status, Status::Stopped);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_whose_reply_was_lost_can_be_looked_for() {
+    let server = TestServer::start().await;
+    let client = server.client();
+    let run = client.create_run(&new_run("go")).await.unwrap();
+    let (runner, _) = server.launches().next().await;
+    let store = server.runner_client(&runner);
+    assert_eq!(
+        client.look(&run.id, 0).await.unwrap(),
+        (vec![], vec!["go".into()])
+    );
+
+    Store::take_inputs(&store).await.unwrap();
+    server.faults().lose_next_reply("/messages");
+    let lost = client.send_message(&run.id, "more").await.unwrap_err();
+    assert_eq!(lost.code, Code::Unreachable);
+    let (events, waiting) = client.look(&run.id, 0).await.unwrap();
+    assert_eq!((events, waiting), (vec![user("go")], vec!["more".into()]));
+    assert_eq!(
+        client.look(&run.id, 1).await.unwrap(),
+        (vec![], vec!["more".into()])
+    );
+
+    Store::take_inputs(&store).await.unwrap();
+    let after_one = client.look(&run.id, 1).await.unwrap();
+    assert_eq!(after_one, (vec![user("more")], vec![]));
+    let missing = uuid::Uuid::now_v7().to_string();
+    assert_eq!(
+        client.look(&missing, 0).await.unwrap_err().code,
+        Code::NotFound
+    );
+}
