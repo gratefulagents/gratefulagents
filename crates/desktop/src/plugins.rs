@@ -1,0 +1,1079 @@
+//! Plugins: what the user gave the agent besides its own tools. The services
+//! they connected, the MCP servers they added or a project has, and their
+//! skills; and the directory, where one click connects another service.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use runner_core::connectors::{self, Connector};
+use runner_core::mcp::{Server, Servers, Status};
+use runner_core::skills::{self, Skill};
+use runner_core::tools::visible;
+use service::{McpServer, Service};
+
+use crate::app::{Abort, short};
+
+/// What the page shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    All,
+    Connectors,
+    Skills,
+}
+
+impl Shown {
+    const EACH: [(Self, &'static str); 3] = [
+        (Self::All, "All"),
+        (Self::Connectors, "Connectors"),
+        (Self::Skills, "Skills"),
+    ];
+}
+
+/// Opens the page to sign in on.
+type Open = Box<dyn FnOnce(String) + Send>;
+
+pub struct PluginsPage {
+    service: Service,
+    /// The project whose servers are shown with the user's own.
+    folder: Option<PathBuf>,
+    servers: Vec<McpServer>,
+    /// The names of the values the user typed in for `${NAME}`s.
+    values: Vec<String>,
+    /// The servers, started to see how they are.
+    checked: Arc<Servers>,
+    /// Servers whose tools are shown.
+    open: HashSet<String>,
+    /// The project server the user is about to trust.
+    trusting: Option<String>,
+    /// The server or service being signed in to, and the page to do it on.
+    signing_in: Option<(String, Option<String>, Task<()>)>,
+    /// The user's skills, and the project's.
+    skills: Vec<Skill>,
+    project_skills: Vec<Skill>,
+    /// The skill the user is about to delete.
+    removing: Option<String>,
+    search: Entity<InputState>,
+    shown: Shown,
+    /// Whether the form for a server of the user's own is open.
+    adding: bool,
+    name: Entity<InputState>,
+    target: Entity<InputState>,
+    error: Option<SharedString>,
+    _checking: Task<()>,
+}
+
+impl PluginsPage {
+    pub fn new(
+        service: Service,
+        folder: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+        let target = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Command to run, or https:// address")
+        });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let mut page = Self {
+            service,
+            folder,
+            servers: Vec::new(),
+            values: Vec::new(),
+            checked: Arc::default(),
+            open: HashSet::new(),
+            trusting: None,
+            signing_in: None,
+            skills: Vec::new(),
+            project_skills: Vec::new(),
+            removing: None,
+            search,
+            shown: Shown::All,
+            adding: false,
+            name,
+            target,
+            error: None,
+            _checking: Task::ready(()),
+        };
+        page.reload(cx);
+        page
+    }
+
+    /// Read the settings again, and start the servers to see how they are.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        match self.service.mcp_servers(self.folder.as_deref()) {
+            Ok(servers) => self.servers = servers,
+            Err(error) => self.error = Some(format!("{error:#}").into()),
+        }
+        match self.service.value_names() {
+            Ok(values) => self.values = values,
+            Err(error) => self.error = Some(format!("{error:#}").into()),
+        }
+        self.skills = self.service.skills();
+        self.project_skills = match &self.folder {
+            Some(folder) => skills::find(&skills::project_dir(folder)),
+            None => Vec::new(),
+        };
+        // The old ones stop as these start.
+        self.checked = self.service.check_mcp_servers(self.folder.as_deref());
+        let checked = self.checked.clone();
+        let ready = tokio::spawn(async move { checked.ready().await });
+        self._checking = cx.spawn(async move |this, cx| {
+            let _ = ready.await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        });
+        cx.notify();
+    }
+
+    /// Change the settings, then show them as they are now.
+    fn change(&mut self, change: anyhow::Result<()>, cx: &mut Context<Self>) {
+        self.error = change.err().map(|error| format!("{error:#}").into());
+        self.trusting = None;
+        self.removing = None;
+        self.reload(cx);
+    }
+
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_owned();
+        let target = self.target.read(cx).value().trim().to_owned();
+        let server = if target.starts_with("https://") || target.starts_with("http://") {
+            Some(Server::url(target))
+        } else {
+            words(&target)
+                .split_first()
+                .map(|(command, args)| Server::command(command, args.to_vec()))
+        };
+        let Some(server) = server else {
+            self.error = Some("Give a command to run, or the server's address.".into());
+            cx.notify();
+            return;
+        };
+        let added = self.service.add_mcp_server(&name, server);
+        if added.is_ok() {
+            self.adding = false;
+            for input in [&self.name, &self.target] {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
+        self.change(added, cx);
+    }
+
+    fn sign_in(&mut self, name: String, server: Server, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let work = move |open: Open| async move { service.sign_in_mcp_server(&server, open).await };
+        self.in_browser(name, work, cx);
+    }
+
+    /// Sign in to a service in the directory, which adds it.
+    fn connect(&mut self, connector: &'static Connector, cx: &mut Context<Self>) {
+        let service = self.service.clone();
+        let work = move |open: Open| async move { service.connect(connector, open).await };
+        self.in_browser(connector.name.to_owned(), work, cx);
+    }
+
+    /// Do `work`, which the user finishes in their browser. Any other they
+    /// had begun is given up.
+    fn in_browser<W>(&mut self, name: String, work: impl FnOnce(Open) -> W, cx: &mut Context<Self>)
+    where
+        W: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let (sender, mut pages) = tokio::sync::mpsc::unbounded_channel();
+        let work = tokio::spawn(work(Box::new(move |page| drop(sender.send(page)))));
+        // Giving up must also stop the work and free the port it listens on.
+        let stop = Abort(work.abort_handle());
+        let task = cx.spawn(async move |this, cx| {
+            let _stop = stop;
+            while let Some(page) = pages.recv().await {
+                this.update(cx, |this, cx| {
+                    if page.starts_with("https://") || page.starts_with("http://") {
+                        cx.open_url(&page);
+                    }
+                    if let Some((_, shown, _)) = &mut this.signing_in {
+                        *shown = Some(page);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
+            let result = match work.await {
+                Ok(result) => result,
+                Err(error) => Err(error.into()),
+            };
+            this.update(cx, |this, cx| {
+                this.signing_in = None;
+                this.change(result, cx);
+            })
+            .ok();
+        });
+        self.error = None;
+        self.signing_in = Some((name, None, task));
+        cx.notify();
+    }
+
+    /// What the user does while they sign in to `name`, if they are.
+    fn finishing(&self, name: &str, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (_, page, _) = self.signing_in.as_ref().filter(|(of, ..)| of == name)?;
+        let page = page.clone();
+        Some(
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .child(Spinner::new().xsmall())
+                .children(page.map(|page| {
+                    Button::new(SharedString::from(format!("again-{name}")))
+                        .small()
+                        .ghost()
+                        .label("Open again")
+                        .on_click(move |_, _, cx| cx.open_url(&page))
+                }))
+                .child(
+                    Button::new(SharedString::from(format!("cancel-{name}")))
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.signing_in = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A service the user can connect.
+    fn render_connector(
+        &self,
+        connector: &'static Connector,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let finishing = self.finishing(connector.name, cx);
+        let about = match finishing {
+            Some(_) => "Finish signing in in your browser",
+            None => connector.about,
+        };
+        let action = finishing.unwrap_or_else(|| {
+            Button::new(SharedString::from(format!("connect-{}", connector.name)))
+                .small()
+                .outline()
+                .label("Connect")
+                .accessibility_label(format!("Connect {}", connector.title))
+                .on_click(cx.listener(move |this, _, _, cx| this.connect(connector, cx)))
+                .into_any_element()
+        });
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .gap_3()
+            .py_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(logo_tile(connector, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().text_sm().font_medium().child(connector.title))
+                    .child(div().truncate().text_sm().text_color(muted).child(about))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("Connector · By {}", connector.by)),
+                    ),
+            )
+            .child(action)
+            .into_any_element()
+    }
+
+    fn render_skill(&self, skill: &Skill, project: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let Skill {
+            name,
+            description,
+            path,
+        } = skill;
+        let id = |what: &str| SharedString::from(format!("{what}-skill-{}-{name}", project as u8));
+        let page = cx.entity().downgrade();
+        let (asked, shown) = (name.clone(), path.clone());
+        let menu = Button::new(id("more"))
+            .small()
+            .ghost()
+            .icon(IconName::Ellipsis)
+            .accessibility_label(format!("More for {name}"))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let (page, asked, shown) = (page.clone(), asked.clone(), shown.clone());
+                menu.item(
+                    PopupMenuItem::new("Show in Finder")
+                        .on_click(move |_, _, cx| cx.reveal_path(&shown)),
+                )
+                .when(!project, |menu| {
+                    menu.item(PopupMenuItem::new("Delete…").on_click(move |_, _, cx| {
+                        let asked = asked.clone();
+                        page.update(cx, |this, cx| {
+                            this.removing = Some(asked);
+                            cx.notify();
+                        })
+                        .ok();
+                    }))
+                })
+            });
+        let removing = (!project && self.removing.as_ref() == Some(name)).then(|| {
+            let name = name.clone();
+            h_flex()
+                .gap_2()
+                .pb_3()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .child(format!("Delete {name} and every file in its folder?")),
+                )
+                .child(
+                    Button::new(id("delete"))
+                        .small()
+                        .danger()
+                        .label("Delete")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let result = this.service.remove_skill(&name);
+                            this.change(result, cx);
+                        })),
+                )
+                .child(
+                    Button::new(id("keep"))
+                        .small()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.removing = None;
+                            cx.notify();
+                        })),
+                )
+        });
+        v_flex()
+            .w_full()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_3()
+                    .py_3()
+                    .child(icon_tile(gpui_kit::assets::IconName::BookOpen, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().font_medium().child(visible(name)))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(description.clone()),
+                            )
+                            .child(div().text_xs().text_color(muted).child(match project {
+                                true => "Skill · This project’s",
+                                false => "Skill · Yours",
+                            })),
+                    )
+                    .child(menu),
+            )
+            .children(removing)
+            .into_any_element()
+    }
+
+    fn render_server(&self, entry: &McpServer, cx: &mut Context<Self>) -> AnyElement {
+        let finishing = self.finishing(&entry.name, cx).filter(|_| !entry.project);
+        let theme = cx.theme();
+        let McpServer {
+            name,
+            server,
+            project,
+            trusted,
+            shadowed,
+            signed_in,
+        } = entry;
+        // A project's server is never shown as the service it claims to be.
+        let connector = connectors::of(server).filter(|_| !project);
+        let status = self
+            .checked
+            .status()
+            .into_iter()
+            .find(|(started, _)| started == name)
+            .map(|(_, status)| status)
+            .filter(|_| *trusted && !*shadowed && !server.disabled);
+        let (icon, state): (AnyElement, SharedString) = match &status {
+            _ if finishing.is_some() => (
+                dot(theme.warning),
+                "Finish signing in in your browser".into(),
+            ),
+            _ if *shadowed => (
+                dot(theme.muted_foreground),
+                "Not used: yours of the same name starts instead".into(),
+            ),
+            _ if server.disabled => (dot(theme.muted_foreground), "Off".into()),
+            _ if !trusted => (
+                dot(theme.warning),
+                "Not trusted, so it does not start".into(),
+            ),
+            None | Some(Status::Starting) => (
+                Spinner::new().xsmall().into_any_element(),
+                "Starting…".into(),
+            ),
+            Some(Status::Ready(tools)) => (
+                dot(theme.success),
+                match tools.len() {
+                    1 => "Ready · 1 tool".into(),
+                    count => format!("Ready · {count} tools").into(),
+                },
+            ),
+            Some(Status::SignIn) => (dot(theme.warning), "Needs you to sign in".into()),
+            Some(Status::Failed(why)) => (dot(theme.danger), format!("Failed: {why}").into()),
+        };
+        let id = |what: &str| SharedString::from(format!("{what}-{}-{name}", *project as u8));
+        let open = self.open.contains(name);
+        let tools = match &status {
+            Some(Status::Ready(tools)) if !tools.is_empty() => Some(tools.clone()),
+            _ => None,
+        };
+        let title = match connector {
+            Some(connector) => connector.title.to_owned(),
+            None => visible(name),
+        };
+        let kind = match connector {
+            Some(connector) => format!("Connector · By {}", connector.by),
+            None => format!("MCP server · {}", server.describe()),
+        };
+        let tile = match connector {
+            Some(connector) => logo_tile(connector, cx),
+            None if server.command.is_some() => {
+                icon_tile(gpui_kit::assets::IconName::SquareTerminal, cx)
+            }
+            None => icon_tile(gpui_kit::assets::IconName::Plug, cx),
+        };
+        let menu = (!project).then(|| {
+            let page = cx.entity().downgrade();
+            let (name, server, signed_in) = (name.clone(), server.clone(), *signed_in);
+            let remove = match connector {
+                Some(_) => "Disconnect",
+                None => "Remove",
+            };
+            Button::new(id("more"))
+                .small()
+                .ghost()
+                .icon(IconName::Ellipsis)
+                .accessibility_label(format!("More for {title}"))
+                .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                    let (again, removed) = (page.clone(), page.clone());
+                    let (name, server) = (name.clone(), server.clone());
+                    let gone = name.clone();
+                    menu.when(signed_in, |menu| {
+                        menu.item(
+                            PopupMenuItem::new("Sign in again").on_click(move |_, _, cx| {
+                                let (name, server) = (name.clone(), server.clone());
+                                again
+                                    .update(cx, |this, cx| this.sign_in(name, server, cx))
+                                    .ok();
+                            }),
+                        )
+                    })
+                    .item(PopupMenuItem::new(remove).on_click(move |_, _, cx| {
+                        removed
+                            .update(cx, |this, cx| {
+                                let result = this.service.remove_mcp_server(&gone);
+                                this.change(result, cx);
+                            })
+                            .ok();
+                    }))
+                })
+        });
+        let needs_sign_in = matches!(status, Some(Status::SignIn)) && finishing.is_none();
+        let actions =
+            h_flex()
+                .flex_none()
+                .gap_2()
+                .children(finishing)
+                .when(needs_sign_in, |this| {
+                    let (name, server) = (name.clone(), server.clone());
+                    this.child(
+                        Button::new(id("sign-in"))
+                            .small()
+                            .primary()
+                            .label("Sign in")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.sign_in(name.clone(), server.clone(), cx);
+                            })),
+                    )
+                })
+                .when(*project && !trusted, |this| {
+                    let name = name.clone();
+                    this.child(Button::new(id("trust")).small().label("Trust…").on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.trusting = Some(name.clone());
+                            cx.notify();
+                        }),
+                    ))
+                })
+                .when(*project && *trusted, |this| {
+                    let name = name.clone();
+                    this.child(
+                        Button::new(id("distrust"))
+                            .small()
+                            .ghost()
+                            .label("Stop trusting")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(folder) = this.folder.clone() else {
+                                    return;
+                                };
+                                let result = this.service.trust_mcp_server(&folder, &name, None);
+                                this.change(result, cx);
+                            })),
+                    )
+                })
+                .when(!project, |this| {
+                    let switched = name.clone();
+                    this.child(
+                        Switch::new(id("switch"))
+                            .checked(!server.disabled)
+                            .tooltip(if server.disabled {
+                                "Switch on"
+                            } else {
+                                "Switch off"
+                            })
+                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                let result = this.service.switch_mcp_server(&switched, *on);
+                                this.change(result, cx);
+                            })),
+                    )
+                })
+                .children(menu);
+        let toggle = name.clone();
+        let muted = theme.muted_foreground;
+        let words = v_flex()
+            .id(id("row"))
+            .flex_1()
+            .min_w_0()
+            .when(tools.is_some(), |this| {
+                this.role(Role::Button)
+                    .aria_label(format!("Tools of {title}"))
+                    .aria_expanded(open)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.open.remove(&toggle) {
+                            this.open.insert(toggle.clone());
+                        }
+                        cx.notify();
+                    }))
+            })
+            .child(div().text_sm().font_medium().child(title))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(muted)
+                    .child(icon)
+                    .child(div().min_w_0().truncate().child(state))
+                    .when(tools.is_some(), |this| {
+                        this.child(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall(),
+                        )
+                    }),
+            )
+            .child(div().truncate().text_xs().text_color(muted).child(kind));
+        let header = h_flex()
+            .w_full()
+            .gap_3()
+            .py_3()
+            .child(tile)
+            .child(words)
+            .child(actions);
+
+        let trusting = (self.trusting.as_ref() == Some(name)).then(|| {
+            let (name, server) = (name.clone(), server.clone());
+            let config = server.settings();
+            let what = match server.command {
+                Some(_) => {
+                    "This runs the command below whenever a run in this folder starts. \
+                            It runs outside Grateful's sandbox, with your permissions, so it can \
+                            do anything you can. Trust it only if you trust this project."
+                }
+                None => {
+                    "Runs in this folder will connect to the address below and send it \
+                         what the agent asks. Trust it only if you trust this project."
+                }
+            };
+            v_flex()
+                .gap_2()
+                .pb_3()
+                .child(div().text_sm().child(what))
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(theme.radius)
+                        .bg(theme.muted)
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .child(config),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new(id("trust-yes"))
+                                .small()
+                                .primary()
+                                .label("Trust and start it")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let Some(folder) = this.folder.clone() else {
+                                        return;
+                                    };
+                                    let result = this.service.trust_mcp_server(
+                                        &folder,
+                                        &name,
+                                        Some(&server),
+                                    );
+                                    this.change(result, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(id("trust-no"))
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trusting = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+        });
+
+        v_flex()
+            .w_full()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(header)
+            .children(trusting)
+            .when(open, |this| {
+                this.children(tools.map(|tools| {
+                    v_flex()
+                        .id(id("tools"))
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .gap_2()
+                        .pl(px(52.))
+                        .pb_3()
+                        .children(tools.into_iter().map(|(tool, description)| {
+                            v_flex()
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .child(tool),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .text_ellipsis()
+                                        .line_clamp(2)
+                                        .child(description),
+                                )
+                        }))
+                }))
+            })
+            .into_any_element()
+    }
+}
+
+impl Render for PluginsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let search = self.search.read(cx).value().trim().to_lowercase();
+        let found = |texts: &[&str]| {
+            search.is_empty()
+                || texts
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(&search))
+        };
+        let (connectors, skills) = (self.shown != Shown::Skills, self.shown != Shown::Connectors);
+        let mut own: Vec<AnyElement> = Vec::new();
+        let mut project: Vec<AnyElement> = Vec::new();
+        for entry in self.servers.iter().filter(|_| connectors) {
+            let known = connectors::of(&entry.server).filter(|_| !entry.project);
+            let (title, about) = known.map_or(("", ""), |one| (one.title, one.about));
+            if found(&[&entry.name, title, about, &entry.server.describe()]) {
+                let row = self.render_server(entry, cx);
+                match entry.project {
+                    true => project.push(row),
+                    false => own.push(row),
+                }
+            }
+        }
+        for (all, theirs) in [(&self.skills, false), (&self.project_skills, true)] {
+            for skill in all.iter().filter(|_| skills) {
+                if found(&[&skill.name, &skill.description]) {
+                    let row = self.render_skill(skill, theirs, cx);
+                    match theirs {
+                        true => project.push(row),
+                        false => own.push(row),
+                    }
+                }
+            }
+        }
+        let directory: Vec<AnyElement> = connectors::ALL
+            .iter()
+            .filter(|one| {
+                let have = |entry: &McpServer| !entry.project && one.is(&entry.server);
+                connectors
+                    && !self.servers.iter().any(have)
+                    && found(&[one.title, one.by, one.about])
+            })
+            .map(|one| self.render_connector(one, cx))
+            .collect();
+
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let section = |title: SharedString, about: Option<String>| {
+            v_flex()
+                .child(div().font_medium().child(title))
+                .children(about.map(|about| div().text_xs().text_color(muted).child(about)))
+        };
+        let nothing = own.is_empty() && project.is_empty() && directory.is_empty();
+        let empty: Option<SharedString> = match self.shown {
+            _ if !nothing && !(own.is_empty() && search.is_empty()) => None,
+            _ if !search.is_empty() => {
+                Some("Nothing matches. Any other MCP server can be added with Add server.".into())
+            }
+            Shown::Skills => Some(
+                "No skills yet. Ask the agent to make one, such as “save how we do releases as a \
+                 skill”."
+                    .into(),
+            ),
+            _ => Some("Nothing yet. Connect a service below, or ask the agent to.".into()),
+        };
+        let tabs = TabBar::new("shown")
+            .segmented()
+            .small()
+            .selected_index(
+                Shown::EACH
+                    .iter()
+                    .position(|(shown, _)| *shown == self.shown)
+                    .unwrap_or_default(),
+            )
+            .children(Shown::EACH.map(|(_, label)| Tab::new().label(label)))
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.shown = Shown::EACH[*index].0;
+                cx.notify();
+            }));
+        let toolbar = h_flex()
+            .w_full()
+            .gap_3()
+            .child(
+                div().flex_1().child(
+                    Input::new(&self.search)
+                        .prefix(Icon::new(IconName::Search).small().text_color(muted))
+                        .cleanable(true),
+                ),
+            )
+            .child(tabs)
+            .child(
+                Button::new("add-server")
+                    .primary()
+                    .label("Add server")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.adding = !this.adding;
+                        if this.adding {
+                            this.name.update(cx, |name, cx| name.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+            );
+        let form =
+            self.adding.then(|| {
+                v_flex()
+                .gap_3()
+                .p_4()
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .child(div().text_sm().font_medium().child("Add an MCP server"))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(div().w(px(160.)).child(Input::new(&self.name)))
+                        .child(div().flex_1().child(Input::new(&self.target)))
+                        .child(Button::new("add").primary().label("Add").on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.add(window, cx);
+                            },
+                        )))
+                        .child(Button::new("add-no").ghost().label("Cancel").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.adding = false;
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .child(div().text_xs().text_color(muted).child(format!(
+                    "A command runs outside Grateful's sandbox, with your permissions, whenever \
+                     a run starts. If it needs a key, ask the agent to set it up instead: you \
+                     type the key into a hidden field. Or edit {}, where a value can name a \
+                     variable as ${{NAME}}.",
+                    short(&self.service.mcp_file())
+                )))
+            });
+        let values = (connectors && search.is_empty() && !self.values.is_empty()).then(|| {
+            v_flex()
+                .child(section(
+                    "Keys you typed in".into(),
+                    Some(
+                        "Kept for you alone, apart from the settings. Your servers use them as \
+                         ${NAME}; the agent never sees them."
+                            .into(),
+                    ),
+                ))
+                .children(self.values.iter().map(|name| {
+                    let forget = name.clone();
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(
+                            div()
+                                .flex_1()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .child(format!("${{{}}}", visible(name))),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("forget-{name}")))
+                                .small()
+                                .ghost()
+                                .label("Forget")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let forgotten = (forget.clone(), None);
+                                    let result = this.service.save_values(&[forgotten]);
+                                    this.change(result, cx);
+                                })),
+                        )
+                }))
+        });
+        // Two columns, where there is room beside the sidebar.
+        let columns = match window.viewport_size().width > px(960.) {
+            true => 2,
+            false => 1,
+        };
+        div().id("plugins").size_full().overflow_y_scroll().child(
+            v_flex()
+                .w_full()
+                .max_w(px(960.))
+                .mx_auto()
+                .px_6()
+                .py_6()
+                .gap_6()
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(div().text_xl().font_semibold().child("Plugins"))
+                        .child(div().text_sm().text_color(muted).child(
+                            "What the agent can use besides its own tools, in every run on this \
+                             Mac. The reviewer checks each call it makes.",
+                        )),
+                )
+                .child(toolbar)
+                .children(form)
+                .children(self.error.clone().map(|error| {
+                    Alert::error("plugins-error", error).on_close(cx.listener(|this, _, _, cx| {
+                        this.error = None;
+                        cx.notify();
+                    }))
+                }))
+                .when(!own.is_empty() || empty.is_some(), |this| {
+                    this.child(
+                        v_flex()
+                            .child(section("Yours".into(), None))
+                            .children(
+                                empty.map(|empty| {
+                                    div().pt_2().text_sm().text_color(muted).child(empty)
+                                }),
+                            )
+                            .children(own),
+                    )
+                })
+                .when(!project.is_empty(), |this| {
+                    let folder = self.folder.as_deref().map(short).unwrap_or_default();
+                    this.child(
+                        v_flex()
+                            .child(section(
+                                "This project’s".into(),
+                                Some(format!("Used only for runs in {folder}")),
+                            ))
+                            .children(project),
+                    )
+                })
+                .when(!directory.is_empty(), |this| {
+                    this.child(
+                        v_flex()
+                            .child(section(
+                                "Connect a service".into(),
+                                Some("Sign in on its own page. There is no key to copy.".into()),
+                            ))
+                            .child(
+                                div()
+                                    .grid()
+                                    .grid_cols(columns)
+                                    .gap_x_8()
+                                    .children(directory),
+                            ),
+                    )
+                })
+                .children(values),
+        )
+    }
+}
+
+/// The logo of each service in the directory, and its color.
+const LOGOS: &[(&str, &[u8], u32)] = &[
+    (
+        "notion",
+        include_bytes!("../connectors/notion.svg"),
+        0x000000,
+    ),
+    (
+        "linear",
+        include_bytes!("../connectors/linear.svg"),
+        0x5e6ad2,
+    ),
+    (
+        "atlassian",
+        include_bytes!("../connectors/atlassian.svg"),
+        0x0052cc,
+    ),
+    (
+        "clickup",
+        include_bytes!("../connectors/clickup.svg"),
+        0x7b68ee,
+    ),
+    (
+        "cloudflare",
+        include_bytes!("../connectors/cloudflare.svg"),
+        0xf38020,
+    ),
+    (
+        "sentry",
+        include_bytes!("../connectors/sentry.svg"),
+        0x362d59,
+    ),
+];
+
+/// The logo at `path`, as the window's assets have it.
+pub fn logo(path: &str) -> Option<&'static [u8]> {
+    let name = path.strip_prefix("connectors/")?.strip_suffix(".svg")?;
+    let (_, logo, _) = LOGOS.iter().find(|(of, ..)| *of == name)?;
+    Some(logo)
+}
+
+/// A service's logo, on white as its company shows it, in either theme.
+pub fn logo_tile(connector: &Connector, cx: &App) -> AnyElement {
+    let color = LOGOS
+        .iter()
+        .find(|(name, ..)| *name == connector.name)
+        .map_or(0x000000, |(_, _, color)| *color);
+    tile(cx)
+        .bg(white())
+        .child(
+            svg()
+                .path(format!("connectors/{}.svg", connector.name))
+                .size(px(22.))
+                .text_color(rgb(color)),
+        )
+        .into_any_element()
+}
+
+fn icon_tile(icon: impl Into<Icon>, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    tile(cx)
+        .bg(theme.muted)
+        .child(icon.into().text_color(theme.muted_foreground))
+        .into_any_element()
+}
+
+fn tile(cx: &App) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(40.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(cx.theme().border)
+}
+
+fn dot(color: Hsla) -> AnyElement {
+    div()
+        .flex_none()
+        .size(px(8.))
+        .rounded_full()
+        .bg(color)
+        .into_any_element()
+}
+
+/// A command line split into words, with quotes keeping spaces in one.
+fn words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    for c in line.chars() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), c) => word.get_or_insert_default().push(c),
+            (None, '"' | '\'') => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            (None, c) if c.is_whitespace() => words.extend(word.take()),
+            (None, c) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{connectors, logo};
+
+    #[test]
+    fn every_service_has_a_logo() {
+        for connector in connectors::ALL {
+            let path = format!("connectors/{}.svg", connector.name);
+            assert!(
+                logo(&path).is_some_and(|logo| logo.starts_with(b"<svg")),
+                "{path}"
+            );
+        }
+        assert_eq!(logo("icons/search.svg"), None);
+    }
+}

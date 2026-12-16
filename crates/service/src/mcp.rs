@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
+use runner_core::connectors::Connector;
 use runner_core::mcp::{self, Config, Server, Servers, Start, Status, ToStart, Values};
 
 use crate::{Service, lock};
@@ -204,6 +205,31 @@ impl Service {
         mcp::sign_in(server, &self.0.home, &self.values()?, open).await
     }
 
+    /// Connect `connector`: sign the user in to it, then keep it with their
+    /// own servers. Unless they finish, nothing is saved. One they have is
+    /// signed in to again, and switched on.
+    pub async fn connect(&self, connector: &Connector, open: impl FnOnce(String)) -> Result<()> {
+        let Connector { name, title, .. } = connector;
+        let server = connector.server();
+        let have = match Config::load(&self.mcp_file())?.servers.get(*name) {
+            Some(old) if connector.is(old) => true,
+            Some(_) => anyhow::bail!(
+                "You already have another server named {name}. Remove it to connect {title}."
+            ),
+            None => false,
+        };
+        self.sign_in_mcp_server(&server, open).await?;
+        if have {
+            return self.switch_mcp_server(name, true);
+        }
+        let added = self.add_mcp_server(name, server.clone());
+        if added.is_err() {
+            // No sign-in stays behind that the user cannot see.
+            let _ = mcp::sign_out(&server, &self.0.home, &self.values()?);
+        }
+        added
+    }
+
     /// Start the servers that may start for work in `workspace`, to see how
     /// they are. Dropping them stops them, as does shutting down.
     pub fn check_mcp_servers(&self, workspace: Option<&Path>) -> Arc<Servers> {
@@ -274,7 +300,7 @@ impl Service {
 }
 
 const UNTRUSTED: &str =
-    "it is this project's, and has to be trusted as it is now, under MCP servers in Grateful";
+    "it is this project's, and has to be trusted as it is now, under Plugins in Grateful";
 
 fn key(workspace: &Path) -> String {
     workspace.display().to_string()

@@ -23,7 +23,7 @@ use runner_core::sandbox;
 use service::Status;
 
 use crate::cloud::{self, Reach};
-use crate::mcp::McpPage;
+use crate::plugins::PluginsPage;
 use crate::repository::Repository;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
@@ -517,17 +517,17 @@ impl App {
                         .gap_1()
                         .children(settings::reach_line(&self.cloud, cx))
                         .child(
-                            Button::new("mcp")
+                            Button::new("plugins")
                                 .ghost()
                                 .small()
-                                .icon(IconName::Network)
-                                .label("MCP servers")
+                                .icon(gpui_kit::assets::IconName::Plug)
+                                .label("Plugins")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     let service = this.runs.service().clone();
                                     let folder = this.folder.clone();
                                     let page =
-                                        cx.new(|cx| McpPage::new(service, folder, window, cx));
-                                    this.show_page("MCP servers", page.into(), cx);
+                                        cx.new(|cx| PluginsPage::new(service, folder, window, cx));
+                                    this.show_page("Plugins", page.into(), cx);
                                 })),
                         )
                         .child(

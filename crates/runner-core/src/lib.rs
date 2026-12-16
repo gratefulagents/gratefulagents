@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod chatgpt;
+pub mod connectors;
 pub mod event;
 pub mod mcp;
 pub mod patch;

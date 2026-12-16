@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
+use crate::connectors::{self, Connector};
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
 use crate::skills::{self, Skill};
@@ -80,6 +81,11 @@ impl Defaults {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum Change {
+    /// Sign the user in to a service in the directory, and add it to their
+    /// servers.
+    Connect {
+        name: String,
+    },
     /// Add one of the user's servers, or replace one of the same name.
     AddServer {
         name: String,
@@ -128,6 +134,8 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ToolDefinition::new(name, description, parameters)
     };
     let strings = json!({"type": "object", "additionalProperties": {"type": "string"}});
+    let directory: Vec<&str> = connectors::ALL.iter().map(|one| one.name).collect();
+    let directory = directory.join(", ");
     vec![
         tool(
             SHOW,
@@ -138,19 +146,22 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ),
         tool(
             CHANGE,
-            "Ask the user to make one change to Grateful's setup. They see exactly what would be \
-             saved, and decide.",
+            &format!(
+                "Ask the user to make one change to Grateful's setup. They see exactly what would \
+                 be saved, and decide. When what the user asked for needs one of these services \
+                 and you have no tools for it, offer it with connect: {directory}."
+            ),
             json!({
                 "type": "object",
                 "properties": {
                     "change": {
                         "type": "string",
                         "enum": [
-                            "add_server", "remove_server", "switch_server", "sign_in",
+                            "connect", "add_server", "remove_server", "switch_server", "sign_in",
                             "remember", "forget", "write_skill", "remove_skill", "set_defaults",
                         ],
                     },
-                    "name": {"type": "string", "description": "The server or skill."},
+                    "name": {"type": "string", "description": "The service, server or skill."},
                     "server": {
                         "type": "object",
                         "description": "add_server: a command, or a url. Write each secret as ${NAME}.",
@@ -183,6 +194,21 @@ pub fn definitions() -> Vec<ToolDefinition> {
 pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
     let change = parse(call)?;
     let (scope, reason, secrets) = match &change {
+        Change::Connect { name } => {
+            let connector = connector(name)?;
+            let old = setup.server(name).await?;
+            ensure!(
+                old.is_none_or(|old| connector.is(&old)),
+                "the user already has another server named {name}"
+            );
+            let Connector { title, .. } = connector;
+            let reason = format!(
+                "Connect {title}, for every run? Grateful opens {title}'s sign-in page in your \
+                 browser. Once you sign in there, the agent can use {title} with your account, \
+                 and the reviewer checks each call."
+            );
+            (settings(name, &connector.server()), reason, Vec::new())
+        }
         Change::AddServer { name, server } => {
             let old = setup.server(name).await?;
             let names = mcp::names(server);
@@ -404,6 +430,7 @@ async fn change(
         Change::SetDefaults { .. } => {
             return Ok("Saved. New runs start with these; this run keeps its own.".into());
         }
+        Change::Connect { name } => (name, format!("The user connected {name}.")),
         Change::AddServer { name, .. } => (name, format!("Saved the MCP server {name}.")),
         Change::RemoveServer { name } => (name, format!("Removed the MCP server {name}.")),
         Change::SwitchServer { name, on: true } => (name, format!("Switched {name} on.")),
@@ -503,11 +530,23 @@ fn parse(call: &Call) -> Result<Change> {
                 );
             }
         }
+        Change::Connect { name } => drop(connector(name)?),
         Change::RemoveServer { name }
         | Change::SwitchServer { name, .. }
         | Change::SignIn { name } => mcp::check_name(name)?,
     }
     Ok(change)
+}
+
+/// The service `name` in the directory, or which there are, for the model.
+fn connector(name: &str) -> Result<&'static Connector> {
+    connectors::named(name).with_context(|| {
+        let all: Vec<&str> = connectors::ALL.iter().map(|one| one.name).collect();
+        format!(
+            "{name:?} is not in the directory, which has {}. Add any other with add_server.",
+            all.join(", ")
+        )
+    })
 }
 
 const SECRET_IN_TEXT: &str = "This holds what looks like a secret. Never save one in text \

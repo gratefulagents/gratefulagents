@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
+use runner_core::connectors;
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::setup::{self as agent, Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};
@@ -101,6 +102,19 @@ impl Service {
         mcp::write_private(&self.instructions_file(), &change(&now)?)
     }
 
+    /// The user's skills, for every project.
+    pub fn skills(&self) -> Vec<Skill> {
+        skills::find(&self.skills_dir())
+    }
+
+    /// Delete one of the user's skills, with every file in its folder.
+    pub fn remove_skill(&self, name: &str) -> Result<()> {
+        skills::check_name(name)?;
+        let folder = self.skills_dir().join(name);
+        std::fs::remove_dir_all(&folder)
+            .with_context(|| format!("could not delete {}", folder.display()))
+    }
+
     /// Open pages the user has to see with `open`, rather than in their
     /// browser.
     pub fn open_pages_with(&self, open: impl Fn(String) + Send + Sync + 'static) {
@@ -160,6 +174,18 @@ impl Setup for RunSetup {
                 "- {name} ({}): {}\n",
                 notes.join(", "),
                 server.describe()
+            ));
+        }
+        text.push_str("\nThe directory, for connect:\n");
+        let own = Config::load(&service.mcp_file())?.servers;
+        for connector in connectors::ALL {
+            let connected = own.values().any(|server| connector.is(server));
+            text.push_str(&format!(
+                "- {}: {}. {}{}\n",
+                connector.name,
+                connector.title,
+                connector.about,
+                if connected { " (connected)" } else { "" }
             ));
         }
         let mut lines: Vec<String> = Vec::new();
@@ -226,6 +252,12 @@ impl Setup for RunSetup {
     async fn change(&self, change: &Change) -> Result<()> {
         let service = &self.service;
         match change {
+            Change::Connect { name } => {
+                let connector = connectors::named(name)
+                    .with_context(|| format!("{name} is not in the directory"))?;
+                let open = crate::lock(&service.0.opener).clone();
+                service.connect(connector, |page| open(page)).await
+            }
             Change::AddServer { name, server } => service.set_mcp_server(name, server.clone()),
             Change::RemoveServer { name } => service.remove_mcp_server(name),
             Change::SwitchServer { name, on } => service.switch_mcp_server(name, *on),
@@ -249,11 +281,7 @@ impl Setup for RunSetup {
             Change::SetDefaults { model } => service.set_defaults(&Defaults {
                 model: Some(model.clone()),
             }),
-            Change::RemoveSkill { name } => {
-                let folder = service.skills_dir().join(name);
-                std::fs::remove_dir_all(&folder)
-                    .with_context(|| format!("could not delete {}", folder.display()))
-            }
+            Change::RemoveSkill { name } => service.remove_skill(name),
             Change::Forget { text } => service.change_instructions(|now| {
                 agent::forgotten(now, text)
                     .context("the standing instructions have no such paragraph")
@@ -266,7 +294,7 @@ impl Setup for RunSetup {
     }
 
     async fn skills(&self) -> Result<Vec<Skill>> {
-        Ok(skills::find(&self.service.skills_dir()))
+        Ok(self.service.skills())
     }
 
     async fn defaults(&self) -> Result<Defaults> {

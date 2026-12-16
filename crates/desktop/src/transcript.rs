@@ -451,7 +451,7 @@ impl Transcript {
                     .filter(|_| setup::is_change(&call.name))
                     .map(|question| {
                         let (reason, scope) = (question.reason.clone(), question.scope.clone());
-                        setup::question(&call.id, reason, scope, question.fields.as_ref(), cx)
+                        setup::question(call, reason, scope, question.fields.as_ref(), cx)
                     }),
             )
             .children(
@@ -600,9 +600,7 @@ impl Render for Transcript {
                 let name = runner_core::tools::visible(&name);
                 match status {
                     Status::Ready(_) | Status::Starting => None,
-                    Status::SignIn => Some(format!(
-                        "To use the MCP server {name}, sign in to it under MCP servers."
-                    )),
+                    Status::SignIn => Some(format!("To use {name}, sign in to it under Plugins.")),
                     Status::Failed(why) => {
                         Some(format!("The MCP server {name} is not available: {why}"))
                     }

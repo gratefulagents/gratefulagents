@@ -6,10 +6,12 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::*;
-use runner_core::event::Answer;
-use runner_core::setup::CHANGE;
+use runner_core::connectors::{self, Connector};
+use runner_core::event::{Answer, Call};
+use runner_core::setup::{CHANGE, Change};
 use runner_core::tools::visible;
 
+use crate::plugins::logo_tile;
 use crate::transcript::{Answered, Transcript};
 
 /// What the user is told before a message that looks like it holds a key
@@ -57,15 +59,25 @@ impl Fields {
     }
 }
 
+/// The service in the directory that `call` would connect, if it would.
+fn connects(call: &Call) -> Option<&'static Connector> {
+    match serde_json::from_value(call.arguments.clone()) {
+        Ok(Change::Connect { name }) => connectors::named(&name),
+        _ => None,
+    }
+}
+
 /// The question, with its answers.
 pub fn question(
-    call_id: &str,
+    call: &Call,
     reason: SharedString,
     scope: SharedString,
     fields: Option<&Fields>,
     cx: &Context<Transcript>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let call_id = &call.id;
+    let connector = connects(call);
     let answer = |name: &str, label: &'static str, answer: Answer| {
         let call_id = call_id.to_owned();
         let fields = fields.map(|fields| fields.0.clone());
@@ -120,11 +132,13 @@ pub fn question(
             h_flex()
                 .gap_2()
                 .items_start()
-                .child(
-                    Icon::new(IconName::Settings)
+                .child(match connector {
+                    Some(connector) => logo_tile(connector, cx),
+                    None => Icon::new(IconName::Settings)
                         .small()
-                        .text_color(theme.warning),
-                )
+                        .text_color(theme.warning)
+                        .into_any_element(),
+                })
                 .child(div().flex_1().min_w_0().text_sm().child(reason)),
         )
         .child(
@@ -150,8 +164,14 @@ pub fn question(
         .child(
             h_flex()
                 .gap_2()
-                .child(answer("allow", "Allow", Answer::Once).primary())
-                .child(answer("refuse", "Don’t allow", Answer::No)),
+                .child(match connector {
+                    Some(_) => answer("allow", "Connect", Answer::Once).primary(),
+                    None => answer("allow", "Allow", Answer::Once).primary(),
+                })
+                .child(match connector {
+                    Some(_) => answer("refuse", "Not now", Answer::No),
+                    None => answer("refuse", "Don’t allow", Answer::No),
+                }),
         )
         .into_any_element()
 }

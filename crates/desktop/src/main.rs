@@ -4,7 +4,7 @@ mod app;
 mod cloud;
 mod git;
 mod keychain;
-mod mcp;
+mod plugins;
 mod repository;
 mod runs;
 mod settings;
@@ -26,12 +26,26 @@ use crate::cloud::Cloud;
 use crate::runs::Runs;
 
 // The app's own icons, beside the components'.
-gpui_kit::assets::icon_assets!(Icons, [Cloud, CloudOff, GitBranch, Laptop]);
+gpui_kit::assets::icon_assets!(
+    Icons,
+    [
+        BookOpen,
+        Cloud,
+        CloudOff,
+        GitBranch,
+        Laptop,
+        Plug,
+        SquareTerminal
+    ]
+);
 
 struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(logo) = plugins::logo(path) {
+            return Ok(Some(logo.into()));
+        }
         match Icons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => gpui_kit::assets::Assets.load(path),
