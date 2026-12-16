@@ -614,6 +614,58 @@ async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     }
 }
 
+/// Told not to push, the agent has nothing in its instructions that says it
+/// must, and a file it leaves untracked stays only where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_told_not_to_push_leaves_its_work_in_the_workspace() {
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let bare = world.path("repos/private.git");
+    let refs = || {
+        let shown = std::process::Command::new("git")
+            .arg("show-ref")
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        String::from_utf8(shown.stdout).unwrap()
+    };
+    let before = refs();
+    let create = "printf CLOUDPERSIST > note.txt && cat note.txt && echo && \
+                  git status --short --branch && git log --oneline | wc -l";
+    world.model.script([
+        reply(&[shell("c1", create)]),
+        reply(&[says("It is there.")]),
+    ]);
+    let prompt = "Create an untracked file note.txt containing CLOUDPERSIST. \
+                  Do not commit, push, or open a pull request.";
+    let (run, runner) = world.start("private", prompt).await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.finished(&run).await;
+    let result = events
+        .iter()
+        .find(|event| matches!(event, Event::ToolResult { .. }));
+    let (status, output) = output_of(result.unwrap());
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    let shown: Vec<&str> = output.lines().map(str::trim).collect();
+    let untracked = ["CLOUDPERSIST", "## main...origin/main", "?? note.txt"];
+    assert_eq!(shown[..3], untracked, "{output}");
+    // Nothing of ours committed or pushed it after the agent was done.
+    assert_eq!(refs(), before);
+
+    let requests = world.model.requests();
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
+    let told = request["instructions"].as_str().unwrap();
+    for part in [
+        "A limit the user sets, such as not to commit, comes before everything here.",
+        "they did not say what to do with them, commit them to a new branch and push that",
+        "If they asked you not to commit or push, make the changes all the same",
+    ] {
+        assert!(told.contains(part), "{part:?} is missing from: {told}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_repository_out_of_reach_says_what_is_missing() {
     let world = World::new().await;

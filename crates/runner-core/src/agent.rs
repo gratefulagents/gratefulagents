@@ -308,6 +308,8 @@ impl<S: Store, T: Tokens> Agent<S, T> {
              - Edit files with apply_patch rather than shell redirection.\n\
              - Check your work by running the project's own tests or build when there are any.\n\
              - Do what was asked and no more. Ask before anything destructive or hard to undo.\n\
+             - A limit the user sets, such as not to commit, comes before everything here. Keep to \
+             it and do the rest of the task.\n\
              - Finish with a short plain summary: what changed, what you checked, and anything that failed.",
             workspace = self.tools.workspace.display(),
             os = std::env::consts::OS,
