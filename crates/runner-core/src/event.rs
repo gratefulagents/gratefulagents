@@ -206,7 +206,7 @@ pub enum Outcome {
 }
 
 /// Progress shown while it happens and never saved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Live {
     /// More of the reply being written.
     Text(String),
