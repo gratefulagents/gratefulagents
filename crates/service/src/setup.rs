@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use runner_core::chatgpt::ModelChoice;
 use runner_core::connectors;
 use runner_core::mcp::{self, Config, Server, Start};
+use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
@@ -21,6 +22,10 @@ pub type Opener = Arc<dyn Fn(String) + Send + Sync>;
 pub(crate) struct RunSetup {
     pub(crate) service: Service,
     pub(crate) workspace: PathBuf,
+    /// The user's own folder, which the workspace can be a copy of.
+    pub(crate) folder: PathBuf,
+    /// What the agent has to know of such a copy.
+    pub(crate) about: Option<String>,
 }
 
 impl Service {
@@ -139,7 +144,7 @@ pub(crate) fn browse(page: String) {
 impl Setup for RunSetup {
     async fn show(&self) -> Result<String> {
         let service = &self.service;
-        let servers = service.mcp_servers(Some(&self.workspace))?;
+        let servers = service.servers_in(Some(&self.workspace), Some(&self.folder))?;
         let mut text = format!(
             "MCP servers. The user's own are in {}, this project's in {}.\n",
             service.mcp_file().display(),
@@ -225,6 +230,13 @@ impl Setup for RunSetup {
                 None => "none yet",
             }
         ));
+        let rules = service.rules(&self.folder)?;
+        if !rules.is_empty() {
+            text.push_str("\nAlways run outside the sandbox in this project:\n");
+            for rule in rules {
+                text.push_str(&format!("- {}\n", rule.shown()));
+            }
+        }
         let names = service.value_names()?;
         if !names.is_empty() {
             text.push_str(&format!(
@@ -282,6 +294,15 @@ impl Setup for RunSetup {
             Change::SetDefaults { model } => service.set_defaults(&Defaults {
                 model: Some(model.clone()),
             }),
+            Change::AllowCommand { .. } => {
+                let rules = change.rules().context("the command cannot be covered")?;
+                service.add_rules(&self.folder, rules)
+            }
+            Change::ForgetCommand { command } => {
+                let rules = service.rules(&self.folder)?;
+                let rule = rules.iter().find(|rule| rule.shown() == *command);
+                service.remove_rule(&self.folder, rule.context("it is not there any more")?)
+            }
             Change::RemoveSkill { name } => service.remove_skill(name),
             Change::Forget { text } => service.change_instructions(|now| {
                 agent::forgotten(now, text)
@@ -306,8 +327,18 @@ impl Setup for RunSetup {
         self.service.models().await
     }
 
+    async fn rules(&self) -> Result<Vec<Rule>> {
+        self.service.rules(&self.folder)
+    }
+
+    fn about_workspace(&self) -> Option<String> {
+        self.about.clone()
+    }
+
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
-        let usable = self.service.usable(Some(&self.workspace));
+        let usable = self
+            .service
+            .usable(Some(&self.workspace), Some(&self.folder));
         Ok(usable
             .into_iter()
             .find(|(started, _)| started == name)

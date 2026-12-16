@@ -1,0 +1,38 @@
+# Grateful
+
+A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a server that starts one Kubernetes pod for each.
+
+- `crates/runner-core`: the agent's loop, its tools, the sandbox, the reviewer and ChatGPT (through `rig-core`). Runs on the Mac and in pods.
+- `crates/service`: runs on this Mac, in SQLite.
+- `crates/api`: the types that the server, its clients and pods share, the client, and the tests any server has to pass (`contract.rs`).
+- `crates/server` (Postgres) and `crates/operator` (kube-rs): the cloud, in one process.
+- `crates/runner`: the command line, and what runs in a pod.
+- `crates/desktop`: the app.
+
+## Decisions
+- ChatGPT only, with the user's own sign-in. Our own loop, and OpenAI's own condensing of long conversations.
+- No modes: the agent works by itself in its sandbox, a reviewer model decides when it wants to go further, and the user is asked only about what the reviewer cannot decide.
+- GitHub through a token, not an app.
+- SQLite on the Mac and Postgres in the cloud, behind the same behaviour.
+- Secrets never pass through the model, an event, a log or a command's arguments.
+
+## Code
+- Small, plain names. Comments say why, in few words. No abstraction for one use, no new dependency without need, and `cargo add` for one that is needed.
+- What the user reads is plain English, and says what happens to them.
+- Saved events and migrations are kept for good: new fields have defaults, and a migration that was released is never edited.
+
+## Checks
+Run these before you say that something is done, and report what they said:
+
+    cargo fmt --check
+    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    cargo test --workspace
+
+- Tests check behaviour with a made-up model and servers. They never use a real sign-in, token or repository.
+- The tests start sandboxes of their own, which cannot be done inside the agent's: run `cargo test` outside it.
+- The server's tests need Postgres in `TEST_DATABASE_URL`, and skip themselves without it.
+- In tests import only what is needed from `gpui_kit`, as its `test` macro hides Rust's.
+- GitHub workflows are started by hand only, so never add a trigger for pushes or pull requests.
+
+## The app
+`cargo run -p desktop` uses the user's own data. To try something, set `GRATEFUL_HOME` to a folder of your own. With `--features driver`, `GPUI_KIT_DRIVER=stdin` takes commands such as `click "label:New run"`, `type "text"` and `screenshot /path.png`.

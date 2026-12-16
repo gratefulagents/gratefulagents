@@ -13,6 +13,7 @@ use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::chatgpt::is_web;
 use runner_core::event::{Answer, Event, Image, Live, Outcome};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
@@ -162,8 +163,22 @@ impl Transcript {
                     self.push(Row::Compacted, cx);
                 }
                 for call in calls {
-                    self.push(Row::Tool(Box::new(Tool::new(call))), cx);
+                    let mut tool = Tool::new(call);
+                    let started = tool.session().and_then(|session| self.started(session));
+                    if let Some(command) = started {
+                        tool.name_session(command);
+                    }
+                    self.push(Row::Tool(Box::new(tool)), cx);
                 }
+            }
+            Event::Browsed { step } => {
+                // Above the reply that is being written with it.
+                let at = self.rows.len() - usize::from(self.live);
+                let tool = Tool::browsed(self.after, &step);
+                self.rows.insert(at, Row::Tool(Box::new(tool)));
+                self.scroller.update(cx, |scroller, cx| {
+                    scroller.splice(at..at, 1, cx);
+                });
             }
             Event::ToolResult {
                 call_id,
@@ -245,6 +260,14 @@ impl Transcript {
             }
         }
         None
+    }
+
+    /// The command that goes on as `session`.
+    fn started(&self, session: u32) -> Option<SharedString> {
+        self.rows.iter().rev().find_map(|row| match row {
+            Row::Tool(tool) => tool.left_running(session),
+            _ => None,
+        })
     }
 
     fn push(&mut self, row: Row, cx: &mut Context<Self>) {
@@ -416,6 +439,9 @@ impl Transcript {
                         .selectable(true)
                         .stream_fade(self.live && at + 1 == self.rows.len())
                         .style(reading(cx))
+                        // A page the agent read may have put a link there, so
+                        // none opens anything on this machine.
+                        .link(|link, _| is_web(&link.url).then(|| link.clone()))
                         .code_block_actions(|code, _, _| {
                             let code = code.code();
                             Clipboard::new("copy-code")

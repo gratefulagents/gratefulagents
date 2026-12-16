@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::connectors::{self, Connector};
 use runner_core::mcp::{Server, Servers, Status};
+use runner_core::rules::Rule;
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
 use service::{McpServer, Service};
@@ -52,6 +53,8 @@ pub struct PluginsPage {
     servers: Vec<McpServer>,
     /// The names of the values the user typed in for `${NAME}`s.
     values: Vec<String>,
+    /// The commands that always run outside the sandbox in the project.
+    rules: Vec<Rule>,
     /// The servers, started to see how they are.
     checked: Arc<Servers>,
     /// Servers whose tools are shown.
@@ -93,6 +96,7 @@ impl PluginsPage {
             folder,
             servers: Vec::new(),
             values: Vec::new(),
+            rules: Vec::new(),
             checked: Arc::default(),
             open: HashSet::new(),
             trusting: None,
@@ -121,6 +125,15 @@ impl PluginsPage {
         match self.service.value_names() {
             Ok(values) => self.values = values,
             Err(error) => self.error = Some(format!("{error:#}").into()),
+        }
+        match self
+            .folder
+            .as_deref()
+            .map(|folder| self.service.rules(folder))
+        {
+            Some(Ok(rules)) => self.rules = rules,
+            Some(Err(error)) => self.error = Some(format!("{error:#}").into()),
+            None => self.rules = Vec::new(),
         }
         self.skills = self.service.skills();
         self.project_skills = match &self.folder {
@@ -850,6 +863,44 @@ impl Render for PluginsPage {
                         )
                 }))
         });
+        let rules = self
+            .folder
+            .clone()
+            .filter(|_| self.shown == Shown::All && search.is_empty() && !self.rules.is_empty());
+        let rules = rules.map(|folder| {
+            v_flex()
+                .child(section(
+                    "Commands always allowed".into(),
+                    Some(format!(
+                        "These run outside the sandbox without asking, in runs in {}.",
+                        short(&folder)
+                    )),
+                ))
+                .children(self.rules.iter().enumerate().map(|(number, rule)| {
+                    let (folder, gone) = (folder.clone(), rule.clone());
+                    h_flex()
+                        .w_full()
+                        .gap_3()
+                        .py(px(6.))
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(theme::mono(cx).flex_1().min_w_0().child(rule.shown()))
+                        .when(rule.free, |this| {
+                            this.child(theme::note(cx).child("No sandbox at all"))
+                        })
+                        .child(
+                            Button::new(("remove-rule", number))
+                                .small()
+                                .ghost()
+                                .label("Remove")
+                                .accessibility_label(format!("Remove {}", rule.shown()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let result = this.service.remove_rule(&folder, &gone);
+                                    this.change(result, cx);
+                                })),
+                        )
+                }))
+        });
         // Two columns, where there is room beside the sidebar.
         let columns = match window.viewport_size().width > px(960.) {
             true => 2,
@@ -917,6 +968,7 @@ impl Render for PluginsPage {
                             ),
                     )
                 })
+                .children(rules)
                 .children(values),
         )
     }

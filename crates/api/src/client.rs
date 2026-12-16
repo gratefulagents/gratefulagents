@@ -16,8 +16,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT,
-    LentGitHub, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub,
-    PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
+    LeftRunning, LentGitHub, LiveItem, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork,
+    PushGitHub, PushLogin, Result, Run, STOP_POLL, Save, Saved, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -326,6 +326,13 @@ impl RunnerClient {
     pub async fn post_live(&self, live: &LiveText) -> Result<()> {
         let url = self.http.url(routes::LIVE, Some(&self.run));
         let sent = self.http.send(Method::POST, url, Some(live), Repeat::Never);
+        sent.await.map(|Empty {}| ())
+    }
+
+    /// Tell the user which commands are running beside this runner.
+    pub async fn left_running(&self, left: &LeftRunning) -> Result<()> {
+        let url = self.http.url(routes::COMMANDS, Some(&self.run));
+        let sent = self.http.send(Method::POST, url, Some(left), Repeat::Safe);
         sent.await.map(|Empty {}| ())
     }
 

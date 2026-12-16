@@ -132,7 +132,9 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
         tools: Tools {
             outputs: workspace.join(".outputs"),
             workspace,
+            commands: Default::default(),
             sandbox: None,
+            rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
             github: None,

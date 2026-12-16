@@ -22,6 +22,7 @@ use crate::chatgpt::ModelChoice;
 use crate::connectors::{self, Connector};
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
+use crate::rules::{self, Rule};
 use crate::skills::{self, Skill};
 use crate::tools::{Decider, Question, visible};
 
@@ -63,6 +64,16 @@ pub trait Setup: Send + Sync {
 
     /// The models there are to choose from.
     async fn models(&self) -> Result<Vec<ModelChoice>>;
+
+    /// The commands the user always lets run outside the sandbox in this
+    /// project.
+    async fn rules(&self) -> Result<Vec<Rule>>;
+
+    /// What the agent and the reviewer have to know of the folder this run
+    /// works in, if it is not simply the user's own.
+    fn about_workspace(&self) -> Option<String> {
+        None
+    }
 }
 
 /// What new runs start with, where the user chose.
@@ -130,6 +141,30 @@ pub enum Change {
     SetDefaults {
         model: String,
     },
+    /// Always let a command run outside the sandbox in this project.
+    AllowCommand {
+        command: String,
+        /// With none at all, for one that makes a sandbox of its own.
+        #[serde(default)]
+        no_sandbox: bool,
+    },
+    /// Ask about one again, given as it is listed.
+    ForgetCommand {
+        command: String,
+    },
+}
+
+impl Change {
+    /// The rules of an allowed command.
+    pub fn rules(&self) -> Option<Vec<Rule>> {
+        match self {
+            Self::AllowCommand {
+                command,
+                no_sandbox,
+            } => rules::offer(command, *no_sandbox),
+            _ => None,
+        }
+    }
 }
 
 pub fn definitions() -> Vec<ToolDefinition> {
@@ -163,6 +198,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "enum": [
                             "connect", "add_server", "remove_server", "switch_server", "sign_in",
                             "remember", "forget", "write_skill", "remove_skill", "set_defaults",
+                            "allow_command", "forget_command",
                         ],
                     },
                     "name": {"type": "string", "description": "The service, server or skill."},
@@ -186,12 +222,17 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "description": "write_skill: other files, by path in its folder.",
                     },
                     "model": {"type": "string", "description": "set_defaults: for new runs."},
+                    "command": {"type": "string", "description": "allow_command: always runs outside the sandbox in this project. forget_command: as listed."},
+                    "no_sandbox": {"type": "boolean", "description": "allow_command: it makes its own."},
                 },
                 "required": ["change"],
             }),
         ),
     ]
 }
+
+const CANNOT_ALLOW: &str = "give a plain command, such as `cargo test`: what one with variables, \
+    patterns, files it prints to or a shell's own commands runs cannot be told from it";
 
 /// What to ask the user before `call` of [`CHANGE`], or why it cannot be
 /// made, for the model.
@@ -356,6 +397,32 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             );
             (format!("model: {model}"), reason, Vec::new())
         }
+        Change::AllowCommand { no_sandbox, .. } => {
+            let rules = change.rules().context(CANNOT_ALLOW)?;
+            let mut reason = "Always let this run outside the sandbox, in every run in this \
+                              project? Nobody is asked about it any more."
+                .to_owned();
+            if rules.iter().any(|rule| rule.more) {
+                reason.push_str(" It runs the project's own code, which the agent can change.");
+            }
+            if *no_sandbox {
+                reason.push_str(
+                    " It would run with no sandbox at all, so nothing would keep it from your \
+                     Grateful sign-ins and setup.",
+                );
+            }
+            let shown: Vec<String> = rules.iter().map(Rule::shown).collect();
+            (shown.join("\n"), reason, Vec::new())
+        }
+        Change::ForgetCommand { command } => {
+            let rules = setup.rules().await?;
+            ensure!(
+                rules.iter().any(|rule| rule.shown() == *command),
+                "this project has no such command that always runs outside the sandbox"
+            );
+            let reason = "Ask again before this runs outside the sandbox in this project?";
+            (command.clone(), reason.to_owned(), Vec::new())
+        }
         Change::RemoveSkill { name } => {
             let found = setup
                 .skills()
@@ -442,6 +509,12 @@ async fn change(
         Change::RemoveSkill { name } => return Ok(format!("Deleted the skill {name}.")),
         Change::SetDefaults { .. } => {
             return Ok("Saved. New runs start with these; this run keeps its own.".into());
+        }
+        Change::AllowCommand { .. } => {
+            return Ok("Saved. It runs outside the sandbox from the next turn on.".into());
+        }
+        Change::ForgetCommand { .. } => {
+            return Ok("Removed. It is asked about again from the next turn on.".into());
         }
         Change::Connect { name } => (name, format!("The user connected {name}.")),
         Change::AddServer { name, .. } => (name, format!("Saved the MCP server {name}.")),
@@ -543,6 +616,8 @@ fn parse(call: &Call) -> Result<Change> {
                 );
             }
         }
+        Change::AllowCommand { .. } => drop(change.rules().context(CANNOT_ALLOW)?),
+        Change::ForgetCommand { command } => *command = command.trim().to_owned(),
         Change::Connect { name } => drop(connector(name)?),
         Change::RemoveServer { name }
         | Change::SwitchServer { name, .. }

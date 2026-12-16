@@ -10,6 +10,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::event::{Answer, Call};
+use runner_core::rules::{self, Rule};
 use runner_core::tools::visible;
 
 use crate::setup::Fields;
@@ -165,9 +166,16 @@ pub fn question(
         agent,
         warning: warned,
     } = take_apart(call, &question.reason);
-    let (icon, always) = match is_tool {
-        true => (Icon::new(Extra::Plug), "Always allow this tool in this run"),
-        false => (Icon::new(Extra::ShieldAlert), "Always allow in this run"),
+    // Exactly what the service saves for "always".
+    let rules = rules::always(call);
+    let icon = Icon::new(match is_tool {
+        true => Extra::Plug,
+        false => Extra::ShieldAlert,
+    });
+    let always = match &rules {
+        _ if is_tool => "Always allow this tool in this run",
+        Some(_) => "Always allow in this project",
+        None => "Always allow in this run",
     };
     card(sign(icon, cx), asks.to_owned(), cx)
         .when(!is_tool && !place.is_empty(), |this| {
@@ -197,6 +205,24 @@ pub fn question(
         .when(!warned.is_empty(), |this| {
             this.child(warning(warned.to_owned(), cx))
         })
+        .children(rules.map(|rules| {
+            let code = rules.iter().any(|rule| rule.more);
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(theme::note(cx).child(match code {
+                    true => {
+                        "“Always” covers this in every run in this project. It runs the \
+                         project’s own code, which the agent can change:"
+                    }
+                    false => "“Always” covers this in every run in this project:",
+                }))
+                .children(
+                    rules
+                        .iter()
+                        .map(|rule| theme::mono(cx).child(Rule::shown(rule))),
+                )
+        }))
         .child(
             h_flex()
                 .gap_2()

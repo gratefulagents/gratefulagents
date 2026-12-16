@@ -7834,6 +7834,7 @@ dependencies = [
  "reqwest 0.13.5",
  "rig-core",
  "runner-core",
+ "serde",
  "serde_json",
  "sqlx",
  "tempfile",

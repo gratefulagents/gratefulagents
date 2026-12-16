@@ -35,7 +35,8 @@ pub const IMAGE: &str = "/v1/runs/{run}/images/{image}";
 /// POST [`crate::AnswerTo`]: answer the question the run stopped at. Does
 /// nothing if it is no longer waiting for that.
 pub const ANSWER: &str = "/v1/runs/{run}/answer";
-/// POST: stop the run. Does nothing if it is not working or asking.
+/// POST: stop the run, with any commands it left running. Does nothing if it
+/// is not working or asking and left none.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
 
 // A runner's, with its pod's token, for its own run only.
@@ -48,6 +49,9 @@ pub const SAVE: &str = "/v1/runner/runs/{run}/save";
 pub const RUNNER_IMAGE: &str = "/v1/runner/runs/{run}/images/{image}";
 /// POST [`crate::LiveText`]: show it to watchers.
 pub const LIVE: &str = "/v1/runner/runs/{run}/live";
+/// POST [`crate::LeftRunning`]: show it to the user. Also while the run is not
+/// running.
+pub const COMMANDS: &str = "/v1/runner/runs/{run}/commands";
 /// GET: [`crate::Stop`], as soon as the user presses Stop, or after
 /// [`crate::STOP_POLL`] if they did not.
 pub const STOP: &str = "/v1/runner/runs/{run}/stop";

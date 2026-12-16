@@ -1,0 +1,862 @@
+//! Commands, which may go on running while the agent does something else.
+//!
+//! One that is not done when the model stops waiting for it is kept in its
+//! run's [`Commands`], between turns too. It ends by itself, when the agent
+//! or the user stops it, or when the `Commands` are dropped, as a run is
+//! deleted or the app quits. If the app is killed and drops nothing, the
+//! command's [`Keeper`] sees that it is gone and stops it.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, bail};
+use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
+use nix::libc;
+use nix::pty::{Winsize, openpty};
+use nix::sys::signal::{SigHandler, Signal, signal};
+use tokio::io::unix::AsyncFd;
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::event::{Event, ToolStatus};
+use crate::github::GitHub;
+use crate::tools::{Group, Reach, visible};
+
+/// How many commands a run may leave running at once.
+const MOST: usize = 8;
+/// A command is stopped well within this, unless the system is stuck.
+const STOPPED: Duration = Duration::from_secs(5);
+/// How much a command may print, as all of it goes to the disk.
+const MAX_OUTPUT: u64 = 1 << 30;
+/// How much of its output the model sees at once: the start, and more of the
+/// end, where errors usually are.
+pub(crate) const HEAD: usize = 4 * 1024;
+pub(crate) const TAIL: usize = 12 * 1024;
+/// How long something typed into a command may take to arrive.
+const TYPING: Duration = Duration::from_secs(5);
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The commands of one run that the model left running, and those that ended
+/// without it having read how.
+pub struct Commands {
+    left: Mutex<Vec<Arc<Session>>>,
+    running: watch::Sender<Vec<String>>,
+}
+
+impl Default for Commands {
+    fn default() -> Self {
+        Self {
+            left: Mutex::default(),
+            running: watch::channel(Vec::new()).0,
+        }
+    }
+}
+
+impl Commands {
+    /// Those still running, each in a line for the user, now and as it changes.
+    pub fn watch(&self) -> watch::Receiver<Vec<String>> {
+        self.running.subscribe()
+    }
+
+    /// Stop them all, and wait until they are.
+    pub async fn stop(&self) {
+        let left = lock(&self.left).clone();
+        left.iter().for_each(|session| session.stop.cancel());
+        for session in left {
+            session.wait(STOPPED).await;
+        }
+    }
+
+    pub(crate) fn get(&self, id: u32) -> Option<Arc<Session>> {
+        let left = lock(&self.left);
+        left.iter().find(|session| session.id == id).cloned()
+    }
+
+    /// Let `session` go on by itself. False if too many do already.
+    pub(crate) fn leave(self: &Arc<Self>, session: Arc<Session>) -> bool {
+        let mut ended = session.ended.clone();
+        {
+            let mut left = lock(&self.left);
+            let going = left.iter().filter(|session| session.ending().is_none());
+            if going.count() >= MOST {
+                return false;
+            }
+            // Nobody asked after the oldest one that ended.
+            if left.len() >= 2 * MOST
+                && let Some(old) = left.iter().position(|session| session.ending().is_some())
+            {
+                left.remove(old);
+            }
+            left.push(session);
+        }
+        self.look();
+        let this = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let _ = ended.wait_for(Option::is_some).await;
+            if let Some(this) = this.upgrade() {
+                this.look();
+            }
+        });
+        true
+    }
+
+    pub(crate) fn forget(&self, id: u32) {
+        lock(&self.left).retain(|session| session.id != id);
+        self.look();
+    }
+
+    /// Tell those who watch what is running now.
+    fn look(&self) {
+        let left = lock(&self.left);
+        let now = left.iter().filter(|session| session.ending().is_none());
+        let now: Vec<String> = now.map(|session| line(&session.command)).collect();
+        self.running.send_if_modified(|shown| {
+            let changed = *shown != now;
+            *shown = now;
+            changed
+        });
+    }
+
+    /// What the model has to know before it goes on: which commands that it
+    /// left running, by `events`, no longer are. It is not saved, as it is
+    /// worked out anew each time.
+    pub(crate) fn note(&self, events: &[Event]) -> Option<String> {
+        let over: Vec<String> = left_running(events)
+            .into_iter()
+            .filter_map(|(id, command)| {
+                let what = match self.get(id).map(|session| session.ending()) {
+                    Some(None) => return None,
+                    Some(Some(ending)) => {
+                        format!("{}; write_stdin returns its last output", ending.how)
+                    }
+                    None => "gone, with the Grateful that ran it or by the user's Stop".into(),
+                };
+                Some(format!("\n- session_id {id}, {}: {what}", line(&command)))
+            })
+            .collect();
+        (!over.is_empty()).then(|| {
+            format!(
+                "[From Grateful, not the user] These commands are no longer running:{}",
+                over.concat()
+            )
+        })
+    }
+}
+
+/// `command` in one line, as the user and the model are shown it.
+fn line(command: &str) -> String {
+    const MAX: usize = 100;
+    let mut lines = command.trim().lines();
+    let first = lines.next().unwrap_or_default();
+    let mut line: String = visible(first).chars().take(MAX).collect();
+    if lines.next().is_some() || first.chars().count() > MAX {
+        line.push('…');
+    }
+    line
+}
+
+/// The session a result tells of, if the command was still running.
+pub fn session_of(output: &str) -> Option<u32> {
+    let (_, id) = output.rsplit_once("session_id ")?;
+    let digits = id.find(|c: char| !c.is_ascii_digit()).unwrap_or(id.len());
+    id[..digits].parse().ok()
+}
+
+/// How the model is told that a command it left running is over.
+pub(crate) fn over(id: u32, how: &str) -> String {
+    format!("session_id {id} is over: {how}")
+}
+
+/// The commands that are running as far as `events` tell, by their sessions.
+fn left_running(events: &[Event]) -> Vec<(u32, String)> {
+    let mut left: Vec<(u32, String)> = Vec::new();
+    let mut calls = Vec::new();
+    for event in events {
+        match event {
+            Event::Assistant { calls: new, .. } => calls.clone_from(new),
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } => {
+                let Some(call) = calls.iter().find(|call| call.id == *call_id) else {
+                    continue;
+                };
+                let about = &call.arguments;
+                match (call.name.as_str(), status) {
+                    ("shell", ToolStatus::Running) => {
+                        let command = about["command"].as_str().unwrap_or_default();
+                        left.extend(session_of(output).map(|id| (id, command.to_owned())));
+                    }
+                    ("write_stdin", _) => {
+                        left.retain(|(id, _)| !output.contains(&over(*id, "")));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    left
+}
+
+/// How a command ended.
+#[derive(Clone)]
+pub(crate) struct Ending {
+    pub(crate) status: ToolStatus,
+    pub(crate) how: String,
+}
+
+impl Ending {
+    pub(crate) fn failed(how: &str) -> Self {
+        Self {
+            status: ToolStatus::Error,
+            how: how.into(),
+        }
+    }
+}
+
+/// A command, running or ended. Dropping it stops all it started.
+pub(crate) struct Session {
+    pub(crate) id: u32,
+    pub(crate) command: String,
+    /// How far it was allowed to reach.
+    pub(crate) reach: Reach,
+    /// Where everything it prints goes.
+    output: PathBuf,
+    /// How much of that the model has seen.
+    seen: Mutex<u64>,
+    /// The terminal it runs in, if it asked for one.
+    terminal: Option<Arc<AsyncFd<OwnedFd>>>,
+    process: Arc<Process>,
+    stop: CancellationToken,
+    ended: watch::Receiver<Option<Ending>>,
+}
+
+impl Session {
+    /// Start `shell`, which runs `command`, in a terminal if `tty`.
+    pub(crate) fn start(
+        mut shell: Command,
+        command: &str,
+        tty: bool,
+        reach: Reach,
+        output: PathBuf,
+    ) -> Result<Self> {
+        let file = File::create(&output)?;
+        shell.kill_on_drop(true);
+        let terminal = match tty {
+            true => Some(Arc::new(in_terminal(&mut shell)?)),
+            false => {
+                // Straight to the file. That keeps all of it, and a process
+                // left behind cannot hold us up by keeping a pipe open.
+                shell
+                    .stdin(Stdio::null())
+                    .stdout(file.try_clone()?)
+                    .stderr(file.try_clone()?)
+                    .process_group(0);
+                None
+            }
+        };
+        let child = shell.spawn().context("could not start a shell")?;
+        // It holds the command's end of the terminal open.
+        drop(shell);
+        let process = Arc::new(Process::of(&child)?);
+        let (tell, ended) = watch::channel(None);
+        let session = Self {
+            id: new_id(),
+            command: command.into(),
+            reach,
+            seen: Mutex::default(),
+            process: process.clone(),
+            stop: CancellationToken::new(),
+            ended,
+            output: output.clone(),
+            terminal: terminal.clone(),
+        };
+        let stop = session.stop.clone();
+        tokio::spawn(async move {
+            let copied = terminal.map(|terminal| tokio::spawn(copy(terminal, file)));
+            let ending = follow(child, &process, &stop, &output).await;
+            // Also what it left in the background.
+            process.clear();
+            if let Some(mut copied) = copied
+                && tokio::time::timeout(Duration::from_secs(1), &mut copied)
+                    .await
+                    .is_err()
+            {
+                copied.abort();
+            }
+            tell.send_replace(Some(ending));
+        });
+        Ok(session)
+    }
+
+    pub(crate) fn ending(&self) -> Option<Ending> {
+        self.ended.borrow().clone()
+    }
+
+    /// Wait until it ends, but no longer than `limit`.
+    pub(crate) async fn wait(&self, limit: Duration) -> Option<Ending> {
+        let mut ended = self.ended.clone();
+        let _ = tokio::time::timeout(limit, ended.wait_for(Option::is_some)).await;
+        self.ending()
+    }
+
+    pub(crate) fn has_terminal(&self) -> bool {
+        self.terminal.is_some()
+    }
+
+    /// Stop it and all it started.
+    pub(crate) async fn stop(&self) -> Option<Ending> {
+        self.stop.cancel();
+        self.wait(STOPPED).await
+    }
+
+    /// Type `text` into its terminal.
+    pub(crate) async fn send(&self, text: &str) -> Result<()> {
+        let Some(terminal) = &self.terminal else {
+            bail!("this command was not started with tty, so nothing can be typed into it");
+        };
+        let mut rest = text.as_bytes();
+        let typing = async {
+            while !rest.is_empty() {
+                let mut ready = terminal.writable().await?;
+                match ready.try_io(|terminal| Ok(nix::unistd::write(terminal, rest)?)) {
+                    Ok(written) => rest = &rest[written?..],
+                    Err(_) => continue,
+                }
+            }
+            std::io::Result::Ok(())
+        };
+        tokio::time::timeout(TYPING, typing)
+            .await
+            .context("the command does not read what is typed into it")??;
+        Ok(())
+    }
+
+    /// What it printed since the model last looked, shortened, and without
+    /// the token of `github`.
+    pub(crate) fn news(&self, github: Option<&GitHub>) -> Result<String> {
+        let over = self.ending().is_some();
+        let mut seen = lock(&self.seen);
+        let mut file = File::open(&self.output)?;
+        let (text, end) = excerpt(&mut file, *seen, over, github, &self.output)?;
+        *seen = end;
+        Ok(match self.has_terminal() {
+            true => text.replace("\r\n", "\n"),
+            false => text,
+        })
+    }
+
+    pub(crate) fn output(&self) -> &Path {
+        &self.output
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.process.stop();
+    }
+}
+
+/// A number no other command has: one from before the app was last started
+/// must not pass for one of now.
+fn new_id() -> u32 {
+    static NEXT: LazyLock<AtomicU32> = LazyLock::new(|| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        AtomicU32::new(10_000 + (now.unwrap_or_default().as_secs() % 1_000_000) as u32)
+    });
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Wait until `child` ends, stopping it if it has to.
+async fn follow(
+    mut child: Child,
+    process: &Process,
+    stop: &CancellationToken,
+    output: &Path,
+) -> Ending {
+    let too_much = async {
+        while !std::fs::metadata(output).is_ok_and(|file| file.len() > MAX_OUTPUT) {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    };
+    let (status, how) = tokio::select! {
+        biased;
+        exit = child.wait() => match exit {
+            Ok(exit) if exit.success() => (ToolStatus::Ok, exit.to_string()),
+            Ok(exit) => (ToolStatus::Error, exit.to_string()),
+            Err(error) => (ToolStatus::Error, error.to_string()),
+        },
+        () = stop.cancelled() => {
+            let _ = process.stop().await;
+            let _ = tokio::time::timeout(STOPPED, child.wait()).await;
+            (ToolStatus::Ok, "stopped".into())
+        }
+        () = too_much => {
+            let _ = process.stop().await;
+            if let Ok(file) = File::options().write(true).open(output) {
+                let _ = file.set_len(MAX_OUTPUT);
+            }
+            (ToolStatus::Error, "stopped, as it printed more than 1 GB".into())
+        }
+    };
+    Ending { status, how }
+}
+
+/// What stops a command. None once that is under way or the command ended:
+/// its number may then become another's.
+struct Process(Mutex<Option<(Group, Keeper)>>);
+
+impl Process {
+    fn of(child: &Child) -> Result<Self> {
+        let group = Group::of(child);
+        let keeper = Keeper::of(&group).context("could not watch over the command")?;
+        Ok(Self(Mutex::new(Some((group, keeper)))))
+    }
+
+    /// Have the keeper stop it and all it started. That goes on by itself;
+    /// what is returned says when it is done.
+    fn stop(&self) -> oneshot::Receiver<()> {
+        let (done, stopped) = oneshot::channel();
+        if let Some((group, mut keeper)) = lock(&self.0).take() {
+            drop(keeper.0.stdin.take());
+            std::thread::spawn(move || {
+                let _ = keeper.0.wait();
+                drop(group);
+                let _ = done.send(());
+            });
+        }
+        stopped
+    }
+
+    /// Kill what is left of it now that it has ended.
+    fn clear(&self) {
+        let left = lock(&self.0).take();
+        drop(left);
+    }
+}
+
+/// A process of its own that stops a command once its pipe from the app is
+/// closed, which it also is when the app is gone, however that came. Some
+/// commands start others in process groups of their own, as browsers are for
+/// tests, so it looks for all that descend from the command. It asks them
+/// to end, and half a second later kills what is left.
+struct Keeper(std::process::Child);
+
+impl Keeper {
+    fn of(group: &Group) -> std::io::Result<Self> {
+        // `kill -s`, as dash does not take `--` after `kill -TERM`.
+        const WATCH: &str = r#"read -r gone
+            all=$(ps -A -o pid= -o ppid= -o pgid= | awk -v top="$1" '
+                { parent[$1] = $2; group[$1] = $3 }
+                END { for (one in parent) {
+                    for (up = one; up + 0 > 1 && up != top;) up = parent[up]
+                    if (up == top || group[one] == top) print one
+                } }')
+            kill -s TERM -- "-$1" $all
+            sleep 0.5
+            kill -s KILL -- "-$1" $all"#;
+        std::process::Command::new("/bin/sh")
+            .args(["-c", WATCH, "keeper", &group.to_string()])
+            .env("PATH", "/usr/bin:/bin")
+            .current_dir("/")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // What is typed at the app, such as Ctrl-C, is not for it.
+            .process_group(0)
+            .spawn()
+            .map(Self)
+    }
+}
+
+impl Drop for Keeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Have `shell` run in a new terminal. Returns the other end of it.
+fn in_terminal(shell: &mut Command) -> Result<AsyncFd<OwnedFd>> {
+    let size = Winsize {
+        ws_row: 24,
+        ws_col: 120,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let ends = openpty(Some(&size), None).context("could not open a terminal")?;
+    for end in [&ends.master, &ends.slave] {
+        fcntl(end, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC))?;
+    }
+    fcntl(&ends.master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
+    shell
+        .stdin(ends.slave.try_clone()?)
+        .stdout(ends.slave.try_clone()?)
+        .stderr(ends.slave);
+    let own = || {
+        // Its own session, and so its own process group, with that terminal.
+        nix::unistd::setsid()?;
+        // What the terminal sends, even if the app was started to ignore it.
+        for sent in [Signal::SIGINT, Signal::SIGQUIT, Signal::SIGHUP] {
+            // SAFETY: it sets no handler of ours.
+            unsafe { signal(sent, SigHandler::SigDfl) }?;
+        }
+        // SAFETY: it sets the terminal of this process, and takes no memory.
+        match unsafe { libc::ioctl(0, libc::TIOCSCTTY as _, 0) } {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    };
+    // SAFETY: between fork and exec it makes only the system calls above.
+    unsafe { shell.pre_exec(own) };
+    // SAFETY: it owns what it listens to, so that is open for as long.
+    Ok(unsafe { AsyncFd::register(ends.master) }?)
+}
+
+/// Copy what comes out of `terminal` to `file` until all who had it are gone.
+async fn copy(terminal: Arc<AsyncFd<OwnedFd>>, mut file: File) {
+    let mut buffer = [0; 8192];
+    while let Ok(mut ready) = terminal.readable().await {
+        match ready.try_io(|terminal| Ok(nix::unistd::read(terminal, &mut buffer)?)) {
+            Ok(Err(error)) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Ok(Ok(0) | Err(_)) => return,
+            Ok(Ok(read)) => {
+                if file.write_all(&buffer[..read]).is_err() {
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// What `file` holds from `from` on, as the model sees it, and where that
+/// ends. Only what is shown of it is read. No part of the token of `github`
+/// shows, wherever the output is cut; if more may come, unless it is `over`,
+/// what looks like the start of the token waits for the rest.
+fn excerpt(
+    file: &mut File,
+    from: u64,
+    over: bool,
+    github: Option<&GitHub>,
+    path: &Path,
+) -> Result<(String, u64)> {
+    let secret = github.map_or(&[][..], |github| github.token.as_bytes());
+    let mut read = |from: u64, to: u64| -> Result<Vec<u8>> {
+        let mut part = Vec::new();
+        file.seek(SeekFrom::Start(from))?;
+        (&mut *file).take(to - from).read_to_end(&mut part)?;
+        Ok(part)
+    };
+    let mut end = std::fs::metadata(path)?.len().max(from);
+    if !over {
+        let last = end.saturating_sub(secret.len().max(4) as u64).max(from);
+        end -= unfinished(&read(last, end)?, secret) as u64;
+    }
+    let text = |part: &[u8]| {
+        let text = String::from_utf8_lossy(part).into_owned();
+        github.map_or(text.clone(), |github| github.hide(&text))
+    };
+    let length = end - from;
+    if length <= (HEAD + TAIL) as u64 {
+        return Ok((text(&read(from, end)?).trim_end().to_owned(), end));
+    }
+    // A little more than is shown, to see a token that lies across the cut.
+    let more = secret.len();
+    let head = read(from, from + (HEAD + more) as u64)?;
+    let head = &head[..across(&head, HEAD, secret).map_or(HEAD, |(start, _)| start)];
+    let tail = read(end - (TAIL + more) as u64, end)?;
+    let tail = &tail[across(&tail, more, secret).map_or(more, |(_, end)| end)..];
+    let left_out = length - (head.len() + tail.len()) as u64;
+    let shown = format!(
+        "{}\n[… {left_out} bytes left out; all of it is in {} …]\n{}",
+        text(head),
+        path.display(),
+        text(tail).trim_end(),
+    );
+    Ok((shown, end))
+}
+
+/// Where the `secret` in `part` starts and ends that lies across `cut`.
+fn across(part: &[u8], cut: usize, secret: &[u8]) -> Option<(usize, usize)> {
+    let first = (cut + 1).saturating_sub(secret.len());
+    (first..cut)
+        .find(|start| part[*start..].starts_with(secret))
+        .map(|start| (start, start + secret.len()))
+        .filter(|_| !secret.is_empty())
+}
+
+/// How many bytes at the end of `part` may be the start of `secret`, or of a
+/// letter, that is not all there yet.
+fn unfinished(part: &[u8], secret: &[u8]) -> usize {
+    // Fewer than four give nothing away, and end many a word.
+    let secret = (4..secret.len())
+        .rev()
+        .find(|length| part.ends_with(&secret[..*length]));
+    let letter = || {
+        (1..=part.len().min(3)).find(|length| {
+            let first = part[part.len() - length];
+            first >= 0xc0 && first.leading_ones() as usize > *length
+        })
+    };
+    secret.or_else(letter).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    use serde_json::json;
+
+    use super::*;
+    use crate::event::Call;
+
+    fn github() -> GitHub {
+        GitHub {
+            token: "github_pat_secret".into(),
+            login: "octocat".into(),
+            id: 1,
+            site: crate::github::SITE.into(),
+        }
+    }
+
+    fn start(dir: &Path, command: &str, tty: bool) -> Arc<Session> {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", command]).current_dir(dir);
+        let output = dir.join(format!("{}.log", new_id()));
+        Arc::new(Session::start(shell, command, tty, Reach::Sandbox, output).unwrap())
+    }
+
+    /// What `session` printed, once it has printed `what`.
+    async fn until(session: &Session, what: &str) -> String {
+        let mut all = String::new();
+        for _ in 0..100 {
+            all.push_str(&session.news(Some(&github())).unwrap());
+            if all.contains(what) {
+                return all;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{what:?} never came: {all:?}");
+    }
+
+    #[tokio::test]
+    async fn no_part_of_the_token_shows_wherever_the_output_is_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let token = github().token;
+        let cuts = [HEAD, 3 * HEAD + TAIL];
+        for shift in 0..token.len() + 2 {
+            let mut text = vec![b'x'; 3 * HEAD + 2 * TAIL];
+            for cut in cuts {
+                let at = cut - token.len() - 1 + shift;
+                text[at..at + token.len()].copy_from_slice(token.as_bytes());
+            }
+            std::fs::write(&path, &text).unwrap();
+            let mut file = File::open(&path).unwrap();
+            let (shown, end) = excerpt(&mut file, 0, true, Some(&github()), &path).unwrap();
+            assert_eq!(end, text.len() as u64);
+            assert!(shown.len() < HEAD + TAIL + 200);
+            let shown = shown.replace("[GitHub token]", "").replace('x', "");
+            let (before, after) = shown.split_once("\n[… ").unwrap();
+            let after = after.rsplit_once(" …]\n").unwrap().1;
+            assert_eq!((before, after), ("", ""), "at {shift}");
+        }
+    }
+
+    #[test]
+    fn half_a_token_waits_for_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let look = |text: &str, from, over| {
+            std::fs::write(&path, text).unwrap();
+            let mut file = File::open(&path).unwrap();
+            excerpt(&mut file, from, over, Some(&github()), &path).unwrap()
+        };
+        let (shown, seen) = look("is github_pat_se", 0, false);
+        assert_eq!((shown.as_str(), seen), ("is", 3));
+        let (shown, seen) = look("is github_pat_secret!", seen, false);
+        assert_eq!((shown.as_str(), seen), ("[GitHub token]!", 21));
+        // Nothing more comes, so there is nothing to wait for.
+        assert_eq!(look("is github_pat_se", 0, true).0, "is github_pat_se");
+        assert_eq!(look("a dog", 0, false).0, "a dog");
+        assert_eq!(unfinished("né".as_bytes().split_last().unwrap().1, b""), 1);
+        assert_eq!(unfinished("né".as_bytes(), b""), 0);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_takes_what_is_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "test -t 0 && test -t 1 && printf 'name? '; read -r name; \
+             echo \"hello $name\"; sleep 60";
+        let session = start(dir.path(), command, true);
+        assert!(until(&session, "name?").await.ends_with("name?"));
+        session.send("ada\n").await.unwrap();
+        assert!(until(&session, "hello").await.contains("ada\nhello ada"));
+        assert!(session.ending().is_none());
+        // As Ctrl-C does in any terminal.
+        session.send("\u{3}").await.unwrap();
+        let ending = session.wait(Duration::from_secs(5)).await.unwrap();
+        assert!(ending.how.contains("signal: 2"), "{}", ending.how);
+
+        let session = start(dir.path(), "cat", false);
+        assert!(session.send("x").await.is_err());
+        let ending = session.wait(Duration::from_secs(5)).await.unwrap();
+        assert_eq!(ending.status, ToolStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn stopping_asks_first_and_then_kills_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let polite = start(
+            dir.path(),
+            "trap 'echo bye; exit' TERM; echo up; while :; do sleep 0.1; done",
+            false,
+        );
+        until(&polite, "up").await;
+        assert_eq!(polite.stop().await.unwrap().how, "stopped");
+        assert!(polite.news(None).unwrap().ends_with("bye"));
+
+        for tty in [false, true] {
+            let deaf = start(dir.path(), DEAF, tty);
+            let all = three(&deaf).await;
+            let started = Instant::now();
+            assert_eq!(deaf.stop().await.unwrap().how, "stopped");
+            gone(&all).await;
+            assert!(started.elapsed() < Duration::from_millis(1500));
+        }
+    }
+
+    /// It, its child and one of that in a process group of its own all
+    /// ignore being asked to stop. Each prints its number.
+    const DEAF: &str = r#"trap '' TERM HUP; echo $$; sleep 60 & echo $!
+        perl -MPOSIX -e '$| = 1; POSIX::setsid(); print "$$\n"; sleep 60' & wait"#;
+
+    /// The processes of [`DEAF`].
+    async fn three(session: &Session) -> Vec<Pid> {
+        let mut all = String::new();
+        while all.split_whitespace().count() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            all.push_str(&session.news(None).unwrap());
+            all.push(' ');
+        }
+        let all = all.split_whitespace();
+        all.map(|id| Pid::from_raw(id.parse().unwrap())).collect()
+    }
+
+    /// Wait until none of `all` is there any more.
+    async fn gone(all: &[Pid]) {
+        let started = Instant::now();
+        while all.iter().any(|one| kill(*one, None).is_ok()) {
+            assert!(started.elapsed() < Duration::from_secs(5), "{all:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_ends_with_the_app_even_if_that_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        for tty in [false, true] {
+            let session = start(dir.path(), DEAF, tty);
+            let all = three(&session).await;
+            // What the system does with it when the app is killed.
+            let end = lock(&session.process.0).as_mut().unwrap().1.0.stdin.take();
+            drop(end);
+            gone(&all).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn only_so_many_go_on_and_all_end_with_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Arc::new(Commands::default());
+        let mut shown = commands.watch();
+        let sleep = || start(dir.path(), "sleep 60\n# and wait", false);
+        for _ in 0..MOST {
+            assert!(commands.leave(sleep()));
+        }
+        assert!(!commands.leave(sleep()));
+        assert_eq!(*shown.borrow_and_update(), vec!["sleep 60…"; MOST]);
+
+        let first = lock(&commands.left)[0].clone();
+        first.stop().await;
+        shown.changed().await.unwrap();
+        assert_eq!(shown.borrow_and_update().len(), MOST - 1);
+        assert!(commands.leave(sleep()), "there is room again");
+
+        let room = lock(&commands.left)[1].id;
+        commands.forget(room);
+        let last = start(dir.path(), DEAF, false);
+        let all = three(&last).await;
+        assert!(commands.leave(last));
+        drop(commands);
+        gone(&all).await;
+    }
+
+    #[tokio::test]
+    async fn the_model_is_told_once_what_it_left_running_no_longer_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Arc::new(Commands::default());
+        let session = start(dir.path(), "read -r _; exit 3", true);
+        let id = session.id;
+        assert!(commands.leave(session.clone()));
+        let called = |name: &str, arguments| Event::Assistant {
+            text: String::new(),
+            calls: vec![Call {
+                id: "c".into(),
+                name: name.into(),
+                arguments,
+            }],
+            usage: Default::default(),
+            compacted: false,
+            native: Default::default(),
+        };
+        let result = |status, output: String| Event::ToolResult {
+            call_id: "c".into(),
+            status,
+            output,
+            images: Vec::new(),
+        };
+        let mut events = vec![
+            called("shell", json!({"command": "npm test"})),
+            result(
+                ToolStatus::Running,
+                format!("[still running, session_id {id}]"),
+            ),
+        ];
+        assert_eq!(commands.note(&events), None, "it is running");
+        session.send("\n").await.unwrap();
+        session.wait(Duration::from_secs(5)).await;
+        let note = commands.note(&events).unwrap();
+        assert!(
+            note.contains(&format!("{id}, npm test: exit status: 3")),
+            "{note}"
+        );
+        // As after a crash: nothing of it is left.
+        let note = Commands::default().note(&events).unwrap();
+        assert!(note.contains("npm test: gone"), "{note}");
+
+        events.push(called("write_stdin", json!({"session_id": id})));
+        events.push(result(ToolStatus::Error, "The user said no.".into()));
+        assert!(commands.note(&events).is_some(), "it has not read that");
+        events.push(called("write_stdin", json!({"session_id": id})));
+        events.push(result(ToolStatus::Error, over(id, "exit status: 3")));
+        assert_eq!(commands.note(&events), None, "it has read that");
+    }
+}

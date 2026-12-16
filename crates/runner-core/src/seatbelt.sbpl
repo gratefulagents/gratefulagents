@@ -124,6 +124,10 @@
 
 ; The rest is ours. Later rules win over earlier ones.
 
+; Says where the user's temporary and cache folders are. Without it Apple's
+; git warns on every call, in what the agent reads.
+(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))
+
 ; Read anything, and write to the project and the temporary folders.
 (allow file-read*)
 (allow file-write*
@@ -133,12 +137,27 @@
   (subpath "/private/tmp"))
 
 ; Git runs what is in a .git folder (hooks, and settings that name programs)
-; outside these limits the next time the user does, so leave it alone. Its
-; history is also the user's way back from a bad edit.
+; outside these limits the next time the user does, so leave alone those that
+; are there. Their history is also the user's way back from a bad edit. Nor may
+; one be reached by renaming a folder it is in.
+(define (leave-alone git)
+  (deny file-write* (subpath git))
+  (deny file-write-unlink (path-ancestors git)))
+; The project's own, which need not be there yet.
 (deny file-write*
-  (require-all
-    (subpath (param "WORKSPACE"))
-    (regex #"/\.[gG][iI][tT](/|$)")))
+  (regex (string-append "^" (regex-quote (param "WORKSPACE")) "/\\.[gG][iI][tT](/|$)")))
+; The one it is in can also be elsewhere, such as in a temporary folder, when
+; the project is a part of it or a worktree.
+(leave-alone (param "REPOSITORY"))
+; The others in the project are named at the end. A command may make more, as
+; tests do. If nobody knows which were there, it may touch none.
+(if (param "EVERY")
+  (deny file-write*
+    (require-all
+      (subpath (param "EVERY"))
+      (regex #"/\.[gG][iI][tT](/|$)"))))
+; Except what our own Git commands need, never the agent's.
+(allow file-write* (subpath (param "ALSO")))
 
 ; Our own data holds the user's sign-in and conversations.
 (deny file-read* file-write* file-link (subpath (param "PRIVATE")))

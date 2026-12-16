@@ -13,15 +13,31 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteRo
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use uuid::Uuid;
 
+use crate::Worktree;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Run {
     pub id: String,
     pub title: String,
+    /// The folder the agent works in.
     pub workspace: String,
+    /// The separate copy of the user's folder that is in, if it is in one.
+    pub worktree: Option<Worktree>,
     pub model: String,
     pub status: Status,
+    /// The commands its agent left running, each in a line. They end with the
+    /// app, so they are not saved.
+    pub commands: Vec<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
+}
+
+impl Run {
+    /// The folder the user chose, whether or not the agent works in a copy.
+    pub fn folder(&self) -> &Path {
+        let copied = self.worktree.as_ref().map(|worktree| &worktree.folder);
+        Path::new(copied.unwrap_or(&self.workspace))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,19 +113,28 @@ impl Db {
     }
 
     /// A new run, already running, with `prompt` waiting for its agent.
-    pub async fn create_run(&self, workspace: &str, model: &str, prompt: &Message) -> Result<Run> {
+    pub async fn create_run(
+        &self,
+        workspace: &str,
+        model: &str,
+        prompt: &Message,
+        worktree: Option<&Worktree>,
+    ) -> Result<Run> {
         let run = Run {
             id: Uuid::now_v7().to_string(),
             title: title(&prompt.title()),
             workspace: workspace.to_owned(),
+            worktree: worktree.cloned(),
             model: model.to_owned(),
             status: Status::Running,
+            commands: Vec::new(),
             updated_at: now(),
         };
         let mut tx = self.0.begin().await?;
         sqlx::query(
-            "INSERT INTO runs (id, title, workspace, model, status, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $6)",
+            "INSERT INTO runs
+                (id, title, workspace, model, status, created_at, updated_at, worktree)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
         )
         .bind(&run.id)
         .bind(&run.title)
@@ -117,6 +142,7 @@ impl Db {
         .bind(&run.model)
         .bind(run.status.as_str())
         .bind(run.updated_at)
+        .bind(worktree.map(serde_json::to_string).transpose()?)
         .execute(&mut *tx)
         .await?;
         insert_images(&mut tx, &run.id, &prompt.images).await?;
@@ -145,6 +171,16 @@ impl Db {
         Ok(())
     }
 
+    /// Change what is known of the copy the run works in.
+    pub async fn set_worktree(&self, run: &str, worktree: &Worktree) -> Result<()> {
+        sqlx::query("UPDATE runs SET worktree = $2 WHERE id = $1")
+            .bind(run)
+            .bind(serde_json::to_string(worktree)?)
+            .execute(&self.0)
+            .await?;
+        Ok(())
+    }
+
     /// Delete the run with its events, inputs and images. Whether there was
     /// one.
     pub async fn delete_run(&self, run: &str) -> Result<bool> {
@@ -162,6 +198,14 @@ impl Db {
             .await?;
         tx.commit().await?;
         Ok(deleted.rows_affected() > 0)
+    }
+
+    pub async fn run(&self, run: &str) -> Result<Option<Run>> {
+        let row = sqlx::query("SELECT * FROM runs WHERE id = $1")
+            .bind(run)
+            .fetch_optional(&self.0)
+            .await?;
+        row.as_ref().map(read_run).transpose()
     }
 
     pub async fn runs(&self) -> Result<Vec<Run>> {
@@ -444,15 +488,21 @@ async fn insert_events(
 
 fn read_run(row: &SqliteRow) -> Result<Run> {
     let status: &str = row.try_get("status")?;
+    let worktree: Option<&str> = row.try_get("worktree")?;
     Ok(Run {
         id: row.try_get("id")?,
         title: row.try_get("title")?,
         workspace: row.try_get("workspace")?,
+        worktree: worktree
+            .map(serde_json::from_str)
+            .transpose()
+            .context("could not read where a run works")?,
         model: row.try_get("model")?,
         status: Status::ALL
             .into_iter()
             .find(|known| known.as_str() == status)
             .with_context(|| format!("unknown run status {status:?}"))?,
+        commands: Vec::new(),
         updated_at: row.try_get("updated_at")?,
     })
 }

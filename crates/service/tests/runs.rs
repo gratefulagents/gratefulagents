@@ -6,11 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
-use runner_core::event::{Answer, Answerer, Event, Live, Outcome, ToolStatus};
+use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
 use runner_core::picture::{MAX_IMAGES, Message, Picture};
 use serde_json::{Value, json};
 use service::{Run, Service, Status, TokenSource, Update};
@@ -248,6 +250,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::User { .. } => "user",
             Event::Assistant { .. } => "assistant",
             Event::ToolResult { .. } => "result",
+            Event::Browsed { .. } => "browsed",
             Event::Asked { .. } => "asked",
             Event::Answered { .. } => "answered",
             Event::Finished { .. } => "finished",
@@ -331,6 +334,54 @@ async fn stopping_kills_the_command_and_the_run_can_go_on() {
         )
     })
     .await;
+}
+
+/// Stop is prompt in each thing it is for: the call returns, the processes
+/// are gone, and whoever watches the run is told, whatever the command does
+/// about being asked to end.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn stopping_is_prompt_for_the_processes_and_for_the_user() {
+    const PROMPT: Duration = Duration::from_secs(2);
+    let command = "trap '' TERM INT HUP; sleep 300 & echo $! >> pids; \
+                   (trap '' TERM; sleep 300; echo late) & echo $! >> pids; \
+                   echo $$ >> pids; sleep 30";
+    let fixture = Fixture::new([reply(&[calls("c1", "shell", json!({"command": command}))])]).await;
+    let run = fixture.start("wait").await;
+    let pids = fixture.workspace.path().join("pids");
+    let pids = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let text = std::fs::read_to_string(&pids).unwrap_or_default();
+            let pids: Vec<i32> = text.lines().map(|pid| pid.parse().unwrap()).collect();
+            if pids.len() == 3 {
+                return pids;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    let pids = pids.await.expect("the command started");
+    let alive = |pid: &i32| kill(Pid::from_raw(*pid), None).is_ok();
+    assert!(pids.iter().all(alive));
+
+    let pressed = Instant::now();
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    let returned = pressed.elapsed();
+    let (gone, told) = tokio::join!(
+        async {
+            while pids.iter().any(alive) && pressed.elapsed() < PROMPT {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            pressed.elapsed()
+        },
+        async {
+            until(&fixture.service, &run, finished).await;
+            pressed.elapsed()
+        }
+    );
+    eprintln!("Stop returned after {returned:?}, processes gone {gone:?}, user told {told:?}");
+    assert!(returned < PROMPT && gone < PROMPT && told < PROMPT);
+    let listed = fixture.service.watch_runs().recv().await.unwrap();
+    assert_eq!(listed[0].status, Status::Stopped);
 }
 
 #[tokio::test]
@@ -576,6 +627,64 @@ async fn a_command_waits_to_be_allowed() {
     // Answering again does not start it again.
     answer("c2", Answer::Once).await.unwrap();
     assert_eq!(status(&fixture.service, &run).await, Status::Done);
+}
+
+/// "Always" to a command holds for later runs in the project and its copies,
+/// for what the user was shown and no more, until they take it back.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
+    let make = |id: &str, command: &str, permissions: &str| {
+        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        reply(&[calls(id, "shell", arguments)])
+    };
+    let fixture = Fixture::new([
+        make("c1", "make check", "require_user"),
+        reply(&[says("Done.")]),
+        make("c2", "make check N=2 2>&1 | tail -3", "use_default"),
+        reply(&[says("Done.")]),
+        make("c3", "make other", "require_user"),
+        make("c4", "make check", "require_user"),
+        make("c5", "make check", "require_user"),
+    ])
+    .await;
+    let (service, project) = (&fixture.service, fixture.workspace.path());
+    // Which sandbox it runs in shows in what it may read.
+    let secret = fixture.home.path().join("chatgpt.json");
+    let make = format!(
+        "check:\n\t@grep -c acct_1 '{0}'; echo n=$(N)\nother:\n\t@echo\n",
+        secret.display()
+    );
+    std::fs::write(project.join("Makefile"), &make).unwrap();
+
+    let run = fixture.start("Check it").await;
+    asked(service, &run, "c1").await;
+    assert_eq!(service.rules(project).unwrap(), []);
+    service.answer(&run.id, "c9", Answer::Always).await.unwrap();
+    assert_eq!(service.rules(project).unwrap(), []);
+    service.answer(&run.id, "c1", Answer::Always).await.unwrap();
+    until(service, &run, finished).await;
+    let rules = service.rules(project).unwrap();
+    let shown: Vec<String> = rules.iter().map(|rule| rule.shown()).collect();
+    assert_eq!(shown, ["make check …"]);
+
+    let run = fixture.start("Check it again").await;
+    let updates = until(service, &run, finished).await;
+    let (status, output) = result(&updates, "c2");
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert!(output.starts_with("1\nn=2"), "{output}");
+    let told = body(&fixture.http.requests()[2])["instructions"].to_string();
+    assert!(told.contains("- make check …"), "{told}");
+
+    // Not another target, nor another project, nor once it is taken back.
+    let run = fixture.start("Something else").await;
+    asked(service, &run, "c3").await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = service.create_run(elsewhere.path(), "gpt-test", "Check this");
+    asked(service, &run.await.unwrap(), "c4").await;
+    service.remove_rule(project, &rules[0]).unwrap();
+    let run = fixture.start("Check it").await;
+    asked(service, &run, "c5").await;
 }
 
 #[tokio::test]
@@ -972,7 +1081,7 @@ async fn an_image_stays_with_its_run_until_that_is_deleted() {
     let kept = fixture.service.image(&run.id, &id).await.unwrap();
     assert_eq!(kept, Some(red()));
     assert_eq!(fixture.service.image("other", &id).await.unwrap(), None);
-    fixture.service.delete_run(&run.id).await.unwrap();
+    fixture.service.delete_run(&run.id, false).await.unwrap();
     assert_eq!(fixture.service.image(&run.id, &id).await.unwrap(), None);
 }
 
@@ -1038,8 +1147,9 @@ async fn an_image_the_service_refuses_does_not_end_the_run() {
 
 #[tokio::test]
 async fn an_older_database_opens_and_its_runs_go_on() {
-    // Without modes yet, with a run in one that is gone, and without images.
-    for version in [2, 3, 4] {
+    // Without modes yet, with a run in one that is gone, without copies, and
+    // without images.
+    for version in [2, 3, 4, 5] {
         opens_from(version).await;
     }
 }
@@ -1098,6 +1208,7 @@ async fn opens_from(version: usize) {
         panic!("{runs:#?}")
     };
     assert_eq!(old.id, "r1");
+    assert_eq!((old.folder(), &old.worktree), (workspace.path(), &None));
     let updates = until(&service, old, finished).await;
     let answered = ("c1".to_owned(), Answer::Once, Answerer::User, None);
     assert_eq!(answers(&updates), [answered]);
@@ -1240,7 +1351,7 @@ async fn a_run_deleted_at_work_is_stopped_and_leaves_only_its_work() {
 
     let mut runs = service.watch_runs();
     assert_eq!(runs.recv().await.unwrap().len(), 2);
-    service.delete_run(&run.id).await.unwrap();
+    service.delete_run(&run.id, false).await.unwrap();
     let left = async {
         loop {
             let runs = runs.recv().await.unwrap();
@@ -1262,10 +1373,373 @@ async fn a_run_deleted_at_work_is_stopped_and_leaves_only_its_work() {
     assert_eq!(std::fs::read_to_string(work).unwrap(), "kept\n");
 
     assert!(service.send_message(&run.id, "more").await.is_err());
-    service.delete_run(&run.id).await.unwrap();
+    service.delete_run(&run.id, false).await.unwrap();
     // Nothing but a run's own folder can be meant.
-    service.delete_run("").await.unwrap();
-    service.delete_run("..").await.unwrap();
+    service.delete_run("", false).await.unwrap();
+    service.delete_run("..", false).await.unwrap();
     assert!(fixture.home.path().join("grateful.db").exists());
     assert!(!saved(&until(service, &other, finished).await).is_empty());
+}
+
+/// Whether the process whose number is in the file at `path` is there.
+fn alive(path: &Path) -> bool {
+    let pid = std::fs::read_to_string(path).unwrap();
+    let pid = nix::unistd::Pid::from_raw(pid.trim().parse().unwrap());
+    nix::sys::signal::kill(pid, None).is_ok()
+}
+
+/// A reply that starts a command which goes on by itself, leaving its number
+/// in the file `name`.
+fn leaves(id: &str, name: &str) -> MockHttpResponse {
+    let command = format!("echo $$ > {name}; echo up; exec sleep 300");
+    let arguments = json!({"command": command, "yield_time_ms": 1500});
+    reply(&[calls(id, "shell", arguments)])
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_command_left_running_outlasts_the_turn_until_stop() {
+    let fixture = Fixture::new([
+        leaves("c1", "one"),
+        reply(&[says("It is up.")]),
+        reply(&[says("Still up.")]),
+        reply(&[says("I see.")]),
+        leaves("c2", "two"),
+        MockHttpResponse::error(reqwest::StatusCode::BAD_REQUEST, "no"),
+        leaves("c3", "three"),
+        reply(&[says("Up again.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let file = |name: &str| fixture.workspace.path().join(name);
+    let turn = async |run: &Run, turns: usize| {
+        let mut updates = service.watch_run(&run.id, 0);
+        let mut over = 0;
+        while over < turns {
+            over += usize::from(finished(&updates.recv().await.unwrap()));
+        }
+    };
+    let sent = |at: usize| body(&fixture.http.requests()[at])["input"].to_string();
+
+    let run = fixture.start("Start it").await;
+    turn(&run, 1).await;
+    let left = now(service, &run).await;
+    assert_eq!(left.status, Status::Done);
+    assert_eq!(left.commands, ["echo $$ > one; echo up; exec sleep 300"]);
+    assert!(alive(&file("one")));
+    let updates = until(service, &run, finished).await;
+    let Event::ToolResult { status, output, .. } = saved(&updates)[2] else {
+        panic!("{updates:#?}");
+    };
+    assert_eq!(*status, ToolStatus::Running);
+    assert!(
+        output.starts_with("up\n[still running, session_id "),
+        "{output}"
+    );
+
+    // The next turn finds it running, so there is nothing to tell the model.
+    service.send_message(&run.id, "Is it up?").await.unwrap();
+    turn(&run, 2).await;
+    assert!(alive(&file("one")));
+    assert!(!sent(2).contains("no longer running"));
+
+    // Stop while nothing works on the run is for what it left running.
+    service.cancel_run(&run.id).await.unwrap();
+    assert!(!alive(&file("one")));
+    let left = now(service, &run).await;
+    assert_eq!((left.status, left.commands), (Status::Done, vec![]));
+    service.send_message(&run.id, "And now?").await.unwrap();
+    turn(&run, 3).await;
+    assert!(sent(3).contains("no longer running") && sent(3).contains("stopped"));
+    let updates = until(
+        service,
+        &run,
+        |update| matches!(update, Update::Saved { event: Event::User { text, .. }, .. } if text == "And now?"),
+    );
+    assert!(!format!("{:?}", updates.await).contains("no longer running"));
+
+    // A turn that fails is no reason to stop it, but deleting the run is.
+    service
+        .send_message(&run.id, "Start it again")
+        .await
+        .unwrap();
+    turn(&run, 4).await;
+    assert_eq!(now(service, &run).await.status, Status::Failed);
+    assert!(alive(&file("two")));
+    service.delete_run(&run.id, false).await.unwrap();
+    assert!(!alive(&file("two")));
+
+    // So is the app quitting, after which the model hears that it is gone.
+    let run = fixture.start("Start it").await;
+    turn(&run, 1).await;
+    assert!(alive(&file("three")));
+    service.shutdown().await;
+    assert!(!alive(&file("three")));
+}
+
+/// A command that adds three processes to the file `pids`, all of which
+/// ignore being asked to stop: itself, its child, and one of that in a
+/// process group of its own.
+const DEAF: &str = r#"trap '' TERM HUP; echo $$ >> pids; sleep 300 & echo $! >> pids
+    perl -MPOSIX -e 'POSIX::setsid(); open F, ">>pids"; print F "$$\n"; close F; sleep 300' &
+    wait"#;
+
+/// Stop ends the processes themselves, children and all, not only the run.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn stop_ends_commands_and_all_they_started_promptly() {
+    let deaf = |id: &str, wait: u64| {
+        let arguments = json!({"command": DEAF, "yield_time_ms": wait});
+        reply(&[calls(id, "shell", arguments)])
+    };
+    let fixture = Fixture::new([
+        deaf("c1", 1000),
+        deaf("c2", 60_000),
+        deaf("c3", 1000),
+        reply(&[says("It is up.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let file = fixture.workspace.path().join("pids");
+    let there = |count: usize| {
+        let pids = std::fs::read_to_string(&file).unwrap_or_default();
+        let pids = pids.lines().map(|pid| pid.parse().unwrap());
+        let pids: Vec<_> = pids.map(nix::unistd::Pid::from_raw).collect();
+        let alive = |pid: &&nix::unistd::Pid| nix::sys::signal::kill(**pid, None).is_ok();
+        pids.len() == count && pids[count - 3..].iter().filter(alive).count() == 3
+    };
+    let stop = async |run: &Run, count: usize| {
+        let pressed = Instant::now();
+        service.cancel_run(&run.id).await.unwrap();
+        let pids = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(pids.lines().count(), count);
+        while pids.lines().any(|pid| {
+            let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap());
+            nix::sys::signal::kill(pid, None).is_ok()
+        }) {
+            assert!(pressed.elapsed() < Duration::from_millis(1500), "{pids}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let up = async |count: usize| {
+        let started = Instant::now();
+        while !there(count) {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    // One left running, and one that the agent still waits for.
+    let run = fixture.start("Start both").await;
+    up(6).await;
+    stop(&run, 6).await;
+    until(service, &run, finished).await;
+
+    // One left running after the turn.
+    service.send_message(&run.id, "Again").await.unwrap();
+    up(9).await;
+    while now(service, &run).await.status != Status::Done {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(there(9));
+    stop(&run, 9).await;
+}
+
+fn searched(id: &str, action: Value) -> Value {
+    json!({"type": "web_search_call", "id": id, "status": "completed", "action": action})
+}
+
+/// The items of one kind that `request` sends again.
+fn sent(request: &CapturedHttpRequest, kind: &str) -> Vec<Value> {
+    let input = body(request)["input"].as_array().unwrap().clone();
+    let of_kind = |item: &Value| item["type"] == kind;
+    input.into_iter().filter(of_kind).collect()
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_look_at_the_web_shows_as_it_happens_and_is_sent_again() {
+    let reasoning = |id: &str| {
+        json!({"type": "reasoning", "id": id, "summary": [],
+               "encrypted_content": format!("sealed {id}")})
+    };
+    let search = searched(
+        "ws_1",
+        json!({"type": "search", "query": "a", "queries": ["a", "b"]}),
+    );
+    let open = searched(
+        "ws_2",
+        json!({"type": "open_page", "url": "https://a.example/x"}),
+    );
+    let mut answer = says("See [A](https://a.example/x), and B.");
+    let cited = |url: &str, title: &str| {
+        json!({"type": "url_citation", "start_index": 0, "end_index": 3,
+               "url": url, "title": title})
+    };
+    answer["content"][0]["annotations"] = json!([
+        cited("https://a.example/x", "A"),
+        cited("https://b.example/(y)", "B](javascript:1) [c\n# d"),
+        cited("https://b.example/(y)", "B](javascript:1) [c\n# d"),
+        cited("javascript:alert(1)", "Bad"),
+        cited("file:///etc/passwd", "Worse"),
+    ]);
+    let escalated = json!({"command": "true", "justification": "May I?",
+                           "sandbox_permissions": "require_escalated"});
+    let find = searched(
+        "ws_3",
+        json!({"type": "find_in_page", "url": "https://a.example/x", "pattern": "z"}),
+    );
+    let condensed = json!({"type": "compaction", "id": "cmp_1", "encrypted_content": "sealed"});
+    let fixture = Fixture::new([
+        reply(&[
+            reasoning("rs_1"),
+            search.clone(),
+            reasoning("rs_2"),
+            open.clone(),
+            answer,
+            calls("c1", "shell", escalated),
+        ]),
+        reply(&[says(r#"{"decision": "allow", "reason": "Harmless."}"#)]),
+        reply(&[says("Done.")]),
+        reply(&[says("Yes.")]),
+        reply(&[condensed, find.clone(), says("Found.")]),
+        reply(&[says("Sure.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let turn = async |run: &Run, count: usize| {
+        let turns = std::sync::atomic::AtomicUsize::new(0);
+        let over = |update: &Update| {
+            finished(update) && turns.fetch_add(1, Ordering::Relaxed) + 1 == count
+        };
+        until(service, run, over).await
+    };
+    let run = fixture.start("Look it up").await;
+    let updates = turn(&run, 1).await;
+    let events = saved(&updates);
+    let [
+        Event::User { .. },
+        Event::Browsed {
+            step: Browse::Search { queries },
+        },
+        Event::Browsed {
+            step: Browse::Open { url },
+        },
+        Event::Assistant { text, .. },
+        ..,
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(*queries, ["a", "b"]);
+    assert_eq!(url, "https://a.example/x");
+    // What it cites without a link has one, whatever the page calls itself.
+    let sources = "Sources:\n- [B (javascript:1) c d](https://b.example/%28y%29), b.example";
+    assert_eq!(
+        *text,
+        format!("See [A](https://a.example/x), and B.\n\n{sources}")
+    );
+
+    let requests = fixture.http.requests();
+    let searches = |request: &CapturedHttpRequest| {
+        let tools = body(request)["tools"].as_array().cloned();
+        let tools = tools.unwrap_or_default();
+        let hosted = json!({"type": "web_search", "external_web_access": false});
+        (tools.len(), tools.contains(&hosted))
+    };
+    assert!(searches(&requests[0]).1);
+    assert_eq!(searches(&requests[1]), (0, false), "the reviewer has none");
+    assert!(!body(&requests[1]).to_string().contains("a.example"));
+    // As it came, between what it was thinking.
+    let again = body(&requests[2])["input"].as_array().unwrap().clone();
+    let at = again.iter().position(|item| *item == search).unwrap();
+    assert_eq!(again[at - 1]["id"], "rs_1");
+    assert_eq!(again[at + 1]["id"], "rs_2");
+    assert_eq!(again[at + 2], open);
+    assert!(!body(&requests[2])["input"].to_string().contains("Sources:"));
+
+    // Another model gets the words alone, and the first one all of it again.
+    let other = service.set_run_model(&run.id, "gpt-other");
+    other.await.unwrap();
+    service.send_message(&run.id, "And you?").await.unwrap();
+    turn(&run, 2).await;
+    let first = service.set_run_model(&run.id, "gpt-test");
+    first.await.unwrap();
+    service.send_message(&run.id, "Find z").await.unwrap();
+    turn(&run, 3).await;
+    service.send_message(&run.id, "Sure?").await.unwrap();
+    turn(&run, 4).await;
+    let requests = fixture.http.requests();
+    assert!(sent(&requests[3], "web_search_call").is_empty());
+    assert!(body(&requests[3])["input"].to_string().contains("See [A]"));
+    assert_eq!(sent(&requests[4], "web_search_call"), [search, open]);
+
+    // Condensed, only what came with that or later is sent.
+    assert_eq!(sent(&requests[5], "web_search_call"), [find]);
+    assert_eq!(sent(&requests[5], "compaction").len(), 1);
+}
+
+#[tokio::test]
+async fn text_after_a_look_at_the_web_is_shown_live() {
+    let search = searched("ws_1", json!({"type": "search", "query": "a"}));
+    let item = |id: &str, text: &str| {
+        let mut item = says(text);
+        item["id"] = id.into();
+        item
+    };
+    let fixture = Fixture::new([reply(&[
+        item("msg_1", "Looking."),
+        search,
+        item("msg_2", "Found."),
+    ])])
+    .await;
+    let run = fixture.start("Look it up").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let at = |wanted: fn(&Update) -> bool| updates.iter().position(wanted).unwrap();
+    let browsed = at(|update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Browsed { .. },
+                ..
+            }
+        )
+    });
+    let after = at(|update| *update == Update::Live(Live::Text("Found.".into())));
+    let whole = at(|update| {
+        matches!(update, Update::Saved { event: Event::Assistant { text, .. }, .. }
+            if text == "Looking.Found.")
+    });
+    assert!(browsed < after && after < whole, "{updates:#?}");
+}
+
+#[tokio::test]
+async fn a_model_that_may_not_search_works_without() {
+    let refused = || {
+        let why = json!({"error": {"type": "invalid_request_error", "param": "tools",
+            "message": "Hosted tool 'web_search' is not supported with gpt-plain."}});
+        MockHttpResponse::error(reqwest::StatusCode::BAD_REQUEST, why.to_string())
+    };
+    let fixture = Fixture::new([
+        refused(),
+        reply(&[says("Hello.")]),
+        reply(&[says("Hello again.")]),
+    ])
+    .await;
+    let service = &fixture.service;
+    let workspace = fixture.workspace.path();
+    let run = service.create_run(workspace, "gpt-plain", "Hi");
+    let run = run.await.unwrap();
+    until(service, &run, finished).await;
+    let again = service.create_run(workspace, "gpt-plain", "Hi");
+    let again = again.await.unwrap();
+    until(service, &again, finished).await;
+    let searches: Vec<bool> = fixture
+        .http
+        .requests()
+        .iter()
+        .map(|request| body(request)["tools"].to_string().contains("web_search"))
+        .collect();
+    assert_eq!(searches, [true, false, false]);
+    assert_eq!(status(service, &again).await, Status::Done);
 }

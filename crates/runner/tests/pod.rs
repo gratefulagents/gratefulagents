@@ -20,7 +20,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
-use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::event::{Browse, Event, Outcome, ToolStatus};
 use runner_core::github::GitHub;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -614,6 +614,58 @@ async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     }
 }
 
+/// Told not to push, the agent has nothing in its instructions that says it
+/// must, and a file it leaves untracked stays only where it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_told_not_to_push_leaves_its_work_in_the_workspace() {
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let bare = world.path("repos/private.git");
+    let refs = || {
+        let shown = std::process::Command::new("git")
+            .arg("show-ref")
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        String::from_utf8(shown.stdout).unwrap()
+    };
+    let before = refs();
+    let create = "printf CLOUDPERSIST > note.txt && cat note.txt && echo && \
+                  git status --short --branch && git log --oneline | wc -l";
+    world.model.script([
+        reply(&[shell("c1", create)]),
+        reply(&[says("It is there.")]),
+    ]);
+    let prompt = "Create an untracked file note.txt containing CLOUDPERSIST. \
+                  Do not commit, push, or open a pull request.";
+    let (run, runner) = world.start("private", prompt).await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+
+    let events = world.finished(&run).await;
+    let result = events
+        .iter()
+        .find(|event| matches!(event, Event::ToolResult { .. }));
+    let (status, output) = output_of(result.unwrap());
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    let shown: Vec<&str> = output.lines().map(str::trim).collect();
+    let untracked = ["CLOUDPERSIST", "## main...origin/main", "?? note.txt"];
+    assert_eq!(shown[..3], untracked, "{output}");
+    // Nothing of ours committed or pushed it after the agent was done.
+    assert_eq!(refs(), before);
+
+    let requests = world.model.requests();
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
+    let told = request["instructions"].as_str().unwrap();
+    for part in [
+        "A limit the user sets, such as not to commit, comes before everything here.",
+        "they did not say what to do with them, commit them to a new branch and push that",
+        "If they asked you not to commit or push, make the changes all the same",
+    ] {
+        assert!(told.contains(part), "{part:?} is missing from: {told}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_private_repository_out_of_reach_says_what_is_missing() {
     let world = World::new().await;
@@ -897,6 +949,44 @@ async fn stop_during_a_command_ends_it_and_its_children() {
     assert_eq!(world.status(&run).await, Status::Stopped);
 }
 
+/// Stop reaches a pod nobody else ends, and is prompt both for what runs there
+/// and for the user who watches through the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_is_prompt_for_the_processes_and_for_the_user() {
+    const PROMPT: Duration = Duration::from_secs(2);
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    let command = format!(
+        "trap '' TERM INT HUP; sleep 300 & echo $! >> {pids}; \
+         (trap '' TERM; sleep 300; echo late) & echo $! >> {pids}; echo $$ >> {pids}; sleep 30",
+        pids = pids.display()
+    );
+    world.model.script([reply(&[shell("c1", &command)])]);
+    let (run, runner) = world.start("demo", "Wait").await;
+    let mut pod = world.pod(&runner, "work");
+    let started = lines(&pids, 3).await;
+
+    let client = world.server.client();
+    let watching = tokio::spawn({
+        let (client, run) = (client.clone(), run.clone());
+        async move {
+            until(&client, &run, finished).await;
+            Instant::now()
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let pressed = Instant::now();
+    client.cancel_run(&run.id).await.unwrap();
+    let returned = pressed.elapsed();
+    assert!(gone(&started, PROMPT).await, "{started:?}");
+    let ended = pressed.elapsed();
+    let told = watching.await.unwrap().duration_since(pressed);
+    eprintln!("Stop returned after {returned:?}, processes gone {ended:?}, user told {told:?}");
+    assert!(returned < PROMPT && ended < PROMPT && told < PROMPT);
+    assert_eq!(world.status(&run).await, Status::Stopped);
+    assert!(pod.child.try_wait().unwrap().is_none(), "the pod waits");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_runner_exits_at_once_and_saves_nothing() {
     let world = World::new().await;
@@ -998,6 +1088,148 @@ async fn a_pod_waits_for_the_next_message() {
     assert!(models[..2].iter().all(|model| *model != "gpt-other"));
     assert!(models[2..].iter().all(|model| *model == "gpt-other"));
     assert!(!requests.iter().any(|r| r.contains("From Grateful")));
+}
+
+/// A command left running goes on beside the pod as it waits, until Stop or
+/// the pod's end, however that comes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_left_running_stays_as_long_as_the_pod() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    let command = format!("echo $$ >> {}; exec sleep 300", pids.display());
+    let leaves = |id: &str| {
+        let mut call = shell(id, &command);
+        let arguments = json!({"command": command, "yield_time_ms": 1500});
+        call["arguments"] = arguments.to_string().into();
+        reply(&[call])
+    };
+    let client = world.server.client();
+    let shown = async |run: &Run, count: usize| {
+        let started = Instant::now();
+        while client.run(&run.id).await.unwrap().commands.len() != count {
+            assert!(started.elapsed() < Duration::from_secs(20));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let turns = async |run: &Run, count: usize| {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let ended =
+            |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
+        until(&client, run, ended).await
+    };
+    world
+        .model
+        .script([leaves("c1"), reply(&[says("Up.")]), reply(&[says("Yes.")])]);
+    let (run, runner) = world.start("demo", "Start it").await;
+    let mut pod = world.pod(&runner, "work");
+    turns(&run, 1).await;
+    shown(&run, 1).await;
+    client.send_message(&run.id, "Is it up?").await.unwrap();
+    turns(&run, 2).await;
+    let first = lines(&pids, 1).await;
+    assert!(!gone(&first, Duration::ZERO).await);
+    assert!(!world.model.requests()[2].contains("no longer running"));
+
+    client.cancel_run(&run.id).await.unwrap();
+    shown(&run, 0).await;
+    assert_eq!(pod.exit(Duration::from_secs(10)).await, 0);
+    assert!(gone(&first, Duration::ZERO).await);
+
+    // The next pod is killed, and its container starts again: what ran
+    // beside it is gone by then, and the user and the model know.
+    world.model.script([
+        leaves("c2"),
+        reply(&[says("Up again.")]),
+        reply(&[says("It is gone.")]),
+    ]);
+    client.send_message(&run.id, "Again").await.unwrap();
+    let (runner, _) = world.server.launches().next().await;
+    let killed = world.pod(&runner, "work");
+    turns(&run, 3).await;
+    assert!(world.model.requests()[3].contains("no longer running"));
+    shown(&run, 1).await;
+    let second = lines(&pids, 2).await.split_off(1);
+    killed.kill_all();
+    drop(killed);
+    assert!(gone(&second, Duration::from_secs(5)).await);
+    let _again = world.pod(&runner, "work");
+    shown(&run, 0).await;
+    client.send_message(&run.id, "Still up?").await.unwrap();
+    turns(&run, 4).await;
+    assert!(world.model.requests()[5].contains("no longer running"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_web_reaches_the_app() {
+    let world = World::new().await;
+    let search = json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
+                        "action": {"type": "search", "query": "leap years"}});
+    world
+        .model
+        .script([reply(&[search, says("Every fourth, mostly.")])]);
+    let (run, runner) = world.start("demo", "Look it up").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let [_, Event::Browsed { step }, Event::Assistant { text, .. }, _] = &events[..] else {
+        panic!("{events:#?}");
+    };
+    let queries = vec!["leap years".into()];
+    assert_eq!(*step, Browse::Search { queries });
+    assert_eq!(text, "Every fourth, mostly.");
+    let request: Value = serde_json::from_str(&world.model.requests()[0]).unwrap();
+    let hosted = json!({"type": "web_search", "external_web_access": false});
+    assert!(request["tools"].as_array().unwrap().contains(&hosted));
+}
+
+/// Stop ends the processes themselves, children and all, not only the run:
+/// those the agent waits for, and those it left running, as it works and
+/// later.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_ends_commands_and_all_they_started_promptly() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    // Three processes that ignore being asked to stop, the last one in a
+    // process group of its own.
+    let command = format!(
+        r#"trap '' TERM HUP; echo $$ >> {pids}; sleep 300 & echo $! >> {pids}
+        perl -MPOSIX -e 'POSIX::setsid(); open F, ">>{pids}"; print F "$$\n"; close F; sleep 300' &
+        wait"#,
+        pids = pids.display()
+    );
+    let deaf = |id: &str, wait: u64| {
+        let mut call = shell(id, &command);
+        let arguments = json!({"command": command, "yield_time_ms": wait});
+        call["arguments"] = arguments.to_string().into();
+        reply(&[call])
+    };
+    world.model.script([
+        deaf("c1", 1000),
+        deaf("c2", 60_000),
+        deaf("c3", 1000),
+        reply(&[says("It is up.")]),
+    ]);
+    let client = world.server.client();
+    let (run, runner) = world.start("demo", "Start both").await;
+    let mut pod = world.pod(&runner, "work");
+    let stop = async |pids: &[String]| {
+        assert!(!gone(&pids[pids.len() - 3..], Duration::ZERO).await);
+        let pressed = Instant::now();
+        client.cancel_run(&run.id).await.unwrap();
+        assert!(gone(pids, Duration::from_millis(1800)).await);
+        assert!(pressed.elapsed() < Duration::from_secs(2));
+    };
+    stop(&lines(&pids, 6).await).await;
+    world.finished(&run).await;
+
+    client.send_message(&run.id, "Again").await.unwrap();
+    let all = lines(&pids, 9).await;
+    while world.status(&run).await != Status::Done {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pod.child.try_wait().unwrap().is_none(), "it waits");
+    stop(&all).await;
+    assert_eq!(pod.exit(Duration::from_secs(5)).await, 0);
 }
 
 /// A later pod of the run has the same disk, so the agent's files, and

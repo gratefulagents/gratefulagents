@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use runner_core::event::{Call, ToolStatus};
 use runner_core::sandbox::{ENFORCED, Sandbox};
 use runner_core::tools::{Reach, Tools};
+#[cfg(target_os = "macos")]
+use runner_core::{commands::session_of, tools::Decider};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -35,7 +37,9 @@ impl Fixture {
         let tools = Tools {
             workspace,
             outputs,
+            commands: Default::default(),
             sandbox,
+            rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
             github: None,
@@ -104,8 +108,8 @@ async fn a_command_cannot_go_further() {
         "python3 -c 'open(\"../other/new.txt\", \"w\")'",
         "echo x > .git/hooks/pre-commit",
         "echo x > .GIT/hooks/pre-commit",
+        "echo x > .git/new",
         "mv .git moved",
-        "mkdir -p sub/.git",
         "cat ../home/chatgpt.json",
         "ln ../home/chatgpt.json linked",
         "mv ../home ../moved",
@@ -121,6 +125,147 @@ async fn a_command_cannot_go_further() {
     assert_eq!(theirs, "theirs");
     assert!(!fixture.path("other/new.txt").exists());
     assert!(!fixture.path("project/.git/hooks/pre-commit").exists());
+}
+
+/// Git would run what a command put in a repository of the user's, but one that
+/// tests make is their own.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn repositories_in_the_project_are_out_of_reach_but_not_new_ones() {
+    let mut fixture = Fixture::new();
+    let project = fixture.path("project");
+    let git = |folder: &str, args: &str| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]);
+        git.args(["-c", "protocol.file.allow=always"]);
+        let done = git.args(args.split(' ')).current_dir(project.join(folder));
+        assert!(done.status().unwrap().success(), "{args}");
+    };
+    std::fs::remove_dir_all(project.join(".git")).unwrap();
+    let library = fixture.path("library").display().to_string();
+    for folder in [library.as_str(), "vendor/theirs", "."] {
+        std::fs::create_dir_all(project.join(folder)).unwrap();
+        git(folder, "init -q -b main");
+        git(folder, "commit -q --allow-empty -m one");
+    }
+    // Too deep for a look through the folders to find.
+    let deep = "a/b/c/d/library";
+    git(".", &format!("submodule --quiet add {library} {deep}"));
+    let outputs = fixture.path("home/outputs");
+    fixture.tools.sandbox = Some(Sandbox::new(&project, &fixture.path("home"), &outputs).unwrap());
+
+    for command in [
+        "echo x > .git/hooks/pre-commit",
+        "echo x > vendor/theirs/.git/hooks/pre-commit",
+        "git -C vendor/theirs config core.pager evil",
+        "rm -rf vendor/theirs/.git",
+        "mv vendor/theirs moved",
+        "mv vendor moved",
+        "echo 'gitdir: /tmp/evil' > a/b/c/d/library/.git",
+        "rm a/b/c/d/library/.git",
+        "mv a moved",
+        "echo x > .git/modules/a/b/c/d/library/hooks/pre-commit",
+    ] {
+        let (status, output) = fixture.shell(command).await;
+        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
+    }
+    for command in [
+        "echo x > vendor/theirs/a.txt && echo x > a/b/c/d/library/a.txt",
+        "git init -q -b main tested && cd tested && echo x > a.txt && git add . && \
+         git -c user.name=a -c user.email=a@example.com commit -qm one && \
+         git config core.pager cat && cd .. && mv tested sub/ && rm -rf sub/tested",
+    ] {
+        let (status, output) = fixture.shell(command).await;
+        assert_eq!(status, ToolStatus::Ok, "{command}: {output}");
+    }
+
+    // In a folder that is not a repository, a command cannot make it one.
+    std::fs::rename(project.join(".git"), fixture.path("away")).unwrap();
+    for command in ["git init -q", "mkdir .GIT"] {
+        let (status, output) = fixture.shell(command).await;
+        assert_eq!(status, ToolStatus::Error, "{command}: {output}");
+    }
+}
+
+/// The repository of a worktree, or of a part of a project, is not in the
+/// workspace, and may be where commands can write otherwise.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn the_repository_is_out_of_reach_from_a_worktree_of_it() {
+    let temporary = tempfile::tempdir().unwrap();
+    let web = temporary.path().canonicalize().unwrap().join("web");
+    std::fs::create_dir_all(web.join("part")).unwrap();
+    std::fs::write(web.join("part/a.txt"), "one\n").unwrap();
+    let copies = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let copies = copies.path().canonicalize().unwrap();
+    let git = |args: &str| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=a", "-c", "user.email=a@example.com"]);
+        let done = git.args(args.split(' ')).current_dir(&web).status();
+        assert!(done.unwrap().success(), "{args}");
+    };
+    git("init -q -b main");
+    git("add -A");
+    git("commit -qm one");
+    for copy in ["copy", "other"] {
+        git(&format!(
+            "worktree add -q --detach {}/{copy}",
+            copies.display()
+        ));
+    }
+
+    let mut fixture = Fixture::new();
+    let home = fixture.path("home");
+    for workspace in [
+        copies.join("copy"),
+        copies.join("copy/part"),
+        web.join("part"),
+    ] {
+        fixture.tools.sandbox =
+            Some(Sandbox::new(&workspace, &home, &home.join("outputs")).unwrap());
+        fixture.tools.workspace = workspace.clone();
+        let file = if workspace.ends_with("part") {
+            "a.txt"
+        } else {
+            "part/a.txt"
+        };
+        let (status, output) = fixture
+            .shell(&format!(
+                "echo two >> {file} && git status --short && git diff"
+            ))
+            .await;
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(output.contains("+two"), "{output}");
+        for command in [
+            format!("echo x > {}/.git/hooks/pre-commit", web.display()),
+            format!("git -C {} config core.pager evil", web.display()),
+            format!("mv {} {}-moved", web.display(), web.display()),
+            format!("echo x > {}/other/part/a.txt", copies.display()),
+            "git commit -qam two".into(),
+            "git config core.pager evil".into(),
+            "echo x > $(git rev-parse --show-toplevel)/.git".into(),
+            "echo x > $(git rev-parse --absolute-git-dir)/HEAD".into(),
+        ] {
+            let (status, output) = fixture.shell(&command).await;
+            let workspace = workspace.display();
+            assert_eq!(
+                status,
+                ToolStatus::Error,
+                "{workspace}: {command}: {output}"
+            );
+        }
+        let hook = add(&web.join(".git/hooks/pre-commit"));
+        assert!(fixture.tools.question(&call("apply_patch", hook)).is_some());
+    }
+    assert!(!web.join(".git/hooks/pre-commit").exists());
+
+    // Committing is for the reviewer to allow, and then works.
+    let commit = json!({
+        "command": "git -c user.name=a -c user.email=a@example.com commit -qam two",
+        "sandbox_permissions": "require_escalated",
+    });
+    let (status, output) = fixture.run("shell", commit, Reach::Reviewed).await;
+    assert_eq!(status, ToolStatus::Ok, "{output}");
 }
 
 #[cfg(target_os = "macos")]
@@ -193,6 +338,98 @@ async fn a_command_the_reviewer_allowed_still_cannot_reach_our_data() {
         .run("shell", escalated("cat ../home/chatgpt.json"), Reach::Full)
         .await;
     assert_eq!(status, ToolStatus::Ok, "the user's own yes: {output}");
+}
+
+/// What is typed into a command reaches as far as the command, so it asks as
+/// the command did, every time.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn typing_into_a_command_outside_the_sandbox_asks_again() {
+    let fixture = Fixture::new();
+    for (reach, decider) in [
+        (Reach::Sandbox, None),
+        (Reach::Reviewed, Some(Decider::Reviewer)),
+        (Reach::Full, Some(Decider::User)),
+    ] {
+        let arguments = json!({
+            "command": "exec /bin/sh",
+            "tty": true,
+            "yield_time_ms": 1500,
+            "sandbox_permissions": "require_escalated",
+        });
+        let (status, output) = fixture.run("shell", arguments, reach).await;
+        assert_eq!(status, ToolStatus::Running, "{output}");
+        let id = session_of(&output).unwrap();
+        let typed = |chars: &str| json!({"session_id": id, "chars": chars, "yield_time_ms": 1500});
+        let question = |arguments| fixture.tools.question(&call("write_stdin", arguments));
+
+        let write = typed("echo x > ../other/new.txt && echo done\n");
+        let asked = question(write.clone());
+        assert_eq!(asked.as_ref().map(|question| question.decider), decider);
+        let file = fixture.path("other/new.txt");
+        let (status, output) = fixture
+            .run("write_stdin", write.clone(), Reach::Sandbox)
+            .await;
+        assert!(!file.exists(), "{reach:?}: {output}");
+        if let Some(asked) = asked {
+            assert_eq!(status, ToolStatus::Error, "{output}");
+            let scope = "exec /bin/sh\n\nType into it:\necho x > ../other/new.txt";
+            assert!(asked.scope.starts_with(scope), "{}", asked.scope);
+            let (_, output) = fixture.run("write_stdin", write, reach).await;
+            assert!(file.exists(), "{reach:?}: {output}");
+            std::fs::remove_file(file).unwrap();
+        }
+        // Looking at it, Ctrl-C and stopping it reach no further.
+        assert!(question(typed("")).is_none() && question(typed("\u{3}")).is_none());
+        let stop = json!({"session_id": id, "stop": true});
+        assert!(question(stop.clone()).is_none());
+        let (_, output) = fixture.run("write_stdin", stop, Reach::Sandbox).await;
+        assert!(output.contains("is over"), "{output}");
+    }
+}
+
+/// A rule runs what it covers with no question, as far out as the user let it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
+    let mut fixture = Fixture::new();
+    let script = fixture.path("project/out.sh");
+    std::fs::write(
+        &script,
+        "echo $1 >> ../other/new.txt; cat ../home/chatgpt.json",
+    )
+    .unwrap();
+    let command = |command: &str, permissions: &str| {
+        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        call("shell", arguments)
+    };
+    let plain = command("sh out.sh 1 2>&1 | tail -5", "use_default");
+    let shut = runner_core::rules::offer("sh out.sh 1", false).unwrap();
+    let free = runner_core::rules::offer("sh out.sh 1", true).unwrap();
+
+    fixture.tools.rules = shut;
+    for permissions in ["use_default", "require_escalated"] {
+        let covered = command("sh out.sh 1", permissions);
+        assert!(fixture.tools.question(&covered).is_none(), "{permissions}");
+    }
+    let freer = command("sh out.sh 1", "require_user");
+    assert!(fixture.tools.question(&freer).is_some());
+    let other = command("sh out.sh 2", "require_escalated");
+    assert!(fixture.tools.question(&other).is_some());
+    let cancel = CancellationToken::new();
+    let (_, output, _) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    assert!(!output.contains("SECRET"), "{output}");
+    let written = || std::fs::read_to_string(fixture.path("other/new.txt"));
+    assert_eq!(written().unwrap(), "1\n");
+    let (status, _) = fixture.shell("sh out.sh 2").await;
+    assert_eq!(status, ToolStatus::Error);
+    assert_eq!(written().unwrap(), "1\n");
+
+    fixture.tools.rules = free;
+    assert!(fixture.tools.question(&freer).is_none());
+    let (status, output, _) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert!(output.contains("SECRET"), "{output}");
 }
 
 #[test]

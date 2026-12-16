@@ -22,9 +22,9 @@ use tokio::time::{Instant, timeout};
 
 use crate::testing::{Launches, TestServer};
 use crate::{
-    Change, ChangeRun, Client, Code, Error, GitHubStatus, LiveItem, LiveText, LoginStatus, Message,
-    NewRun, PushGitHub, PushLogin, Result, Run, Runner, RunnerClient, Save, Saved, Status, Told,
-    Update, routes,
+    Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
+    LoginStatus, Message, NewRun, PushGitHub, PushLogin, Result, Run, Runner, RunnerClient, Save,
+    Saved, Status, Told, Update, routes,
 };
 
 /// A server under test.
@@ -75,6 +75,7 @@ macro_rules! contract_tests {
             stop_reaches_the_runner_quickly,
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
+            commands_left_running_show_and_stop,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
@@ -543,6 +544,59 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
     assert_eq!(now.status, Status::Interrupted);
     assert_eq!(now.problem.as_deref(), Some("It ran out of memory."));
     no_launch(subject).await;
+}
+
+pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let mut list = app.watch_runs().await.unwrap();
+    let one = runner(subject, &first);
+    let left = |commands: &[&str]| LeftRunning {
+        commands: commands.iter().map(|text| (*text).into()).collect(),
+    };
+    let shown = async || app.run(&run.id).await.unwrap().commands;
+    let done = || Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    one.left_running(&left(&["npm run dev", "npm test"]))
+        .await
+        .unwrap();
+    assert_eq!(shown().await, ["npm run dev", "npm test"]);
+
+    // They go on between turns, and the list says so as one ends.
+    save(&one, 1, done()).await.unwrap();
+    let waiting = wait(&one).await;
+    one.left_running(&left(&["npm run dev"])).await.unwrap();
+    while next(&mut list).await[0].commands != ["npm run dev"] {}
+    assert!(!waiting.is_finished());
+
+    // Stop has the runner go, and them with it. The next one starts with none.
+    app.cancel_run(&run.id).await.unwrap();
+    let told = timeout(Duration::from_secs(1), waiting).await;
+    assert!(!told.expect("told within a second").unwrap().unwrap());
+    assert!(shown().await.is_empty());
+    assert_eq!(status(subject, &run).await, Status::Done);
+    app.send_message(&run.id, "more").await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    assert!(shown().await.is_empty());
+    let late = one.left_running(&left(&["npm run dev"])).await;
+    assert_eq!(code(late), Code::Replaced);
+
+    // With nothing left running, Stop leaves the runner waiting.
+    let two = runner(subject, &second);
+    save(&two, 2, Change::TakeInputs).await.unwrap();
+    save(&two, 3, done()).await.unwrap();
+    let waiting = wait(&two).await;
+    app.cancel_run(&run.id).await.unwrap();
+    app.send_message(&run.id, "on").await.unwrap();
+    assert!(called(waiting).await);
+
+    // One that goes away takes them along.
+    two.left_running(&left(&["npm run dev"])).await.unwrap();
+    assert_eq!(shown().await, ["npm run dev"]);
+    subject.ended(&second, "It is gone.").await;
+    assert!(shown().await.is_empty());
 }
 
 pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {

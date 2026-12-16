@@ -629,6 +629,7 @@ mod tests {
             model: String::new(),
             status: api::Status::Running,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         };
         let public = "https://github.com/octocat/Hello-World";

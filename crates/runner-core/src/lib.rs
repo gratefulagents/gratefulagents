@@ -7,6 +7,7 @@
 
 pub mod agent;
 pub mod chatgpt;
+pub mod commands;
 pub mod connectors;
 pub mod event;
 pub mod github;
@@ -14,6 +15,7 @@ pub mod mcp;
 pub mod patch;
 pub mod picture;
 pub mod review;
+pub mod rules;
 pub mod sandbox;
 pub mod setup;
 pub mod skills;

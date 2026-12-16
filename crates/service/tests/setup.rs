@@ -46,6 +46,7 @@ fn main() -> ExitCode {
         a_hostile_file_cannot_set_itself_up,
         a_command_the_reviewer_allowed_cannot_change_the_setup,
         a_command_that_sandboxes_itself_is_the_users_to_allow,
+        a_command_is_always_allowed_only_as_the_user_was_shown_it,
         a_server_given_values_the_user_has_says_so,
         a_value_that_was_wrong_is_typed_again,
         standing_instructions_come_first_and_are_saved_as_shown,
@@ -1038,6 +1039,48 @@ async fn a_command_that_sandboxes_itself_is_the_users_to_allow() {
         .filter(|r| is_review(r))
         .count();
     assert_eq!(reviews, 1, "only the first was the reviewer's to answer");
+}
+
+async fn a_command_is_always_allowed_only_as_the_user_was_shown_it() {
+    let allow = |command: &str, no_sandbox: bool| json!({"change": "allow_command", "command": command, "no_sandbox": no_sandbox});
+    let forget = json!({"change": "forget_command", "command": "cargo test …"});
+    let replies = [
+        changes("c1", allow("cargo test $(cat args)", false)),
+        changes("c2", forget.clone()),
+        changes("c3", allow("cargo test -p api", true)),
+        calls("c4", "setup", json!({})),
+        changes("c5", forget),
+        says("Done."),
+    ];
+    let fixture = Fixture::new(replies, json!({})).await;
+    let rules = || fixture.service.rules(fixture.workspace.path()).unwrap();
+    let run = fixture.start("Stop asking me about cargo test").await;
+    let Event::Asked { scope, reason, .. } = asked(&fixture.service, &run, "c3").await else {
+        unreachable!()
+    };
+    assert_eq!(scope, "cargo test …");
+    for words in [
+        "every run in this project",
+        "agent can change",
+        "no sandbox at all",
+    ] {
+        assert!(reason.contains(words), "{reason}");
+    }
+    assert_eq!(rules(), []);
+    fixture.answer(&run, "c3", Answer::Once).await;
+    let reason = asked(&fixture.service, &run, "c5").await;
+    assert!(format!("{reason:?}").contains("Ask again before"));
+    assert_eq!(rules().len(), 1);
+    fixture.answer(&run, "c5", Answer::Once).await;
+    let updates = finished(&fixture.service, &run).await;
+    assert_eq!(rules(), []);
+    assert!(result(&updates, "c1").1.contains("give a plain command"));
+    assert!(result(&updates, "c2").1.contains("no such command"));
+    assert!(
+        result(&updates, "c4")
+            .1
+            .contains("project:\n- cargo test …\n")
+    );
 }
 
 /// The reviewer may let a command go beyond the sandbox, but not into

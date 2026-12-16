@@ -131,6 +131,14 @@ pub fn status_mark(run: &Listed, cx: &gpui_kit::App) -> Option<AnyElement> {
     Some(mark.into_any_element())
 }
 
+/// The sign of a run that works in a copy of its folder.
+fn copy_mark(cx: &gpui_kit::App) -> impl IntoElement {
+    div()
+        .id("in-a-copy")
+        .tooltip(|window, cx| Tooltip::new("In a separate copy").build(window, cx))
+        .child(theme::icon(Extra::GitBranch, cx))
+}
+
 type Draw = Rc<dyn Fn(&mut Window, &mut gpui_kit::App) -> AnyElement>;
 
 /// One folder's runs in the sidebar, under its name.
@@ -239,6 +247,7 @@ impl App {
     ) -> SidebarMenuItem {
         let id = run.id.clone();
         let in_cloud = run.id.place == Place::Cloud;
+        let in_copy = run.worktree.is_some();
         let asking = run.status == Status::Asking;
         let how = match status_words(run.status) {
             Some(words) => format!("{}, {words}", run.title),
@@ -262,6 +271,7 @@ impl App {
                     .flex_none()
                     .gap_1p5()
                     .when(in_cloud, |this| this.child(settings::cloud_mark(cx)))
+                    .when(in_copy, |this| this.child(copy_mark(cx)))
                     .child(status_mark(&marked, cx).unwrap_or_else(|| {
                         let ago = ago(marked.updated_at, now);
                         theme::note(cx).child(ago).into_any_element()
@@ -552,9 +562,11 @@ mod tests {
             title: id.into(),
             source: source.into(),
             folder: (place == Place::Here).then(|| PathBuf::from(source)),
+            worktree: None,
             model: String::new(),
             status: Status::Done,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         }
     }

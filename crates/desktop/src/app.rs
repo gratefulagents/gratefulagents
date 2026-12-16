@@ -23,9 +23,10 @@ use runner_core::chatgpt::{SignInMethod, SignInPrompt};
 use runner_core::event::said;
 use runner_core::picture::{MAX_IMAGES, Message};
 use runner_core::sandbox;
-use service::Status;
+use service::{Start, Status};
 
 use crate::cloud::{self, Reach};
+use crate::copies::Copies;
 use crate::finder::{Chosen, Finder, Goal};
 use crate::folders::Folders;
 use crate::github::Repos;
@@ -83,6 +84,13 @@ const ALLOWS: &str = if sandbox::ENFORCED {
     "Grateful can read your files and change the ones in this folder. A reviewer model decides before it runs any command."
 };
 
+/// What it may do in a separate copy of the folder.
+const IN_A_COPY: &str = if sandbox::ENFORCED {
+    "Grateful works in its own copy and leaves your folder as it is. A reviewer model decides when it wants to go further."
+} else {
+    "Grateful works in its own copy of this folder. A reviewer model decides before it runs any command."
+};
+
 /// What the agent does in the cloud, shown under the message box.
 const IN_CLOUD: &str = "Grateful works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.";
 
@@ -109,6 +117,8 @@ pub struct App {
     /// The folder for the next new run here.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) folders: Folders,
+    /// Whether that run works in a copy of the folder.
+    pub(crate) copies: Copies,
     /// The repositories the user's GitHub token lists.
     pub(crate) repos: Entity<Repos>,
     /// The app's own folder.
@@ -122,10 +132,10 @@ pub struct App {
     /// The server, as last seen.
     pub(crate) cloud: cloud::State,
     /// What became of a message whose reply was lost.
-    note: Option<SharedString>,
+    pub(crate) note: Option<SharedString>,
     /// Finding out whether it arrived, so it is not sent again meanwhile.
     looking: bool,
-    composer: Entity<TextareaState>,
+    pub(crate) composer: Entity<TextareaState>,
     /// The images that go with what is in it.
     pub(crate) attached: Vec<Attached>,
     pub(crate) sign_in: SignIn,
@@ -173,10 +183,11 @@ impl App {
         let listing = cx.spawn_in(window, async move |this, cx| {
             while let Some(list) = updates.recv().await {
                 let shown = this.update_in(cx, |this, window, cx| {
-                    if this.folder.is_none() {
-                        this.folder = list.iter().find_map(|run| run.folder.clone());
-                    }
                     this.listed(list, window, cx);
+                    if this.folder.is_none() {
+                        let last = this.list.iter().find_map(|run| run.folder.clone());
+                        this.set_folder(last, cx);
+                    }
                 });
                 if shown.is_err() {
                     return;
@@ -219,6 +230,12 @@ impl App {
         let subscriptions = vec![
             subscription,
             cx.observe(&repos, |_, _, cx| cx.notify()),
+            // The user may have been at work in the folder.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() && this.shown.is_none() {
+                    this.read_starts(cx);
+                }
+            }),
             cx.subscribe_in(
                 &repository,
                 window,
@@ -244,6 +261,7 @@ impl App {
             _answers: None,
             folder: None,
             folders: Folders::new(window, cx),
+            copies: Copies::new(window, cx),
             repos,
             home,
             place: Place::Here,
@@ -305,7 +323,7 @@ impl App {
             }
         }
         if let Some(run) = self.shown_run(cx) {
-            let place = SharedString::from(run.source.clone());
+            let place = SharedString::from(run.place());
             if let Some(shown) = &self.shown
                 && shown.read(cx).place != place
             {
@@ -370,14 +388,17 @@ impl App {
     fn turn_to(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = run.map(|run| {
             let listed = self.list.iter().find(|listed| listed.id == run);
-            let place = listed.map(|listed| listed.source.clone());
+            let place = listed.map(Listed::place);
             let place = place.unwrap_or_default().into();
             cx.new(|cx| Transcript::new(&self.runs, run, place, cx))
         });
         match &self.shown {
             // What it is doing is also said beside the message box.
             Some(shown) => cx.observe(shown, |_, _, cx| cx.notify()).detach(),
-            None => self.read_model(),
+            None => {
+                self.read_model();
+                self.read_starts(cx);
+            }
         }
         self._answers = self.shown.as_ref().map(|shown| {
             cx.subscribe(shown, |this, shown, event: &Answered, cx| {
@@ -503,12 +524,16 @@ impl App {
                 tokio::spawn(async move { Ok(Some(runs.create_in_cloud(&new).await?)) })
             }
             // The folder it is for is not there yet.
-            None if self.folders.is_cloning() => return,
+            None if self.folders.is_cloning() || self.copies.is_making() => return,
             None => {
                 let Some(folder) = self.folder.clone() else {
                     self.choose_folder(window, cx);
                     return;
                 };
+                if let Some(start) = self.copies.chosen().cloned() {
+                    self.start_in_copy(folder, start, message, window, cx);
+                    return;
+                }
                 let message = message.clone();
                 tokio::spawn(async move { Ok(Some(runs.create_here(&folder, message).await?)) })
             }
@@ -634,7 +659,7 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.folder = Some(folder);
+        self.set_folder(Some(folder), cx);
         self.place = Place::Here;
         self.show(None, window, cx);
     }
@@ -680,9 +705,10 @@ impl App {
         cx.notify();
     }
 
-    /// Stop the run that is shown, if it is at work.
+    /// Stop the run that is shown, if it is at work, and what it left running.
     fn stop(&mut self, cx: &mut Context<Self>) {
-        let run = self.shown_run(cx).filter(|run| at_work(run));
+        let run = self.shown_run(cx);
+        let run = run.filter(|run| at_work(run) || !run.commands.is_empty());
         if let Some(run) = run.map(|run| run.id.clone()) {
             let runs = self.runs.clone();
             self.start(async move { runs.cancel(&run).await }, cx);
@@ -700,7 +726,7 @@ impl App {
             let Ok(chosen) = chosen.await else { return };
             this.update(cx, |this, cx| {
                 if let Some(Some(folder)) = this.done(chosen, cx) {
-                    this.folder = folder.into_iter().next();
+                    this.set_folder(folder.into_iter().next(), cx);
                 }
             })
             .ok();
@@ -895,8 +921,10 @@ impl App {
     fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let in_cloud = self.place == Place::Cloud;
-        // The cloud has what was pushed, not what was left uncommitted.
-        let starts = match in_cloud {
+        // The cloud has what was pushed, not what was left uncommitted, and a
+        // copy that starts from a branch does not have that either.
+        let committed = in_cloud || matches!(self.copies.chosen(), Some(Start::Branch(_)));
+        let starts = match committed {
             true => &STARTS[..2],
             false => &STARTS[..],
         };
@@ -1014,14 +1042,24 @@ impl App {
                     )
                 }
             });
-        let folder = (place == Place::Here).then(|| self.render_folder(cx));
+        let here = match (place, self.render_making(cx)) {
+            (Place::Cloud, _) => Vec::new(),
+            (Place::Here, Some(making)) => vec![making],
+            (Place::Here, None) => {
+                let folder = [self.render_folder(cx)].into_iter();
+                let cloning = self.folders.is_cloning();
+                let copies = (!cloning).then(|| self.render_copies(cx)).flatten();
+                folder.chain(copies).collect()
+            }
+        };
         h_flex()
             .w_full()
             .min_w_0()
             .items_start()
+            .flex_wrap()
             .gap_1()
             .child(places)
-            .children(folder)
+            .children(here)
             .when(place == Place::Cloud, |this| {
                 this.child(div().flex_1().min_w_0().child(self.repository.clone()))
             })
@@ -1039,7 +1077,11 @@ impl App {
         };
         let empty = self.composer.read(cx).value().trim().is_empty() && self.attached.is_empty();
         let reading = self.pictures().is_none();
-        let cloning = home && !in_cloud && self.folders.is_cloning();
+        let waiting = home && !in_cloud && (self.folders.is_cloning() || self.copies.is_making());
+        let in_copy = match run {
+            Some(run) => run.worktree.is_some(),
+            None => home && self.copies.chosen().is_some(),
+        };
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
@@ -1117,7 +1159,7 @@ impl App {
                                     .icon(IconName::ArrowUp)
                                     .accessibility_label("Send")
                                     .tooltip("Send (Return)")
-                                    .disabled(empty || reading || self.looking || cloning)
+                                    .disabled(empty || reading || self.looking || waiting)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send(window, cx);
                                     })),
@@ -1129,7 +1171,11 @@ impl App {
                 theme::note(cx)
                     .when(home, |this| this.pl_2())
                     .line_height(px(17.))
-                    .child(if in_cloud { IN_CLOUD } else { ALLOWS }),
+                    .child(match in_copy {
+                        _ if in_cloud => IN_CLOUD,
+                        true => IN_A_COPY,
+                        false => ALLOWS,
+                    }),
             )
     }
 
@@ -1186,6 +1232,26 @@ impl App {
             let blind =
                 format!("{model} cannot see images. It will only know that they are there.");
             notes.push(theme::notice(Icon::new(Extra::ImageOff), muted, blind, cx));
+        }
+        let home = self.shown.is_none() && self.place == Place::Here;
+        if let Some(shared) = self.shared_folder().filter(|_| home) {
+            let sign = Icon::new(IconName::Info);
+            notes.push(theme::notice(sign, muted, shared, cx));
+        }
+        if let Some(run) = run.filter(|run| !run.commands.is_empty()) {
+            let left = format!("Still running: {}", run.commands.join(" · "));
+            let icon = Icon::new(Extra::SquareTerminal);
+            // While the run is at work, its own Stop is there already.
+            let stop = (!at_work(run)).then(|| {
+                Button::new("stop-commands")
+                    .outline()
+                    .xsmall()
+                    .label("Stop")
+                    .accessibility_label("Stop what is still running")
+                    .tooltip_with_action("Stop what is still running", &Stop, None)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            });
+            notes.push(theme::notice(icon, muted, left, cx).children(stop));
         }
         if let Some(run) = run.filter(|run| run.status == Status::Interrupted) {
             let why = match &run.problem {
@@ -1267,6 +1333,7 @@ impl App {
                                 .child(place),
                         ),
                 )
+                .children(self.render_copy(run, cx))
         });
         TitleBar::new()
             .h(theme::BAR)
@@ -1389,7 +1456,7 @@ impl Render for App {
     }
 }
 
-fn at_work(run: &Listed) -> bool {
+pub(crate) fn at_work(run: &Listed) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
 }
 

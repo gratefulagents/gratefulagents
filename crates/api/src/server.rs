@@ -18,9 +18,9 @@ use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
 use crate::{
-    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LentGitHub,
-    LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin, Result, Run,
-    Runner, STOP_POLL, Save, Saved, Stop, Update, checked, routes,
+    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, GitHubStatus, HEARTBEAT, LeftRunning,
+    LentGitHub, LiveText, Loaded, LoginStatus, Message, NewRun, NextWork, PushGitHub, PushLogin,
+    Result, Run, Runner, STOP_POLL, Save, Saved, Stop, Update, checked, routes,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -86,7 +86,8 @@ pub trait Server: Send + Sync + 'static {
     fn answer(&self, run: &str, answer: AnswerTo) -> impl Future<Output = Result<()>> + Send;
     /// Ask a running run's runner to stop. A run that is asking is set going
     /// as by a message, with its runner asked to stop from the start, to
-    /// record how it ended.
+    /// record how it ended. Any other that left commands running has its runner
+    /// go, and them with it.
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// Follow a run from just after the event numbered `after`, as
     /// `service::Service::watch_run` does.
@@ -108,6 +109,13 @@ pub trait Server: Send + Sync + 'static {
     /// Show `live` to watchers if it follows the run's last event. It may be
     /// dropped.
     fn live(&self, runner: &Runner, live: LiveText) -> impl Future<Output = Result<()>> + Send;
+    /// Keep what `runner` left running for [`Run::commands`], whether or not
+    /// the run is running.
+    fn left_running(
+        &self,
+        runner: &Runner,
+        left: LeftRunning,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Return once the user has asked `runner` to stop, which may be never.
     fn stopped(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
     /// Return once the run is running, which may be never, and until then
@@ -205,6 +213,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::SAVE, post(save::<S>))
         .route(routes::RUNNER_IMAGE, get(runner_image::<S>))
         .route(routes::LIVE, post(live::<S>))
+        .route(routes::COMMANDS, post(left_running::<S>))
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
         .route(routes::RUNNER_TOKEN, get(runner_token::<S>))
@@ -372,6 +381,16 @@ async fn live<S: Server>(
     Json(live): Json<LiveText>,
 ) -> Result<Response> {
     server.live(&runner, live).await.map_err(deleted)?;
+    Ok(ok(&Empty {}))
+}
+
+async fn left_running<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(left): Json<LeftRunning>,
+) -> Result<Response> {
+    let left = server.left_running(&runner, left).await;
+    left.map_err(deleted)?;
     Ok(ok(&Empty {}))
 }
 

@@ -122,6 +122,32 @@ fn choices(
     groups
 }
 
+/// Work to wait for, under the message box, and a way to give it up.
+pub fn under_way(
+    id: &'static str,
+    words: String,
+    stop: impl Fn(&ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+    cx: &gpui_kit::App,
+) -> AnyElement {
+    h_flex()
+        .id(id)
+        .h(px(24.))
+        .px_2()
+        .gap_2()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(Spinner::new().xsmall())
+        .child(words)
+        .child(
+            Button::new("give-up")
+                .ghost()
+                .xsmall()
+                .label("Cancel")
+                .on_click(stop),
+        )
+        .into_any_element()
+}
+
 impl App {
     /// The folders runs here have worked in, the last used first.
     fn used_folders(&self) -> Vec<PathBuf> {
@@ -138,30 +164,16 @@ impl App {
     /// The folder for the next run here, and the list to choose another from.
     pub(crate) fn render_folder(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(cloning) = &self.folders.cloning {
-            return h_flex()
-                .id("cloning")
-                .h(px(24.))
-                .px_2()
-                .gap_2()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(Spinner::new().xsmall())
-                .child(match cloning.arrived {
-                    0 => format!("Cloning {}…", cloning.name),
-                    100 => format!("Cloning {}, almost done…", cloning.name),
-                    part => format!("Cloning {}, {part}%…", cloning.name),
-                })
-                .child(
-                    Button::new("stop-cloning")
-                        .ghost()
-                        .xsmall()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.folders.cloning = None;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element();
+            let words = match cloning.arrived {
+                0 => format!("Cloning {}…", cloning.name),
+                100 => format!("Cloning {}, almost done…", cloning.name),
+                part => format!("Cloning {}, {part}%…", cloning.name),
+            };
+            let stop = cx.listener(|this, _, _, cx| {
+                this.folders.cloning = None;
+                cx.notify();
+            });
+            return under_way("cloning", words, stop, cx);
         }
         let label: SharedString = match &self.folder {
             Some(folder) => folder_name(folder).into(),
@@ -254,11 +266,11 @@ impl App {
         self.folders.open = false;
         self.focus_again(window, cx);
         match goal {
-            Goal::Folder(folder) => self.folder = Some(folder),
+            Goal::Folder(folder) => self.set_folder(Some(folder), cx),
             Goal::Other => self.choose_folder(window, cx),
             Goal::Token => self.ask_for_token(window, cx),
             Goal::Repo(repo) => match self.folders.clones.get(&git::key(&repo)) {
-                Some(folder) => self.folder = Some(folder.clone()),
+                Some(folder) => self.set_folder(Some(folder.clone()), cx),
                 None => self.ask_where(repo, window, cx),
             },
         }
@@ -317,7 +329,7 @@ impl App {
             this.update(cx, |this, cx| {
                 this.folders.cloning = None;
                 if let Some(folder) = this.done(made, cx) {
-                    this.folder = Some(folder);
+                    this.set_folder(Some(folder), cx);
                 }
                 cx.notify();
             })

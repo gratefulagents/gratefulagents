@@ -29,8 +29,9 @@ use std::time::Duration;
 
 use anyhow::Context;
 use api::{
-    AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher, LiveText,
-    Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run, Runner, Save, Saved, Update,
+    AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
+    LeftRunning, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, Result, Run, Runner,
+    Save, Saved, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -361,6 +362,10 @@ impl api::Server for PgServer {
 
     async fn live(&self, runner: &Runner, live: LiveText) -> Result<()> {
         runs::live(self, runner, live).await
+    }
+
+    async fn left_running(&self, runner: &Runner, left: LeftRunning) -> Result<()> {
+        runs::left_running(self, runner, left).await
     }
 
     async fn stopped(&self, runner: &Runner) -> Result<()> {

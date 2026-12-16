@@ -42,6 +42,10 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
     },
+    /// The model looked at the web while writing the reply that follows.
+    /// OpenAI does that for it, and what it has to be sent again of it is in
+    /// that reply's `native`, so this is only to show.
+    Browsed { step: Browse },
     /// A call needs the user's permission, and does not run until they give it.
     Asked {
         call_id: String,
@@ -124,6 +128,23 @@ pub struct Call {
     pub arguments: Value,
 }
 
+/// One thing the model did on the web.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "did", rename_all = "snake_case")]
+pub enum Browse {
+    Search {
+        queries: Vec<String>,
+    },
+    Open {
+        url: String,
+    },
+    /// Look for `text` in a page.
+    Find {
+        url: String,
+        text: String,
+    },
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -137,6 +158,8 @@ pub enum ToolStatus {
     Error,
     /// Stopped partway, by the user or a crash. It may have had effects.
     Interrupted,
+    /// A command that went on by itself after this result.
+    Running,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +210,7 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             Event::Assistant { calls, .. } => open.extend(calls.iter().cloned()),
             Event::ToolResult { call_id, .. } => open.retain(|call| call.id != *call_id),
             Event::User { .. }
+            | Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. } => {}
@@ -365,11 +389,14 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                         None => ToolResultContent::text(RESULT_IMAGE),
                     }));
                     let mut result = call.result(content);
-                    result.is_error = *status != ToolStatus::Ok;
+                    result.is_error = !matches!(status, ToolStatus::Ok | ToolStatus::Running);
                     results.push(result);
                 }
             }
-            Event::Asked { .. } | Event::Answered { .. } | Event::Finished { .. } => {}
+            Event::Browsed { .. }
+            | Event::Asked { .. }
+            | Event::Answered { .. }
+            | Event::Finished { .. } => {}
         }
     }
     if !results.is_empty() {
