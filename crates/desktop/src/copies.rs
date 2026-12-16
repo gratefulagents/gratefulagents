@@ -535,6 +535,7 @@ mod tests {
             model: String::new(),
             status: Status::Done,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         };
         // The one last written to is first, whenever it was started.

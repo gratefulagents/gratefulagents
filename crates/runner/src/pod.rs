@@ -12,8 +12,8 @@
 //! more to do, any other when its container should start again.
 //!
 //! Between turns it waits for what the user does next, so the next turn
-//! starts at once, in the same pod. The server says when it has waited long
-//! enough.
+//! starts at once, in the same pod, where commands the agent left running
+//! still do. The server says when it has waited long enough.
 //!
 //! The work folder is the run's own disk. A container that starts again, and
 //! a later pod of the same run, find the agent's files as they were left.
@@ -30,16 +30,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use api::{Code, Loaded, RunnerClient, Told};
+use api::{Code, LeftRunning, Loaded, RunnerClient, Told};
 use nix::unistd::{ForkResult, fork};
 use rig_core::http_client::DynHttpClient;
 use runner_core::Store;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt};
+use runner_core::commands::Commands;
 use runner_core::event::{Event, Live, Outcome};
 use runner_core::tools::Tools;
 use tokio::signal::unix::{SignalKind, signal};
@@ -218,21 +219,45 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
         },
         () = &mut end => return ENDED,
     };
-    loop {
-        let next = tokio::select! {
-            next = client.next() => next,
-            () = &mut end => return ENDED,
-        };
-        match next {
-            Ok(true) => {}
-            Ok(false) => return DONE,
-            Err(error) => {
-                eprintln!("runner pod: could not ask what is next: {error}");
-                return AGAIN;
+    let commands = Arc::new(Commands::default());
+    let showing = tokio::spawn(show_running(client.clone(), commands.watch()));
+    let _showing = AbortOnDropHandle::new(showing);
+    let code = async {
+        loop {
+            let next = tokio::select! {
+                next = client.next() => next,
+                () = &mut end => return ENDED,
+            };
+            match next {
+                Ok(true) => {}
+                Ok(false) => return DONE,
+                Err(error) => {
+                    eprintln!("runner pod: could not ask what is next: {error}");
+                    return AGAIN;
+                }
+            }
+            if let Err(code) = turn(&settings, &client, &commands, end.as_mut()).await {
+                return code;
             }
         }
-        if let Err(code) = turn(&settings, &client, end.as_mut()).await {
-            return code;
+    }
+    .await;
+    commands.stop().await;
+    code
+}
+
+/// Show the user which commands are running, now and whenever that changes:
+/// a container that starts again has none of those from before.
+async fn show_running(client: RunnerClient, mut running: watch::Receiver<Vec<String>>) {
+    loop {
+        let commands = running.borrow_and_update().clone();
+        match client.left_running(&LeftRunning { commands }).await {
+            Err(error) if error.code == Code::Replaced => return,
+            Err(error) => eprintln!("runner pod: could not tell what is running: {error}"),
+            Ok(()) => {}
+        }
+        if running.changed().await.is_err() {
+            return;
         }
     }
 }
@@ -266,15 +291,16 @@ async fn hold(work: &Path) -> Result<Option<File>, String> {
 async fn turn(
     settings: &Settings,
     client: &RunnerClient,
+    commands: &Arc<Commands>,
     end: impl Future<Output = ()>,
 ) -> Result<(), u8> {
     let cancel = CancellationToken::new();
     let (tell, mut told) = watch::channel(None);
     let listening = tokio::spawn(listen(client.clone(), cancel.clone(), tell));
     let _listening = AbortOnDropHandle::new(listening);
-    let job = run(settings, client, &cancel);
+    let job = run(settings, client, commands, &cancel);
     tokio::pin!(job);
-    // Dropping the job stops whatever it still runs, children and all.
+    // Dropping the job stops the command it waits for, children and all.
     tokio::select! {
         done = &mut job => done,
         // Or this turn is over, and was saved as such a moment ago.
@@ -338,6 +364,7 @@ async fn listen(
 async fn run(
     settings: &Settings,
     client: &RunnerClient,
+    commands: &Arc<Commands>,
     cancel: &CancellationToken,
 ) -> Result<(), u8> {
     let loaded = match client.load().await {
@@ -380,6 +407,7 @@ async fn run(
         tools: Tools {
             workspace: workspace.map_or_else(|| repo::path(&settings.work), |w| w.path),
             outputs: settings.work.join("outputs"),
+            commands: commands.clone(),
             // The pod is the limit.
             sandbox: None,
             // Nobody has looked at what the repository would start.

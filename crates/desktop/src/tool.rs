@@ -10,6 +10,7 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::commands::session_of;
 use runner_core::event::{Answer, Answerer, Call, ToolStatus};
 use runner_core::tools::visible;
 
@@ -40,6 +41,8 @@ pub struct Tool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Run,
+    /// It came back to a command left running.
+    Return,
     Read,
     Edit,
     Find,
@@ -60,8 +63,9 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Run,
+        Self::Return,
         Self::Read,
         Self::Edit,
         Self::Find,
@@ -72,7 +76,7 @@ impl Kind {
 
     fn icon(self) -> Icon {
         match self {
-            Self::Run => Icon::new(Extra::SquareTerminal),
+            Self::Run | Self::Return => Icon::new(Extra::SquareTerminal),
             Self::Read => Icon::new(IconName::FileText),
             Self::Edit => Icon::new(Extra::Pencil),
             Self::Find => Icon::new(IconName::Search),
@@ -84,6 +88,7 @@ impl Kind {
     fn verbs(self) -> Verbs {
         match self {
             Self::Run => ("Running", "Ran", "run"),
+            Self::Return => ("Waiting for", "Waited for", "wait for"),
             Self::Read => ("Reading", "Read", "read"),
             Self::Edit => ("Editing", "Edited", "edit"),
             Self::Find => ("Looking for tools", "Looked for tools", "look for tools"),
@@ -109,6 +114,7 @@ impl Kind {
         };
         match self {
             Self::Run => some("ran", "command"),
+            Self::Return => "came back to a running command".into(),
             Self::Read => some("read", "file"),
             Self::Edit => some("made", "edit"),
             Self::Find => "looked for tools".into(),
@@ -155,6 +161,26 @@ impl Tool {
         }
     }
 
+    /// Which command left running it is about.
+    pub fn session(&self) -> Option<u32> {
+        let id = (self.line.kind == Kind::Return).then(|| &self.call.arguments["session_id"]);
+        id?.as_u64()?.try_into().ok()
+    }
+
+    /// Say which command that is.
+    pub fn name_session(&mut self, command: SharedString) {
+        self.line.subject = command;
+    }
+
+    /// Its command, if that went on as `session`.
+    pub fn left_running(&self, session: u32) -> Option<SharedString> {
+        let (status, output) = self.result.as_ref()?;
+        let left = self.line.kind == Kind::Run
+            && *status == ToolStatus::Running
+            && session_of(output) == Some(session);
+        left.then(|| self.line.subject.clone())
+    }
+
     /// Whether it is over and needs nobody to look at it.
     pub fn is_quiet(&self) -> bool {
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
@@ -199,7 +225,7 @@ impl Tool {
         let status = self.result.as_ref().map(|(status, _)| *status);
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
         // A command or another server's tool did run, even if it failed.
-        let ran = matches!(kind, Kind::Run | Kind::Use);
+        let ran = matches!(kind, Kind::Run | Kind::Return | Kind::Use);
         let did = SharedString::from(*did);
         let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
         let danger = || mark(Icon::new(IconName::CircleX), theme.danger);
@@ -216,7 +242,10 @@ impl Tool {
                 let icon = mark(Icon::new(Extra::Ban), theme.warning);
                 (icon, format!("Did not {base}").into(), None)
             }
-            Some(ToolStatus::Ok) => (mark(kind.icon(), muted), did, None),
+            Some(ToolStatus::Running) if *kind == Kind::Run => {
+                (mark(kind.icon(), muted), "Started".into(), None)
+            }
+            Some(ToolStatus::Ok | ToolStatus::Running) => (mark(kind.icon(), muted), did, None),
             Some(ToolStatus::Error) if ran => (danger(), did, Some("failed")),
             Some(ToolStatus::Error) => (danger(), format!("Could not {base}").into(), None),
             Some(ToolStatus::Interrupted) => {
@@ -603,6 +632,24 @@ fn describe(call: &Call) -> Line {
             let whole = more || command.chars().count() > SHORT;
             line(Kind::Run, first, whole.then_some(command))
         }
+        "write_stdin" => {
+            let subject = format!("command {}", call.arguments["session_id"]);
+            let chars = argument(call, "chars");
+            let back = line(Kind::Return, visible(&subject), None);
+            let (verbs, detail) = match &*chars {
+                _ if call.arguments["stop"] == true => (("Stopping", "Stopped", "stop"), None),
+                "" => return back,
+                _ => {
+                    let verbs = ("Typing into", "Typed into", "type into");
+                    (verbs, Some(chars.into()))
+                }
+            };
+            Line {
+                verbs,
+                detail,
+                ..back
+            }
+        }
         "read_file" => {
             let path = argument(call, "path");
             let long = (path.chars().count() > SHORT).then(|| path.clone());
@@ -691,6 +738,32 @@ mod tests {
         let tool = Tool::new(call("mcp__notes__\u{200b}add", json!({"a": "\u{200b}"})));
         assert_eq!(tool.doing(), "Using notes · \\u{200b}add");
         assert!(tool.detail().unwrap().contains("\\u{200b}"));
+    }
+
+    #[test]
+    fn a_command_left_running_keeps_its_name() {
+        let mut started = Tool::new(call("shell", json!({"command": "npm run dev"})));
+        started.result = Some((
+            ToolStatus::Running,
+            "ready\n[still running, session_id 3]".into(),
+        ));
+        assert_eq!(started.left_running(3).unwrap(), "npm run dev");
+        assert!(started.left_running(4).is_none());
+        for (arguments, doing) in [
+            (json!({"session_id": 3}), "Waiting for npm run dev"),
+            (
+                json!({"session_id": 3, "chars": "y\n"}),
+                "Typing into npm run dev",
+            ),
+            (
+                json!({"session_id": 3, "stop": true}),
+                "Stopping npm run dev",
+            ),
+        ] {
+            let mut tool = Tool::new(call("write_stdin", arguments));
+            tool.name_session(started.left_running(tool.session().unwrap()).unwrap());
+            assert_eq!(tool.doing(), doing);
+        }
     }
 
     #[test]

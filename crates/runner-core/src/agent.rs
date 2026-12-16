@@ -5,7 +5,7 @@
 //! before a crash.
 
 use anyhow::Result;
-use rig_core::completion::CompletionRequest;
+use rig_core::completion::{CompletionRequest, Message};
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
@@ -122,6 +122,11 @@ impl<S: Store, T: Tokens> Agent<S, T> {
                     }
                 },
                 Step::Finish(outcome) => {
+                    // Stop means all of it. Otherwise commands go on, as what
+                    // the user asked for may be a server to look at.
+                    if outcome == Outcome::Stopped {
+                        self.tools.commands.stop().await;
+                    }
                     let more = self.store.finish(outcome).await?;
                     if more.is_empty() {
                         return Ok(());
@@ -259,6 +264,8 @@ impl<S: Store, T: Tokens> Agent<S, T> {
     /// The model's next turn, as events to save.
     async fn ask(&self, events: &[Event], cancel: &CancellationToken) -> Result<Vec<Event>> {
         let mut history = event::messages(events);
+        // Last, so that everything before it stays as the provider cached it.
+        history.extend(self.tools.commands.note(events).map(Message::user));
         let last = history.pop().expect("a step that asks follows a message");
         // Servers still starting have until their time limit.
         tokio::select! {
@@ -313,6 +320,9 @@ impl<S: Store, T: Tokens> Agent<S, T> {
              - Read the relevant code before changing it, and follow the conventions you find.\n\
              - Edit files with apply_patch rather than shell redirection.\n\
              - Check your work by running the project's own tests or build when there are any.\n\
+             - A command you leave running goes on after you finish, and nothing wakes you when it \
+               ends. Wait with write_stdin for any result you need, stop what is no longer needed, \
+               and tell the user what you leave running.\n\
              - Do what was asked and no more. Ask before anything destructive or hard to undo.\n\
              - A limit the user sets, such as not to commit, comes before everything here. Keep to \
              it and do the rest of the task.\n\

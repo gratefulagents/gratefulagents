@@ -23,6 +23,7 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt, Login, ModelChoice};
+use runner_core::commands::Commands;
 use runner_core::event::{Answer, Event, Live, Outcome};
 use runner_core::mcp::Servers;
 use runner_core::sandbox::Sandbox;
@@ -75,6 +76,8 @@ struct Inner {
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// The MCP servers of each run that is working or asking.
     servers: Mutex<HashMap<String, Arc<Servers>>>,
+    /// The commands each run left running, which outlast its turns.
+    commands: Mutex<HashMap<String, Arc<Commands>>>,
     /// Those started to see how they are.
     checks: Mutex<Vec<Weak<Servers>>>,
     /// The models ChatGPT last listed, and when.
@@ -140,6 +143,7 @@ impl Service {
             http,
             running: Mutex::default(),
             servers: Mutex::default(),
+            commands: Mutex::default(),
             checks: Mutex::default(),
             models: tokio::sync::Mutex::default(),
             signals: broadcast::channel(4096).0,
@@ -238,7 +242,8 @@ impl Service {
         Ok(())
     }
 
-    /// Stop a run. Does nothing if it is not working or asking.
+    /// Stop a run, with any commands it left running. Does nothing if it is
+    /// not working or asking and left none.
     pub async fn cancel_run(&self, run: &str) -> Result<()> {
         if let Some(running) = lock(&self.0.running).get(run) {
             running.cancel.cancel();
@@ -249,6 +254,10 @@ impl Service {
             let stop = CancellationToken::new();
             stop.cancel();
             self.launch(&run, stop);
+        }
+        let commands = lock(&self.0.commands).get(run).cloned();
+        if let Some(commands) = commands {
+            commands.stop().await;
         }
         Ok(())
     }
@@ -288,6 +297,11 @@ impl Service {
                 // It can save nothing more once the run is gone.
                 break;
             }
+        }
+        // Before looking at its work, which they could still change.
+        let commands = lock(&self.0.commands).remove(run);
+        if let Some(commands) = commands {
+            commands.stop().await;
         }
         let worktree = self.0.db.run(run).await?.and_then(|run| run.worktree);
         if let Some(worktree) = &worktree {
@@ -334,7 +348,12 @@ impl Service {
         let mut signals = self.0.signals.subscribe();
         let inner = self.0.clone();
         tokio::spawn(async move {
-            while let Ok(runs) = inner.db.runs().await {
+            while let Ok(mut runs) = inner.db.runs().await {
+                for run in &mut runs {
+                    if let Some(commands) = lock(&inner.commands).get(&run.id) {
+                        run.commands = commands.watch().borrow().clone();
+                    }
+                }
                 if sender.send(runs).await.is_err() {
                     return;
                 }
@@ -382,6 +401,11 @@ impl Service {
         for running in lock(&self.0.running).values() {
             running.cancel.cancel();
         }
+        let commands = std::mem::take(&mut *lock(&self.0.commands));
+        let commands: Vec<_> = commands
+            .into_values()
+            .map(|commands| tokio::spawn(async move { commands.stop().await }))
+            .collect();
         self.0.tasks.close();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.0.tasks.wait()).await;
         // Those of runs still asking, too, and any started to check them.
@@ -391,6 +415,29 @@ impl Service {
             .into_values()
             .chain(checks.iter().filter_map(Weak::upgrade));
         all.for_each(|servers| servers.stop());
+        for stopped in commands {
+            let _ = stopped.await;
+        }
+    }
+
+    /// The commands `run` left running.
+    fn run_commands(&self, run: &str) -> Arc<Commands> {
+        let mut all = lock(&self.0.commands);
+        if let Some(commands) = all.get(run) {
+            return commands.clone();
+        }
+        let commands = Arc::new(Commands::default());
+        all.insert(run.to_owned(), commands.clone());
+        // They also end while no agent works. This ends as they are dropped.
+        let mut running = commands.watch();
+        let (inner, run) = (Arc::downgrade(&self.0), run.to_owned());
+        tokio::spawn(async move {
+            while running.changed().await.is_ok() {
+                let Some(inner) = inner.upgrade() else { return };
+                inner.changed(&run);
+            }
+        });
+        commands
     }
 
     /// Run the agent for `run`, which the database already has as running.
@@ -424,6 +471,7 @@ impl Service {
             true => Arc::default(),
             false => self.run_servers(&run.id, &workspace, &folder),
         };
+        let commands = self.run_commands(&run.id);
         let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
             service: self.clone(),
             workspace: workspace.clone(),
@@ -437,6 +485,7 @@ impl Service {
                 let tools = Tools {
                     workspace,
                     outputs,
+                    commands,
                     sandbox,
                     mcp,
                     setup: Some(setup),

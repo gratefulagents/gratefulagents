@@ -37,7 +37,12 @@ fn says(text: &str) -> MockHttpResponse {
 }
 
 fn shell(command: &str) -> MockHttpResponse {
-    let arguments = json!({"command": command}).to_string();
+    shell_for(command, 10_000)
+}
+
+/// Goes on with what `command` is still doing after `wait` milliseconds.
+fn shell_for(command: &str, wait: u64) -> MockHttpResponse {
+    let arguments = json!({"command": command, "yield_time_ms": wait}).to_string();
     reply(
         json!({"type": "function_call", "id": "fc_c", "call_id": "c", "name": "shell",
                "arguments": arguments, "status": "completed"}),
@@ -545,6 +550,24 @@ async fn commits_the_agent_made_are_not_lost_either() {
     fixture.service.put_on_branch(&run.id, &name).await.unwrap();
     git(&web, &format!("merge -q --ff-only {name}"));
     assert_eq!(read(web.join("README.md")), "four\n");
+}
+
+#[tokio::test]
+async fn what_a_command_left_running_writes_as_it_ends_is_not_lost() {
+    let saves = "trap 'echo work > saved.txt; exit' TERM; echo up; while :; do sleep 0.1; done";
+    let fixture = Fixture::new([shell_for(saves, 1_000)]).await;
+    let (run, copy) = fixture.start().await;
+    assert_eq!(fixture.last_output(&run).await.0, ToolStatus::Running);
+    assert!(fixture.service.unsaved(&run.id).await.unwrap().is_empty());
+
+    let refused = fixture.service.delete_run(&run.id, false).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("there is work in its copy"), "{refused}");
+    assert_eq!(read(copy.join("saved.txt")), "work\n");
+    let unsaved = fixture.service.unsaved(&run.id).await.unwrap();
+    assert_eq!(unsaved.files, ["saved.txt"]);
+    fixture.service.delete_run(&run.id, true).await.unwrap();
+    gone(&copy).await;
 }
 
 #[tokio::test]

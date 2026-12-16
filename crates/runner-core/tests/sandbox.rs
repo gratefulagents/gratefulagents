@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use runner_core::event::{Call, ToolStatus};
 use runner_core::sandbox::{ENFORCED, Sandbox};
 use runner_core::tools::{Reach, Tools};
+#[cfg(target_os = "macos")]
+use runner_core::{commands::session_of, tools::Decider};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -35,6 +37,7 @@ impl Fixture {
         let tools = Tools {
             workspace,
             outputs,
+            commands: Default::default(),
             sandbox,
             mcp: Default::default(),
             setup: None,
@@ -334,6 +337,54 @@ async fn a_command_the_reviewer_allowed_still_cannot_reach_our_data() {
         .run("shell", escalated("cat ../home/chatgpt.json"), Reach::Full)
         .await;
     assert_eq!(status, ToolStatus::Ok, "the user's own yes: {output}");
+}
+
+/// What is typed into a command reaches as far as the command, so it asks as
+/// the command did, every time.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn typing_into_a_command_outside_the_sandbox_asks_again() {
+    let fixture = Fixture::new();
+    for (reach, decider) in [
+        (Reach::Sandbox, None),
+        (Reach::Reviewed, Some(Decider::Reviewer)),
+        (Reach::Full, Some(Decider::User)),
+    ] {
+        let arguments = json!({
+            "command": "exec /bin/sh",
+            "tty": true,
+            "yield_time_ms": 1500,
+            "sandbox_permissions": "require_escalated",
+        });
+        let (status, output) = fixture.run("shell", arguments, reach).await;
+        assert_eq!(status, ToolStatus::Running, "{output}");
+        let id = session_of(&output).unwrap();
+        let typed = |chars: &str| json!({"session_id": id, "chars": chars, "yield_time_ms": 1500});
+        let question = |arguments| fixture.tools.question(&call("write_stdin", arguments));
+
+        let write = typed("echo x > ../other/new.txt && echo done\n");
+        let asked = question(write.clone());
+        assert_eq!(asked.as_ref().map(|question| question.decider), decider);
+        let file = fixture.path("other/new.txt");
+        let (status, output) = fixture
+            .run("write_stdin", write.clone(), Reach::Sandbox)
+            .await;
+        assert!(!file.exists(), "{reach:?}: {output}");
+        if let Some(asked) = asked {
+            assert_eq!(status, ToolStatus::Error, "{output}");
+            let scope = "exec /bin/sh\n\nType into it:\necho x > ../other/new.txt";
+            assert!(asked.scope.starts_with(scope), "{}", asked.scope);
+            let (_, output) = fixture.run("write_stdin", write, reach).await;
+            assert!(file.exists(), "{reach:?}: {output}");
+            std::fs::remove_file(file).unwrap();
+        }
+        // Looking at it, Ctrl-C and stopping it reach no further.
+        assert!(question(typed("")).is_none() && question(typed("\u{3}")).is_none());
+        let stop = json!({"session_id": id, "stop": true});
+        assert!(question(stop.clone()).is_none());
+        let (_, output) = fixture.run("write_stdin", stop, Reach::Sandbox).await;
+        assert!(output.contains("is over"), "{output}");
+    }
 }
 
 #[test]

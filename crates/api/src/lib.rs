@@ -16,6 +16,9 @@
 //!   needs its room. With no runner waiting, the run gets a new one, and the
 //!   one before is stopped. A waiting runner that turns out to be gone is
 //!   replaced the same way, without a word to the user.
+//! - **Commands** the agent left running go on beside a waiting runner, and end
+//!   with it. The runner says which there are ([`LeftRunning`]), also between
+//!   turns. Stop while the run is idle lets the runner go, and them with it.
 //! - **A runner that goes away** without ending its run leaves it interrupted,
 //!   with [`Run::problem`] saying why. The launcher tells the server through
 //!   [`Ended`]. The user's next message starts a new runner.
@@ -94,6 +97,9 @@ pub struct Run {
     /// Why its runner went away, for the user, if it is interrupted.
     #[serde(default)]
     pub problem: Option<String>,
+    /// The commands its agent left running, each in a line.
+    #[serde(default)]
+    pub commands: Vec<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -496,6 +502,13 @@ pub struct LiveText {
 /// One piece of [`Live`] progress, as it crosses the network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveItem(#[serde(with = "LiveForm")] pub Live);
+
+/// The commands a runner's agent left running, each in a line, replacing any
+/// it told of before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftRunning {
+    pub commands: Vec<String>,
+}
 
 /// The reply to a runner asking whether to stop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

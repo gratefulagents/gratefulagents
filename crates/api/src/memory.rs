@@ -13,8 +13,8 @@ use tokio::time::Instant;
 
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
-    GitHubStatus, Launcher, LiveItem, LiveText, Loaded, LoginStatus, NewRun, PushLogin, Result,
-    Run, Runner, Save, Saved, Server, Status, Update, title,
+    GitHubStatus, Launcher, LeftRunning, LiveItem, LiveText, Loaded, LoginStatus, NewRun,
+    PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, title,
 };
 
 pub(crate) struct Memory {
@@ -79,7 +79,7 @@ enum Launch {
     Start {
         before: Option<Runner>,
         runner: Runner,
-        run: Run,
+        run: Box<Run>,
     },
     /// Stop the last runner of a deleted run, and delete its disk.
     Delete(Runner),
@@ -163,7 +163,7 @@ impl State {
     }
 
     fn runs(&self) -> Vec<Run> {
-        let mut runs: Vec<Run> = self.runs.values().map(|entry| entry.run.clone()).collect();
+        let mut runs: Vec<Run> = self.runs.values().map(Entry::run).collect();
         runs.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
         runs
     }
@@ -176,6 +176,15 @@ impl Entry {
 
     fn touch(&mut self) {
         self.run.updated_at = now();
+    }
+
+    /// The run as the app sees it. Its commands are gone with its runner.
+    fn run(&self) -> Run {
+        let mut run = self.run.clone();
+        if self.waits == Waits::Over {
+            run.commands.clear();
+        }
+        run
     }
 
     /// Whether `runner` may act for this run.
@@ -213,11 +222,12 @@ impl Entry {
         self.stop = stop;
         self.run.status = Status::Running;
         self.run.problem = None;
+        self.run.commands.clear();
         self.touch();
         Some(Launch::Start {
             before,
             runner: runner(self.attempt),
-            run: self.run.clone(),
+            run: Box::new(self.run.clone()),
         })
     }
 
@@ -423,6 +433,7 @@ impl Server for Memory {
             model: new.model,
             status: Status::Running,
             problem: None,
+            commands: Vec::new(),
             updated_at: now(),
         };
         let entry = Entry {
@@ -448,7 +459,7 @@ impl Server for Memory {
     }
 
     async fn run(&self, run: &str) -> Result<Run> {
-        Ok(self.shared.lock().entry(run)?.run.clone())
+        Ok(self.shared.lock().entry(run)?.run())
     }
 
     async fn change_run(&self, run: &str, change: ChangeRun) -> Result<Run> {
@@ -532,7 +543,12 @@ impl Server for Memory {
                 Ok(((), None))
             }
             Status::Asking => Ok(((), entry.resume(true))),
-            _ => Ok(((), None)),
+            _ => {
+                if !entry.run.commands.is_empty() {
+                    entry.waits = Waits::Over;
+                }
+                Ok(((), None))
+            }
         })
     }
 
@@ -574,6 +590,16 @@ impl Server for Memory {
                     }
                 }
             }
+            Ok(((), None))
+        })
+    }
+
+    async fn left_running(&self, runner: &Runner, left: LeftRunning) -> Result<()> {
+        self.change(&runner.run, |entry| {
+            if runner.attempt != entry.attempt {
+                return Err(Error::replaced());
+            }
+            entry.run.commands = left.commands;
             Ok(((), None))
         })
     }

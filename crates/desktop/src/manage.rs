@@ -86,6 +86,8 @@ fn what_goes(run: &Listed, copy: Option<&anyhow::Result<Unsaved>>) -> String {
     };
     if run.status == Status::Running {
         words.push_str(" It is still at work, and will be stopped.");
+    } else if !run.commands.is_empty() {
+        words.push_str(" The commands it left running will be stopped.");
     }
     words
 }
@@ -425,6 +427,7 @@ mod tests {
             model: "gpt-test".into(),
             status: Status::Done,
             problem: None,
+            commands: Vec::new(),
             updated_at: 0,
         };
         let here = what_goes(&run, None);
@@ -461,6 +464,9 @@ mod tests {
         assert!(unknown.contains("no such repository"), "{unknown}");
 
         run.worktree = None;
+        run.commands = vec!["npm run dev".into()];
+        let left = what_goes(&run, None);
+        assert!(left.contains("commands it left running"), "{left}");
         run.id.place = Place::Cloud;
         run.status = Status::Running;
         let cloud = what_goes(&run, None);

@@ -124,6 +124,10 @@
 
 ; The rest is ours. Later rules win over earlier ones.
 
+; Says where the user's temporary and cache folders are. Without it Apple's
+; git warns on every call, in what the agent reads.
+(allow mach-lookup (global-name "com.apple.bsd.dirhelper"))
+
 ; Read anything, and write to the project and the temporary folders.
 (allow file-read*)
 (allow file-write*
