@@ -5816,7 +5816,6 @@ dependencies = [
  "futures-util",
  "k8s-openapi",
  "kube",
- "runner-core",
  "serde_json",
  "tokio",
  "tracing",

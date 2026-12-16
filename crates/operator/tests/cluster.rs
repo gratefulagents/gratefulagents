@@ -29,7 +29,6 @@ use kube::api::{DeleteParams, ListParams, LogParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
 use kube::{Api, Client, Config};
 use operator::{FINALIZER, Operator, RUN_LABEL, Settings};
-use runner_core::mode::Mode;
 use serde_json::json;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
@@ -586,7 +585,6 @@ fn run(runner: &Runner) -> Run {
         repo: "https://example.com/repo".into(),
         branch: "main".into(),
         model: "gpt-5".into(),
-        mode: Mode::Auto,
         status: Status::Running,
         problem: None,
         updated_at: 0,
