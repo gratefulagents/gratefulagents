@@ -1,5 +1,6 @@
 //! Grateful's own setup, as the agent sees and changes it when the user asks:
-//! their MCP servers, through the tools `setup` and `change_setup`.
+//! their MCP servers and their standing instructions, through the tools
+//! `setup` and `change_setup`.
 //!
 //! Every change is the user's to answer: the reviewer never answers one, and
 //! "always" never covers one. What
@@ -29,6 +30,10 @@ pub const CHANGE: &str = "change_setup";
 /// How long a change may take, such as a sign-in the user has to finish,
 /// before it is given up.
 const SIGN_IN: Duration = Duration::from_secs(300);
+/// The longest standing instruction, and all of them: every request carries
+/// them.
+const MAX_INSTRUCTION: usize = 2 * 1024;
+const MAX_INSTRUCTIONS: usize = 16 * 1024;
 
 /// Where the agent finds and changes Grateful's setup. On a laptop it is the
 /// files in Grateful's home; in a pod it will be the server.
@@ -46,6 +51,8 @@ pub trait Setup: Send + Sync {
     /// How the server `name` starts in this run now: None if there is no
     /// such server, or why it may not start.
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>>;
+    /// The user's standing instructions, for every run in every project.
+    async fn instructions(&self) -> Result<Option<String>>;
 }
 
 /// One change, as the model asks for it.
@@ -66,6 +73,14 @@ pub enum Change {
     },
     SignIn {
         name: String,
+    },
+    /// Add a paragraph to the user's standing instructions.
+    Remember {
+        text: String,
+    },
+    /// Remove one.
+    Forget {
+        text: String,
     },
 }
 
@@ -92,7 +107,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "change": {
                         "type": "string",
-                        "enum": ["add_server", "remove_server", "switch_server", "sign_in"],
+                        "enum": [
+                            "add_server", "remove_server", "switch_server", "sign_in",
+                            "remember", "forget",
+                        ],
                     },
                     "name": {"type": "string", "description": "The server."},
                     "server": {
@@ -107,6 +125,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         },
                     },
                     "on": {"type": "boolean", "description": "switch_server"},
+                    "text": {"type": "string", "description": "remember, forget: one instruction for every project."},
                 },
                 "required": ["change"],
             }),
@@ -181,6 +200,26 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             );
             (settings(name, &server), reason, Vec::new())
         }
+        Change::Remember { text } => {
+            let now = setup.instructions().await?.unwrap_or_default();
+            ensure!(
+                remembered(&now, text).len() <= MAX_INSTRUCTIONS,
+                "the standing instructions are full; ask the user which to forget first"
+            );
+            let reason = "Add this to your standing instructions? Every run in every project \
+                          reads them first, so they steer what the agent does from now on."
+                .to_owned();
+            (text.clone(), reason, Vec::new())
+        }
+        Change::Forget { text } => {
+            let now = setup.instructions().await?.unwrap_or_default();
+            ensure!(
+                forgotten(&now, text).is_some(),
+                "the standing instructions have no paragraph that is exactly this"
+            );
+            let reason = "Remove this from your standing instructions?".to_owned();
+            (text.clone(), reason, Vec::new())
+        }
     };
     Ok(Question {
         scope,
@@ -246,6 +285,8 @@ async fn change(
         ))??,
     }
     let (name, done) = match &change {
+        Change::Remember { .. } => return Ok("Saved. Every run from now on reads it.".into()),
+        Change::Forget { .. } => return Ok("Removed it from the standing instructions.".into()),
         Change::AddServer { name, .. } => (name, format!("Saved the MCP server {name}.")),
         Change::RemoveServer { name } => (name, format!("Removed the MCP server {name}.")),
         Change::SwitchServer { name, on: true } => (name, format!("Switched {name} on.")),
@@ -286,9 +327,19 @@ async fn change(
 }
 
 fn parse(call: &Call) -> Result<Change> {
-    let change: Change = serde_json::from_value(call.arguments.clone())
+    let mut change: Change = serde_json::from_value(call.arguments.clone())
         .context("the change is not in the form change_setup takes")?;
-    match &change {
+    match &mut change {
+        // What is saved is what the user is shown.
+        Change::Remember { text } | Change::Forget { text } => {
+            *text = visible(text.trim());
+            ensure!(!text.is_empty(), "give the instruction as text");
+            ensure!(
+                text.len() <= MAX_INSTRUCTION,
+                "keep one instruction under {MAX_INSTRUCTION} bytes"
+            );
+            ensure!(!looks_secret(text), "{SECRET_IN_TEXT}");
+        }
         Change::AddServer { name, server } => {
             mcp::check_name(name)?;
             server.check()?;
@@ -313,6 +364,50 @@ fn parse(call: &Call) -> Result<Change> {
         | Change::SignIn { name } => mcp::check_name(name)?,
     }
     Ok(change)
+}
+
+const SECRET_IN_TEXT: &str = "This holds what looks like a secret. Never save one in text \
+    every run reads: name it as ${NAME} in a server's settings, and the user types the value \
+    when asked. If they pasted it in the chat, tell them it was sent to the model and is kept \
+    in this run's history, so they may want to replace it.";
+
+/// The paragraphs of `text`: its parts between blank lines.
+fn paragraphs(text: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    let mut now: Vec<&str> = Vec::new();
+    for line in text.lines().chain([""]) {
+        if line.trim().is_empty() {
+            if !now.is_empty() {
+                all.push(now.join("\n"));
+            }
+            now.clear();
+        } else {
+            now.push(line);
+        }
+    }
+    all
+}
+
+/// The standing instructions `now`, with `text` added as its own paragraph.
+pub fn remembered(now: &str, text: &str) -> String {
+    let mut all = paragraphs(now);
+    all.push(text.to_owned());
+    format!("{}\n", all.join("\n\n"))
+}
+
+/// The standing instructions `now` without the paragraph `text`, or None if
+/// there is none that is exactly that.
+pub fn forgotten(now: &str, text: &str) -> Option<String> {
+    let all = paragraphs(now);
+    let kept: Vec<&str> = all
+        .iter()
+        .map(String::as_str)
+        .filter(|paragraph| paragraph.trim() != text)
+        .collect();
+    (kept.len() < all.len()).then(|| match kept.is_empty() {
+        true => String::new(),
+        false => format!("{}\n", kept.join("\n\n")),
+    })
 }
 
 async fn own(setup: &dyn Setup, name: &str) -> Result<Server> {
@@ -468,6 +563,25 @@ mod tests {
         let tools = serde_json::to_string(&definitions()).unwrap();
         println!("{tools}");
         assert!(tools.len() < 1600, "{} bytes", tools.len());
+    }
+
+    #[test]
+    fn instructions_are_added_and_removed_by_the_paragraph() {
+        let now = "# Mine\n\nUse tabs.\nNot spaces.\n\n\n- Short lines.\n";
+        let more = remembered(now, "Use pnpm.");
+        let expected = "# Mine\n\nUse tabs.\nNot spaces.\n\n- Short lines.\n\nUse pnpm.\n";
+        assert_eq!(more, expected);
+        assert_eq!(remembered("", "Use pnpm."), "Use pnpm.\n");
+        assert_eq!(
+            forgotten(&more, "Use tabs.\nNot spaces.").as_deref(),
+            Some("# Mine\n\n- Short lines.\n\nUse pnpm.\n")
+        );
+        assert_eq!(
+            forgotten(&more, "Use tabs."),
+            None,
+            "a whole paragraph only"
+        );
+        assert_eq!(forgotten("Use pnpm.\n", "Use pnpm.").as_deref(), Some(""));
     }
 
     #[test]

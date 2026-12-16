@@ -184,15 +184,19 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         {
             let workspace = &self.tools.workspace;
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
+            let standing = self.standing().await;
             let review = loop {
-                let project = project.as_deref().ok();
+                let instructions = review::Instructions {
+                    user: standing.as_deref(),
+                    project: project.as_deref().ok(),
+                };
                 let review = review::review(
                     &self.model,
                     events,
                     call,
                     &question.scope,
                     workspace,
-                    project,
+                    instructions,
                     cancel,
                 );
                 let review = review.await;
@@ -284,6 +288,12 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         })
     }
 
+    /// The user's standing instructions, if there are any to read.
+    async fn standing(&self) -> Option<String> {
+        let setup = self.tools.setup.as_ref()?;
+        setup.instructions().await.ok().flatten()
+    }
+
     async fn instructions(&self) -> String {
         let mut text = format!(
             "You are Grateful, an agent that does software work by using tools on a real machine.\n\
@@ -323,6 +333,11 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         }
         if let Some(servers) = self.tools.mcp.instructions() {
             text.push_str(&format!("\n\n{servers}"));
+        }
+        if let Some(standing) = self.standing().await {
+            text.push_str(&format!(
+                "\n\nThe user's standing instructions, for every project:\n\n{standing}"
+            ));
         }
         let path = self.tools.workspace.join("AGENTS.md");
         if let Ok(project) = tokio::fs::read_to_string(&path).await {

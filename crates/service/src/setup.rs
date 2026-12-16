@@ -3,11 +3,11 @@
 //! only through here, once the user has allowed each change.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use runner_core::mcp::{Config, Server, Start};
-use runner_core::setup::{Change, Setup};
+use runner_core::mcp::{self, Config, Server, Start};
+use runner_core::setup::{self as agent, Change, Setup};
 use runner_core::tools::visible;
 
 use crate::{McpServer, Service, project_file};
@@ -21,6 +21,30 @@ pub(crate) struct RunSetup {
 }
 
 impl Service {
+    /// The user's standing instructions, which every run reads before the
+    /// project's.
+    pub fn instructions_file(&self) -> PathBuf {
+        self.0.home.join("AGENTS.md")
+    }
+
+    pub fn instructions(&self) -> Result<Option<String>> {
+        let file = self.instructions_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) if text.trim().is_empty() => Ok(None),
+            Ok(text) => Ok(Some(text)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+        }
+    }
+
+    /// Change the standing instructions, one change at a time.
+    fn change_instructions(&self, change: impl FnOnce(&str) -> Result<String>) -> Result<()> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = crate::lock(&WRITING);
+        let now = self.instructions()?.unwrap_or_default();
+        mcp::write_private(&self.instructions_file(), &change(&now)?)
+    }
+
     /// Open pages the user has to see with `open`, rather than in their
     /// browser.
     pub fn open_pages_with(&self, open: impl Fn(String) + Send + Sync + 'static) {
@@ -82,6 +106,16 @@ impl Setup for RunSetup {
                 server.describe()
             ));
         }
+        let file = service.instructions_file();
+        let standing = self.instructions().await?;
+        text.push_str(&format!(
+            "\nStanding instructions for every project, in {}: {}\n",
+            file.display(),
+            match standing {
+                Some(_) => "as in your instructions above",
+                None => "none yet",
+            }
+        ));
         let names = service.value_names()?;
         if !names.is_empty() {
             text.push_str(&format!(
@@ -121,7 +155,18 @@ impl Setup for RunSetup {
                 let open = crate::lock(&service.0.opener).clone();
                 service.sign_in_mcp_server(&server, |page| open(page)).await
             }
+            Change::Remember { text } => {
+                service.change_instructions(|now| Ok(agent::remembered(now, text)))
+            }
+            Change::Forget { text } => service.change_instructions(|now| {
+                agent::forgotten(now, text)
+                    .context("the standing instructions have no such paragraph")
+            }),
         }
+    }
+
+    async fn instructions(&self) -> Result<Option<String>> {
+        self.service.instructions()
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {

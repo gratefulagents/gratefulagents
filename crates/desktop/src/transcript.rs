@@ -560,16 +560,17 @@ fn describe(call: &Call) -> (SharedString, SharedString, Option<SharedString>) {
             None,
         ),
         "setup" => ("Look at setup".into(), "".into(), None),
-        "change_setup" => (
-            "Change setup".into(),
-            format!(
-                "{} {}",
-                argument("change").replace('_', " "),
-                argument("name")
+        "change_setup" => {
+            let what = match argument("name") {
+                "" => argument("text").lines().next().unwrap_or_default(),
+                name => name,
+            };
+            (
+                "Change setup".into(),
+                format!("{} {what}", argument("change").replace('_', " ")).into(),
+                Some(format!("{:#}", call.arguments).into()),
             )
-            .into(),
-            Some(format!("{:#}", call.arguments).into()),
-        ),
+        }
         // A server's tool: mcp__<server>__<tool>.
         other if let Some((server, tool)) = runner_core::mcp::parts(other) => (
             "Use".into(),
