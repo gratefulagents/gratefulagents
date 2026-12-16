@@ -627,6 +627,7 @@ mod tests {
             repo: repo.into(),
             branch: branch.into(),
             model: String::new(),
+            effort: None,
             status: api::Status::Running,
             problem: None,
             commands: Vec::new(),

@@ -278,7 +278,8 @@ impl<S: Store, T: Tokens> Agent<S, T> {
             .messages(history)
             .preamble(self.instructions().await)
             .tools(self.tools.definitions(events))
-            .provider_tool(chatgpt::web_search());
+            .provider_tool(chatgpt::web_search())
+            .additional_params(self.model.thinking());
         let (sender, mut browsed) = mpsc::unbounded_channel();
         let asked = self.model.ask(request, cancel, |heard| match heard {
             Heard::Live(live) => self.store.live(live),

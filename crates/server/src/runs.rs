@@ -83,6 +83,7 @@ fn read_state(row: &PgRow) -> Result<State> {
             repo: get("repo")?,
             branch: get("branch")?,
             model: get("model")?,
+            effort: row.try_get("effort").map_err(db)?,
             status,
             problem: row.try_get("problem").map_err(db)?,
             commands,
@@ -155,8 +156,8 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     let mut tx = begin(&server.0.pool).await?;
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
-         updated_at, launched_at, disk) \
-         VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms(), now_ms(), TRUE) \
+         updated_at, launched_at, disk, effort) \
+         VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms(), now_ms(), TRUE, $6) \
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(id)
@@ -164,6 +165,7 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     .bind(&new.repo)
     .bind(&new.branch)
     .bind(&new.model)
+    .bind(new.effort.as_deref().map(plain))
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
@@ -185,12 +187,13 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
 pub(crate) async fn change(server: &PgServer, id: Uuid, change: ChangeRun) -> Result<Run> {
     let mut tx = begin(&server.0.pool).await?;
     let changed = sqlx::query(
-        "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model) \
-         WHERE id = $1 RETURNING *",
+        "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model), \
+         effort = COALESCE($4, effort) WHERE id = $1 RETURNING *",
     )
     .bind(id)
     .bind(change.title.as_deref().map(plain))
     .bind(change.model.as_deref().map(plain))
+    .bind(change.effort.as_deref().map(plain))
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
@@ -393,18 +396,20 @@ pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> 
     let id = run_id(&runner.run)?;
     read(&server.0.pool, id).await?.leads(runner)?;
     let mut restarts = 0_i64;
-    let mut text = String::new();
+    let (mut thinking, mut text) = (String::new(), String::new());
     for LiveItem(item) in live.live {
         match item {
             Live::Restart => {
                 restarts += 1;
+                thinking.clear();
                 text.clear();
             }
+            Live::Thinking(more) => thinking.push_str(&more),
             Live::Text(more) => text.push_str(&more),
         }
     }
-    let text = text.replace('\0', "");
-    if restarts == 0 && text.is_empty() {
+    let (thinking, text) = (thinking.replace('\0', ""), text.replace('\0', ""));
+    if restarts == 0 && text.is_empty() && thinking.is_empty() {
         return Ok(());
     }
     let mut tx = begin(&server.0.pool).await?;
@@ -413,8 +418,10 @@ pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> 
     // shows once it is saved.
     let shown = sqlx::query(
         "UPDATE replies SET text = CASE WHEN $4 > 0 THEN $5 ELSE text || $5 END, \
+         thinking = CASE WHEN $4 > 0 THEN $7 ELSE thinking || $7 END, \
          restarts = restarts + $4 WHERE run_id = $1 AND attempt = $2 AND follows = $3 \
-         AND octet_length(CASE WHEN $4 > 0 THEN '' ELSE text END) + octet_length($5) <= $6 \
+         AND octet_length(CASE WHEN $4 > 0 THEN '' ELSE text || thinking END) \
+         + octet_length($5) + octet_length($7) <= $6 \
          RETURNING run_id",
     )
     .bind(id)
@@ -423,6 +430,7 @@ pub(crate) async fn live(server: &PgServer, runner: &Runner, live: LiveText) -> 
     .bind(restarts)
     .bind(text)
     .bind(LIVE_MAX)
+    .bind(thinking)
     .fetch_optional(&mut *tx)
     .await
     .map_err(db)?;
@@ -659,7 +667,7 @@ async fn reset_reply(tx: &mut Tx, id: Uuid) -> Result<()> {
          (SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = $1), 0, '' \
          FROM runs WHERE id = $1 \
          ON CONFLICT (run_id) DO UPDATE SET attempt = EXCLUDED.attempt, \
-         follows = EXCLUDED.follows, restarts = replies.restarts + 1, text = ''",
+         follows = EXCLUDED.follows, restarts = replies.restarts + 1, text = '', thinking = ''",
     )
     .bind(id)
     .execute(&mut **tx)

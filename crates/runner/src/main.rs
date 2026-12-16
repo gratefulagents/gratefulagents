@@ -330,6 +330,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 out.flush()?;
                 printed.push_str(&text);
             }
+            // Only the reply is written out here.
+            Update::Live(Live::Thinking(_)) => {}
             Update::Live(Live::Restart) => {
                 writeln!(out, "\n[trying again]")?;
                 printed.clear();

@@ -109,6 +109,8 @@ struct Reply {
     /// after a later event is part of something already saved.
     after: i64,
     text: String,
+    /// The model's summary of its thinking, which comes before the text.
+    thinking: String,
 }
 
 #[derive(Clone)]
@@ -182,13 +184,29 @@ impl Service {
         Ok(models)
     }
 
+    /// How hard a new run with `model` thinks: the level last chosen, if the
+    /// model has it as the models were last listed, else the model's own.
+    pub fn effort_for(&self, model: &str) -> Option<String> {
+        let wanted = self.defaults().ok()?.effort;
+        // Not while they are being listed, which can take long.
+        let listed = self.0.models.try_lock().ok();
+        let models = listed.as_ref().and_then(|listed| listed.as_ref());
+        let models = models.map_or(&[][..], |(_, models)| models);
+        chatgpt::effort_for(models, model, wanted.as_deref())
+    }
+
     /// Start a run in the directory `workspace`.
     pub async fn create_run(&self, workspace: &Path, model: &str, prompt: &str) -> Result<Run> {
         let prompt = checked(workspace, prompt)?;
         let workspace = workspace
             .to_str()
             .context("the folder's name is not valid text")?;
-        let run = self.0.db.create_run(workspace, model, prompt, None).await?;
+        let effort = self.effort_for(model);
+        let created = self
+            .0
+            .db
+            .create_run(workspace, model, effort.as_deref(), prompt, None);
+        let run = created.await?;
         self.launch(&run, CancellationToken::new());
         Ok(run)
     }
@@ -271,7 +289,7 @@ impl Service {
     pub async fn rename_run(&self, run: &str, name: &str) -> Result<()> {
         let title = db::title(name.trim());
         ensure!(!title.is_empty(), "give the run a name");
-        self.0.db.change_run(run, Some(&title), None).await?;
+        self.0.db.change_run(run, Some(&title), None, None).await?;
         self.0.changed(run);
         Ok(())
     }
@@ -281,7 +299,17 @@ impl Service {
     pub async fn set_run_model(&self, run: &str, model: &str) -> Result<()> {
         let model = model.trim();
         ensure!(!model.is_empty(), "choose a model");
-        self.0.db.change_run(run, None, Some(model)).await?;
+        self.0.db.change_run(run, None, Some(model), None).await?;
+        self.0.changed(run);
+        Ok(())
+    }
+
+    /// Have a run's model think as hard as `effort` says, from its next turn
+    /// on, as with [`Service::set_run_model`].
+    pub async fn set_run_effort(&self, run: &str, effort: &str) -> Result<()> {
+        let effort = effort.trim();
+        ensure!(!effort.is_empty(), "choose how hard the model thinks");
+        self.0.db.change_run(run, None, None, Some(effort)).await?;
         self.0.changed(run);
         Ok(())
     }
@@ -466,6 +494,7 @@ impl Service {
             tokens: RunTokens(self.0.clone()),
             http: self.0.http.clone(),
             model: run.model.clone(),
+            effort: run.effort.clone(),
         };
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);
@@ -559,7 +588,8 @@ impl Inner {
         sender: mpsc::Sender<Update>,
     ) -> Result<()> {
         let mut waiting = Vec::new();
-        let mut reply = Some(reply).filter(|reply| !reply.text.is_empty());
+        let mut reply =
+            Some(reply).filter(|reply| !reply.text.is_empty() || !reply.thinking.is_empty());
         loop {
             for (seq, event) in self.db.events(run, after).await? {
                 after = seq;
@@ -580,7 +610,14 @@ impl Inner {
                 sender.send(Update::Waiting(now)).await?;
             }
             if let Some(reply) = reply.take().filter(|reply| reply.after == after) {
-                sender.send(Update::Live(Live::Text(reply.text))).await?;
+                if !reply.thinking.is_empty() {
+                    sender
+                        .send(Update::Live(Live::Thinking(reply.thinking)))
+                        .await?;
+                }
+                if !reply.text.is_empty() {
+                    sender.send(Update::Live(Live::Text(reply.text))).await?;
+                }
             }
             loop {
                 tokio::select! {
@@ -626,7 +663,7 @@ impl RunStore {
     fn saved(&self, last: i64) {
         *lock(&self.running.reply) = Reply {
             after: last,
-            text: String::new(),
+            ..Reply::default()
         };
         self.inner.changed(&self.run);
     }
@@ -671,7 +708,11 @@ impl runner_core::Store for RunStore {
         let mut reply = lock(&self.running.reply);
         match &live {
             Live::Text(more) => reply.text.push_str(more),
-            Live::Restart => reply.text.clear(),
+            Live::Thinking(more) => reply.thinking.push_str(more),
+            Live::Restart => {
+                reply.text.clear();
+                reply.thinking.clear();
+            }
         }
         let live = Some((reply.after, live));
         let run = self.run.clone();

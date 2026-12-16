@@ -211,6 +211,7 @@ mod tests {
             folder: None,
             worktree: None,
             model: String::new(),
+            effort: None,
             status,
             problem: None,
             commands: Vec::new(),

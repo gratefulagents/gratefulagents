@@ -6,8 +6,8 @@
 use std::future::Future;
 use std::time::Duration;
 
-use api::{Code, Error, Result, Run, Runner, Update};
-use runner_core::event::{Event, Live};
+use api::{Code, Error, Result, Run, Runner, Update, catch_up};
+use runner_core::event::Event;
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
 use tokio::sync::broadcast::error::RecvError;
@@ -192,9 +192,7 @@ async fn follow(
     sender: mpsc::Sender<Update>,
 ) {
     let mut waiting = None;
-    // Which reply was shown, by what it follows and how often it restarted,
-    // and how much of it.
-    let mut shown: Option<(i64, i64, usize)> = None;
+    let mut shown = None;
     loop {
         let Ok(seen) = look(&server.0.pool, run, after).await else {
             return;
@@ -209,29 +207,9 @@ async fn follow(
             waiting = Some(seen.waiting);
         }
         if let Some(reply) = seen.reply.filter(|reply| reply.follows == after) {
-            let text = |from: usize| Update::Live(Live::Text(reply.text[from..].to_owned()));
-            match shown {
-                Some((of, restarts, len))
-                    if of == after
-                        && restarts == reply.restarts
-                        && reply.text.is_char_boundary(len) =>
-                {
-                    if reply.text.len() > len {
-                        updates.push(text(len));
-                    }
-                }
-                Some((of, ..)) if of == after => {
-                    updates.push(Update::Live(Live::Restart));
-                    if !reply.text.is_empty() {
-                        updates.push(text(0));
-                    }
-                }
-                // The reply so far, always, when the watch starts.
-                None => updates.push(text(0)),
-                Some(_) if !reply.text.is_empty() => updates.push(text(0)),
-                Some(_) => {}
-            }
-            shown = Some((after, reply.restarts, reply.text.len()));
+            let (more, now) = catch_up(shown, after, reply.restarts, &reply.thinking, &reply.text);
+            updates.extend(more);
+            shown = Some(now);
         }
         for update in updates {
             if sender.send(update).await.is_err() {
@@ -255,6 +233,7 @@ struct Seen {
 struct Reply {
     follows: i64,
     restarts: i64,
+    thinking: String,
     text: String,
 }
 
@@ -274,8 +253,8 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
             _ => None,
         })
         .collect();
-    let reply: Option<(i64, i64, String)> =
-        sqlx::query_as("SELECT follows, restarts, text FROM replies WHERE run_id = $1")
+    let reply: Option<(i64, i64, String, String)> =
+        sqlx::query_as("SELECT follows, restarts, thinking, text FROM replies WHERE run_id = $1")
             .bind(run)
             .fetch_optional(&mut *tx)
             .await
@@ -283,9 +262,10 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
     Ok(Seen {
         events,
         waiting,
-        reply: reply.map(|(follows, restarts, text)| Reply {
+        reply: reply.map(|(follows, restarts, thinking, text)| Reply {
             follows,
             restarts,
+            thinking,
             text,
         }),
     })

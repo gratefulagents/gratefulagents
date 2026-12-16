@@ -291,8 +291,10 @@ impl Setup for RunSetup {
                 text,
                 files,
             } => service.write_skill(name, description, text, files),
+            // The level stays, for each run to have if its model does.
             Change::SetDefaults { model } => service.set_defaults(&Defaults {
                 model: Some(model.clone()),
+                ..service.defaults()?
             }),
             Change::AllowCommand { .. } => {
                 let rules = change.rules().context("the command cannot be covered")?;

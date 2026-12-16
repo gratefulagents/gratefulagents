@@ -272,7 +272,7 @@ pub fn model(access: &AuthContext, id: &str, http: DynHttpClient) -> Model<OpenA
 }
 
 /// A model the user can choose.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelChoice {
     /// What runs know it by, such as `gpt-6.2-sol`.
     pub id: String,
@@ -280,6 +280,37 @@ pub struct ModelChoice {
     pub name: String,
     /// What it is for, in a few words.
     pub about: String,
+    /// How hard it can think, least first.
+    pub levels: Vec<Level>,
+    /// The level it thinks at when none is chosen, if ChatGPT says.
+    pub default_level: Option<String>,
+}
+
+/// How hard a model thinks, as ChatGPT lists it. The name is sent as it is,
+/// so a level ChatGPT adds needs nothing new here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Level {
+    /// Such as `high`.
+    pub effort: String,
+    /// What it is for, in a few words.
+    #[serde(default, rename = "description")]
+    pub about: String,
+}
+
+/// The level `model` is to think at when `wanted` was the last one chosen:
+/// that one if the model has it, else the model's own. One that is not
+/// listed, or a list that could not be read, keeps `wanted`. None sends no
+/// level, so the model thinks as it does by default.
+pub fn effort_for(models: &[ModelChoice], model: &str, wanted: Option<&str>) -> Option<String> {
+    let Some(choice) = models.iter().find(|choice| choice.id == model) else {
+        return wanted.map(Into::into);
+    };
+    let has = |effort: &str| choice.levels.iter().any(|level| level.effort == effort);
+    match wanted {
+        Some(wanted) if has(wanted) => Some(wanted.into()),
+        Some(_) => choice.default_level.clone().filter(|own| has(own)),
+        None => None,
+    }
 }
 
 /// The version of Codex whose list of models this reads. ChatGPT leaves out
@@ -305,6 +336,10 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         priority: i64,
         #[serde(default)]
         context_window: Option<u32>,
+        #[serde(default)]
+        supported_reasoning_levels: Vec<serde_json::Value>,
+        #[serde(default)]
+        default_reasoning_level: Option<String>,
     }
     let url = format!(
         "{}/models?client_version={CODEX_VERSION}",
@@ -351,6 +386,14 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         id: model.slug,
         name: model.display_name,
         about: model.description.unwrap_or_default(),
+        levels: model
+            .supported_reasoning_levels
+            .into_iter()
+            // Again, one in a form not known here hides no other.
+            .filter_map(|level| serde_json::from_value(level).ok())
+            .filter(|level: &Level| !level.effort.trim().is_empty())
+            .collect(),
+        default_level: model.default_reasoning_level,
     };
     Ok(listed.into_iter().map(choice).collect())
 }
@@ -360,6 +403,9 @@ pub struct ChatGpt<T> {
     pub tokens: T,
     pub http: DynHttpClient,
     pub model: String,
+    /// How hard it thinks on the agent's turns, or None for as it does by
+    /// default. The reviewer always leaves that to the model.
+    pub effort: Option<String>,
 }
 
 /// What came of asking the model.
@@ -401,6 +447,18 @@ const RETRIES: [Duration; 4] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
+
+impl<T> ChatGpt<T> {
+    /// What the agent's requests say about thinking: the level chosen, and
+    /// that the model is to sum up its thinking, which is shown as it works.
+    pub fn thinking(&self) -> Value {
+        let mut reasoning = json!({"summary": "auto"});
+        if let Some(effort) = &self.effort {
+            reasoning["effort"] = json!(effort);
+        }
+        json!({"reasoning": reasoning})
+    }
+}
 
 impl<T: Tokens> ChatGpt<T> {
     /// Ask for the next turn, passing on what there is to tell of it as it is
@@ -502,6 +560,9 @@ async fn attempt(
                     // So that it is saved before any text after it is shown.
                     tokio::task::yield_now().await;
                 }
+            }
+            Item::Event(StreamEvent::Reasoning { text: more, .. }) => {
+                heard(Heard::Live(Live::Thinking(more)));
             }
             _ => {}
         }

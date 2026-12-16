@@ -682,6 +682,7 @@ fn run(runner: &Runner) -> Run {
         repo: "https://example.com/repo".into(),
         branch: "main".into(),
         model: "gpt-5".into(),
+        effort: None,
         status: Status::Running,
         problem: None,
         commands: Vec::new(),

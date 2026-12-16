@@ -403,6 +403,7 @@ async fn run(
             tokens: client.clone(),
             http: settings.model_http(),
             model: loaded.run.model.clone(),
+            effort: loaded.run.effort.clone(),
         },
         tools: Tools {
             workspace: workspace.map_or_else(|| repo::path(&settings.work), |w| w.path),

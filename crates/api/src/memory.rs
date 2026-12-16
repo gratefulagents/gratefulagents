@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use crate::{
     AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
     GitHubStatus, Launcher, LeftRunning, LiveItem, LiveText, Loaded, LoginStatus, NewRun,
-    PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, title,
+    PushLogin, Result, Run, Runner, Save, Saved, Server, Status, Update, catch_up, title,
 };
 
 pub(crate) struct Memory {
@@ -69,7 +69,8 @@ enum Waits {
 struct Reply {
     after: i64,
     /// How many times it started again.
-    restarts: u64,
+    restarts: i64,
+    thinking: String,
     text: String,
 }
 
@@ -431,6 +432,7 @@ impl Server for Memory {
             repo: new.repo,
             branch: new.branch,
             model: new.model,
+            effort: new.effort,
             status: Status::Running,
             problem: None,
             commands: Vec::new(),
@@ -470,6 +472,9 @@ impl Server for Memory {
             }
             if let Some(model) = change.model {
                 run.model = model;
+            }
+            if let Some(effort) = change.effort {
+                run.effort = Some(effort);
             }
             Ok((run.clone(), None))
         })
@@ -584,8 +589,10 @@ impl Server for Memory {
             for LiveItem(live) in live {
                 match live {
                     Live::Text(text) => entry.reply.text.push_str(&text),
+                    Live::Thinking(text) => entry.reply.thinking.push_str(&text),
                     Live::Restart => {
                         entry.reply.text.clear();
+                        entry.reply.thinking.clear();
                         entry.reply.restarts += 1;
                     }
                 }
@@ -692,9 +699,7 @@ async fn launch(
 async fn follow(shared: Arc<Shared>, run: String, mut after: i64, sender: mpsc::Sender<Update>) {
     let mut changes = shared.changes.subscribe();
     let mut waiting = None;
-    // Which reply was shown, by what it follows and how often it restarted,
-    // and how much of it.
-    let mut shown: Option<(i64, u64, usize)> = None;
+    let mut shown = None;
     loop {
         let mut updates = Vec::new();
         {
@@ -723,25 +728,10 @@ async fn follow(shared: Arc<Shared>, run: String, mut after: i64, sender: mpsc::
             }
             let reply = &entry.reply;
             if reply.after == after {
-                let text = |from: usize| Update::Live(Live::Text(reply.text[from..].to_owned()));
-                match shown {
-                    Some((of, restarts, len)) if of == after && restarts == reply.restarts => {
-                        if reply.text.len() > len {
-                            updates.push(text(len));
-                        }
-                    }
-                    Some((of, ..)) if of == after => {
-                        updates.push(Update::Live(Live::Restart));
-                        if !reply.text.is_empty() {
-                            updates.push(text(0));
-                        }
-                    }
-                    // The reply so far, always, when the watch starts.
-                    None => updates.push(text(0)),
-                    Some(_) if !reply.text.is_empty() => updates.push(text(0)),
-                    Some(_) => {}
-                }
-                shown = Some((after, reply.restarts, reply.text.len()));
+                let (more, now) =
+                    catch_up(shown, after, reply.restarts, &reply.thinking, &reply.text);
+                updates.extend(more);
+                shown = Some(now);
             }
         }
         for update in updates {

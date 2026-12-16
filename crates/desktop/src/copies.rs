@@ -533,6 +533,7 @@ mod tests {
             folder: Some(folder.into()),
             worktree: copy.then(worktree),
             model: String::new(),
+            effort: None,
             status: Status::Done,
             problem: None,
             commands: Vec::new(),

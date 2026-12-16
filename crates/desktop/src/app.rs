@@ -106,6 +106,8 @@ pub struct App {
     focus: FocusHandle,
     /// The model new runs use.
     pub(crate) model: SharedString,
+    /// How hard the model of new runs thinks, as last chosen.
+    pub(crate) effort: Option<String>,
     pub(crate) models: Models,
     _answers: Option<Subscription>,
     /// The folder for the next new run here.
@@ -249,6 +251,7 @@ impl App {
             finder: None,
             focus: cx.focus_handle(),
             model: SharedString::default(),
+            effort: None,
             models: Models::default(),
             _answers: None,
             folder: None,
@@ -281,6 +284,7 @@ impl App {
     pub(crate) fn read_model(&mut self) {
         let defaults = self.runs.service().defaults().unwrap_or_default();
         self.model = defaults.model().to_owned().into();
+        self.effort = defaults.effort;
     }
 
     fn listed(&mut self, list: Vec<Listed>, window: &mut Window, cx: &mut Context<Self>) {
@@ -1095,7 +1099,13 @@ impl App {
                             .pr(px(2.))
                             .gap_3()
                             .child(div().flex_1().min_w_0().overflow_hidden().children(doing))
-                            .children(self.render_model(cx))
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap_1()
+                                    .children(self.render_model(cx))
+                                    .children(self.render_effort(cx)),
+                            )
                             .when(working, |this| {
                                 this.child(
                                     Button::new("stop")

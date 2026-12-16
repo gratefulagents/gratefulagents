@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
-use runner_core::chatgpt::ModelChoice;
+use runner_core::chatgpt::{self, Level, ModelChoice};
 use runner_core::setup::Defaults;
 use runner_core::tools::visible;
 use service::{Status, Unsaved};
@@ -34,6 +34,24 @@ impl Models {
     fn name(&self, model: &str) -> SharedString {
         let known = self.list.iter().find(|choice| choice.id == model);
         known.map_or(model, |choice| &choice.name).to_owned().into()
+    }
+
+    /// The level `model` is to think at when `wanted` was the last one chosen.
+    pub(crate) fn effort(&self, model: &str, wanted: Option<&str>) -> Option<String> {
+        chatgpt::effort_for(&self.list, model, wanted)
+    }
+}
+
+/// What the user knows a level of thinking by.
+pub(crate) fn level_name(effort: &str) -> String {
+    match effort {
+        "xhigh" => "Extra high".into(),
+        _ => {
+            let effort = effort.replace(['_', '-'], " ");
+            let mut letters = effort.chars();
+            let first = letters.next().map(|first| first.to_uppercase());
+            first.into_iter().flatten().chain(letters).collect()
+        }
     }
 }
 
@@ -239,7 +257,7 @@ impl App {
             let unlisted = ModelChoice {
                 id: now.clone(),
                 name: now.clone(),
-                about: String::new(),
+                ..ModelChoice::default()
             };
             choices.insert(0, unlisted);
         }
@@ -291,14 +309,139 @@ impl App {
         Some(div().flex_none().child(button).into_any_element())
     }
 
-    /// Have the run, or new runs if there is none, use `model`.
+    /// Have the run, or new runs if there is none, use `model`. A run keeps
+    /// its level of thinking if the model has it, and otherwise takes the
+    /// model's own. For new runs the level chosen last stays chosen, for the
+    /// models that have it.
     fn choose_model(&mut self, run: Option<RunId>, model: String, cx: &mut Context<Self>) {
         let runs = self.runs.clone();
+        let listed = run
+            .as_ref()
+            .and_then(|run| self.list.iter().find(|listed| listed.id == *run));
         match run {
-            Some(run) => self.start(async move { runs.set_model(&run, &model).await }, cx),
+            Some(run) => {
+                let now = listed.and_then(|listed| listed.effort.clone());
+                let effort = self.models.effort(&model, now.as_deref());
+                let effort = effort.filter(|effort| Some(effort) != now.as_ref());
+                let set = async move { runs.set_model(&run, &model, effort.as_deref()).await };
+                self.start(set, cx);
+            }
             None => {
-                let chosen = Defaults { model: Some(model) };
-                let saved = runs.service().set_defaults(&chosen);
+                let chosen = runs.service().defaults().map(|defaults| Defaults {
+                    model: Some(model),
+                    ..defaults
+                });
+                let saved = chosen.and_then(|chosen| runs.service().set_defaults(&chosen));
+                if self.done(saved, cx).is_some() {
+                    self.read_model();
+                }
+            }
+        }
+    }
+
+    /// How hard the model thinks, and the other levels it has: for the run
+    /// that is shown, or for new ones. Nothing for a model that has no
+    /// levels to choose from.
+    pub(crate) fn render_effort(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let run = self.shown_run(cx);
+        let (model, now) = match run {
+            Some(run) => (run.model.clone(), run.effort.clone()),
+            None if self.shown.is_none() => {
+                let model = self.model.to_string();
+                let now = self.models.effort(&model, self.effort.as_deref());
+                (model, now)
+            }
+            None => return None,
+        };
+        let choice = self.models.list.iter().find(|choice| choice.id == model);
+        if choice.is_some_and(|choice| choice.levels.is_empty()) {
+            return None;
+        }
+        let levels: Vec<Level> = choice
+            .map(|choice| choice.levels.clone())
+            .unwrap_or_default();
+        // None is sent as nothing, which is the model's own level.
+        let shown = now
+            .clone()
+            .or_else(|| choice.and_then(|choice| choice.default_level.clone()));
+        let label = shown.as_deref().map_or("Default".into(), level_name);
+        let about = match run.map(|run| run.status) {
+            None => "How hard new runs think",
+            Some(Status::Running) => "How hard this run thinks, after what it does now",
+            Some(Status::Asking) => "How hard this run thinks, once you answer",
+            Some(_) => "How hard this run thinks, from your next message",
+        };
+        let problem = match choice {
+            Some(_) => None,
+            None => Some(match &self.models.problem {
+                Some(problem) => problem.clone(),
+                None => "The levels of this model are not known.".into(),
+            }),
+        };
+        let run = run.map(|run| run.id.clone());
+        let app = cx.entity().downgrade();
+        let button = Button::new("effort")
+            .ghost()
+            .small()
+            .text_color(cx.theme().muted_foreground)
+            .label(label.clone())
+            .accessibility_label(format!("Thinking: {label}"))
+            .dropdown_caret(true)
+            .tooltip("How hard the model thinks")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                let menu = menu
+                    .accessibility_label("Thinking")
+                    .min_w(px(240.))
+                    .max_w(px(480.))
+                    .scrollable(true)
+                    .label(about);
+                let menu = levels.iter().fold(menu, |menu, level| {
+                    let (app, run) = (app.clone(), run.clone());
+                    let effort = level.effort.clone();
+                    let checked = shown.as_ref() == Some(&effort);
+                    menu.item(
+                        level_item(level)
+                            .checked(checked)
+                            .on_click(move |_, _, cx| {
+                                app.update(cx, |this, cx| {
+                                    this.choose_effort(run.clone(), effort.clone(), cx);
+                                })
+                                .ok();
+                            }),
+                    )
+                });
+                let Some(problem) = problem.clone() else {
+                    return menu;
+                };
+                let app = app.clone();
+                menu.item(
+                    PopupMenuItem::element(move |_, cx| {
+                        theme::note(cx)
+                            .max_w(px(300.))
+                            .whitespace_normal()
+                            .child(problem.clone())
+                    })
+                    .disabled(true),
+                )
+                .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
+                    app.update(cx, |this, cx| this.read_models(cx)).ok();
+                }))
+            });
+        Some(div().flex_none().child(button).into_any_element())
+    }
+
+    /// Have the run, or new runs if there is none, think as hard as `effort`
+    /// says.
+    fn choose_effort(&mut self, run: Option<RunId>, effort: String, cx: &mut Context<Self>) {
+        let runs = self.runs.clone();
+        match run {
+            Some(run) => self.start(async move { runs.set_effort(&run, &effort).await }, cx),
+            None => {
+                let chosen = runs.service().defaults().map(|defaults| Defaults {
+                    effort: Some(effort),
+                    ..defaults
+                });
+                let saved = chosen.and_then(|chosen| runs.service().set_defaults(&chosen));
                 if self.done(saved, cx).is_some() {
                     self.read_model();
                 }
@@ -387,6 +530,25 @@ impl App {
     }
 }
 
+/// A level of thinking in the menu: its name, and what it is for.
+fn level_item(level: &Level) -> PopupMenuItem {
+    let name = SharedString::from(level_name(&level.effort));
+    let about = SharedString::from(level.about.clone());
+    let said = match about.is_empty() {
+        true => name.clone(),
+        false => format!("{name}. {about}").into(),
+    };
+    PopupMenuItem::element(move |_, cx| {
+        h_flex()
+            .w_full()
+            .gap_4()
+            .justify_between()
+            .child(div().flex_none().child(name.clone()))
+            .child(theme::note(cx).min_w_0().truncate().child(about.clone()))
+    })
+    .accessibility_label(said)
+}
+
 /// A model in the menu: its name, and what it is for.
 fn model_item(choice: &ModelChoice) -> PopupMenuItem {
     let name = SharedString::from(choice.name.clone());
@@ -414,6 +576,12 @@ mod tests {
     use super::{Listed, Place, RunId, Status, what_goes};
 
     #[test]
+    fn levels_have_plain_names() {
+        let names = ["low", "medium", "xhigh", "none", "deep_think"].map(super::level_name);
+        assert_eq!(names, ["Low", "Medium", "Extra high", "None", "Deep think"]);
+    }
+
+    #[test]
     fn a_question_before_deleting_says_what_is_lost() {
         let mut run = Listed {
             id: RunId {
@@ -425,6 +593,7 @@ mod tests {
             folder: None,
             worktree: None,
             model: "gpt-test".into(),
+            effort: None,
             status: Status::Done,
             problem: None,
             commands: Vec::new(),

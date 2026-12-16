@@ -564,6 +564,7 @@ mod tests {
             folder: (place == Place::Here).then(|| PathBuf::from(source)),
             worktree: None,
             model: String::new(),
+            effort: None,
             status: Status::Done,
             problem: None,
             commands: Vec::new(),

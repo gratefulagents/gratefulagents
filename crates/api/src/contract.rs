@@ -627,6 +627,25 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     live(&one, 3, [Live::Restart, Live::Text("Hi".into())]).await;
     assert_eq!(next(&mut all).await, Update::Live(Live::Restart));
     assert_eq!(next(&mut all).await, text("Hi"));
+
+    // The model's thinking comes before the reply's text, also to a watch
+    // that starts midway, and goes with it when the reply starts again.
+    live(&one, 3, [Live::Thinking("**Plan**".into())]).await;
+    assert_eq!(next(&mut all).await, thinking("**Plan**"));
+    live(
+        &one,
+        3,
+        [Live::Thinking(" ahead".into()), Live::Text("!".into())],
+    )
+    .await;
+    assert_eq!(next(&mut all).await, thinking(" ahead"));
+    assert_eq!(next(&mut all).await, text("!"));
+    let mut later = app.watch_run(&run.id, 3).await.unwrap();
+    assert_eq!(next(&mut later).await, thinking("**Plan** ahead"));
+    assert_eq!(next(&mut later).await, text("Hi!"));
+    live(&one, 3, [Live::Restart, Live::Text("Hi".into())]).await;
+    assert_eq!(next(&mut all).await, Update::Live(Live::Restart));
+    assert_eq!(next(&mut all).await, text("Hi"));
     save(&one, 3, append([reply("Hi")])).await.unwrap();
     assert_eq!(next(&mut all).await, saved_update(4, reply("Hi")));
     live(&one, 3, [Live::Text("late".into())]).await;
@@ -825,6 +844,10 @@ pub async fn a_run_gets_another_name_and_model(subject: &impl Subject) {
         model: Some(model.into()),
         ..ChangeRun::default()
     };
+    let effort = |effort: &str| ChangeRun {
+        effort: Some(effort.into()),
+        ..ChangeRun::default()
+    };
     let named = app.change_run(&run.id, &title("  Build\nfixes ")).await;
     let named = named.unwrap();
     assert_eq!((&*named.title, &*named.model), ("Build", "gpt-test"));
@@ -845,8 +868,31 @@ pub async fn a_run_gets_another_name_and_model(subject: &impl Subject) {
     // The runner, at its next turn.
     let loaded = runner(subject, &first).load().await.unwrap();
     assert_eq!(loaded.run.model, "gpt-other");
+    assert_eq!(loaded.run.effort, None, "none chosen, so none is sent");
+    let thinks = app.change_run(&run.id, &effort(" xhigh ")).await.unwrap();
+    assert_eq!(
+        (&*thinks.model, thinks.effort.as_deref()),
+        ("gpt-other", Some("xhigh"))
+    );
+    let loaded = runner(subject, &first).load().await.unwrap();
+    assert_eq!(loaded.run.effort.as_deref(), Some("xhigh"));
+    let changed = app.change_run(&run.id, &model("gpt-other")).await.unwrap();
+    assert_eq!(changed.effort.as_deref(), Some("xhigh"), "it stays");
+    // A new run starts with the level it is given.
+    let new = NewRun {
+        effort: Some("low".into()),
+        ..new_run("think less")
+    };
+    let made = app.create_run(&new).await.unwrap();
+    assert_eq!(made.effort.as_deref(), Some("low"));
+    subject.launches().next().await;
 
-    for bad in [title(" \n "), model(" "), model("gpt 5")] {
+    for bad in [
+        title(" \n "),
+        model(" "),
+        model("gpt 5"),
+        effort("very high"),
+    ] {
         assert_eq!(code(app.change_run(&run.id, &bad).await), Code::BadRequest);
     }
     let missing = uuid::Uuid::now_v7().to_string();
@@ -1052,6 +1098,10 @@ fn saved_update(seq: i64, event: Event) -> Update {
 
 fn text(text: &str) -> Update {
     Update::Live(Live::Text(text.into()))
+}
+
+fn thinking(text: &str) -> Update {
+    Update::Live(Live::Thinking(text.into()))
 }
 
 /// A request as it goes over the wire, and the status and body of its reply.

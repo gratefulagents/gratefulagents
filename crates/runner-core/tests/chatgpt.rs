@@ -11,9 +11,15 @@ use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, Htt
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
-use runner_core::chatgpt::{self, DEFAULT_MODEL, Login, SignInMethod, SignInPrompt};
+use runner_core::Tokens;
+use runner_core::chatgpt::{
+    self, ChatGpt, DEFAULT_MODEL, Heard, Level, Login, ModelChoice, Reply, SignInMethod,
+    SignInPrompt,
+};
+use runner_core::event::{self, Event, Live};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 /// An unsigned token for `acct_1` that expires in 2100. rig reads the expiry
 /// and the account from the token itself.
@@ -302,7 +308,16 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
         model("hidden", "hide", 1, 272_000),
         model("small", "list", 3, 128_000),
         {"slug": "of another form"},
-        model("first", "list", 1, 500_000),
+        // Shaped as in Codex's own test of the list, codex-rs/codex-api/src/endpoint/models.rs.
+        {"slug": "first", "display_name": "FIRST", "description": "For work.",
+         "visibility": "list", "priority": 1, "context_window": 500_000,
+         "default_reasoning_level": "medium",
+         "supported_reasoning_levels": [
+             {"effort": "low", "description": "Fast"},
+             {"effort": 3},
+             {"effort": "medium", "description": "Balanced"},
+             {"effort": "ultra", "description": "A level not known here"},
+         ]},
     ]});
     let mock = SequencedHttpClient::new([
         MockHttpResponse::success(list.to_string()),
@@ -320,6 +335,21 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
         (&*models[0].name, &*models[0].about),
         ("FIRST", "For work.")
     );
+    let levels: Vec<(&str, &str)> = models[0]
+        .levels
+        .iter()
+        .map(|level| (&*level.effort, &*level.about))
+        .collect();
+    assert_eq!(
+        levels,
+        [
+            ("low", "Fast"),
+            ("medium", "Balanced"),
+            ("ultra", "A level not known here")
+        ]
+    );
+    assert_eq!(models[0].default_level.as_deref(), Some("medium"));
+    assert_eq!(models[1].default_level, None);
     let asked = &mock.requests()[0];
     assert!(
         asked
@@ -337,4 +367,155 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
         assert!(error.starts_with(start), "{error}");
         assert!(error.ends_with(why) && !error.contains("<html>"), "{error}");
     }
+}
+
+#[test]
+fn a_level_carries_over_to_a_model_that_has_it() {
+    let level = |effort: &str| Level {
+        effort: effort.into(),
+        about: String::new(),
+    };
+    let models = [
+        ModelChoice {
+            id: "deep".into(),
+            levels: vec![level("low"), level("medium"), level("xhigh")],
+            default_level: Some("medium".into()),
+            ..ModelChoice::default()
+        },
+        ModelChoice {
+            id: "plain".into(),
+            levels: vec![level("low"), level("high")],
+            ..ModelChoice::default()
+        },
+    ];
+    let effort = |model: &str, wanted: Option<&str>| chatgpt::effort_for(&models, model, wanted);
+    assert_eq!(effort("deep", Some("xhigh")).as_deref(), Some("xhigh"));
+    // Not there: the model's own, which is sent as nothing if not known.
+    assert_eq!(effort("deep", Some("high")).as_deref(), Some("medium"));
+    assert_eq!(effort("plain", Some("xhigh")), None);
+    // None chosen yet, as for a run from before there were levels.
+    assert_eq!(effort("deep", None), None);
+    // A model not listed, or no list at all, keeps what was chosen.
+    assert_eq!(effort("other", Some("xhigh")).as_deref(), Some("xhigh"));
+    let none = chatgpt::effort_for(&[], "deep", Some("high"));
+    assert_eq!(none.as_deref(), Some("high"));
+}
+
+struct Fixed;
+
+impl Tokens for Fixed {
+    async fn access_token(&self) -> anyhow::Result<AuthContext> {
+        Ok(access())
+    }
+}
+
+/// A reply that thinks first, as the Responses API streams it, with the
+/// thinking kept sealed for the next request.
+fn thoughtful(summary: [&str; 2], text: &str) -> Vec<Value> {
+    let reasoning = json!({
+        "type": "reasoning", "id": "rs_1", "encrypted_content": "sealed-thinking",
+        "summary": [{"type": "summary_text", "text": summary[0]},
+                    {"type": "summary_text", "text": summary[1]}],
+    });
+    let mut events = vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"type": "reasoning", "id": "rs_1", "summary": []}}),
+    ];
+    for (at, part) in summary.iter().enumerate() {
+        events.push(
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                           "item_id": "rs_1", "summary_index": at, "delta": part}),
+        );
+    }
+    events.push(json!({"type": "response.output_item.done", "output_index": 0, "item": reasoning}));
+    let mut rest = reply(text);
+    for event in &mut rest {
+        if event.get("output_index").is_some() {
+            event["output_index"] = json!(1);
+        }
+    }
+    let done = rest.last_mut().unwrap();
+    done["response"]["output"] = json!([reasoning, message(text)]);
+    events.extend(rest);
+    events
+}
+
+#[tokio::test]
+async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
+    let mock = SequencedHttpClient::new([
+        sse(&thoughtful(
+            ["**Reading the code**", "It starts in main."],
+            "Done.",
+        )),
+        sse(&reply("Again.")),
+    ]);
+    let model = ChatGpt {
+        tokens: Fixed,
+        http: DynHttpClient::new(mock.clone()),
+        model: "gpt-test".into(),
+        effort: Some("xhigh".into()),
+    };
+    let heard = std::sync::Mutex::new(Vec::new());
+    let cancel = CancellationToken::new();
+    let ask = |request: CompletionRequest| {
+        let request = request.additional_params(model.thinking());
+        model.ask(request, &cancel, |heard_now| {
+            if let Heard::Live(live) = heard_now {
+                heard.lock().unwrap().push(live);
+            }
+        })
+    };
+    let Reply::Whole { turn, .. } = ask(CompletionRequest::new("hi")).await.unwrap() else {
+        panic!("a whole reply");
+    };
+    let heard = heard.lock().unwrap().clone();
+    let thought: String = heard
+        .iter()
+        .filter_map(|live| match live {
+            Live::Thinking(more) => Some(more.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thought, "**Reading the code**\n\nIt starts in main.");
+    let first_text = heard.iter().position(|live| matches!(live, Live::Text(_)));
+    assert_eq!(first_text, Some(heard.len() - 1), "{heard:?}");
+    let Event::Assistant { text, native, .. } = &turn else {
+        panic!("{turn:?}");
+    };
+    assert_eq!(text, "Done.");
+    assert_eq!(
+        event::thinking(native),
+        "**Reading the code**\n\nIt starts in main."
+    );
+
+    let sent = |at: usize| -> Value { serde_json::from_slice(&mock.requests()[at].body).unwrap() };
+    assert_eq!(
+        sent(0)["reasoning"],
+        json!({"effort": "xhigh", "summary": "auto"})
+    );
+    let include = sent(0)["include"].to_string();
+    assert!(include.contains("reasoning.encrypted_content"), "{include}");
+
+    // The sealed thinking goes back with the next request.
+    let events = [
+        Event::User { text: "hi".into() },
+        turn,
+        Event::User {
+            text: "and?".into(),
+        },
+    ];
+    let mut history = event::messages(&events);
+    let last = history.pop().unwrap();
+    ask(CompletionRequest::new(last).messages(history))
+        .await
+        .unwrap();
+    let input = sent(1)["input"].to_string();
+    assert!(input.contains("sealed-thinking"), "{input}");
+
+    // A model left to think as it does by default is sent no level.
+    let plain = ChatGpt {
+        effort: None,
+        ..model
+    };
+    assert_eq!(plain.thinking(), json!({"reasoning": {"summary": "auto"}}));
 }

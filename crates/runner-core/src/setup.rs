@@ -81,6 +81,10 @@ pub trait Setup: Send + Sync {
 pub struct Defaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How hard the model thinks, as ChatGPT names the level. None leaves it
+    /// to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl Defaults {

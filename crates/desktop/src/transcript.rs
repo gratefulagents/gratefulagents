@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::event::{Answer, Event, Live, Outcome};
+use runner_core::event::{self, Answer, Event, Live, Outcome};
 use runner_core::mcp::Status;
 use service::Update;
 
@@ -38,6 +38,8 @@ pub struct Transcript {
     rows: Vec<Row>,
     /// Whether the last row is a reply still being written.
     live: bool,
+    /// The row of the thinking before the reply, while it is written.
+    thinking: Option<usize>,
     waiting: Vec<SharedString>,
     /// The rows that are summed up in one line, unless it is opened.
     folds: Vec<Range<usize>>,
@@ -52,6 +54,8 @@ pub struct Transcript {
 enum Row {
     User(SharedString),
     Reply(Entity<TextViewState>),
+    /// The model's summary of its thinking before a reply.
+    Thought(String),
     Tool(Box<Tool>),
     /// The model condensed what came before.
     Compacted,
@@ -86,6 +90,7 @@ impl Transcript {
             after: 0,
             rows: Vec::new(),
             live: false,
+            thinking: None,
             waiting: Vec::new(),
             folds: Vec::new(),
             open: HashSet::new(),
@@ -111,6 +116,10 @@ impl Transcript {
                     self.refold(cx);
                 }
             },
+            Update::Live(Live::Thinking(text)) => {
+                self.think(&text, cx);
+                self.refold(cx);
+            }
             Update::Live(Live::Restart) => self.drop_live(cx),
             Update::Saved { seq, event } => {
                 self.after = seq;
@@ -131,8 +140,10 @@ impl Transcript {
                 text,
                 calls,
                 compacted,
+                native,
                 ..
             } => {
+                self.thought(&event::thinking(&native), cx);
                 // Keep the row the user is reading, now with its final text.
                 match self.rows.last() {
                     Some(Row::Reply(reply)) if self.live && !text.is_empty() => {
@@ -141,7 +152,7 @@ impl Transcript {
                         self.resized(self.rows.len() - 1, cx);
                     }
                     _ => {
-                        self.drop_live(cx);
+                        self.drop_reply(cx);
                         if !text.is_empty() {
                             self.push_reply(&text, cx);
                         }
@@ -268,7 +279,19 @@ impl Transcript {
         self.push(Row::Reply(reply), cx);
     }
 
+    /// Drop what is shown of a reply and the thinking before it that is
+    /// being written.
     fn drop_live(&mut self, cx: &mut Context<Self>) {
+        self.drop_reply(cx);
+        if let Some(at) = self.thinking.take() {
+            self.rows.remove(at);
+            self.scroller.update(cx, |scroller, cx| {
+                scroller.splice(at..at + 1, 0, cx);
+            });
+        }
+    }
+
+    fn drop_reply(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.live) {
             self.rows.pop();
             let end = self.rows.len();
@@ -276,6 +299,48 @@ impl Transcript {
                 scroller.splice(end..end + 1, 0, cx);
             });
         }
+    }
+
+    /// Show more of the thinking being written, above the reply if that has
+    /// started.
+    fn think(&mut self, more: &str, cx: &mut Context<Self>) {
+        if let Some(at) = self.thinking
+            && let Some(Row::Thought(thought)) = self.rows.get_mut(at)
+        {
+            thought.push_str(more);
+            self.resized(at, cx);
+            return;
+        }
+        let at = self.rows.len() - usize::from(self.live);
+        self.insert(at, Row::Thought(more.into()), cx);
+        self.thinking = Some(at);
+    }
+
+    /// The thinking before the reply that was saved: the one shown as it
+    /// was written, now whole, or one that was not seen being written.
+    fn thought(&mut self, text: &str, cx: &mut Context<Self>) {
+        match self.thinking.take() {
+            Some(at) => {
+                if let Some(Row::Thought(thought)) = self.rows.get_mut(at)
+                    && !text.is_empty()
+                {
+                    *thought = text.to_owned();
+                }
+                self.resized(at, cx);
+            }
+            None if !text.is_empty() => {
+                let at = self.rows.len() - usize::from(self.live);
+                self.insert(at, Row::Thought(text.into()), cx);
+            }
+            None => {}
+        }
+    }
+
+    fn insert(&mut self, at: usize, row: Row, cx: &mut Context<Self>) {
+        self.rows.insert(at, row);
+        self.scroller.update(cx, |scroller, cx| {
+            scroller.splice(at..at, 1, cx);
+        });
     }
 
     fn resized(&self, at: usize, cx: &mut Context<Self>) {
@@ -304,10 +369,14 @@ impl Transcript {
             Row::Tool(tool) => Some(tool),
             _ => None,
         });
+        let thinking = self.thinking.and_then(|at| match &self.rows[at] {
+            Row::Thought(thought) => heading(thought),
+            _ => None,
+        });
         match latest.filter(|tool| tool.result.is_none()).last() {
             Some(tool) => tool.doing(),
             None if self.live => "Writing".into(),
-            None => "Thinking".into(),
+            None => thinking.unwrap_or_else(|| "Thinking".into()).into(),
         }
     }
 
@@ -345,6 +414,7 @@ impl Transcript {
                 .position(|(at, row)| match row {
                     Row::Tool(tool) => tool.call.id == id,
                     Row::User(_) => said_id(at) == id,
+                    Row::Thought(_) => thought_id(at) == id,
                     _ => false,
                 })?;
             Some(at..at + 1)
@@ -357,9 +427,13 @@ impl Transcript {
     }
 
     fn fold_id(&self, fold: &Range<usize>) -> String {
-        match &self.rows[fold.start] {
-            Row::Tool(tool) => format!("from {}", tool.call.id),
-            _ => String::new(),
+        let first = self.rows[fold.clone()].iter().find_map(|row| match row {
+            Row::Tool(tool) => Some(&tool.call.id),
+            _ => None,
+        });
+        match first {
+            Some(id) => format!("from {id}"),
+            None => format!("from {}", fold.start),
         }
     }
 
@@ -374,8 +448,15 @@ impl Transcript {
         let quiet: Vec<Option<bool>> = self
             .rows
             .iter()
-            .map(|row| match row {
+            .enumerate()
+            .map(|(at, row)| match row {
                 Row::Tool(tool) => Some(tool.is_quiet()),
+                // Summed up with the calls it led to, once it is whole.
+                Row::Thought(_) if self.thinking == Some(at) => Some(false),
+                Row::Thought(_) => match self.rows.get(at + 1) {
+                    Some(Row::Tool(_)) => Some(true),
+                    _ => None,
+                },
                 _ => None,
             })
             .collect();
@@ -418,6 +499,7 @@ impl Transcript {
         }
         let row = match &self.rows[at] {
             Row::User(text) => self.render_said(at, text, cx),
+            Row::Thought(thought) => self.render_thought(at, thought, cx),
             Row::Reply(reply) => div()
                 .py_2()
                 .text_size(theme::READING)
@@ -511,6 +593,87 @@ impl Transcript {
             .into_any_element()
     }
 
+    /// The model's thinking, in a quiet line that says what it is about and
+    /// opens to show all of it. While it is written, before the reply, its
+    /// latest words show under it.
+    fn render_thought(&self, at: usize, thought: &str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let id = thought_id(at);
+        let writing = self.thinking == Some(at) && !self.live;
+        let open = self.open.contains(&id);
+        let (said, about) = match (writing, heading(thought)) {
+            (true, about) => ("Thinking", about),
+            (false, about) => ("Thought", about),
+        };
+        let chevron = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        let line = h_flex()
+            .id(SharedString::from(id.clone()))
+            .role(Role::Button)
+            .aria_label(match &about {
+                Some(about) => format!("{said}: {about}"),
+                None => said.into(),
+            })
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(26.))
+            .mx(px(-7.))
+            .px(px(6.))
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.list_hover))
+            .focus_visible(|row| row.border_color(theme.ring))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .child(theme::icon(chevron, cx))
+            .child(div().flex_none().child(said))
+            .children(about.map(|about| div().min_w_0().truncate().child(about)));
+        let latest = (writing && !open)
+            .then(|| latest_words(thought))
+            .filter(|words| !words.is_empty());
+        // Plain and muted, a paragraph at a time, its titles a little bolder.
+        let parts = thought
+            .split("\n\n")
+            .map(str::trim)
+            .filter(|part| !part.is_empty());
+        let parts = parts.map(|part| {
+            let title = heading(part);
+            div()
+                .when(title.is_some(), |this| this.font_weight(FontWeight::MEDIUM))
+                .child(title.unwrap_or_else(|| part.to_owned()))
+        });
+        v_flex()
+            .w_full()
+            .child(line)
+            .children(latest.map(|words| {
+                theme::note(cx)
+                    .pl(px(21.))
+                    .pb_1()
+                    .italic()
+                    .line_clamp(3)
+                    .child(words)
+            }))
+            .when(open, |this| {
+                this.child(
+                    v_flex()
+                        .pl(px(21.))
+                        .pb_2()
+                        .gap_2()
+                        .text_size(theme::SMALL)
+                        .line_height(relative(1.5))
+                        .text_color(theme.muted_foreground)
+                        .children(parts),
+                )
+            })
+            .into_any_element()
+    }
+
     /// What the user wrote. The start of it is enough when it is long.
     fn render_said(&self, at: usize, text: &SharedString, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -584,6 +747,28 @@ fn whole(id: &str) -> String {
 
 fn said_id(at: usize) -> String {
     format!("said {at}")
+}
+
+fn thought_id(at: usize) -> String {
+    format!("thought {at}")
+}
+
+/// What thinking is about now: the title of its latest part, as the model
+/// writes it in bold on a line of its own.
+fn heading(thinking: &str) -> Option<String> {
+    thinking.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let title = line.strip_prefix("**")?.strip_suffix("**")?.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    })
+}
+
+/// The latest words of thinking, without its titles, on one line.
+fn latest_words(thinking: &str) -> String {
+    let parts = thinking.split("\n\n").map(str::trim);
+    let words = parts.filter(|part| !part.is_empty() && heading(part).is_none());
+    let latest = words.last().unwrap_or_default();
+    latest.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// A row, as wide as text is set.
@@ -731,7 +916,17 @@ impl Render for Transcript {
 
 #[cfg(test)]
 mod tests {
-    use super::folds;
+    use super::{folds, heading, latest_words};
+
+    #[test]
+    fn thinking_is_told_by_its_latest_title_and_words() {
+        let thinking = "**Reading the code**\n\nIt starts in main.\n\n**Planning the fix**\n\nThe\nloop  ends early.";
+        assert_eq!(heading(thinking).as_deref(), Some("Planning the fix"));
+        assert_eq!(latest_words(thinking), "The loop ends early.");
+        assert_eq!(heading("No titles here."), None);
+        assert_eq!(heading("**Half"), None);
+        assert_eq!(latest_words("**Only a title**"), "");
+    }
 
     const DONE: Option<bool> = Some(true);
     const NOT: Option<bool> = Some(false);

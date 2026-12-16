@@ -40,6 +40,8 @@ pub struct Listed {
     /// The separate copy of that folder it works in, if it has one.
     pub worktree: Option<Worktree>,
     pub model: String,
+    /// How hard its model thinks, or None for as it does by default.
+    pub effort: Option<String>,
     pub status: Status,
     /// Why it stopped unexpectedly, if it is interrupted and that is known.
     pub problem: Option<String>,
@@ -136,7 +138,12 @@ impl Runs {
     /// the model new runs use. Sending the same one again makes no second run.
     pub fn new_in_cloud(&self, repo: &str, branch: &str, prompt: &str) -> Result<NewRun> {
         let defaults = self.service.defaults()?;
-        Ok(NewRun::new(repo, branch, prompt, defaults.model()))
+        let model = defaults.model();
+        let effort = self.service.effort_for(model);
+        Ok(NewRun {
+            effort,
+            ..NewRun::new(repo, branch, prompt, model)
+        })
     }
 
     pub async fn create_in_cloud(&self, new: &NewRun) -> Result<RunId> {
@@ -212,20 +219,49 @@ impl Runs {
             Place::Here => self.service.rename_run(&run.id, name).await,
             Place::Cloud => {
                 let title = Some(name.to_owned());
-                let change = ChangeRun { title, model: None };
+                let change = ChangeRun {
+                    title,
+                    ..ChangeRun::default()
+                };
                 self.client()?.change_run(&run.id, &change).await?;
                 Ok(())
             }
         }
     }
 
-    /// Have the run use `model`, from its agent's next turn on.
-    pub async fn set_model(&self, run: &RunId, model: &str) -> Result<()> {
+    /// Have the run use `model`, and think as hard as `effort` says if that
+    /// is given, from its agent's next turn on.
+    pub async fn set_model(&self, run: &RunId, model: &str, effort: Option<&str>) -> Result<()> {
         match run.place {
-            Place::Here => self.service.set_run_model(&run.id, model).await,
+            Place::Here => {
+                self.service.set_run_model(&run.id, model).await?;
+                match effort {
+                    Some(effort) => self.service.set_run_effort(&run.id, effort).await,
+                    None => Ok(()),
+                }
+            }
             Place::Cloud => {
-                let model = Some(model.to_owned());
-                let change = ChangeRun { title: None, model };
+                let change = ChangeRun {
+                    model: Some(model.to_owned()),
+                    effort: effort.map(Into::into),
+                    ..ChangeRun::default()
+                };
+                self.client()?.change_run(&run.id, &change).await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Have the run's model think as hard as `effort` says, from its agent's
+    /// next turn on.
+    pub async fn set_effort(&self, run: &RunId, effort: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.set_run_effort(&run.id, effort).await,
+            Place::Cloud => {
+                let change = ChangeRun {
+                    effort: Some(effort.to_owned()),
+                    ..ChangeRun::default()
+                };
                 self.client()?.change_run(&run.id, &change).await?;
                 Ok(())
             }
@@ -294,6 +330,7 @@ fn listed_here(run: &service::Run) -> Listed {
         folder: Some(run.folder().to_owned()),
         worktree: run.worktree.clone(),
         model: run.model.clone(),
+        effort: run.effort.clone(),
         status: run.status,
         problem: None,
         commands: run.commands.clone(),
@@ -311,6 +348,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         folder: None,
         worktree: None,
         model: run.model.clone(),
+        effort: run.effort.clone(),
         status: match run.status {
             api::Status::Running => Status::Running,
             api::Status::Asking => Status::Asking,
@@ -500,8 +538,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn runs_here_and_in_the_cloud_are_managed_alike() {
         let (_home, runs, server) = fixture().await;
+        // The models were not listed, so the level last chosen is kept.
         let chosen = runner_core::setup::Defaults {
             model: Some("gpt-chosen".into()),
+            effort: Some("high".into()),
         };
         runs.service().set_defaults(&chosen).unwrap();
         let folder = tempfile::tempdir().unwrap();
@@ -510,17 +550,31 @@ mod tests {
         let there = runs.create_in_cloud(&new.unwrap()).await.unwrap();
         let mut list = runs.watch();
         let all = next(&mut list, |runs| runs.len() == 2).await;
-        assert!(all.iter().all(|run| run.model == "gpt-chosen"), "{all:?}");
+        fn uses(run: &Listed) -> (&str, Option<&str>) {
+            (&run.model, run.effort.as_deref())
+        }
+        assert!(
+            all.iter()
+                .all(|run| uses(run) == ("gpt-chosen", Some("high"))),
+            "{all:?}"
+        );
 
         for run in [&here, &there] {
             runs.rename(run, " Another name ").await.unwrap();
-            runs.set_model(run, "gpt-other").await.unwrap();
+            runs.set_model(run, "gpt-other", Some("low")).await.unwrap();
             next(&mut list, |runs| {
                 let changed = runs.iter().find(|listed| listed.id == *run).unwrap();
-                (&*changed.title, &*changed.model) == ("Another name", "gpt-other")
+                (&*changed.title, uses(changed)) == ("Another name", ("gpt-other", Some("low")))
+            })
+            .await;
+            runs.set_effort(run, "xhigh").await.unwrap();
+            next(&mut list, |runs| {
+                let changed = runs.iter().find(|listed| listed.id == *run).unwrap();
+                uses(changed) == ("gpt-other", Some("xhigh"))
             })
             .await;
             assert!(runs.rename(run, " ").await.is_err());
+            assert!(runs.set_effort(run, " ").await.is_err());
         }
         runs.delete(&here, false).await.unwrap();
         let left = next(&mut list, |runs| runs.len() == 1).await;

@@ -191,7 +191,9 @@ impl Client {
             after,
             waiting: Vec::new(),
             text: String::new(),
+            thinking: String::new(),
             catching_up: false,
+            caught: None,
         };
         let lines = self.http.open(follow.at()).await?;
         Ok(watch(self.http.clone(), lines, follow))
@@ -442,6 +444,9 @@ async fn send_live(http: Http, url: Url, mut receiver: mpsc::Receiver<(i64, Live
         for (_, item) in batch.into_iter().filter(|(of, _)| *of == after) {
             match (live.last_mut(), item) {
                 (Some(LiveItem(Live::Text(text))), Live::Text(more)) => text.push_str(&more),
+                (Some(LiveItem(Live::Thinking(text))), Live::Thinking(more)) => {
+                    text.push_str(&more)
+                }
                 (_, Live::Restart) => live = vec![LiveItem(Live::Restart)],
                 (_, item) => live.push(LiveItem(item)),
             }
@@ -833,9 +838,13 @@ struct Follow {
     waiting: Vec<String>,
     /// The live text passed on since the last saved event.
     text: String,
+    /// And the thinking before it.
+    thinking: String,
     /// The connection was started again, and has not yet sent the reply so
-    /// far, which is its first live text.
+    /// far, which is its first live text, after its thinking if there is any.
     catching_up: bool,
+    /// The thinking so far, while catching up.
+    caught: Option<String>,
 }
 
 impl Resume for Follow {
@@ -855,7 +864,9 @@ impl Resume for Follow {
             Update::Saved { seq, event } => {
                 self.after = seq;
                 self.text.clear();
+                self.thinking.clear();
                 self.catching_up = false;
+                self.caught = None;
                 vec![Update::Saved { seq, event }]
             }
             Update::Waiting(texts) if texts == self.waiting => vec![],
@@ -865,26 +876,44 @@ impl Resume for Follow {
             }
             Update::Live(Live::Restart) => {
                 self.text.clear();
+                self.thinking.clear();
                 self.catching_up = false;
+                self.caught = None;
                 vec![Update::Live(Live::Restart)]
             }
+            Update::Live(Live::Thinking(thinking)) if self.catching_up => {
+                self.caught = Some(thinking);
+                vec![]
+            }
             Update::Live(Live::Text(text)) if std::mem::take(&mut self.catching_up) => {
+                let thinking = self.caught.take().unwrap_or_default();
+                let rests = thinking
+                    .strip_prefix(self.thinking.as_str())
+                    .zip(text.strip_prefix(self.text.as_str()));
                 let mut pass = Vec::new();
-                let rest = match text.strip_prefix(self.text.as_str()) {
-                    Some(rest) => rest.to_owned(),
+                let (more, rest) = match rests {
+                    Some((more, rest)) => (more.to_owned(), rest.to_owned()),
                     None => {
                         // The reply started again while the connection was lost.
-                        if !self.text.is_empty() {
+                        if !self.text.is_empty() || !self.thinking.is_empty() {
                             pass.push(Update::Live(Live::Restart));
                         }
-                        text.clone()
+                        (thinking.clone(), text.clone())
                     }
                 };
-                self.text = text;
+                (self.thinking, self.text) = (thinking, text);
+                if !more.is_empty() {
+                    pass.push(Update::Live(Live::Thinking(more)));
+                }
                 if !rest.is_empty() {
                     pass.push(Update::Live(Live::Text(rest)));
                 }
                 pass
+            }
+            Update::Live(Live::Thinking(thinking)) if thinking.is_empty() => vec![],
+            Update::Live(Live::Thinking(thinking)) => {
+                self.thinking.push_str(&thinking);
+                vec![Update::Live(Live::Thinking(thinking))]
             }
             Update::Live(Live::Text(text)) if text.is_empty() => vec![],
             Update::Live(Live::Text(text)) => {
@@ -914,7 +943,9 @@ mod tests {
             after: 0,
             waiting: Vec::new(),
             text: String::new(),
+            thinking: String::new(),
             catching_up: false,
+            caught: None,
         }
     }
 
@@ -984,7 +1015,22 @@ mod tests {
         // The reply started again while the connection was lost.
         follow.lost();
         let restart = Update::Live(Live::Restart);
-        assert_eq!(follow.pass(text("Hi")), Some(vec![restart, text("Hi")]));
+        assert_eq!(
+            follow.pass(text("Hi")),
+            Some(vec![restart.clone(), text("Hi")])
+        );
+
+        // The thinking before it, likewise.
+        let thinking = |text: &str| Update::Live(Live::Thinking(text.into()));
+        assert_eq!(follow.pass(restart.clone()), Some(vec![restart.clone()]));
+        assert_eq!(follow.pass(thinking("Pl")), Some(vec![thinking("Pl")]));
+        follow.lost();
+        assert_eq!(follow.pass(thinking("Plan")), Some(vec![]));
+        assert_eq!(follow.pass(text("")), Some(vec![thinking("an")]));
+        assert_eq!(follow.pass(text("So")), Some(vec![text("So")]));
+        follow.lost();
+        assert_eq!(follow.pass(thinking("Look")), Some(vec![]));
+        assert_eq!(follow.pass(text("")), Some(vec![restart, thinking("Look")]));
     }
 
     #[test]

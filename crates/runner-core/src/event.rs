@@ -149,8 +149,26 @@ pub enum Outcome {
 pub enum Live {
     /// More of the reply being written.
     Text(String),
+    /// More of the model's summary of its thinking, which comes before the
+    /// reply. Once the reply is saved, [`thinking`] reads it from there.
+    Thinking(String),
     /// The reply is being asked for again; drop what was shown of it.
     Restart,
+}
+
+/// The model's summary of its thinking before a reply, from the reply's
+/// `native` form. Empty if there is none, or rig no longer reads it.
+pub fn thinking(native: &Value) -> String {
+    let Ok(Message::Assistant(turn)) = Message::deserialize(native) else {
+        return String::new();
+    };
+    let parts = turn.content.iter().filter_map(|part| match part {
+        AssistantContent::Reasoning(reasoning) if !reasoning.text.trim().is_empty() => {
+            Some(reasoning.text.trim())
+        }
+        _ => None,
+    });
+    parts.collect::<Vec<_>>().join("\n\n")
 }
 
 /// The tool calls in `events` that have no result yet, in order.

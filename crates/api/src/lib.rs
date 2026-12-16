@@ -93,6 +93,10 @@ pub struct Run {
     pub repo: String,
     pub branch: String,
     pub model: String,
+    /// How hard its model thinks, as ChatGPT names the level, or None for as
+    /// it does by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub status: Status,
     /// Why its runner went away, for the user, if it is interrupted.
     #[serde(default)]
@@ -138,6 +142,8 @@ pub struct NewRun {
     pub branch: String,
     pub prompt: String,
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl NewRun {
@@ -148,6 +154,7 @@ impl NewRun {
             branch: branch.into(),
             prompt: prompt.into(),
             model: model.into(),
+            effort: None,
         }
     }
 
@@ -174,11 +181,16 @@ impl NewRun {
         if !plain(model) {
             return bad("Choose a model.");
         }
+        let effort = self.effort.as_deref().map(str::trim);
+        if effort.is_some_and(|effort| !plain(effort)) {
+            return bad("Choose how hard the model thinks.");
+        }
         Ok(Self {
             repo: repo.into(),
             branch: branch.into(),
             prompt: self.prompt.trim().into(),
             model: model.into(),
+            effort: effort.map(Into::into),
             ..self
         })
     }
@@ -197,6 +209,9 @@ pub struct ChangeRun {
     /// For its turns from the next one on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// How hard the model thinks, from the next turn on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl ChangeRun {
@@ -204,6 +219,7 @@ impl ChangeRun {
     pub fn checked(self) -> Result<Self> {
         let title = self.title.map(|text| title(text.trim()));
         let model = self.model.map(|model| model.trim().to_owned());
+        let effort = self.effort.map(|effort| effort.trim().to_owned());
         let bad = |message: &str| Err(Error::new(Code::BadRequest, message));
         if title.as_ref().is_some_and(String::is_empty) {
             return bad("Give the run a name.");
@@ -211,7 +227,14 @@ impl ChangeRun {
         if model.as_ref().is_some_and(|model| !plain(model)) {
             return bad("Choose a model.");
         }
-        Ok(Self { title, model })
+        if effort.as_ref().is_some_and(|effort| !plain(effort)) {
+            return bad("Choose how hard the model thinks.");
+        }
+        Ok(Self {
+            title,
+            model,
+            effort,
+        })
     }
 }
 
@@ -273,7 +296,62 @@ pub enum Update {
 )]
 enum LiveForm {
     Text(String),
+    Thinking(String),
     Restart,
+}
+
+/// How much a watcher has been shown of the reply being written: the event
+/// it follows, how often it had started again, and how many bytes of its
+/// thinking and of its text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    pub after: i64,
+    pub restarts: i64,
+    pub thinking: usize,
+    pub text: usize,
+}
+
+/// What shows a watcher who saw `shown`, or nothing yet, the reply that
+/// follows event `after` as it is now, and how much it is shown then. A watch
+/// always starts with the reply so far.
+pub fn catch_up(
+    shown: Option<Shown>,
+    after: i64,
+    restarts: i64,
+    thinking: &str,
+    text: &str,
+) -> (Vec<Update>, Shown) {
+    let now = Shown {
+        after,
+        restarts,
+        thinking: thinking.len(),
+        text: text.len(),
+    };
+    let rest = |all: &str, from: usize| all.get(from..).map(str::to_owned);
+    let mut updates = Vec::new();
+    let more = shown.filter(|shown| shown.after == after && shown.restarts == restarts);
+    match more.and_then(|shown| Some((rest(thinking, shown.thinking)?, rest(text, shown.text)?))) {
+        Some((thinking, text)) => {
+            if !thinking.is_empty() {
+                updates.push(Update::Live(Live::Thinking(thinking)));
+            }
+            if !text.is_empty() {
+                updates.push(Update::Live(Live::Text(text)));
+            }
+        }
+        None => {
+            if shown.is_some_and(|shown| shown.after == after) {
+                updates.push(Update::Live(Live::Restart));
+            }
+            if !thinking.is_empty() {
+                updates.push(Update::Live(Live::Thinking(thinking.into())));
+            }
+            if shown.is_none() || !text.is_empty() {
+                updates.push(Update::Live(Live::Text(text.into())));
+            }
+        }
+    }
+    (updates, now)
 }
 
 /// What the server holds of the ChatGPT sign-in. Never the tokens.

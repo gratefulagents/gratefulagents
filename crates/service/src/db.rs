@@ -23,6 +23,8 @@ pub struct Run {
     /// The separate copy of the user's folder that is in, if it is in one.
     pub worktree: Option<Worktree>,
     pub model: String,
+    /// How hard its model thinks, or None for as it does by default.
+    pub effort: Option<String>,
     pub status: Status,
     /// The commands its agent left running, each in a line. They end with the
     /// app, so they are not saved.
@@ -116,6 +118,7 @@ impl Db {
         &self,
         workspace: &str,
         model: &str,
+        effort: Option<&str>,
         prompt: &str,
         worktree: Option<&Worktree>,
     ) -> Result<Run> {
@@ -125,6 +128,7 @@ impl Db {
             workspace: workspace.to_owned(),
             worktree: worktree.cloned(),
             model: model.to_owned(),
+            effort: effort.map(Into::into),
             status: Status::Running,
             commands: Vec::new(),
             updated_at: now(),
@@ -132,8 +136,8 @@ impl Db {
         let mut tx = self.0.begin().await?;
         sqlx::query(
             "INSERT INTO runs
-                (id, title, workspace, model, status, created_at, updated_at, worktree)
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $7)",
+                (id, title, workspace, model, status, created_at, updated_at, worktree, effort)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)",
         )
         .bind(&run.id)
         .bind(&run.title)
@@ -142,6 +146,7 @@ impl Db {
         .bind(run.status.as_str())
         .bind(run.updated_at)
         .bind(worktree.map(serde_json::to_string).transpose()?)
+        .bind(&run.effort)
         .execute(&mut *tx)
         .await?;
         insert_input(&mut tx, &run.id, &user(prompt)).await?;
@@ -149,20 +154,24 @@ impl Db {
         Ok(run)
     }
 
-    /// Give the run another title or model, which does not count as activity.
+    /// Give the run another title, model or level of thinking, which does
+    /// not count as activity.
     pub async fn change_run(
         &self,
         run: &str,
         title: Option<&str>,
         model: Option<&str>,
+        effort: Option<&str>,
     ) -> Result<()> {
         sqlx::query(
-            "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model)
+            "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model),
+                effort = COALESCE($4, effort)
              WHERE id = $1 RETURNING id",
         )
         .bind(run)
         .bind(title)
         .bind(model)
+        .bind(effort)
         .fetch_optional(&self.0)
         .await?
         .with_context(|| format!("there is no run {run}"))?;
@@ -465,6 +474,7 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .transpose()
             .context("could not read where a run works")?,
         model: row.try_get("model")?,
+        effort: row.try_get("effort")?,
         status: Status::ALL
             .into_iter()
             .find(|known| known.as_str() == status)

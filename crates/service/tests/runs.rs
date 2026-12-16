@@ -13,6 +13,7 @@ use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
+use runner_core::setup::Defaults;
 use serde_json::{Value, json};
 use service::{Run, Service, Status, TokenSource, Update};
 use tempfile::TempDir;
@@ -816,6 +817,11 @@ async fn the_reviewer_allows_a_command() {
         reply(&[says("Done.")]),
     ])
     .await;
+    let thinks = Defaults {
+        effort: Some("xhigh".into()),
+        ..Defaults::default()
+    };
+    fixture.service.set_defaults(&thinks).unwrap();
     let run = fixture.start("Log that it ran").await;
     let updates = until(&fixture.service, &run, finished).await;
     assert_eq!(times_run(&fixture), 1);
@@ -836,6 +842,12 @@ async fn the_reviewer_allows_a_command() {
     let shown = shown(&requests[1]);
     assert_eq!(shown["user_messages"], json!(["Log that it ran"]));
     assert_eq!(shown["action"]["arguments"]["command"], "echo ran >> log");
+    // The agent thinks as hard as the user chose; the reviewer as its model
+    // does by default, whatever that is.
+    for agent in [&requests[0], &requests[2]] {
+        assert_eq!(body(agent)["reasoning"]["effort"], "xhigh");
+    }
+    assert_eq!(body(&requests[1]).get("reasoning"), None);
 }
 
 #[tokio::test]
@@ -1132,19 +1144,20 @@ async fn runs_here_can_get_their_tokens_elsewhere() {
     assert_eq!(sent(1), format!("Bearer {TOKEN}"));
 }
 
-fn models(ids: &[&str]) -> MockHttpResponse {
-    let model = |id: &&str| {
-        json!({"slug": id, "display_name": id, "visibility": "list",
-                                     "context_window": 272_000})
-    };
-    let models: Vec<Value> = ids.iter().map(model).collect();
-    MockHttpResponse::success(json!({"models": models}).to_string())
-}
-
 #[tokio::test]
 async fn a_run_gets_another_name_and_goes_on_with_another_model() {
+    let level = |effort: &str| json!({"effort": effort, "description": effort});
+    let model = |id: &str, levels: &[&str], own: &str| {
+        let levels: Vec<Value> = levels.iter().map(|effort| level(effort)).collect();
+        json!({"slug": id, "display_name": id, "visibility": "list", "context_window": 272_000,
+               "supported_reasoning_levels": levels, "default_reasoning_level": own})
+    };
+    let models = json!({"models": [
+        model("gpt-test", &["low", "high"], "low"),
+        model("gpt-other", &["low", "medium"], "medium"),
+    ]});
     let fixture = Fixture::new([
-        models(&["gpt-test", "gpt-other"]),
+        MockHttpResponse::success(models.to_string()),
         reply(&[says("One.")]),
         reply(&[says("Two.")]),
     ])
@@ -1153,14 +1166,24 @@ async fn a_run_gets_another_name_and_goes_on_with_another_model() {
     // The list is asked for once in a while only.
     assert_eq!(service.models().await.unwrap()[1].id, "gpt-other");
     service.models().await.unwrap();
+    let thinks = Defaults {
+        effort: Some("high".into()),
+        ..Defaults::default()
+    };
+    service.set_defaults(&thinks).unwrap();
+    assert_eq!(service.effort_for("gpt-test").as_deref(), Some("high"));
+    // One that cannot think that hard thinks as it does by default.
+    assert_eq!(service.effort_for("gpt-other").as_deref(), Some("medium"));
 
     let run = fixture.start("Say one").await;
     until(service, &run, finished).await;
     let before = now(service, &run).await;
     service.rename_run(&run.id, " Counting\nup").await.unwrap();
     service.set_run_model(&run.id, "gpt-other").await.unwrap();
+    service.set_run_effort(&run.id, "low").await.unwrap();
     let after = now(service, &run).await;
     assert_eq!((&*after.title, &*after.model), ("Counting", "gpt-other"));
+    assert_eq!(after.effort.as_deref(), Some("low"));
     assert_eq!(after.updated_at, before.updated_at, "it is not activity");
     service.send_message(&run.id, "and two").await.unwrap();
     until(
@@ -1173,12 +1196,15 @@ async fn a_run_gets_another_name_and_goes_on_with_another_model() {
     let asked = fixture.http.requests();
     assert_eq!(asked.len(), 3);
     assert_eq!(body(&asked[1])["model"], "gpt-test");
+    assert_eq!(body(&asked[1])["reasoning"]["effort"], "high");
     assert_eq!(body(&asked[2])["model"], "gpt-other");
+    assert_eq!(body(&asked[2])["reasoning"]["effort"], "low");
     assert!(body(&asked[2])["input"].to_string().contains("One."));
 
     assert!(service.rename_run(&run.id, " ").await.is_err());
     assert!(service.rename_run("none", "x").await.is_err());
     assert!(service.set_run_model(&run.id, "").await.is_err());
+    assert!(service.set_run_effort(&run.id, " ").await.is_err());
 }
 
 #[tokio::test]

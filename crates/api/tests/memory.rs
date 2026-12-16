@@ -127,6 +127,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
             tokens: client.clone(),
             http,
             model,
+            effort: None,
         },
         tools: Tools {
             outputs: workspace.join(".outputs"),
@@ -210,7 +211,7 @@ fn shows_no_text_twice(updates: &[Update]) {
                 }
                 shown.clear();
             }
-            Update::Waiting(_) => {}
+            Update::Live(Live::Thinking(_)) | Update::Waiting(_) => {}
         }
     }
 }

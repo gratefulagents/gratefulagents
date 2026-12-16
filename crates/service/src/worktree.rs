@@ -206,6 +206,7 @@ impl Service {
         let _given_up = given_up.clone().drop_guard();
         let (service, folder) = (self.clone(), folder.to_owned());
         let (start, model) = (start.clone(), model.to_owned());
+        let effort = self.effort_for(&model);
         // Goes on by itself if this is dropped, to clear up.
         let work = async move {
             let root = service.new_root(&folder).await?;
@@ -218,11 +219,13 @@ impl Service {
                     Err(anyhow::anyhow!("the copy was not wanted any more"))
                 }
                 Ok((workspace, worktree)) => {
-                    let created =
-                        service
-                            .0
-                            .db
-                            .create_run(&workspace, &model, &prompt, Some(&worktree));
+                    let created = service.0.db.create_run(
+                        &workspace,
+                        &model,
+                        effort.as_deref(),
+                        &prompt,
+                        Some(&worktree),
+                    );
                     created.await
                 }
                 Err(error) => Err(error),
