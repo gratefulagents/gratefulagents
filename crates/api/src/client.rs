@@ -189,6 +189,16 @@ impl RunnerClient {
         Self::with(server, run, Token::File(path.into()))
     }
 
+    /// With the token `source` gives, asked again for each request: in a pod,
+    /// from a process the agent's commands cannot reach.
+    pub fn with_token_source(
+        server: &str,
+        run: &str,
+        source: impl Fn() -> std::io::Result<String> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::with(server, run, Token::Source(Arc::new(source)))
+    }
+
     fn with(server: &str, run: &str, token: Token) -> Result<Self> {
         Ok(Self {
             http: Http::new(server, token, Duration::from_secs(300))?,
@@ -377,6 +387,7 @@ enum Repeat {
 enum Token {
     Fixed(String),
     File(PathBuf),
+    Source(Arc<dyn Fn() -> std::io::Result<String> + Send + Sync>),
 }
 
 #[derive(Clone)]
@@ -520,6 +531,13 @@ impl Http {
                 .map_err(|error| {
                     let message =
                         format!("Could not read the token in {}: {error}", path.display());
+                    Error::new(Code::Unauthorized, message)
+                })?
+                .trim()
+                .to_owned(),
+            Token::Source(source) => source()
+                .map_err(|error| {
+                    let message = format!("Could not get the pod's token: {error}");
                     Error::new(Code::Unauthorized, message)
                 })?
                 .trim()
