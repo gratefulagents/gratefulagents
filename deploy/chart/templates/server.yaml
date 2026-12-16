@@ -28,8 +28,9 @@ spec:
     spec:
       serviceAccountName: {{ .Release.Name }}-server
       enableServiceLinks: false
-      # It stops within 20 seconds of being told to.
-      terminationGracePeriodSeconds: 30
+      # It may take 55 seconds to stop, while it saves a ChatGPT sign-in it
+      # was refreshing. Cut short, the user would be signed out.
+      terminationGracePeriodSeconds: 70
       # The server image's user.
       securityContext:
         runAsNonRoot: true
