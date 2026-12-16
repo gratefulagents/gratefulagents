@@ -28,8 +28,7 @@ use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{Answer, Answerer, Call, Event};
 
 /// The model that reviews, or None for the run's own. Codex uses
-/// "codex-auto-review"; nobody has checked whether a ChatGPT sign-in like
-/// ours may call it.
+/// "codex-auto-review", which our ChatGPT sign-in may call too.
 pub const MODEL: Option<&str> = None;
 
 /// How long a review may take before the user is asked instead. Codex's.
