@@ -779,7 +779,7 @@ impl App {
                 false => "What the run changed, since it started",
             })
             .on_click(cx.listener(|this, _, _, cx| this.toggle_review(cx)));
-        Some(div().flex_none().child(button).into_any_element())
+        Some(div().flex_none().ml_auto().child(button).into_any_element())
     }
 
     /// That comments go with the next message, above the message box.
