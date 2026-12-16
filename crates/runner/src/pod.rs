@@ -6,7 +6,9 @@
 //! that reads the pod's token. The second does the work, and it and all it
 //! starts are kept from the token ([`confine`]): the agent runs what a
 //! repository or a web page talks it into, and the token reaches the user's
-//! ChatGPT sign-in.
+//! ChatGPT sign-in. The user's GitHub token stays in the second, which lends
+//! it to the agent's commands only through [`gate`], where every change on
+//! GitHub is checked first.
 //!
 //! Exit codes, as [`api::pod`] has them: [`DONE`] when the pod has nothing
 //! more to do, any other when its container should start again.
@@ -22,6 +24,7 @@
 //! ([`note`]).
 
 mod confine;
+mod gate;
 mod init;
 mod repo;
 
@@ -35,6 +38,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use api::{Code, LeftRunning, Loaded, RunnerClient, Told};
+use gate::{Gate, Said};
 use nix::unistd::{ForkResult, fork};
 use rig_core::http_client::DynHttpClient;
 use runner_core::Store;
@@ -220,6 +224,13 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
         },
         () = &mut end => return ENDED,
     };
+    let gate = match Gate::start(&settings.work).await {
+        Ok(gate) => gate,
+        Err(error) => {
+            eprintln!("runner pod: could not open the way to GitHub: {error:#}");
+            return AGAIN;
+        }
+    };
     let commands = Arc::new(Commands::default());
     let showing = tokio::spawn(show_running(client.clone(), commands.watch()));
     let _showing = AbortOnDropHandle::new(showing);
@@ -237,7 +248,7 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
                     return AGAIN;
                 }
             }
-            if let Err(code) = turn(&settings, &client, &commands, end.as_mut()).await {
+            if let Err(code) = turn(&settings, &client, &commands, &gate, end.as_mut()).await {
                 return code;
             }
         }
@@ -293,13 +304,14 @@ async fn turn(
     settings: &Settings,
     client: &RunnerClient,
     commands: &Arc<Commands>,
+    gate: &Gate,
     end: impl Future<Output = ()>,
 ) -> Result<(), u8> {
     let cancel = CancellationToken::new();
     let (tell, mut told) = watch::channel(None);
     let listening = tokio::spawn(listen(client.clone(), cancel.clone(), tell));
     let _listening = AbortOnDropHandle::new(listening);
-    let job = run(settings, client, commands, &cancel);
+    let job = run(settings, client, commands, gate, &cancel);
     tokio::pin!(job);
     // Dropping the job stops the command it waits for, children and all.
     tokio::select! {
@@ -366,6 +378,7 @@ async fn run(
     settings: &Settings,
     client: &RunnerClient,
     commands: &Arc<Commands>,
+    gate: &Gate,
     cancel: &CancellationToken,
 ) -> Result<(), u8> {
     let loaded = match client.load().await {
@@ -395,19 +408,38 @@ async fn run(
     let note = workspace
         .as_ref()
         .and_then(|workspace| note(&loaded, workspace));
+    let model = || ChatGpt {
+        tokens: client.clone(),
+        http: settings.model_http(),
+        model: loaded.run.model.clone(),
+        effort: loaded.run.effort.clone(),
+    };
+    let workspace = workspace.map_or_else(|| repo::path(&settings.work), |w| w.path);
+    let said = Said::default();
+    // Commands reach GitHub through the gate, which alone holds the token.
+    let env = match &loaded.github {
+        Some(github) => {
+            gate.turn(gate::Turn {
+                github: github.clone(),
+                model: model(),
+                workspace: workspace.clone(),
+                repo: loaded.run.repo.clone(),
+                branch: loaded.run.branch.clone(),
+                said: said.clone(),
+            });
+            gate.variables(github)
+        }
+        None => Vec::new(),
+    };
     let agent = Agent {
         store: PodStore {
             client: client.clone(),
             note,
+            said,
         },
-        model: ChatGpt {
-            tokens: client.clone(),
-            http: settings.model_http(),
-            model: loaded.run.model.clone(),
-            effort: loaded.run.effort.clone(),
-        },
+        model: model(),
         tools: Tools {
-            workspace: workspace.map_or_else(|| repo::path(&settings.work), |w| w.path),
+            workspace,
             outputs: settings.work.join("outputs"),
             commands: commands.clone(),
             // The pod is the limit.
@@ -420,6 +452,7 @@ async fn run(
             // As the server has it now, so a new token works from the user's
             // next message on.
             github: loaded.github.clone(),
+            env,
         },
     };
     match agent.run(cancel).await {
@@ -475,15 +508,27 @@ fn note(loaded: &Loaded, workspace: &repo::Workspace) -> Option<(usize, Event)> 
 }
 
 /// The run's events through the server, with the note about a new clone put
-/// where the clone was made.
+/// where the clone was made. What the user says is told to the gate too.
 struct PodStore {
     client: RunnerClient,
     note: Option<(usize, Event)>,
+    said: Said,
+}
+
+impl PodStore {
+    /// Tell the gate of `events`, which the user said, and return them.
+    fn heard(&self, events: Vec<Event>) -> Vec<Event> {
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        said.extend(events.iter().cloned());
+        events
+    }
 }
 
 impl Store for PodStore {
     async fn load(&self) -> Result<Vec<Event>> {
         let mut events = Store::load(&self.client).await?;
+        // The note is not the user's.
+        *self.said.lock().unwrap_or_else(PoisonError::into_inner) = events.clone();
         if let Some((at, note)) = &self.note
             && *at <= events.len()
         {
@@ -493,7 +538,7 @@ impl Store for PodStore {
     }
 
     async fn take_inputs(&self) -> Result<Vec<Event>> {
-        self.client.take_inputs().await
+        Ok(self.heard(self.client.take_inputs().await?))
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
@@ -505,11 +550,13 @@ impl Store for PodStore {
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
-        self.client.finish(outcome).await
+        Ok(self.heard(self.client.finish(outcome).await?))
     }
 
     async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
-        self.client.wait(question).await
+        let more = self.client.wait(question.clone()).await?;
+        self.heard(question.into_iter().collect());
+        Ok(self.heard(more))
     }
 
     fn live(&self, live: Live) {

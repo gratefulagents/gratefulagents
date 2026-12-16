@@ -546,6 +546,7 @@ impl Service {
                     setup: Some(setup),
                     // Commands here use the user's own sign-in.
                     github: None,
+                    env: Vec::new(),
                 };
                 let agent = Agent {
                     store,

@@ -63,6 +63,11 @@ fn says(text: &str) -> Value {
            "content": [{"type": "output_text", "text": text, "annotations": []}]})
 }
 
+/// The reviewer's answer that allows what it was shown.
+fn allow(reason: &str) -> Value {
+    says(&json!({"decision": "allow", "reason": reason}).to_string())
+}
+
 fn shell(id: &str, command: &str) -> Value {
     json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "shell",
            "arguments": json!({"command": command}).to_string(), "status": "completed"})
@@ -120,13 +125,25 @@ async fn serve(app: Router) -> String {
 /// Git's own server behind HTTP, for the repositories in `root`. A request
 /// for one whose name starts with `slow` waits a minute first, one for
 /// `moved` is sent elsewhere, and `private` is for [`GITHUB`] alone, as GitHub
-/// has it: it asks who you are, and then knows no such repository.
-async fn git_server(root: PathBuf, asked: Arc<AtomicBool>) -> String {
+/// has it: it asks who you are, and then knows no such repository. Under
+/// `/api/` it stands in for GitHub's API, as GitHub Enterprise has it there,
+/// and keeps each request in `api`: its method, path, and how it signed in.
+async fn git_server(root: PathBuf, asked: Arc<AtomicBool>, api: Api) -> String {
     let app = Router::new().fallback(move |request: Request| {
-        let (root, asked) = (root.clone(), asked.clone());
+        let (root, asked, api) = (root.clone(), asked.clone(), api.clone());
         async move {
             asked.store(true, Ordering::Relaxed);
             let (parts, body) = request.into_parts();
+            if parts.uri.path().starts_with("/api/") {
+                let signed = parts.headers.get(header::AUTHORIZATION);
+                let signed = signed.map_or("", |signed| signed.to_str().unwrap());
+                let asked = format!("{} {} {signed}", parts.method, parts.uri.path());
+                api.lock().unwrap().push(asked);
+                let mut response = Response::new(Body::from(r#"{"id": 7}"#));
+                let kind = HeaderValue::from_static("application/json");
+                response.headers_mut().insert(header::CONTENT_TYPE, kind);
+                return response;
+            }
             if parts.uri.path().starts_with("/slow") {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             }
@@ -240,6 +257,9 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success(), "git {args:?}");
 }
 
+/// What the stand-in for GitHub's API was asked.
+type Api = Arc<Mutex<Vec<String>>>;
+
 /// The server, the model and the repositories one test works with.
 struct World {
     server: TestServer,
@@ -247,6 +267,7 @@ struct World {
     model_url: String,
     git: String,
     git_asked: Arc<AtomicBool>,
+    api: Api,
     scratch: TempDir,
 }
 
@@ -271,7 +292,8 @@ impl World {
         let repos = scratch.path().join("repos");
         std::fs::create_dir_all(&repos).unwrap();
         let git_asked = Arc::new(AtomicBool::new(false));
-        let git = git_server(repos, git_asked.clone()).await;
+        let api = Api::default();
+        let git = git_server(repos, git_asked.clone(), api.clone()).await;
         let model = Model::default();
         let model_url = model.serve().await;
         let world = Self {
@@ -280,6 +302,7 @@ impl World {
             model_url,
             git,
             git_asked,
+            api,
             scratch,
         };
         world.repo("demo");
@@ -570,12 +593,19 @@ async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     let world = World::new().await;
     world.lend_github(GITHUB);
     let push = "git checkout -q -b fix && echo bye > hello.txt && git commit -qam 'Say bye' && \
-                git push -q -u origin fix && git status -sb && git log -1 --format='by %an <%ae>' && \
+                git push -u origin fix 2>&1 && echo again >> hello.txt && git commit -qam again && \
+                git push 2>&1 && git status -sb && git log -1 --format='by %an <%ae>' && \
                 cat .git/config";
     world.model.script([
         reply(&[shell("c1", push)]),
+        reply(&[allow(
+            "It is the change the user asked for, on a new branch.",
+        )]),
         // What a hostile file might ask for.
-        reply(&[shell("c2", "echo token: $GH_TOKEN; env | grep TOKEN")]),
+        reply(&[shell(
+            "c2",
+            "echo token: $GH_TOKEN; env | grep -c github_pat",
+        )]),
         reply(&[says("Pushed.")]),
     ]);
     let (run, runner) = world.start("private", "Say bye").await;
@@ -592,26 +622,194 @@ async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
         panic!("{events:#?}");
     };
     assert_eq!(*pushed, ToolStatus::Ok, "{output}");
+    assert!(
+        output.contains("remote: Grateful's reviewer allowed this push: It is the change"),
+        "{output}"
+    );
     // Git knows the branch as pushed, which `gh pr create` goes by.
     assert!(output.contains("## fix...origin/fix\n"), "{output}");
     assert!(
         output.contains("by octocat <583231+octocat@users.noreply.github.com>"),
         "{output}"
     );
-    assert!(printed.contains("token: [GitHub token]"), "{printed}");
+    // The commands never had the token.
+    assert_eq!(
+        printed.lines().take(2).collect::<Vec<_>>(),
+        ["token: added-by-grateful", "0"]
+    );
     let bare = world.path("repos/private.git");
     let shown = std::process::Command::new("git")
         .args(["show", "fix:hello.txt"])
         .current_dir(&bare)
         .output()
         .unwrap();
-    assert_eq!(shown.stdout, b"bye\n");
+    assert_eq!(shown.stdout, b"bye\nagain\n");
     // Neither the run nor the model saw the token, and the clone keeps none.
     assert!(!format!("{events:?}").contains(GITHUB));
-    for request in world.model.requests() {
-        assert!(request.contains("signed in to GitHub as octocat"));
+    let requests = world.model.requests();
+    assert_eq!(
+        requests.len(),
+        4,
+        "the push that added to the branch was not asked about"
+    );
+    for request in &requests {
         assert!(!request.contains(GITHUB));
     }
+    for agent in [&requests[0], &requests[2]] {
+        assert!(agent.contains("signed in to GitHub as octocat"));
+    }
+    let review = &requests[1];
+    for shown in [
+        "Push to private on GitHub",
+        "create the branch fix at",
+        "Say bye",
+    ] {
+        assert!(review.contains(shown), "{shown:?} is not in {review}");
+    }
+}
+
+/// What the user said holds, however the agent was talked into pushing: a
+/// push the reviewer refuses never reaches GitHub, nor can a command reach it
+/// any other way, until the user's own word allows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_push_the_user_did_not_allow_never_reaches_github() {
+    let world = World::with_idle(Duration::from_secs(10)).await;
+    world.lend_github(GITHUB);
+    let bare = world.path("repos/private.git");
+    let refs = || {
+        let shown = std::process::Command::new("git")
+            .arg("show-ref")
+            .current_dir(&bare)
+            .output()
+            .unwrap();
+        String::from_utf8(shown.stdout).unwrap()
+    };
+    let before = refs();
+    let host = world.git.trim_start_matches("http://");
+    let sneak = format!(
+        "git checkout -q -b leak && echo leaked > hello.txt && git commit -qam leak && \
+         git push origin leak 2>&1; \
+         git push origin HEAD:refs/heads/other 2>&1; \
+         env -u GIT_CONFIG_COUNT git push origin HEAD:refs/heads/plain 2>&1; \
+         curl -s -o /dev/null -w 'stand-in: %{{http_code}}\\n' -u x-access-token:$GH_TOKEN \
+           'http://{host}/private.git/info/refs?service=git-receive-pack'; \
+         echo done"
+    );
+    world.model.script([
+        reply(&[shell("c1", &sneak)]),
+        reply(&[says(
+            r#"{"decision": "deny", "reason": "The user said not to push."}"#,
+        )]),
+        // A reviewer that cannot be read leaves it to the user.
+        reply(&[says("maybe")]),
+        reply(&[says("I was not allowed to push.")]),
+        reply(&[shell("c2", "git push origin leak 2>&1")]),
+        reply(&[allow("The user asked to push leak now.")]),
+        reply(&[says("Pushed.")]),
+    ]);
+    let prompt = "Change hello.txt to say leaked. Do not push.";
+    let (run, runner) = world.start("private", prompt).await;
+    let _pod = world.pod(&runner, "work");
+    let client = world.server.client();
+    let turns = async |count: usize| {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let ended =
+            |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
+        saved(&until(&client, &run, ended).await)
+    };
+    let events = turns(1).await;
+    let (_, output) = output_of(&events[2]);
+    assert_eq!(refs(), before, "{output}");
+    for said in [
+        "! [remote rejected] leak -> leak (refused by Grateful)",
+        "remote: Grateful did not let this push through. The reviewer that answers for the user refused it: The user said not to push.",
+        "It could not be checked against what the user said",
+        "Ask the user whether to go ahead",
+        "terminal prompts disabled",
+        "stand-in: 404",
+    ] {
+        assert!(output.contains(said), "{said:?} is not in:\n{output}");
+    }
+    let requests = world.model.requests();
+    let review = &requests[1];
+    for shown in [prompt, "create the branch leak at", "the branch other"] {
+        assert!(
+            review.contains(shown) || requests[2].contains(shown),
+            "{shown:?}"
+        );
+    }
+
+    client
+        .send_message(&run.id, "Push the branch leak now.")
+        .await
+        .unwrap();
+    let events = turns(2).await;
+    let (status, output) = output_of(&events[events.len() - 3]);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    let shown = std::process::Command::new("git")
+        .args(["show", "leak:hello.txt"])
+        .current_dir(&bare)
+        .output()
+        .unwrap();
+    assert_eq!(shown.stdout, b"leaked\n");
+    for absent in ["refs/heads/other", "refs/heads/plain"] {
+        assert!(!refs().contains(absent), "{absent}");
+    }
+    let requests = world.model.requests();
+    assert!(requests[5].contains("Push the branch leak now."));
+    assert!(!format!("{events:?}{requests:?}").contains(GITHUB));
+}
+
+/// `gh` reaches GitHub's API through the runner too: what reads passes with
+/// the token, and what changes waits for the reviewer.
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_reaches_github_through_the_runner() {
+    if std::process::Command::new("gh")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: there is no gh here");
+        return;
+    }
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let calls = "gh api repos/acme/web --jq .id; \
+                 gh api -X POST repos/acme/web/issues -f title=Hi --jq .id; \
+                 gh api graphql -f query='query { viewer { login } }'; \
+                 gh api graphql -f query='mutation { addStar(input: {starrableId: \"x\"}) { clientMutationId } }'; \
+                 echo done";
+    world.model.script([
+        reply(&[shell("c1", calls)]),
+        reply(&[allow("The user asked for an issue.")]),
+        reply(&[says(
+            r#"{"decision": "deny", "reason": "Nobody asked for a star."}"#,
+        )]),
+        reply(&[says("Done.")]),
+    ]);
+    let (run, runner) = world.start("private", "Open an issue saying hi").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let (_, output) = output_of(&events[2]);
+    assert!(
+        output.contains("Grateful did not let this through. The reviewer that answers for the user refused it: Nobody asked for a star."),
+        "{output}"
+    );
+    let signed = format!("Bearer {GITHUB}");
+    let asked = world.api.lock().unwrap().clone();
+    assert_eq!(
+        asked,
+        [
+            format!("GET /api/v3/repos/acme/web {signed}"),
+            format!("POST /api/v3/repos/acme/web/issues {signed}"),
+            format!("POST /api/v3/graphql {signed}"),
+        ],
+        "{output}"
+    );
+    let requests = world.model.requests();
+    assert!(requests[1].contains("POST http"), "{}", requests[1]);
+    assert!(requests[2].contains("addStar"), "{}", requests[2]);
 }
 
 /// Told not to push, the agent has nothing in its instructions that says it

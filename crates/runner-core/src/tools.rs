@@ -53,8 +53,12 @@ pub struct Tools {
     pub mcp: Arc<Servers>,
     /// Grateful's own setup, where the agent may change it.
     pub setup: Option<setup::Shared>,
-    /// What signs commands in to GitHub, where nothing of the user's does.
+    /// The user's access to GitHub, where nothing of theirs signs commands
+    /// in: in a pod. No output shows its token.
     pub github: Option<GitHub>,
+    /// Variables every command gets: in a pod, those that send `git` and
+    /// `gh` to GitHub through the runner, which holds the token.
+    pub env: Vec<(String, String)>,
 }
 
 /// How far a call may reach.
@@ -508,7 +512,7 @@ impl Tools {
             .args(["-lc", &command])
             .current_dir(&self.workspace)
             .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")])
-            .envs(self.github.iter().flat_map(GitHub::variables));
+            .envs(self.env.iter().cloned());
         let output = output_file(&self.outputs, call, "log");
         let session = Session::start(shell, &command, tty == Some(true), reach, output)
             .with_context(|| format!("in {}", self.workspace.display()))?;
@@ -869,6 +873,8 @@ mod tests {
                 id: 1,
                 site: crate::github::SITE.into(),
             }),
+            // As if a command could find the token after all.
+            env: vec![("GH_TOKEN".into(), "github_pat_secret".into())],
         }
     }
 
@@ -913,7 +919,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn commands_have_the_github_token_and_no_output_shows_it() {
+    async fn no_output_shows_the_github_token() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
         // Long enough to be shortened, with the token where the cut is.

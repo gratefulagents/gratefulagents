@@ -56,8 +56,9 @@
 //! - The ChatGPT refresh token goes in with `PUT /v1/login` and never comes
 //!   out. The server is the only place that refreshes.
 //! - The GitHub token goes in with `PUT /v1/github` and comes out only to a
-//!   runner in charge of its run, with [`Loaded`], whose agent's commands use
-//!   it, and to the user's app, which lists and clones repositories with it.
+//!   runner in charge of its run, with [`Loaded`], which adds it to what its
+//!   agent's commands send GitHub, once a change is allowed, and to the user's
+//!   app, which lists and clones repositories with it.
 
 mod client;
 #[cfg(feature = "test-server")]

@@ -407,10 +407,12 @@ impl CloudSettings {
             .child(theme::note(cx).child(match self.state.server {
                 Some(_) => {
                     "Make a token on GitHub: choose who owns the repositories, then “Only select \
-                     repositories”, and paste it here. Commands in a run in the cloud can use \
-                     it, and a run can reach the whole internet, so let it reach no more than \
-                     you need. The server keeps it encrypted, and this app asks for it to list \
-                     and clone your repositories."
+                     repositories”, and paste it here. Runs in the cloud use it through Grateful, \
+                     which lets a push or another change on GitHub through only once it is \
+                     checked against what you asked. Their commands can still read all it \
+                     reaches, and a run can reach the whole internet, so let it reach no more \
+                     than you need. The server keeps it encrypted, and this app asks for it to \
+                     list and clone your repositories."
                 }
                 None => {
                     "Make a token on GitHub: choose who owns the repositories, then “Only select \

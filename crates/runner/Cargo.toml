@@ -6,10 +6,15 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 api = { version = "0.1.0", path = "../api" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.22"
 clap = { version = "4.6.10", features = ["derive", "env"] }
+futures-util = "0.3.34"
 nix = { version = "0.32.0", features = ["process", "signal", "poll", "fs", "term"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }
+serde_json = "1.0.157"
 service = { version = "0.1.0", path = "../service" }
 tokio = { version = "1.54.2", features = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
