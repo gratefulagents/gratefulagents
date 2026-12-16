@@ -1,0 +1,38 @@
+#!/bin/sh
+# Plays the runner in the operator's tests. What it does depends on its
+# runner's attempt, which ends its pod's name.
+set -u
+can() { if "$@" >/dev/null 2>&1; then echo yes; else echo no; fi; }
+
+probe() {
+  server_host=$(echo "$GRATEFUL_SERVER" | sed -E 's#^https?://([^:/]+).*#\1#')
+  postgres_host=$(echo "$server_host" | sed 's/-server\./-postgres./')
+  echo "uid $(id -u)"
+  echo "rootfs $(can touch /owned/probe)"
+  echo "work $(can touch "$GRATEFUL_WORK/probe")"
+  echo "tmp $(can touch /tmp/probe)"
+  echo "default-token $(can test -e /var/run/secrets/kubernetes.io/serviceaccount/token)"
+  echo "token-file $(can test -r "$GRATEFUL_TOKEN_FILE")"
+  echo "env $(env | cut -d= -f1 | sort | tr '\n' ' ')"
+  echo "server $(can wget -q -T 5 -O /dev/null "$GRATEFUL_SERVER/healthz")"
+  echo "internet $(can wget -q -T 5 -O /dev/null http://example.com/)"
+  echo "apiserver $(can nc -z -w 3 kubernetes.default.svc 443)"
+  echo "postgres $(can nc -z -w 3 "$postgres_host" 5432)"
+  echo "other-pod $(can nc -z -w 3 kube-dns.kube-system.svc 9153)"
+  echo "metadata $(can nc -z -w 3 169.254.169.254 80)"
+  token=$(cat "$GRATEFUL_TOKEN_FILE")
+  echo "whoami $(wget -q -T 10 -O - --header "Authorization: Bearer $token" "$GRATEFUL_SERVER/whoami")"
+}
+
+case "${HOSTNAME##*-}" in
+  1) sleep 3 ;;
+  2) exec sleep 3600 ;;
+  3) echo "failing on purpose" >&2; exit 3 ;;
+  4) exec tail /dev/zero ;;
+  5) probe ;;
+  # Fails twice, then finds its count in the work folder and is done.
+  6) count=$(cat "$GRATEFUL_WORK/count" 2>/dev/null || echo 0)
+     echo $((count + 1)) > "$GRATEFUL_WORK/count"
+     [ "$count" -ge 2 ] ;;
+  *) exit 64 ;;
+esac
