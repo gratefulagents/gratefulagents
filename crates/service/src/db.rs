@@ -9,13 +9,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use runner_core::event::{Answer, Answerer, Event, Outcome};
 use runner_core::picture::{Message, Picture};
+use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
 use uuid::Uuid;
 
 use crate::Worktree;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
     pub title: String,
@@ -42,7 +43,7 @@ impl Run {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Running,
     /// Idle until the user answers the question its events end with.
@@ -112,6 +113,22 @@ impl Db {
             .execute(&self.0)
             .await?;
         Ok(())
+    }
+
+    /// `run` again, marked running if it was interrupted meanwhile: an app
+    /// marked it running for an agent to start, and the background process
+    /// that starts it may have just begun, ending all that ran before it.
+    pub async fn resume(&self, run: &str) -> Result<Option<Run>> {
+        sqlx::query(
+            "UPDATE runs SET status = 'running'
+             WHERE id = $1 AND status IN ('running', 'interrupted') RETURNING *",
+        )
+        .bind(run)
+        .fetch_optional(&self.0)
+        .await?
+        .as_ref()
+        .map(read_run)
+        .transpose()
     }
 
     /// A new run, already running, with `prompt` waiting for its agent.

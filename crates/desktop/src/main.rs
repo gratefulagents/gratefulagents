@@ -1,4 +1,5 @@
-//! The desktop app. The service and its agents run in this same process.
+//! The desktop app. Its runs work in a process of its own, which outlasts
+//! it: this program again, started with [`BACKGROUND`].
 
 mod app;
 mod cloud;
@@ -29,9 +30,11 @@ mod tool;
 mod transcript;
 mod usage;
 
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, input, v_flex};
 use gpui_kit::*;
 use service::Service;
@@ -45,6 +48,7 @@ gpui_kit::assets::icon_assets!(
     [
         Ban,
         BookOpen,
+        Bot,
         CircleGauge,
         CircleStop,
         Clock,
@@ -92,7 +96,19 @@ impl AssetSource for Assets {
     }
 }
 
+/// What starts this program as the process the runs work in, followed by the
+/// data folder.
+const BACKGROUND: &str = "--background";
+
 fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|first| first == BACKGROUND) {
+        let home = args
+            .next()
+            .map(PathBuf::from)
+            .context("no data folder given")?;
+        return background(&home);
+    }
     // Agents, the database and the network run on tokio; the window runs on
     // the main thread. Entering the runtime here lets the window start work
     // on it, and tokio's channels carry the results back.
@@ -100,7 +116,13 @@ fn main() -> Result<()> {
     let _entered = runtime.enter();
     let runs = runtime.block_on(async {
         let home = service::default_home()?;
-        let service = Service::open(&home, runner_core::chatgpt::http()).await?;
+        let background = home.clone();
+        let start = move || {
+            let args = [OsStr::new(BACKGROUND), background.as_os_str()];
+            service::start_background(&background, &args)
+        };
+        let http = runner_core::chatgpt::http();
+        let service = Service::attach(&home, http, start).await?;
         let cloud = Cloud::open(&home, service.clone(), keychain(&home));
         anyhow::Ok(Runs::new(service, cloud))
     });
@@ -145,6 +167,18 @@ fn main() -> Result<()> {
         .detach();
     });
     Ok(())
+}
+
+/// Work on the runs in `home`, with no window, while there is anything to do.
+fn background(home: &Path) -> Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let http = runner_core::chatgpt::http();
+    let serving = service::serve(home, http, service::LINGER, cloud::tokens_from);
+    let served = runtime.block_on(serving);
+    if let Err(error) = &served {
+        eprintln!("{error:#}");
+    }
+    served
 }
 
 gpui_kit::actions!([Quit]);

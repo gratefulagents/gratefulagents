@@ -19,6 +19,7 @@ pub mod rules;
 pub mod sandbox;
 pub mod setup;
 pub mod skills;
+pub mod subagents;
 pub mod tools;
 
 use std::future::Future;
@@ -63,6 +64,12 @@ pub trait Store: Send + Sync {
 
     /// Show progress that is not saved. It may be dropped.
     fn live(&self, live: Live);
+
+    /// The events of the run this agent works for as a subagent, which say
+    /// what the user asked and answered. None for the run's own agent.
+    fn works_for(&self) -> Option<&[Event]> {
+        None
+    }
 }
 
 /// Where the agent gets its ChatGPT access token. Asked before every model

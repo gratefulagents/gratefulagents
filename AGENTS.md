@@ -35,4 +35,4 @@ Run these before you say that something is done, and report what they said:
 - GitHub workflows are started by hand only, so never add a trigger for pushes or pull requests.
 
 ## The app
-`cargo run -p desktop` uses the user's own data. To try something, set `GRATEFUL_HOME` to a folder of your own. With `--features driver`, `GPUI_KIT_DRIVER=stdin` takes commands such as `click "label:New run"`, `type "text"` and `screenshot /path.png`.
+`cargo run -p desktop` uses the user's own data. To try something, set `GRATEFUL_HOME` to a folder of your own. Runs on this Mac work in a process apart from the window, `grateful-background`, which the app starts and which goes on after it quits; it ends by itself a minute after nothing works and no app is open, or stop it by its process id. With `--features driver`, `GPUI_KIT_DRIVER=stdin` takes commands such as `click "label:New run"`, `type "text"` and `screenshot /path.png`.

@@ -1,0 +1,333 @@
+//! Runs that work in the background process, apart from the app: they go on
+//! while no app is open, and only this user's programs outside the sandbox
+//! may reach them.
+
+#![cfg(unix)]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rig_core::http_client::DynHttpClient;
+use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::sandbox::Sandbox;
+use serde_json::{Value, json};
+use service::{Run, Service, Status, Update};
+use tempfile::TempDir;
+use tokio::process::Command;
+use tokio::task::JoinHandle;
+
+/// An unsigned token for `acct_1` that expires in 2100.
+const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
+
+fn reply(output: &[Value]) -> MockHttpResponse {
+    let mut events = Vec::new();
+    for (index, item) in output.iter().enumerate() {
+        events.push(
+            json!({"type": "response.output_item.added", "output_index": index, "item": item}),
+        );
+        events.push(
+            json!({"type": "response.output_item.done", "output_index": index, "item": item}),
+        );
+    }
+    events.push(json!({"type": "response.completed", "response": {
+        "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
+        "model": "gpt-test", "output": output,
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+    }}));
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    MockHttpResponse::success_typed(body, "text/event-stream")
+}
+
+fn says(text: &str) -> MockHttpResponse {
+    reply(&[
+        json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+               "content": [{"type": "output_text", "text": text, "annotations": []}]}),
+    ])
+}
+
+fn runs(id: &str, command: &str) -> MockHttpResponse {
+    let arguments = json!({"command": command}).to_string();
+    reply(&[
+        json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id,
+                   "name": "shell", "arguments": arguments, "status": "completed"}),
+    ])
+}
+
+/// A data folder with a sign-in, and the background process for it, which
+/// apps start as often as they need.
+struct Fixture {
+    home: TempDir,
+    workspace: TempDir,
+    model: SequencedHttpClient,
+    /// Each background process started, in order.
+    started: Arc<Mutex<Vec<JoinHandle<anyhow::Result<()>>>>>,
+    linger: Duration,
+}
+
+impl Fixture {
+    fn new(replies: impl IntoIterator<Item = MockHttpResponse>, linger: Duration) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let record = json!({"access_token": TOKEN, "refresh_token": "r", "id_token": null,
+                            "expires_at": 4102444800_i64, "account_id": "acct_1"});
+        std::fs::write(home.path().join("chatgpt.json"), record.to_string()).unwrap();
+        Self {
+            home,
+            workspace: tempfile::tempdir().unwrap(),
+            model: SequencedHttpClient::new(replies),
+            started: Arc::default(),
+            linger,
+        }
+    }
+
+    fn socket(&self) -> PathBuf {
+        self.home.path().join("background.sock")
+    }
+
+    /// An app, which starts a background process in this one if it has to.
+    async fn app(&self) -> Service {
+        let (home, http) = (self.home.path().to_owned(), self.model.clone());
+        let (started, linger) = (self.started.clone(), self.linger);
+        let start = move || {
+            let (home, http) = (home.clone(), DynHttpClient::new(http.clone()));
+            let serving = async move { service::serve(&home, http, linger, |_, _| None).await };
+            started.lock().unwrap().push(tokio::spawn(serving));
+            Ok(())
+        };
+        // Its own model is never asked.
+        let http = DynHttpClient::new(SequencedHttpClient::default());
+        Service::attach(self.home.path(), http, start)
+            .await
+            .unwrap()
+    }
+
+    fn starts(&self) -> usize {
+        self.started.lock().unwrap().len()
+    }
+
+    /// Wait until the background process started last has ended.
+    async fn ended(&self) {
+        let last = self.started.lock().unwrap().pop().expect("one started");
+        let ended = tokio::time::timeout(Duration::from_secs(10), last).await;
+        ended.expect("it ended").unwrap().unwrap();
+    }
+
+    /// Send one request as `shell` would, and read the answer, if any, and
+    /// whether it could connect.
+    async fn ask_as(&self, mut shell: Command, request: &Value) -> (String, bool) {
+        let socket = self.socket().canonicalize().unwrap();
+        let send = format!(
+            "printf '%s\\n' '{request}' | /usr/bin/nc -U '{}'",
+            socket.display()
+        );
+        let output = shell.arg("-c").arg(send).output().await.unwrap();
+        let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (answer, output.status.success())
+    }
+}
+
+/// Every update until `done` accepts one, that one included.
+async fn until(app: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
+    let mut updates = app.watch_run(&run.id, 0);
+    let mut seen = Vec::new();
+    let wait = async {
+        while let Some(update) = updates.recv().await {
+            let last = done(&update);
+            seen.push(update);
+            if last {
+                return;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("timed out");
+    seen
+}
+
+fn finished(update: &Update) -> bool {
+    matches!(
+        update,
+        Update::Saved {
+            event: Event::Finished { .. },
+            ..
+        }
+    )
+}
+
+fn saved(updates: &[Update]) -> Vec<&Event> {
+    let saved = updates.iter().filter_map(|update| match update {
+        Update::Saved { event, .. } => Some(event),
+        _ => None,
+    });
+    saved.collect()
+}
+
+async fn listed(app: &Service, run: &Run, wanted: impl Fn(&Run) -> bool) -> Run {
+    let mut list = app.watch_runs();
+    let wait = async {
+        loop {
+            let runs = list.recv().await.expect("the list goes on");
+            if let Some(run) = runs.into_iter().find(|other| other.id == run.id)
+                && wanted(&run)
+            {
+                return run;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .expect("timed out")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_run_goes_on_while_no_app_is_open() {
+    let fixture = Fixture::new(
+        [
+            runs("c1", "sleep 1; echo built"),
+            says("It is built."),
+            says("Still here."),
+        ],
+        Duration::from_millis(500),
+    );
+    let app = fixture.app().await;
+    assert_eq!(fixture.starts(), 1);
+    let mode = std::fs::metadata(fixture.socket()).unwrap().permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600, "for this user alone");
+    let run = app.create_run(fixture.workspace.path(), "gpt-test", "Build it");
+    let run = run.await.unwrap();
+    listed(&app, &run, |run| run.status == Status::Running).await;
+    // The app quits while the command works.
+    app.shutdown().await;
+    drop(app);
+
+    let app = fixture.app().await;
+    assert_eq!(fixture.starts(), 1, "the same one goes on");
+    let updates = until(&app, &run, finished).await;
+    let events = saved(&updates);
+    let [
+        Event::User { .. },
+        Event::Assistant { .. },
+        Event::ToolResult {
+            status: ToolStatus::Ok,
+            output,
+            ..
+        },
+        Event::Assistant { .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert!(output.contains("built"), "{output}");
+
+    // Once no app is open and nothing works, it ends by itself.
+    drop(app);
+    fixture.ended().await;
+    assert!(!fixture.socket().exists());
+
+    // The next app starts another, which the run goes on in.
+    let app = fixture.app().await;
+    assert_eq!(fixture.starts(), 1);
+    app.send_message(&run.id, "Still there?").await.unwrap();
+    let updates = until(
+        &app,
+        &run,
+        |update| matches!(update, Update::Saved { event: Event::Assistant { text, .. }, .. } if text == "Still here."),
+    );
+    updates.await;
+    listed(&app, &run, |run| run.status == Status::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn stop_and_delete_reach_a_run_in_the_background() {
+    let fixture = Fixture::new([runs("c1", "sleep 60")], Duration::from_secs(60));
+    let app = fixture.app().await;
+    let run = app.create_run(fixture.workspace.path(), "gpt-test", "Wait");
+    let run = run.await.unwrap();
+    until(&app, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Assistant { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    app.cancel_run(&run.id).await.unwrap();
+    let stopped = listed(&app, &run, |run| run.status == Status::Stopped);
+    stopped.await;
+
+    app.delete_run(&run.id, false).await.unwrap();
+    let mut list = app.watch_runs();
+    let gone = async { while !list.recv().await.unwrap().is_empty() {} };
+    tokio::time::timeout(Duration::from_secs(10), gone)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "it talks through macOS's nc")]
+async fn a_newer_build_takes_over_once_nothing_works() {
+    let fixture = Fixture::new([says("Done.")], Duration::from_secs(60));
+    let app = fixture.app().await;
+    let run = app.create_run(fixture.workspace.path(), "gpt-test", "Go");
+    let run = run.await.unwrap();
+    until(&app, &run, finished).await;
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+
+    // An older one does not.
+    let hello = |built: u64| json!({"do": "hello", "built": built});
+    let (answer, _) = fixture.ask_as(Command::new("/bin/sh"), &hello(0)).await;
+    assert_eq!(answer, r#"{"Ok":null}"#);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(fixture.socket().exists());
+
+    fixture
+        .ask_as(Command::new("/bin/sh"), &hello(u64::MAX))
+        .await;
+    fixture.ended().await;
+    // The app goes on with the next, which it starts, and the list with it.
+    let started = fixture.starts();
+    app.rename_run(&run.id, "Renamed").await.unwrap();
+    let renamed = listed(&app, &run, |run| run.title == "Renamed").await;
+    assert_eq!(renamed.status, Status::Done);
+    assert_eq!(fixture.starts(), started + 1);
+    let next = tokio::time::timeout(Duration::from_secs(10), list.recv());
+    assert!(next.await.unwrap().is_some(), "the list it watched goes on");
+}
+
+/// A command the agent runs is in the sandbox, which can reach servers on
+/// this machine. Through the socket it could answer its own questions.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "there is no sandbox here")]
+async fn only_this_users_programs_outside_the_sandbox_may_connect() {
+    let fixture = Fixture::new([], Duration::from_secs(60));
+    let _app = fixture.app().await;
+    let idle = json!({"do": "idle", "run": "none"});
+    let (answer, _) = fixture.ask_as(Command::new("/bin/sh"), &idle).await;
+    assert_eq!(answer, r#"{"Ok":true}"#);
+
+    let outputs = fixture.home.path().join("outputs").join("none");
+    let sandbox = Sandbox::new(fixture.workspace.path(), fixture.home.path(), &outputs).unwrap();
+    let shell = Path::new("/bin/sh");
+    for (which, command) in [
+        ("a command in the sandbox", sandbox.limit(shell)),
+        ("one the reviewer let go further", sandbox.reviewed(shell)),
+    ] {
+        let answer = fixture.ask_as(command, &idle).await;
+        assert_eq!(answer, (String::new(), false), "{which}");
+    }
+    // Even one whose sandbox lets it connect is turned away.
+    let mut open = Command::new("/usr/bin/sandbox-exec");
+    open.args(["-p", "(version 1)(allow default)", "/bin/sh"]);
+    assert_eq!(fixture.ask_as(open, &idle).await, (String::new(), true));
+}

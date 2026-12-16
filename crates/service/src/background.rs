@@ -1,0 +1,741 @@
+//! Runs on this Mac outlast the app. Their agents work in a process of their
+//! own, which an app starts when there is none and talks to through a socket
+//! in the data folder. It ends by itself once nothing works and no app has
+//! been open for a while, and once a newer build of the app is there to start
+//! it again, when nothing works.
+//!
+//! The app's [`Service`] still reads and writes the database itself. Only
+//! what lives in the agents' process goes through the socket: starting and
+//! stopping agents, deleting runs, and watching them, which brings their live
+//! text, the commands they left running and how their MCP servers are. Each
+//! request is a line of JSON on a connection of its own, answered by a line,
+//! or by a line for each update of a watch.
+//!
+//! Only this user's programs outside a sandbox may connect. A command the
+//! agent runs could otherwise answer the run's own questions.
+
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use rig_core::http_client::DynHttpClient;
+use runner_core::chatgpt::Login;
+use runner_core::event::{Live, Outcome};
+use runner_core::mcp;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::db::Db;
+use crate::{Run, Service, TokenSource, Update, lock};
+
+/// The socket, in the data folder.
+const SOCKET: &str = "background.sock";
+/// Where the background process says what went wrong.
+const LOG: &str = "background.log";
+/// How long the background process stays once nothing works and no app is
+/// open, so that one started again soon finds it.
+pub const LINGER: Duration = Duration::from_secs(60);
+/// How long an app waits for the background process it started.
+const STARTING: Duration = Duration::from_secs(20);
+/// How long it waits before starting another, in case that one ended: longer
+/// than one waits to take over.
+const START_AGAIN: Duration = Duration::from_secs(12);
+/// How long a background process waits for the one before to let go of the
+/// data, as it does when it ends.
+const TAKING_OVER: Duration = Duration::from_secs(10);
+/// How long an app waits for an answer, which may take deleting a big copy.
+const PATIENCE: Duration = Duration::from_secs(300);
+/// How long a watch that was cut off waits before it follows again.
+const AGAIN: Duration = Duration::from_millis(300);
+/// How often a run's MCP servers are looked at for an app that watches it.
+const MCP_EVERY: Duration = Duration::from_secs(1);
+
+/// A server set up in the app, which keeps the ChatGPT sign-in. Runs in the
+/// background ask it for access tokens, as runs in the app do.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Server {
+    pub address: String,
+    pub install_token: String,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Server")
+            .field("address", &self.address)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What makes the source of access tokens a server gives.
+type ServerTokens = dyn Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "do", rename_all = "snake_case")]
+enum Request {
+    /// The app is the build made at `built`: a newer one takes over.
+    Hello {
+        built: u64,
+    },
+    /// Start an agent for a run the app marked running.
+    Launch {
+        run: String,
+        stopped: bool,
+    },
+    /// The app changed the run in the database.
+    Changed {
+        run: String,
+    },
+    Cancel {
+        run: String,
+    },
+    Delete {
+        run: String,
+        lose_work: bool,
+    },
+    /// Whether no agent works on the run, after a moment for one to end.
+    Idle {
+        run: String,
+    },
+    Server {
+        server: Option<Server>,
+    },
+    WatchRuns,
+    WatchRun {
+        run: String,
+        after: i64,
+    },
+}
+
+/// What a watch sends, a line at a time.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Sent {
+    Runs(Vec<Run>),
+    Update(Update),
+    Mcp(Vec<(String, mcp::Status)>),
+}
+
+/// Start this program again apart from the app, with `args`, to serve the
+/// runs in `home`. It runs from a copy of itself in `home`, under a name of
+/// its own, so that neither rebuilding the app nor stopping it by name stops
+/// the runs, and outside the terminal's session, which may close.
+pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
+    let own = std::env::current_exe()?;
+    let built = std::fs::metadata(&own)?.modified()?;
+    let bin = home.join("bin");
+    crate::create_private(&bin)?;
+    let program = bin.join("grateful-background");
+    let copy = bin.join(format!(".grateful-background-{}", std::process::id()));
+    std::fs::copy(&own, &copy).with_context(|| format!("could not copy {}", own.display()))?;
+    // It is the same build.
+    std::fs::File::options()
+        .write(true)
+        .open(&copy)?
+        .set_modified(built)?;
+    // One already running keeps its own.
+    std::fs::rename(&copy, &program)?;
+    let log = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(home.join(LOG))?;
+    let mut command = std::process::Command::new(&program);
+    command
+        .args(args)
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    unsafe extern "C" {
+        fn setsid() -> i32;
+    }
+    // SAFETY: setsid is safe to call between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            setsid();
+            Ok(())
+        })
+    };
+    let mut child = command.spawn()?;
+    // Reaped once it ends, if this app is still there.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+/// Serve the runs in `home` to apps, with their agents working here, until
+/// nothing works and no app has been open for `linger`, a newer build of the
+/// app is there to take over, or the system ends this process, as when the
+/// user logs out. `tokens` gives runs their access tokens from a server an
+/// app hands over.
+pub async fn serve(
+    home: &Path,
+    http: DynHttpClient,
+    linger: Duration,
+    tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
+) -> Result<()> {
+    // From the start, so that it never ends without clearing up.
+    let mut ended = signal(SignalKind::terminate())?;
+    let mut interrupted = signal(SignalKind::interrupt())?;
+    let since = Instant::now();
+    let service = loop {
+        match Service::open(home, http.clone()).await {
+            Err(error) if error.is::<crate::Busy>() && since.elapsed() < TAKING_OVER => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            opened => break opened?,
+        }
+    };
+    let socket = home.join(SOCKET);
+    // Left by one that was killed, as the lock says no other is here.
+    match std::fs::remove_file(&socket) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error)?,
+        _ => {}
+    }
+    let listener = UnixListener::bind(&socket)
+        .with_context(|| format!("could not listen at {}", socket.display()))?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let host = Arc::new(Host {
+        service: service.clone(),
+        tokens: Box::new(tokens),
+        built: built(),
+        retire: AtomicBool::new(false),
+        apps: AtomicUsize::new(0),
+    });
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let mut alone = Instant::now();
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                if let Ok((stream, _)) = accepted
+                    && allowed(&stream)
+                {
+                    connections.spawn(host.clone().answer(stream));
+                }
+            }
+            _ = ended.recv() => break,
+            _ = interrupted.recv() => break,
+            _ = tick.tick() => {
+                while connections.try_join_next().is_some() {}
+                let busy = service.busy();
+                if busy || host.apps.load(Ordering::Relaxed) > 0 {
+                    alone = Instant::now();
+                }
+                if !busy && (host.retire.load(Ordering::Relaxed) || alone.elapsed() >= linger) {
+                    break;
+                }
+            }
+        }
+    }
+    drop(listener);
+    let _ = std::fs::remove_file(&socket);
+    connections.shutdown().await;
+    service.shutdown().await;
+    Ok(())
+}
+
+/// When the build of this program was made, in nanoseconds since 1970.
+fn built() -> u64 {
+    let program = std::env::current_exe().unwrap_or_default();
+    let modified = std::fs::metadata(program).and_then(|file| file.modified());
+    let since = modified
+        .ok()
+        .and_then(|at| at.duration_since(UNIX_EPOCH).ok());
+    since.map_or(0, |since| since.as_nanos() as u64)
+}
+
+/// Whether the program at the other end may use the runs: one of this
+/// user's, and not in a sandbox unless this process is in the same one.
+fn allowed(stream: &UnixStream) -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    let Ok(peer) = stream.peer_cred() else {
+        return false;
+    };
+    // SAFETY: geteuid cannot fail.
+    if peer.uid() != unsafe { geteuid() } {
+        return false;
+    }
+    let Some(pid) = peer.pid() else { return false };
+    !sandboxed(pid) || sandboxed(std::process::id() as i32)
+}
+
+/// Whether the process `pid` is in a sandbox. One that is already gone, so
+/// that it cannot be told, counts as in one.
+#[cfg(target_os = "macos")]
+fn sandboxed(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn sandbox_check(pid: i32, operation: *const std::ffi::c_char, kind: i32, ...) -> i32;
+    }
+    // SAFETY: with no operation, it only looks the process up.
+    unsafe { sandbox_check(pid, std::ptr::null(), 0) != 0 }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sandboxed(_pid: i32) -> bool {
+    false
+}
+
+/// The background process, as apps see it.
+struct Host {
+    service: Service,
+    tokens: Box<ServerTokens>,
+    built: u64,
+    /// A newer build is there to take over once nothing works.
+    retire: AtomicBool,
+    /// Connections open now.
+    apps: AtomicUsize,
+}
+
+/// Counts a connection while it is open.
+struct Open<'a>(&'a AtomicUsize);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl Host {
+    async fn answer(self: Arc<Self>, stream: UnixStream) {
+        self.apps.fetch_add(1, Ordering::Relaxed);
+        let _open = Open(&self.apps);
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        let Ok(Some(line)) = lines.next_line().await else {
+            return;
+        };
+        let request = match serde_json::from_str(&line) {
+            Ok(request) => request,
+            Err(_) => {
+                let refused: Result<Value, _> =
+                    Err("Grateful's background process does not know that request.");
+                let _ = write_line(&mut write, &refused).await;
+                return;
+            }
+        };
+        let (watched, after) = match request {
+            Request::WatchRuns => (None, 0),
+            Request::WatchRun { run, after } => (Some(run), after),
+            request => {
+                let answer = self.handle(request).await;
+                let _ = write_line(&mut write, &answer.map_err(|error| format!("{error:#}"))).await;
+                return;
+            }
+        };
+        let _ = self.watch(watched, after, lines, write).await;
+    }
+
+    async fn handle(&self, request: Request) -> Result<Value> {
+        let service = &self.service;
+        match request {
+            Request::Hello { built } => {
+                if built > self.built {
+                    self.retire.store(true, Ordering::Relaxed);
+                }
+            }
+            Request::Launch { run, stopped } => {
+                // Unless it is no longer running, which would be the app's
+                // mistake.
+                if let Some(run) = service.0.db.resume(&run).await? {
+                    let cancel = CancellationToken::new();
+                    if stopped {
+                        cancel.cancel();
+                    }
+                    service.launch(&run, cancel);
+                }
+            }
+            Request::Changed { run } => service.0.changed(&run),
+            Request::Cancel { run } => service.cancel_run(&run).await?,
+            Request::Delete { run, lose_work } => service.delete_run(&run, lose_work).await?,
+            Request::Idle { run } => return Ok(Value::Bool(service.idle(&run).await?)),
+            Request::Server { server } => {
+                let tokens = server.and_then(|server| (self.tokens)(&server, service.login()));
+                service.set_tokens(tokens);
+            }
+            Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
+        }
+        Ok(Value::Null)
+    }
+
+    /// Send the runs, or the updates of the run `watched`, until the app goes.
+    async fn watch(
+        &self,
+        watched: Option<String>,
+        after: i64,
+        mut lines: Lines<BufReader<OwnedReadHalf>>,
+        mut write: OwnedWriteHalf,
+    ) -> Result<()> {
+        let (mut runs, mut updates) = match &watched {
+            None => (Some(self.service.watch_runs()), None),
+            Some(run) => (None, Some(self.service.watch_run(run, after))),
+        };
+        let mut every = tokio::time::interval(MCP_EVERY);
+        let mut status = None;
+        loop {
+            let sent = tokio::select! {
+                listed = next(&mut runs) => match listed {
+                    Some(listed) => Sent::Runs(listed),
+                    None => return Ok(()),
+                },
+                update = next(&mut updates) => match update {
+                    Some(update) => Sent::Update(update),
+                    None => return Ok(()),
+                },
+                _ = every.tick(), if watched.is_some() => {
+                    let now = self.service.run_mcp_status(watched.as_deref().unwrap_or_default());
+                    if status.as_ref() == Some(&now) {
+                        continue;
+                    }
+                    status = Some(now.clone());
+                    Sent::Mcp(now)
+                }
+                // The app went, or said more than it should.
+                _ = lines.next_line() => return Ok(()),
+            };
+            write_line(&mut write, &sent).await?;
+        }
+    }
+}
+
+/// What `receiver` gives next, if there is one: never, if there is none.
+async fn next<T>(receiver: &mut Option<mpsc::Receiver<T>>) -> Option<T> {
+    match receiver {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn write_line(write: &mut OwnedWriteHalf, value: &impl Serialize) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    write.write_all(&line).await?;
+    Ok(())
+}
+
+type Queued = (Request, Option<oneshot::Sender<Result<Value>>>);
+
+/// How an app reaches the background process, starting it if it is not
+/// there.
+#[derive(Clone)]
+pub(crate) struct Background(Arc<Link>);
+
+struct Link {
+    socket: PathBuf,
+    log: PathBuf,
+    start: Box<dyn Fn() -> Result<()> + Send + Sync>,
+    built: u64,
+    /// Requests that change something, sent one after another, in order.
+    queue: mpsc::UnboundedSender<Queued>,
+    /// The server to hand to each background process.
+    server: Mutex<Option<Server>>,
+    /// How the MCP servers of each run watched are.
+    mcp: Mutex<HashMap<String, Vec<(String, mcp::Status)>>>,
+    /// One start at a time.
+    starting: tokio::sync::Mutex<()>,
+}
+
+impl Service {
+    /// Open the data in `home` for an app, attached to the background process
+    /// its runs work in, which `start` starts when there is none. See
+    /// [`serve`].
+    pub async fn attach(
+        home: &Path,
+        http: DynHttpClient,
+        start: impl Fn() -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        crate::create_private(home)
+            .with_context(|| format!("could not create {}", home.display()))?;
+        let socket = home.join(SOCKET);
+        // The system's limit, with the zero at the end.
+        ensure!(
+            socket.as_os_str().len() < 104,
+            "The path {} is too long to talk to Grateful's background process through. Set \
+             GRATEFUL_HOME to a shorter one.",
+            home.display()
+        );
+        let db = Db::open(&home.join("grateful.db")).await?;
+        let (queue, queued) = mpsc::unbounded_channel();
+        let link = Arc::new(Link {
+            socket,
+            log: home.join(LOG),
+            start: Box::new(start),
+            built: built(),
+            queue,
+            server: Mutex::default(),
+            mcp: Mutex::default(),
+            starting: tokio::sync::Mutex::default(),
+        });
+        tokio::spawn(in_order(Arc::downgrade(&link), queued));
+        // Say which build this is, whether or not this app started it.
+        let hello = Request::Hello { built: link.built };
+        exchange(link.connect().await?, &hello).await?;
+        Ok(Self::with(home, http, db, None, Some(Background(link))))
+    }
+
+    /// Have runs in the background ask `server` for access tokens too, as
+    /// [`Service::set_tokens`] does for those in this process.
+    pub fn share_server(&self, server: Option<Server>) {
+        if let Some(background) = &self.0.background {
+            *lock(&background.0.server) = server.clone();
+            background.send(Request::Server { server });
+        }
+    }
+}
+
+impl Background {
+    fn send(&self, request: Request) {
+        // Fails only once the app is closing.
+        let _ = self.0.queue.send((request, None));
+    }
+
+    /// Send `request` after those before it.
+    async fn call(&self, request: Request) -> Result<Value> {
+        let (reply, answer) = oneshot::channel();
+        self.0.queue.send((request, Some(reply)))?;
+        answer.await?
+    }
+
+    /// Send `request` now, for what may take long and need not wait its
+    /// turn.
+    async fn ask(&self, request: Request) -> Result<Value> {
+        exchange(self.0.connect().await?, &request).await
+    }
+
+    pub(crate) fn changed(&self, run: &str) {
+        self.send(Request::Changed {
+            run: run.to_owned(),
+        });
+    }
+
+    /// Have an agent work on `run`, which `service` marked running. If none
+    /// can, the run fails, saying why.
+    pub(crate) fn launch(&self, service: &Service, run: &str, stopped: bool) {
+        let (reply, answer) = oneshot::channel();
+        let launch = Request::Launch {
+            run: run.to_owned(),
+            stopped,
+        };
+        let _ = self.0.queue.send((launch, Some(reply)));
+        let (inner, run) = (service.0.clone(), run.to_owned());
+        tokio::spawn(async move {
+            let Ok(Err(error)) = answer.await else {
+                return;
+            };
+            let error = format!("{error:#}");
+            if inner
+                .db
+                .finish(&run, Outcome::Failed { error })
+                .await
+                .is_ok()
+            {
+                inner.changed(&run);
+            }
+        });
+    }
+
+    pub(crate) async fn cancel(&self, run: &str) -> Result<()> {
+        let run = run.to_owned();
+        self.call(Request::Cancel { run }).await.map(drop)
+    }
+
+    pub(crate) async fn delete(&self, run: &str, lose_work: bool) -> Result<()> {
+        let run = run.to_owned();
+        self.ask(Request::Delete { run, lose_work }).await.map(drop)
+    }
+
+    pub(crate) async fn idle(&self, run: &str) -> Result<bool> {
+        let run = run.to_owned();
+        let idle = self.ask(Request::Idle { run }).await?;
+        Ok(idle.as_bool().unwrap_or_default())
+    }
+
+    pub(crate) fn mcp_status(&self, run: &str) -> Vec<(String, mcp::Status)> {
+        lock(&self.0.mcp).get(run).cloned().unwrap_or_default()
+    }
+
+    /// As [`Service::watch_runs`]. Goes on after the background process
+    /// ends, with the next one.
+    pub(crate) fn watch_runs(&self) -> mpsc::Receiver<Vec<Run>> {
+        let (sender, receiver) = mpsc::channel(8);
+        let link = self.0.clone();
+        tokio::spawn(async move {
+            loop {
+                let pass = |sent| match sent {
+                    Sent::Runs(runs) => Some(runs),
+                    _ => None,
+                };
+                let _ = link.follow(&Request::WatchRuns, &sender, pass).await;
+                if sender.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(AGAIN).await;
+            }
+        });
+        receiver
+    }
+
+    /// As [`Service::watch_run`]. Goes on after the background process ends,
+    /// with the next one, from the last event seen.
+    pub(crate) fn watch_run(&self, run: &str, after: i64) -> mpsc::Receiver<Update> {
+        let (sender, receiver) = mpsc::channel(256);
+        let (link, run) = (self.0.clone(), run.to_owned());
+        tokio::spawn(async move {
+            let mut after = after;
+            let mut again = false;
+            loop {
+                if again {
+                    // What was shown live may be gone or said again.
+                    let over = [Update::Live(Live::Restart), Update::Waiting(Vec::new())];
+                    for update in over {
+                        if sender.send(update).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                let request = Request::WatchRun {
+                    run: run.clone(),
+                    after,
+                };
+                let pass = |sent| match sent {
+                    Sent::Update(update) => {
+                        if let Update::Saved { seq, .. } = &update {
+                            after = *seq;
+                        }
+                        Some(update)
+                    }
+                    Sent::Mcp(status) => {
+                        lock(&link.mcp).insert(run.clone(), status);
+                        None
+                    }
+                    Sent::Runs(_) => None,
+                };
+                let _ = link.follow(&request, &sender, pass).await;
+                if sender.is_closed() {
+                    lock(&link.mcp).remove(&run);
+                    return;
+                }
+                again = true;
+                tokio::time::sleep(AGAIN).await;
+            }
+        });
+        receiver
+    }
+}
+
+/// Send what is queued, one after another, while the app is there.
+async fn in_order(link: Weak<Link>, mut queued: mpsc::UnboundedReceiver<Queued>) {
+    while let Some((request, reply)) = queued.recv().await {
+        let Some(link) = link.upgrade() else { return };
+        let answer = match link.connect().await {
+            Ok(stream) => exchange(stream, &request).await,
+            Err(error) => Err(error),
+        };
+        drop(link);
+        if let Some(reply) = reply {
+            let _ = reply.send(answer);
+        }
+    }
+}
+
+/// Send `request` and read its answer.
+async fn exchange(stream: UnixStream, request: &Request) -> Result<Value> {
+    let (read, mut write) = stream.into_split();
+    write_line(&mut write, request).await?;
+    let mut lines = BufReader::new(read).lines();
+    let line = tokio::time::timeout(PATIENCE, lines.next_line())
+        .await
+        .context("Grateful's background process did not answer")??
+        .context("Grateful's background process ended before it answered")?;
+    serde_json::from_str::<Result<Value, String>>(&line)?.map_err(|error| anyhow!(error))
+}
+
+impl Link {
+    /// A connection to the background process, started first if it is not
+    /// there.
+    async fn connect(&self) -> Result<UnixStream> {
+        if let Ok(stream) = UnixStream::connect(&self.socket).await {
+            return Ok(stream);
+        }
+        let _one = self.starting.lock().await;
+        let since = Instant::now();
+        let mut started: Option<Instant> = None;
+        loop {
+            if let Ok(stream) = UnixStream::connect(&self.socket).await {
+                // A new one, which has to be told what the last one was.
+                self.greet().await?;
+                return Ok(stream);
+            }
+            if since.elapsed() > STARTING {
+                bail!(
+                    "Grateful's background process did not start. {}",
+                    self.last_words()
+                );
+            }
+            // Again if the last one ended without starting.
+            if started.is_none_or(|at| at.elapsed() > START_AGAIN) {
+                (self.start)().context("could not start Grateful's background process")?;
+                started = Some(Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn greet(&self) -> Result<()> {
+        let hello = Request::Hello { built: self.built };
+        exchange(UnixStream::connect(&self.socket).await?, &hello).await?;
+        let server = lock(&self.server).clone();
+        if server.is_some() {
+            let handed = Request::Server { server };
+            exchange(UnixStream::connect(&self.socket).await?, &handed).await?;
+        }
+        Ok(())
+    }
+
+    /// What the background process last said about itself, for the user.
+    fn last_words(&self) -> String {
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        match log.lines().rev().find(|line| !line.trim().is_empty()) {
+            Some(line) => format!("It said: {}", line.trim()),
+            None => format!("See {}.", self.log.display()),
+        }
+    }
+
+    /// Send `request` and pass on what comes back through `sender`, as
+    /// `pass` makes it, until either end goes.
+    async fn follow<T>(
+        &self,
+        request: &Request,
+        sender: &mpsc::Sender<T>,
+        mut pass: impl FnMut(Sent) -> Option<T>,
+    ) -> Result<()> {
+        let (read, mut write) = self.connect().await?.into_split();
+        write_line(&mut write, request).await?;
+        let mut lines = BufReader::new(read).lines();
+        loop {
+            let line = tokio::select! {
+                () = sender.closed() => return Ok(()),
+                line = lines.next_line() => line?,
+            };
+            let Some(line) = line else { return Ok(()) };
+            if let Some(item) = pass(serde_json::from_str(&line)?)
+                && sender.send(item).await.is_err()
+            {
+                return Ok(());
+            }
+        }
+    }
+}

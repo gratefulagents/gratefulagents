@@ -24,7 +24,7 @@ use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
 use crate::theme;
-use crate::tool::{self, Tool};
+use crate::tool::{self, Tool, Work};
 
 /// How many finished calls in a row are summed up in one line.
 const MANY: usize = 3;
@@ -252,7 +252,57 @@ impl Transcript {
                     self.push(Row::Ended(outcome), cx);
                 }
             }
+            Event::Subagent { call_id, event } => self.subagent(&call_id, *event, cx),
         }
+    }
+
+    /// Show what the subagent that the call `id` started saved, under it.
+    fn subagent(&mut self, id: &str, event: Event, cx: &mut Context<Self>) {
+        let seq = self.after;
+        if let Event::Assistant { usage, .. } = &event {
+            // Its use is the run's, but its conversation is its own.
+            self.spend(*usage);
+        }
+        self.change_tool(id, cx, |tool| match event {
+            Event::Assistant { text, calls, .. } => {
+                let text = text.trim();
+                if !text.is_empty() {
+                    tool.work.push(Work::Said(text.to_owned().into()));
+                }
+                let calls = calls.into_iter().map(|call| Box::new(Tool::new(call)));
+                tool.work.extend(calls.map(Work::Call));
+            }
+            Event::Browsed { step } => {
+                let browsed = Box::new(Tool::browsed(seq, &step));
+                tool.work.push(Work::Call(browsed));
+            }
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                images,
+            } => {
+                if let Some(step) = tool.step(&call_id) {
+                    step.images = images;
+                    step.result = Some((status, output.trim().to_owned().into()));
+                }
+            }
+            Event::Answered {
+                call_id,
+                answer,
+                by,
+                reason,
+            } => {
+                if let Some(step) = tool.step(&call_id) {
+                    step.answer = Some((by, answer, reason.map(Into::into)));
+                }
+            }
+            // Its task is what the call says, and its end what it reports.
+            Event::User { .. }
+            | Event::Asked { .. }
+            | Event::Finished { .. }
+            | Event::Subagent { .. } => {}
+        });
     }
 
     /// Follow the run again once its question is over.
@@ -305,13 +355,18 @@ impl Transcript {
         if usage.input_tokens == 0 {
             return;
         }
+        self.spend(usage);
+        // What it wrote is read again with the rest next time.
+        self.context = Some(usage.input_tokens + usage.output_tokens);
+    }
+
+    /// Add the tokens of a model call to the run's.
+    fn spend(&mut self, usage: Usage) {
         let spent = &mut self.spent;
         spent.input_tokens += usage.input_tokens;
         spent.output_tokens += usage.output_tokens;
         spent.cached_input_tokens += usage.cached_input_tokens;
         spent.reasoning_tokens += usage.reasoning_tokens;
-        // What it wrote is read again with the rest next time.
-        self.context = Some(usage.input_tokens + usage.output_tokens);
     }
 
     /// Drop what is shown of a reply and the thinking before it that is
@@ -413,7 +468,13 @@ impl Transcript {
     }
 
     /// Whether the call in the row `at` waits for one before it to be over.
+    /// Subagents start together, before the rest.
     fn waits(&self, at: usize) -> bool {
+        if let Row::Tool(tool) = &self.rows[at]
+            && tool.call.name == runner_core::subagents::TOOL
+        {
+            return false;
+        }
         let before = self.rows[..at].iter().rev().map_while(|row| match row {
             Row::Tool(tool) => Some(tool),
             _ => None,
@@ -444,7 +505,13 @@ impl Transcript {
                 .iter()
                 .enumerate()
                 .position(|(at, row)| match row {
-                    Row::Tool(tool) => tool.call.id == id,
+                    Row::Tool(tool) => {
+                        let theirs = tool.work.iter().any(|step| match step {
+                            Work::Call(step) => step.call.id == id,
+                            Work::Said(_) => false,
+                        });
+                        tool.call.id == id || theirs
+                    }
                     Row::User(..) => said_id(at) == id,
                     Row::Thought(_) => thought_id(at) == id,
                     _ => false,
@@ -522,6 +589,13 @@ impl Transcript {
             if self.open.contains(&tool.call.id) || tool.question.is_some() {
                 tool.prepare(cx);
             }
+            for step in &mut tool.work {
+                if let Work::Call(step) = step
+                    && self.open.contains(&step.call.id)
+                {
+                    step.prepare(cx);
+                }
+            }
             if let Some(question) = &mut tool.question
                 && question.fields.is_none()
                 && !question.secrets.is_empty()
@@ -562,9 +636,16 @@ impl Transcript {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
                     let call = tool.render(!self.waits(at), open, all, cx);
+                    let opened = |id: &str| self.open.contains(id);
+                    let whole = |id: &str| self.open.contains(&whole(id));
+                    let work = open.then(|| tool.render_work(opened, whole, cx)).flatten();
                     // In line with what a call shows when it is opened.
                     let images = images.map(|images| images.pl(px(21.)).pt_1().pb_2());
-                    v_flex().child(call).children(images).into_any_element()
+                    v_flex()
+                        .child(call)
+                        .children(work)
+                        .children(images)
+                        .into_any_element()
                 }
             },
             Row::Compacted => {
