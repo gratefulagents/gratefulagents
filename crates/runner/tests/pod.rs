@@ -458,9 +458,10 @@ async fn gone(pids: &[String], time: Duration) -> bool {
     }
 }
 
-fn kill_all(pids: &[String]) {
+/// Kill the process groups that the shells in `pids` lead.
+fn kill_groups(pids: &[String]) {
     for pid in pids {
-        let _ = kill(Pid::from_raw(pid.trim().parse().unwrap()), Signal::SIGKILL);
+        let _ = killpg(Pid::from_raw(pid.trim().parse().unwrap()), Signal::SIGKILL);
     }
 }
 
@@ -557,8 +558,9 @@ async fn a_command_cut_off_by_a_crash_is_never_run_again() {
     let pids = lines(&ran, 1).await;
     crashed.kill_all();
     drop(crashed);
-    // The command had its own process group, which a pod's end takes too.
-    kill_all(&pids);
+    // The command has its own process group, which the end of a real pod
+    // takes too.
+    kill_groups(&pids);
 
     // The container starts again in the same pod.
     let mut again = world.pod(&runner, "work");
