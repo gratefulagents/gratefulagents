@@ -16,10 +16,11 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus,
-    HEARTBEAT, LeftRunning, LentGitHub, Limits, LiveItem, LiveText, Loaded, LoginStatus,
-    MakeChange, Message, NewRun, NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Result,
-    Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
+    AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, EnvironmentStatus, Error,
+    ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
+    LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, NewRun, NextWork,
+    PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run, RunnerSetup,
+    STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -168,6 +169,28 @@ impl Client {
         self.http
             .send(Method::DELETE, route, Some(&forget), Repeat::Safe)
             .await
+    }
+
+    /// The environment of each repository that has one.
+    pub async fn environments(&self) -> Result<Vec<EnvironmentStatus>> {
+        self.http.get(routes::ENVIRONMENTS, None).await
+    }
+
+    /// Give the server a repository's environment, in place of the one it has.
+    pub async fn push_environment(&self, push: &PushEnvironment) -> Result<EnvironmentStatus> {
+        let url = self.http.url(routes::ENVIRONMENTS, None);
+        self.http
+            .send(Method::PUT, url, Some(push), Repeat::Safe)
+            .await
+    }
+
+    pub async fn forget_environment(&self, repo: &str) -> Result<()> {
+        let url = self.http.url(routes::ENVIRONMENTS, None);
+        let forget = ForgetEnvironment { repo: repo.into() };
+        let sent = self
+            .http
+            .send(Method::DELETE, url, Some(&forget), Repeat::Safe);
+        sent.await.map(|Empty {}| ())
     }
 
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {

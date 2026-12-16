@@ -10,7 +10,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use api::testing::TestServer;
-use api::{Client, NewRun, PushLogin, PushSetup, Run, Runner, Setup, SkillFiles, Status, Update};
+use api::{
+    Client, NewRun, PushEnvironment, PushLogin, PushSetup, Run, Runner, Setup, SkillFiles, Status,
+    Update,
+};
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
@@ -1036,6 +1039,10 @@ async fn a_cloud_run_has_the_users_own_setup() {
         .answer(&run.id, "c2", runner_core::event::Answer::Once)
         .await
         .unwrap();
+    // An answer that comes before the pod says it waits goes to a new one.
+    let launched = world.server.launches();
+    let again = launched.next_within(Duration::from_millis(300)).await;
+    let _again = again.map(|(runner, _)| world.pod(&runner, "work"));
     let events = turns(2).await;
     let (status, output) = output_of(&events[events.len() - 3]);
     assert_eq!(*status, ToolStatus::Ok, "{output}");
@@ -1043,6 +1050,133 @@ async fn a_cloud_run_has_the_users_own_setup() {
     assert_eq!(changes.len(), 1, "{events:#?}");
     let held = client.setup().await.unwrap().setup.instructions.unwrap();
     assert_eq!(held.trim(), "Answer in French.\n\nKeep answers short.");
+}
+
+/// A repository's setup script runs in the clone before the agent starts,
+/// once on the run's disk, with the variables and secrets the user gave for
+/// the repository, which commands get too and no output shows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repositorys_machine_is_set_up_before_the_agent() {
+    const SECRET: &str = "npm-6c1d0e83";
+    let world = World::new().await;
+    let client = world.server.client();
+    let environment = PushEnvironment {
+        repo: "https://repos.test/demo.git".into(),
+        script: "echo set up >> $HOME/ran.txt\necho \"$NODE_ENV $NPM_TOKEN\" > made.txt\n\
+                 echo token $NPM_TOKEN"
+            .into(),
+        variables: [("NODE_ENV".to_owned(), "test".to_owned())].into(),
+        secrets: [("NPM_TOKEN".to_owned(), Some(SECRET.to_owned()))].into(),
+    };
+    client.push_environment(&environment).await.unwrap();
+    let count = "grep -c . $HOME/ran.txt";
+    world.model.script([
+        reply(&[shell(
+            "c1",
+            &format!("cat made.txt; echo $NPM_TOKEN; {count}"),
+        )]),
+        reply(&[says("Done.")]),
+        reply(&[shell("c2", count)]),
+        reply(&[says("Still once.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Look around").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let (status, output) = output_of(&events[2]);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    assert!(
+        output.starts_with("test [NPM_TOKEN]\n[NPM_TOKEN]\n1\n"),
+        "{output}"
+    );
+    let log = std::fs::read_to_string(world.path("work/outputs/setup.log")).unwrap();
+    assert_eq!(log, "token [NPM_TOKEN]\n");
+    let requests = world.model.requests();
+    let first: Value = serde_json::from_str(&requests[0]).unwrap();
+    let told = first["instructions"].as_str().unwrap();
+    assert!(
+        told.contains("these secrets") && told.contains("NPM_TOKEN"),
+        "{told}"
+    );
+    assert!(
+        told.contains("setup script for the repository ran"),
+        "{told}"
+    );
+
+    // A later pod of the run finds what it left, and does not run it again.
+    client.send_message(&run.id, "Again").await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let mut pod = world.pod(&second, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.events(&run).await;
+    let shown = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event, Event::ToolResult { .. }));
+    let (_, output) = output_of(shown.unwrap());
+    assert!(output.starts_with("1\n"), "{output}");
+    assert!(!format!("{events:?}{:?}", world.model.requests()).contains(SECRET));
+}
+
+/// A setup script that fails ends the run before the agent starts, saying
+/// how, and what it printed, with no secret in it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_setup_script_ends_the_run_saying_why() {
+    const SECRET: &str = "npm-6c1d0e83";
+    let world = World::new().await;
+    let environment = PushEnvironment {
+        repo: "https://repos.test/demo.git".into(),
+        script: "echo $NPM_TOKEN; echo cannot install >&2; exit 3".into(),
+        variables: Default::default(),
+        secrets: [("NPM_TOKEN".to_owned(), Some(SECRET.to_owned()))].into(),
+    };
+    world
+        .server
+        .client()
+        .push_environment(&environment)
+        .await
+        .unwrap();
+    let (run, runner) = world.start("demo", "Look around").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let Some(Event::Finished {
+        outcome: Outcome::Failed { error },
+    }) = events.last()
+    else {
+        panic!("{events:#?}");
+    };
+    for said in [
+        "setup script failed",
+        "exit status: 3",
+        "cannot install",
+        "[NPM_TOKEN]",
+    ] {
+        assert!(error.contains(said), "{said:?} is not in {error}");
+    }
+    assert!(!error.contains(SECRET), "{error}");
+    assert!(world.model.requests().is_empty());
+}
+
+/// A long command the agent waits for, as a rollout, keeps its machine,
+/// however short the time a pod waits idle, and no model call is made
+/// meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_the_agent_waits_for_keeps_its_machine() {
+    let world = World::with_idle(Duration::from_millis(500)).await;
+    let rollout = json!({"command": "sleep 3; echo rolled out", "yield_time_ms": 8000});
+    world.model.script([
+        reply(&[call("c1", "shell", rollout)]),
+        reply(&[says("It rolled out.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Roll it out and watch").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(30)).await, 0);
+    let events = world.finished(&run).await;
+    let (status, output) = output_of(&events[2]);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    assert!(output.starts_with("rolled out"), "{output}");
+    assert_eq!(world.model.requests().len(), 2);
 }
 
 /// Told not to push, the agent has nothing in its instructions that says it
@@ -1485,7 +1619,9 @@ async fn a_pod_waits_for_the_next_message() {
     let (_, output) = output_of(&events[events.len() - 3]);
     assert!(output.starts_with("changed\n"), "{output}");
 
-    // Stop ends a later turn like the first, and not the pod.
+    // Stop ends a later turn like the first, and not the pod. A message sent
+    // before the pod asks again for what is next would go to a new one.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     client.send_message(&run.id, "Now wait").await.unwrap();
     let started = lines(&pids, 1).await;
     client.cancel_run(&run.id).await.unwrap();
@@ -1495,6 +1631,7 @@ async fn a_pod_waits_for_the_next_message() {
     };
     assert_eq!(events.last(), Some(&stopped));
     assert!(gone(&started, Duration::from_secs(1)).await);
+    tokio::time::sleep(Duration::from_millis(500)).await;
     client
         .send_message(&run.id, "Are you there?")
         .await

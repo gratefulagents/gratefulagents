@@ -61,6 +61,9 @@
 //!   the user's web servers goes through the server, which adds them. A
 //!   runner changes the setup only as the user allowed a call of its run to,
 //!   and the app makes the same change on the Mac.
+//! - **A repository's environment** goes in with `PUT /v1/environments`. Its
+//!   secrets come out only to a runner of a run on that repository, with
+//!   [`Loaded`].
 //! - The GitHub token goes in with `PUT /v1/github` and comes out only to a
 //!   runner in charge of its run, with [`Loaded`], which adds it to what its
 //!   agent's commands send GitHub, once a change is allowed, and to the user's
@@ -69,6 +72,7 @@
 mod client;
 #[cfg(feature = "test-server")]
 pub mod contract;
+mod environments;
 mod error;
 #[cfg(feature = "test-server")]
 mod memory;
@@ -88,6 +92,9 @@ use runner_core::picture::{MAX_IMAGES, Picture};
 use serde::{Deserialize, Serialize};
 
 pub use client::{Client, RunnerClient, Told};
+pub use environments::{
+    Environment, EnvironmentStatus, ForgetEnvironment, PushEnvironment, repository,
+};
 pub use error::{Code, Error};
 pub use runner_core::chatgpt::Limits;
 pub use runner_core::picture::Message;
@@ -509,6 +516,9 @@ pub struct Loaded {
     /// The user's own setup, if the server has it.
     #[serde(default)]
     pub setup: Option<RunnerSetup>,
+    /// What the user set for the run's repository, if anything.
+    #[serde(default)]
+    pub environment: Option<Environment>,
 }
 
 /// One change a runner makes, following the event numbered `after`.

@@ -26,6 +26,7 @@
 mod confine;
 mod gate;
 mod init;
+mod machine;
 mod repo;
 mod setup;
 mod work;
@@ -40,7 +41,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use api::{Code, LeftRunning, Loaded, RunnerClient, Told};
+use api::{Code, Environment, LeftRunning, Loaded, RunnerClient, Told};
 use gate::{Gate, Said};
 use nix::unistd::{ForkResult, fork};
 use rig_core::http_client::DynHttpClient;
@@ -451,23 +452,26 @@ async fn run(
         model: loaded.run.model.clone(),
         effort: loaded.run.effort.clone(),
     };
+    let cloned = workspace.is_some();
     let workspace = workspace.map_or_else(|| repo::path(&settings.work), |w| w.path);
     let said = Said::default();
-    let about = about(&loaded, &workspace);
-    let setup = loaded.setup.clone().map(|status| {
-        let setup = PodSetup::new(
-            client.clone(),
-            status,
-            &settings.work,
-            about,
-            bearer.clone(),
-        );
-        Arc::new(setup)
-    });
+    let environment = loaded.environment.clone().unwrap_or_default();
+    let about = about(&loaded, &workspace, &environment, &settings.work);
+    // None from a server whose app gave none yet: the agent may still set
+    // one up, and the app then makes it on the Mac.
+    let status = loaded.setup.clone().unwrap_or_default();
+    let setup = PodSetup::new(
+        client.clone(),
+        status,
+        &settings.work,
+        about,
+        bearer.clone(),
+    );
+    let setup = Arc::new(setup);
     let instructions = loaded.setup.as_ref();
     let instructions = instructions.and_then(|status| status.instructions.clone());
     // Commands reach GitHub through the gate, which alone holds the token.
-    let env = match &loaded.github {
+    let mut env = match &loaded.github {
         Some(github) => {
             gate.turn(gate::Turn {
                 github: github.clone(),
@@ -482,6 +486,21 @@ async fn run(
         }
         None => Vec::new(),
     };
+    env.extend(environment.variables.clone());
+    let secrets: Vec<(String, String)> = environment.secrets.clone().into_iter().collect();
+    if cloned && !cancel.is_cancelled() {
+        let token = loaded.github.iter();
+        let token = token.map(|github| ("GitHub token".to_owned(), github.token.clone()));
+        let hidden: Vec<_> = token.chain(secrets.iter().cloned()).collect();
+        let set_up = machine::set_up(&environment, &workspace, &settings.work, &env, &hidden);
+        tokio::select! {
+            // The agent then records that the user stopped the run.
+            () = cancel.cancelled() => {}
+            done = set_up => if let Err(why) = done {
+                return failed(client, why).await;
+            },
+        }
+    }
     let agent = Agent {
         store: PodStore {
             client: client.clone(),
@@ -498,15 +517,16 @@ async fn run(
             rules: Vec::new(),
             // The user's own servers. Nobody has looked at what the
             // repository would start, so none of its own.
-            mcp: Arc::new(match (&setup, cancel.is_cancelled()) {
-                (Some(setup), false) => Servers::start(setup.servers(), &settings.work),
-                _ => Servers::default(),
+            mcp: Arc::new(match cancel.is_cancelled() {
+                false => Servers::start(setup.servers(), &settings.work),
+                true => Servers::default(),
             }),
-            setup: setup.map(|setup| setup as runner_core::setup::Shared),
+            setup: Some(setup as runner_core::setup::Shared),
             // As the server has it now, so a new token works from the user's
             // next message on.
             github: loaded.github.clone(),
             env,
+            secrets,
         },
     };
     match agent.run(cancel).await {
@@ -541,15 +561,26 @@ async fn failed(client: &RunnerClient, why: String) -> Result<(), u8> {
 
 /// What the agent and the reviewer are told of where a run in the cloud
 /// works.
-fn about(loaded: &Loaded, workspace: &Path) -> String {
-    format!(
+fn about(loaded: &Loaded, workspace: &Path, environment: &Environment, work: &Path) -> String {
+    let mut about = format!(
         "This run works in the cloud: {} is a clone of {}, made from its branch {}, on a \
          machine of its own. Commands run there without a sandbox, and nothing they do reaches \
-         the user's computer.",
+         the user's computer. A command you leave running when you finish is stopped with the \
+         machine once the run has been idle for a while: wait with write_stdin for any whose \
+         result matters, such as a rollout, for up to an hour at a time.",
         workspace.display(),
         runner_core::tools::visible(&loaded.run.repo),
         runner_core::tools::visible(&loaded.run.branch),
-    )
+    );
+    if !environment.script.trim().is_empty() {
+        let log = work.join("outputs").join("setup.log");
+        about.push_str(&format!(
+            " The user's setup script for the repository ran before you started; what it \
+             printed is in {}.",
+            log.display()
+        ));
+    }
+    about
 }
 
 /// What the agent is told when its workspace is a new clone, while the run's

@@ -334,6 +334,7 @@ pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
         events: events.into_iter().map(|(_, event)| event).collect(),
         github: None,
         setup: None,
+        environment: None,
     })
 }
 

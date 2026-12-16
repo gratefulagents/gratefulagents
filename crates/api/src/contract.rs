@@ -25,9 +25,9 @@ use crate::testing::{Launches, TestServer};
 use crate::work::{Did, Work, Worked};
 use crate::{
     Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
-    LoginStatus, Message, NewRun, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run,
-    Runner, RunnerClient, Save, Saved, Setup, SetupStatus, SkillFiles, Status, Told, Update,
-    routes,
+    LoginStatus, Message, NewRun, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
+    Result, Run, Runner, RunnerClient, Save, Saved, Setup, SetupStatus, SkillFiles, Status, Told,
+    Update, routes,
 };
 
 /// A server under test.
@@ -94,6 +94,7 @@ macro_rules! contract_tests {
             the_setup_goes_in_and_its_secrets_never_come_out,
             a_run_changes_the_setup_only_as_the_user_allowed,
             a_pods_call_to_a_web_server_is_signed_in_on_the_way,
+            a_repositorys_environment_goes_to_its_runs_alone,
             work_on_the_files_goes_to_the_runner_and_back,
         );
     };
@@ -1436,6 +1437,87 @@ pub async fn a_pods_call_to_a_web_server_is_signed_in_on_the_way(subject: &impl 
     subject.ended(&first, "gone").await;
     let (status, _, _) = call("notes", &pod_token).await;
     assert_eq!(status, 409);
+}
+
+pub async fn a_repositorys_environment_goes_to_its_runs_alone(subject: &impl Subject) {
+    const SECRET: &str = "npm-6c1d0e83";
+    let app = app(subject);
+    assert!(app.environments().await.unwrap().is_empty());
+    let push = PushEnvironment {
+        repo: "https://Example.com/team/repo.git/".into(),
+        script: "npm ci".into(),
+        variables: [("NODE_ENV".to_owned(), "test".to_owned())].into(),
+        secrets: [("NPM_TOKEN".to_owned(), Some(SECRET.to_owned()))].into(),
+    };
+    assert!(!format!("{push:?}").contains(SECRET));
+    let kept = app.push_environment(&push).await.unwrap();
+    assert_eq!(kept.repo, "https://example.com/team/repo");
+    assert_eq!(kept.secrets, ["NPM_TOKEN"]);
+    let bad = PushEnvironment {
+        variables: [("GH_TOKEN".to_owned(), "x".to_owned())].into(),
+        ..push.clone()
+    };
+    assert_eq!(code(app.push_environment(&bad).await), Code::BadRequest);
+
+    // A run on that repository gets it whole, however its address is written.
+    let (run, first) = start(subject, "go").await;
+    let pod = runner(subject, &first);
+    let lent = pod.load().await.unwrap().environment.unwrap();
+    assert_eq!(
+        (lent.script.as_str(), &lent.secrets["NPM_TOKEN"][..]),
+        ("npm ci", SECRET)
+    );
+    assert_eq!(lent.variables["NODE_ENV"], "test");
+    // Another repository's run does not, and the app never sees the secret.
+    let other = NewRun::new("https://example.com/team/other", "main", "go", "gpt-test");
+    app.create_run(&other).await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    assert_eq!(
+        runner(subject, &second).load().await.unwrap().environment,
+        None
+    );
+    let install = subject.install_token();
+    let (_, listed) = raw(
+        subject,
+        reqwest::Method::GET,
+        routes::ENVIRONMENTS,
+        Some(&install),
+        None,
+    )
+    .await;
+    assert!(
+        listed.contains("NPM_TOKEN") && !listed.contains(SECRET),
+        "{listed}"
+    );
+    assert!(!subject.stored().await.contains(SECRET));
+
+    // A secret given as None keeps its value; one left out is gone.
+    let keep = PushEnvironment {
+        secrets: [("NPM_TOKEN".to_owned(), None)].into(),
+        ..push.clone()
+    };
+    app.push_environment(&keep).await.unwrap();
+    assert_eq!(
+        pod.load().await.unwrap().environment.unwrap().secrets["NPM_TOKEN"],
+        SECRET
+    );
+    let gone = PushEnvironment {
+        secrets: Default::default(),
+        ..push
+    };
+    assert!(
+        app.push_environment(&gone)
+            .await
+            .unwrap()
+            .secrets
+            .is_empty()
+    );
+    app.forget_environment("https://example.com/team/repo")
+        .await
+        .unwrap();
+    assert!(app.environments().await.unwrap().is_empty());
+    assert_eq!(pod.load().await.unwrap().environment, None);
+    let _ = run;
 }
 
 fn picture(base64: &str) -> Picture {

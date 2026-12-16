@@ -140,6 +140,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
             setup: None,
             github: None,
             env: Vec::new(),
+            secrets: Vec::new(),
         },
     };
     if let Err(error) = agent.run(&cancel).await {

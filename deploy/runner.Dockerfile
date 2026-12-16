@@ -17,6 +17,17 @@ ARG DEBIAN=trixie
 ARG NODE=26
 # The key GitHub signs its packages of `gh` with, as it publishes the sum.
 ARG GH_KEY=6084d5d7bd8e288441e0e94fc6275570895da18e6751f70f057485dc2d1a811b
+# Rust (the runner's own version), Go and mise for each run, with the sums
+# their makers publish.
+ARG RUSTUP=1.29.3
+ARG RUSTUP_AMD64=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+ARG RUSTUP_ARM64=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+ARG GO=1.27.5
+ARG GO_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+ARG GO_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+ARG MISE=2026.12.10
+ARG MISE_AMD64=9de5b9bcd0b7e06762581ec0294a6b3bca49da30833a63256287a6ef87572470
+ARG MISE_ARM64=c24055395affb92b0382529f5761fe3bb825094b03a5aaca37b91f47d2ba2de5
 
 FROM --platform=$BUILDPLATFORM rust:${RUST}-slim-${DEBIAN} AS build
 ARG RUST
@@ -81,6 +92,47 @@ COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY --from=node /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm; \
     ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
+# Rust and Go, slow to install and common enough to be in every run's image,
+# and mise, which installs the rest and other versions of these from a
+# repository's setup script. What they install goes to the run's own disk.
+ARG TARGETARCH RUST RUSTUP RUSTUP_AMD64 RUSTUP_ARM64 GO GO_AMD64 GO_ARM64 MISE MISE_AMD64 MISE_ARM64
+RUN set -eu; \
+    case "$TARGETARCH" in \
+      amd64) triple=x86_64-unknown-linux-gnu rustup=$RUSTUP_AMD64 go=$GO_AMD64 mise=x64 mise_sum=$MISE_AMD64 ;; \
+      arm64) triple=aarch64-unknown-linux-gnu rustup=$RUSTUP_ARM64 go=$GO_ARM64 mise=arm64 mise_sum=$MISE_ARM64 ;; \
+      *) echo "no image for $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    cd /tmp; \
+    curl -fsSLo rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP/$triple/rustup-init"; \
+    echo "$rustup  rustup-init" | sha256sum -c -; \
+    chmod 755 rustup-init; \
+    RUSTUP_HOME=/opt/rust/rustup CARGO_HOME=/opt/rust/cargo ./rustup-init -y --no-modify-path \
+      --profile minimal --default-toolchain "$RUST" --component clippy,rustfmt; \
+    rm -rf rustup-init /opt/rust/rustup/downloads /opt/rust/rustup/tmp /opt/rust/rustup/toolchains/*/share/doc; \
+    curl -fsSLo go.tar.gz "https://go.dev/dl/go$GO.linux-$TARGETARCH.tar.gz"; \
+    echo "$go  go.tar.gz" | sha256sum -c -; \
+    tar -C /usr/local -xzf go.tar.gz; \
+    # Go's tests of itself, which nothing a project does needs.
+    rm -rf go.tar.gz /usr/local/go/test; \
+    curl -fsSLo /usr/local/bin/mise "https://github.com/jdx/mise/releases/download/v$MISE/mise-v$MISE-linux-$mise"; \
+    echo "$mise_sum  /usr/local/bin/mise" | sha256sum -c -; \
+    chmod 755 /usr/local/bin/mise
+# Every command the agent runs starts a login shell, which reads this. The
+# root is read-only, so homes are on the run's disk: the image's Rust is
+# linked into one there, where rustup can still add the version a repository
+# pins.
+COPY --chmod=644 <<'EOF' /etc/profile.d/grateful.sh
+export RUSTUP_HOME="$HOME/.rustup" CARGO_HOME="$HOME/.cargo" GOPATH="$HOME/go"
+export PATH="$HOME/.local/share/mise/shims:$CARGO_HOME/bin:$GOPATH/bin:/opt/rust/cargo/bin:/usr/local/go/bin:$PATH"
+if [ ! -e "$RUSTUP_HOME/settings.toml" ] && [ -d /opt/rust/rustup/toolchains ]; then
+  mkdir -p "$RUSTUP_HOME/toolchains" "$RUSTUP_HOME/update-hashes"
+  for toolchain in /opt/rust/rustup/toolchains/*; do
+    ln -sfn "$toolchain" "$RUSTUP_HOME/toolchains/${toolchain##*/}"
+  done
+  cp /opt/rust/rustup/update-hashes/* "$RUSTUP_HOME/update-hashes/" 2>/dev/null || true
+  cp /opt/rust/rustup/settings.toml "$RUSTUP_HOME/settings.toml"
+fi
+EOF
 COPY --from=build /runner /usr/local/bin/runner
 USER 10001:10001
 ENV SHELL=/bin/bash LANG=C.UTF-8

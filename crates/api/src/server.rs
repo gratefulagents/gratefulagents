@@ -20,11 +20,11 @@ use tokio::sync::mpsc;
 
 use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
-    AccessToken, AnswerTo, ChangeRun, Code, Empty, Error, ForgetSignIn, GitHubStatus, HEARTBEAT,
-    LeftRunning, LentGitHub, Limits, LiveText, Loaded, LoginStatus, MakeChange, Message, NewRun,
-    NextWork, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
-    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, checked, routes,
-    setup,
+    AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error, ForgetEnvironment,
+    ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits, LiveText, Loaded,
+    LoginStatus, MakeChange, Message, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin,
+    PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved,
+    SetupChange, SetupStatus, Stop, Update, checked, routes, setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -82,6 +82,18 @@ pub trait Server: Send + Sync + 'static {
     -> impl Future<Output = Result<SetupStatus>> + Send;
     /// Forget the cloud's sign-in to the server at `url`, if there is one.
     fn forget_sign_in(&self, url: &str) -> impl Future<Output = Result<SetupStatus>> + Send;
+
+    /// The environment of each repository that has one.
+    fn environments(&self) -> impl Future<Output = Result<Vec<EnvironmentStatus>>> + Send;
+    /// Keep `push`, already checked, as its repository's environment. A
+    /// secret given as None keeps the value it had, if it had one.
+    fn push_environment(
+        &self,
+        push: PushEnvironment,
+    ) -> impl Future<Output = Result<EnvironmentStatus>> + Send;
+    /// Forget the environment of `repo`, in [`crate::repository`]'s form, if
+    /// there is one.
+    fn forget_environment(&self, repo: &str) -> impl Future<Output = Result<()>> + Send;
 
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
@@ -276,6 +288,12 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
             axum::routing::put(push_sign_in::<S>).delete(forget_sign_in::<S>),
         )
         .route(routes::RUNNER_SETUP, post(change_setup::<S>))
+        .route(
+            routes::ENVIRONMENTS,
+            get(environments::<S>)
+                .put(push_environment::<S>)
+                .delete(forget_environment::<S>),
+        )
         .route(routes::RUNNER_MCP, any(relay::<S>))
         .route(routes::WORK, post(ask_work::<S>))
         .route(routes::RUNNER_WORK, get(next_work::<S>))
@@ -525,6 +543,27 @@ async fn forget_sign_in<S: Server>(
     Json(ForgetSignIn { url }): Json<ForgetSignIn>,
 ) -> Result<Response> {
     Ok(ok(&server.forget_sign_in(&url).await?))
+}
+
+async fn environments<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.environments().await?))
+}
+
+async fn push_environment<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(push): Json<PushEnvironment>,
+) -> Result<Response> {
+    Ok(ok(&server.push_environment(push.checked()?).await?))
+}
+
+async fn forget_environment<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(ForgetEnvironment { repo }): Json<ForgetEnvironment>,
+) -> Result<Response> {
+    server.forget_environment(&crate::repository(&repo)).await?;
+    Ok(ok(&Empty {}))
 }
 
 async fn change_setup<S: Server>(

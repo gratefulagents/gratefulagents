@@ -615,6 +615,20 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         if let Some(github) = &self.tools.github {
             text.push_str(&format!("\n\n{}", github.instructions()));
         }
+        if !self.tools.secrets.is_empty() {
+            let names: Vec<&str> = self
+                .tools
+                .secrets
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect();
+            text.push_str(&format!(
+                "\n\nCommands have these secrets the user gave for the repository in their \
+                 environment: {}. No output shows their values. Use each only for what it is \
+                 meant for, and never send it anywhere else.",
+                names.join(", ")
+            ));
+        }
         if let Some(servers) = self.tools.mcp.instructions() {
             text.push_str(&format!("\n\n{servers}"));
         }

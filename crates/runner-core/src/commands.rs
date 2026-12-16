@@ -27,7 +27,6 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{Event, ToolStatus};
-use crate::github::GitHub;
 use crate::tools::{Group, Reach, visible};
 
 /// How many commands a run may leave running at once.
@@ -347,12 +346,12 @@ impl Session {
     }
 
     /// What it printed since the model last looked, shortened, and without
-    /// the token of `github`.
-    pub(crate) fn news(&self, github: Option<&GitHub>) -> Result<String> {
+    /// any of the values in `hidden`.
+    pub(crate) fn news(&self, hidden: &[(String, String)]) -> Result<String> {
         let over = self.ending().is_some();
         let mut seen = lock(&self.seen);
         let mut file = File::open(&self.output)?;
-        let (text, end) = excerpt(&mut file, *seen, over, github, &self.output)?;
+        let (text, end) = excerpt(&mut file, *seen, over, hidden, &self.output)?;
         *seen = end;
         Ok(match self.has_terminal() {
             true => text.replace("\r\n", "\n"),
@@ -544,18 +543,34 @@ async fn copy(terminal: Arc<AsyncFd<OwnedFd>>, mut file: File) {
     }
 }
 
+/// `text` with each value in `hidden` written as `[its name]`, the longest
+/// first, as one may hold another.
+pub fn hide(text: &str, hidden: &[(String, String)]) -> String {
+    let mut hidden: Vec<&(String, String)> = hidden
+        .iter()
+        .filter(|(_, value)| !value.is_empty())
+        .collect();
+    hidden.sort_by_key(|(_, value)| std::cmp::Reverse(value.len()));
+    let mut text = text.to_owned();
+    for (name, value) in hidden {
+        text = text.replace(value.as_str(), &format!("[{name}]"));
+    }
+    text
+}
+
 /// What `file` holds from `from` on, as the model sees it, and where that
-/// ends. Only what is shown of it is read. No part of the token of `github`
+/// ends. Only what is shown of it is read. No part of a value in `hidden`
 /// shows, wherever the output is cut; if more may come, unless it is `over`,
-/// what looks like the start of the token waits for the rest.
+/// what looks like the start of one waits for the rest.
 fn excerpt(
     file: &mut File,
     from: u64,
     over: bool,
-    github: Option<&GitHub>,
+    hidden: &[(String, String)],
     path: &Path,
 ) -> Result<(String, u64)> {
-    let secret = github.map_or(&[][..], |github| github.token.as_bytes());
+    let secrets: Vec<&[u8]> = hidden.iter().map(|(_, value)| value.as_bytes()).collect();
+    let longest = secrets.iter().map(|secret| secret.len()).max().unwrap_or(0);
     let mut read = |from: u64, to: u64| -> Result<Vec<u8>> {
         let mut part = Vec::new();
         file.seek(SeekFrom::Start(from))?;
@@ -564,23 +579,28 @@ fn excerpt(
     };
     let mut end = std::fs::metadata(path)?.len().max(from);
     if !over {
-        let last = end.saturating_sub(secret.len().max(4) as u64).max(from);
-        end -= unfinished(&read(last, end)?, secret) as u64;
+        let last = end.saturating_sub(longest.max(4) as u64).max(from);
+        let tail = read(last, end)?;
+        let waits = secrets.iter().map(|secret| unfinished(&tail, secret));
+        end -= waits.max().unwrap_or_else(|| unfinished(&tail, b"")) as u64;
     }
-    let text = |part: &[u8]| {
-        let text = String::from_utf8_lossy(part).into_owned();
-        github.map_or(text.clone(), |github| github.hide(&text))
-    };
+    let text = |part: &[u8]| hide(&String::from_utf8_lossy(part), hidden);
     let length = end - from;
     if length <= (HEAD + TAIL) as u64 {
         return Ok((text(&read(from, end)?).trim_end().to_owned(), end));
     }
-    // A little more than is shown, to see a token that lies across the cut.
-    let more = secret.len();
+    // A little more than is shown, to see a value that lies across the cut.
+    let more = longest;
     let head = read(from, from + (HEAD + more) as u64)?;
-    let head = &head[..across(&head, HEAD, secret).map_or(HEAD, |(start, _)| start)];
+    let starts = secrets
+        .iter()
+        .filter_map(|secret| across(&head, HEAD, secret));
+    let head = &head[..starts.map(|(start, _)| start).min().unwrap_or(HEAD)];
     let tail = read(end - (TAIL + more) as u64, end)?;
-    let tail = &tail[across(&tail, more, secret).map_or(more, |(_, end)| end)..];
+    let ends = secrets
+        .iter()
+        .filter_map(|secret| across(&tail, more, secret));
+    let tail = &tail[ends.map(|(_, end)| end).max().unwrap_or(more)..];
     let left_out = length - (head.len() + tail.len()) as u64;
     let shown = format!(
         "{}\n[… {left_out} bytes left out; all of it is in {} …]\n{}",
@@ -626,6 +646,7 @@ mod tests {
 
     use super::*;
     use crate::event::Call;
+    use crate::github::GitHub;
 
     fn github() -> GitHub {
         GitHub {
@@ -634,6 +655,10 @@ mod tests {
             id: 1,
             site: crate::github::SITE.into(),
         }
+    }
+
+    fn hidden() -> Vec<(String, String)> {
+        vec![("GitHub token".into(), github().token)]
     }
 
     fn start(dir: &Path, command: &str, tty: bool) -> Arc<Session> {
@@ -647,7 +672,7 @@ mod tests {
     async fn until(session: &Session, what: &str) -> String {
         let mut all = String::new();
         for _ in 0..100 {
-            all.push_str(&session.news(Some(&github())).unwrap());
+            all.push_str(&session.news(&hidden()).unwrap());
             if all.contains(what) {
                 return all;
             }
@@ -670,7 +695,7 @@ mod tests {
             }
             std::fs::write(&path, &text).unwrap();
             let mut file = File::open(&path).unwrap();
-            let (shown, end) = excerpt(&mut file, 0, true, Some(&github()), &path).unwrap();
+            let (shown, end) = excerpt(&mut file, 0, true, &hidden(), &path).unwrap();
             assert_eq!(end, text.len() as u64);
             assert!(shown.len() < HEAD + TAIL + 200);
             let shown = shown.replace("[GitHub token]", "").replace('x', "");
@@ -687,7 +712,7 @@ mod tests {
         let look = |text: &str, from, over| {
             std::fs::write(&path, text).unwrap();
             let mut file = File::open(&path).unwrap();
-            excerpt(&mut file, from, over, Some(&github()), &path).unwrap()
+            excerpt(&mut file, from, over, &hidden(), &path).unwrap()
         };
         let (shown, seen) = look("is github_pat_se", 0, false);
         assert_eq!((shown.as_str(), seen), ("is", 3));
@@ -731,7 +756,7 @@ mod tests {
         );
         until(&polite, "up").await;
         assert_eq!(polite.stop().await.unwrap().how, "stopped");
-        assert!(polite.news(None).unwrap().ends_with("bye"));
+        assert!(polite.news(&[]).unwrap().ends_with("bye"));
 
         for tty in [false, true] {
             let deaf = start(dir.path(), DEAF, tty);
@@ -753,7 +778,7 @@ mod tests {
         let mut all = String::new();
         while all.split_whitespace().count() < 3 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            all.push_str(&session.news(None).unwrap());
+            all.push_str(&session.news(&[]).unwrap());
             all.push(' ');
         }
         let all = all.split_whitespace();

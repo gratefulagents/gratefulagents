@@ -13,6 +13,7 @@
 //!   kept sealed.
 //! - **The GitHub token** is kept sealed too, and lent to the runs' pods.
 
+mod environments;
 mod github;
 mod launch;
 mod login;
@@ -32,10 +33,10 @@ use std::time::Duration;
 use anyhow::Context;
 use api::work::{Asked, Did, Work, Worked};
 use api::{
-    AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, Error, GitHubStatus, Launcher,
-    LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushLogin, PushSetup,
-    PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus,
-    Update,
+    AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
+    Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, NewRun, PushEnvironment,
+    PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved,
+    SetupChange, SetupStatus, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -106,6 +107,7 @@ struct Inner {
     login: login::Login,
     github: github::Access,
     setup: setup::Kept,
+    environments: environments::Environments,
     signals: broadcast::Sender<watch::Signal>,
     idle: Duration,
     keep_disks: Duration,
@@ -149,6 +151,7 @@ impl PgServer {
             login: login::Login::new(&config.openai, &config.token_key)?,
             github: github::Access::new(&config.github, &config.token_key)?,
             setup: setup::Kept::new(&config.token_key, config.private_web)?,
+            environments: environments::Environments::new(&config.token_key)?,
             signals: broadcast::channel(4096).0,
             idle: config.idle,
             keep_disks: config.keep_disks,
@@ -373,6 +376,8 @@ impl api::Server for PgServer {
         let mut loaded = runs::load(&self.0.pool, runner).await?;
         loaded.github = self.0.github.lend(&self.0.pool).await?;
         loaded.setup = self.0.setup.loaded(&self.0.pool).await?;
+        let repo = loaded.run.repo.clone();
+        loaded.environment = self.0.environments.lend(&self.0.pool, &repo).await?;
         Ok(loaded)
     }
 
@@ -426,6 +431,18 @@ impl api::Server for PgServer {
 
     async fn forget_sign_in(&self, url: &str) -> Result<SetupStatus> {
         self.0.setup.forget_sign_in(&self.0.pool, url).await
+    }
+
+    async fn environments(&self) -> Result<Vec<EnvironmentStatus>> {
+        self.0.environments.all(&self.0.pool).await
+    }
+
+    async fn push_environment(&self, push: PushEnvironment) -> Result<EnvironmentStatus> {
+        self.0.environments.push(&self.0.pool, push).await
+    }
+
+    async fn forget_environment(&self, repo: &str) -> Result<()> {
+        self.0.environments.forget(&self.0.pool, repo).await
     }
 
     async fn change_setup(

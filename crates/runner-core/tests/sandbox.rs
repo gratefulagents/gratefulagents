@@ -44,6 +44,7 @@ impl Fixture {
             setup: None,
             github: None,
             env: Vec::new(),
+            secrets: Vec::new(),
         };
         Self { root, tools }
     }

@@ -4,6 +4,7 @@
 mod app;
 mod cloud;
 mod copies;
+mod environments;
 mod finder;
 mod folders;
 mod fuzzy;

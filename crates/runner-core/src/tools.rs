@@ -32,6 +32,10 @@ use crate::setup;
 const WAIT: u64 = 10_000;
 const TYPED_WAIT: u64 = 1_000;
 const MAX_WAIT: u64 = 300_000;
+/// The most it waits at once for a command it started to end, as for a
+/// rollout: the run stays at work meanwhile, which keeps a cloud machine,
+/// and no model call is made.
+const MAX_WAIT_FOR_END: u64 = 3_600_000;
 /// Looking sooner whether a command is done would only be asking in a loop.
 const MIN_WAIT: u64 = 5_000;
 /// What Ctrl-C types.
@@ -61,6 +65,9 @@ pub struct Tools {
     /// Variables every command gets: in a pod, those that send `git` and
     /// `gh` to GitHub through the runner, which holds the token.
     pub env: Vec<(String, String)>,
+    /// Variables every command gets whose values no output shows, by name: in
+    /// a pod, the secrets the user gave for the repository.
+    pub secrets: Vec<(String, String)>,
 }
 
 /// How far a call may reach.
@@ -289,12 +296,17 @@ impl Tools {
         (status, self.hide(output), pictures)
     }
 
-    /// `output` without the GitHub token, which a command can print.
+    /// `output` without the GitHub token or the secrets, which a command can
+    /// print.
     fn hide(&self, output: String) -> String {
-        match &self.github {
-            Some(github) => github.hide(&output),
-            None => output,
-        }
+        crate::commands::hide(&output, &self.hidden())
+    }
+
+    /// What no output may show, by the name it shows as instead.
+    fn hidden(&self) -> Vec<(String, String)> {
+        let github = self.github.iter();
+        let token = github.map(|github| ("GitHub token".to_owned(), github.token.clone()));
+        token.chain(self.secrets.iter().cloned()).collect()
     }
 
     /// The tools to offer the model after `events`.
@@ -356,7 +368,7 @@ impl Tools {
                         },
                         "yield_time_ms": {
                             "type": "integer",
-                            "description": format!("How long to wait for the command to end. Default {WAIT}, or {TYPED_WAIT} after typing, at most {MAX_WAIT}. Wait once for long rather than often."),
+                            "description": format!("How long to wait for the command to end. Default {WAIT}, or {TYPED_WAIT} after typing, at most {MAX_WAIT} after typing and {MAX_WAIT_FOR_END} without: wait once for long rather than often, as for a deploy to roll out. A message from the user is read once the wait is over."),
                         },
                         "stop": {
                             "type": "boolean",
@@ -518,7 +530,8 @@ impl Tools {
             .args(["-lc", &command])
             .current_dir(&self.workspace)
             .envs([("PAGER", "cat"), ("GIT_PAGER", "cat"), ("TERM", "dumb")])
-            .envs(self.env.iter().cloned());
+            .envs(self.env.iter().cloned())
+            .envs(self.secrets.iter().cloned());
         let output = output_file(&self.outputs, call, "log");
         let session = Session::start(shell, &command, tty == Some(true), reach, output)
             .with_context(|| format!("in {}", self.workspace.display()))?;
@@ -574,10 +587,7 @@ impl Tools {
         } else if stop == Some(true) || (chars == INTERRUPT && !session.has_terminal()) {
             session.stop().await
         } else {
-            let wait = match chars.as_str() {
-                "" => yield_time_ms.unwrap_or(WAIT).clamp(MIN_WAIT, MAX_WAIT),
-                _ => yield_time_ms.unwrap_or(TYPED_WAIT).min(MAX_WAIT),
-            };
+            let wait = waits(&chars, yield_time_ms);
             if !chars.is_empty()
                 && let Err(error) = session.send(&chars).await
             {
@@ -600,7 +610,7 @@ impl Tools {
 
     /// What `session` printed since the model last looked, and how it ended.
     fn told(&self, session: &Session, ending: Option<Ending>) -> Result<(ToolStatus, String)> {
-        let news = session.news(self.github.as_ref())?;
+        let news = session.news(&self.hidden())?;
         let Some(Ending { status, how }) = ending else {
             let running = format!("{news}\n[still running, session_id {}]", session.id);
             return Ok((ToolStatus::Running, running));
@@ -614,6 +624,18 @@ impl Tools {
             output.push_str(&format!("\n{SANDBOXES_ITSELF}"));
         }
         Ok((status, output))
+    }
+}
+
+/// How long `write_stdin` waits, in milliseconds, after typing `chars` with
+/// `yield_time_ms` asked for: up to an hour for a command to end, as only
+/// that waits for nothing but the command.
+fn waits(chars: &str, yield_time_ms: Option<u64>) -> u64 {
+    match chars {
+        "" => yield_time_ms
+            .unwrap_or(WAIT)
+            .clamp(MIN_WAIT, MAX_WAIT_FOR_END),
+        _ => yield_time_ms.unwrap_or(TYPED_WAIT).min(MAX_WAIT),
     }
 }
 
@@ -881,6 +903,7 @@ mod tests {
             }),
             // As if a command could find the token after all.
             env: vec![("GH_TOKEN".into(), "github_pat_secret".into())],
+            secrets: vec![("DEPLOY_KEY".into(), "deploy-6c1d0e83".into())],
         }
     }
 
@@ -925,13 +948,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn no_output_shows_the_github_token() {
+    async fn no_output_shows_the_github_token_or_a_secret() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = CancellationToken::new();
         // Long enough to be shortened, with the token where the cut is.
         let command = format!(
             "test -n \"$GH_TOKEN\" && echo has it; head -c {} /dev/zero | tr '\\0' x; \
-             echo $GH_TOKEN; seq 1 9000; echo $GH_TOKEN",
+             echo $GH_TOKEN; seq 1 9000; echo $GH_TOKEN $DEPLOY_KEY",
             HEAD - 15
         );
         let (status, output) =
@@ -939,14 +962,23 @@ mod tests {
         assert_eq!(status, ToolStatus::Ok, "{output}");
         assert!(output.starts_with("has it") && output.contains("bytes left out"));
         assert!(
-            output.contains("[GitHub token]\n[exit status: 0]"),
+            output.contains("[GitHub token] [DEPLOY_KEY]\n[exit status: 0]"),
             "{output}"
         );
         assert!(!output.contains("github_pat"), "{output}");
+        assert!(!output.contains("deploy-6c1d"), "{output}");
 
         std::fs::write(dir.path().join("kept"), "t=github_pat_secret\n").unwrap();
         let (_, output) = call(dir.path(), "read_file", json!({"path": "kept"}), &cancel).await;
         assert!(output.contains("t=[GitHub token]"), "{output}");
+    }
+
+    #[test]
+    fn a_command_may_be_waited_for_up_to_an_hour() {
+        assert_eq!(waits("", Some(3_600_000)), 3_600_000);
+        assert_eq!(waits("", Some(7_200_000)), 3_600_000);
+        assert_eq!(waits("", None), WAIT);
+        assert_eq!(waits("y\n", Some(3_600_000)), MAX_WAIT);
     }
 
     #[tokio::test]

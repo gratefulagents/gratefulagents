@@ -13,6 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cloud::{Cloud, Reach, State};
+use crate::environments::Environments;
 use crate::share::Sharing;
 use crate::theme;
 
@@ -41,6 +42,8 @@ pub struct CloudSettings {
     /// Disconnecting was asked for, and waits to be confirmed.
     confirming: bool,
     error: Option<SharedString>,
+    /// What runs start with on each repository.
+    environments: Entity<Environments>,
     _watching: Task<()>,
 }
 
@@ -72,6 +75,7 @@ impl CloudSettings {
                 }
             }
         });
+        let environments = cx.new(|cx| Environments::new(cloud.clone(), cx));
         Self {
             cloud,
             state,
@@ -83,6 +87,7 @@ impl CloudSettings {
             busy: false,
             confirming: false,
             error: None,
+            environments,
             _watching: watching,
         }
     }
@@ -314,6 +319,7 @@ impl CloudSettings {
                     .child(line())
                     .child(row("GitHub", github)),
             )
+            .child(self.environments.clone())
             .child(self.render_disconnect(server, cx))
             .into_any_element()
     }

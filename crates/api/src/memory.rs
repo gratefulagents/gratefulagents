@@ -15,11 +15,11 @@ use tokio::time::Instant;
 
 use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
-    AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Error, GitHubAccount,
-    GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded, LoginStatus, Message,
-    NewRun, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved,
-    Server, Setup, SetupChange, SetupStatus, Status, Update, allowed, catch_up, no_server,
-    not_allowed, reachable, title,
+    AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment, EnvironmentStatus,
+    Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem, LiveText, Loaded,
+    LoginStatus, Message, NewRun, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result,
+    Run, Runner, RunnerSetup, Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Update,
+    allowed, catch_up, no_server, not_allowed, reachable, repository, title,
 };
 
 pub(crate) struct Memory {
@@ -49,6 +49,7 @@ struct State {
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
     kept: Kept,
+    environments: BTreeMap<String, Environment>,
 }
 
 /// The user's setup, once the app gave one.
@@ -642,6 +643,9 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         let github = state.github.clone();
         let setup = state.kept.setup.is_some().then(|| state.kept.runner());
+        let entry = state.runs.get(&runner.run);
+        let repo = entry.map(|entry| repository(&entry.run.repo));
+        let environment = repo.and_then(|repo| state.environments.get(&repo).cloned());
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
         Ok(Loaded {
@@ -649,6 +653,7 @@ impl Server for Memory {
             events: entry.events.clone(),
             github,
             setup,
+            environment,
         })
     }
 
@@ -765,6 +770,34 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         state.kept.sign_ins.remove(url);
         Ok(state.kept.status())
+    }
+
+    async fn environments(&self) -> Result<Vec<EnvironmentStatus>> {
+        let state = self.shared.lock();
+        Ok(state.environments.values().map(Into::into).collect())
+    }
+
+    async fn push_environment(&self, push: PushEnvironment) -> Result<EnvironmentStatus> {
+        let mut state = self.shared.lock();
+        let old = state.environments.remove(&push.repo).unwrap_or_default();
+        let secrets = push.secrets.into_iter().filter_map(|(name, value)| {
+            let value = value.or_else(|| old.secrets.get(&name).cloned())?;
+            Some((name, value))
+        });
+        let environment = Environment {
+            repo: push.repo.clone(),
+            script: push.script,
+            variables: push.variables,
+            secrets: secrets.collect(),
+        };
+        let status = (&environment).into();
+        state.environments.insert(push.repo, environment);
+        Ok(status)
+    }
+
+    async fn forget_environment(&self, repo: &str) -> Result<()> {
+        self.shared.lock().environments.remove(repo);
+        Ok(())
     }
 
     async fn change_setup(&self, runner: &Runner, change: setup::Change) -> Result<RunnerSetup> {

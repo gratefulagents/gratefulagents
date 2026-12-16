@@ -53,6 +53,10 @@ pub const SIGN_INS: &str = "/v1/setup/sign-ins";
 /// POST [`crate::work::Work`]: [`crate::work::Worked`], once the run's runner
 /// has done it.
 pub const WORK: &str = "/v1/runs/{run}/work";
+/// GET: the [`crate::EnvironmentStatus`] of each repository that has one.
+/// PUT [`crate::PushEnvironment`]: its repository's, as it is kept. DELETE
+/// [`crate::ForgetEnvironment`]: forget it.
+pub const ENVIRONMENTS: &str = "/v1/environments";
 
 // A runner's, with its pod's token, for its own run only.
 

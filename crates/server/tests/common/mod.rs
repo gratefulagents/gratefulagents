@@ -350,7 +350,8 @@ impl api::contract::Subject for Subject {
             (SELECT string_agg(encode(sealed_body, 'escape') || ' ' || \
                 encode(sealed_values, 'escape'), ' ') FROM setup), \
             (SELECT string_agg(encode(sealed, 'escape'), ' ') FROM setup_changes), \
-            (SELECT string_agg(url || ' ' || encode(sealed, 'escape'), ' ') FROM sign_ins))";
+            (SELECT string_agg(url || ' ' || encode(sealed, 'escape'), ' ') FROM sign_ins), \
+            (SELECT string_agg(repo || ' ' || encode(sealed, 'escape'), ' ') FROM environments))";
         let stored: String = sqlx::query_scalar(query).fetch_one(&pool).await.unwrap();
         pool.close().await;
         stored
