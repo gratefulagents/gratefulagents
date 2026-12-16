@@ -4,7 +4,7 @@
 //! - `DATABASE_URL`: the Postgres database, `postgres://...`.
 //! - `GRATEFUL_INSTALL_TOKEN`: what the desktop app sends, at least 32
 //!   characters.
-//! - `GRATEFUL_TOKEN_KEY`: 32 bytes in base64, which seal the ChatGPT and
+//! - `GRATEFUL_TOKEN_KEY`: 32 bytes in base64, which seal subscription and
 //!   GitHub tokens.
 //! - `GRATEFUL_LISTEN`: where to serve, `0.0.0.0:8080` by default.
 //! - `GRATEFUL_NAMESPACE`: the runners' namespace.
@@ -55,6 +55,7 @@ async fn serve() -> Result<()> {
             .context("GRATEFUL_TOKEN_KEY")?,
         openai: server::OPENAI.into(),
         github: server::GITHUB.into(),
+        claude_token_url: runner_core::claude::TOKEN_URL.into(),
         idle: Duration::from_secs(60 * number("GRATEFUL_RUNNER_IDLE_MINUTES", 30)?),
         keep_disks: Duration::from_secs(86400 * number("GRATEFUL_RUNNER_DISK_DAYS", 7)?),
         private_web: false,

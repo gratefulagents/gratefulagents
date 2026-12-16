@@ -1,5 +1,4 @@
-//! The cloud settings: which server to use, whether it answers, where the
-//! ChatGPT sign-in is kept, and which GitHub repositories runs there reach.
+//! Cloud settings for the server connection, model subscriptions and GitHub access.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -11,6 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::Provider;
 
 use crate::cloud::{Cloud, Reach, State};
 use crate::environments::Environments;
@@ -254,53 +254,60 @@ impl CloudSettings {
                 .child(theme::dot(color).mt(px(7.)))
                 .child(div().flex_1().min_w_0().child(text))
         };
-        let (login_color, login) = self.login(cx);
-        let choice = (self.state.sharing == Sharing::Other).then(|| {
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("use-theirs")
-                        .small()
-                        .outline()
-                        .label("Use the server’s")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let cloud = this.cloud.clone();
-                            this.work(async move { cloud.choose(false).await }, cx);
-                        })),
-                )
-                .child(
-                    Button::new("use-mine")
-                        .small()
-                        .outline()
-                        .label("Replace it with mine")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let cloud = this.cloud.clone();
-                            this.work(async move { cloud.choose(true).await }, cx);
-                        })),
-                )
-        });
-        let again = matches!(self.state.sharing, Sharing::Kept(_)).then(|| {
-            h_flex().child(
-                Button::new("share-again")
-                    .small()
-                    .outline()
-                    .label("Try again")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.cloud.check_now();
-                        cx.notify();
-                    })),
-            )
-        });
         let address = theme::mono(cx)
             .line_height(px(22.))
             .child(server.to_owned());
-        let login = v_flex()
-            .gap_2()
-            .child(how(login_color, login))
-            .children(choice)
-            .children(again);
+        let account = |provider: Provider| {
+            let (login_color, login) = self.login(provider, cx);
+            let choice = (self.state.accounts[provider].sharing == Sharing::Other).then(|| {
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!("use-theirs-{}", provider.key())))
+                            .small()
+                            .outline()
+                            .label("Use the server’s")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cloud = this.cloud.clone();
+                                this.work(async move { cloud.choose(provider, false).await }, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("use-mine-{}", provider.key())))
+                            .small()
+                            .outline()
+                            .label("Replace it with mine")
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let cloud = this.cloud.clone();
+                                this.work(async move { cloud.choose(provider, true).await }, cx);
+                            })),
+                    )
+            });
+            let again =
+                matches!(self.state.accounts[provider].sharing, Sharing::Kept(_)).then(|| {
+                    h_flex().child(
+                        Button::new(SharedString::from(format!(
+                            "share-again-{}",
+                            provider.key()
+                        )))
+                        .small()
+                        .outline()
+                        .label("Try again")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cloud.check_now();
+                            cx.notify();
+                        })),
+                    )
+                });
+            let login = v_flex()
+                .gap_2()
+                .child(how(login_color, login))
+                .children(choice)
+                .children(again);
+            row(provider.name(), login)
+        };
         let line = || div().h_px().bg(theme.border);
         v_flex()
             .gap_4()
@@ -315,7 +322,9 @@ impl CloudSettings {
                     .child(line())
                     .child(row("Status", how(color, reach)))
                     .child(line())
-                    .child(row("ChatGPT", login))
+                    .child(account(Provider::ChatGpt))
+                    .child(line())
+                    .child(account(Provider::Claude))
                     .child(line())
                     .child(row("GitHub", github)),
             )
@@ -468,10 +477,10 @@ impl CloudSettings {
             )
     }
 
-    /// Where the ChatGPT sign-in is, in a few words.
-    fn login(&self, cx: &App) -> (Hsla, SharedString) {
+    /// Where the sign-in is, in a few words.
+    fn login(&self, provider: Provider, cx: &App) -> (Hsla, SharedString) {
         let theme = cx.theme();
-        let state = &self.state;
+        let state = &self.state.accounts[provider];
         match &state.sharing {
             Sharing::Unsure(_) => (
                 theme.warning,
@@ -483,10 +492,10 @@ impl CloudSettings {
             ),
             Sharing::Other => (
                 theme.warning,
-                "The server is signed in to ChatGPT with another account. Use that one here too, or replace it with yours?".into(),
+                "The server uses a different account. Use that one here too, or replace it with yours?".into(),
             ),
             Sharing::Done => match &state.login {
-                _ if state.reach != Reach::Answering => (
+                _ if self.state.reach != Reach::Answering => (
                     theme.muted_foreground,
                     "Not known while the server does not answer.".into(),
                 ),
@@ -496,7 +505,7 @@ impl CloudSettings {
                 ),
                 _ => (
                     theme.warning,
-                    "The server has no ChatGPT sign-in. Sign in to give it one.".into(),
+                    "Sign in from the Accounts menu to use this plan.".into(),
                 ),
             },
         }
@@ -526,7 +535,7 @@ impl CloudSettings {
             .border_color(theme.danger.opacity(0.45))
             .child(div().text_sm().child(format!(
                 "Disconnect from {server}? Runs in the cloud carry on there, but this Mac stops \
-                 showing them. The ChatGPT sign-in and any GitHub token stay on the server, so \
+                 showing them. Shared sign-ins and any GitHub token stay on the server, so \
                  you will have to sign in again on this Mac."
             )))
             .child(
@@ -588,7 +597,7 @@ impl Render for CloudSettings {
                     "Cloud",
                     "Run tasks on your own Grateful server as well as on this Mac. A run in the \
                      cloud works on a public Git repository, or on a private one your GitHub \
-                     token reaches. The server keeps your ChatGPT sign-in, and this Mac gets its \
+                     token reaches. The server keeps your sign-ins, and this Mac gets its \
                      access from there.",
                     cx,
                 ))

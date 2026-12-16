@@ -9,14 +9,15 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
-use runner_core::chatgpt::{self, Level, ModelChoice};
+use runner_core::model::{self, Level, ModelChoice};
 use runner_core::setup::Defaults;
 use runner_core::tools::visible;
 use service::{Status, Unsaved};
 
-use crate::app::{App, SignIn};
+use crate::app::App;
 use crate::runs::{Listed, Place, RunId};
 use crate::theme;
+use runner_core::claude;
 
 gpui_kit::actions!([RenameRun, DeleteRun]);
 
@@ -38,7 +39,7 @@ impl Models {
 
     /// The level `model` is to think at when `wanted` was the last one chosen.
     pub(crate) fn effort(&self, model: &str, wanted: Option<&str>) -> Option<String> {
-        chatgpt::effort_for(&self.list, model, wanted)
+        model::effort_for(&self.list, model, wanted)
     }
 }
 
@@ -210,7 +211,12 @@ pub fn ask_text(
 impl App {
     /// Read which models there are to choose from.
     pub(crate) fn read_models(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.sign_in, SignIn::In) {
+        let accounts = self.accounts();
+        self.models = Models::default();
+        if accounts.claude {
+            self.models.list = claude::models();
+        }
+        if !accounts.chatgpt && !accounts.claude {
             return;
         }
         let service = self.runs.service().clone();
@@ -238,7 +244,7 @@ impl App {
     pub(crate) fn blind_model(&self, cx: &gpui_kit::App) -> Option<SharedString> {
         let now = match self.shown_run(cx) {
             Some(run) => &run.model,
-            None => &*self.model,
+            None => self.new_model(),
         };
         let mut known = self.models.list.iter();
         let model = known.find(|choice| choice.id == *now && !choice.images)?;
@@ -251,7 +257,7 @@ impl App {
         let run = self.shown_run(cx);
         let now = match run {
             Some(run) => run.model.clone(),
-            None if self.shown.is_none() => self.model.to_string(),
+            None if self.shown.is_none() => self.new_model().to_string(),
             // It is not listed yet.
             None => return None,
         };
@@ -351,6 +357,7 @@ impl App {
                 let saved = chosen.and_then(|chosen| runs.service().set_defaults(&chosen));
                 if self.done(saved, cx).is_some() {
                     self.read_model();
+                    self.read_limits(cx);
                 }
             }
         }
@@ -364,7 +371,7 @@ impl App {
         let (model, now) = match run {
             Some(run) => (run.model.clone(), run.effort.clone()),
             None if self.shown.is_none() => {
-                let model = self.model.to_string();
+                let model = self.new_model().to_string();
                 let now = self.models.effort(&model, self.effort.as_deref());
                 (model, now)
             }

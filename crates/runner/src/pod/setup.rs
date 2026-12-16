@@ -9,8 +9,8 @@ use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
 use api::{RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
-use runner_core::chatgpt::ModelChoice;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
+use runner_core::model::ModelChoice;
 use runner_core::rules::Rule;
 use runner_core::setup::{Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};

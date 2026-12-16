@@ -14,6 +14,7 @@ mod common;
 
 #[cfg(test_database)]
 mod postgres {
+    use runner_core::Provider::ChatGpt;
     use std::process::Stdio;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -457,10 +458,10 @@ mod postgres {
             access: fresh.clone(),
             refresh: "secret-refresh-2".into(),
         });
-        app.push_login(&login(&stale, "secret-refresh-1"))
+        app.push_login(ChatGpt, &login(&stale, "secret-refresh-1"))
             .await
             .unwrap();
-        assert_eq!(app.access_token().await.unwrap().access_token, fresh);
+        assert_eq!(app.access_token(ChatGpt).await.unwrap().access_token, fresh);
         let github = |token: &str| PushGitHub {
             token: token.into(),
         };
@@ -495,7 +496,7 @@ mod postgres {
         }
         // OpenAI refuses the next refresh, repeating the token as it does.
         let mut connection = database.connect().await;
-        sqlx::query("UPDATE login SET expires_at = 0")
+        sqlx::query("UPDATE provider_logins SET expires_at = 0")
             .execute(&mut connection)
             .await
             .unwrap();
@@ -503,15 +504,21 @@ mod postgres {
             400,
             r#"{"error":"invalid_grant","error_description":"secret-refresh-2 was used"}"#,
         ));
-        let refused = app.access_token().await.unwrap_err();
+        let refused = app.access_token(ChatGpt).await.unwrap_err();
         assert_eq!(refused.code, Code::SignedOut);
         assert!(!refused.message.contains("secret"), "{}", refused.message);
-        app.push_login(&login(&stale, "secret-refresh-3"))
+        app.push_login(ChatGpt, &login(&stale, "secret-refresh-3"))
             .await
             .unwrap();
         // The database holds none in the clear.
         for table in [
-            "login", "github", "runs", "events", "inputs", "launches", "replies",
+            "provider_logins",
+            "github",
+            "runs",
+            "events",
+            "inputs",
+            "launches",
+            "replies",
         ] {
             let all = format!("SELECT t::text FROM {table} t");
             let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(all))
@@ -525,7 +532,7 @@ mod postgres {
                 );
             }
         }
-        app.delete_login().await.unwrap();
+        app.delete_login(ChatGpt).await.unwrap();
         assert_eq!(openai.revoked(), ["secret-refresh-3"]);
 
         let (_, output) = server.kill().await;

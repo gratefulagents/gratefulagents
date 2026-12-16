@@ -57,8 +57,10 @@
 //!   be sent again. With no complete reply, send again only what is safe to
 //!   repeat: everything except a message, and live text. Any other code
 //!   answers the same every time.
-//! - The ChatGPT refresh token goes in with `PUT /v1/login` and never comes
-//!   out. The server is the only place that refreshes.
+//! - The desktop hands off refresh tokens through `PUT /v1/login` for
+//!   ChatGPT and `PUT /v1/claude/login` for Claude Code. After that, only
+//!   the server refreshes. A runner can only get an access token for the
+//!   provider of its run.
 //! - **The user's setup**, as the app keeps it on the Mac, goes in with
 //!   `PUT /v1/setup`. The values its servers' `${NAME}`s stand for, and the
 //!   cloud's sign-ins to servers, never come out: a runner's call to one of
@@ -106,7 +108,7 @@ pub use moving::{
     ANSWER_FIRST, MoveIn, MoveOut, MovedOut, Packed, WAKE_TIME, gone_from, moved_away,
     waits_for_answer,
 };
-pub use runner_core::chatgpt::Limits;
+pub use runner_core::model::Limits;
 pub use runner_core::pack::Pack;
 pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Launcher, NoRoom, Server, message_to, router};
@@ -427,14 +429,14 @@ pub fn catch_up(
     (updates, now)
 }
 
-/// What the server holds of the ChatGPT sign-in. Never the tokens.
+/// What the server holds for one subscription. Never the tokens.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoginStatus {
     pub signed_in: bool,
     pub account_id: Option<String>,
 }
 
-/// A ChatGPT sign-in made on the desktop, handed to the server for good.
+/// A sign-in made on the desktop, handed to the server for good.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushLogin {
     pub access_token: String,
@@ -454,7 +456,7 @@ impl std::fmt::Debug for PushLogin {
     }
 }
 
-/// A ChatGPT access token that works for at least another minute. Ask again
+/// An access token that works for at least another minute. Ask again
 /// before each model call rather than keeping it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessToken {

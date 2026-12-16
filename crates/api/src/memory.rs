@@ -11,6 +11,7 @@ use runner_core::event::{
 };
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
+use runner_core::{ByProvider, Provider, RejectedToken};
 use runner_core::{setup, subagents};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
@@ -46,9 +47,9 @@ struct Shared {
 
 #[derive(Default)]
 struct State {
-    login: Option<PushLogin>,
+    login: ByProvider<Option<PushLogin>>,
     github: Option<GitHub>,
-    limits: Option<Limits>,
+    limits: ByProvider<Option<Limits>>,
     runs: HashMap<String, Entry>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
@@ -93,6 +94,7 @@ impl Kept {
 
 struct Entry {
     run: Run,
+    turn_model: Option<(String, Option<String>)>,
     events: Vec<Event>,
     /// When each was saved, as far as a watch has seen them.
     times: Vec<Option<i64>>,
@@ -186,8 +188,8 @@ impl Memory {
         self.shared.lock().github = Some(github);
     }
 
-    pub(crate) fn set_limits(&self, limits: Limits) {
-        self.shared.lock().limits = Some(limits);
+    pub(crate) fn set_limits(&self, provider: Provider, limits: Limits) {
+        self.shared.lock().limits[provider] = Some(limits);
     }
 
     /// Apply `change` to `run`, then tell watchers and start what it needs.
@@ -217,13 +219,22 @@ impl State {
         self.runs.get_mut(run).ok_or_else(|| Error::not_found(run))
     }
 
-    fn access_token(&self) -> Result<AccessToken> {
-        let signed_out = "Sign in to ChatGPT again: the server has no working sign-in.";
-        let login = self
-            .login
+    fn access_token(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
+        let signed_out = format!(
+            "Sign in to {} again. The server has no working sign-in.",
+            provider.name()
+        );
+        let login = self.login[provider]
             .as_ref()
             // This server cannot refresh, so an expiring token is the end.
-            .filter(|login| login.expires_at > now() / 1000 + 60)
+            .filter(|login| {
+                login.expires_at > now() / 1000 + 60
+                    && !rejected.is_some_and(|bad| bad.matches(&login.access_token))
+            })
             .ok_or_else(|| Error::new(Code::SignedOut, signed_out))?;
         Ok(AccessToken {
             access_token: login.access_token.clone(),
@@ -281,6 +292,7 @@ impl Entry {
         }
         self.called = true;
         self.stop = stop;
+        self.turn_model = None;
         self.run.status = Status::Running;
         self.touch();
         None
@@ -299,6 +311,7 @@ impl Entry {
         self.called = false;
         self.woken = false;
         self.stop = stop;
+        self.turn_model = None;
         self.run.status = Status::Running;
         self.run.problem = None;
         self.run.commands.clear();
@@ -519,37 +532,40 @@ impl Server for Memory {
         runner.map(Caller::Runner).ok_or_else(unknown)
     }
 
-    async fn login(&self) -> Result<LoginStatus> {
+    async fn login(&self, provider: Provider) -> Result<LoginStatus> {
         let state = self.shared.lock();
         Ok(LoginStatus {
-            signed_in: state.login.is_some(),
-            account_id: state
-                .login
+            signed_in: state.login[provider].is_some(),
+            account_id: state.login[provider]
                 .as_ref()
                 .and_then(|login| login.account_id.clone()),
         })
     }
 
-    async fn push_login(&self, login: PushLogin) -> Result<LoginStatus> {
-        self.shared.lock().login = Some(login);
-        self.login().await
+    async fn push_login(&self, provider: Provider, login: PushLogin) -> Result<LoginStatus> {
+        self.shared.lock().login[provider] = Some(login);
+        self.login(provider).await
     }
 
-    async fn delete_login(&self) -> Result<()> {
-        self.shared.lock().login = None;
+    async fn delete_login(&self, provider: Provider) -> Result<()> {
+        self.shared.lock().login[provider] = None;
         Ok(())
     }
 
-    async fn access_token(&self) -> Result<AccessToken> {
-        self.shared.lock().access_token()
+    async fn access_after(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
+        self.shared.lock().access_token(provider, rejected)
     }
 
     /// As it was given, for no ChatGPT is asked here.
-    async fn limits(&self) -> Result<Limits> {
+    async fn limits(&self, provider: Provider) -> Result<Limits> {
         let state = self.shared.lock();
-        state.access_token()?;
-        let limits = state.limits.clone();
-        limits.ok_or_else(|| Error::new(Code::Unavailable, "ChatGPT did not say."))
+        state.access_token(provider, None)?;
+        let limits = state.limits[provider].clone();
+        limits.ok_or_else(|| Error::new(Code::Unavailable, "The provider did not say."))
     }
 
     async fn github(&self) -> Result<GitHubStatus> {
@@ -605,6 +621,7 @@ impl Server for Memory {
         };
         let mut entry = Entry {
             run: run.clone(),
+            turn_model: None,
             events: Vec::new(),
             times: Vec::new(),
             inputs: vec![prompt.event()],
@@ -664,6 +681,7 @@ impl Server for Memory {
         };
         let mut entry = Entry {
             run: run.clone(),
+            turn_model: None,
             times: vec![None; moved.events.len()],
             events: moved.events,
             inputs: Vec::new(),
@@ -916,8 +934,17 @@ impl Server for Memory {
         let moved = state.packs.contains_key(&runner.run);
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
+        let mut run = entry.run.clone();
+        if let Some((model, effort)) = &entry.turn_model
+            && model != &run.model
+        {
+            run.model = model.clone();
+            run.effort = effort.clone();
+        } else {
+            entry.turn_model = Some((run.model.clone(), run.effort.clone()));
+        }
         Ok(Loaded {
-            run: entry.run.clone(),
+            run,
             events: entry.events.clone(),
             github,
             setup,
@@ -960,6 +987,7 @@ impl Server for Memory {
             if left.ended && entry.run.status == Status::Done && entry.waits != Waits::Over {
                 entry.called = true;
                 entry.stop = false;
+                entry.turn_model = None;
                 entry.run.status = Status::Running;
                 entry.touch();
             }
@@ -1008,10 +1036,28 @@ impl Server for Memory {
         }
     }
 
-    async fn runner_token(&self, runner: &Runner) -> Result<AccessToken> {
+    async fn runner_token(
+        &self,
+        provider: Provider,
+        runner: &Runner,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
         let mut state = self.shared.lock();
-        state.entry(&runner.run)?.leads(runner)?;
-        state.access_token()
+        let entry = state.entry(&runner.run)?;
+        entry.leads(runner)?;
+        if Provider::for_model(
+            entry
+                .turn_model
+                .as_ref()
+                .map_or(&entry.run.model, |(model, _)| model),
+        ) != provider
+        {
+            return Err(Error::new(
+                Code::Forbidden,
+                "This run uses a different provider.",
+            ));
+        }
+        state.access_token(provider, rejected)
     }
 
     async fn setup(&self) -> Result<SetupStatus> {

@@ -12,9 +12,9 @@ use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::chatgpt::is_web;
 use runner_core::commands::session_of;
 use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
+use runner_core::model::is_web;
 use runner_core::plan::{self, Status};
 use runner_core::tools::visible;
 

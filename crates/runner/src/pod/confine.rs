@@ -1,7 +1,7 @@
 //! What keeps the pod's token from the agent. Everything the agent runs runs
 //! as the same user as the runner, and a repository or a web page can talk it
 //! into anything, so it must not be able to find the token: with it, it could
-//! fetch the user's ChatGPT access token from the server.
+//! fetch the run's model access token from the server.
 //!
 //! The worker gives its commands no variable of ours, lets nothing of the
 //! same user read its memory, and on Linux with Landlock (5.19 or later) hides

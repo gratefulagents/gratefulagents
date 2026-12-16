@@ -2,7 +2,11 @@
 //! for a run's id. Replies are JSON, or for a watch, one JSON value per line
 //! with a blank line every [`crate::HEARTBEAT`] when there is nothing else.
 
-// The app's, with the install token.
+use runner_core::Provider;
+
+// The app's, with the install token. Keep the original ChatGPT paths for
+// older clients. Separate paths make a Claude request fail on older servers
+// instead of silently replacing or returning a ChatGPT credential.
 
 /// GET: [`crate::LoginStatus`]. PUT [`crate::PushLogin`]: the same. DELETE:
 /// revoke the sign-in and forget it.
@@ -114,3 +118,35 @@ pub const RUNNER_PACK: &str = "/v1/runner/runs/{run}/pack";
 /// POST: forget the run, which moved here from the Mac, if it never started:
 /// it goes on there.
 pub const UNMOVE: &str = "/v1/runs/{run}/unmove";
+
+/// GET and PUT work like [`LOGIN`]. DELETE forgets Claude's sign-in.
+pub const CLAUDE_LOGIN: &str = "/v1/claude/login";
+/// GET returns the desktop's Claude access token. POST with a
+/// [`runner_core::RejectedToken`] refreshes it only if it still matches.
+pub const CLAUDE_LOGIN_TOKEN: &str = "/v1/claude/login/token";
+/// As [`CLAUDE_LOGIN_TOKEN`], limited to a pod running a Claude model.
+pub const CLAUDE_RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/claude-token";
+
+pub(crate) struct SignInRoutes {
+    pub login: &'static str,
+    pub limits: &'static str,
+    pub token: &'static str,
+    pub runner_token: &'static str,
+}
+
+pub(crate) fn sign_in(provider: Provider) -> SignInRoutes {
+    match provider {
+        Provider::ChatGpt => SignInRoutes {
+            login: LOGIN,
+            limits: LIMITS,
+            token: LOGIN_TOKEN,
+            runner_token: RUNNER_TOKEN,
+        },
+        Provider::Claude => SignInRoutes {
+            login: CLAUDE_LOGIN,
+            limits: "/v1/claude/limits",
+            token: CLAUDE_LOGIN_TOKEN,
+            runner_token: CLAUDE_RUNNER_TOKEN,
+        },
+    }
+}

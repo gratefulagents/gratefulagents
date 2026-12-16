@@ -1,0 +1,335 @@
+//! A local sign-in. A refresh token is kept by exactly one machine at a
+//! time. The same handover protocol applies to both providers.
+
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, ensure};
+use rig_core::http_client::DynHttpClient;
+use rig_core::providers::auth::{AuthContext, FileTokenStore, TokenStore};
+use rig_core::providers::chatgpt::auth::Authenticator;
+use serde::{Deserialize, Serialize};
+
+use crate::chatgpt::{SignInMethod, SignInPrompt, SignedOut};
+use crate::{Provider, RejectedToken, chatgpt, claude};
+
+#[derive(Clone)]
+pub struct Login {
+    provider: Provider,
+    chatgpt: Option<Authenticator>,
+    store: FileTokenStore,
+    http: DynHttpClient,
+}
+
+impl Login {
+    pub fn open(provider: Provider, dir: impl Into<PathBuf>, http: DynHttpClient) -> Self {
+        let store = FileTokenStore::new(dir);
+        let chatgpt =
+            (provider == Provider::ChatGpt).then(|| chatgpt::authenticator(store.clone()));
+        Self {
+            provider,
+            chatgpt,
+            store,
+            http,
+        }
+    }
+
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+
+    fn key(&self) -> &'static str {
+        self.provider.key()
+    }
+
+    fn pending_key(&self) -> &'static str {
+        match self.provider {
+            Provider::ChatGpt => "chatgpt-handover",
+            Provider::Claude => "claude-handover",
+        }
+    }
+
+    pub async fn sign_in(
+        &self,
+        method: SignInMethod,
+        prompt: impl Fn(SignInPrompt) + Send + Sync + 'static,
+    ) -> Result<()> {
+        let auth = self
+            .chatgpt
+            .as_ref()
+            .context("Use Claude sign-in for this account.")?;
+        Ok(chatgpt::sign_in(auth, &self.http, method, prompt).await?)
+    }
+
+    pub async fn complete_claude(&self, pending: claude::SignIn, code: &str) -> Result<()> {
+        ensure!(
+            self.provider == Provider::Claude,
+            "Expected a Claude sign-in."
+        );
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        let credential = pending.complete(&self.http, code).await?;
+        self.save_claude(credential).await?;
+        Ok(())
+    }
+
+    async fn save_claude(&self, credential: Credential) -> Result<AuthContext> {
+        let text = serde_json::to_string(&credential)?;
+        self.store.save(self.key(), &text).await.map_err(store)?;
+        Ok(AuthContext {
+            api_key: credential.access_token.into(),
+            account_id: credential.account_id,
+            api_base: None,
+        })
+    }
+
+    /// Ask before each call. Re-read under the same lock as handover, so
+    /// concurrent calls never spend the same refresh token.
+    pub async fn access_token(&self) -> Result<AuthContext> {
+        self.access_after(None).await
+    }
+
+    pub async fn access_after(&self, rejected: Option<RejectedToken>) -> Result<AuthContext> {
+        if let Some(auth) = &self.chatgpt {
+            return Ok(auth.auth_context(&self.http).await?);
+        }
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        let mut record = self
+            .read(self.key())
+            .await?
+            .context("Sign in to Claude Code first.")?;
+        let access = record
+            .access_token
+            .as_deref()
+            .filter(|a| !a.trim().is_empty());
+        let refused = access.is_some_and(|a| rejected.is_some_and(|bad| bad.matches(a)));
+        let expires = record.expires_at.unwrap_or_default();
+        let usable = || !refused && expires > claude::now();
+        let context = |token: &str| AuthContext {
+            api_key: token.to_owned().into(),
+            account_id: record.account_id.clone(),
+            api_base: None,
+        };
+        let refresh = record
+            .refresh_token
+            .as_deref()
+            .filter(|r| !r.trim().is_empty());
+        // Refresh two minutes early. An access-only copy can be used until
+        // its expiry while the server is unavailable.
+        if let Some(token) = access
+            && usable()
+            && (expires > claude::now() + 120 || refresh.is_none())
+        {
+            return Ok(context(token));
+        }
+        let refresh = refresh.context("The Claude Code sign-in has expired. Sign in again.")?;
+        match claude::refresh(&self.http, refresh, record.account_id.as_deref()).await {
+            Ok(updated) => self.save_claude(updated).await,
+            Err(error) if error.is::<claude::Refused>() => {
+                self.store.delete(self.key()).await.map_err(store)?;
+                Err(error)
+            }
+            Err(error) => {
+                // A temporary failure does not invalidate an unexpired token.
+                if let Some(token) = access
+                    && usable()
+                {
+                    return Ok(context(token));
+                }
+                if refused && expires > claude::now() {
+                    record.expires_at = Some(0);
+                    self.store
+                        .save(self.key(), &serde_json::to_string(&record)?)
+                        .await
+                        .map_err(store)?;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub fn is_signed_in(&self) -> bool {
+        self.store.path(self.key()).exists()
+    }
+
+    /// Claude's sign-out removes the stored credentials. Only ChatGPT has
+    /// a revocation endpoint in the sign-in flow.
+    pub async fn sign_out(&self) -> Result<SignedOut> {
+        if let Some(auth) = &self.chatgpt {
+            return Ok(auth.sign_out(&self.http).await?);
+        }
+        let present = self.is_signed_in();
+        self.forget().await?;
+        Ok(if present {
+            SignedOut::Forgotten { revoked: Ok(()) }
+        } else {
+            SignedOut::NotSignedIn
+        })
+    }
+
+    /// The sign-in kept here if it is whole, so it refreshes itself here.
+    pub async fn whole(&self) -> Result<Option<Credential>> {
+        Ok(self.read(self.key()).await?.and_then(Record::whole))
+    }
+
+    /// The sign-in being handed to a server, until [`Login::handed`] or
+    /// [`Login::take_back`].
+    pub async fn handing(&self) -> Result<Option<Credential>> {
+        Ok(self.read(self.pending_key()).await?.and_then(Record::whole))
+    }
+
+    /// Start handing the whole sign-in to a server, which refreshes it from
+    /// then on: a refresh token is used once, so only one place may. Only
+    /// the access token stays here, and the rest waits apart until the
+    /// server is known to have it. A refresh already under way here
+    /// finishes first. None if there is no whole sign-in here.
+    pub async fn hand_over(&self) -> Result<Option<Credential>> {
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        let Some(text) = self.store.load(self.key()).await.map_err(store)? else {
+            return Ok(None);
+        };
+        let record: Record = serde_json::from_str(&text)?;
+        let Some(whole) = record.clone().whole() else {
+            return Ok(None);
+        };
+        self.store
+            .save(self.pending_key(), &text)
+            .await
+            .map_err(store)?;
+        let access = serde_json::to_string(&record.access_only())?;
+        self.store.save(self.key(), &access).await.map_err(store)?;
+        Ok(Some(whole))
+    }
+
+    /// The server has the sign-in that was being handed over, so it is
+    /// forgotten here.
+    pub async fn handed(&self) -> Result<()> {
+        self.store.delete(self.pending_key()).await.map_err(store)
+    }
+
+    /// The server surely did not get the sign-in being handed over, so it is
+    /// kept here again, unless a newer whole one took its place meanwhile.
+    pub async fn take_back(&self) -> Result<()> {
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        let Some(text) = self.store.load(self.pending_key()).await.map_err(store)? else {
+            return Ok(());
+        };
+        if self.whole().await?.is_none() {
+            self.store.save(self.key(), &text).await.map_err(store)?;
+        }
+        self.store.delete(self.pending_key()).await.map_err(store)
+    }
+
+    /// Keep `access`, from the server that keeps the sign-in, for when it
+    /// cannot be reached. Never in place of a whole sign-in.
+    pub async fn keep_access(&self, access: &AuthContext, expires_at: i64) -> Result<()> {
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        if self.whole().await?.is_some() {
+            return Ok(());
+        }
+        let record = Record {
+            access_token: Some(access.api_key.expose().to_owned()),
+            expires_at: Some(expires_at),
+            account_id: access.account_id.clone(),
+            ..Record::default()
+        };
+        let text = serde_json::to_string(&record)?;
+        self.store.save(self.key(), &text).await.map_err(store)
+    }
+
+    /// Forget every sign-in here, whole or not, and one being handed over,
+    /// without revoking them: a server may be using them.
+    pub async fn forget(&self) -> Result<()> {
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        self.store.delete(self.key()).await.map_err(store)?;
+        self.store.delete(self.pending_key()).await.map_err(store)?;
+        if let Some(auth) = &self.chatgpt {
+            auth.forget();
+        }
+        Ok(())
+    }
+
+    async fn read(&self, key: &str) -> Result<Option<Record>> {
+        let text = self.store.load(key).await.map_err(store)?;
+        Ok(text.map(|text| serde_json::from_str(&text)).transpose()?)
+    }
+}
+
+fn store(error: rig_core::error::BoxError) -> anyhow::Error {
+    anyhow::Error::from_boxed(error).context("could not use the stored sign-in")
+}
+
+/// A whole sign-in, its refresh token included, as it is handed to
+/// the server that keeps it.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct Credential {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub id_token: Option<String>,
+    /// When the access token expires, in seconds since 1970.
+    pub expires_at: i64,
+    pub account_id: Option<String>,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("expires_at", &self.expires_at)
+            .field("account_id", &self.account_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A sign-in as rig keeps it.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct Record {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    id_token: Option<String>,
+    expires_at: Option<i64>,
+    account_id: Option<String>,
+}
+
+impl Record {
+    fn whole(self) -> Option<Credential> {
+        Some(Credential {
+            access_token: self.access_token?,
+            refresh_token: self.refresh_token?,
+            id_token: self.id_token,
+            expires_at: self.expires_at.unwrap_or_default(),
+            account_id: self.account_id,
+        })
+    }
+
+    fn access_only(self) -> Self {
+        Self {
+            refresh_token: None,
+            id_token: None,
+            ..self
+        }
+    }
+}
+
+/// The two issuers send OAuth failures in several shapes. Only a
+/// definitive rejection ends the sign-in. Never echo a provider's body.
+pub fn refresh_refused(status: http::StatusCode, body: &str) -> bool {
+    use serde_json::Value;
+    if status == http::StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    if !status.is_client_error() {
+        return false;
+    }
+    let body: Value = serde_json::from_str(body).unwrap_or_default();
+    [
+        &body["error"],
+        &body["error"]["code"],
+        &body["error"]["type"],
+        &body["code"],
+    ]
+    .into_iter()
+    .filter_map(Value::as_str)
+    .any(|code| match code.to_ascii_lowercase().as_str() {
+        "refresh_token_expired" | "refresh_token_reused" | "refresh_token_invalidated" => true,
+        "invalid_grant" => status == http::StatusCode::BAD_REQUEST,
+        _ => false,
+    })
+}

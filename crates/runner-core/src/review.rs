@@ -24,9 +24,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Answer, Answerer, Call, Event, Sender};
-use crate::{Tokens, mcp};
+use crate::model::{Reply, RunModel};
+use crate::{Provider, Tokens, chatgpt, claude, mcp};
 
 /// The model that reviews, or None for the run's own. Codex uses
 /// "codex-auto-review", which our ChatGPT sign-in may call too.
@@ -133,7 +133,7 @@ pub fn refused_too_often(events: &[Event]) -> bool {
 /// save. None if the run was stopped first. An error is anything else that
 /// kept it from deciding.
 pub async fn review<T: Tokens>(
-    model: &ChatGpt<T>,
+    model: &RunModel<T>,
     events: &[Event],
     call: &Call,
     scope: &str,
@@ -143,23 +143,20 @@ pub async fn review<T: Tokens>(
 ) -> Result<Option<Event>> {
     let input = input(events, call, scope, workspace, instructions);
     ensure!(input.len() <= MAX_INPUT, "there is too much to review");
-    let request = CompletionRequest::new(Message::user(input))
-        .preamble(POLICY.to_owned())
-        .model::<&str>(MODEL)
-        .additional_params(json!({"text": {"format": {
-            "type": "json_schema",
-            "name": "review",
-            "strict": true,
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "decision": {"type": "string", "enum": ["allow", "deny"]},
-                    "reason": {"type": "string"},
-                },
-                "required": ["decision", "reason"],
-                "additionalProperties": false,
-            },
-        }}}));
+    let request = CompletionRequest::new(Message::user(input)).preamble(POLICY.to_owned());
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "decision": {"type": "string", "enum": ["allow", "deny"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["decision", "reason"],
+        "additionalProperties": false,
+    });
+    let request = match Provider::for_model(&model.model) {
+        Provider::ChatGpt => chatgpt::review(request, schema),
+        Provider::Claude => claude::messages::review(request, schema),
+    };
     let reply = tokio::time::timeout(TIMEOUT, model.ask(request, cancel, |_| {}))
         .await
         .with_context(|| format!("the review took over {} seconds", TIMEOUT.as_secs()))??;

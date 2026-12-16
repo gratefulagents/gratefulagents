@@ -6,7 +6,7 @@
 //! that reads the pod's token. The second does the work, and it and all it
 //! starts are kept from the token ([`confine`]): the agent runs what a
 //! repository or a web page talks it into, and the token reaches the user's
-//! ChatGPT sign-in. The user's GitHub token stays in the second, which lends
+//! provider sign-in. The user's GitHub token stays in the second, which lends
 //! it to the agent's commands only through [`gate`], where every change on
 //! GitHub is checked first.
 //!
@@ -47,10 +47,10 @@ use nix::unistd::{ForkResult, fork};
 use rig_core::http_client::DynHttpClient;
 use runner_core::Store;
 use runner_core::agent::Agent;
-use runner_core::chatgpt::{self, ChatGpt};
 use runner_core::commands::Commands;
 use runner_core::event::{Event, Image, Live, Outcome};
 use runner_core::mcp::{Bearer, Servers};
+use runner_core::model::{self, RunModel};
 use runner_core::picture::Picture;
 use runner_core::tools::Tools;
 use setup::PodSetup;
@@ -117,15 +117,16 @@ impl Settings {
         None
     }
 
-    fn model_http(&self) -> DynHttpClient {
+    fn model_http(&self) -> Result<DynHttpClient> {
+        let http = model::http()?;
         #[cfg(debug_assertions)]
         if let Some(base) = &self.test_model {
-            return DynHttpClient::new(StandIn {
+            return Ok(DynHttpClient::new(StandIn {
                 base: base.trim_end_matches('/').into(),
-                http: chatgpt::http(),
-            });
+                http,
+            }));
         }
-        chatgpt::http()
+        Ok(http)
     }
 }
 
@@ -483,9 +484,14 @@ async fn run(
     let note = workspace
         .as_ref()
         .and_then(|workspace| note(&loaded, workspace));
-    let model = || ChatGpt {
+    let http = settings.model_http().map_err(|error| {
+        eprintln!("runner pod: could not set up HTTP: {error}");
+        AGAIN
+    })?;
+    let model = || RunModel {
+        run_id: loaded.run.id.clone(),
         tokens: client.clone(),
-        http: settings.model_http(),
+        http: http.clone(),
         model: loaded.run.model.clone(),
         effort: loaded.run.effort.clone(),
     };
@@ -734,7 +740,7 @@ impl Store for PodStore {
 }
 
 /// Sends the model's requests to a stand-in on this machine instead of
-/// ChatGPT, for tests. Only debug builds have it.
+/// the provider, for tests. Only debug builds have it.
 #[cfg(debug_assertions)]
 struct StandIn {
     base: String,

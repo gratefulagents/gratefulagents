@@ -123,7 +123,11 @@ impl Runs {
     /// Start a run in `folder` on this Mac, with the model new runs use.
     pub async fn create_here(&self, folder: &Path, message: impl Into<Message>) -> Result<RunId> {
         let defaults = self.service.defaults()?;
-        let run = self.service.create_run(folder, defaults.model(), message);
+        let run = self.service.create_run(
+            folder,
+            self.service.available_model(defaults.model()),
+            message,
+        );
         Ok(here(run.await?.id))
     }
 
@@ -137,7 +141,7 @@ impl Runs {
         told: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<RunId> {
         let defaults = self.service.defaults()?;
-        let model = defaults.model();
+        let model = self.service.available_model(defaults.model());
         let run = self
             .service
             .create_run_in_copy(folder, start, model, message, told);
@@ -154,7 +158,7 @@ impl Runs {
     ) -> Result<NewRun> {
         let defaults = self.service.defaults()?;
         let Message { text, images } = message.into();
-        let model = defaults.model();
+        let model = self.service.available_model(defaults.model());
         let effort = self.service.effort_for(model);
         Ok(NewRun {
             images,
@@ -335,10 +339,10 @@ impl Runs {
 
     /// What is left of the ChatGPT plan that runs in `place` use, as their
     /// own sign-in there has it.
-    pub async fn limits(&self, place: Place) -> Result<Limits> {
+    pub async fn limits(&self, place: Place, provider: runner_core::Provider) -> Result<Limits> {
         match place {
-            Place::Here => self.service.limits().await,
-            Place::Cloud => Ok(self.client()?.limits().await?),
+            Place::Here => self.service.limits(provider).await,
+            Place::Cloud => Ok(self.client()?.limits(provider).await?),
         }
     }
 
@@ -690,7 +694,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_plan_of_runs_in_the_cloud_is_the_servers_to_tell() {
         let (_home, runs, server) = fixture().await;
-        let window = runner_core::chatgpt::Window {
+        let window = runner_core::model::Window {
             minutes: Some(300),
             used_percent: 23.0,
             resets_at: Some(1_798_700_000),
@@ -700,8 +704,32 @@ mod tests {
             reached: false,
             at: 1_798_699_000,
         };
-        server.set_limits(limits.clone());
-        assert_eq!(runs.limits(Place::Cloud).await.unwrap(), limits);
+        server.set_limits(runner_core::Provider::ChatGpt, limits.clone());
+        let claude = runner_core::Provider::Claude;
+        server
+            .client()
+            .push_login(
+                claude,
+                &api::PushLogin {
+                    access_token: "claude-only".into(),
+                    refresh_token: "synthetic".into(),
+                    id_token: None,
+                    expires_at: 4102444800,
+                    account_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let mut second = limits.clone();
+        second.windows[0].used_percent = 57.0;
+        server.set_limits(claude, second.clone());
+        assert_eq!(runs.limits(Place::Cloud, claude).await.unwrap(), second);
+        assert_eq!(
+            runs.limits(Place::Cloud, runner_core::Provider::ChatGpt)
+                .await
+                .unwrap(),
+            limits
+        );
     }
 
     async fn fixture() -> (tempfile::TempDir, Runs, TestServer) {

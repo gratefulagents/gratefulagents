@@ -391,3 +391,59 @@ async fn nothing_is_undone_while_an_agent_works_in_the_background() {
     let message = app.undo(&run.id, 1).await.unwrap();
     assert_eq!(message.text, "Wait");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_run_in_the_background_uses_its_own_sign_in() {
+    let model = runner_core::claude::DEFAULT_MODEL;
+    let events = [
+        json!({"type":"message_start","message":{
+            "id":"msg_test","type":"message","role":"assistant","model":model,
+            "content":[], "usage":{"input_tokens":5,"output_tokens":0}
+        }}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hello"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ];
+    let data: String = events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    let fixture = Fixture::new(
+        [MockHttpResponse::success_typed(data, "text/event-stream")],
+        Duration::from_millis(400),
+    );
+    std::fs::write(
+        fixture.home.path().join("claude.json"),
+        json!({
+            "access_token":"claude-only","refresh_token":"synthetic","expires_at":4102444800_i64
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let app = fixture.app().await;
+    let run = app
+        .create_run(fixture.workspace.path(), model, "Hello")
+        .await
+        .unwrap();
+    let updates = until(&app, &run, finished).await;
+    assert!(
+        matches!(
+            saved(&updates).last(),
+            Some(Event::Finished {
+                outcome: Outcome::Done
+            })
+        ),
+        "{updates:?}"
+    );
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].uri,
+        "https://api.anthropic.com/v1/messages?beta=true"
+    );
+    assert_eq!(requests[0].headers["authorization"], "Bearer claude-only");
+    app.shutdown().await;
+    drop(app);
+    fixture.ended().await;
+}

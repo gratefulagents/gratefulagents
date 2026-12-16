@@ -137,7 +137,7 @@ fn main() -> Result<()> {
             let args = [OsStr::new(BACKGROUND), background.as_os_str()];
             service::start_background(&background, &args)
         };
-        let http = runner_core::chatgpt::http();
+        let http = runner_core::model::http()?;
         let service = Service::attach(&home, http, start).await?;
         let cloud = Cloud::open(&home, service.clone(), keychain(&home));
         anyhow::Ok(Runs::new(service, cloud))
@@ -188,7 +188,7 @@ fn main() -> Result<()> {
 /// Work on the runs in `home`, with no window, while there is anything to do.
 fn background(home: &Path) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    let http = runner_core::chatgpt::http();
+    let http = runner_core::model::http()?;
     let serving = service::serve(home, http, service::LINGER, cloud::tokens_from);
     let served = runtime.block_on(serving);
     if let Err(error) = &served {

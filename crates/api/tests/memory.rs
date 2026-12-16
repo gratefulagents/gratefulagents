@@ -10,10 +10,11 @@ use api::testing::TestServer;
 use api::{Client, Code, Message, NewRun, PushLogin, Run, RunnerClient, Status, Update};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::Provider::ChatGpt;
 use runner_core::Store;
 use runner_core::agent::Agent;
-use runner_core::chatgpt::ChatGpt;
 use runner_core::event::{Event, Live, Outcome, ToolStatus};
+use runner_core::model::RunModel;
 use runner_core::picture::Picture;
 use runner_core::tools::Tools;
 use serde_json::{Value, json};
@@ -79,7 +80,7 @@ impl Fixture {
             expires_at: 4_102_444_800,
             account_id: Some("acct_1".into()),
         };
-        server.client().push_login(&login).await.unwrap();
+        server.client().push_login(ChatGpt, &login).await.unwrap();
         let model = SequencedHttpClient::new(replies);
         let workspace = tempfile::tempdir().unwrap();
         let operator = operate(server.clone(), model.clone(), workspace.path().into());
@@ -106,13 +107,13 @@ async fn operate(server: TestServer, model: SequencedHttpClient, workspace: Path
     while let Some((runner, run)) = server.launches().next_within(Duration::from_secs(60)).await {
         let client = server.runner_client(&runner);
         let model = DynHttpClient::new(model.clone());
-        tokio::spawn(drive(client, model, workspace.clone(), run.model));
+        tokio::spawn(drive(client, model, workspace.clone(), run));
     }
 }
 
 /// What a pod does: run the agent, stop it when told to, and record a
 /// failure unless it was replaced.
-async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, model: String) {
+async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, run: Run) {
     let cancel = CancellationToken::new();
     let stop = tokio::spawn({
         let (client, cancel) = (client.clone(), cancel.clone());
@@ -124,11 +125,12 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
     });
     let agent = Agent {
         store: client.clone(),
-        model: ChatGpt {
+        model: RunModel {
             tokens: client.clone(),
             http,
-            model,
-            effort: None,
+            model: run.model,
+            effort: run.effort,
+            run_id: run.id,
         },
         tools: Tools {
             outputs: workspace.join(".outputs"),
@@ -669,7 +671,7 @@ async fn a_lost_reply_stays_in_doubt_whatever_comes_after() {
         expires_at: 4_102_444_800,
         account_id: None,
     };
-    let error = client.push_login(&login).await.unwrap_err();
+    let error = client.push_login(ChatGpt, &login).await.unwrap_err();
     assert_eq!(error.code, Code::Unreachable, "{error:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

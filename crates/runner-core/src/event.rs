@@ -572,11 +572,29 @@ pub fn stopped_to_ask(events: &[Event]) -> bool {
 /// Those of `events` the conversation still consists of: what came before it
 /// was last condensed is not sent again.
 pub fn current(events: &[Event]) -> &[Event] {
+    history(events, crate::Provider::ChatGpt)
+}
+
+fn native_turn(native: &Value, provider: crate::Provider) -> Option<Message> {
+    let Message::Assistant(turn) = Message::deserialize(native).ok()? else {
+        return None;
+    };
+    // Older runs predate the second provider and may lack an origin.
+    let source = turn
+        .origin
+        .as_ref()
+        .map_or(crate::Provider::ChatGpt, |origin| {
+            crate::Provider::for_model(&origin.model)
+        });
+    (source == provider).then_some(Message::Assistant(turn))
+}
+
+pub fn history(events: &[Event], provider: crate::Provider) -> &[Event] {
     // Without a readable `native` the condensed history is lost, so go back
     // to the events it was made from.
     let start = events.iter().rposition(|event| {
         matches!(event, Event::Assistant { compacted: true, native, .. }
-            if Message::deserialize(native).is_ok())
+            if native_turn(native,provider).is_some())
     });
     &events[start.unwrap_or(0)..]
 }
@@ -588,7 +606,16 @@ const RESULT_IMAGE: &str = "[An image was here, which you cannot see now.]";
 /// The conversation `events` tell, as the model is sent it, with those of
 /// its images that are in `pictures`.
 pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
-    let events = current(events);
+    messages_for(current(events), pictures, crate::Provider::ChatGpt)
+}
+
+/// Turn the selected history into messages. Keep each provider's native
+/// items private to its own protocol.
+pub(crate) fn messages_for(
+    events: &[Event],
+    pictures: &Pictures,
+    provider: crate::Provider,
+) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
@@ -629,8 +656,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                 native,
                 ..
             } => {
-                let message =
-                    serde_json::from_value(native.clone()).unwrap_or_else(|_| rebuilt(text, own));
+                let message = native_turn(native, provider).unwrap_or_else(|| rebuilt(text, own));
                 if let Message::Assistant(turn) = &message {
                     calls = turn.tool_calls().cloned().collect();
                     if !turn.content.is_empty() {

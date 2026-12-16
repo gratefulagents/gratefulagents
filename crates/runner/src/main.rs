@@ -10,9 +10,10 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
 use nix::sys::termios::{LocalFlags, SetArg, Termios, tcgetattr, tcsetattr};
-use runner_core::chatgpt::{self, SignInMethod, SignInPrompt, SignedOut};
+use runner_core::chatgpt::{SignInMethod, SignInPrompt, SignedOut};
 use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome};
 use runner_core::mcp::{Server, Status};
+use runner_core::{Provider, claude, model};
 use service::{McpServer, Service, Update};
 
 #[derive(Parser)]
@@ -24,21 +25,28 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with ChatGPT
+    /// Sign in with ChatGPT or Claude Code
     Login {
-        /// Enter a code on any device instead of opening a browser here
+        /// Choose chatgpt or claude
+        #[arg(default_value = "chatgpt", value_parser = provider)]
+        provider: Provider,
+        /// Enter a ChatGPT code on any device
         #[arg(long)]
         device_code: bool,
     },
-    /// Revoke the sign-in and delete it
-    Logout,
+    /// Forget one sign-in and revoke it when supported
+    Logout {
+        /// Choose chatgpt or claude
+        #[arg(default_value = "chatgpt", value_parser = provider)]
+        provider: Provider,
+    },
     /// Give the agent a task and watch it work
     Run {
         prompt: String,
         /// The folder to work in
         #[arg(long, default_value = ".")]
         dir: PathBuf,
-        /// The model, if not the one new runs use
+        /// Override the default model, e.g. claude-sonnet-4-6 for Claude Code
         #[arg(long)]
         model: Option<String>,
     },
@@ -86,6 +94,13 @@ enum Mcp {
     },
 }
 
+fn provider(name: &str) -> Result<Provider, String> {
+    Provider::ALL
+        .into_iter()
+        .find(|p| p.key() == name)
+        .ok_or_else(|| "Choose chatgpt or claude".into())
+}
+
 fn main() -> Result<ExitCode> {
     let command = Cli::parse().command;
     // Before any thread starts: it splits into two processes.
@@ -96,19 +111,43 @@ fn main() -> Result<ExitCode> {
 }
 
 async fn local(command: Command) -> Result<ExitCode> {
-    let service = Service::open(&service::default_home()?, chatgpt::http()).await?;
-    let login = service.login();
+    let service = Service::open(&service::default_home()?, model::http()?).await?;
     match command {
-        Command::Login { device_code } => {
+        Command::Login {
+            provider: Provider::Claude,
+            device_code,
+        } => {
+            ensure!(!device_code, "--device-code is only for ChatGPT");
+            ensure!(
+                std::io::stdin().is_terminal(),
+                "Open a terminal to paste the Claude Code sign-in code."
+            );
+            let pending = claude::SignIn::start()?;
+            println!(
+                "Open this page and approve access to Claude Code.\n{}",
+                pending.url()
+            );
+            eprint!("Paste the full code#state from Claude (hidden): ");
+            let code = read_hidden()?;
+            service
+                .login(Provider::Claude)
+                .complete_claude(pending, &code)
+                .await?;
+            println!("Signed in to Claude Code.");
+        }
+        Command::Login {
+            provider,
+            device_code,
+        } => {
             let method = if device_code {
                 SignInMethod::DeviceCode
             } else {
                 SignInMethod::Browser
             };
-            login.sign_in(method, show).await?;
+            service.login(provider).sign_in(method, show).await?;
             println!("Signed in.");
         }
-        Command::Logout => match login.sign_out().await? {
+        Command::Logout { provider } => match service.login(provider).sign_out().await? {
             SignedOut::NotSignedIn => println!("Not signed in."),
             SignedOut::Forgotten { revoked: Ok(()) } => println!("Signed out."),
             SignedOut::Forgotten {
@@ -116,14 +155,21 @@ async fn local(command: Command) -> Result<ExitCode> {
             } => println!("Deleted the sign-in here, but ChatGPT did not revoke it: {reason}"),
         },
         Command::Run { prompt, dir, model } => {
-            if !login.is_signed_in() {
-                bail!("not signed in; run `runner login` first");
-            }
             let dir = dir
                 .canonicalize()
                 .with_context(|| format!("could not open {}", dir.display()))?;
             let defaults = service.defaults()?;
-            let model = model.as_deref().unwrap_or(defaults.model());
+            let model = model
+                .as_deref()
+                .unwrap_or_else(|| service.available_model(defaults.model()));
+            let provider = Provider::for_model(model);
+            if !service.login(provider).is_signed_in() {
+                bail!(
+                    "Sign in to {} with `runner login {}` first.",
+                    provider.name(),
+                    provider.key()
+                );
+            }
             let done = run(&service, &dir, model, &prompt).await?;
             // With what the agent left running.
             service.shutdown().await;
@@ -491,5 +537,36 @@ fn show(prompt: SignInPrompt) {
             println!("Visit this page to sign in:\n{url}");
         }
         SignInPrompt::Code { url, code } => println!("Enter the code {code} at {url}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_and_logout_select_one_subscription() {
+        for (args, expected) in [
+            (vec![], Provider::ChatGpt),
+            (vec!["chatgpt"], Provider::ChatGpt),
+            (vec!["claude"], Provider::Claude),
+        ] {
+            let login =
+                Cli::try_parse_from(["runner", "login"].into_iter().chain(args.clone())).unwrap();
+            assert!(
+                matches!(login.command, Command::Login { provider, device_code: false } if provider == expected)
+            );
+            let logout = Cli::try_parse_from(["runner", "logout"].into_iter().chain(args)).unwrap();
+            assert!(matches!(logout.command, Command::Logout { provider } if provider == expected));
+        }
+        let device = Cli::try_parse_from(["runner", "login", "--device-code"]).unwrap();
+        assert!(matches!(
+            device.command,
+            Command::Login {
+                provider: Provider::ChatGpt,
+                device_code: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["runner", "login", "unknown"]).is_err());
     }
 }

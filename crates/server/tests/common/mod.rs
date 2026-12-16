@@ -140,6 +140,7 @@ impl OpenAi {
         });
         let app = Router::new()
             .route("/oauth/token", post(refresh))
+            .route("/v1/oauth/token", post(refresh_claude))
             .route("/oauth/revoke", post(revoke))
             .route("/user", get(github_user))
             .with_state(seen.clone());
@@ -161,6 +162,28 @@ impl OpenAi {
 
     pub fn revoked(&self) -> Vec<String> {
         lock(&self.0.revoked).clone()
+    }
+}
+
+async fn refresh_claude(
+    State(seen): State<Arc<Seen>>,
+    body: Bytes,
+) -> (StatusCode, [(header::HeaderName, &'static str); 1], String) {
+    let json_type = [(header::CONTENT_TYPE, "application/json")];
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let token = body["refresh_token"].as_str().unwrap();
+    assert_eq!(body, runner_core::claude::refresh_body(token));
+    lock(&seen.refreshes).push(token.to_owned());
+    match lock(&seen.answer).clone() {
+        Answer::Tokens { access, refresh } => {
+            let reply = json!({"access_token":access, "expires_in":3600, "refresh_token":refresh});
+            (StatusCode::OK, json_type, reply.to_string())
+        }
+        Answer::Status(status, body) => (
+            StatusCode::from_u16(status).unwrap(),
+            json_type,
+            body.into(),
+        ),
     }
 }
 
@@ -234,6 +257,7 @@ pub async fn open_with(database: &str, openai: &str, change: impl FnOnce(&mut Co
         token_key: key(),
         openai: openai.into(),
         github: openai.into(),
+        claude_token_url: format!("{}/v1/oauth/token", openai),
         idle: Duration::from_secs(60),
         keep_disks: Duration::from_secs(86400),
         private_web: true,

@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use runner_core::chatgpt::ModelChoice;
 use runner_core::connectors;
 use runner_core::mcp::{self, Config, Server, Start};
+use runner_core::model::ModelChoice;
 use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};

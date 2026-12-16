@@ -2,7 +2,7 @@
 
 A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a server that starts one Kubernetes pod for each.
 
-- `crates/runner-core`: the agent's loop, its tools, the sandbox, the reviewer and ChatGPT (through `rig-core`). Runs on the Mac and in pods.
+- `crates/runner-core`: the agent's loop, its tools, the sandbox, the reviewer and ChatGPT or Claude Code (through `rig-core`). Runs on the Mac and in pods.
 - `crates/service`: runs on this Mac, in SQLite.
 - `crates/api`: the types that the server, its clients and pods share, the client, and the tests any server has to pass (`contract.rs`).
 - `crates/server` (Postgres) and `crates/operator` (kube-rs): the cloud, in one process.
@@ -10,7 +10,7 @@ A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a 
 - `crates/desktop`: the app.
 
 ## Decisions
-- ChatGPT only, with the user's own sign-in. Our own loop, and OpenAI's own condensing of long conversations.
+- The user's own ChatGPT and Claude Code subscriptions. A run's model picks its sign-in and protocol. Both use our own loop.
 - No modes: the agent works by itself in its sandbox, a reviewer model decides when it wants to go further, and the user is asked only about what the reviewer cannot decide.
 - GitHub through a token, not an app.
 - SQLite on the Mac and Postgres in the cloud, behind the same behaviour.

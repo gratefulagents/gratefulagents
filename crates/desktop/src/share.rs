@@ -1,4 +1,4 @@
-//! One ChatGPT sign-in for this Mac and the cloud. Once a server is set up it
+//! One sign-in per provider for this Mac and the cloud. Once a server is set up it
 //! keeps the sign-in, and runs here ask it for access tokens. A refresh token
 //! is used once, so only one place may refresh: the sign-in made here is
 //! handed to the server, and only its access token stays here.
@@ -10,9 +10,9 @@
 //! account's sign-in is never replaced without the user saying so.
 
 use api::{Client, Code, LoginStatus, PushLogin};
-use runner_core::chatgpt::{Credential, Login};
+use runner_core::login::{Credential, Login};
 
-/// Where the ChatGPT sign-in stands between this Mac and the server.
+/// Where the sign-in stands between this Mac and the server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Sharing {
     /// The server keeps it, or there is none here to give it.
@@ -43,7 +43,7 @@ pub async fn share(
         login.take_back().await?;
     }
     if let Some(handing) = login.handing().await? {
-        return match agree(client, server, &handing, mine).await? {
+        return match agree(login.provider(), client, server, &handing, mine).await? {
             Agree::Same => {
                 login.handed().await?;
                 Ok(Sharing::Done)
@@ -55,7 +55,7 @@ pub async fn share(
     let Some(whole) = whole else {
         return Ok(Sharing::Done);
     };
-    match agree(client, server, &whole, mine).await? {
+    match agree(login.provider(), client, server, &whole, mine).await? {
         Agree::Other => Ok(Sharing::Other),
         Agree::Same => {
             // The server already has a working sign-in for this account.
@@ -80,6 +80,7 @@ enum Agree {
 }
 
 async fn agree(
+    provider: runner_core::Provider,
     client: &Client,
     server: &LoginStatus,
     ours: &Credential,
@@ -92,7 +93,7 @@ async fn agree(
     if !same {
         return Ok(if mine { Agree::Push } else { Agree::Other });
     }
-    match client.access_token().await {
+    match client.access_token(provider).await {
         Ok(_) => Ok(Agree::Same),
         // Its sign-in no longer works, so ours takes its place.
         Err(error) if error.code == Code::SignedOut => Ok(Agree::Push),
@@ -109,7 +110,7 @@ async fn push(login: &Login, client: &Client, handing: &Credential) -> anyhow::R
         expires_at: handing.expires_at,
         account_id: handing.account_id.clone(),
     };
-    match client.push_login(&pushed).await {
+    match client.push_login(login.provider(), &pushed).await {
         Ok(_) => {
             login.handed().await?;
             Ok(Sharing::Done)
@@ -127,6 +128,7 @@ async fn push(login: &Login, client: &Client, handing: &Credential) -> anyhow::R
 
 #[cfg(test)]
 mod tests {
+    use runner_core::Provider::ChatGpt;
     use std::path::Path;
     use std::time::Duration;
 
@@ -139,7 +141,10 @@ mod tests {
 
     fn login(home: &Path) -> (Login, SequencedHttpClient) {
         let http = SequencedHttpClient::default();
-        (Login::open(home, DynHttpClient::new(http.clone())), http)
+        (
+            Login::open(ChatGpt, home, DynHttpClient::new(http.clone())),
+            http,
+        )
     }
 
     fn other_account() -> PushLogin {
@@ -153,7 +158,7 @@ mod tests {
     }
 
     async fn status(client: &Client) -> LoginStatus {
-        client.login().await.unwrap()
+        client.login(ChatGpt).await.unwrap()
     }
 
     async fn run(login: &Login, client: &Client, mine: bool) -> Sharing {
@@ -162,7 +167,7 @@ mod tests {
     }
 
     async fn server_token(client: &Client) -> String {
-        client.access_token().await.unwrap().access_token
+        client.access_token(ChatGpt).await.unwrap().access_token
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -290,7 +295,7 @@ mod tests {
             expires_at: handing.expires_at,
             account_id: handing.account_id,
         };
-        client.push_login(&pushed).await.unwrap();
+        client.push_login(ChatGpt, &pushed).await.unwrap();
         drop(login);
 
         let (again, _) = self::login(home.path());
@@ -306,7 +311,7 @@ mod tests {
         let (login, _) = login(home.path());
         let server = TestServer::start().await;
         let client = server.client();
-        client.push_login(&other_account()).await.unwrap();
+        client.push_login(ChatGpt, &other_account()).await.unwrap();
 
         assert_eq!(run(&login, &client, false).await, Sharing::Other);
         assert_eq!(server_token(&client).await, "theirs");
@@ -331,7 +336,7 @@ mod tests {
             account_id: Some("acct_1".into()),
             ..other_account()
         };
-        client.push_login(&theirs).await.unwrap();
+        client.push_login(ChatGpt, &theirs).await.unwrap();
 
         assert_eq!(run(&login, &client, false).await, Sharing::Done);
         assert_eq!(server_token(&client).await, "theirs");
@@ -343,7 +348,7 @@ mod tests {
             expires_at: 1,
             ..theirs
         };
-        client.push_login(&expired).await.unwrap();
+        client.push_login(ChatGpt, &expired).await.unwrap();
         assert_eq!(run(&login, &client, false).await, Sharing::Done);
         assert_eq!(server_token(&client).await, TOKEN);
     }
@@ -357,7 +362,7 @@ mod tests {
         let client = server.client();
         assert_eq!(run(&login, &client, false).await, Sharing::Done);
 
-        client.delete_login().await.unwrap();
+        client.delete_login(ChatGpt).await.unwrap();
         // Nothing here to give it until the user signs in again.
         assert_eq!(run(&login, &client, false).await, Sharing::Done);
         assert!(!status(&client).await.signed_in);

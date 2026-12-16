@@ -445,8 +445,11 @@ pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]
 /// What the agent has to know of its subagents before it goes on, and cannot
 /// tell from the conversation it still has: who is at work, whom the user
 /// gave which of the `names`, and who was there before it was condensed.
-pub(crate) fn note(events: &[Event], names: &BTreeMap<String, String>) -> Option<String> {
-    let current = event::current(events);
+pub(crate) fn note(
+    events: &[Event],
+    current: &[Event],
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
     let each = all(events).into_iter().filter_map(|one| {
         let id = &one.call.id;
         let name = names.get(id);

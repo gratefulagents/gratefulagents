@@ -21,6 +21,7 @@ mod postgres {
         Change, Code, Ended, Launcher, LiveItem, LiveText, NewRun, PushGitHub, PushLogin, Run,
         Runner, RunnerClient, Save, Server, Status, Told, Update, pod,
     };
+    use runner_core::Provider::{ChatGpt, Claude};
     use runner_core::event::{Event, Live};
     use server::{Config, PgServer, Pods, TokenKey, fake_token};
     use tokio::sync::{Notify, mpsc};
@@ -65,6 +66,129 @@ mod postgres {
             expires_at,
             account_id: Some("acct_1".into()),
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_login_survives_migration_and_cannot_touch_claude() {
+        let database = Database::new().await;
+        let mut conn = database.connect().await;
+        sqlx::raw_sql(concat!(
+            include_str!("../migrations/0001_init.sql"),
+            include_str!("../migrations/0002_waiting.sql"),
+            include_str!("../migrations/0003_github.sql"),
+            include_str!("../migrations/0004_delete_runs.sql"),
+            "INSERT INTO login (access_token,refresh_token,expires_at,account_id) VALUES ('access','refresh',123,'acct');",
+            include_str!("../migrations/0038_provider_logins.sql"),
+            "INSERT INTO provider_logins (provider,access_token,refresh_token,expires_at) VALUES ('claude','other','separate',456);",
+        )).execute(&mut conn).await.unwrap();
+        let preserved: bool = sqlx::query_scalar(
+            "SELECT access_token = 'access' AND refresh_token = 'refresh' AND expires_at = 123 AND account_id = 'acct'
+             FROM provider_logins WHERE provider = 'chatgpt'"
+        ).fetch_one(&mut conn).await.unwrap();
+        assert!(preserved);
+        // Older servers still write and delete through the singleton table.
+        sqlx::raw_sql(
+            "INSERT INTO login (access_token,refresh_token,expires_at) VALUES ('new','rotated',789)
+            ON CONFLICT (only_one) DO UPDATE SET access_token = EXCLUDED.access_token;
+            DELETE FROM login;",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        let remaining: Vec<String> = sqlx::query_scalar("SELECT provider FROM provider_logins")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(remaining, ["claude"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_outage_keeps_only_unexpired_unrejected_access() {
+        let (database, issuer) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &issuer).await;
+        a.server
+            .push_login(Claude, login("current", "first", now() + 180))
+            .await
+            .unwrap();
+        issuer.answer(Answer::Status(503, r#"{"error":"private_error"}"#));
+        for _ in 0..2 {
+            assert_eq!(
+                a.server.access_token(Claude).await.unwrap().access_token,
+                "current"
+            );
+        }
+        let bad = runner_core::RejectedToken::of("current");
+        let error = a
+            .client()
+            .access_after(Claude, Some(bad))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, Code::Unavailable);
+        assert_eq!(
+            a.server.access_token(Claude).await.unwrap_err().code,
+            Code::Unavailable
+        );
+        assert_eq!(issuer.refreshes(), ["first"]);
+        a.server
+            .push_login(Claude, login("expired", "next", 0))
+            .await
+            .unwrap();
+        let error = a.server.access_token(Claude).await.unwrap_err();
+        assert_eq!(error.code, Code::Unavailable);
+        assert!(!error.message.contains("private_error"));
+        assert!(a.server.login(Claude).await.unwrap().signed_in);
+        a.server
+            .push_login(Claude, login("expired", "spent", 0))
+            .await
+            .unwrap();
+        issuer.answer(Answer::Status(
+            400,
+            r#"{"error":{"type":"refresh_token_reused"}}"#,
+        ));
+        assert_eq!(
+            a.server.access_token(Claude).await.unwrap_err().code,
+            Code::SignedOut
+        );
+        assert!(!a.server.login(Claude).await.unwrap().signed_in);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn claude_refresh_and_sign_out_leave_chatgpt_alone() {
+        let (database, issuer) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &issuer).await;
+        let b = Replica::start(&database, &issuer).await;
+        issuer.answer(Answer::Tokens {
+            access: "claude-new".into(),
+            refresh: "rotated".into(),
+        });
+        a.server
+            .push_login(ChatGpt, login("gpt", "other", now() + 3600))
+            .await
+            .unwrap();
+        a.server
+            .push_login(Claude, login("stale", "claude-refresh", 1))
+            .await
+            .unwrap();
+        let (first, second) =
+            tokio::join!(a.server.access_token(Claude), b.server.access_token(Claude));
+        assert_eq!(first.unwrap().access_token, "claude-new");
+        assert_eq!(second.unwrap().access_token, "claude-new");
+        assert_eq!(issuer.refreshes(), ["claude-refresh"]);
+        // A refusal can arrive after another process has already refreshed.
+        let old = runner_core::RejectedToken::of("stale");
+        let current = b.client().access_after(Claude, Some(old)).await.unwrap();
+        assert_eq!(current.access_token, "claude-new");
+        assert_eq!(issuer.refreshes(), ["claude-refresh"]);
+        let bad = runner_core::RejectedToken::of(&current.access_token);
+        b.client().access_after(Claude, Some(bad)).await.unwrap();
+        assert_eq!(issuer.refreshes(), ["claude-refresh", "rotated"]);
+        a.server.delete_login(Claude).await.unwrap();
+        assert!(issuer.revoked().is_empty());
+        assert!(!b.server.login(Claude).await.unwrap().signed_in);
+        assert_eq!(
+            b.server.access_token(ChatGpt).await.unwrap().access_token,
+            "gpt"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -247,12 +371,12 @@ mod postgres {
         });
         let stale = jwt(now() - 10, "acct_1", "stale");
         let pushed = login(&stale, "refresh-1", now() - 10);
-        a.client().push_login(&pushed).await.unwrap();
+        a.client().push_login(ChatGpt, &pushed).await.unwrap();
 
         let callers: Vec<_> = (0..20)
             .map(|i| {
                 let app = if i % 2 == 0 { a.client() } else { b.client() };
-                tokio::spawn(async move { app.access_token().await })
+                tokio::spawn(async move { app.access_token(ChatGpt).await })
             })
             .collect();
         for caller in callers {
@@ -264,7 +388,7 @@ mod postgres {
 
         // The new refresh token was kept for the next time.
         let mut connection = database.connect().await;
-        sqlx::query("UPDATE login SET expires_at = 0")
+        sqlx::query("UPDATE provider_logins SET expires_at = 0")
             .execute(&mut connection)
             .await
             .unwrap();
@@ -274,7 +398,7 @@ mod postgres {
             access: fresher.clone(),
             refresh: "refresh-3".into(),
         });
-        let token = b.server.access_token().await.unwrap();
+        let token = b.server.access_token(ChatGpt).await.unwrap();
         assert_eq!(token.access_token, fresher);
         assert_eq!(token.expires_at, expires_at);
         assert_eq!(openai.refreshes(), ["refresh-1", "refresh-2"]);
@@ -287,19 +411,34 @@ mod postgres {
         let stale = jwt(now() - 10, "acct_1", "stale");
         let code = |result: api::Result<api::AccessToken>| result.unwrap_err().code;
 
-        a.server.push_login(login(&stale, "r1", 0)).await.unwrap();
+        a.server
+            .push_login(ChatGpt, login(&stale, "r1", 0))
+            .await
+            .unwrap();
         openai.answer(Answer::Status(503, "{}"));
-        assert_eq!(code(a.server.access_token().await), Code::Unavailable);
+        assert_eq!(
+            code(a.server.access_token(ChatGpt).await),
+            Code::Unavailable
+        );
         // Those who ask meanwhile hear the same, without asking OpenAI.
-        assert_eq!(code(a.server.access_token().await), Code::Unavailable);
-        assert!(a.server.login().await.unwrap().signed_in);
+        assert_eq!(
+            code(a.server.access_token(ChatGpt).await),
+            Code::Unavailable
+        );
+        assert!(a.server.login(ChatGpt).await.unwrap().signed_in);
         assert_eq!(openai.refreshes(), ["r1"]);
         // A new sign-in is tried at once, and an answer that is not about
         // the token is not taken as its end.
-        a.server.push_login(login(&stale, "r2", 0)).await.unwrap();
+        a.server
+            .push_login(ChatGpt, login(&stale, "r2", 0))
+            .await
+            .unwrap();
         openai.answer(Answer::Status(400, r#"{"error":"invalid_request"}"#));
-        assert_eq!(code(a.server.access_token().await), Code::Unavailable);
-        assert!(a.server.login().await.unwrap().signed_in);
+        assert_eq!(
+            code(a.server.access_token(ChatGpt).await),
+            Code::Unavailable
+        );
+        assert!(a.server.login(ChatGpt).await.unwrap().signed_in);
         assert_eq!(openai.refreshes(), ["r1", "r2"]);
 
         // Every way OpenAI says a refresh token will not do again.
@@ -313,19 +452,19 @@ mod postgres {
             (403, r#"{"error":{"code":"refresh_token_invalidated"}}"#),
         ] {
             a.server
-                .push_login(login(&stale, "spent", 0))
+                .push_login(ChatGpt, login(&stale, "spent", 0))
                 .await
                 .unwrap();
             openai.answer(Answer::Status(status, body));
             let refreshes = openai.refreshes().len();
             assert_eq!(
-                code(a.server.access_token().await),
+                code(a.server.access_token(ChatGpt).await),
                 Code::SignedOut,
                 "{body}"
             );
-            assert!(!a.server.login().await.unwrap().signed_in);
+            assert!(!a.server.login(ChatGpt).await.unwrap().signed_in);
             // And it is not tried again.
-            assert_eq!(code(a.server.access_token().await), Code::SignedOut);
+            assert_eq!(code(a.server.access_token(ChatGpt).await), Code::SignedOut);
             assert_eq!(openai.refreshes().len(), refreshes + 1);
         }
 
@@ -334,9 +473,15 @@ mod postgres {
         let nowhere = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
         let c = Replica::serve(open(&database.url, &nowhere).await).await;
-        c.server.push_login(login(&stale, "r3", 0)).await.unwrap();
-        assert_eq!(code(c.server.access_token().await), Code::Unavailable);
-        assert!(c.server.login().await.unwrap().signed_in);
+        c.server
+            .push_login(ChatGpt, login(&stale, "r3", 0))
+            .await
+            .unwrap();
+        assert_eq!(
+            code(c.server.access_token(ChatGpt).await),
+            Code::Unavailable
+        );
+        assert!(c.server.login(ChatGpt).await.unwrap().signed_in);
     }
 
     /// OpenAI spends the old refresh token as it answers, so a refresh cut
@@ -354,13 +499,16 @@ mod postgres {
             access: fresh.clone(),
             refresh: "r2".into(),
         });
-        a.server.push_login(login(&stale, "r1", 0)).await.unwrap();
+        a.server
+            .push_login(ChatGpt, login(&stale, "r1", 0))
+            .await
+            .unwrap();
         let app = a.client();
-        let caller = tokio::spawn(async move { app.access_token().await });
+        let caller = tokio::spawn(async move { app.access_token(ChatGpt).await });
         eventually("a refresh", || async { openai.refreshes() == ["r1"] }).await;
         caller.abort();
         let mut connection = database.connect().await;
-        let expires_at = "SELECT expires_at FROM login";
+        let expires_at = "SELECT expires_at FROM provider_logins";
         for _ in 0..100 {
             let at: i64 = sqlx::query_scalar(expires_at)
                 .fetch_one(&mut connection)
@@ -371,7 +519,10 @@ mod postgres {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(a.server.access_token().await.unwrap().access_token, fresh);
+        assert_eq!(
+            a.server.access_token(ChatGpt).await.unwrap().access_token,
+            fresh
+        );
         assert_eq!(openai.refreshes(), ["r1"]);
 
         // The server is told to stop while OpenAI is answering, and nobody
@@ -382,7 +533,7 @@ mod postgres {
             refresh: "r4".into(),
         });
         let b = open(&database.url, openai.url()).await;
-        b.push_login(login(&stale, "r3", 0)).await.unwrap();
+        b.push_login(ChatGpt, login(&stale, "r3", 0)).await.unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopping) = tokio::sync::oneshot::channel::<()>();
@@ -396,7 +547,7 @@ mod postgres {
             }
         });
         let app = api::Client::new(&url, INSTALL).unwrap();
-        let caller = tokio::spawn(async move { app.access_token().await });
+        let caller = tokio::spawn(async move { app.access_token(ChatGpt).await });
         eventually("a refresh", || async { openai.refreshes() == ["r1", "r3"] }).await;
         caller.abort();
         stop.send(()).unwrap();
@@ -407,7 +558,10 @@ mod postgres {
             .await
             .unwrap();
         assert!(at > now(), "stopped before the refresh was saved");
-        assert_eq!(a.server.access_token().await.unwrap().access_token, fresh);
+        assert_eq!(
+            a.server.access_token(ChatGpt).await.unwrap().access_token,
+            fresh
+        );
         assert_eq!(openai.refreshes(), ["r1", "r3"]);
     }
 
@@ -421,7 +575,7 @@ mod postgres {
         for statement in [
             "CREATE FUNCTION cut_off() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
              BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$",
-            "CREATE CONSTRAINT TRIGGER cut_off AFTER INSERT ON login \
+            "CREATE CONSTRAINT TRIGGER cut_off AFTER INSERT ON provider_logins \
              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cut_off()",
         ] {
             sqlx::query(statement)
@@ -431,7 +585,7 @@ mod postgres {
         }
         let access = jwt(now() + 3600, "acct_1", "a");
         let pushed = login(&access, "r1", now() + 3600);
-        let doubt = a.client().push_login(&pushed).await.unwrap_err();
+        let doubt = a.client().push_login(ChatGpt, &pushed).await.unwrap_err();
         assert_eq!(doubt.code, Code::Internal, "{doubt:?}");
         assert!(doubt.message.contains("may or may not"), "{doubt:?}");
     }
@@ -440,18 +594,18 @@ mod postgres {
     async fn signing_out_revokes_and_forgets() {
         let (database, openai) = (Database::new().await, OpenAi::start().await);
         let a = Replica::start(&database, &openai).await;
-        a.server.delete_login().await.unwrap();
+        a.server.delete_login(ChatGpt).await.unwrap();
         assert!(openai.revoked().is_empty());
         let access = jwt(now() + 3600, "acct_1", "a");
         a.client()
-            .push_login(&login(&access, "to-revoke", now() + 3600))
+            .push_login(ChatGpt, &login(&access, "to-revoke", now() + 3600))
             .await
             .unwrap();
-        a.client().delete_login().await.unwrap();
+        a.client().delete_login(ChatGpt).await.unwrap();
         assert_eq!(openai.revoked(), ["to-revoke"]);
-        assert!(!a.server.login().await.unwrap().signed_in);
+        assert!(!a.server.login(ChatGpt).await.unwrap().signed_in);
         let mut connection = database.connect().await;
-        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM login")
+        let left: i64 = sqlx::query_scalar("SELECT count(*) FROM provider_logins")
             .fetch_one(&mut connection)
             .await
             .unwrap();
@@ -465,7 +619,13 @@ mod postgres {
         let access = jwt(now() + 3600, "acct_1", "access-secret-8d1f");
         let refresh = "refresh-secret-5b2e";
         a.client()
-            .push_login(&login(&access, refresh, now() + 3600))
+            .push_login(ChatGpt, &login(&access, refresh, now() + 3600))
+            .await
+            .unwrap();
+        let claude_access = "claude-access-secret";
+        let claude_refresh = "claude-refresh-secret";
+        a.client()
+            .push_login(Claude, &login(claude_access, claude_refresh, now() + 3600))
             .await
             .unwrap();
         let github = "github_pat_secret_77aa";
@@ -480,7 +640,13 @@ mod postgres {
         let mut connection = database.connect().await;
         let hex = |text: &str| text.bytes().map(|b| format!("{b:02x}")).collect::<String>();
         for table in [
-            "login", "github", "runs", "events", "inputs", "launches", "replies",
+            "provider_logins",
+            "github",
+            "runs",
+            "events",
+            "inputs",
+            "launches",
+            "replies",
         ] {
             let rows: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT t::text FROM {table} t"
@@ -489,13 +655,30 @@ mod postgres {
             .await
             .unwrap();
             for row in rows {
-                for secret in [access.as_str(), refresh, "access-secret-8d1f", github] {
+                for secret in [
+                    access.as_str(),
+                    refresh,
+                    "access-secret-8d1f",
+                    claude_access,
+                    claude_refresh,
+                    github,
+                ] {
                     assert!(!row.contains(secret), "{table}: {row}");
                     assert!(!row.contains(&hex(secret)), "{table} holds it in hex");
                 }
             }
         }
-        assert_eq!(a.server.access_token().await.unwrap().access_token, access);
+        assert_eq!(
+            a.server.access_token(ChatGpt).await.unwrap().access_token,
+            access
+        );
+
+        // Changing the label on a sealed credential cannot move it from
+        // one subscription to the other, even under the same token key.
+        sqlx::query("UPDATE provider_logins SET access_token = (SELECT access_token FROM provider_logins WHERE provider = 'chatgpt') WHERE provider = 'claude'")
+            .execute(&mut connection).await.unwrap();
+        let error = a.server.access_token(Claude).await.unwrap_err();
+        assert_eq!(error.code, Code::SignedOut);
 
         // Another key cannot read it, and asks for a new sign-in.
         let config = Config {
@@ -505,21 +688,25 @@ mod postgres {
                 .unwrap(),
             openai: openai.url().into(),
             github: openai.url().into(),
+            claude_token_url: format!("{}/v1/oauth/token", openai.url()),
             idle: Duration::from_secs(60),
             keep_disks: Duration::from_secs(86400),
             private_web: true,
         };
         let pods = Pods::new(server::FakeReviews, NAMESPACE, ACCOUNT);
         let other = PgServer::open(config, pods).await.unwrap();
-        let unread = other.access_token().await.unwrap_err();
+        let unread = other.access_token(ChatGpt).await.unwrap_err();
         assert_eq!(unread.code, Code::SignedOut);
         assert!(!unread.message.contains(refresh));
         assert_eq!(other.github().await.unwrap().account, None);
         other
-            .push_login(login(&access, refresh, now() + 3600))
+            .push_login(ChatGpt, login(&access, refresh, now() + 3600))
             .await
             .unwrap();
-        assert_eq!(other.access_token().await.unwrap().access_token, access);
+        assert_eq!(
+            other.access_token(ChatGpt).await.unwrap().access_token,
+            access
+        );
         other.close();
     }
 

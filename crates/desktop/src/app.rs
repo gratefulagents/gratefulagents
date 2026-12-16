@@ -8,7 +8,7 @@ use api::NewRun as CloudRun;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
@@ -23,6 +23,7 @@ use runner_core::chatgpt::{SignInMethod, SignInPrompt};
 use runner_core::event::said;
 use runner_core::picture::{MAX_IMAGES, Message};
 use runner_core::sandbox;
+use runner_core::{ByProvider, Provider, claude};
 use service::{Start, Status};
 
 use crate::cloud::{self, Reach};
@@ -194,9 +195,9 @@ pub struct App {
     pub(crate) attached: Vec<Attached>,
     /// The files and folders the message points at, as it is written.
     pub(crate) mentions: Mentions,
-    /// What is known of the ChatGPT plan.
+    /// What is known of each plan.
     pub(crate) plans: Plans,
-    pub(crate) sign_in: SignIn,
+    sign_in: SignIn,
     /// What the user is told of runs while away.
     pub(crate) notices: Notices,
     pub(crate) error: Option<SharedString>,
@@ -209,14 +210,19 @@ pub struct App {
     _clock: Task<()>,
 }
 
-pub(crate) enum SignIn {
-    Out,
-    /// Waiting for the user. Dropping the task gives up.
+enum SignIn {
+    Idle,
+    Claude {
+        pending: claude::SignIn,
+        code: Entity<InputState>,
+        _input: Subscription,
+    },
+    /// Dropping the task cancels the browser flow or code exchange.
     Waiting {
+        provider: Provider,
         prompt: Option<SignInPrompt>,
         _task: Task<()>,
     },
-    In,
 }
 
 impl App {
@@ -290,11 +296,6 @@ impl App {
                 }
             }
         });
-        let signed_in = match cloud.server {
-            Some(_) => cloud.signed_in,
-            None => runs.service().login().is_signed_in(),
-        };
-        let sign_in = if signed_in { SignIn::In } else { SignIn::Out };
         let home = service::default_home().unwrap_or_default();
         let notices = Notices::new(&home);
         // A notification opens its run.
@@ -381,7 +382,7 @@ impl App {
             attached: Vec::new(),
             mentions: Mentions::default(),
             plans: Plans::default(),
-            sign_in,
+            sign_in: SignIn::Idle,
             notices,
             error: None,
             warned: None,
@@ -497,18 +498,6 @@ impl App {
     }
 
     fn cloud_changed(&mut self, state: cloud::State, cx: &mut Context<Self>) {
-        if !matches!(self.sign_in, SignIn::Waiting { .. }) {
-            let signed_in = match state.server {
-                Some(_) => state.signed_in,
-                None => self.runs.service().login().is_signed_in(),
-            };
-            let before = matches!(self.sign_in, SignIn::In);
-            self.sign_in = if signed_in { SignIn::In } else { SignIn::Out };
-            if !before {
-                self.read_models(cx);
-                self.read_limits(cx);
-            }
-        }
         if state.server.is_none() {
             self.place = Place::Here;
             let shown = self.shown.as_ref().map(|shown| shown.read(cx).run.place);
@@ -519,7 +508,17 @@ impl App {
         if state.server != self.cloud.server || state.github != self.cloud.github {
             self.repos.update(cx, |repos, cx| repos.forget(cx));
         }
+        let changed = state.server != self.cloud.server
+            || Provider::ALL.into_iter().any(|p| {
+                state.accounts[p].signed_in != self.cloud.accounts[p].signed_in
+                    || state.accounts[p].login != self.cloud.accounts[p].login
+            });
         self.cloud = state;
+        if changed {
+            self.plans = Plans::default();
+            self.read_limits(cx);
+            self.read_models(cx);
+        }
         cx.notify();
     }
 
@@ -664,7 +663,7 @@ impl App {
             .as_ref()
             .map_or(0, |review| review.read(cx).comments.len());
         let nothing = text.trim().is_empty() && images.is_empty() && comments == 0;
-        if nothing || !matches!(self.sign_in, SignIn::In) || self.looking {
+        if nothing || !self.can_send(cx) || self.looking {
             return;
         }
         // Once, before it goes to the model; sending it again sends it.
@@ -968,33 +967,123 @@ impl App {
         .detach();
     }
 
+    pub(crate) fn accounts(&self) -> ByProvider<bool> {
+        ByProvider::new(|p| self.signed_in(p))
+    }
+
+    pub(crate) fn signed_in(&self, provider: Provider) -> bool {
+        match self.cloud.server {
+            Some(_) => self.cloud.accounts[provider].signed_in,
+            None => self.runs.service().login(provider).is_signed_in(),
+        }
+    }
+
+    /// With just one subscription, offer its default for new runs. A saved
+    /// run always keeps its original model, including after signing out.
+    pub(crate) fn new_model(&self) -> &str {
+        self.runs.service().available_model(&self.model)
+    }
+
+    fn can_send(&self, cx: &gpui_kit::App) -> bool {
+        let model = self
+            .shown_run(cx)
+            .map_or_else(|| self.new_model(), |run| &run.model);
+        matches!(self.sign_in, SignIn::Idle) && self.signed_in(Provider::for_model(model))
+    }
+
+    pub(crate) fn add_account(
+        &mut self,
+        provider: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.page = None;
+        match provider {
+            Provider::ChatGpt => self.start_sign_in(SignInMethod::Browser, cx),
+            Provider::Claude => self.start_claude(window, cx),
+        }
+    }
+
+    fn start_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.done(claude::SignIn::start(), cx) else {
+            return;
+        };
+        let code = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste code#state")
+        });
+        let input = cx.subscribe_in(&code, window, |this, _, event, _, cx| match event {
+            InputEvent::PressEnter { .. } => this.complete_claude(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        code.update(cx, |input, cx| input.focus(window, cx));
+        cx.open_url(pending.url());
+        self.sign_in = SignIn::Claude {
+            pending,
+            code,
+            _input: input,
+        };
+        cx.notify();
+    }
+
+    fn complete_claude(&mut self, cx: &mut Context<Self>) {
+        let SignIn::Claude { code, .. } = &self.sign_in else {
+            return;
+        };
+        let pasted = code.read(cx).value().trim().to_owned();
+        if pasted.is_empty() {
+            return;
+        }
+        let SignIn::Claude { pending, .. } = std::mem::replace(&mut self.sign_in, SignIn::Idle)
+        else {
+            return;
+        };
+        let login = self.runs.service().login(Provider::Claude).clone();
+        let work = tokio::spawn(async move { login.complete_claude(pending, &pasted).await });
+        self.wait_for_sign_in(Provider::Claude, work, None, cx);
+    }
+
     fn start_sign_in(&mut self, method: SignInMethod, cx: &mut Context<Self>) {
-        let login = self.runs.service().login().clone();
-        let (sender, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+        let login = self.runs.service().login(Provider::ChatGpt).clone();
+        let (sender, prompts) = tokio::sync::mpsc::unbounded_channel();
         let work = tokio::spawn(async move {
             let shown = move |prompt| drop(sender.send(prompt));
             login.sign_in(method, shown).await
         });
+        self.wait_for_sign_in(Provider::ChatGpt, work, Some(prompts), cx);
+    }
+
+    fn wait_for_sign_in(
+        &mut self,
+        provider: Provider,
+        work: tokio::task::JoinHandle<anyhow::Result<()>>,
+        prompts: Option<tokio::sync::mpsc::UnboundedReceiver<SignInPrompt>>,
+        cx: &mut Context<Self>,
+    ) {
         // Giving up must also stop the work and free the port it listens on.
         let stop = Abort(work.abort_handle());
         let task = cx.spawn(async move |this, cx| {
             let _stop = stop;
-            while let Some(shown) = prompts.recv().await {
-                this.update(cx, |this, cx| {
-                    if let SignIn::Waiting { prompt, .. } = &mut this.sign_in {
-                        *prompt = Some(shown);
-                    }
-                    cx.notify();
-                })
-                .ok();
+            if let Some(mut prompts) = prompts {
+                while let Some(shown) = prompts.recv().await {
+                    this.update(cx, |this, cx| {
+                        if let SignIn::Waiting { prompt, .. } = &mut this.sign_in {
+                            *prompt = Some(shown);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
             }
-            let result = match work.await {
-                Ok(result) => result.map_err(anyhow::Error::from),
-                Err(error) => Err(error.into()),
-            };
+            let result = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
-                let signed_in = this.done(result, cx).is_some();
-                this.sign_in = if signed_in { SignIn::In } else { SignIn::Out };
+                this.done(result, cx);
+                this.sign_in = SignIn::Idle;
+                this.plans = Plans::default();
+                this.read_limits(cx);
+                this.read_models(cx);
                 // A server set up keeps the sign-in from now on.
                 this.runs.cloud().check_now();
             })
@@ -1002,30 +1091,32 @@ impl App {
         });
         self.error = None;
         self.sign_in = SignIn::Waiting {
+            provider,
             prompt: None,
             _task: task,
         };
         cx.notify();
     }
 
-    pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sign_out(&mut self, provider: Provider, cx: &mut Context<Self>) {
         let (login, cloud) = (
-            self.runs.service().login().clone(),
+            self.runs.service().login(provider).clone(),
             self.runs.cloud().clone(),
         );
         let connected = self.cloud.server.is_some();
         let work = tokio::spawn(async move {
             match connected {
-                true => cloud.sign_out().await,
-                false => login.sign_out().await.map(drop).map_err(Into::into),
+                true => cloud.sign_out(provider).await,
+                false => login.sign_out().await.map(drop),
             }
         });
         cx.spawn(async move |this, cx| {
             let result = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
-                if this.done(result, cx).is_some() {
-                    this.sign_in = SignIn::Out;
-                }
+                this.done(result, cx);
+                this.plans = Plans::default();
+                this.read_limits(cx);
+                this.read_models(cx);
             })
             .ok();
         })
@@ -1045,13 +1136,44 @@ impl App {
             .outline()
             .label("Cancel")
             .on_click(cx.listener(|this, _, _, cx| {
-                this.sign_in = SignIn::Out;
+                this.sign_in = SignIn::Idle;
                 cx.notify();
             }));
-        let actions = h_flex().gap_2().pt_2();
+        let actions = h_flex().flex_wrap().justify_center().gap_2().pt_2();
+        let required = self
+            .shown_run(cx)
+            .map(|run| Provider::for_model(&run.model));
+        let mut paste = None;
         let mut code_shown = None;
         let (title, description, actions): (_, SharedString, _) = match &self.sign_in {
-            SignIn::Waiting { prompt, .. } => match prompt {
+            SignIn::Claude { pending, code, .. } => {
+                paste = Some(
+                    div()
+                        .w_full()
+                        .max_w(px(340.))
+                        .child(Input::new(code).aria_label("Claude authorization code")),
+                );
+                let complete = Button::new("complete-claude")
+                    .primary()
+                    .label("Complete sign-in")
+                    .disabled(code.read(cx).value().trim().is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.complete_claude(cx)));
+                let copy = Clipboard::new("copy-claude-link")
+                    .accessibility_label("Copy sign-in link")
+                    .value(pending.url().to_owned());
+                (
+                    "Finish signing in to Claude Code",
+                    "Approve access in your browser, then paste the full code#state here.".into(),
+                    actions
+                        .child(complete)
+                        .child(open(pending.url()).outline())
+                        .child(copy)
+                        .child(cancel),
+                )
+            }
+            SignIn::Waiting {
+                provider, prompt, ..
+            } => match prompt {
                 Some(SignInPrompt::Page { url, opened }) => (
                     "Finish signing in",
                     match opened {
@@ -1070,35 +1192,51 @@ impl App {
                 }
                 None => (
                     "Signing in",
-                    "Contacting ChatGPT…".into(),
+                    format!("Contacting {}…", provider.name()).into(),
                     actions.child(cancel),
                 ),
             },
-            SignIn::Out | SignIn::In => (
-                "Sign in to start",
-                match self.cloud.server {
-                    Some(_) => "Grateful uses your ChatGPT plan. The sign-in is kept on your server, for runs here and in the cloud.",
-                    None => "Grateful uses your ChatGPT plan. The sign-in stays on this computer.",
+            SignIn::Idle => {
+                let title = match required {
+                    None => "Sign in to start",
+                    Some(Provider::Claude) => "This run uses Claude Code",
+                    Some(Provider::ChatGpt) => "This run uses ChatGPT",
+                };
+                let description = match (&self.cloud.server, required) {
+                    (Some(_), _) => {
+                        "Your server keeps each sign-in for runs here and in the cloud."
+                    }
+                    (None, Some(_)) => "Sign in to continue this run on this computer.",
+                    (None, None) => {
+                        "Sign in with either plan. Add the other from Accounts. \
+                                     Your sign-ins stay on this computer."
+                    }
+                };
+                let mut actions = actions;
+                if required != Some(Provider::Claude) {
+                    let browser = Button::new("sign-in")
+                        .primary()
+                        .label("Sign in with ChatGPT")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_sign_in(SignInMethod::Browser, cx)
+                        }));
+                    let device = Button::new("use-code")
+                        .outline()
+                        .label("Use a ChatGPT device code")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_sign_in(SignInMethod::DeviceCode, cx)
+                        }));
+                    actions = actions.child(browser).child(device);
                 }
-                .into(),
-                actions
-                    .child(
-                        Button::new("sign-in")
-                            .primary()
-                            .label("Sign in with ChatGPT")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_sign_in(SignInMethod::Browser, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("use-code")
-                            .outline()
-                            .label("Use a code")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_sign_in(SignInMethod::DeviceCode, cx);
-                            })),
-                    ),
-            ),
+                if required != Some(Provider::ChatGpt) {
+                    let claude = Button::new("sign-in-claude")
+                        .outline()
+                        .label("Sign in with Claude Code")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_claude(window, cx)));
+                    actions = actions.child(claude);
+                }
+                (title, description.into(), actions)
+            }
         };
         let code = code_shown.map(|code| {
             h_flex()
@@ -1147,6 +1285,7 @@ impl App {
                     .child(description),
             )
             .children(code)
+            .children(paste)
             .child(actions)
             .into_any_element()
     }
@@ -1680,7 +1819,7 @@ impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fit = self.panel_fit(window, cx);
         self.panel_shown = fit.is_some();
-        let signed_in = matches!(self.sign_in, SignIn::In);
+        let signed_in = self.can_send(cx);
         let review = self.review.clone().filter(|_| self.reviewing);
         let main = match (&self.page, &self.shown, review) {
             (Some((_, page)), _, _) => page.clone().into_any_element(),

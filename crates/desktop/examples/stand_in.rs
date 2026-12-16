@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use api::testing::TestServer;
 use api::{PushLogin, Run, Runner, RunnerClient, Told};
+use runner_core::Provider::ChatGpt;
 use runner_core::Store;
 use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus, said};
 use serde_json::json;
@@ -75,9 +76,9 @@ async fn main() -> anyhow::Result<()> {
                     expires_at: 4_102_444_800,
                     account_id: Some("acct_other".into()),
                 };
-                server.client().push_login(&other).await?;
+                server.client().push_login(ChatGpt, &other).await?;
             }
-            ["forget"] => server.client().delete_login().await?,
+            ["forget"] => server.client().delete_login(ChatGpt).await?,
             ["lose"] => server.faults().lose_next_reply("/messages"),
             ["lose-away", seconds] => {
                 let seconds = seconds.parse().unwrap_or(10);

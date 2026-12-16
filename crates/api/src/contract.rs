@@ -12,6 +12,7 @@
 
 use std::time::Duration;
 
+use runner_core::Provider::ChatGpt;
 use runner_core::Store;
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{
@@ -95,6 +96,8 @@ macro_rules! contract_tests {
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
+            runs_only_receive_their_own_providers_token,
+            switching_providers_takes_effect_on_the_next_turn,
             a_run_is_made_once_and_listed,
             a_run_gets_another_name_and_model,
             a_deleted_run_leaves_nothing,
@@ -140,7 +143,9 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     assert_eq!(code(pod_as_app.runs().await), Code::Forbidden);
     assert_eq!(code(pod_as_app.run(&a.id).await), Code::Forbidden);
     assert_eq!(code(pod_as_app.cancel_run(&a.id).await), Code::Forbidden);
-    assert_eq!(code(pod_as_app.limits().await), Code::Forbidden);
+    for provider in runner_core::Provider::ALL {
+        assert_eq!(code(pod_as_app.limits(provider).await), Code::Forbidden);
+    }
     let app_as_pod = RunnerClient::new(&url, &a.id, &subject.install_token()).unwrap();
     assert_eq!(code(app_as_pod.load().await), Code::Forbidden);
 
@@ -168,7 +173,7 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
 
 pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
     let app = app(subject);
-    app.push_login(&login("access")).await.unwrap();
+    app.push_login(ChatGpt, &login("access")).await.unwrap();
     let (run, first) = start(subject, "go").await;
     let old = runner(subject, &first);
     assert!(old.load().await.unwrap().events.is_empty());
@@ -1166,11 +1171,136 @@ pub async fn the_github_token_goes_only_to_the_runs_pod_and_the_app(subject: &im
     assert_eq!(app.github_token().await.unwrap(), None);
 }
 
+pub async fn switching_providers_takes_effect_on_the_next_turn(subject: &impl Subject) {
+    use runner_core::Provider::Claude;
+    let client = app(subject);
+    client.push_login(ChatGpt, &login("gpt")).await.unwrap();
+    client.push_login(Claude, &login("claude")).await.unwrap();
+    let (run, first) = start(subject, "one").await;
+    let pod = runner(subject, &first);
+    assert_eq!(pod.load().await.unwrap().run.model, "gpt-test");
+    save(&pod, 0, Change::TAKE_INPUTS).await.unwrap();
+
+    // A reload can pick up another level for this same model.
+    client
+        .change_run(
+            &run.id,
+            &ChangeRun {
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pod.load().await.unwrap().run.effort.as_deref(), Some("low"));
+
+    let change = ChangeRun {
+        model: Some("claude-sonnet-4-6".into()),
+        effort: Some("high".into()),
+        ..Default::default()
+    };
+    let changed = client.change_run(&run.id, &change).await.unwrap();
+    assert_eq!(changed.model, "claude-sonnet-4-6");
+    assert_eq!(pod.load().await.unwrap().run.effort.as_deref(), Some("low"));
+    assert_eq!(pod.load().await.unwrap().run.model, "gpt-test");
+    assert_eq!(pod.token_for(ChatGpt).await.unwrap().access_token, "gpt");
+    assert_eq!(code(pod.token_for(Claude).await), Code::Forbidden);
+
+    save(
+        &pod,
+        1,
+        Change::Finish {
+            outcome: Outcome::Done,
+        },
+    )
+    .await
+    .unwrap();
+    let waiting = wait(&pod).await;
+    client.send_message(&run.id, "two").await.unwrap();
+    assert!(called(waiting).await);
+    assert_eq!(pod.load().await.unwrap().run.model, changed.model);
+    assert_eq!(
+        pod.load().await.unwrap().run.effort.as_deref(),
+        Some("high")
+    );
+    assert_eq!(pod.token_for(Claude).await.unwrap().access_token, "claude");
+    assert_eq!(code(pod.token_for(ChatGpt).await), Code::Forbidden);
+    client.delete_run(&run.id).await.unwrap();
+    assert_eq!(code(pod.token_for(Claude).await), Code::Replaced);
+}
+
+pub async fn runs_only_receive_their_own_providers_token(subject: &impl Subject) {
+    use runner_core::Provider::Claude;
+
+    let client = app(subject);
+    client.push_login(ChatGpt, &login("chatgpt")).await.unwrap();
+    client
+        .push_login(
+            Claude,
+            &PushLogin {
+                account_id: Some("claude-uuid".into()),
+                refresh_token: "claude-secret".into(),
+                ..login("claude")
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        client.login(Claude).await.unwrap().account_id.as_deref(),
+        Some("claude-uuid")
+    );
+    assert_eq!(
+        client.login(ChatGpt).await.unwrap().account_id.as_deref(),
+        Some("acct_1")
+    );
+    let (_, first) = start(subject, "one").await;
+    let mut new = new_run("two");
+    new.model = runner_core::claude::DEFAULT_MODEL.into();
+    client.create_run(&new).await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    let gpt = runner(subject, &first);
+    let claude = runner(subject, &second);
+    assert_eq!(
+        gpt.token_for(ChatGpt).await.unwrap().access_token,
+        "chatgpt"
+    );
+    assert_eq!(
+        claude.token_for(Claude).await.unwrap().access_token,
+        "claude"
+    );
+    assert_eq!(code(gpt.token_for(Claude).await), Code::Forbidden);
+    assert_eq!(code(claude.token_for(ChatGpt).await), Code::Forbidden);
+    let pod = Client::new(&subject.url(), &subject.runner_token(&second)).unwrap();
+    assert_eq!(code(pod.delete_login(Claude).await), Code::Forbidden);
+    assert_eq!(code(pod.access_token(Claude).await), Code::Forbidden);
+
+    // A rejection reported after a token was replaced gets the new access
+    // token. The caller still cannot ask for another run's subscription.
+    let old = Some(runner_core::RejectedToken::of("stale"));
+    let access = runner_core::Tokens::access_token(&claude, Claude, old)
+        .await
+        .unwrap();
+    assert_eq!(access.api_key.expose(), "claude");
+    assert!(
+        runner_core::Tokens::access_token(&gpt, Claude, old)
+            .await
+            .is_err()
+    );
+
+    client.delete_login(Claude).await.unwrap();
+    assert!(!client.login(Claude).await.unwrap().signed_in);
+    assert_eq!(code(claude.token_for(Claude).await), Code::SignedOut);
+    assert_eq!(
+        gpt.token_for(ChatGpt).await.unwrap().access_token,
+        "chatgpt"
+    );
+}
+
 pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {
     const SECRET: &str = "refresh-6c1d0e83-never-shown";
     let app = app(subject);
-    assert_eq!(app.login().await.unwrap(), LoginStatus::default());
-    assert_eq!(code(app.access_token().await), Code::SignedOut);
+    assert_eq!(app.login(ChatGpt).await.unwrap(), LoginStatus::default());
+    assert_eq!(code(app.access_token(ChatGpt).await), Code::SignedOut);
     let pushed = PushLogin {
         refresh_token: SECRET.into(),
         ..login("access")
@@ -1203,13 +1333,16 @@ pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {
         signed_in: true,
         account_id: Some("acct_1".into()),
     };
-    assert_eq!(app.login().await.unwrap(), signed_in);
-    assert_eq!(app.access_token().await.unwrap().access_token, "access");
+    assert_eq!(app.login(ChatGpt).await.unwrap(), signed_in);
+    assert_eq!(
+        app.access_token(ChatGpt).await.unwrap().access_token,
+        "access"
+    );
     let one = runner(subject, &first);
     assert_eq!(one.token().await.unwrap().access_token, "access");
-    app.delete_login().await.unwrap();
-    assert_eq!(app.login().await.unwrap(), LoginStatus::default());
-    assert_eq!(code(app.access_token().await), Code::SignedOut);
+    app.delete_login(ChatGpt).await.unwrap();
+    assert_eq!(app.login(ChatGpt).await.unwrap(), LoginStatus::default());
+    assert_eq!(code(app.access_token(ChatGpt).await), Code::SignedOut);
     assert_eq!(code(one.token().await), Code::SignedOut);
 }
 

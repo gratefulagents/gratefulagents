@@ -22,7 +22,7 @@ pub enum Code {
     /// one kind of caller used the other's route.
     Forbidden,
     NotFound,
-    /// The server has no working ChatGPT sign-in; the user has to sign in.
+    /// The user needs to sign in to this provider again.
     SignedOut,
     /// The runner is no longer its run's latest, or the run is no longer
     /// running. It must stop without saving anything more.

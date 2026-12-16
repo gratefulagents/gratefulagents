@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use rig_core::http_client::DynHttpClient;
-use runner_core::chatgpt::Login;
 use runner_core::event::{Live, Outcome};
+use runner_core::login::Login;
 use runner_core::mcp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -391,8 +391,12 @@ impl Host {
                 return Ok(serde_json::to_value(service.left_running(&run).await?)?);
             }
             Request::Server { server } => {
-                let tokens = server.and_then(|server| (self.tokens)(&server, service.login()));
-                service.set_tokens(tokens);
+                for provider in runner_core::Provider::ALL {
+                    let tokens = server
+                        .as_ref()
+                        .and_then(|server| (self.tokens)(server, service.login(provider)));
+                    service.set_tokens(provider, tokens);
+                }
             }
             Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
         }

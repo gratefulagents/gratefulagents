@@ -1,0 +1,429 @@
+//! The shared streaming, retry and cancellation loop for both providers.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use rig_core::completion::CompletionRequest;
+use rig_core::completion::message::{AssistantContent, SourceLocation};
+use rig_core::error::ProviderError;
+use rig_core::http_client::DynHttpClient;
+use rig_core::operation::Completion;
+use rig_core::providers::auth::AuthContext;
+use rig_core::streaming::{Item, StreamEvent, Streamed};
+use tokio_util::sync::CancellationToken;
+
+use crate::event::{Browse, Call, Event, Live, Usage};
+use crate::{Provider, RejectedToken, Tokens, chatgpt, claude};
+
+/// `at`, in seconds since 1970, as the user reads a time.
+pub fn when(at: i64) -> Option<String> {
+    let at = jiff::Timestamp::from_second(at).ok()?;
+    let zoned = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let utc = zoned.offset() == jiff::tz::Offset::UTC;
+    let time = zoned.strftime(if utc { "%H:%M UTC" } else { "%H:%M" });
+    Some(format!("{time} on {}", zoned.strftime("%A %-d %B")))
+}
+
+/// What is left of the user's plan, as last found out.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Limits {
+    /// The windows of time over which use is counted, the shortest first.
+    /// Any of them may be missing.
+    pub windows: Vec<Window>,
+    /// Whether a limit is reached, so nothing more can be asked for now.
+    pub reached: bool,
+    /// When this was found out, in seconds since 1970.
+    pub at: i64,
+}
+
+/// A window of time over which use is counted, such as five hours.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Window {
+    /// How long it is, if known.
+    pub minutes: Option<i64>,
+    /// How much of it is used, from 0 to 100.
+    pub used_percent: f64,
+    /// When it starts over, in seconds since 1970, if known.
+    pub resets_at: Option<i64>,
+}
+
+/// `text` with links to the web pages cited for it that it does not link to
+/// itself. Only to show: the model is sent its own words again.
+fn with_sources(mut text: String, choice: &[AssistantContent]) -> String {
+    let mut links: Vec<String> = Vec::new();
+    let sources = choice
+        .iter()
+        .filter_map(|content| match content {
+            AssistantContent::Text(text) => Some(text.citations()),
+            _ => None,
+        })
+        .flatten()
+        .flat_map(|citation| &citation.sources);
+    for source in sources {
+        let SourceLocation::Url { url } = &source.location else {
+            continue;
+        };
+        let odd = |c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c);
+        if !is_web(url) || url.contains(odd) || text.contains(url.as_str()) {
+            continue;
+        }
+        // The page chose its title, so nothing in it may format the list, and
+        // where it really is stands beside it.
+        let title = source.title.as_deref().unwrap_or_default().chars();
+        let title: String = title
+            .map(|c| match c {
+                c if c.is_alphanumeric() || " .,:;-–—'/&()".contains(c) => c,
+                _ => ' ',
+            })
+            .take(100)
+            .collect();
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let site = url.split(['/', '?', '#']).nth(2).unwrap_or_default();
+        let site = site.rsplit('@').next().unwrap_or_default();
+        let title = match title.as_str() {
+            "" => site,
+            title => title,
+        };
+        let url = url.replace('(', "%28").replace(')', "%29");
+        let link = format!("\n- [{title}]({url}), {site}");
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    }
+    if !links.is_empty() {
+        text.push_str(&format!("\n\nSources:{}", links.concat()));
+    }
+    text
+}
+
+/// Whether `url` is of a web page, rather than something on this machine.
+pub fn is_web(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+/// A model the user can choose.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModelChoice {
+    /// What runs know it by, such as `gpt-6.2-sol`.
+    pub id: String,
+    /// What the user knows it by.
+    pub name: String,
+    /// What it is for, in a few words.
+    pub about: String,
+    /// Whether it can see images.
+    pub images: bool,
+    /// How hard it can think, least first.
+    pub levels: Vec<Level>,
+    /// The level it thinks at when none is chosen, if known.
+    pub default_level: Option<String>,
+}
+
+/// How hard a model thinks, as the provider lists it. The name is sent as it is,
+/// so a new level needs nothing new here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct Level {
+    /// Such as `high`.
+    pub effort: String,
+    /// What it is for, in a few words.
+    #[serde(default, rename = "description")]
+    pub about: String,
+}
+
+/// The level `model` is to think at when `wanted` was the last one chosen:
+/// that one if the model has it, else the model's own. One that is not
+/// listed, or a list that could not be read, keeps `wanted`. None sends no
+/// level, so the model thinks as it does by default.
+pub fn effort_for(models: &[ModelChoice], model: &str, wanted: Option<&str>) -> Option<String> {
+    let Some(choice) = models.iter().find(|choice| choice.id == model) else {
+        return wanted.map(Into::into);
+    };
+    let has = |effort: &str| choice.levels.iter().any(|level| level.effort == effort);
+    match wanted {
+        Some(wanted) if has(wanted) => Some(wanted.into()),
+        Some(_) => choice.default_level.clone().filter(|own| has(own)),
+        None => None,
+    }
+}
+
+/// The picker and the agent must agree on what each model can see.
+pub async fn models(
+    provider: Provider,
+    access: &AuthContext,
+    http: &DynHttpClient,
+) -> Result<Vec<ModelChoice>> {
+    match provider {
+        Provider::ChatGpt => chatgpt::models(access, http).await,
+        Provider::Claude => claude::list_models(access.api_key.expose(), http).await,
+    }
+}
+
+/// A model the agent can ask.
+pub struct RunModel<T> {
+    pub tokens: T,
+    pub http: DynHttpClient,
+    pub model: String,
+    pub run_id: String,
+    pub effort: Option<String>,
+}
+
+/// What came of asking the model.
+pub enum Reply {
+    /// The finished turn, with the ids of calls cut off partway.
+    Whole { turn: Event, cut_off: Vec<String> },
+    /// The user stopped it, having read this much.
+    Stopped(String),
+}
+
+pub(crate) type ModelStream = Result<Streamed<Completion>, Box<ProviderError>>;
+
+/// What there is to tell while the model writes its reply.
+pub enum Heard {
+    Live(Live),
+    /// It looked at the web. Unlike the text, that happened even if the
+    /// reply has to be asked for again.
+    Browsed(Browse),
+}
+
+impl<T> RunModel<T> {
+    pub fn provider(&self) -> Provider {
+        Provider::for_model(&self.model)
+    }
+
+    pub fn configure(&self, request: CompletionRequest) -> CompletionRequest {
+        let request = match self.provider() {
+            Provider::ChatGpt => request.provider_tool(chatgpt::web_search()),
+            Provider::Claude => claude::messages::configure(&self.model, request),
+        };
+        request.additional_params(self.thinking())
+    }
+
+    /// What the agent's requests say about thinking: the level chosen, and
+    /// that the model is to sum up its thinking, which is shown as it works.
+    pub fn thinking(&self) -> Value {
+        if self.provider() == Provider::Claude {
+            return claude::messages::thinking(&self.model, self.effort.as_deref());
+        }
+        let mut reasoning = json!({"summary": "auto"});
+        if let Some(effort) = &self.effort {
+            reasoning["effort"] = json!(effort);
+        }
+        json!({"reasoning": reasoning})
+    }
+}
+
+impl<T: Tokens> RunModel<T> {
+    /// Assume image support if discovery fails. A rejected image is
+    /// retried without the image by the agent.
+    pub async fn sees_images(&self) -> bool {
+        let Ok(access) = self.tokens.access_token(self.provider(), None).await else {
+            return true;
+        };
+        let models = models(self.provider(), &access, &self.http)
+            .await
+            .unwrap_or_default();
+        let own = models.into_iter().find(|model| model.id == self.model);
+        own.is_none_or(|model| model.images)
+    }
+
+    /// Ask for the next turn, passing on the text as it is written. A reply
+    /// is saved only once whole, so a failed attempt can simply start over.
+    pub async fn ask(
+        &self,
+        mut request: CompletionRequest,
+        cancel: &CancellationToken,
+        heard: impl Fn(Heard) + Send + Sync,
+    ) -> Result<Reply> {
+        let provider = Provider::for_model(&self.model);
+        if provider == Provider::ChatGpt && chatgpt::no_search().contains(&self.model) {
+            chatgpt::without_search(&mut request);
+        }
+        let mut searchless = false;
+        let mut retries = 0;
+        let mut rejected = None;
+        let mut refreshed = false;
+        loop {
+            let access = self
+                .tokens
+                .access_token(provider, rejected.take())
+                .await
+                .with_context(|| format!("could not get a {} access token", provider.name()))?;
+            let stream = match provider {
+                Provider::ChatGpt => {
+                    chatgpt::stream(&access, &self.model, self.http.clone(), request.clone())
+                }
+                Provider::Claude => claude::messages::stream(
+                    &access,
+                    &self.model,
+                    &self.run_id,
+                    self.http.clone(),
+                    request.clone(),
+                ),
+            };
+            let mut text = String::new();
+            let attempt = attempt(stream, &mut text, &heard);
+            let error = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(Reply::Stopped(text)),
+                reply = attempt => match reply {
+                    Ok(reply) => {
+                        if searchless {chatgpt::no_search().insert(self.model.clone());}
+                        return Ok(reply);
+                    },
+                    Err(error) => error,
+                },
+            };
+            if provider == Provider::Claude
+                && error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED)
+            {
+                anyhow::ensure!(
+                    !refreshed,
+                    "Claude rejected the refreshed sign-in. Sign in again."
+                );
+                rejected = Some(RejectedToken::of(access.api_key.expose()));
+                refreshed = true;
+                heard(Heard::Live(Live::Restart));
+                continue;
+            }
+            if provider == Provider::ChatGpt {
+                if !searchless
+                    && chatgpt::refuses_tools(&error)
+                    && chatgpt::without_search(&mut request)
+                {
+                    searchless = true;
+                    continue;
+                }
+                if let Some(reason) = chatgpt::limit_reached(&error) {
+                    anyhow::bail!(reason);
+                }
+            } else {
+                if claude::messages::without_unsupported(&error, &mut request) {
+                    continue;
+                }
+                if let Some(reason) = claude::messages::limit_reached(&error) {
+                    anyhow::bail!(reason);
+                }
+            }
+            let wait = match provider {
+                Provider::ChatGpt => chatgpt::retry_delay(&error, retries),
+                Provider::Claude => claude::messages::retry_delay(&error, retries),
+            };
+            let Some(wait) = wait else {
+                // The provider error can include the entire response. A run
+                // stores this message and shares it with other clients.
+                if provider == Provider::Claude {
+                    if error.provider_response_status() == Some(http::StatusCode::BAD_REQUEST)
+                        && error.to_string().to_ascii_lowercase().contains("image")
+                    {
+                        anyhow::bail!("Claude Code could not read an image.");
+                    }
+                    if error.report().is_context_overflow() {
+                        anyhow::bail!(
+                            "The conversation exceeds Claude's context window. Start a shorter run."
+                        );
+                    }
+                    if let Some(status) =
+                        error.provider_response_status().filter(|s| !s.is_success())
+                    {
+                        anyhow::bail!("Claude Code request failed ({status}).");
+                    }
+                    anyhow::bail!("Claude Code did not return a complete response.");
+                }
+                return Err(error).context("the model call failed");
+            };
+            retries += 1;
+            heard(Heard::Live(Live::Restart));
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(Reply::Stopped(String::new())),
+                () = tokio::time::sleep(wait) => {}
+            }
+        }
+    }
+}
+
+async fn attempt(
+    stream: ModelStream,
+    text: &mut String,
+    heard: &(impl Fn(Heard) + Sync),
+) -> Result<Reply, Box<ProviderError>> {
+    let mut stream = stream?;
+    while let Some(item) = stream.next().await {
+        match item.map_err(Box::new)? {
+            Item::Event(StreamEvent::Text { text: more, .. }) => {
+                text.push_str(&more);
+                heard(Heard::Live(Live::Text(more)));
+            }
+            Item::Event(StreamEvent::End {
+                content: AssistantContent::Opaque(item),
+                ..
+            }) => {
+                if let Some(step) =
+                    chatgpt::browsed(&item.item).or_else(|| claude::messages::browsed(&item.item))
+                {
+                    heard(Heard::Browsed(step));
+                    // So that it is saved before any text after it is shown.
+                    tokio::task::yield_now().await;
+                }
+            }
+            Item::Event(StreamEvent::Reasoning { text: more, .. }) => {
+                heard(Heard::Live(Live::Thinking(more)));
+            }
+            _ => {}
+        }
+    }
+    let response = stream.finish().await.map_err(Box::new)?;
+    Ok(Reply::Whole {
+        turn: Event::Assistant {
+            text: with_sources(response.text(), &response.choice),
+            calls: response
+                .tool_calls()
+                .map(|call| Call {
+                    id: call.id.to_string(),
+                    name: call.function.name.to_string(),
+                    arguments: call.function.arguments_value(),
+                })
+                .collect(),
+            usage: Usage {
+                input_tokens: response.usage.input_tokens.unwrap_or(0),
+                output_tokens: response.usage.output_tokens.unwrap_or(0),
+                cached_input_tokens: response.usage.cached_input_tokens.unwrap_or(0),
+                reasoning_tokens: response.usage.reasoning_tokens.unwrap_or(0),
+            },
+            compacted: response.choice.iter().any(|block| {
+                matches!(block, AssistantContent::Opaque(item) if item.kind() == Some("compaction"))
+            }),
+            native: response
+                .message()
+                .and_then(|message| serde_json::to_value(message).ok())
+                .unwrap_or_default(),
+        },
+        cut_off: response
+            .cut_off_calls()
+            .map(|call| call.id.to_string())
+            .collect(),
+    })
+}
+
+/// The HTTP client every request shares.
+pub fn http() -> Result<DynHttpClient> {
+    // A 307 or 308 can forward the entire POST body, including OAuth
+    // credentials, even if Authorization is stripped on a change of origin.
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    Ok(DynHttpClient::new(rig_reqwest::ReqwestClient::from(client)))
+}
+
+/// Read the allowance from the issuer of the selected subscription.
+pub async fn limits(
+    provider: Provider,
+    access: &str,
+    account: Option<&str>,
+    http: &DynHttpClient,
+) -> Result<Limits> {
+    match provider {
+        Provider::ChatGpt => chatgpt::limits(access, account, http).await,
+        Provider::Claude => claude::limits(access, http).await,
+    }
+}
