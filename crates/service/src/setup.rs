@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result};
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::setup::{self as agent, Change, Setup};
+use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
 
 use crate::{McpServer, Service, project_file};
@@ -25,6 +26,40 @@ impl Service {
     /// project's.
     pub fn instructions_file(&self) -> PathBuf {
         self.0.home.join("AGENTS.md")
+    }
+
+    /// Where the user's skills are, each in a folder of its own.
+    pub fn skills_dir(&self) -> PathBuf {
+        self.0.home.join("skills")
+    }
+
+    /// Save a skill, replacing any of the same name: its files are written in
+    /// a folder of their own first, which then takes the old one's place.
+    fn write_skill(
+        &self,
+        name: &str,
+        description: &str,
+        text: &str,
+        files: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        static WRITING: Mutex<()> = Mutex::new(());
+        let _writing = crate::lock(&WRITING);
+        let dir = self.skills_dir();
+        let new = dir.join(format!(".new-{name}"));
+        let _ = std::fs::remove_dir_all(&new);
+        mcp::write_private(
+            &new.join("SKILL.md"),
+            &skills::skill_md(name, description, text),
+        )?;
+        for (path, text) in files {
+            mcp::write_private(&new.join(path), text)?;
+        }
+        let folder = dir.join(name);
+        if folder.exists() {
+            std::fs::remove_dir_all(&folder)?;
+        }
+        std::fs::rename(&new, &folder)?;
+        Ok(())
     }
 
     pub fn instructions(&self) -> Result<Option<String>> {
@@ -106,6 +141,27 @@ impl Setup for RunSetup {
                 server.describe()
             ));
         }
+        let mut lines: Vec<String> = Vec::new();
+        for (skills, whose) in [
+            (self.skills().await?, "yours"),
+            (
+                skills::find(&skills::project_dir(&self.workspace)),
+                "this project's",
+            ),
+        ] {
+            for Skill { name, path, .. } in skills {
+                lines.push(format!("- {name} ({whose}): {}", path.display()));
+            }
+        }
+        text.push_str(&format!(
+            "\nSkills. The user's are in {}, this project's in {}.\n{}\n",
+            service.skills_dir().display(),
+            skills::project_dir(&self.workspace).display(),
+            match lines.is_empty() {
+                true => "- none".to_owned(),
+                false => lines.join("\n"),
+            }
+        ));
         let file = service.instructions_file();
         let standing = self.instructions().await?;
         text.push_str(&format!(
@@ -158,6 +214,17 @@ impl Setup for RunSetup {
             Change::Remember { text } => {
                 service.change_instructions(|now| Ok(agent::remembered(now, text)))
             }
+            Change::WriteSkill {
+                name,
+                description,
+                text,
+                files,
+            } => service.write_skill(name, description, text, files),
+            Change::RemoveSkill { name } => {
+                let folder = service.skills_dir().join(name);
+                std::fs::remove_dir_all(&folder)
+                    .with_context(|| format!("could not delete {}", folder.display()))
+            }
             Change::Forget { text } => service.change_instructions(|now| {
                 agent::forgotten(now, text)
                     .context("the standing instructions have no such paragraph")
@@ -167,6 +234,10 @@ impl Setup for RunSetup {
 
     async fn instructions(&self) -> Result<Option<String>> {
         self.service.instructions()
+    }
+
+    async fn skills(&self) -> Result<Vec<Skill>> {
+        Ok(skills::find(&self.service.skills_dir()))
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {

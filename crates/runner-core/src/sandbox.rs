@@ -26,6 +26,8 @@ pub struct Sandbox {
     workspace: PathBuf,
     private: PathBuf,
     outputs: PathBuf,
+    /// The user's skills, in our data, which may be read.
+    skills: PathBuf,
     cache: PathBuf,
     temp: [PathBuf; 2],
 }
@@ -42,9 +44,11 @@ impl Sandbox {
         for dir in [outputs, &cache] {
             std::fs::create_dir_all(dir)?;
         }
+        let private = real(private)?;
         Ok(Self {
             workspace: real(workspace)?,
-            private: real(private)?,
+            skills: private.join("skills"),
+            private,
             outputs: real(outputs)?,
             cache: real(&cache)?,
             temp: [real(&std::env::temp_dir())?, real(Path::new("/tmp"))?],
@@ -68,6 +72,7 @@ impl Sandbox {
             ("WORKSPACE", &self.workspace),
             ("PRIVATE", &self.private),
             ("OUTPUTS", &self.outputs),
+            ("SKILLS", &self.skills),
             ("CACHE", &self.cache),
             ("TEMP", &self.temp[0]),
         ] {
@@ -90,6 +95,7 @@ impl Sandbox {
             !path.starts_with(&self.private)
                 || path.starts_with(&self.outputs)
                 || path.starts_with(&self.cache)
+                || path.starts_with(&self.skills)
         })
     }
 

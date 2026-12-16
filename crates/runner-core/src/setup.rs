@@ -1,6 +1,6 @@
 //! Grateful's own setup, as the agent sees and changes it when the user asks:
-//! their MCP servers and their standing instructions, through the tools
-//! `setup` and `change_setup`.
+//! their MCP servers, their standing instructions and their skills, through
+//! the tools `setup` and `change_setup`.
 //!
 //! Every change is the user's to answer: the reviewer never answers one, and
 //! "always" never covers one. What
@@ -9,6 +9,7 @@
 //! as `${NAME}`, and the user types its value into the question, which keeps
 //! it apart from the run.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
+use crate::skills::{self, Skill};
 use crate::tools::{Question, visible};
 
 /// The tool that shows the setup and the guide, and changes nothing.
@@ -53,6 +55,8 @@ pub trait Setup: Send + Sync {
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>>;
     /// The user's standing instructions, for every run in every project.
     async fn instructions(&self) -> Result<Option<String>>;
+    /// The user's skills, for every project.
+    async fn skills(&self) -> Result<Vec<Skill>>;
 }
 
 /// One change, as the model asks for it.
@@ -82,6 +86,19 @@ pub enum Change {
     Forget {
         text: String,
     },
+    /// Save one of the user's skills, or replace the one of that name.
+    WriteSkill {
+        name: String,
+        description: String,
+        /// Its instructions, after the front matter of its SKILL.md.
+        text: String,
+        /// Its other files, by their paths in its folder.
+        #[serde(default)]
+        files: BTreeMap<String, String>,
+    },
+    RemoveSkill {
+        name: String,
+    },
 }
 
 pub fn definitions() -> Vec<ToolDefinition> {
@@ -109,10 +126,10 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": [
                             "add_server", "remove_server", "switch_server", "sign_in",
-                            "remember", "forget",
+                            "remember", "forget", "write_skill", "remove_skill",
                         ],
                     },
-                    "name": {"type": "string", "description": "The server."},
+                    "name": {"type": "string", "description": "The server or skill."},
                     "server": {
                         "type": "object",
                         "description": "add_server: a command, or a url. Write each secret as ${NAME}.",
@@ -125,7 +142,13 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         },
                     },
                     "on": {"type": "boolean", "description": "switch_server"},
-                    "text": {"type": "string", "description": "remember, forget: one instruction for every project."},
+                    "text": {"type": "string", "description": "remember, forget: one instruction for every project. write_skill: its instructions."},
+                    "description": {"type": "string", "description": "write_skill: what it does and when to use it."},
+                    "files": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "write_skill: other files, by path in its folder.",
+                    },
                 },
                 "required": ["change"],
             }),
@@ -220,6 +243,43 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             let reason = "Remove this from your standing instructions?".to_owned();
             (text.clone(), reason, Vec::new())
         }
+        Change::WriteSkill {
+            name,
+            description,
+            text,
+            files,
+        } => {
+            let old = setup
+                .skills()
+                .await?
+                .into_iter()
+                .find(|skill| skill.name == *name);
+            let what = match old {
+                Some(_) => format!("Replace your skill {name}, for every project?"),
+                None => format!("Save the skill {name}, for every project?"),
+            };
+            let reason = format!(
+                "{what} Every run is told its name and description, and reads it when a task \
+                 matches, so it steers what the agent does from now on. A skill is only text \
+                 and files: it allows nothing."
+            );
+            let mut scope = format!("SKILL.md\n{}", skills::skill_md(name, description, text));
+            for (path, text) in files {
+                scope.push_str(&format!("\n{path}\n{text}\n"));
+            }
+            (scope, reason, Vec::new())
+        }
+        Change::RemoveSkill { name } => {
+            let found = setup
+                .skills()
+                .await?
+                .into_iter()
+                .find(|skill| skill.name == *name);
+            let skill = found.with_context(|| format!("the user has no skill named {name}"))?;
+            let reason = format!("Delete your skill {name}, and every file in its folder?");
+            let scope = format!("{}\n{}", skill.path.display(), skill.description);
+            (scope, reason, Vec::new())
+        }
     };
     Ok(Question {
         scope,
@@ -287,6 +347,12 @@ async fn change(
     let (name, done) = match &change {
         Change::Remember { .. } => return Ok("Saved. Every run from now on reads it.".into()),
         Change::Forget { .. } => return Ok("Removed it from the standing instructions.".into()),
+        Change::WriteSkill { name, .. } => {
+            return Ok(format!(
+                "Saved the skill {name}. It is listed with the others from your next step."
+            ));
+        }
+        Change::RemoveSkill { name } => return Ok(format!("Deleted the skill {name}.")),
         Change::AddServer { name, .. } => (name, format!("Saved the MCP server {name}.")),
         Change::RemoveServer { name } => (name, format!("Removed the MCP server {name}.")),
         Change::SwitchServer { name, on: true } => (name, format!("Switched {name} on.")),
@@ -340,6 +406,26 @@ fn parse(call: &Call) -> Result<Change> {
             );
             ensure!(!looks_secret(text), "{SECRET_IN_TEXT}");
         }
+        Change::WriteSkill {
+            name,
+            description,
+            text,
+            files,
+        } => {
+            *description = visible(&description.split_whitespace().collect::<Vec<_>>().join(" "));
+            *text = visible(text.trim());
+            for text in files.values_mut() {
+                *text = visible(text);
+            }
+            skills::check(name, description, text, files)?;
+            let all = std::iter::once(&*description)
+                .chain([&*text])
+                .chain(files.values());
+            for text in all {
+                ensure!(!looks_secret(text), "{SECRET_IN_TEXT}");
+            }
+        }
+        Change::RemoveSkill { name } => skills::check_name(name)?,
         Change::AddServer { name, server } => {
             mcp::check_name(name)?;
             server.check()?;

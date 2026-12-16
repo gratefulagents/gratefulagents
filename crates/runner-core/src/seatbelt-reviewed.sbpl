@@ -7,4 +7,5 @@
 (deny file-read* file-write* file-link (subpath (param "PRIVATE")))
 (deny file-write-unlink (path-ancestors (param "PRIVATE")))
 (allow file-read* (subpath (param "OUTPUTS")))
+(allow file-read* (subpath (param "SKILLS")))
 (allow file-read* file-write* (subpath (param "CACHE")))

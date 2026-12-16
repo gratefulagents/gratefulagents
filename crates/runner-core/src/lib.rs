@@ -13,6 +13,7 @@ pub mod patch;
 pub mod review;
 pub mod sandbox;
 pub mod setup;
+pub mod skills;
 pub mod tools;
 
 use std::future::Future;

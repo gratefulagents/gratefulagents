@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus};
 use crate::tools::{Question, Reach, Tools};
-use crate::{Store, Tokens, review, sandbox};
+use crate::{Store, Tokens, review, sandbox, skills};
 
 /// Model calls one turn may make before it stops and asks the user.
 const MAX_CALLS: usize = 200;
@@ -333,6 +333,14 @@ impl<S: Store, T: Tokens> Agent<S, T> {
         }
         if let Some(servers) = self.tools.mcp.instructions() {
             text.push_str(&format!("\n\n{servers}"));
+        }
+        let user = match &self.tools.setup {
+            Some(setup) => setup.skills().await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let project = skills::find(&skills::project_dir(&self.tools.workspace));
+        if let Some(skills) = skills::listing(&user, &project) {
+            text.push_str(&format!("\n\n{skills}"));
         }
         if let Some(standing) = self.standing().await {
             text.push_str(&format!(

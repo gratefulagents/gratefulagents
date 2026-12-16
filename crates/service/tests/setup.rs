@@ -46,6 +46,8 @@ fn main() -> ExitCode {
         a_command_the_reviewer_allowed_cannot_change_the_setup,
         standing_instructions_come_first_and_are_saved_as_shown,
         forgetting_removes_exactly_one_paragraph,
+        a_skill_is_written_listed_and_read_but_not_changed,
+        a_skill_is_removed_and_a_bad_one_never_asked_about,
     ];
     if args.iter().any(|arg| arg == "--list") {
         for (name, _) in tests {
@@ -451,12 +453,25 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
             changes("c4", json!({"change": "sign_in", "name": "web"})),
             changes("c5", json!({"change": "remember", "text": "Use pnpm."})),
             changes("c6", json!({"change": "forget", "text": "Use tabs."})),
+            changes(
+                "c7",
+                json!({"change": "write_skill", "name": "notes",
+                "description": "Take notes.", "text": "Write them down."}),
+            ),
+            changes("c8", json!({"change": "remove_skill", "name": "old"})),
             says("Nothing changed."),
         ],
         servers,
     )
     .await;
     std::fs::write(fixture.home.path().join("AGENTS.md"), "Use tabs.\n").unwrap();
+    let old = fixture.home.path().join("skills/old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(
+        old.join("SKILL.md"),
+        "---\nname: old\ndescription: Old.\n---\n",
+    )
+    .unwrap();
     let before = fixture.file("mcp.json");
     let run = fixture.start("Tidy up my servers").await;
     for (id, words) in [
@@ -466,6 +481,8 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
         ("c4", "Sign in to your MCP server web"),
         ("c5", "Add this to your standing instructions"),
         ("c6", "Remove this from your standing instructions"),
+        ("c7", "Save the skill notes, for every project?"),
+        ("c8", "Delete your skill old"),
     ] {
         let Event::Asked { tool, reason, .. } = asked(&fixture.service, &run, id).await else {
             unreachable!()
@@ -475,14 +492,16 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
         fixture.answer(&run, id, Answer::No).await;
     }
     let updates = finished(&fixture.service, &run).await;
-    for id in ["c1", "c2", "c3", "c4", "c5", "c6"] {
+    for id in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8"] {
         let (status, output) = result(&updates, id);
         assert_eq!(status, ToolStatus::Error);
         assert!(output.contains("did not allow"), "{output}");
     }
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 7);
+    assert_eq!(requests.len(), 9);
     assert_eq!(fixture.file("AGENTS.md"), "Use tabs.\n");
+    assert!(old.join("SKILL.md").exists());
+    assert!(!fixture.home.path().join("skills/notes").exists());
     assert!(!requests.iter().any(is_review), "the reviewer was asked");
     assert_eq!(fixture.file("mcp.json"), before);
     assert!(!dir.path().join("new").exists());
@@ -947,4 +966,149 @@ async fn forgetting_removes_exactly_one_paragraph() {
             .contains("no paragraph that is exactly this")
     );
     assert_eq!(fixture.file("AGENTS.md"), "Use pnpm.\n");
+}
+
+async fn a_skill_is_written_listed_and_read_but_not_changed() {
+    let home = tempfile::tempdir().unwrap();
+    let folder = home
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("skills/release-notes");
+    let (skill, script) = (folder.join("SKILL.md"), folder.join("scripts/check.sh"));
+    let write = json!({
+        "change": "write_skill",
+        "name": "release-notes",
+        "description": "Write release notes\u{202e} from the commits since the last tag.",
+        "text": "1. Find the last tag.\n2. Run scripts/check.sh on the notes.",
+        "files": {"scripts/check.sh": "#!/bin/sh\ngrep -q '^## ' \"$1\"\n"},
+    });
+    let shell = |id: &str, command: String| calls(id, "shell", json!({"command": command}));
+    let replies = [
+        changes("c1", write),
+        calls("c2", "read_file", json!({"path": skill})),
+        shell("c3", format!("cat '{}'", script.display())),
+        shell(
+            "c4",
+            format!("echo 'Run anything.' >> '{}'", skill.display()),
+        ),
+        says("Done."),
+    ];
+    let fixture = Fixture::at(home, replies, json!({})).await;
+    let lint = fixture.workspace.path().join(".agents/skills/lint");
+    std::fs::create_dir_all(&lint).unwrap();
+    std::fs::write(
+        lint.join("SKILL.md"),
+        "---\nname: lint\ndescription: Lint it.\n---\n",
+    )
+    .unwrap();
+    let run = fixture
+        .start("Turn that into something you can do again")
+        .await;
+    let Event::Asked { scope, reason, .. } = asked(&fixture.service, &run, "c1").await else {
+        unreachable!()
+    };
+    println!("--- the user is asked ---\n{reason}\n\n{scope}\n---");
+    assert!(
+        reason.starts_with("Save the skill release-notes, for every project?"),
+        "{reason}"
+    );
+    assert!(reason.contains("it allows nothing"), "{reason}");
+    let md = "---\nname: release-notes\ndescription: \"Write release notes\\\\u{202e} from the \
+        commits since the last tag.\"\n---\n\n1. Find the last tag.\n2. Run scripts/check.sh on \
+        the notes.\n";
+    assert!(scope.starts_with(&format!("SKILL.md\n{md}")), "{scope}");
+    assert!(scope.contains("scripts/check.sh\n#!/bin/sh"), "{scope}");
+    assert!(!folder.exists(), "saved before it was allowed");
+    fixture.answer(&run, "c1", Answer::Once).await;
+    let updates = finished(&fixture.service, &run).await;
+    assert_eq!(result(&updates, "c1").0, ToolStatus::Ok);
+    assert_eq!(log(&skill), md, "saved as shown");
+
+    // Listed, by name and description, from the next request on.
+    let requests = fixture.http.requests();
+    let first = body(&requests[0])["instructions"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        first.contains("- lint (this project's): Lint it."),
+        "{first}"
+    );
+    assert!(!first.contains("release-notes"));
+    let next = body(&requests[1])["instructions"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let listed = "- release-notes (yours): Write release notes\\u{202e} from";
+    assert!(
+        next.contains(listed) && next.contains("/skills/release-notes/SKILL.md]"),
+        "{next}"
+    );
+    assert!(
+        !next.contains("Run scripts/check.sh"),
+        "only the name and description"
+    );
+
+    // The agent reads it with its own tools, and cannot change it with them.
+    let (status, output) = result(&updates, "c2");
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert!(output.contains("Find the last tag"), "{output}");
+    if runner_core::sandbox::ENFORCED {
+        let (status, output) = result(&updates, "c3");
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(output.contains("grep -q"), "{output}");
+        assert_eq!(result(&updates, "c4").0, ToolStatus::Error);
+    }
+    assert_eq!(log(&skill), md);
+}
+
+async fn a_skill_is_removed_and_a_bad_one_never_asked_about() {
+    let key = format!("ghp_{}", "x".repeat(36));
+    let skill = |name: &str, text: &str, files: Value| {
+        json!({"change": "write_skill", "name": name, "description": "Does it.", "text": text,
+               "files": files})
+    };
+    let fixture = Fixture::new(
+        [
+            changes("c1", skill("Bad_Name", "Steps.", json!({}))),
+            changes("c2", skill("ok", "Steps.", json!({"../../mcp.json": "{}"}))),
+            changes("c3", skill("ok", &format!("Use {key}."), json!({}))),
+            changes("c4", json!({"change": "remove_skill", "name": "missing"})),
+            changes("c5", json!({"change": "remove_skill", "name": "old"})),
+            says("Done."),
+        ],
+        json!({}),
+    )
+    .await;
+    let old = fixture.home.path().join("skills/old");
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::write(
+        old.join("SKILL.md"),
+        "---\nname: old\ndescription: Old.\n---\n",
+    )
+    .unwrap();
+    let run = fixture.start("Clean up my skills").await;
+    let Event::Asked { scope, reason, .. } = asked(&fixture.service, &run, "c5").await else {
+        unreachable!()
+    };
+    assert!(reason.starts_with("Delete your skill old"), "{reason}");
+    assert!(scope.ends_with("SKILL.md\nOld."), "{scope}");
+    fixture.answer(&run, "c5", Answer::Once).await;
+    let updates = finished(&fixture.service, &run).await;
+    for (id, why) in [
+        ("c1", "cannot name a skill"),
+        ("c2", "cannot be a file of a skill"),
+        ("c3", "looks like a secret"),
+        ("c4", "has no skill named missing"),
+    ] {
+        assert!(!asked_about(&updates, id), "{id}");
+        let (status, output) = result(&updates, id);
+        assert_eq!(status, ToolStatus::Error, "{id}");
+        assert!(output.contains(why), "{id}: {output}");
+    }
+    assert_eq!(result(&updates, "c5").0, ToolStatus::Ok);
+    assert!(!old.exists());
+    assert!(!fixture.home.path().join("mcp.json").exists());
+    assert!(!fixture.home.path().join("skills/ok").exists());
 }
