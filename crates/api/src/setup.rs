@@ -326,8 +326,11 @@ pub fn cloud_refuses() -> &'static str {
 }
 
 /// The calls in `events` that asked for exactly `change` and that the user
-/// allowed, latest first: only their own answer to that very call counts.
+/// allowed, latest first: only their own answer to that very call counts,
+/// and none in what they undid.
 pub fn allowed(events: &[Event], change: &Change) -> Vec<String> {
+    // What the user undid counts for nothing.
+    let events = &runner_core::event::kept(events)[..];
     let mut found = Vec::new();
     for (at, event) in events.iter().enumerate().rev() {
         let Event::Assistant { calls, .. } = event else {
@@ -488,6 +491,51 @@ fn cause(error: &reqwest::Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_change_the_user_undid_is_not_allowed() {
+        use runner_core::event::Call;
+        let call = Call {
+            id: "c1".into(),
+            name: setup::CHANGE.into(),
+            arguments: serde_json::json!({"change": "remember", "text": "Indent with tabs."}),
+        };
+        let change = Change::Remember {
+            text: "Indent with tabs.".into(),
+        };
+        let mut events = vec![
+            Event::user("Remember that I use tabs"),
+            Event::Assistant {
+                text: String::new(),
+                calls: vec![call],
+                usage: Default::default(),
+                compacted: false,
+                native: Default::default(),
+            },
+            Event::Asked {
+                call_id: "c1".into(),
+                tool: setup::CHANGE.into(),
+                scope: "Indent with tabs.".into(),
+                reason: "Add this?".into(),
+                secrets: Vec::new(),
+            },
+            Event::Answered {
+                call_id: "c1".into(),
+                answer: Answer::Once,
+                by: Answerer::User,
+                reason: None,
+            },
+        ];
+        assert_eq!(allowed(&events, &change), ["c1"]);
+        events.push(Event::Undone {
+            from: 1,
+            files: Vec::new(),
+            tree: None,
+        });
+        assert!(allowed(&events, &change).is_empty());
+        events.push(Event::Redone);
+        assert_eq!(allowed(&events, &change), ["c1"]);
+    }
 
     #[tokio::test]
     async fn only_the_public_internet_is_reached() {

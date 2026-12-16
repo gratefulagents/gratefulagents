@@ -430,7 +430,8 @@ impl Shared {
     /// Whether the reviewer lets `action` go: Ok with its reason, if it gave
     /// one now, or Err with why not, for the agent.
     async fn judge(&self, turn: &Turn, action: Action) -> Result<Option<String>, String> {
-        let said = lock(&turn.said).clone();
+        // What the user undid is not their word any more.
+        let said = runner_core::event::kept(&lock(&turn.said));
         let messages = said
             .iter()
             .filter(|event| matches!(event, Event::User { .. }))
