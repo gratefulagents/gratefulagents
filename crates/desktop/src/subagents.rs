@@ -8,7 +8,7 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
-use runner_core::event::{Call, Event, Outcome, ToolStatus};
+use runner_core::event::{Call, Event, Outcome, Sender, ToolStatus};
 use runner_core::subagents::{self as engine, TOOL};
 use runner_core::tools::visible;
 
@@ -45,8 +45,8 @@ pub struct Subagent {
     described: SharedString,
     /// The turn of the run it was asked for in.
     turn: usize,
-    /// Whether it saved anything of its own yet, other than what the user
-    /// wrote to it.
+    /// Whether it saved anything of its own yet, other than what was written
+    /// to it.
     began: bool,
     /// How its latest work ended, if what it saved last says.
     finished: Option<Outcome>,
@@ -156,7 +156,7 @@ impl Subagents {
                 from,
             } => {
                 if let Some(one) = self.get_mut(call_id) {
-                    one.saved(event, at, *from == runner_core::event::Sender::User);
+                    one.saved(event, at, *from);
                 }
             }
             _ => {}
@@ -229,9 +229,8 @@ impl Subagent {
         };
     }
 
-    /// Take in what it saved, at `at`, which the user wrote to it if
-    /// `from_user`.
-    fn saved(&mut self, event: &Event, at: Option<i64>, from_user: bool) {
+    /// Take in what was saved in its conversation, at `at`, by `from`.
+    fn saved(&mut self, event: &Event, at: Option<i64>, from: Sender) {
         // What the user wrote to the run meanwhile is no work of its own.
         if let Event::User { text, .. } = event
             && engine::wrote(text).is_some()
@@ -244,7 +243,7 @@ impl Subagent {
             self.started = at;
             self.ended = None;
         }
-        self.began |= !from_user;
+        self.began |= from == Sender::Itself;
         self.finished = None;
         self.result_last = false;
         match event {
@@ -304,7 +303,10 @@ impl Subagent {
             (None, Some((ToolStatus::Interrupted, _))) if !self.began => {
                 State::Ended("Stopped before it started".into())
             }
-            (None, Some((ToolStatus::Error, why))) if !self.began => State::Failed(why.clone()),
+            // Refused, as when it named what it is not given.
+            (None, Some((ToolStatus::Error, why))) if !self.began => {
+                State::Ended(format!("Did not start: {why}").into())
+            }
             (None, _) if !self.began && at_work => State::Waiting,
             (None, _) if !self.began => State::Ended("Stopped before it started".into()),
             // Over without saying so: its runner stopped, or it could not go on.
@@ -801,6 +803,31 @@ mod tests {
                     with your part:\n\nAlso the tests";
         assert_eq!(runner_core::subagents::wrote(note), Some("Also the tests"));
         assert_eq!(runner_core::subagents::wrote("Do it."), None);
+    }
+
+    #[test]
+    fn its_calls_result_says_nothing_of_how_it_stands() {
+        let mut subagents = fed(&[
+            (Event::user("Look"), None),
+            (asked(&["a", "b", "c"]), None),
+            // It comes at once now, as the agent goes on.
+            (result("a", ToolStatus::Running, "Started."), None),
+            (
+                result("b", ToolStatus::Error, "Give the subagent a task."),
+                None,
+            ),
+        ]);
+        assert_eq!(state(&subagents, "a", true), State::Waiting);
+        let refused = State::Ended("Did not start: Give the subagent a task.".into());
+        assert_eq!(state(&subagents, "b", true), refused);
+        subagents.saved(&theirs("a", Event::user("Do it.")), None);
+        assert_eq!(state(&subagents, "a", true), State::Working);
+        // Stopped while it waited for a place.
+        subagents.saved(&theirs("c", finished(Outcome::Stopped)), None);
+        assert_eq!(
+            state(&subagents, "c", true),
+            State::Ended("You stopped it".into())
+        );
     }
 
     #[test]

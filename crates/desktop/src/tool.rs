@@ -21,7 +21,7 @@ use runner_core::tools::visible;
 use crate::patch::{self, FilePatch, What};
 use crate::question::Question;
 use crate::theme;
-use crate::transcript::Transcript;
+use crate::transcript::{Open, Transcript};
 
 /// How much of a long output is shown at first.
 const LINES: usize = 12;
@@ -73,6 +73,12 @@ pub enum Kind {
     Use,
     /// Hand work to a subagent.
     Hand,
+    /// Write to one.
+    Tell,
+    /// Wait for them.
+    Wait,
+    /// Stop one.
+    Halt,
     /// Keep the plan.
     Plan,
 }
@@ -89,7 +95,7 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 16] = [
         Self::Run,
         Self::Return,
         Self::Read,
@@ -102,6 +108,9 @@ impl Kind {
         Self::Set,
         Self::Use,
         Self::Hand,
+        Self::Tell,
+        Self::Wait,
+        Self::Halt,
         Self::Plan,
     ];
 
@@ -116,6 +125,9 @@ impl Kind {
             Self::Look | Self::Set => Icon::new(IconName::Settings2),
             Self::Use => Icon::new(Extra::Plug),
             Self::Hand => Icon::new(Extra::Bot),
+            Self::Tell => Icon::new(Extra::MessageSquareText),
+            Self::Wait => Icon::new(Extra::Clock),
+            Self::Halt => Icon::new(Extra::CircleStop),
             Self::Plan => Icon::new(Extra::ListTodo),
         }
     }
@@ -150,6 +162,9 @@ impl Kind {
                 "Asked a subagent to",
                 "ask a subagent to",
             ),
+            Self::Tell => ("Writing to", "Wrote to", "write to"),
+            Self::Wait => ("Waiting for", "Waited for", "wait for"),
+            Self::Halt => ("Stopping", "Stopped", "stop"),
             Self::Plan => ("Updating the plan:", "Updated the plan:", "update the plan"),
         }
     }
@@ -175,6 +190,11 @@ impl Kind {
             Self::Use => some("made", "tool call"),
             Self::Hand if count == 1 => "asked a subagent".into(),
             Self::Hand => format!("asked {count} subagents"),
+            Self::Tell if count == 1 => "wrote to a subagent".into(),
+            Self::Tell => format!("wrote to subagents {count} times"),
+            Self::Wait => "waited for subagents".into(),
+            Self::Halt if count == 1 => "stopped a subagent".into(),
+            Self::Halt => format!("stopped {count} subagents"),
             Self::Plan => "updated the plan".into(),
         }
     }
@@ -286,6 +306,28 @@ impl Tool {
         left.then(|| self.line.subject.clone())
     }
 
+    /// The subagent it is about, if one: the one it writes to or stops, or
+    /// waits for alone.
+    pub fn subagent(&self) -> Option<&str> {
+        let arguments = &self.call.arguments;
+        let id = match self.line.kind {
+            Kind::Tell | Kind::Halt => arguments["id"].as_str(),
+            Kind::Wait => match arguments["ids"].as_array().map(Vec::as_slice) {
+                Some([one]) => one.as_str(),
+                _ => None,
+            },
+            _ => None,
+        };
+        id.filter(|id| !id.trim().is_empty())
+    }
+
+    /// Say which subagent it is about, by its name.
+    pub fn name_subagent(&mut self, name: SharedString) {
+        if self.line.kind != Kind::Wait || self.subagent().is_some() {
+            self.line.subject = name;
+        }
+    }
+
     /// Whether it is over and needs nobody to look at it.
     pub fn is_quiet(&self) -> bool {
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
@@ -314,7 +356,10 @@ impl Tool {
             }
             _ => subject.clone(),
         };
-        let code = !matches!(kind, Kind::Hand | Kind::Plan);
+        let code = !matches!(
+            kind,
+            Kind::Hand | Kind::Tell | Kind::Wait | Kind::Halt | Kind::Plan
+        );
         (verbs.0.into(), subject, code)
     }
 
@@ -379,6 +424,7 @@ impl Tool {
         };
         let label = [&verb, " ", subject, " ", note.unwrap_or_default()].concat();
         let id = self.call.id.clone();
+        let subagent = self.subagent().map(str::to_owned);
         let row = h_flex()
             .id(SharedString::from(format!("tool-{id}")))
             .group("tool")
@@ -398,7 +444,11 @@ impl Tool {
             .cursor_pointer()
             .hover(|row| row.bg(theme.list_hover))
             .focus_visible(|row| row.border_color(theme.ring))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| match &subagent {
+                // What it was about is that subagent's to show.
+                Some(call) => cx.emit(Open(call.clone())),
+                None => this.toggle(&id, cx),
+            }))
             .child(
                 div()
                     .flex()
@@ -412,7 +462,7 @@ impl Tool {
                 // What a subagent is to do and the plan are in words, the
                 // rest is code.
                 match kind {
-                    Kind::Hand | Kind::Plan => div(),
+                    Kind::Hand | Kind::Tell | Kind::Wait | Kind::Halt | Kind::Plan => div(),
                     _ => theme::mono(cx),
                 }
                 .min_w_0()
@@ -823,6 +873,21 @@ fn describe(call: &Call) -> Line {
             let task = argument(call, "task");
             line(Kind::Hand, argument(call, "description"), Some(task))
         }
+        // Named once the transcript knows the subagent.
+        runner_core::subagents::MESSAGE => {
+            let message = argument(call, "message");
+            line(Kind::Tell, "a subagent".into(), Some(message))
+        }
+        runner_core::subagents::STOP => line(Kind::Halt, "a subagent".into(), None),
+        runner_core::subagents::WAIT => {
+            let ids = call.arguments["ids"].as_array().map_or(0, Vec::len);
+            let subject = match ids {
+                0 => "subagents".to_owned(),
+                1 => "a subagent".to_owned(),
+                ids => format!("{ids} subagents"),
+            };
+            line(Kind::Wait, subject, None)
+        }
         "setup" => line(Kind::Look, String::new(), None),
         "change_setup" => {
             let (name, text) = (argument(call, "name"), argument(call, "text"));
@@ -948,6 +1013,30 @@ mod tests {
         assert!(tools.iter().all(Tool::is_quiet));
         let (text, _) = summary(tools.iter());
         assert_eq!(text, "Searched the web, opened 2 web pages");
+    }
+
+    #[test]
+    fn what_the_agent_does_to_its_subagents_names_them() {
+        let mut wrote = Tool::new(call(
+            "message_subagent",
+            json!({"id": "a", "message": "Hurry"}),
+        ));
+        assert_eq!(wrote.subagent(), Some("a"));
+        wrote.name_subagent("Find the tokens".into());
+        assert_eq!(wrote.doing(), "Writing to Find the tokens");
+        let mut stopped = Tool::new(call("stop_subagent", json!({"id": "b"})));
+        stopped.name_subagent("Check links".into());
+        assert_eq!(stopped.doing(), "Stopping Check links");
+        let all = Tool::new(call("wait_for_subagents", json!({})));
+        assert_eq!(
+            (all.doing(), all.subagent()),
+            ("Waiting for subagents".into(), None)
+        );
+        let two = Tool::new(call("wait_for_subagents", json!({"ids": ["a", "b"]})));
+        assert_eq!(two.doing(), "Waiting for 2 subagents");
+        let mut one = Tool::new(call("wait_for_subagents", json!({"ids": ["a"]})));
+        one.name_subagent("Find the tokens".into());
+        assert_eq!(one.doing(), "Waiting for Find the tokens");
     }
 
     #[test]

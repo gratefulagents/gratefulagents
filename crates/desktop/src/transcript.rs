@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Usage};
+use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Sender, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
 use runner_core::plan;
@@ -93,9 +93,9 @@ pub struct Of {
 }
 
 impl Of {
-    /// What of `event`, saved in the run, is the subagent's own, and whether
-    /// the user wrote it.
-    fn theirs(&mut self, event: Event) -> Option<(Event, bool)> {
+    /// What of `event`, saved in the run, is the subagent's own, and who put
+    /// it there.
+    fn theirs(&mut self, event: Event) -> Option<(Event, Sender)> {
         match event {
             Event::Subagent {
                 call_id,
@@ -103,7 +103,7 @@ impl Of {
                 from,
             } if call_id == self.call => {
                 self.over = matches!(*event, Event::Finished { .. });
-                Some((*event, from == runner_core::event::Sender::User))
+                Some((*event, from))
             }
             _ => None,
         }
@@ -251,13 +251,14 @@ impl Transcript {
             Update::Saved { seq, event, .. } if self.of.is_some() => {
                 self.after = seq;
                 match self.of.as_mut().and_then(|of| of.theirs(event)) {
-                    Some((Event::User { text, .. }, false))
+                    // Its task, and what its agent wrote to it later.
+                    Some((Event::User { text, .. }, Sender::Itself | Sender::Agent))
                         if runner_core::subagents::wrote(&text).is_none() =>
                     {
                         self.push(Row::Task(text.into()), cx);
                     }
-                    Some((event, from_user)) => {
-                        if let (Event::User { text, .. }, true) = (&event, from_user) {
+                    Some((event, from)) => {
+                        if let (Event::User { text, .. }, Sender::User) = (&event, from) {
                             self.waiting.retain(|waiting| waiting != text);
                         }
                         self.saved(seq, event, cx);
@@ -822,6 +823,11 @@ impl Transcript {
             };
         }
         if let Row::Tool(tool) = &mut self.rows[at] {
+            // Called by its name as it is now.
+            let named = tool.subagent().and_then(|call| self.subagents.get(call));
+            if let Some(name) = named.map(|one| one.name.clone()) {
+                tool.name_subagent(name);
+            }
             if self.open.contains(&tool.call.id) || tool.question.is_some() {
                 tool.prepare(cx);
             }
@@ -1649,7 +1655,7 @@ impl Render for Transcript {
 
 #[cfg(test)]
 mod tests {
-    use runner_core::event::{Call, Event, Outcome};
+    use runner_core::event::{Call, Event, Outcome, Sender};
     use runner_core::plan;
     use serde_json::json;
 
@@ -1661,8 +1667,8 @@ mod tests {
             call_id: id.into(),
             event: Box::new(event),
             from: match mine {
-                true => runner_core::event::Sender::User,
-                false => runner_core::event::Sender::Itself,
+                true => Sender::User,
+                false => Sender::Itself,
             },
         };
         let mut of = Of {
@@ -1672,7 +1678,7 @@ mod tests {
         let task = Event::user("Do it.");
         assert_eq!(
             of.theirs(theirs("a", task.clone(), false)),
-            Some((task, false))
+            Some((task, Sender::Itself))
         );
         assert_eq!(of.theirs(theirs("b", Event::user("Not its."), false)), None);
         assert_eq!(of.theirs(Event::user("The run's.")), None);
@@ -1684,7 +1690,7 @@ mod tests {
         let mine = Event::user("Look again.");
         assert_eq!(
             of.theirs(theirs("a", mine.clone(), true)),
-            Some((mine, true))
+            Some((mine, Sender::User))
         );
         assert!(!of.over, "woken");
     }
