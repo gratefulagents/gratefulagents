@@ -372,7 +372,7 @@ impl Host {
                     service.launch(&run, cancel);
                 }
             }
-            Request::Changed { run } => service.0.changed(&run),
+            Request::Changed { run } => service.0.wrote(&run),
             Request::Cancel { run } => service.cancel_run(&run).await?,
             Request::Stopped {
                 run,

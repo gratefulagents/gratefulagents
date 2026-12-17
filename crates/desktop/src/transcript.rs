@@ -362,6 +362,8 @@ impl Transcript {
                 }
             }
             Event::Subagent { call_id, event, .. } => self.subagent(&call_id, *event, cx),
+            // The user saw that end in the subagent's own work.
+            Event::Reported { .. } => {}
         }
     }
 
@@ -411,6 +413,7 @@ impl Transcript {
             | Event::Asked { .. }
             | Event::Finished { .. }
             | Event::Subagent { .. }
+            | Event::Reported { .. }
             | Event::Undone { .. }
             | Event::Redone
             | Event::Moved { .. } => {}

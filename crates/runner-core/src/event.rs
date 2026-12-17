@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::picture::Pictures;
-use crate::subagents;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -74,16 +73,17 @@ pub enum Event {
     },
     /// A turn ended. The next user message starts another.
     Finished { outcome: Outcome },
-    /// What a subagent that the call `call_id` started saved of its own
-    /// conversation ([`crate::subagents`]), which is no part of this one.
+    /// What was saved of the conversation of the subagent that the call
+    /// `call_id` started ([`crate::subagents`]), which is no part of this one.
     Subagent {
         call_id: String,
         event: Box<Event>,
-        /// The user wrote it to the subagent themselves, rather than the
-        /// agent that started it. Only what takes the user's words sets this.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        from_user: bool,
+        #[serde(default, skip_serializing_if = "Sender::is_itself")]
+        from: Sender,
     },
+    /// The agent was told, in `text`, how the work of the subagent that the
+    /// call `call_id` started ended.
+    Reported { call_id: String, text: String },
     /// The user undid the conversation from their message numbered `from` to
     /// here, and put back as they were before it the `files` the run had
     /// changed since, which were as `tree` has them. Until they say
@@ -258,6 +258,27 @@ pub enum Answer {
     No,
 }
 
+/// Who put an event in a subagent's conversation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Sender {
+    /// The subagent: what it did, and what it was told as it did it, its task
+    /// first.
+    #[default]
+    Itself,
+    /// The agent it works for, which wrote to it.
+    Agent,
+    /// The user, who wrote to it themselves. Only what takes the user's words
+    /// says so.
+    User,
+}
+
+impl Sender {
+    fn is_itself(&self) -> bool {
+        *self == Self::Itself
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answerer {
@@ -306,6 +327,25 @@ pub fn thinking(native: &Value) -> String {
     parts.collect::<Vec<_>>().join("\n\n")
 }
 
+/// The number of the last of `events` that is the agent's own, and not one
+/// of a subagent's, if the last of them all is number `last`.
+pub fn last_own(events: &[Event], last: i64) -> Option<i64> {
+    let after = events
+        .iter()
+        .rev()
+        .position(|event| !matches!(event, Event::Subagent { .. }))?;
+    Some(last - after as i64)
+}
+
+/// Whether `event` is for a subagent to read: what its agent or the user
+/// wrote to it.
+pub fn to_subagent(event: &Event) -> Option<&str> {
+    match event {
+        Event::Subagent { call_id, from, .. } if *from != Sender::Itself => Some(call_id),
+        _ => None,
+    }
+}
+
 /// The tool calls in `events` that have no result yet, in order.
 pub fn unanswered(events: &[Event]) -> Vec<Call> {
     let mut open: Vec<Call> = Vec::new();
@@ -319,6 +359,7 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             | Event::Answered { .. }
             | Event::Finished { .. }
             | Event::Subagent { .. }
+            | Event::Reported { .. }
             | Event::Undone { .. }
             | Event::Redone
             | Event::Moved { .. } => {}
@@ -374,7 +415,7 @@ fn undoing(events: &[Event]) -> (Vec<bool>, Option<usize>) {
             Event::User { .. }
             | Event::Moved { .. }
             | Event::Subagent {
-                from_user: true, ..
+                from: Sender::User, ..
             } => undone.clear(),
             _ => {}
         }
@@ -527,19 +568,17 @@ const RESULT_IMAGE: &str = "[An image was here, which you cannot see now.]";
 /// The conversation `events` tell, as the model is sent it, with those of
 /// its images that are in `pictures`.
 pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
-    let all = events;
-    let events = current(all);
-    let skipped = all.len() - events.len();
+    let events = current(events);
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
     // Messages written while calls were open, which go after their results.
     let mut held = Vec::new();
-    for (at, event) in events.iter().enumerate() {
+    for event in events {
         let open = results.len() < calls.len();
         let note = match event {
             Event::Moved { to, left } => Some(Event::moved_note(*to, left)),
-            Event::Subagent { .. } => subagents::note(&all[..=skipped + at]),
+            Event::Reported { text, .. } => Some(text.clone()),
             _ => None,
         };
         let said = matches!(event, Event::Assistant { .. } | Event::User { .. }) || note.is_some();
@@ -586,8 +625,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                 images,
             } => {
                 if let Some(call) = calls.iter().find(|call| call.id.to_string() == *call_id) {
-                    let footer = subagents::footer(&all[..skipped + at], call_id);
-                    let mut content = vec![ToolResultContent::text(output.clone() + &footer)];
+                    let mut content = vec![ToolResultContent::text(output)];
                     content.extend(images.iter().map(|image| match pictures.get(&image.id) {
                         Some(picture) => ToolResultContent::image_base64(
                             picture.base64(),
@@ -606,6 +644,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
             | Event::Answered { .. }
             | Event::Finished { .. }
             | Event::Subagent { .. }
+            | Event::Reported { .. }
             | Event::Undone { .. }
             | Event::Redone
             | Event::Moved { .. } => {}
@@ -949,7 +988,7 @@ mod tests {
         let theirs = || Event::Subagent {
             call_id: "s1".into(),
             event: Box::new(user("look into it")),
-            from_user: false,
+            from: Sender::Itself,
         };
         let mut events = vec![
             user("one"),

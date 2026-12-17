@@ -31,13 +31,15 @@ use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt, Limits, Login, ModelChoice};
 use runner_core::commands::Commands;
-use runner_core::event::{Answer, Event, Image, Live, Outcome, said};
+use runner_core::event::{
+    Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
+};
 use runner_core::mcp::Servers;
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
 use runner_core::subagents::{self, Stops};
 use runner_core::tools::Tools;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
@@ -63,7 +65,8 @@ const STOP_TIME: Duration = Duration::from_secs(10);
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Update {
     /// An event was saved, at `at` in milliseconds since 1970 if that is
-    /// known. Any live text before it is now part of it.
+    /// known. Any live text before it is now part of it, unless it is of a
+    /// subagent, which works beside the agent.
     Saved {
         seq: i64,
         event: Event,
@@ -123,14 +126,17 @@ struct Running {
     asking: AtomicBool,
     /// The subagents the user stopped alone.
     stops: Stops,
+    /// The user wrote to the run or to one of its subagents.
+    wrote: Notify,
     /// Cancelled once the agent is done and nothing of it is left.
     over: CancellationToken,
 }
 
 #[derive(Clone, Default)]
 struct Reply {
-    /// The number of the last event saved before this reply. Text that comes
-    /// after a later event is part of something already saved.
+    /// The number of the last event saved before this reply, not counting
+    /// those of subagents. Text that comes after a later event is part of
+    /// something already saved.
     after: i64,
     text: String,
     /// The model's summary of its thinking, which comes before the text.
@@ -265,7 +271,7 @@ impl Service {
         let (event, images) = (message.event(), &message.images);
         match self.0.db.add_input(run, &event, images).await? {
             Some(run) => self.launch(&run, CancellationToken::new()),
-            None => self.0.changed(run),
+            None => self.0.wrote(run),
         }
         Ok(())
     }
@@ -277,13 +283,11 @@ impl Service {
         let events = self.0.db.events(run, 0).await?;
         let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
         stays(events.last())?;
-        let message = subagents::message(&events, call_id, text)?;
-        if let Event::Subagent { call_id, .. } = &message {
-            self.stopped(run, call_id, false).await?;
-        }
+        let message = subagents::message(&kept(&events), call_id, text, Sender::User)?;
+        self.stopped(run, call_id, false).await?;
         match self.0.db.add_input(run, &message, &[]).await? {
             Some(run) => self.launch(&run, CancellationToken::new()),
-            None => self.0.changed(run),
+            None => self.0.wrote(run),
         }
         Ok(())
     }
@@ -335,9 +339,9 @@ impl Service {
         Ok(())
     }
 
-    /// Stop the subagent at work on the call `call_id` of the run, the last
-    /// one that had it go on, with any commands it left running, and let the
-    /// rest go on. Does nothing if it is over.
+    /// Stop the subagent that the call `call_id` of the run started, with any
+    /// commands it left running, and let the rest go on. Does nothing if it
+    /// is not at work.
     pub async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
         self.stopped(run, call_id, true).await
     }
@@ -618,6 +622,7 @@ impl Service {
             reply: Mutex::default(),
             asking: AtomicBool::new(false),
             stops: Stops::default(),
+            wrote: Notify::new(),
             over: CancellationToken::new(),
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
@@ -716,6 +721,14 @@ impl Service {
 }
 
 impl Inner {
+    /// The user wrote to `run`, or to one of its subagents, as it works.
+    fn wrote(&self, run: &str) {
+        if let Some(running) = lock(&self.running).get(run) {
+            running.wrote.notify_one();
+        }
+        self.changed(run);
+    }
+
     /// Tell watchers the database has something new for `run`.
     fn changed(&self, run: &str) {
         if let Some(background) = &self.background {
@@ -735,11 +748,16 @@ impl Inner {
         sender: mpsc::Sender<Update>,
     ) -> Result<()> {
         let mut waiting = Vec::new();
+        let mut own = match after {
+            0 => 0,
+            after => self.db.last_own(run, after).await?,
+        };
         let mut reply =
             Some(reply).filter(|reply| !reply.text.is_empty() || !reply.thinking.is_empty());
         loop {
             for (seq, event, at) in self.db.timed_events(run, after).await? {
                 after = seq;
+                own = last_own(std::slice::from_ref(&event), seq).unwrap_or(own);
                 sender.send(Update::Saved { seq, event, at }).await?;
             }
             let now: Vec<String> = self
@@ -756,7 +774,7 @@ impl Inner {
                 waiting = now.clone();
                 sender.send(Update::Waiting(now)).await?;
             }
-            if let Some(reply) = reply.take().filter(|reply| reply.after == after) {
+            if let Some(reply) = reply.take().filter(|reply| reply.after == own) {
                 if !reply.thinking.is_empty() {
                     sender
                         .send(Update::Live(Live::Thinking(reply.thinking)))
@@ -772,7 +790,7 @@ impl Inner {
                     signal = signals.recv() => match signal {
                         Ok(signal) if signal.run != run => {}
                         Ok(Signal { live: Some((follows, live)), .. }) => {
-                            if follows == after {
+                            if follows == own {
                                 sender.send(Update::Live(live)).await?;
                             }
                         }
@@ -866,12 +884,15 @@ impl RunStore {
         self.note(tree, before, false).await;
     }
 
-    /// Events up to number `last` are saved, so a new reply begins.
-    fn saved(&self, last: i64) {
-        *lock(&self.running.reply) = Reply {
-            after: last,
-            ..Reply::default()
-        };
+    /// `new` is saved, up to number `last`, so a new reply begins unless all
+    /// of it is of subagents.
+    fn saved(&self, new: &[Event], last: i64) {
+        if let Some(after) = last_own(new, last) {
+            *lock(&self.running.reply) = Reply {
+                after,
+                ..Reply::default()
+            };
+        }
         self.inner.changed(&self.run);
     }
 }
@@ -890,21 +911,39 @@ impl runner_core::Store for RunStore {
         let last = events.last().map_or(0, |(seq, _)| *seq);
         // What the files were as the agent set to work.
         self.note(self.keep().await, last, false).await;
-        self.saved(last);
-        Ok(events.into_iter().map(|(_, event)| event).collect())
+        let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
+        self.saved(&events, last);
+        Ok(events)
     }
 
     async fn take_inputs(&self) -> Result<Vec<Event>> {
-        let (last, taken) = self.inner.db.take_inputs(&self.run).await?;
+        let (last, taken) = self.inner.db.take_inputs(&self.run, false).await?;
         if !taken.is_empty() {
             self.note_messages(None, last, &taken).await;
-            self.saved(last);
+            self.saved(&taken, last);
         }
         Ok(taken)
     }
 
+    async fn take_for_subagents(&self) -> Result<(Vec<Event>, Vec<Event>)> {
+        let (last, taken) = self.inner.db.take_inputs(&self.run, true).await?;
+        if !taken.is_empty() {
+            self.saved(&taken, last);
+        }
+        Ok((taken, self.inner.db.inputs(&self.run).await?))
+    }
+
+    async fn wrote(&self) {
+        self.running.wrote.notified().await;
+    }
+
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
-        self.saved(self.inner.db.append(&self.run, events, pictures).await?);
+        // One that its agent writes to is no longer stopped.
+        for woken in events.iter().filter_map(to_subagent) {
+            self.running.stops.change(woken, false);
+        }
+        let last = self.inner.db.append(&self.run, events, pictures).await?;
+        self.saved(events, last);
         Ok(())
     }
 
@@ -915,7 +954,9 @@ impl runner_core::Store for RunStore {
     async fn wait(&self, question: Option<Event>) -> Result<Vec<Event>> {
         // Before the run is idle, when the user may change the files.
         let tree = self.keep().await;
+        let mut new = Vec::from_iter(question.clone());
         let (last, more) = self.inner.db.wait(&self.run, question).await?;
+        new.extend(more.iter().cloned());
         match more.is_empty() {
             true => self.note(tree, last, true).await,
             false => self.note_messages(tree, last, &more).await,
@@ -923,18 +964,24 @@ impl runner_core::Store for RunStore {
         self.running
             .asking
             .store(more.is_empty(), Ordering::Relaxed);
-        self.saved(last);
+        self.saved(&new, last);
         Ok(more)
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
         let tree = self.keep().await;
+        let finished = Event::Finished {
+            outcome: outcome.clone(),
+        };
         let (last, more) = self.inner.db.finish(&self.run, outcome).await?;
         match more.is_empty() {
             true => self.note(tree, last, true).await,
             false => self.note_messages(tree, last, &more).await,
         }
-        self.saved(last);
+        match more.is_empty() {
+            true => self.saved(&[finished], last),
+            false => self.saved(&more, last),
+        }
         Ok(more)
     }
 

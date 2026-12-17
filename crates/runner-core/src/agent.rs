@@ -12,13 +12,13 @@ use anyhow::Result;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use rig_core::completion::{CompletionRequest, GenerationOptions, Message};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{self, ChatGpt, Heard, Reply};
-use crate::event::{self, Answerer, Call, Event, Outcome, Permission, ToolStatus};
+use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::picture::{self, Picture, Pictures};
-use crate::subagents::{self, Kept, Reader, Save, Work};
+use crate::subagents::{self, Kept, Save, Shared, Subagent};
 use crate::tools::{Decider, Question, Reach, Tools, VIEW_IMAGE};
 use crate::{Store, Tokens, plan, review, sandbox, setup, skills};
 
@@ -63,18 +63,20 @@ enum Step {
     Finish(Outcome),
 }
 
+/// The last of `events` that is part of the agent's own conversation, which
+/// what a subagent saved is not.
+fn last_own(events: &[Event]) -> Option<&Event> {
+    let mut latest = events.iter().rev();
+    latest.find(|event| !matches!(event, Event::Subagent { .. }))
+}
+
 /// What to do next, from the saved events alone.
 fn next(events: &[Event]) -> Step {
     let calls = event::unanswered(events);
     if !calls.is_empty() {
         return Step::Run(calls);
     }
-    // What a subagent saved is not part of this conversation.
-    let own = events
-        .iter()
-        .rev()
-        .find(|event| !matches!(event, Event::Subagent { .. }));
-    match own {
+    match last_own(events) {
         // A question or its answer comes last only beside an open call, above,
         // or when the user answers again after the call is over.
         Some(
@@ -82,7 +84,8 @@ fn next(events: &[Event]) -> Step {
             | Event::ToolResult { .. }
             | Event::Browsed { .. }
             | Event::Asked { .. }
-            | Event::Answered { .. },
+            | Event::Answered { .. }
+            | Event::Reported { .. },
         ) => {
             let asked = events
                 .iter()
@@ -110,95 +113,203 @@ fn next(events: &[Event]) -> Step {
     }
 }
 
+/// Why a wait for subagents ended.
+#[derive(PartialEq)]
+enum Waited {
+    /// None that was waited for is at work.
+    Over,
+    /// The user wrote to the agent.
+    Wrote,
+    /// The user stopped the run.
+    Stopped,
+}
+
+/// The result of a call that did not run because the user stopped the run.
+const NOT_STARTED: &str = "The user stopped the run before this started.";
+
 impl<S: Store, T: Tokens + Clone> Agent<S, T> {
-    /// Work until the turn ends or the user has to allow something. An error
-    /// here means the run could not be saved; every other failure is saved as
-    /// the turn's outcome.
+    /// Work until the turn ends or the user has to allow something, and no
+    /// subagent is at work. An error here means the run could not be saved;
+    /// every other failure is saved as the turn's outcome.
     pub async fn run(&self, cancel: &CancellationToken) -> Result<()> {
         // What the user undid is as if it never was.
-        let mut events = event::kept(&self.store.load().await?);
+        let run = Arc::new(Shared::new(event::kept(&self.store.load().await?)));
+        let (saves, mut asked) = mpsc::unbounded_channel();
+        // Given out in the order they were started.
+        let places = Semaphore::new(subagents::AT_ONCE);
+        let mut news = run.news.subscribe();
+        let turn = self.turn(&run, cancel);
+        tokio::pin!(turn);
+        let mut working = FuturesUnordered::new();
+        // Nothing is waited for below but here, or those who hold what it
+        // waits for could not go on.
+        let mut keeping = FuturesUnordered::new();
+        loop {
+            for (call, needs_place, stop) in run.open(cancel) {
+                let places = needs_place.then_some(&places);
+                working.push(self.subagent(&run, call, places, stop, saves.clone()));
+            }
+            tokio::select! {
+                ended = &mut turn => return ended,
+                Some(ended) = working.next() => ended?,
+                Some(save) = asked.recv() => keeping.push(self.keep(&run, save)),
+                Some(()) = keeping.next() => {}
+                () = self.store.wrote() => {
+                    let (done, _) = oneshot::channel();
+                    keeping.push(self.keep(&run, Save::Inputs { done }));
+                }
+                _ = news.changed() => {}
+            }
+        }
+    }
 
+    /// The agent's own work, which [`Agent::run`] does beside that of its
+    /// subagents.
+    async fn turn(&self, run: &Shared, cancel: &CancellationToken) -> Result<()> {
         // Calls left open by a crash may have run in part. Running them again
         // could repeat their effects, so let the model look and decide.
-        let open = if event::stopped_to_ask(&events) {
-            Vec::new()
-        } else {
-            event::unanswered(&events)
-        };
-        let cut_off: Vec<Event> = open
-            .into_iter()
-            .map(|call| Event::ToolResult {
+        let cut_off = run.read(|events| {
+            let open = if event::stopped_to_ask(events) {
+                Vec::new()
+            } else {
+                event::unanswered(events)
+            };
+            let result = |call: Call| Event::ToolResult {
                 status: ToolStatus::Interrupted,
                 output: match call.name == subagents::TOOL {
-                    true => subagents::cut_off(&events, &call),
+                    true => subagents::cut_off(events, &call),
                     false => "The runner stopped before this finished. It may have run in part; check before repeating it.".into(),
                 },
                 call_id: call.id,
                 images: Vec::new(),
-            })
-            .collect();
-        self.save(&mut events, cut_off, &[]).await?;
+            };
+            open.into_iter().map(result).collect()
+        });
+        self.save(run, cut_off, &[]).await?;
         let mut sight = Sight::default();
 
         loop {
-            events.extend(self.store.take_inputs().await?);
-            if !subagents::written_to(&events).is_empty() {
-                self.help(&mut events, Vec::new(), cancel).await?;
-            }
-            let step = match next(&events) {
+            // From before it reads them, so that it misses none after that.
+            let mut wrote = run.wrote.subscribe();
+            self.take_inputs(run).await?;
+            let step = match run.read(next) {
                 // Even when stopping, so that each call gets a result saying so.
                 Step::Run(calls) => Step::Run(calls),
                 _ if cancel.is_cancelled() => Step::Finish(Outcome::Stopped),
                 step => step,
             };
-            match step {
+            let outcome = match step {
                 Step::Run(calls) => {
-                    if !self.act(&mut events, calls, cancel).await? {
+                    if !self.act(run, calls, &mut wrote, cancel).await? {
                         return Ok(());
                     }
+                    continue;
                 }
                 Step::Ask => {
-                    if let Err(error) = self.ask(&mut events, &mut sight, cancel).await? {
-                        let error = format!("{error:#}");
-                        self.store.finish(Outcome::Failed { error }).await?;
-                        return Ok(());
+                    self.tell(run).await?;
+                    match self.ask(run, &mut sight, cancel).await? {
+                        Ok(()) => continue,
+                        Err(error) => Outcome::Failed {
+                            error: format!("{error:#}"),
+                        },
                     }
                 }
-                Step::Finish(outcome) => {
-                    // Stop means all of it. Otherwise commands go on, as what
-                    // the user asked for may be a server to look at.
-                    if cancel.is_cancelled() {
-                        self.tools.commands.stop().await;
-                    }
-                    let more = self.store.finish(outcome).await?;
-                    if more.is_empty() {
-                        return Ok(());
-                    }
-                    events.extend(more);
-                }
+                Step::Finish(outcome) => outcome,
+            };
+            if cancel.is_cancelled() {
+                // Stop means all of it. Otherwise commands go on, as what the
+                // user asked for may be a server to look at.
+                run.until(|one| !one.at_work).await;
+                self.tools.commands.stop().await;
+            } else if self.has_more(run, &mut wrote, cancel).await? {
+                continue;
             }
+            let _saving = run.saving.lock().await;
+            let more = self.store.finish(outcome).await?;
+            if more.is_empty() {
+                return Ok(());
+            }
+            run.push(more);
         }
     }
 
+    /// Wait for the subagents, and return whether that has the agent go on.
+    async fn has_more(
+        &self,
+        run: &Shared,
+        wrote: &mut watch::Receiver<()>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        // Its turn may have ended before, and the user woke one of them since.
+        // That has nothing for the agent, least of all if they stopped it.
+        let over = |events: &[Event]| matches!(last_own(events), Some(Event::Finished { .. }));
+        if !run.read(over) {
+            let its_own = |one: &Subagent| one.at_work && one.for_agent;
+            if self.wait(run, wrote, cancel, its_own).await != Waited::Over {
+                return Ok(true);
+            }
+            let owed = |one: &Subagent| one.is_owed() && one.for_agent;
+            if run.read(|events| subagents::all(events).iter().any(owed)) {
+                self.tell(run).await?;
+                return Ok(true);
+            }
+        }
+        Ok(self.wait(run, wrote, cancel, |one| one.at_work).await != Waited::Over)
+    }
+
+    /// Wait while any subagent `is_waited_for`, until the user writes to the
+    /// agent or stops the run.
+    async fn wait(
+        &self,
+        run: &Shared,
+        wrote: &mut watch::Receiver<()>,
+        cancel: &CancellationToken,
+        is_waited_for: impl Fn(&Subagent) -> bool,
+    ) -> Waited {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Waited::Stopped,
+            () = run.until(|one| !is_waited_for(one)) => Waited::Over,
+            _ = wrote.changed() => Waited::Wrote,
+        }
+    }
+
+    /// Tell the agent how the work of its subagents ended, if it was not yet.
+    async fn tell(&self, run: &Shared) -> Result<()> {
+        let id = self.store.id();
+        let reports = run.read(|events| {
+            let all = subagents::all(events);
+            let owed = all.iter().filter(|one| one.is_owed());
+            let report = |one: &Subagent| {
+                let its = subagents::id(&id, &one.call.id);
+                subagents::report(events, one, &self.tools.commands.of(&its).running())
+            };
+            owed.map(report).collect()
+        });
+        self.save(run, reports, &[]).await
+    }
+
     /// Run `calls` in order, up to one the user has to allow first. Returns
-    /// false if the run now waits for them. Subagents called in a row work
-    /// together.
+    /// false if the run now waits for them.
     async fn act(
         &self,
-        events: &mut Vec<Event>,
+        run: &Shared,
         calls: Vec<Call>,
+        wrote: &mut watch::Receiver<()>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let helps = self.store.works_for().is_none();
-        let is_help = |call: &Call| helps && call.name == subagents::TOOL;
-        let mut calls = calls.into_iter().peekable();
-        while let Some(call) = calls.next() {
-            if is_help(&call) {
-                let mut together = vec![call];
-                while let Some(call) = calls.next_if(is_help) {
-                    together.push(call);
-                }
-                self.help(events, together, cancel).await?;
+        for call in calls {
+            if helps && subagents::is_tool(&call.name) {
+                let mut new = Vec::new();
+                let (status, output) = self.direct(run, &call, &mut new, wrote, cancel).await;
+                new.push(Event::ToolResult {
+                    call_id: call.id,
+                    status,
+                    output,
+                    images: Vec::new(),
+                });
+                self.save(run, new, &[]).await?;
                 continue;
             }
             let question = match cancel.is_cancelled() {
@@ -207,8 +318,8 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             };
             let (status, output, pictures) = match question {
                 None => self.tools.run(&call, Reach::Sandbox, cancel).await,
-                Some(question) => match self.allowed(events, &call, question, cancel).await? {
-                    Allowed::Yes if reviewed(events, &call) => {
+                Some(question) => match self.allowed(run, &call, question, wrote, cancel).await? {
+                    Allowed::Yes if run.read(|events| reviewed(events, &call)) => {
                         self.tools.run(&call, Reach::Reviewed, cancel).await
                     }
                     Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
@@ -225,91 +336,84 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     .map(|picture| picture.image.clone())
                     .collect(),
             };
-            self.save(events, vec![result], &pictures).await?;
+            self.save(run, vec![result], &pictures).await?;
         }
         Ok(true)
     }
 
-    /// Have subagents do what `calls` ask, a few at once, and save what each
-    /// reports. Meanwhile those that ended go on when the user writes to
-    /// them. What they save of their own goes through here, in turn.
-    async fn help(
+    /// Do what `call` asks of the subagents, and return its result. `new` is
+    /// to be saved with it, and starts those that are to work.
+    async fn direct(
         &self,
-        events: &mut Vec<Event>,
-        calls: Vec<Call>,
+        run: &Shared,
+        call: &Call,
+        new: &mut Vec<Event>,
+        wrote: &mut watch::Receiver<()>,
         cancel: &CancellationToken,
-    ) -> Result<()> {
-        let (saves, mut asked) = mpsc::unbounded_channel();
-        let run = Arc::new(Work::new(events));
-        // Given out in the order of the calls.
-        let places = Semaphore::new(subagents::AT_ONCE);
-        let id = self.store.id();
-        let kept = |call: &Call, events: &[Event]| {
-            Kept::new(&id, call, events, run.clone(), saves.clone())
-        };
-        let mut working = FuturesUnordered::new();
-        for call in calls {
-            let store = kept(&call, events);
-            working.push(self.subagent(call, store, Some(&places), cancel));
+    ) -> (ToolStatus, String) {
+        if cancel.is_cancelled() {
+            return (ToolStatus::Interrupted, NOT_STARTED.into());
         }
-        loop {
-            for call in subagents::written_to(events) {
-                if run.is_open(&call.id) {
-                    continue;
-                }
-                match kept(&call, events) {
-                    Ok(store) => working.push(self.subagent(call, Ok(store), None, cancel)),
-                    Err(error) => {
-                        let error = format!("{error:#}");
-                        let failed = subagents::finished(&call.id, Outcome::Failed { error });
-                        self.save(events, vec![failed], &[]).await?;
+        let argument = |name: &str| call.arguments[name].as_str().unwrap_or_default().trim();
+        let id = argument("id");
+        let done = match call.name.as_str() {
+            subagents::TOOL => return run.read(|events| subagents::start(events, call)),
+            subagents::MESSAGE => {
+                let text = argument("message");
+                let written =
+                    run.read(|events| subagents::message(events, id, text, Sender::Agent));
+                written.map(|written| {
+                    new.push(written);
+                    "It was told, and is at work on it.".into()
+                })
+            }
+            subagents::WAIT => {
+                let ids = subagents::waits_for(call);
+                let waited_for = |one: &Subagent| subagents::is_waited_for(one, ids.as_deref());
+                match self.wait(run, wrote, cancel, waited_for).await {
+                    Waited::Stopped => {
+                        let stopped = "The user stopped the run.";
+                        return (ToolStatus::Interrupted, stopped.into());
                     }
+                    waited => Ok(run.read(|events| {
+                        subagents::waited(events, ids.as_deref(), waited == Waited::Over)
+                    })),
                 }
             }
-            tokio::select! {
-                result = working.next() => match result {
-                    Some(result) => self.save(events, Vec::from_iter(result?), &[]).await?,
-                    None => return Ok(()),
-                },
-                Some(save) = asked.recv() => self.keep(events, &run, save).await,
-            }
+            _ => run.stop(id).await.map(|stopped| match stopped {
+                true => "It is stopped.".into(),
+                false => "It was not at work.".into(),
+            }),
+        };
+        match done {
+            Ok(done) => (ToolStatus::Ok, done),
+            Err(error) => (ToolStatus::Error, format!("{error:#}")),
         }
     }
 
-    /// A subagent at work on `call`, once there is a place for it if it needs
-    /// one, to the result it comes to. One that the user woke needs none, and
-    /// has no result, as the call had its own. They may stop it alone, also
-    /// before it starts.
+    /// The subagent that `call` started at work, once it has one of the
+    /// `places` if it needs one. The user may stop it alone, also before that.
     async fn subagent(
         &self,
+        run: &Arc<Shared>,
         call: Call,
-        store: Result<Kept>,
         places: Option<&Semaphore>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Event>> {
-        let stop = cancel.child_token();
-        let alone = || !cancel.is_cancelled();
+        stop: CancellationToken,
+        saves: mpsc::UnboundedSender<Save>,
+    ) -> Result<()> {
         let work = async {
-            let store = match store {
-                Ok(store) => store,
-                Err(error) => return Ok((ToolStatus::Error, format!("{error:#}"))),
-            };
             let _place = match places {
-                Some(places) => {
-                    let place = tokio::select! {
-                        biased;
-                        () = stop.cancelled() => None,
-                        place = places.acquire() => place.ok(),
-                    };
-                    if place.is_none() {
-                        store.close();
-                        let told = subagents::never_started(alone());
-                        return Ok((ToolStatus::Interrupted, told));
+                Some(places) => tokio::select! {
+                    biased;
+                    () = stop.cancelled() => {
+                        let stopped = subagents::finished(&call.id, Outcome::Stopped);
+                        return self.save(run, vec![stopped], &[]).await;
                     }
-                    place
-                }
+                    place = places.acquire() => Some(place?),
+                },
                 None => None,
             };
+            let store = Kept::new(&self.store.id(), &call, run.clone(), saves);
             let agent = Agent {
                 model: ChatGpt {
                     tokens: self.model.tokens.clone(),
@@ -318,62 +422,54 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     effort: self.model.effort.clone(),
                 },
                 tools: Tools {
-                    commands: Arc::new(self.tools.commands.of(store.name())),
+                    commands: Arc::new(self.tools.commands.of(&store.id())),
                     ..self.tools.clone()
                 },
                 subagent_names: BTreeMap::new(),
                 store,
             };
-            let ran = boxed(&agent, &stop).await;
-            agent.store.close();
-            if places.is_none() {
-                return ran.map(|()| (ToolStatus::Ok, String::new()));
-            }
-            let (status, report) = agent.store.report(ran, alone());
-            let left = subagents::left(&agent.tools.commands.running());
-            Ok((status, report + &left))
+            boxed(&agent, &stop).await
         };
         tokio::pin!(work);
-        let (status, output) = tokio::select! {
-            done = &mut work => done,
+        let ended = tokio::select! {
+            ended = &mut work => ended,
             () = self.store.subagent_stopped(&call.id) => {
                 stop.cancel();
                 work.await
             }
-        }?;
-        Ok(places.map(|_| Event::ToolResult {
-            call_id: call.id.clone(),
-            status,
-            output,
-            images: Vec::new(),
-        }))
+        };
+        run.close(&call.id);
+        ended
     }
 
     /// Do what a subagent asks of the store of the `run` it works for.
-    async fn keep(&self, events: &mut Vec<Event>, run: &Work, save: Save) {
+    async fn keep(&self, run: &Shared, save: Save) {
         match save {
             Save::Events {
                 call_id,
-                events: theirs,
+                events,
                 pictures,
                 done,
             } => {
                 let wrap = |event| Event::Subagent {
                     call_id: call_id.clone(),
                     event: Box::new(event),
-                    from_user: false,
+                    from: Sender::Itself,
                 };
-                let theirs: Vec<Event> = theirs.into_iter().map(wrap).collect();
-                let at = events.len();
-                let saved = self.save(events, theirs, &pictures).await;
-                run.hear(&events[at..]);
-                let _ = done.send(saved);
+                let theirs = events.into_iter().map(wrap).collect();
+                let _ = done.send(self.save(run, theirs, &pictures).await);
             }
             Save::Inputs { done } => {
-                let _ = done.send(self.take_inputs(events, run).await);
+                let _saving = run.saving.lock().await;
+                let _ = done.send(self.take_for_subagents(run).await);
             }
-            Save::Finish { who, outcome, done } => {
-                let _ = done.send(self.end(events, run, &who, outcome).await);
+            Save::Finish {
+                call_id,
+                read,
+                outcome,
+                done,
+            } => {
+                let _ = done.send(self.end(run, &call_id, read, outcome).await);
             }
             Save::Picture { image, done } => {
                 let _ = done.send(self.store.picture(&image).await);
@@ -381,32 +477,40 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         }
     }
 
-    /// Take what the user wrote meanwhile, for the subagents of `run` too.
-    async fn take_inputs(&self, events: &mut Vec<Event>, run: &Work) -> Result<()> {
+    /// Take what the user wrote to the agent and its subagents. Returns
+    /// whether the agent was written to.
+    async fn take_inputs(&self, run: &Shared) -> Result<bool> {
+        let _saving = run.saving.lock().await;
         let new = self.store.take_inputs().await?;
-        run.hear(&new);
-        events.extend(new);
+        let wrote = new.iter().any(|event| matches!(event, Event::User { .. }));
+        run.push(new);
+        run.wait_for_agent(Vec::new());
+        Ok(wrote)
+    }
+
+    /// Take what the user wrote to subagents, for who holds `saving`. What
+    /// they wrote to the agent it reads at its next step, but the reviewer and
+    /// the subagents know of it at once.
+    async fn take_for_subagents(&self, run: &Shared) -> Result<()> {
+        let (new, waiting) = self.store.take_for_subagents().await?;
+        run.push(new);
+        run.wait_for_agent(waiting);
         Ok(())
     }
 
-    /// End the work of the subagent `who`, unless the user just wrote to it.
-    /// Both in one step, so that no message falls between the two.
-    async fn end(
-        &self,
-        events: &mut Vec<Event>,
-        run: &Work,
-        who: &Reader,
-        outcome: Outcome,
-    ) -> Result<bool> {
+    /// End the work of the subagent `id`, which read that many messages,
+    /// unless there is another to read. Nothing is saved between the two.
+    async fn end(&self, run: &Shared, id: &str, read: usize, outcome: Outcome) -> Result<bool> {
+        let _saving = run.saving.lock().await;
         if outcome == Outcome::Done {
-            self.take_inputs(events, run).await?;
-            if who.has_more(run) {
+            self.take_for_subagents(run).await?;
+            if subagents::has_more(&run.said(), id, read) {
                 return Ok(false);
             }
         }
-        let finished = subagents::finished(&who.call_id, outcome);
-        self.save(events, vec![finished], &[]).await?;
-        run.close(&who.call_id);
+        let finished = vec![subagents::finished(id, outcome)];
+        self.store.append(&finished, &[]).await?;
+        run.push(finished);
         Ok(true)
     }
 
@@ -414,9 +518,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     /// the reviewer. If neither can say, the user is asked.
     async fn allowed(
         &self,
-        events: &mut Vec<Event>,
+        run: &Shared,
         call: &Call,
         question: Question,
+        wrote: &mut watch::Receiver<()>,
         cancel: &CancellationToken,
     ) -> Result<Allowed> {
         // A change to Grateful's own setup is the user's alone: the reviewer
@@ -424,21 +529,23 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         // counts, so "always" covers no later change.
         // A subagent is also allowed what the user always allows in its run.
         let helps = self.store.works_for();
+        // What counts for the run as a whole, also while this works for it.
+        let of_run = || self.store.works_for().unwrap_or_else(|| run.said());
         let permission = |events: &[Event]| match question.decider {
             Decider::UserEachTime => event::permission(&own(events, call), call, None),
             _ => match &helps {
-                Some(run) if event::always_allowed(run, call, question.always()) => {
+                Some(theirs) if event::always_allowed(theirs, call, question.always()) => {
                     Permission::Granted
                 }
                 _ => event::permission(events, call, question.always()),
             },
         };
-        let mut permission_now = permission(events);
+        let mut permission_now = run.read(permission);
         let mut unreachable = false;
         if permission_now == Permission::Unasked
             && question.decider == Decider::Reviewer
             // All the agents of a run count together.
-            && !review::refused_too_often(helps.as_deref().unwrap_or(events))
+            && !review::refused_too_often(&of_run())
         {
             let workspace = &self.tools.workspace;
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
@@ -450,12 +557,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     user: standing.as_deref(),
                     project: project.as_deref().ok(),
                 };
-                // What the user said is in the run's own events, which may
-                // have more by now.
-                let run = self.store.works_for();
+                // They may have said more by now.
+                let said = of_run();
                 let review = review::review(
                     &self.model,
-                    run.as_deref().unwrap_or(events),
+                    &said,
                     call,
                     &question.scope,
                     workspace,
@@ -464,21 +570,15 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 );
                 let review = review.await;
                 // What the user wrote meanwhile may change the answer.
-                let more = self.store.take_inputs().await?;
-                let wrote = more.iter().any(|event| matches!(event, Event::User { .. }));
-                events.extend(more);
-                if !wrote {
+                if !self.take_inputs(run).await? {
                     break review;
                 }
             };
             match review {
-                Ok(None) => {
-                    let stopped = "The user stopped the run before this started.";
-                    return Ok(Allowed::No(ToolStatus::Interrupted, stopped.into()));
-                }
+                Ok(None) => return Ok(Allowed::No(ToolStatus::Interrupted, NOT_STARTED.into())),
                 Ok(Some(answered)) => {
-                    self.save(events, vec![answered], &[]).await?;
-                    permission_now = permission(events);
+                    self.save(run, vec![answered], &[]).await?;
+                    permission_now = run.read(permission);
                 }
                 // The user decides instead.
                 Err(_) => unreachable = true,
@@ -502,9 +602,19 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     .into(),
             ),
             Permission::Waiting | Permission::Unasked => {
+                // The run is idle while it asks, so nobody may be at work.
+                match self.wait(run, wrote, cancel, |one| one.at_work).await {
+                    Waited::Over => {}
+                    Waited::Wrote => return Ok(Allowed::Waiting(true)),
+                    Waited::Stopped => {
+                        return Ok(Allowed::No(ToolStatus::Interrupted, NOT_STARTED.into()));
+                    }
+                }
                 // Asked again if a subagent went on since, as what the user
                 // answers is the last thing in the run.
-                let open = matches!(events.last(), Some(Event::Asked { call_id, .. }) if *call_id == call.id);
+                let open = run.read(|events| {
+                    matches!(events.last(), Some(Event::Asked { call_id, .. }) if *call_id == call.id)
+                });
                 let question = (!open).then(|| Event::Asked {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
@@ -512,31 +622,30 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     reason: question.reason,
                     secrets: question.secrets,
                 });
+                let _saving = run.saving.lock().await;
                 let more = self.store.wait(question.clone()).await?;
                 let answered = !more.is_empty();
-                events.extend(question);
-                events.extend(more);
+                run.push(question.into_iter().chain(more).collect());
                 Allowed::Waiting(answered)
             }
         })
     }
 
-    async fn save(
-        &self,
-        events: &mut Vec<Event>,
-        new: Vec<Event>,
-        pictures: &[Picture],
-    ) -> Result<()> {
+    async fn save(&self, run: &Shared, new: Vec<Event>, pictures: &[Picture]) -> Result<()> {
         if !new.is_empty() {
+            let _saving = run.saving.lock().await;
             self.store.append(&new, pictures).await?;
-            events.extend(new);
+            run.push(new);
         }
         Ok(())
     }
 
-    /// Have at hand just the images of `events` the model is to be shown.
-    async fn look(&self, events: &[Event], sight: &mut Sight) -> Result<()> {
-        let mut shown = picture::shown(event::current(events));
+    /// Have at hand just the images the model is to be shown.
+    async fn look(&self, run: &Shared, sight: &mut Sight) -> Result<()> {
+        let mut shown: Vec<Image> = run.read(|events| {
+            let shown = picture::shown(event::current(events));
+            shown.into_iter().cloned().collect()
+        });
         if !shown.is_empty() && sight.sees.is_none() {
             sight.sees = Some(self.model.sees_images().await);
         }
@@ -548,9 +657,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             let picture = match sight.pictures.remove(&image.id) {
                 Some(picture) => Some(picture),
                 None if pictures.contains_key(&image.id) => None,
-                None => self.store.picture(image).await?,
+                None => self.store.picture(&image).await?,
             };
-            pictures.extend(picture.map(|picture| (image.id.clone(), picture)));
+            pictures.extend(picture.map(|picture| (image.id, picture)));
         }
         sight.pictures = pictures;
         Ok(())
@@ -560,19 +669,19 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     /// there is none.
     async fn ask(
         &self,
-        events: &mut Vec<Event>,
+        run: &Shared,
         sight: &mut Sight,
         cancel: &CancellationToken,
     ) -> Result<Result<()>> {
-        self.look(events, sight).await?;
+        self.look(run, sight).await?;
         // Servers still starting have until their time limit.
         tokio::select! {
             () = cancel.cancelled() => {}
             () = self.tools.mcp.ready() => {}
         }
         let instructions = self.instructions().await;
-        let request = self.request(events, sight, &instructions);
-        let mut reply = self.hear(request, events, cancel).await?;
+        let request = run.read(|events| self.request(events, sight, &instructions));
+        let mut reply = self.hear(request, run, cancel).await?;
         if let Err(error) = &reply
             && !sight.pictures.is_empty()
             && format!("{error:#}").to_lowercase().contains("image")
@@ -583,8 +692,8 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 pictures: Pictures::new(),
                 sees: Some(false),
             };
-            let request = self.request(events, sight, &instructions);
-            reply = self.hear(request, events, cancel).await?;
+            let request = run.read(|events| self.request(events, sight, &instructions));
+            reply = self.hear(request, run, cancel).await?;
         }
         let reply = match reply {
             Ok(reply) => reply,
@@ -611,7 +720,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 new
             }
         };
-        self.save(events, new, &[]).await.map(Ok)
+        self.save(run, new, &[]).await.map(Ok)
     }
 
     fn request(&self, events: &[Event], sight: &Sight, instructions: &str) -> CompletionRequest {
@@ -619,7 +728,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         // Last, so that everything before it stays as the provider cached it.
         history.extend(self.tools.commands.note(events).map(Message::user));
         history.extend(plan::note(events).map(Message::user));
-        history.extend(subagents::called(events, &self.subagent_names).map(Message::user));
+        history.extend(subagents::note(events, &self.subagent_names).map(Message::user));
         let last = history.pop().expect("a step that asks follows a message");
         let mut tools = self.tools.definitions(events);
         tools.retain(|tool| sight.sees != Some(false) || tool.name.as_str() != VIEW_IMAGE);
@@ -627,7 +736,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         // a change to the setup is the user's to allow, whom it cannot ask.
         if self.store.works_for().is_none() {
             tools.push(plan::definition());
-            tools.push(subagents::definition());
+            tools.extend(subagents::definitions());
         } else {
             tools.retain(|tool| tool.name.as_str() != setup::CHANGE);
         }
@@ -645,7 +754,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     async fn hear(
         &self,
         request: CompletionRequest,
-        events: &mut Vec<Event>,
+        run: &Shared,
         cancel: &CancellationToken,
     ) -> Result<Result<Reply>> {
         let (sender, mut browsed) = mpsc::unbounded_channel();
@@ -657,12 +766,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let reply = loop {
             tokio::select! {
                 biased;
-                Some(step) = browsed.recv() => self.save(events, vec![step], &[]).await?,
+                Some(step) = browsed.recv() => self.save(run, vec![step], &[]).await?,
                 reply = &mut asked => break reply,
             }
         };
         while let Ok(step) = browsed.try_recv() {
-            self.save(events, vec![step], &[]).await?;
+            self.save(run, vec![step], &[]).await?;
         }
         Ok(reply)
     }

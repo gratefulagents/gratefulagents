@@ -422,8 +422,14 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 | Event::Undone { .. }
                 | Event::Redone
                 | Event::Moved { .. } => {}
-                // Its report comes as the result of the call that started it.
                 Event::Subagent { .. } => {}
+                Event::Reported { text, .. } => {
+                    let first = text.lines().next().unwrap_or_default();
+                    let what = first
+                        .trim_start_matches(runner_core::subagents::FROM_GRATEFUL)
+                        .trim();
+                    writeln!(out, "[{what}]")?;
+                }
                 Event::Finished { outcome } => {
                     match &outcome {
                         Outcome::Done => {}

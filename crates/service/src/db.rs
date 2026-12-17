@@ -8,7 +8,7 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use runner_core::event::{Answer, Answerer, Event, Outcome};
+use runner_core::event::{self, Answer, Answerer, Event, Outcome};
 use runner_core::picture::{Message, Picture};
 use runner_core::subagents;
 use serde::{Deserialize, Serialize};
@@ -348,6 +348,18 @@ impl Db {
         .collect()
     }
 
+    /// The number of the run's last event up to number `until` that is not a
+    /// subagent's, or 0.
+    pub async fn last_own(&self, run: &str, until: i64) -> Result<i64> {
+        let events = self.events(run, 0).await?;
+        let events: Vec<Event> = events
+            .into_iter()
+            .take_while(|(seq, _)| *seq <= until)
+            .map(|(_, event)| event)
+            .collect();
+        Ok(event::last_own(&events, events.len() as i64).unwrap_or(0))
+    }
+
     /// The run's last event, if it has any.
     pub async fn last_event(&self, run: &str) -> Result<Option<Event>> {
         let body: Option<String> = sqlx::query_scalar(
@@ -362,7 +374,8 @@ impl Db {
 
     pub async fn inputs(&self, run: &str) -> Result<Vec<Event>> {
         let mut connection = self.0.acquire().await?;
-        read_inputs(&mut connection, run).await
+        let inputs = read_inputs(&mut connection, run).await?;
+        Ok(inputs.into_iter().map(|(_, event)| event).collect())
     }
 
     /// The image `id` of the run's, if it has it.
@@ -448,7 +461,7 @@ impl Db {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
         insert_events(&mut tx, run, question.as_slice(), Some(now())).await?;
-        let (last, more) = move_inputs(&mut tx, run).await?;
+        let (last, more) = move_inputs(&mut tx, run, false).await?;
         if more.is_empty() {
             set_status(&mut tx, run, Status::Asking).await?;
         }
@@ -456,11 +469,16 @@ impl Db {
         Ok((last, more))
     }
 
-    /// Returns the saved messages, and the number of the last event.
-    pub async fn take_inputs(&self, run: &str) -> Result<(i64, Vec<Event>)> {
+    /// Save what waits for the agent, or only what its subagents are to read.
+    /// Returns that, and the number of the last event.
+    pub async fn take_inputs(
+        &self,
+        run: &str,
+        only_for_subagents: bool,
+    ) -> Result<(i64, Vec<Event>)> {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
-        let (last, events) = move_inputs(&mut tx, run).await?;
+        let (last, events) = move_inputs(&mut tx, run, only_for_subagents).await?;
         // Nothing to save is the usual case, and should not count as activity.
         if !events.is_empty() {
             tx.commit().await?;
@@ -483,7 +501,7 @@ impl Db {
     pub async fn finish(&self, run: &str, outcome: Outcome) -> Result<(i64, Vec<Event>)> {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
-        let (last, more) = move_inputs(&mut tx, run).await?;
+        let (last, more) = move_inputs(&mut tx, run, false).await?;
         if outcome == Outcome::Done && !more.is_empty() {
             tx.commit().await?;
             return Ok((last, more));
@@ -558,28 +576,42 @@ async fn insert_input(tx: &mut Transaction<'_, Sqlite>, run: &str, input: &Event
     Ok(())
 }
 
-async fn read_inputs(connection: &mut SqliteConnection, run: &str) -> Result<Vec<Event>> {
-    sqlx::query_scalar("SELECT body FROM inputs WHERE run_id = $1 ORDER BY id")
-        .bind(run)
-        .fetch_all(connection)
-        .await?
-        .iter()
-        .map(|body: &String| {
-            serde_json::from_str(body)
-                .with_context(|| format!("could not read what is waiting for run {run}"))
+/// What waits for the agent, each with its id.
+async fn read_inputs(connection: &mut SqliteConnection, run: &str) -> Result<Vec<(String, Event)>> {
+    let inputs: Vec<(String, String)> =
+        sqlx::query_as("SELECT id, body FROM inputs WHERE run_id = $1 ORDER BY id")
+            .bind(run)
+            .fetch_all(connection)
+            .await?;
+    inputs
+        .into_iter()
+        .map(|(id, body)| {
+            let event = serde_json::from_str(&body)
+                .with_context(|| format!("could not read what is waiting for run {run}"))?;
+            Ok((id, event))
         })
         .collect()
 }
 
-async fn move_inputs(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<(i64, Vec<Event>)> {
-    let events = read_inputs(tx, run).await?;
-    let last = insert_events(tx, run, &events, Some(now())).await?;
-    if !events.is_empty() {
-        sqlx::query("DELETE FROM inputs WHERE run_id = $1")
-            .bind(run)
+/// Save what waits for the agent, or only what its subagents are to read.
+/// Returns that, and the number of the last event.
+async fn move_inputs(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &str,
+    only_for_subagents: bool,
+) -> Result<(i64, Vec<Event>)> {
+    let mut events = Vec::new();
+    for (id, event) in read_inputs(tx, run).await? {
+        if only_for_subagents && event::to_subagent(&event).is_none() {
+            continue;
+        }
+        sqlx::query("DELETE FROM inputs WHERE id = $1")
+            .bind(id)
             .execute(&mut **tx)
             .await?;
+        events.push(event);
     }
+    let last = insert_events(tx, run, &events, Some(now())).await?;
     Ok((last, events))
 }
 

@@ -13,7 +13,7 @@ use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{any, get, post};
 use futures_util::stream;
-use runner_core::event::{Event, Place};
+use runner_core::event::{Event, Place, Sender, kept};
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
 use serde::Serialize;
@@ -34,16 +34,11 @@ use crate::{
 pub(crate) const NO_ROUTE: &str = "There is no such route.";
 pub(crate) const NO_METHOD: &str = "That route does not take this method.";
 
-/// What `message` leaves for a subagent in a run with these `events`, and the
-/// call that started it.
-pub fn message_to(events: &[Event], message: &MessageSubagent) -> Result<(Event, String)> {
-    let left = runner_core::subagents::message(events, &message.call_id, &message.text);
-    let left = left.map_err(|error| Error::new(Code::BadRequest, capital(&error.to_string())))?;
-    let call_id = match &left {
-        Event::Subagent { call_id, .. } => call_id.clone(),
-        _ => message.call_id.clone(),
-    };
-    Ok((left, call_id))
+/// What `message` leaves for a subagent in a run with these `events`.
+pub fn message_to(events: &[Event], message: &MessageSubagent) -> Result<Event> {
+    let MessageSubagent { call_id, text } = message;
+    runner_core::subagents::message(&kept(events), call_id, text, Sender::User)
+        .map_err(|error| Error::new(Code::BadRequest, capital(&error.to_string())))
 }
 
 /// `text` as a sentence of its own.
@@ -162,7 +157,7 @@ pub trait Server: Send + Sync + 'static {
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// Leave `message`, checked to have text, for a subagent of the run, and
     /// set the run going again if it is idle. [`message_to`] says what is
-    /// left, and that it is no longer stopped.
+    /// left. The subagent is no longer stopped.
     fn message_subagent(
         &self,
         run: &str,
@@ -198,8 +193,8 @@ pub trait Server: Send + Sync + 'static {
         runner: &Runner,
         left: LeftRunning,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Return once the user has asked `runner` to stop, or the subagents of
-    /// its run that they stopped changed more than `known` times, which may be
+    /// Return once the user has asked `runner` to stop, or has written to its
+    /// run or stopped subagents of it more than `known` times, which may be
     /// never.
     fn stopped(&self, runner: &Runner, known: i64) -> impl Future<Output = Result<Stop>> + Send;
     /// Return once the run is running, which may be never, and until then
@@ -949,9 +944,8 @@ impl<S: Send + Sync> FromRequestParts<S> for After {
     }
 }
 
-/// How many changes of the stopped subagents a runner knows of, in
-/// `?changes=`. One from before they could be stopped alone does not say, and
-/// is never told of any.
+/// How many [`Stop::changes`] a runner knows of, in `?changes=`. One from
+/// before there were any does not say, and is never told of them.
 struct Known(i64);
 
 impl<S: Send + Sync> FromRequestParts<S> for Known {

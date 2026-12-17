@@ -206,8 +206,14 @@ async fn follow(
             updates.push(Update::Waiting(seen.waiting.clone()));
             waiting = Some(seen.waiting);
         }
-        if let Some(reply) = seen.reply.filter(|reply| reply.follows == after) {
-            let (more, now) = catch_up(shown, after, reply.restarts, &reply.thinking, &reply.text);
+        if let Some(reply) = seen.reply.filter(|reply| reply.follows <= after) {
+            let (more, now) = catch_up(
+                shown,
+                reply.follows,
+                reply.restarts,
+                &reply.thinking,
+                &reply.text,
+            );
             updates.extend(more);
             shown = Some(now);
         }
@@ -271,20 +277,20 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
     })
 }
 
-/// Return once the user has asked `runner` to stop, or the subagents they
-/// stopped changed more than `known` times, or with [`Code::Replaced`] once it
-/// is not in charge.
+/// Return once the user has asked `runner` to stop, or has written or stopped
+/// subagents more than `known` times, or with [`Code::Replaced`] once it is not
+/// in charge.
 pub(crate) async fn stopped(server: &PgServer, runner: &Runner, known: i64) -> Result<Stop> {
     let id = run_id(&runner.run)?;
     let mut signals = server.0.signals.subscribe();
     loop {
         let state = runs::read(&server.0.pool, id).await?;
         state.leads(runner)?;
-        if state.stop || state.stopped_changes > known {
+        if state.stop || state.changes > known {
             return Ok(Stop {
                 stop: state.stop,
                 subagents: state.stopped_subagents,
-                changes: state.stopped_changes,
+                changes: state.changes,
             });
         }
         let cares = |signal| signal == Signal::Run(id);

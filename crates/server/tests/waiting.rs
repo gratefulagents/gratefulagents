@@ -47,7 +47,7 @@ mod postgres {
         let done = Change::Finish {
             outcome: Outcome::Done,
         };
-        for (after, change) in [(after, Change::TakeInputs), (after + 1, done)] {
+        for (after, change) in [(after, Change::TAKE_INPUTS), (after + 1, done)] {
             runner.save(&Save { after, change }).await.unwrap();
         }
     }

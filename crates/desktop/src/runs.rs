@@ -706,7 +706,7 @@ mod tests {
         let (runner, _) = server.launches().next().await;
         let store = server.runner_client(&runner);
         let save = async |after, change| store.save(&Save { after, change }).await;
-        save(0, Change::TakeInputs).await.unwrap();
+        save(0, Change::TAKE_INPUTS).await.unwrap();
         let asked = Event::Asked {
             call_id: "c1".into(),
             tool: "shell".into(),
@@ -731,7 +731,7 @@ mod tests {
         let two = server.runner_client(&second);
         let taken = two.save(&Save {
             after: 2,
-            change: Change::TakeInputs,
+            change: Change::TAKE_INPUTS,
         });
         let answered = Event::Answered {
             call_id: "c1".into(),
@@ -856,7 +856,7 @@ mod tests {
         store
             .save(&Save {
                 after: 0,
-                change: Change::TakeInputs,
+                change: Change::TAKE_INPUTS,
             })
             .await
             .unwrap();
@@ -878,7 +878,7 @@ mod tests {
         store
             .save(&Save {
                 after: 1,
-                change: Change::TakeInputs,
+                change: Change::TAKE_INPUTS,
             })
             .await
             .unwrap();

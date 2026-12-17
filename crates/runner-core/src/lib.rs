@@ -49,6 +49,14 @@ pub trait Store: Send + Sync {
     /// return them.
     fn take_inputs(&self) -> impl Future<Output = Result<Vec<Event>>> + Send;
 
+    /// As [`Store::take_inputs`], but only what the user wrote to subagents.
+    /// Also returns what goes on waiting for the agent itself.
+    fn take_for_subagents(&self) -> impl Future<Output = Result<(Vec<Event>, Vec<Event>)>> + Send;
+
+    /// Return once the user wrote something after this last returned, which
+    /// may be never. It may return without that, too.
+    fn wrote(&self) -> impl Future<Output = ()> + Send;
+
     /// Save `events` with the `pictures` of their images, all or none.
     fn append(
         &self,

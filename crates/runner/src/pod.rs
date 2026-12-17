@@ -669,6 +669,15 @@ impl Store for PodStore {
         Ok(self.heard(self.client.take_inputs().await?))
     }
 
+    async fn take_for_subagents(&self) -> Result<(Vec<Event>, Vec<Event>)> {
+        let (new, waiting) = self.client.take_for_subagents().await?;
+        Ok((self.heard(new), waiting))
+    }
+
+    async fn wrote(&self) {
+        self.client.wrote().await;
+    }
+
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
         self.client.append(events, pictures).await
     }

@@ -306,7 +306,11 @@ async fn subagents_work_in_the_cloud_too() {
     };
     let read = |id: &str, file: &str| reply(&[calls(id, "read_file", json!({"path": file}))]);
     let fixture = Fixture::new([
-        reply(&[hand("h1", "a.txt"), hand("h2", "b.txt")]),
+        reply(&[
+            hand("h1", "a.txt"),
+            hand("h2", "b.txt"),
+            calls("w1", "wait_for_subagents", json!({})),
+        ]),
         read("c1", "a.txt"),
         read("c2", "b.txt"),
         reply(&[says("It holds what it holds.")]),
@@ -349,7 +353,15 @@ async fn subagents_work_in_the_cloud_too() {
             "{events:#?}"
         );
     }
-    let Some(Event::Assistant { text, .. }) = events.iter().rev().nth(1) else {
+    // The agent is told of both before it goes on.
+    let [
+        ..,
+        Event::Reported { .. },
+        Event::Reported { .. },
+        Event::Assistant { text, .. },
+        Event::Finished { .. },
+    ] = &events[..]
+    else {
         panic!("{events:#?}");
     };
     assert_eq!(text, "Both read.");

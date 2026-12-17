@@ -83,7 +83,7 @@ mod postgres {
         let mut watch = a.client().watch_run(&run.id, 0).await.unwrap();
         assert_eq!(next(&mut watch).await, Update::Waiting(vec!["go".into()]));
         let one = b.runner(&first);
-        save(&one, 0, Change::TakeInputs).await.unwrap();
+        save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
         let saved = next(&mut watch).await;
         assert!(
             matches!(&saved, Update::Saved { seq: 1, event, at: Some(_) } if *event == user("go")),
@@ -130,7 +130,7 @@ mod postgres {
         let (first, _) = launches.next().await;
         a.client().send_message(&run.id, "x\0y").await.unwrap();
         let one = a.runner(&first);
-        let taken = save(&one, 0, Change::TakeInputs).await.unwrap();
+        let taken = save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
         assert_eq!(taken.inputs, [user("a\0b\nmore"), user("x\0y")]);
         let append = Change::Append {
             events: vec![reply("\0")],
@@ -161,7 +161,7 @@ mod postgres {
         let run = a.client().create_run(&new_run("go")).await.unwrap();
         let (first, _) = launches.next().await;
         let one = b.runner(&first);
-        save(&one, 0, Change::TakeInputs).await.unwrap();
+        save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
         let waiting = |one: RunnerClient| tokio::spawn(async move { one.stopped().await });
 
         // Its pod went away, as far as the launcher knows.
@@ -197,7 +197,7 @@ mod postgres {
         let run = a.client().create_run(&new_run("go")).await.unwrap();
         let (first, _) = launches.next().await;
         let one = b.runner(&first);
-        save(&one, 0, Change::TakeInputs).await.unwrap();
+        save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
         let mut watch = a.client().watch_run(&run.id, 1).await.unwrap();
 
         let mut connection = database.connect().await;
@@ -660,7 +660,7 @@ mod postgres {
         let run = a.client().create_run(&new_run("go")).await.unwrap();
         let (first, _) = launches.next().await;
         let one = a.runner(&first);
-        save(&one, 0, Change::TakeInputs).await.unwrap();
+        save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
         a.client().cancel_run(&run.id).await.unwrap();
         let mut connection = database.connect().await;
         // As if Stop was pressed two minutes ago.
@@ -696,7 +696,7 @@ mod postgres {
         let a = Replica::launching(&database, &openai, launches.clone()).await;
         let run = a.client().create_run(&new_run("go")).await.unwrap();
         let (first, _) = launches.next().await;
-        save(&a.runner(&first), 0, Change::TakeInputs)
+        save(&a.runner(&first), 0, Change::TAKE_INPUTS)
             .await
             .unwrap();
         drop(a);

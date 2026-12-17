@@ -6,7 +6,7 @@ use api::{
     MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
     SubagentName, title,
 };
-use runner_core::event::{Answerer, Event, Live, Outcome, Place};
+use runner_core::event::{Answerer, Event, Live, Outcome, Place, to_subagent};
 use runner_core::picture::Picture;
 use runner_core::subagents;
 use serde::Serialize;
@@ -37,9 +37,10 @@ pub(crate) struct State {
     pub(crate) attempt: i64,
     /// Whether the user asked the latest runner to stop.
     pub(crate) stop: bool,
-    /// The subagents the user stopped alone, and how often those changed.
+    /// The subagents the user stopped alone, and how often those changed or
+    /// the user wrote.
     pub(crate) stopped_subagents: Vec<String>,
-    pub(crate) stopped_changes: i64,
+    pub(crate) changes: i64,
     /// Whether the latest runner was started with no turn.
     pub(crate) woken: bool,
 }
@@ -104,7 +105,7 @@ fn read_state(row: &PgRow) -> Result<State> {
         attempt: row.try_get("attempt").map_err(db)?,
         stop: stop.is_some(),
         stopped_subagents: row.try_get("stopped_subagents").map_err(db)?,
-        stopped_changes: row.try_get("stopped_changes").map_err(db)?,
+        changes: row.try_get("changes").map_err(db)?,
         woken: row.try_get("woken").map_err(db)?,
     })
 }
@@ -261,6 +262,11 @@ pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) 
         return Err(api::gone_from(Place::Cloud));
     }
     insert_images(&mut tx, id, &message.images).await?;
+    sqlx::query("UPDATE runs SET changes = changes + 1 WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
     leave(tx, &state, &message.event()).await
 }
 
@@ -278,17 +284,23 @@ pub(crate) async fn message_subagent(
     if api::moved_away(&events, Place::Cloud) {
         return Err(api::gone_from(Place::Cloud));
     }
-    let (message, call_id) = api::message_to(&events, &message)?;
+    let left = api::message_to(&events, &message)?;
+    woken(&mut tx, id, &message.call_id).await?;
+    leave(tx, &state, &left).await
+}
+
+/// Somebody wrote to the subagent `call_id`, so it is no longer stopped.
+async fn woken(tx: &mut Tx, id: Uuid, call_id: &str) -> Result<()> {
     sqlx::query(
         "UPDATE runs SET stopped_subagents = array_remove(stopped_subagents, $2), \
-         stopped_changes = stopped_changes + 1 WHERE id = $1 AND $2 = ANY(stopped_subagents)",
+         changes = changes + 1 WHERE id = $1",
     )
     .bind(id)
-    .bind(call_id)
-    .execute(&mut *tx)
+    .bind(plain(call_id))
+    .execute(&mut **tx)
     .await
     .map_err(db)?;
-    leave(tx, &state, &message).await
+    Ok(())
 }
 
 /// Leave `message` for the agent, setting the run going again if it is idle.
@@ -390,7 +402,7 @@ pub(crate) async fn stop_subagent(server: &PgServer, id: Uuid, call_id: &str) ->
     }
     sqlx::query(
         "UPDATE runs SET stopped_subagents = array_append(stopped_subagents, $2), \
-         stopped_changes = stopped_changes + 1 WHERE id = $1",
+         changes = changes + 1 WHERE id = $1",
     )
     .bind(id)
     .bind(call_id)
@@ -445,10 +457,16 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
             .map(|(_, event)| event)
             .collect();
         let inputs = change.repeated(&saved).ok_or_else(conflict)?;
-        return Ok(Saved { last, inputs });
+        let waiting = waiting(&mut tx, id, &change).await?;
+        return Ok(Saved {
+            last,
+            inputs,
+            waiting,
+        });
     }
     state.leads(runner)?;
-    let (inputs, now) = apply(&mut tx, id, last, change).await?;
+    let (inputs, now) = apply(&mut tx, id, last, change.clone()).await?;
+    let waiting = waiting(&mut tx, id, &change).await?;
     let saved = last_seq(&mut tx, id).await?;
     if saved > last || now != Status::Running {
         touch(&mut tx, id).await?;
@@ -459,22 +477,39 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
     Ok(Saved {
         last: saved,
         inputs,
+        waiting,
     })
+}
+
+/// What goes on waiting for the agent after `change`, if that asks.
+async fn waiting(tx: &mut Tx, id: Uuid, change: &Change) -> Result<Vec<Event>> {
+    match change {
+        Change::TakeInputs {
+            only_for_subagents: true,
+        } => inputs(tx, id).await,
+        _ => Ok(Vec::new()),
+    }
 }
 
 /// Make `change` after the event numbered `last`. Returns the inputs it
 /// moved into the events, for the agent to read, and the run's status.
 async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<Event>, Status)> {
     Ok(match change {
-        Change::TakeInputs => (move_inputs(tx, id, last).await?.0, Status::Running),
+        Change::TakeInputs { only_for_subagents } => {
+            let (taken, _) = move_inputs(tx, id, last, only_for_subagents).await?;
+            (taken, Status::Running)
+        }
         Change::Append { events, images } => {
+            for call_id in events.iter().filter_map(to_subagent) {
+                woken(tx, id, call_id).await?;
+            }
             insert_images(tx, id, &images).await?;
             insert_events(tx, id, last, &events).await?;
             (Vec::new(), Status::Running)
         }
         Change::Wait { question } => {
             let last = insert_events(tx, id, last, question.as_slice()).await?;
-            let (more, _) = move_inputs(tx, id, last).await?;
+            let (more, _) = move_inputs(tx, id, last, false).await?;
             if !more.is_empty() {
                 return Ok((more, Status::Running));
             }
@@ -482,7 +517,7 @@ async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<
             (more, Status::Asking)
         }
         Change::Finish { outcome } => {
-            let (more, last) = move_inputs(tx, id, last).await?;
+            let (more, last) = move_inputs(tx, id, last, false).await?;
             if outcome == Outcome::Done && !more.is_empty() {
                 return Ok((more, Status::Running));
             }
@@ -760,16 +795,19 @@ pub(crate) async fn queue(tx: &mut Tx, id: Uuid, attempt: i64, action: &str) -> 
     Ok(())
 }
 
-/// Start a new reply after the run's last event, which only its runner may
-/// write, and only while the run is running.
+/// Start a new reply after the run's last event that is not a subagent's, if
+/// there is another. Only the run's runner may write it, and only while the
+/// run is running.
 async fn reset_reply(tx: &mut Tx, id: Uuid) -> Result<()> {
     sqlx::query(
         "INSERT INTO replies (run_id, attempt, follows, restarts, text) \
          SELECT id, CASE WHEN status = 'running' THEN attempt ELSE 0 END, \
-         (SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = $1), 0, '' \
-         FROM runs WHERE id = $1 \
+         COALESCE((SELECT seq FROM events WHERE run_id = $1 \
+         AND NOT starts_with(body, '{\"type\":\"subagent\",') ORDER BY seq DESC LIMIT 1), 0), \
+         0, '' FROM runs WHERE id = $1 \
          ON CONFLICT (run_id) DO UPDATE SET attempt = EXCLUDED.attempt, \
-         follows = EXCLUDED.follows, restarts = replies.restarts + 1, text = '', thinking = ''",
+         follows = EXCLUDED.follows, restarts = replies.restarts + 1, text = '', thinking = '' \
+         WHERE (replies.attempt, replies.follows) <> (EXCLUDED.attempt, EXCLUDED.follows)",
     )
     .bind(id)
     .execute(&mut **tx)
@@ -888,18 +926,33 @@ async fn insert_input(tx: &mut Tx, id: Uuid, input: &Event) -> Result<()> {
 
 /// Move what waits into the events after `last`. Returns it, and the number
 /// of the last event now.
-async fn move_inputs(tx: &mut Tx, id: Uuid, last: i64) -> Result<(Vec<Event>, i64)> {
-    let mut taken: Vec<(i64, String)> =
-        sqlx::query_as("DELETE FROM inputs WHERE run_id = $1 RETURNING id, body")
+async fn move_inputs(
+    tx: &mut Tx,
+    id: Uuid,
+    last: i64,
+    only_for_subagents: bool,
+) -> Result<(Vec<Event>, i64)> {
+    let waiting: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, body FROM inputs WHERE run_id = $1 ORDER BY id")
             .bind(id)
             .fetch_all(&mut **tx)
             .await
             .map_err(db)?;
-    taken.sort_unstable_by_key(|(order, _)| *order);
-    let inputs = taken
-        .iter()
-        .map(|(_, body)| event(id, body))
-        .collect::<Result<Vec<_>>>()?;
+    let (mut taken, mut inputs) = (Vec::new(), Vec::new());
+    for (order, body) in waiting {
+        let input = event(id, &body)?;
+        if !only_for_subagents || to_subagent(&input).is_some() {
+            taken.push(order);
+            inputs.push(input);
+        }
+    }
+    if !taken.is_empty() {
+        sqlx::query("DELETE FROM inputs WHERE id = ANY($1)")
+            .bind(taken)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+    }
     let last = insert_events(tx, id, last, &inputs).await?;
     Ok((inputs, last))
 }

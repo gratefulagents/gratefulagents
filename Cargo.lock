@@ -7835,6 +7835,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "dirs 7.0.0",
+ "futures-util",
  "nix",
  "reqwest 0.13.5",
  "rig-core",

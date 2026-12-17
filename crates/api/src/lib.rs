@@ -88,7 +88,7 @@ pub mod work;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome};
+use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, Sender};
 use runner_core::github::GitHub;
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde::{Deserialize, Serialize};
@@ -337,7 +337,8 @@ pub struct AnswerTo {
 #[serde(rename_all = "snake_case")]
 pub enum Update {
     /// An event was saved, at `at` in milliseconds since 1970 if that is
-    /// known. Any live text before it is now part of it.
+    /// known. Any live text before it is now part of it, unless it is of a
+    /// subagent.
     Saved {
         seq: i64,
         event: Event,
@@ -564,7 +565,11 @@ pub struct Save {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
-    TakeInputs,
+    TakeInputs {
+        /// Take only what the user wrote to subagents.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        only_for_subagents: bool,
+    },
     Append {
         events: Vec<Event>,
         /// The images the events name, and no others.
@@ -580,12 +585,17 @@ pub enum Change {
 }
 
 impl Change {
+    /// Take all that the user wrote.
+    pub const TAKE_INPUTS: Self = Self::TakeInputs {
+        only_for_subagents: false,
+    };
+
     /// Whether a runner may make this change. It never saves what the user
     /// said, so it cannot speak for them, and that lets [`Change::repeated`]
     /// tell its events from the user's inputs.
     pub fn check(&self) -> Result<()> {
         let fits = match self {
-            Self::TakeInputs | Self::Finish { .. } | Self::Wait { question: None } => true,
+            Self::TakeInputs { .. } | Self::Finish { .. } | Self::Wait { question: None } => true,
             Self::Append { events, images } => {
                 let named: Vec<&Image> = events.iter().flat_map(Event::all_images).collect();
                 let given = |image: &Image| images.iter().any(|picture| picture.image == *image);
@@ -599,16 +609,15 @@ impl Change {
                     return Err(Error::new(Code::BadRequest, message));
                 }
                 events.iter().all(|event| match event {
-                    // What a subagent saves of its own conversation: its task,
-                    // from the agent, and how its turn ended, too.
-                    Event::Subagent {
-                        event,
-                        from_user: false,
-                        ..
-                    } => {
-                        matches!(**event, Event::User { .. } | Event::Finished { .. })
-                            || by_runner(event)
-                    }
+                    Event::Subagent { event, from, .. } => match from {
+                        // Its task, from the agent, and how its turn ended, too.
+                        Sender::Itself => {
+                            matches!(**event, Event::User { .. } | Event::Finished { .. })
+                                || by_runner(event)
+                        }
+                        Sender::Agent => matches!(**event, Event::User { .. }),
+                        Sender::User => false,
+                    },
                     event => by_runner(event),
                 })
             }
@@ -625,13 +634,28 @@ impl Change {
         Ok(())
     }
 
+    /// The last events that this change saved, if its reply returned `inputs`.
+    pub fn saves(&self, inputs: &[Event]) -> Vec<Event> {
+        let inputs = inputs.to_vec();
+        match self {
+            Self::TakeInputs { .. } => inputs,
+            Self::Append { events, .. } => events.clone(),
+            Self::Wait { question } => question.iter().cloned().chain(inputs).collect(),
+            // The turn goes on with them instead.
+            Self::Finish { .. } if !inputs.is_empty() => inputs,
+            Self::Finish { outcome } => vec![Event::Finished {
+                outcome: outcome.clone(),
+            }],
+        }
+    }
+
     /// If `saved`, the events after the save's `after`, are what this change
     /// saves, the inputs its reply returned. None if they are not: the save
     /// conflicts with the run.
     pub fn repeated(&self, saved: &[Event]) -> Option<Vec<Event>> {
         let inputs = |events: &[Event]| events.iter().all(is_input).then(|| events.to_vec());
         match self {
-            Self::TakeInputs => inputs(saved),
+            Self::TakeInputs { .. } => inputs(saved),
             Self::Append { events, .. } => (saved == events.as_slice()).then(Vec::new),
             Self::Wait { question } => inputs(saved.strip_prefix(question.as_slice())?),
             Self::Finish { outcome } => match saved.split_last()? {
@@ -653,6 +677,7 @@ fn by_runner(event: &Event) -> bool {
         Event::Assistant { .. }
             | Event::Browsed { .. }
             | Event::ToolResult { .. }
+            | Event::Reported { .. }
             | Event::Answered {
                 by: Answerer::Reviewer,
                 ..
@@ -670,7 +695,7 @@ pub fn is_input(event: &Event) -> bool {
                 ..
             }
             | Event::Subagent {
-                from_user: true,
+                from: Sender::User,
                 ..
             }
     )
@@ -684,6 +709,10 @@ pub struct Saved {
     /// What the [`runner_core::Store`] method returns: the user's inputs this
     /// change moved into the events, for the agent to read now.
     pub inputs: Vec<Event>,
+    /// What the user wrote that goes on waiting for the agent, as it took only
+    /// what is for its subagents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting: Vec<Event>,
 }
 
 /// Progress on the reply that follows the event numbered `after`.
@@ -723,11 +752,11 @@ pub struct MessageSubagent {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
     pub stop: bool,
-    /// The subagents the user stopped and did not write to since, by the
-    /// calls that started them.
+    /// The subagents the user stopped and nobody wrote to since, by the calls
+    /// that started them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<String>,
-    /// How often those changed until now.
+    /// How often those changed, or the user wrote, until now.
     #[serde(default)]
     pub changes: i64,
 }
@@ -806,7 +835,7 @@ mod tests {
         };
         assert_eq!(append.repeated(&[result()]), Some(vec![]));
         assert_eq!(append.repeated(&[result(), result()]), None);
-        let take = Change::TakeInputs;
+        let take = Change::TAKE_INPUTS;
         assert_eq!(take.repeated(&[user("a")]), Some(vec![user("a")]));
         assert_eq!(take.repeated(&[result()]), None);
 
@@ -816,11 +845,14 @@ mod tests {
         assert_eq!(wait.repeated(&[asked()]), Some(vec![]));
         assert_eq!(wait.repeated(&[asked(), user("a")]), Some(vec![user("a")]));
         assert_eq!(wait.repeated(&[user("a")]), None);
+        assert_eq!(wait.saves(&[user("a")]), [asked(), user("a")]);
 
         let done = Change::Finish {
             outcome: Outcome::Done,
         };
         assert_eq!(done.repeated(&[user("a")]), Some(vec![user("a")]));
+        assert_eq!(done.saves(&[user("a")]), [user("a")]);
+        assert_eq!(done.saves(&[]), [finished(Outcome::Done)]);
         assert_eq!(done.repeated(&[finished(Outcome::Done)]), Some(vec![]));
         assert_eq!(done.repeated(&[finished(Outcome::Stopped)]), None);
         let stopped = Change::Finish {
@@ -834,9 +866,9 @@ mod tests {
         assert_eq!(stopped.repeated(&[user("a")]), None);
         // Nor is the reviewer's answer, which the runner saves.
         let reviewed = [answered(Answerer::Reviewer)];
-        assert_eq!(Change::TakeInputs.repeated(&reviewed), None);
+        assert_eq!(Change::TAKE_INPUTS.repeated(&reviewed), None);
         let mine = [answered(Answerer::User)];
-        assert_eq!(Change::TakeInputs.repeated(&mine), Some(mine.to_vec()));
+        assert_eq!(Change::TAKE_INPUTS.repeated(&mine), Some(mine.to_vec()));
     }
 
     #[test]

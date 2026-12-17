@@ -14,7 +14,9 @@ use std::time::Duration;
 
 use runner_core::Store;
 use runner_core::changes::{Changed, Changes};
-use runner_core::event::{Answer, Answerer, Call, Event, Image, Live, Outcome, Place, ToolStatus};
+use runner_core::event::{
+    Answer, Answerer, Call, Event, Image, Live, Outcome, Place, Sender, ToolStatus,
+};
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -83,6 +85,7 @@ macro_rules! contract_tests {
             stop_reaches_the_runner_quickly,
             a_subagent_is_stopped_alone,
             a_subagent_wakes_when_written_to,
+            subagents_work_beside_the_agent,
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
             commands_left_running_show_and_stop,
@@ -143,7 +146,7 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     assert_eq!(code(elsewhere.load().await), Code::Forbidden);
     let take = Save {
         after: 0,
-        change: Change::TakeInputs,
+        change: Change::TAKE_INPUTS,
     };
     assert_eq!(code(elsewhere.save(&take).await), Code::Forbidden);
     let live = LiveText {
@@ -166,7 +169,7 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
     let (run, first) = start(subject, "go").await;
     let old = runner(subject, &first);
     assert!(old.load().await.unwrap().events.is_empty());
-    save(&old, 0, Change::TakeInputs).await.unwrap();
+    save(&old, 0, Change::TAKE_INPUTS).await.unwrap();
     let question = Change::Wait {
         question: Some(asked("c1")),
     };
@@ -183,7 +186,7 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
     assert_eq!(code(old.load().await), Code::Replaced);
     assert_eq!(code(save(&old, 1, question).await), Code::Replaced);
     assert_eq!(
-        code(save(&old, 2, Change::TakeInputs).await),
+        code(save(&old, 2, Change::TAKE_INPUTS).await),
         Code::Replaced
     );
     let live = LiveText {
@@ -198,11 +201,11 @@ pub async fn a_replaced_runner_may_do_nothing_more(subject: &impl Subject) {
 
     let new = runner(subject, &second);
     assert_eq!(new.load().await.unwrap().events.len(), 2);
-    let taken = save(&new, 2, Change::TakeInputs).await.unwrap();
+    let taken = save(&new, 2, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [answered("c1", Answer::Once, Answerer::User)]);
     assert_eq!(new.token().await.unwrap().access_token, "access");
     assert_eq!(
-        code(save(&old, 3, Change::TakeInputs).await),
+        code(save(&old, 3, Change::TAKE_INPUTS).await),
         Code::Replaced
     );
 }
@@ -228,7 +231,7 @@ pub async fn a_runner_that_goes_away_interrupts_its_run(subject: &impl Subject) 
     subject.ended(&first, "Said late.").await;
     assert_eq!(app.run(&run.id).await.unwrap().status, Status::Running);
     let two = runner(subject, &second);
-    let taken = save(&two, 0, Change::TakeInputs).await.unwrap();
+    let taken = save(&two, 0, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [user("go"), user("again")]);
 
     // One that had finished its work, or waits for the user, is no problem.
@@ -242,7 +245,7 @@ pub async fn a_runner_that_goes_away_interrupts_its_run(subject: &impl Subject) 
     app.answer(&run.id, "c1", Answer::No).await.unwrap();
     let (third, _) = subject.launches().next().await;
     let three = runner(subject, &third);
-    save(&three, 3, Change::TakeInputs).await.unwrap();
+    save(&three, 3, Change::TAKE_INPUTS).await.unwrap();
     let done = Change::Finish {
         outcome: Outcome::Done,
     };
@@ -269,7 +272,7 @@ pub async fn a_save_sent_again_saves_nothing_twice(subject: &impl Subject) {
     let (run, first) = start(subject, "go").await;
     let one = runner(subject, &first);
 
-    let taken = twice(&one, 0, Change::TakeInputs).await;
+    let taken = twice(&one, 0, Change::TAKE_INPUTS).await;
     assert_eq!(taken, saved(1, [user("go")]));
     let appended = twice(&one, 1, append([reply("one")])).await;
     assert_eq!(appended, saved(2, []));
@@ -292,13 +295,13 @@ pub async fn a_save_sent_again_saves_nothing_twice(subject: &impl Subject) {
     let other = save(&one, 3, append([reply("two")])).await;
     assert_eq!(code(other), Code::Conflict);
     assert_eq!(
-        code(save(&one, 9, Change::TakeInputs).await),
+        code(save(&one, 9, Change::TAKE_INPUTS).await),
         Code::Conflict
     );
 
     let (run, first) = start(subject, "two").await;
     let two = runner(subject, &first);
-    twice(&two, 0, Change::TakeInputs).await;
+    twice(&two, 0, Change::TAKE_INPUTS).await;
     // The reviewer's answer is the runner's to save, and the user's is not.
     let reviewed = answered("c0", Answer::No, Answerer::Reviewer);
     let saved_review = twice(&two, 1, append([reviewed.clone()])).await;
@@ -329,7 +332,7 @@ pub async fn a_message_while_the_run_finishes_is_read(subject: &impl Subject) {
     let app = app(subject);
     let (run, first) = start(subject, "go").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     save(&one, 1, append([reply("done")])).await.unwrap();
     app.send_message(&run.id, "also this").await.unwrap();
     let done = Change::Finish {
@@ -350,7 +353,7 @@ pub async fn a_message_while_the_run_finishes_is_read(subject: &impl Subject) {
     assert_eq!(status(subject, &run).await, Status::Running);
     let two = runner(subject, &second);
     assert_eq!(two.load().await.unwrap().events.len(), 5);
-    let taken = save(&two, 5, Change::TakeInputs).await.unwrap();
+    let taken = save(&two, 5, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [user("again")]);
 }
 
@@ -361,7 +364,7 @@ pub async fn a_message_while_the_run_asks_is_read(subject: &impl Subject) {
     let ask = |id: &str| Change::Wait {
         question: Some(asked(id)),
     };
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     app.send_message(&run.id, "wait").await.unwrap();
     assert_eq!(
         save(&one, 1, ask("c1")).await.unwrap(),
@@ -388,13 +391,13 @@ pub async fn a_message_while_the_run_asks_is_read(subject: &impl Subject) {
     app.send_message(&run.id, "instead").await.unwrap();
     let (second, _) = subject.launches().next().await;
     let two = runner(subject, &second);
-    let taken = save(&two, 4, Change::TakeInputs).await.unwrap();
+    let taken = save(&two, 4, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [user("instead")]);
 
     save(&two, 5, ask("c3")).await.unwrap();
     app.answer(&run.id, "c3", Answer::Always).await.unwrap();
     let (third, _) = subject.launches().next().await;
-    let taken = save(&runner(subject, &third), 6, Change::TakeInputs).await;
+    let taken = save(&runner(subject, &third), 6, Change::TAKE_INPUTS).await;
     let answered = answered("c3", Answer::Always, Answerer::User);
     assert_eq!(taken.unwrap().inputs, [answered]);
     // Answering again starts nothing.
@@ -406,7 +409,7 @@ pub async fn a_subagent_is_stopped_alone(subject: &impl Subject) {
     let app = app(subject);
     let (run, first) = start(subject, "go").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     let told = tokio::spawn({
         let one = one.clone();
         async move { one.stopped().await }
@@ -457,7 +460,7 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
     let app = app(subject);
     let (run, first) = start(subject, "go").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     let hands = Event::Assistant {
         text: String::new(),
         calls: vec![Call {
@@ -472,7 +475,7 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
     let its = |event| Event::Subagent {
         call_id: "h1".into(),
         event: Box::new(event),
-        from_user: false,
+        from: Sender::Itself,
     };
     save(&one, 1, append([hands, its(user("Look."))]))
         .await
@@ -487,7 +490,7 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
     let wrote = Event::Subagent {
         call_id: "h1".into(),
         event: Box::new(user("Look closer.")),
-        from_user: true,
+        from: Sender::User,
     };
     let path = routes::STOP.replace("{run}", &run.id) + "?changes=0";
     let token = subject.runner_token(&first);
@@ -495,7 +498,7 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
     let heard: crate::Stop = serde_json::from_str(&body).unwrap();
     assert_eq!((heard.subagents, heard.changes), (vec![], 2));
     assert_eq!(
-        twice(&one, 3, Change::TakeInputs).await,
+        twice(&one, 3, Change::TAKE_INPUTS).await,
         saved(4, [wrote.clone()])
     );
     // It does not wait for the run's own agent, and no runner can say it.
@@ -529,6 +532,95 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
     assert_eq!(named.title, run.title);
 }
 
+/// What subagents save and are told leaves what the agent does alone.
+pub async fn subagents_work_beside_the_agent(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    let loaded = one.load().await.unwrap();
+    assert!(loaded.events.is_empty());
+    Store::take_inputs(&one).await.unwrap();
+    let event = |event, from| Event::Subagent {
+        call_id: "h1".into(),
+        event: Box::new(event),
+        from,
+    };
+    let its = |text: &str| event(user(text), Sender::Itself);
+    let hands = Event::Assistant {
+        text: String::new(),
+        calls: vec![Call {
+            id: "h1".into(),
+            name: runner_core::subagents::TOOL.into(),
+            arguments: json!({"description": "look", "task": "Look."}),
+        }],
+        usage: Default::default(),
+        compacted: false,
+        native: Default::default(),
+    };
+    Store::append(&one, &[hands, its("Look.")], &[])
+        .await
+        .unwrap();
+
+    // The reply being written goes on through what one of them saves, also
+    // for who starts to watch then, until the agent saves something.
+    let mut watch = app.watch_run(&run.id, 0).await.unwrap();
+    let text = |text: &str| Live::Text(text.into());
+    Store::live(&one, text("Hel"));
+    loop {
+        if next(&mut watch).await == Update::Live(text("Hel")) {
+            break;
+        }
+    }
+    Store::append(&one, &[its("a note")], &[]).await.unwrap();
+    Store::live(&one, text("lo"));
+    saw(&mut watch, 4, its("a note")).await;
+    assert_eq!(next(&mut watch).await, Update::Live(text("lo")));
+    let mut late = app.watch_run(&run.id, 4).await.unwrap();
+    assert_eq!(next(&mut late).await, Update::Live(text("Hello")));
+
+    // What the user writes to one is taken without what they write to the
+    // agent, which is told to the subagents all the same.
+    app.send_message(&run.id, "And hurry").await.unwrap();
+    app.message_subagent(&run.id, "h1", "Look closer.")
+        .await
+        .unwrap();
+    let told = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+    timeout(Duration::from_secs(1), Store::wrote(&one))
+        .await
+        .unwrap();
+    let wrote = event(user("Look closer."), Sender::User);
+    let only = Change::TakeInputs {
+        only_for_subagents: true,
+    };
+    let taken = Saved {
+        waiting: vec![user("And hurry")],
+        ..saved(5, [wrote.clone()])
+    };
+    assert_eq!(twice(&one, 4, only).await, taken);
+    let none = timeout(Duration::from_millis(300), Store::wrote(&one)).await;
+    assert!(none.is_err(), "nothing more was written");
+    one.load().await.unwrap();
+    assert_eq!(Store::take_inputs(&one).await.unwrap(), [user("And hurry")]);
+
+    // One that the user stopped goes on once its agent writes to it.
+    app.stop_subagent(&run.id, "h1").await.unwrap();
+    let stopped = || timeout(Duration::from_millis(500), one.subagent_stopped("h1"));
+    stopped().await.unwrap();
+    let wakes = event(user("Go on."), Sender::Agent);
+    Store::append(&one, &[wakes], &[]).await.unwrap();
+    assert!(stopped().await.is_err(), "it was woken");
+    // And its agent is told how its work ended.
+    let reported = Event::Reported {
+        call_id: "h1".into(),
+        text: "It is done.".into(),
+    };
+    Store::append(&one, &[reported], &[]).await.unwrap();
+    told.abort();
+}
+
 /// Expect `event` next as the one numbered `seq`, or after word that no
 /// message waits for the agent.
 async fn saw_waiting_then(watch: &mut mpsc::Receiver<Update>, seq: i64, event: &Event) {
@@ -550,7 +642,7 @@ pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
     let app = app(subject);
     let (run, first) = start(subject, "go").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     let told = tokio::spawn({
         let one = one.clone();
         async move { one.stopped().await }
@@ -575,7 +667,7 @@ pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
     // One that is asking gets a runner told to stop from the start.
     let (run, first) = start(subject, "ask").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     let question = Change::Wait {
         question: Some(asked("c1")),
     };
@@ -593,7 +685,7 @@ pub async fn a_waiting_runner_gets_what_the_user_does_next(subject: &impl Subjec
     // There is work from the start, and asking again changes nothing.
     assert!(one.next().await.unwrap());
     assert!(one.next().await.unwrap());
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     let done = Change::Finish {
         outcome: Outcome::Done,
     };
@@ -608,7 +700,7 @@ pub async fn a_waiting_runner_gets_what_the_user_does_next(subject: &impl Subjec
     assert!(called(waiting).await);
     assert_eq!(status(subject, &run).await, Status::Running);
     assert_eq!(one.load().await.unwrap().events.len(), 2);
-    let taken = save(&one, 2, Change::TakeInputs).await.unwrap();
+    let taken = save(&one, 2, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [user("more")]);
 
     // So does an answer.
@@ -619,7 +711,7 @@ pub async fn a_waiting_runner_gets_what_the_user_does_next(subject: &impl Subjec
     let waiting = wait(&one).await;
     app.answer(&run.id, "c1", Answer::Once).await.unwrap();
     assert!(called(waiting).await);
-    let taken = save(&one, 4, Change::TakeInputs).await.unwrap();
+    let taken = save(&one, 4, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [answered("c1", Answer::Once, Answerer::User)]);
 
     // And Stop, for it to record how the run ended.
@@ -651,7 +743,7 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
     };
     let (run, first) = start(subject, "go").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     save(&one, 1, done()).await.unwrap();
     wait(&one).await.abort();
     subject.ended(&first, "It is gone.").await;
@@ -665,7 +757,7 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
     // hears nothing of it.
     let two = runner(subject, &second);
     assert!(two.next().await.unwrap());
-    save(&two, 2, Change::TakeInputs).await.unwrap();
+    save(&two, 2, Change::TAKE_INPUTS).await.unwrap();
     save(&two, 3, done()).await.unwrap();
     wait(&two).await.abort();
     app.send_message(&run.id, "three").await.unwrap();
@@ -676,7 +768,7 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
     assert_eq!((launched.status, launched.problem), (Status::Running, None));
     assert!(!two.next().await.unwrap());
     let three = runner(subject, &third);
-    let taken = save(&three, 4, Change::TakeInputs).await.unwrap();
+    let taken = save(&three, 4, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(taken.inputs, [user("three")]);
 
     // The same with Stop, which its successor is told.
@@ -719,7 +811,7 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
     let done = || Change::Finish {
         outcome: Outcome::Done,
     };
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     one.left_running(&left(&["npm run dev", "npm test"]))
         .await
         .unwrap();
@@ -746,7 +838,7 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
 
     // With nothing left running, Stop leaves the runner waiting.
     let two = runner(subject, &second);
-    save(&two, 2, Change::TakeInputs).await.unwrap();
+    save(&two, 2, Change::TAKE_INPUTS).await.unwrap();
     save(&two, 3, done()).await.unwrap();
     let waiting = wait(&two).await;
     app.cancel_run(&run.id).await.unwrap();
@@ -767,7 +859,7 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     let mut all = app.watch_run(&run.id, 0).await.unwrap();
     assert_eq!(next(&mut all).await, Update::Waiting(vec!["go".into()]));
 
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     saw(&mut all, 1, user("go")).await;
     assert_eq!(next(&mut all).await, Update::Waiting(vec![]));
     save(&one, 1, append([reply("one"), reply("two")]))
@@ -1071,7 +1163,7 @@ pub async fn a_deleted_run_leaves_nothing(subject: &impl Subject) {
     let (run, first) = start(subject, "go").await;
     let (kept, other) = start(subject, "other").await;
     let one = runner(subject, &first);
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     save(&one, 1, append([reply("so far")])).await.unwrap();
     live(&one, 2, [Live::Text("and".into())]).await;
     app.send_message(&run.id, "unread").await.unwrap();
@@ -1118,7 +1210,7 @@ pub async fn a_deleted_run_leaves_nothing(subject: &impl Subject) {
 
     // Other runs go on.
     let two = runner(subject, &other);
-    save(&two, 0, Change::TakeInputs).await.unwrap();
+    save(&two, 0, Change::TAKE_INPUTS).await.unwrap();
     assert_eq!(app.runs().await.unwrap().len(), 1);
     no_launch(subject).await;
 }
@@ -1151,7 +1243,7 @@ pub async fn images_go_with_what_names_them(subject: &impl Subject) {
 
     // The runner reads each with what it came with.
     let pod = runner(subject, &first);
-    let taken = twice(&pod, 0, Change::TakeInputs).await;
+    let taken = twice(&pod, 0, Change::TAKE_INPUTS).await;
     let said = [
         with("", &[&one]).event(),
         with("and these", &[&two, &one]).event(),
@@ -1201,7 +1293,7 @@ pub async fn images_go_with_what_names_them(subject: &impl Subject) {
     let its = |pictures: &[&Picture]| Event::Subagent {
         call_id: "h1".into(),
         event: Box::new(result(pictures)),
-        from_user: false,
+        from: Sender::Itself,
     };
     let bad = append(its(&[&three]), &[]);
     assert_eq!(code(save(&pod, 3, bad).await), Code::BadRequest);
@@ -1422,7 +1514,7 @@ pub async fn a_run_changes_the_setup_only_as_the_user_allowed(subject: &impl Sub
         compacted: false,
         native: Default::default(),
     };
-    save(&one, 0, Change::TakeInputs).await.unwrap();
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     save(&one, 1, append([made])).await.unwrap();
     // Not before the user is asked and says yes.
     assert_eq!(code(one.change_setup(&remember).await), Code::Forbidden);
@@ -1446,7 +1538,7 @@ pub async fn a_run_changes_the_setup_only_as_the_user_allowed(subject: &impl Sub
     app.answer(&run.id, "c1", Answer::Once).await.unwrap();
     let (second, _) = subject.launches().next().await;
     let two = runner(subject, &second);
-    save(&two, 3, Change::TakeInputs).await.unwrap();
+    save(&two, 3, Change::TAKE_INPUTS).await.unwrap();
 
     // Only what was asked, and once however often it is sent.
     let other = SetupChange::RemoveServer {
@@ -1704,7 +1796,7 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
     assert_eq!(app.move_in(&later).await.unwrap().id, run.id);
     assert_eq!(pod.pack().await.unwrap(), Some(pack("4")));
     assert_eq!(code(app.unmove(&run.id).await), Code::Conflict);
-    save(&pod, 3, Change::TakeInputs).await.unwrap();
+    save(&pod, 3, Change::TAKE_INPUTS).await.unwrap();
     let done = Change::Finish {
         outcome: Outcome::Done,
     };
@@ -1763,7 +1855,7 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
     // One that waits for an answer moves in neither direction.
     let (waiting, first) = start(subject, "Ask me").await;
     let pod = runner(subject, &first);
-    save(&pod, 0, Change::TakeInputs).await.unwrap();
+    save(&pod, 0, Change::TAKE_INPUTS).await.unwrap();
     let question = Change::Wait {
         question: Some(self::asked("c1")),
     };
@@ -2056,6 +2148,7 @@ fn saved<const N: usize>(last: i64, inputs: [Event; N]) -> Saved {
     Saved {
         last,
         inputs: inputs.into(),
+        waiting: Vec::new(),
     }
 }
 

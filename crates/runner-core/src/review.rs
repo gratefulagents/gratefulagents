@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{ChatGpt, Reply};
-use crate::event::{self, Answer, Answerer, Call, Event};
+use crate::event::{self, Answer, Answerer, Call, Event, Sender};
 use crate::{Tokens, mcp};
 
 /// The model that reviews, or None for the run's own. Codex uses
@@ -102,9 +102,11 @@ pub fn refused_too_often(events: &[Event]) -> bool {
     let (mut in_a_row, mut in_all) = (0, 0);
     for event in events {
         let event = match event {
-            Event::Subagent {
-                event, from_user, ..
-            } if *from_user || matches!(**event, Event::Answered { .. }) => event,
+            Event::Subagent { event, from, .. }
+                if *from == Sender::User || matches!(**event, Event::Answered { .. }) =>
+            {
+                event
+            }
             event => event,
         };
         match event {
@@ -215,7 +217,7 @@ fn input(
             Event::User { text, images } => messages.push(event::said(text, images.len())),
             Event::Subagent {
                 event,
-                from_user: true,
+                from: Sender::User,
                 ..
             } => {
                 if let Event::User { text, images } = &**event {

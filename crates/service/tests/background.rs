@@ -250,8 +250,10 @@ async fn a_subagent_in_the_background_is_stopped_alone() {
     let task = json!({"description": "wait", "task": "Wait."}).to_string();
     let hands = json!({"type": "function_call", "id": "fc_h1", "call_id": "h1",
                        "name": "subagent", "arguments": task, "status": "completed"});
+    let waits = json!({"type": "function_call", "id": "fc_w1", "call_id": "w1",
+                       "name": "wait_for_subagents", "arguments": "{}", "status": "completed"});
     let replies = [
-        reply(&[hands]),
+        reply(&[hands, waits]),
         runs("c1", "sleep 60"),
         says("Went on without it."),
     ];

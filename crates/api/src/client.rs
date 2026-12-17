@@ -6,14 +6,14 @@ use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
 use rig_core::providers::auth::AuthContext;
 use runner_core::changes::{Changed, Changes};
-use runner_core::event::{Answer, Event, Image, Live, Outcome};
+use runner_core::event::{Answer, Event, Image, Live, Outcome, last_own, to_subagent};
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
 use runner_core::subagents::Stops;
 use runner_core::{Store, Tokens};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::{
@@ -367,8 +367,8 @@ impl Client {
         self.change_run(run, &change).await
     }
 
-    /// Stop the subagent at work on the call `call_id` of the run, the last
-    /// one that had it go on, and let the rest go on.
+    /// Stop the subagent that the call `call_id` of the run started, and let
+    /// the rest go on.
     pub async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
         let url = self.http.url(routes::STOP_SUBAGENT, Some(run));
         let call_id = call_id.to_owned();
@@ -456,11 +456,14 @@ pub enum Told {
 pub struct RunnerClient {
     http: Http,
     run: String,
-    /// The number of the run's last event, when this runner knows it.
-    last: Arc<Mutex<Option<i64>>>,
+    /// The number of the run's last event, and of the last that is not a
+    /// subagent's, when this runner knows them.
+    last: Arc<Mutex<Option<(i64, i64)>>>,
     live: Arc<OnceLock<mpsc::Sender<(i64, Live)>>>,
     /// The subagents the user stopped alone, as far as [`Self::stopped`] heard.
     stops: Arc<Stops>,
+    /// The user wrote to the run or to one of its subagents.
+    wrote: Arc<Notify>,
 }
 
 impl RunnerClient {
@@ -491,6 +494,7 @@ impl RunnerClient {
             last: Arc::default(),
             live: Arc::default(),
             stops: Arc::default(),
+            wrote: Arc::default(),
         })
     }
 
@@ -503,7 +507,8 @@ impl RunnerClient {
     /// The run, and everything saved so far.
     pub async fn load(&self) -> Result<Loaded> {
         let loaded: Loaded = self.http.get(routes::RUNNER, Some(&self.run)).await?;
-        *lock(&self.last) = Some(loaded.events.len() as i64);
+        let last = loaded.events.len() as i64;
+        *lock(&self.last) = Some((last, last_own(&loaded.events, last).unwrap_or(0)));
         Ok(loaded)
     }
 
@@ -530,7 +535,8 @@ impl RunnerClient {
     }
 
     /// Return once this runner should stop, and why. Keeps asking through any
-    /// outage, and hears meanwhile which subagents the user stops alone.
+    /// outage, and hears meanwhile which subagents the user stops alone, and
+    /// when they write.
     pub async fn stopped(&self) -> Result<Told> {
         let mut url = self.http.url(routes::STOP, Some(&self.run));
         let mut known = 0;
@@ -546,6 +552,7 @@ impl RunnerClient {
                     subagents, changes, ..
                 }) if changes > known => {
                     self.stops.set(subagents);
+                    self.wrote.notify_one();
                     known = changes;
                 }
                 Ok(_) => {}
@@ -636,12 +643,19 @@ impl RunnerClient {
     /// sure what that is, because a save failed, it finds out first.
     async fn change(&self, change: Change) -> Result<Saved> {
         let known = *lock(&self.last);
-        let after = match known {
-            Some(last) => last,
-            None => self.load().await?.events.len() as i64,
+        let (after, own) = match known {
+            Some(known) => known,
+            None => {
+                self.load().await?;
+                lock(&self.last).unwrap_or_default()
+            }
         };
-        let saved = self.save(&Save { after, change }).await;
-        *lock(&self.last) = saved.as_ref().ok().map(|saved| saved.last);
+        let save = Save { after, change };
+        let saved = self.save(&save).await;
+        *lock(&self.last) = saved.as_ref().ok().map(|saved| {
+            let new = save.change.saves(&saved.inputs);
+            (saved.last, last_own(&new, saved.last).unwrap_or(own))
+        });
         saved
     }
 }
@@ -661,10 +675,27 @@ impl Store for RunnerClient {
     }
 
     async fn take_inputs(&self) -> anyhow::Result<Vec<Event>> {
-        Ok(self.change(Change::TakeInputs).await?.inputs)
+        Ok(self.change(Change::TAKE_INPUTS).await?.inputs)
+    }
+
+    async fn take_for_subagents(&self) -> anyhow::Result<(Vec<Event>, Vec<Event>)> {
+        let take = Change::TakeInputs {
+            only_for_subagents: true,
+        };
+        let saved = self.change(take).await?;
+        Ok((saved.inputs, saved.waiting))
+    }
+
+    /// As [`Self::stopped`] hears, while that is asked.
+    async fn wrote(&self) {
+        self.wrote.notified().await;
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> anyhow::Result<()> {
+        // One that its agent writes to is no longer stopped, here and there.
+        for woken in events.iter().filter_map(to_subagent) {
+            self.stops.change(woken, false);
+        }
         let (events, images) = (events.to_vec(), pictures.to_vec());
         self.change(Change::Append { events, images }).await?;
         Ok(())
@@ -691,7 +722,7 @@ impl Store for RunnerClient {
     }
 
     fn live(&self, live: Live) {
-        let Some(after) = *lock(&self.last) else {
+        let Some((_, after)) = *lock(&self.last) else {
             return;
         };
         let sender = self.live.get_or_init(|| {
@@ -1167,10 +1198,13 @@ impl Resume for Follow {
             Update::Saved { seq, .. } if seq != self.after + 1 => return None,
             Update::Saved { seq, event, at } => {
                 self.after = seq;
-                self.text.clear();
-                self.thinking.clear();
-                self.catching_up = false;
-                self.caught = None;
+                // One of a subagent's says nothing of the reply being written.
+                if last_own(std::slice::from_ref(&event), seq).is_some() {
+                    self.text.clear();
+                    self.thinking.clear();
+                    self.catching_up = false;
+                    self.caught = None;
+                }
                 vec![Update::Saved { seq, event, at }]
             }
             Update::Waiting(texts) if texts == self.waiting => vec![],

@@ -1127,7 +1127,7 @@ mod tests {
             secrets: Vec::new(),
         };
         let save = |after, change| Save { after, change };
-        pod.save(&save(0, Change::TakeInputs)).await.unwrap();
+        pod.save(&save(0, Change::TAKE_INPUTS)).await.unwrap();
         let append = Change::Append {
             events: vec![made],
             images: Vec::new(),
@@ -1144,7 +1144,7 @@ mod tests {
         app.answer(&run.id, "c1", Answer::Once).await.unwrap();
         let (second, _) = fixture.server.launches().next().await;
         let pod = fixture.server.runner_client(&second);
-        pod.save(&save(3, Change::TakeInputs)).await.unwrap();
+        pod.save(&save(3, Change::TAKE_INPUTS)).await.unwrap();
         let change = runner_core::setup::Change::Remember {
             text: "Keep it short.".into(),
         };

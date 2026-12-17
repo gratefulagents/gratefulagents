@@ -17,6 +17,7 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 
 [dev-dependencies]
+futures-util = "0.3.34"
 nix = { version = "0.32.0", features = ["signal"] }
 reqwest = { version = "0.13.5", default-features = false }
 rig-core = { version = "0.47.2", features = ["test-utils"] }

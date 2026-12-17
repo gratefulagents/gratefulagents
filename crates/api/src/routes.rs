@@ -77,10 +77,10 @@ pub const LIVE: &str = "/v1/runner/runs/{run}/live";
 /// POST [`crate::LeftRunning`]: show it to the user. Also while the run is not
 /// running.
 pub const COMMANDS: &str = "/v1/runner/runs/{run}/commands";
-/// GET `?changes=N`: [`crate::Stop`], as soon as the user presses Stop or the
-/// subagents they stopped changed more than N times, or after
-/// [`crate::STOP_POLL`] if neither. One that does not say N is from before
-/// they could stop a subagent alone, and is told only of Stop.
+/// GET `?changes=N`: [`crate::Stop`], as soon as the user presses Stop or
+/// [`crate::Stop::changes`] is more than N, or after [`crate::STOP_POLL`] if
+/// neither. One that does not say N is from before they could stop a subagent
+/// alone, and is told only of Stop.
 pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 /// POST: [`crate::NextWork`], as soon as the run has work for this runner, or
 /// after [`crate::STOP_POLL`] if it has none. Asking is what keeps the run's

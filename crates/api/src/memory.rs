@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runner_core::event::{Answerer, Event, Live, Outcome, Place, said};
+use runner_core::event::{Answerer, Event, Live, Outcome, Place, last_own, said, to_subagent};
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
 use runner_core::{setup, subagents};
@@ -100,9 +100,10 @@ struct Entry {
     attempt: i64,
     /// Whether the user asked the latest runner to stop.
     stop: bool,
-    /// The subagents the user stopped alone, and how often those changed.
+    /// The subagents the user stopped alone, and how often those changed or
+    /// the user wrote.
     stopped: Vec<String>,
-    stopped_changes: i64,
+    changes: i64,
     waits: Waits,
     /// Whether the latest runner was waiting and has work it has not taken up.
     called: bool,
@@ -370,30 +371,60 @@ impl Entry {
         self.images.extend(images.into_iter().map(by_id));
     }
 
-    fn take_inputs(&mut self) -> Vec<Event> {
-        let taken = std::mem::take(&mut self.inputs);
+    fn take_inputs(&mut self, only_for_subagents: bool) -> Vec<Event> {
+        let all = std::mem::take(&mut self.inputs).into_iter();
+        let (taken, rest): (Vec<Event>, Vec<Event>) =
+            all.partition(|input| !only_for_subagents || to_subagent(input).is_some());
+        self.inputs = rest;
         self.events.extend(taken.iter().cloned());
         taken
     }
 
+    /// A new reply begins, after the last event that is not a subagent's.
+    fn new_reply(&mut self) {
+        self.reply = Reply {
+            after: last_own(&self.events, self.last()).unwrap_or(0),
+            ..Reply::default()
+        };
+    }
+
+    /// What goes on waiting for the agent after `change`, if that asks.
+    fn waiting(&self, change: &Change) -> Vec<Event> {
+        match change {
+            Change::TakeInputs {
+                only_for_subagents: true,
+            } => self.inputs.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Somebody wrote to the subagent `id`, so it is no longer stopped.
+    fn woken(&mut self, id: &str) {
+        self.stopped.retain(|stopped| stopped != id);
+    }
+
     fn apply(&mut self, change: Change) -> Vec<Event> {
         match change {
-            Change::TakeInputs => self.take_inputs(),
+            Change::TakeInputs { only_for_subagents } => self.take_inputs(only_for_subagents),
             Change::Append { events, images } => {
                 self.keep(images);
+                for id in events.iter().filter_map(to_subagent) {
+                    self.woken(id);
+                    self.changes += 1;
+                }
                 self.events.extend(events);
                 Vec::new()
             }
             Change::Wait { question } => {
                 self.events.extend(question);
-                let more = self.take_inputs();
+                let more = self.take_inputs(false);
                 if more.is_empty() {
                     self.run.status = Status::Asking;
                 }
                 more
             }
             Change::Finish { outcome } => {
-                let more = self.take_inputs();
+                let more = self.take_inputs(false);
                 if outcome == Outcome::Done && !more.is_empty() {
                     return more;
                 }
@@ -420,19 +451,26 @@ impl Entry {
             let inputs = change
                 .repeated(&self.events[after as usize..])
                 .ok_or_else(conflict)?;
-            return Ok(Saved { last, inputs });
+            return Ok(Saved {
+                last,
+                inputs,
+                waiting: self.waiting(&change),
+            });
         }
         self.leads(runner)?;
-        let inputs = self.apply(change);
+        let inputs = self.apply(change.clone());
         if self.last() > last || self.run.status != Status::Running {
             self.touch();
-            self.reply = Reply {
-                after: self.last(),
-                ..Reply::default()
-            };
+            let new = &self.events[last as usize..];
+            if last_own(new, self.last()).is_some() || self.run.status != Status::Running {
+                self.new_reply();
+            }
         }
-        let last = self.last();
-        Ok(Saved { last, inputs })
+        Ok(Saved {
+            last: self.last(),
+            inputs,
+            waiting: self.waiting(&change),
+        })
     }
 }
 
@@ -554,7 +592,7 @@ impl Server for Memory {
             attempt: 0,
             stop: false,
             stopped: Vec::new(),
-            stopped_changes: 0,
+            changes: 0,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -611,7 +649,7 @@ impl Server for Memory {
             attempt: 0,
             stop: false,
             stopped: Vec::new(),
-            stopped_changes: 0,
+            changes: 0,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -750,6 +788,7 @@ impl Server for Memory {
                 return Err(gone_from(Place::Cloud));
             }
             entry.inputs.push(message.event());
+            entry.changes += 1;
             entry.keep(message.images);
             entry.touch();
             let idle = entry.run.status != Status::Running;
@@ -801,12 +840,10 @@ impl Server for Memory {
             if moved_away(&entry.events, Place::Cloud) {
                 return Err(gone_from(Place::Cloud));
             }
-            let (message, call_id) = message_to(&entry.events, &message)?;
-            if let Some(at) = entry.stopped.iter().position(|id| *id == call_id) {
-                entry.stopped.remove(at);
-                entry.stopped_changes += 1;
-            }
-            entry.inputs.push(message);
+            let left = message_to(&entry.events, &message)?;
+            entry.woken(&message.call_id);
+            entry.inputs.push(left);
+            entry.changes += 1;
             entry.touch();
             let idle = entry.run.status != Status::Running;
             Ok(((), if idle { entry.resume(false) } else { None }))
@@ -818,7 +855,7 @@ impl Server for Memory {
             let known = entry.stopped.iter().any(|id| id == call_id);
             if entry.run.status == Status::Running && !known {
                 entry.stopped.push(call_id.to_owned());
-                entry.stopped_changes += 1;
+                entry.changes += 1;
             }
             Ok(((), None))
         })
@@ -893,11 +930,11 @@ impl Server for Memory {
                 let mut state = self.shared.lock();
                 let entry = state.entry(&runner.run)?;
                 entry.leads(runner)?;
-                if entry.stop || entry.stopped_changes > known {
+                if entry.stop || entry.changes > known {
                     return Ok(Stop {
                         stop: entry.stop,
                         subagents: entry.stopped.clone(),
-                        changes: entry.stopped_changes,
+                        changes: entry.changes,
                     });
                 }
             }
@@ -1172,9 +1209,14 @@ async fn follow(shared: Arc<Shared>, run: String, mut after: i64, sender: mpsc::
                 waiting = Some(now);
             }
             let reply = &entry.reply;
-            if reply.after == after {
-                let (more, now) =
-                    catch_up(shown, after, reply.restarts, &reply.thinking, &reply.text);
+            if reply.after <= after {
+                let (more, now) = catch_up(
+                    shown,
+                    reply.after,
+                    reply.restarts,
+                    &reply.thinking,
+                    &reply.text,
+                );
                 updates.extend(more);
                 shown = Some(now);
             }

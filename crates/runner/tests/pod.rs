@@ -848,11 +848,14 @@ async fn a_subagent_reaches_github_through_the_same_gate() {
     let push = "git checkout -q -b helper && echo x > hello.txt && git commit -qam x && \
                 git push origin helper 2>&1";
     world.model.script([
-        reply(&[call(
-            "c1",
-            "subagent",
-            json!({"description": "push it", "task": task}),
-        )]),
+        reply(&[
+            call(
+                "c1",
+                "subagent",
+                json!({"description": "push it", "task": task}),
+            ),
+            call("w1", "wait_for_subagents", json!({})),
+        ]),
         reply(&[shell("s1", push)]),
         reply(&[says(
             r#"{"decision": "deny", "reason": "The user said not to push."}"#,
@@ -1692,7 +1695,10 @@ async fn a_subagent_is_stopped_alone() {
     let command = format!("echo $$ >> {}; sleep 300", pids.display());
     let task = json!({"description": "wait", "task": "Wait."});
     world.model.script([
-        reply(&[call("h1", "subagent", task)]),
+        reply(&[
+            call("h1", "subagent", task),
+            call("w1", "wait_for_subagents", json!({})),
+        ]),
         reply(&[shell("c1", &command)]),
         reply(&[says("I went on without it.")]),
     ]);
@@ -1703,20 +1709,12 @@ async fn a_subagent_is_stopped_alone() {
     client.stop_subagent(&run.id, "h1").await.unwrap();
     let events = saved(&until(&client, &run, finished).await);
     assert!(gone(&started, Duration::from_secs(1)).await);
-    let (status, output) = events
-        .iter()
-        .find_map(|event| match event {
-            Event::ToolResult {
-                call_id,
-                status,
-                output,
-                ..
-            } if call_id == "h1" => Some((*status, output)),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(status, ToolStatus::Interrupted);
-    assert!(output.starts_with("The user stopped this subagent, and it alone."));
+    let told = events.iter().find_map(|event| match event {
+        Event::Reported { call_id, text } if call_id == "h1" => Some(text),
+        _ => None,
+    });
+    let told = told.unwrap();
+    assert!(told.contains("The user stopped the subagent h1"), "{told}");
     assert_eq!(world.status(&run).await, Status::Done);
 }
 

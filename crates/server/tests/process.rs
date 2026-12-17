@@ -333,7 +333,7 @@ mod postgres {
         let one = runner_client(&server.url(), &runner);
         let take = Save {
             after: 0,
-            change: Change::TakeInputs,
+            change: Change::TAKE_INPUTS,
         };
         one.save(&take).await.unwrap();
 

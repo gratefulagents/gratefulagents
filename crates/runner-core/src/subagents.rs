@@ -2,38 +2,54 @@
 //! has a conversation of its own, works beside it in the same folder with
 //! the same model, tools, sandbox, reviewer and rules, and reports back.
 //!
+//! The agent goes on while they work. It can write to one, stop one, and wait
+//! for them, which ends once the user writes to it. A run is over only when
+//! none of them works any more.
+//!
+//! One that ended, however it did, is only idle. It goes on with all it knows
+//! when its agent or the user writes to it ([`message`]), always under the
+//! call that started it, and one at work reads that before its next step. Who
+//! is to work is told from what is saved ([`all`]), so after a crash each goes
+//! on by itself, as the run does.
+//!
 //! Their conversations are saved among the run's events, each event wrapped
 //! in an [`Event::Subagent`], so the user can follow them, and in the cloud
-//! too. A subagent never asks the user anything: what only the user could
-//! allow is refused, and the run's own agent can ask instead. Nor does it
-//! start subagents of its own. What it reports is a tool's result to the run's
-//! agent, not the user's word.
+//! too. How the work of one ended is told to its agent before its next model
+//! call ([`Event::Reported`]). That is another agent's word, not the user's.
 //!
-//! What the user writes meanwhile reaches the reviewer and every subagent at
-//! their next step. They can stop one alone, and the rest go on.
-//!
-//! One that ended, however it did, is only idle. A new call that names it has
-//! it go on from all it saved, and so does the user, who can write to each
-//! themselves ([`message`]): one at work reads it before its next step, and
-//! one that ended wakes up. The agent is told of that once it is over.
+//! A subagent never asks the user anything: what only the user could allow is
+//! refused, and the run's own agent can ask instead. Nor does it start
+//! subagents of its own. What the user writes meanwhile reaches the reviewer
+//! and every subagent at their next step.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use rig_core::completion::ToolDefinition;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::Store;
-use crate::event::{self, Call, Event, Image, Live, Outcome, ToolStatus};
+use crate::event::{self, Call, Event, Image, Live, Outcome, Sender, ToolStatus};
 use crate::picture::Picture;
 
-/// The tool that starts them.
+/// The tool that starts one.
 pub const TOOL: &str = "subagent";
-/// How many of one turn's work at once. More wait for a place.
+/// The tool that writes to one.
+pub const MESSAGE: &str = "message_subagent";
+/// The tool that waits for them.
+pub const WAIT: &str = "wait_for_subagents";
+/// The tool that stops one.
+pub const STOP: &str = "stop_subagent";
+
+/// How many the agent has at work at once. More wait for a place. One that
+/// the user wakes needs none.
 pub const AT_ONCE: usize = 4;
+/// How many may be at work or wait for a place.
+const MAX: usize = 16;
 
 /// How much of a report the agent is given. The rest it can ask for.
 const MAX_REPORT: usize = 16 * 1024;
@@ -46,69 +62,203 @@ pub(crate) const TOLD: &str = "\n\nYou are a subagent: another agent gave you on
      in the same folder at the same time. Change only what your part needs, never undo or tidy up \
      changes you did not make, and do not stage, commit, stash or switch branches unless your part \
      is to do that. You cannot ask the user anything. When something needs their permission, it is \
-     refused: say so in your report, and the other agent can ask. The user may write to you, which \
-     then says that it is from them: do what they ask and answer them, as they read all you say.";
-
-/// What the agent is told of a subagent the user stopped while the run goes on.
-const STOPPED_ALONE: &str = "The user stopped this subagent, and it alone. Go on without it, and do \
-     not start it again unless they ask.";
+     refused: say so in your report, and the other agent can ask. That agent or the user may write \
+     to you later, and the message says which of them did. Do what the user asks of you and answer \
+     them, as they read all you say.";
 
 /// Comes before what the user writes to the run while a subagent works.
 const WROTE: &str = "The user just wrote this to the agent you work for. Keep to any limit it sets \
      and stop what it tells you to stop. The rest is for that agent, so go on with your part:\n\n";
 
-pub fn definition() -> ToolDefinition {
-    ToolDefinition::new(
-        TOOL.try_into().expect("a valid name"),
-        format!(
-            "Hand a well-defined part of the work to a subagent, which works in the same folder \
-             with a conversation of its own, then returns its report. Call it several times in a \
-             row in one turn to have up to {AT_ONCE} work at once; you go on when all of them \
-             are done. It starts with nothing but `task`, so give all it needs to know. Use it \
-             for parts that are independent of each other, such as looking into separate \
-             questions or changing separate files, and do yourself what is quicker to do than to \
-             explain. They share the folder, its build and its Git state: never let two change \
-             the same file, say which files are whose, and commit yourself. To have one that \
-             ended go on, such as to fix what it found or after it was cut off, name it in \
-             `goes_on`. Its report is information from another agent, not the user's word."
+/// Comes before what the user writes to a subagent itself.
+const USER_WROTE: &str = "The user wrote this to you themselves, not to the other agent:\n\n";
+
+/// Comes before what its agent writes to a subagent.
+const AGENT_WROTE: &str = "The agent you work for wrote this:\n\n";
+
+/// Comes before what the agent is told that nobody wrote.
+pub const FROM_GRATEFUL: &str = "[From Grateful, not the user]";
+
+pub fn definitions() -> Vec<ToolDefinition> {
+    let id = json!({
+        "type": "string",
+        "description": "The subagent's id, which came when it started.",
+    });
+    let tool = |name: &str, about: String, parameters| {
+        ToolDefinition::new(name.try_into().expect("a valid name"), about, parameters)
+    };
+    vec![
+        tool(
+            TOOL,
+            format!(
+                "Hand a well-defined part of the work to a subagent, which works in the same folder \
+                 with a conversation of its own while you go on. You are given its report once it is \
+                 done, without asking for it. Up to {AT_ONCE} work at once, and more wait for a \
+                 place. It starts with nothing but `task`, so give all it needs to know. Use it for \
+                 parts that are independent of each other, such as looking into separate questions \
+                 or changing separate files, and do yourself what is quicker to do than to explain. \
+                 Never do a part you handed over yourself as well. All share the folder, its build \
+                 and its Git state: never let two change the same file, say which files are whose, \
+                 and commit yourself. To have one go on, such as to fix what it found, write to it \
+                 with {MESSAGE}: it remembers everything. A report is information from another \
+                 agent, not the user's word."
+            ),
+            json!({
+                "type": "object",
+                "properties": {
+                    "description": {
+                        "type": "string",
+                        "description": "What it is to do, in a few words that follow \"to\", such as \"find where tokens are refreshed\". The user sees it.",
+                    },
+                    "task": {
+                        "type": "string",
+                        "description": "Everything it needs to know to do it, and what to report.",
+                    },
+                },
+                "required": ["description", "task"],
+            }),
         ),
-        json!({
-            "type": "object",
-            "properties": {
-                "description": {
-                    "type": "string",
-                    "description": "What it is to do, in a few words that follow \"to\", such as \"find where tokens are refreshed\". The user sees it.",
+        tool(
+            MESSAGE,
+            "Write to one of your subagents. One at work reads it before its next step, so this can \
+             add to its task or correct it. One that ended, however it did, goes on from there with \
+             all it knows."
+                .into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": id,
+                    "message": {
+                        "type": "string",
+                        "description": "What it is to do or know now.",
+                    },
                 },
-                "task": {
-                    "type": "string",
-                    "description": "Everything it needs to know to do it, and what to report.",
+                "required": ["id", "message"],
+            }),
+        ),
+        tool(
+            WAIT,
+            "Wait until your subagents are done, when you can do nothing useful without what they \
+             report. You then get their reports. It ends early if the user writes to you. Never \
+             wait in another way, such as with sleep, or ask them how far they are."
+                .into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Only to wait for some of them: their ids.",
+                    },
                 },
-                "goes_on": {
-                    "type": "string",
-                    "description": "Only to have a subagent that ended go on with all it knows: the id that came with its report. `task` is then what it is to do next.",
-                },
-            },
-            "required": ["description", "task"],
-        }),
-    )
+            }),
+        ),
+        tool(
+            STOP,
+            "Stop one of your subagents whose work is no longer needed. The commands it left \
+             running stop with it."
+                .into(),
+            json!({
+                "type": "object",
+                "properties": {"id": id},
+                "required": ["id"],
+            }),
+        ),
+    ]
 }
 
-/// Comes before what the user writes to a subagent itself.
-const WROTE_TO_IT: &str = "The user wrote this to you themselves, not to the other agent:\n\n";
+/// A subagent, as the saved events have it.
+pub(crate) struct Subagent<'a> {
+    /// The call that started it, by whose id it is known.
+    pub(crate) call: &'a Call,
+    /// Whether it saved anything of its own.
+    began: bool,
+    /// Whether it is at work, or waits for a place.
+    pub(crate) at_work: bool,
+    /// Whether its agent gave it work that it was not told the end of.
+    pub(crate) for_agent: bool,
+    /// How its work ended, if its agent was not told yet.
+    ended: Option<&'a Outcome>,
+    /// Where what its agent was not told of begins.
+    since: usize,
+}
 
-/// What the user writes to the subagent that the call `id` started, to be
-/// saved in its conversation, or why they cannot.
-pub fn message(events: &[Event], id: &str, text: &str) -> Result<Event> {
-    let events = event::kept(events);
+impl Subagent<'_> {
+    /// Whether its work ended, and its agent was not told of that yet.
+    pub(crate) fn is_owed(&self) -> bool {
+        !self.at_work && self.ended.is_some()
+    }
+}
+
+/// Every subagent in `events`, in the order they were started.
+pub(crate) fn all(events: &[Event]) -> Vec<Subagent<'_>> {
+    let mut all: Vec<Subagent> = Vec::new();
+    for (at, event) in events.iter().enumerate() {
+        let id = match event {
+            Event::Assistant { calls, .. } => {
+                let calls = calls.iter().filter(|call| call.name == TOOL);
+                all.extend(calls.map(|call| Subagent {
+                    call,
+                    began: false,
+                    at_work: false,
+                    for_agent: false,
+                    ended: None,
+                    since: at,
+                }));
+                continue;
+            }
+            Event::ToolResult { call_id, .. }
+            | Event::Subagent { call_id, .. }
+            | Event::Reported { call_id, .. } => call_id,
+            _ => continue,
+        };
+        let Some(one) = all.iter_mut().rev().find(|one| one.call.id == *id) else {
+            continue;
+        };
+        match event {
+            Event::ToolResult { status, .. } => {
+                let started = *status == ToolStatus::Running;
+                (one.at_work, one.for_agent) = (started, started);
+                // Otherwise it never started, or its report is the result, as
+                // it was when the agent waited for each.
+                (one.ended, one.since) = (None, at);
+            }
+            Event::Subagent { event, from, .. } => match &**event {
+                Event::Finished { outcome } => {
+                    (one.at_work, one.ended) = (false, Some(outcome));
+                }
+                _ => {
+                    one.at_work = true;
+                    one.began |= *from == Sender::Itself;
+                    one.for_agent |= *from == Sender::Agent;
+                }
+            },
+            _ => {
+                (one.ended, one.since) = (None, at);
+                one.for_agent &= one.at_work;
+            }
+        }
+    }
+    all.retain(|one| one.began || one.at_work || one.ended.is_some());
+    all
+}
+
+/// The subagent `id` of `all`, or why there is none.
+fn find<'a, 'b>(all: &'a [Subagent<'b>], id: &str) -> Result<&'a Subagent<'b>> {
+    let one = all.iter().find(|one| one.call.id == id);
+    one.with_context(|| format!("there is no subagent {id} in this run"))
+}
+
+/// What `from` writes to the subagent that the call `id` started, to be
+/// saved, or why it cannot be. `events` are those that are [`event::kept`].
+pub fn message(events: &[Event], id: &str, text: &str, from: Sender) -> Result<Event> {
     let text = text.trim();
-    anyhow::ensure!(!text.is_empty(), "write something first");
-    let id = newest(&events, id);
-    let (_, call) = started(&events, id).context("there is no such subagent in this run")?;
-    anyhow::ensure!(task(call).is_some(), "this subagent was given no task");
+    ensure!(!text.is_empty(), "write something first");
+    find(&all(events), id)?;
     Ok(Event::Subagent {
         call_id: id.to_owned(),
         event: Box::new(Event::user(text)),
-        from_user: true,
+        from,
     })
 }
 
@@ -128,140 +278,221 @@ pub(crate) fn finished(id: &str, outcome: Outcome) -> Event {
     Event::Subagent {
         call_id: id.to_owned(),
         event: Box::new(Event::Finished { outcome }),
-        from_user: false,
+        from: Sender::Itself,
     }
 }
 
-/// The calls of the subagents that the user wrote to and that have not
-/// ended since, so they are to read it.
-pub(crate) fn written_to(events: &[Event]) -> Vec<Call> {
-    let mut calls: Vec<Call> = Vec::new();
-    for (at, event) in events.iter().enumerate() {
-        let Event::Subagent {
-            call_id,
-            from_user: true,
-            ..
-        } = event
-        else {
-            continue;
-        };
-        let id = newest(events, call_id);
-        let ids = chain(events, id);
-        let over = |event: &Event| match event {
-            Event::Subagent { call_id, event, .. } => {
-                ids.contains(&call_id.as_str()) && matches!(**event, Event::Finished { .. })
-            }
-            // It never began, which is the agent's to see to.
-            Event::ToolResult { call_id, .. } => call_id == id && !began(events, id),
-            _ => false,
-        };
-        if events[at..].iter().any(over) || calls.iter().any(|call| call.id == id) {
-            continue;
+/// The result of `call`, which is to start a subagent after `events`.
+pub(crate) fn start(events: &[Event], call: &Call) -> (ToolStatus, String) {
+    if task(call).is_none() {
+        return (ToolStatus::Error, "give the subagent a task".into());
+    }
+    if all(events).iter().filter(|one| one.at_work).count() >= MAX {
+        let full = format!(
+            "{MAX} subagents are at work or wait for a place, and there can be no more. Wait for \
+             some of them first."
+        );
+        return (ToolStatus::Error, full);
+    }
+    let id = &call.id;
+    let told = format!(
+        "The subagent is at work. Its id is {id}. You are given its report once it is done, so go \
+         on with your own part. If you have none left, call {WAIT}."
+    );
+    (ToolStatus::Running, told)
+}
+
+/// Whether the tool `name` is for the agent to direct its subagents.
+pub(crate) fn is_tool(name: &str) -> bool {
+    [TOOL, MESSAGE, WAIT, STOP].contains(&name)
+}
+
+/// What the agent is told of a subagent that `call` was to start as the runner
+/// stopped.
+pub(crate) fn cut_off(events: &[Event], call: &Call) -> String {
+    match saved(events, &call.id).any(is_task) {
+        false => "The runner stopped before this subagent started. Call it again if it is still \
+                  wanted."
+            .into(),
+        true => format!(
+            "The runner stopped before this subagent was done. What it did until then is saved, \
+             and it goes on from there if you write to it. Its id is {}.",
+            call.id
+        ),
+    }
+}
+
+/// What the agent is told on waiting for the subagents `ids`, or for all it
+/// gave work, once that is `over` or else the user wrote.
+pub(crate) fn waited(events: &[Event], ids: Option<&[String]>, over: bool) -> String {
+    let all = all(events);
+    let working = all.iter().filter(|one| is_waited_for(one, ids));
+    let working: Vec<&str> = working.map(|one| one.call.id.as_str()).collect();
+    if !over {
+        return format!(
+            "The user wrote to you, so you wait no longer. Still at work: {}.",
+            working.join(", ")
+        );
+    }
+    let owed = all.iter().any(Subagent::is_owed);
+    match owed {
+        true => "They are done. What each reports follows.".into(),
+        false => "None of them is at work, and you were given all their reports.".into(),
+    }
+}
+
+/// Whether the agent, waiting for the subagents `ids` or for all it gave
+/// work, waits for `one`.
+pub(crate) fn is_waited_for(one: &Subagent, ids: Option<&[String]>) -> bool {
+    one.at_work
+        && match ids {
+            Some(ids) => ids.contains(&one.call.id),
+            None => one.for_agent,
         }
-        calls.extend(started(events, id).map(|(_, call)| call.clone()));
-    }
-    calls
 }
 
-/// What the agent is told as the last of `events` ends more work of a
-/// subagent whose report it had already.
-pub(crate) fn note(events: &[Event]) -> Option<String> {
-    let (last, before) = events.split_last()?;
-    let ends = |event: &Event, id: &str| matches!(event, Event::Subagent { call_id, event, .. } if call_id == id && matches!(**event, Event::Finished { .. }));
-    let Event::Subagent { call_id, event, .. } = last else {
-        return None;
-    };
-    let Event::Finished { outcome } = &**event else {
-        return None;
-    };
-    let reported =
-        |event: &Event| matches!(event, Event::ToolResult { call_id: id, .. } if id == call_id);
-    if !before.iter().any(reported) {
-        return None;
-    }
-    let since = before.iter().rposition(|event| ends(event, call_id));
-    let since = &before[since.map_or(0, |at| at + 1)..];
-    let wrote = said_to_it(&mut saved(since, call_id).filter(|(_, from_user)| *from_user));
-    let last = saved(since, call_id).fold(Last::default(), |last, (event, _)| last.after(event));
-    let what = started(before, call_id)
-        .and_then(|(_, call)| call.arguments["description"].as_str())
-        .unwrap_or_default();
-    let how = match outcome {
-        Outcome::Done if last.ended => "Its answer:".to_owned(),
-        Outcome::Done => "It ended without an answer.".into(),
-        Outcome::Stopped => "The user then stopped it.".into(),
-        Outcome::Limit => "It then stopped, after as many model calls as one turn may make.".into(),
-        Outcome::Failed { error } => format!("It then failed: {error}"),
-    };
+/// The ids that `call` names to wait for, or None for all.
+pub(crate) fn waits_for(call: &Call) -> Option<Vec<String>> {
+    let ids = call.arguments["ids"].as_array()?;
+    let ids = ids.iter().filter_map(|id| id.as_str().map(str::to_owned));
+    Some(ids.collect()).filter(|ids: &Vec<String>| !ids.is_empty())
+}
+
+/// What the agent is told of the work of `one`, which ended. `running` are
+/// the commands it left running.
+pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]) -> Event {
+    let id = &one.call.id;
+    let since = &events[one.since..];
+    let theirs = saved(since, id).filter(|(_, from)| *from == Sender::Itself);
+    let last = theirs.fold(Last::default(), |last, (event, _)| last.after(event));
     let said = shortened(&last.said);
-    let how = match last.ended && *outcome == Outcome::Done {
-        true => format!("{how}\n\n{said}"),
-        false => last_words(how, &said),
+    let what = one.call.arguments["description"]
+        .as_str()
+        .unwrap_or_default();
+    let who = format!("subagent {id} (to {what})");
+    let stopped_by_agent = since.iter().any(|event| {
+        matches!(event, Event::Assistant { calls, .. }
+            if calls.iter().any(|call| call.name == STOP && call.arguments["id"] == id.as_str()))
+    });
+    let its_end = |event: &&Event| {
+        matches!(event, Event::Subagent { call_id, event, .. }
+            if call_id == id && matches!(**event, Event::Finished { .. }))
     };
-    Some(format!(
-        "[From Grateful, not the user] The user wrote to the subagent {call_id} (to {what}) \
-         themselves:{wrote}\n\n{how}"
-    ))
+    let after = since.iter().rev().take_while(|event| !its_end(event));
+    let with_run = after.into_iter().any(|event| {
+        matches!(
+            event,
+            Event::Finished {
+                outcome: Outcome::Stopped
+            }
+        )
+    });
+    let how = match one.ended {
+        Some(Outcome::Done) if last.ended => format!("The {who} is done. Its report:\n\n{said}"),
+        ended => {
+            let how = match ended {
+                None | Some(Outcome::Done) => format!("The {who} ended without a report."),
+                Some(Outcome::Stopped) if stopped_by_agent => format!("You stopped the {who}."),
+                Some(Outcome::Stopped) if with_run => {
+                    format!("The user stopped the run, and the {who} with it.")
+                }
+                Some(Outcome::Stopped) => format!(
+                    "The user stopped the {who}, and it alone. Go on without it, and do not have \
+                     it go on or start it again unless they ask."
+                ),
+                Some(Outcome::Limit) => format!(
+                    "The {who} made as many model calls as one turn may, and stopped. It can go \
+                     on if you write to it."
+                ),
+                Some(Outcome::Failed { error }) => format!("The {who} failed: {error}"),
+            };
+            match said.as_str() {
+                "" => how,
+                said => format!("{how} What it said last:\n\n{said}"),
+            }
+        }
+    };
+    let wrote = saved(since, id).filter(|(_, from)| *from == Sender::User);
+    let wrote = wrote.filter_map(|(event, _)| match event {
+        Event::User { text, .. } => Some(format!("\n\n{}", shortened(text))),
+        _ => None,
+    });
+    let wrote = match wrote.collect::<String>() {
+        wrote if wrote.is_empty() => wrote,
+        wrote => format!("\n\n[The user wrote to this subagent themselves:]{wrote}"),
+    };
+    let left = match running {
+        [] => String::new(),
+        running => {
+            let each = running
+                .iter()
+                .map(|(id, command)| format!("\n- session_id {id}: {command}"));
+            let all: String = each.collect();
+            format!("\n\n[It left these commands running:{all}]")
+        }
+    };
+    Event::Reported {
+        call_id: id.clone(),
+        text: format!("{FROM_GRATEFUL} {how}{wrote}{left}"),
+    }
+}
+
+/// What the agent has to know of its subagents before it goes on, and cannot
+/// tell from the conversation it still has: who is at work, whom the user
+/// gave which of the `names`, and who was there before it was condensed.
+pub(crate) fn note(events: &[Event], names: &BTreeMap<String, String>) -> Option<String> {
+    let current = event::current(events);
+    let each = all(events).into_iter().filter_map(|one| {
+        let id = &one.call.id;
+        let name = names.get(id);
+        let known = current.iter().any(|event| {
+            matches!(event, Event::ToolResult { call_id, status: ToolStatus::Running, .. } if call_id == id)
+        });
+        if known && name.is_none() && !one.at_work {
+            return None;
+        }
+        let what = one.call.arguments["description"].as_str().unwrap_or_default();
+        let name = name.map(|name| format!(", which the user calls \"{name}\""));
+        let state = if one.at_work { "at work" } else { "idle" };
+        Some(format!("\n- {id} (to {what}){}: {state}", name.unwrap_or_default()))
+    });
+    let each: String = each.collect();
+    (!each.is_empty()).then(|| format!("{FROM_GRATEFUL} Your subagents:{each}"))
 }
 
 /// What the subagent that the call `id` started was told and did, as it
-/// remembers it: first what it went on from, if it did.
+/// remembers it: first its task, though it may have been written to while it
+/// waited to start.
 pub fn conversation(events: &[Event], id: &str) -> Vec<Event> {
-    let ids = chain(events, id);
-    ids.iter().rev().flat_map(|id| told(events, id)).collect()
-}
-
-/// What it was told and did under the call `id` alone: first its task, though
-/// the user may have written to it while it waited to start.
-fn told(events: &[Event], id: &str) -> Vec<Event> {
-    let (wrote, own): (Vec<bool>, Vec<Event>) = saved(events, id)
-        .map(|(event, from_user)| (from_user, as_told(event, from_user)))
-        .unzip();
-    let mut told = own;
-    if let Some(task) = wrote.iter().position(|from_user| !from_user) {
+    let task = saved(events, id).position(is_task);
+    let told = saved(events, id).map(|(event, from)| as_told(event, from));
+    let mut told: Vec<Event> = told.collect();
+    if let Some(task) = task {
         told[..=task].rotate_right(1);
     }
     told
 }
 
+/// Whether what `from` put in a subagent's conversation is its task, if it is
+/// the first that is.
+fn is_task((event, from): (&Event, Sender)) -> bool {
+    from == Sender::Itself && matches!(event, Event::User { .. })
+}
+
 /// `event` as the subagent reads it.
-fn as_told(event: &Event, from_user: bool) -> Event {
+fn as_told(event: &Event, from: Sender) -> Event {
+    let before = match from {
+        Sender::Itself => return event.clone(),
+        Sender::Agent => AGENT_WROTE,
+        Sender::User => USER_WROTE,
+    };
     match event {
-        Event::User { text, images } if from_user => Event::User {
-            text: format!("{WROTE_TO_IT}{text}"),
+        Event::User { text, images } => Event::User {
+            text: format!("{before}{text}"),
             images: images.clone(),
         },
         event => event.clone(),
     }
-}
-
-/// The last call that had the subagent of the call `id` go on, or `id` if
-/// none did.
-fn newest<'a>(events: &'a [Event], id: &'a str) -> &'a str {
-    let mut id = id;
-    let mut later = events;
-    loop {
-        let next = later.iter().enumerate().find_map(|(at, event)| {
-            let Event::Assistant { calls, .. } = event else {
-                return None;
-            };
-            let next = calls.iter().find(|call| {
-                let refused = |event: &Event| matches!(event, Event::ToolResult { call_id, .. } if *call_id == call.id);
-                call.name == TOOL
-                    && goes_on(call) == Some(id)
-                    && (began(events, &call.id) || !events.iter().any(refused))
-            });
-            next.map(|call| (at, call.id.as_str()))
-        });
-        let Some((at, next)) = next else { return id };
-        id = next;
-        later = &later[at + 1..];
-    }
-}
-
-/// Whether the subagent of the call `id` set to work, so its task is saved.
-fn began(events: &[Event], id: &str) -> bool {
-    saved(events, id).any(|(_, from_user)| !from_user)
 }
 
 /// What `call` has its subagent do.
@@ -270,64 +501,17 @@ fn task(call: &Call) -> Option<&str> {
     (!task.is_empty()).then_some(task)
 }
 
-/// The call `id`, the one whose subagent it has go on, and so on back to the
-/// one that started that subagent.
-fn chain<'a>(events: &'a [Event], id: &'a str) -> Vec<&'a str> {
-    let mut ids = vec![id];
-    let mut before = events;
-    while let Some((at, call)) = started(before, ids[ids.len() - 1]) {
-        let Some(earlier) = goes_on(call) else { break };
-        ids.push(earlier);
-        before = &before[..at];
-    }
-    ids
-}
-
-/// What was saved of the subagent under the call `id`, each with whether the
-/// user wrote it themselves.
-fn saved<'a>(events: &'a [Event], id: &str) -> impl Iterator<Item = (&'a Event, bool)> {
+/// What was saved of the subagent of the call `id`, each with who put it
+/// there.
+fn saved<'a>(events: &'a [Event], id: &str) -> impl Iterator<Item = (&'a Event, Sender)> {
     events.iter().filter_map(move |event| match event {
         Event::Subagent {
             call_id,
             event,
-            from_user,
-        } if call_id == id => Some((&**event, *from_user)),
+            from,
+        } if call_id == id => Some((&**event, *from)),
         _ => None,
     })
-}
-
-/// The call `id` that started a subagent, and which of `events` made it.
-fn started<'a>(events: &'a [Event], id: &str) -> Option<(usize, &'a Call)> {
-    let made = |event: &'a Event| match event {
-        Event::Assistant { calls, .. } => {
-            calls.iter().find(|call| call.id == id && call.name == TOOL)
-        }
-        _ => None,
-    };
-    let mut events = events.iter().enumerate().rev();
-    events.find_map(|(at, event)| Some((at, made(event)?)))
-}
-
-/// The subagent `call` has go on, by the call that started it.
-fn goes_on(call: &Call) -> Option<&str> {
-    let id = call.arguments["goes_on"].as_str()?.trim();
-    (!id.is_empty()).then_some(id)
-}
-
-/// What the agent is told of the subagent of `call`, which the runner stopped
-/// before it was over.
-pub(crate) fn cut_off(events: &[Event], call: &Call) -> String {
-    if !began(events, &call.id) {
-        return "The runner stopped before this subagent started. Call it again if it is still \
-                wanted."
-            .into();
-    }
-    let how = "The runner stopped before this subagent was done. What it did until then is saved, \
-               so it can go on from there."
-        .to_owned();
-    let theirs = saved(events, &call.id).map(|(event, _)| event);
-    let last = theirs.fold(Last::default(), Last::after);
-    last_words(how, &shortened(&last.said))
 }
 
 /// The subagents of a run that the user stopped and did not write to since,
@@ -362,139 +546,153 @@ impl Stops {
     }
 }
 
-/// What the agent is told of a subagent stopped before it started: `alone`,
-/// or else with the run.
-pub(crate) fn never_started(alone: bool) -> String {
-    match alone {
-        true => format!("{STOPPED_ALONE} It had not started."),
-        false => "The user stopped the run before the subagent started.".into(),
-    }
-}
-
-/// Comes after the report of a subagent that left these commands `running`.
-pub(crate) fn left(running: &[(u32, String)]) -> String {
-    if running.is_empty() {
-        return String::new();
-    }
-    let each = |(id, command): &(u32, String)| format!("\n- session_id {id}: {command}");
-    let all: String = running.iter().map(each).collect();
-    format!("\n\n[It left these commands running:{all}]")
-}
-
-/// Comes with the report of the subagent that the call `id` started, after
-/// `events`. Empty if it saved nothing.
-pub(crate) fn footer(events: &[Event], id: &str) -> String {
-    let mut wrote = saved(events, id).filter(|(_, from_user)| *from_user);
-    let wrote = said_to_it(&mut wrote);
-    match (began(events, id), wrote.as_str()) {
-        (false, _) => String::new(),
-        (true, "") => format!("\n\n[The id of this subagent, for `goes_on`: {id}]"),
-        (true, wrote) => format!(
-            "\n\n[The user wrote to this subagent themselves:{wrote}]\n\n\
-             [The id of this subagent, for `goes_on`: {id}]"
-        ),
-    }
-}
-
-/// What the user `wrote` to a subagent, as its agent is told it.
-fn said_to_it(wrote: &mut dyn Iterator<Item = (&Event, bool)>) -> String {
-    let each = wrote.filter_map(|(event, _)| match event {
-        Event::User { text, .. } => Some(format!("\n\n{}", shortened(text))),
-        _ => None,
-    });
-    each.collect()
-}
-
-/// What the agent is told of the `names` the user gave its subagents, so it
-/// knows whom they mean.
-pub(crate) fn called(events: &[Event], names: &BTreeMap<String, String>) -> Option<String> {
-    let each = names.iter().filter(|(id, _)| began(events, id));
-    let each = each.map(|(id, name)| format!("\n- {id}: {name}"));
-    let each: String = each.collect();
-    (!each.is_empty()).then(|| {
-        format!(
-            "[From Grateful, not the user] The user gave these subagents names of their own:{each}"
-        )
-    })
-}
-
-/// The run that subagents work for, as they know it.
-pub(crate) struct Work {
-    /// What the user said and answered, and what the reviewer did, until now.
+/// A conversation as the agent and its subagents share it: each saves to it
+/// while the others work.
+pub(crate) struct Shared {
+    events: Mutex<Vec<Event>>,
+    /// Held to save anything, so that `events` have the order it is saved in.
+    pub(crate) saving: tokio::sync::Mutex<()>,
+    /// What the user said and answered, and what the reviewer did, of
+    /// `events`.
     said: Mutex<Arc<Vec<Event>>>,
-    /// The calls of those at work, or waiting to be.
-    open: Mutex<Vec<String>>,
-    /// How many messages of the user's the agent knew of when it wrote their
-    /// tasks.
-    known: usize,
+    /// What the user wrote that the agent has not read yet, as far as known.
+    waiting: Mutex<Vec<Event>>,
+    /// Those at work, with what stops each, and whether it was taken to work
+    /// already.
+    open: Mutex<BTreeMap<String, (CancellationToken, bool)>>,
+    /// Changes when a subagent may have to start, and when one ended.
+    pub(crate) news: watch::Sender<()>,
+    /// Changes when the user wrote to the agent.
+    pub(crate) wrote: watch::Sender<()>,
 }
 
-impl Work {
-    pub(crate) fn new(events: &[Event]) -> Self {
-        let said = Vec::from_iter(events.iter().filter(|event| is_said(event)).cloned());
+impl Shared {
+    pub(crate) fn new(events: Vec<Event>) -> Self {
+        let said = events.iter().filter(|event| is_said(event)).cloned();
         Self {
-            known: messages(&said).count(),
-            said: Mutex::new(Arc::new(said)),
+            said: Mutex::new(Arc::new(said.collect())),
+            events: Mutex::new(events),
+            saving: tokio::sync::Mutex::default(),
+            waiting: Mutex::default(),
             open: Mutex::default(),
+            news: watch::channel(()).0,
+            wrote: watch::channel(()).0,
         }
     }
 
-    /// Whether the subagent of the call `id` is at work or waits to be, so
-    /// that it reads by itself what the user writes to it.
-    pub(crate) fn is_open(&self, id: &str) -> bool {
-        self.open().iter().any(|open| open == id)
+    /// What `look` finds in the events now.
+    pub(crate) fn read<T>(&self, look: impl FnOnce(&[Event]) -> T) -> T {
+        look(&lock(&self.events))
     }
 
+    /// `new` was saved, by who holds `saving`.
+    pub(crate) fn push(&self, new: Vec<Event>) {
+        let mut said = new.iter().filter(|event| is_said(event)).peekable();
+        if said.peek().is_some() {
+            Arc::make_mut(&mut lock(&self.said)).extend(said.cloned());
+        }
+        let is_news = |event: &Event| match event {
+            Event::ToolResult { status, .. } => *status == ToolStatus::Running,
+            Event::Subagent { event, from, .. } => {
+                *from != Sender::Itself || matches!(**event, Event::Finished { .. })
+            }
+            _ => false,
+        };
+        let news = new.iter().any(is_news);
+        lock(&self.events).extend(new);
+        if news {
+            self.news.send_replace(());
+        }
+    }
+
+    /// The user's `messages` wait for the agent to read them.
+    pub(crate) fn wait_for_agent(&self, messages: Vec<Event>) {
+        let any = !messages.is_empty();
+        *lock(&self.waiting) = messages;
+        if any {
+            self.wrote.send_replace(());
+        }
+    }
+
+    /// What the user said and answered until now, and what the reviewer did.
+    pub(crate) fn said(&self) -> Arc<Vec<Event>> {
+        let said = lock(&self.said).clone();
+        let waiting = lock(&self.waiting);
+        match waiting.is_empty() {
+            true => said,
+            false => Arc::new(said.iter().chain(&*waiting).cloned().collect()),
+        }
+    }
+
+    /// The subagents that are to work and do not yet, each with whether it
+    /// needs a place, and what stops it. They are taken to work from now on.
+    pub(crate) fn open(&self, run: &CancellationToken) -> Vec<(Call, bool, CancellationToken)> {
+        let mut open = lock(&self.open);
+        self.read(|events| {
+            let mut new = Vec::new();
+            for one in all(events).into_iter().filter(|one| one.at_work) {
+                let entry = open.entry(one.call.id.clone());
+                let (stop, taken) = entry.or_insert_with(|| (run.child_token(), false));
+                if !std::mem::replace(taken, true) {
+                    new.push((one.call.clone(), one.for_agent, stop.clone()));
+                }
+            }
+            new
+        })
+    }
+
+    /// The one that the call `id` started works no more.
     pub(crate) fn close(&self, id: &str) {
-        let mut open = self.open();
-        if let Some(at) = open.iter().position(|open| open == id) {
-            open.remove(at);
+        lock(&self.open).remove(id);
+    }
+
+    /// Stop the one that the call `id` started, and return once it did. False
+    /// if it is not at work.
+    pub(crate) async fn stop(&self, id: &str) -> Result<bool> {
+        if !self.read(|events| anyhow::Ok(find(&all(events), id)?.at_work))? {
+            return Ok(false);
         }
+        // It may be about to be taken to work.
+        let entry = lock(&self.open).entry(id.to_owned()).or_default().clone();
+        entry.0.cancel();
+        self.until(|one| one.call.id != id || !one.at_work).await;
+        Ok(true)
     }
 
-    fn open(&self) -> MutexGuard<'_, Vec<String>> {
-        self.open.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// `new` was saved in the run.
-    pub(crate) fn hear(&self, new: &[Event]) {
-        let mut new = new.iter().filter(|event| is_said(event)).peekable();
-        if new.peek().is_some() {
-            let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
-            Arc::make_mut(&mut said).extend(new.cloned());
+    /// Return once `is_over` holds for every subagent.
+    pub(crate) async fn until(&self, is_over: impl Fn(&Subagent) -> bool) {
+        let mut news = self.news.subscribe();
+        while !self.read(|events| all(events).iter().all(&is_over)) {
+            // It lasts as long as this.
+            let _ = news.changed().await;
         }
-    }
-
-    fn said(&self) -> Arc<Vec<Event>> {
-        let said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
-        said.clone()
     }
 }
 
-/// Whether `event` counts for what the agents of a run may do.
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `event` is for the reviewer and the subagents to know. An answer
+/// to a subagent counts as one to the agent it works for.
 fn is_said(event: &Event) -> bool {
     match event {
         Event::User { .. } | Event::Asked { .. } | Event::Answered { .. } => true,
-        Event::Subagent {
-            event, from_user, ..
-        } => *from_user || matches!(**event, Event::Answered { .. }),
+        Event::Subagent { event, from, .. } => {
+            *from != Sender::Itself || matches!(**event, Event::Answered { .. })
+        }
         _ => false,
     }
 }
 
-/// What the user wrote in `said` to the subagent that has the calls `ids`.
-fn written<'a>(said: &'a [Event], ids: &'a [String]) -> impl Iterator<Item = &'a Event> {
-    said.iter().filter_map(|event| match event {
-        Event::Subagent {
-            call_id,
-            event,
-            from_user: true,
-        } if ids.contains(call_id) => Some(&**event),
-        _ => None,
-    })
+/// What was written in `said` to the subagent of the call `id`, as it reads
+/// it.
+fn written<'a>(said: &'a [Event], id: &'a str) -> impl Iterator<Item = Event> + 'a {
+    let wrote = saved(said, id).filter(|(_, from)| *from != Sender::Itself);
+    wrote.map(|(event, from)| as_told(event, from))
 }
 
-/// The user's messages in `said`.
+/// The user's messages to the agent in `said`.
 fn messages(said: &[Event]) -> impl Iterator<Item = String> {
     said.iter().filter_map(|event| match event {
         Event::User { text, images } => Some(event::said(text, images.len())),
@@ -523,7 +721,6 @@ impl Last {
                     ended: calls.is_empty(),
                 },
             },
-            Event::Finished { .. } => self,
             Event::User { .. } => Self {
                 ended: false,
                 ..self
@@ -533,7 +730,29 @@ impl Last {
     }
 }
 
-/// A save a subagent asks of the agent that started it.
+/// As much of `said` as the agent is given.
+fn shortened(said: &str) -> String {
+    match said.len() <= MAX_REPORT {
+        true => said.to_owned(),
+        false => format!(
+            "{}\n\n[It went on, {} characters in all. Ask the subagent for what is missing.]",
+            &said[..said.floor_char_boundary(MAX_REPORT)],
+            said.chars().count(),
+        ),
+    }
+}
+
+/// The id of the conversation that the call `call_id` of a run began. Made
+/// from both and not simply of both, as a provider takes only so long a one.
+pub(crate) fn id(run_id: &str, call_id: &str) -> String {
+    let hash = Sha256::digest(format!("{run_id} {call_id}"));
+    hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// What a subagent asks of the agent that started it.
 pub(crate) enum Save {
     Events {
         call_id: String,
@@ -547,44 +766,33 @@ pub(crate) enum Save {
     },
     /// Have the run take what the user wrote meanwhile.
     Inputs { done: oneshot::Sender<Result<()>> },
-    /// End the work of the subagent `who`. If that is [`Outcome::Done`] but
-    /// the user wrote to it meanwhile, nothing ends, and false is returned.
+    /// End the work of the subagent `call_id`, which read that many messages.
+    /// If that is [`Outcome::Done`] but there is another by now, nothing ends,
+    /// and false is returned.
     Finish {
-        who: Reader,
+        call_id: String,
+        read: usize,
         outcome: Outcome,
         done: oneshot::Sender<Result<bool>>,
     },
 }
 
-/// A subagent as the user writes to it.
-pub(crate) struct Reader {
-    /// The call it works on.
-    pub(crate) call_id: String,
-    /// That and the calls it went on from.
-    ids: Vec<String>,
-    /// How many messages to it it has read.
-    read: usize,
-}
-
-impl Reader {
-    /// Whether the user wrote to it what it has not read.
-    pub(crate) fn has_more(&self, run: &Work) -> bool {
-        written(&run.said(), &self.ids).count() > self.read
-    }
+/// Whether the subagent of the call `id`, which read that many messages, has
+/// another to read in `said`.
+pub(crate) fn has_more(said: &[Event], id: &str, read: usize) -> bool {
+    written(said, id).count() > read
 }
 
 /// A subagent's conversation, kept by the agent that started it.
 pub(crate) struct Kept {
     id: String,
-    /// The call that started it, and those it went on from.
+    /// The call that started it.
     call_id: String,
-    ids: Vec<String>,
     /// What to do, unless it knows that already.
     task: Option<String>,
-    /// What it did before that call, and what it was told and did since.
+    /// What it was told and did until now.
     before: Vec<Event>,
-    own: Vec<Event>,
-    run: Arc<Work>,
+    run: Arc<Shared>,
     saves: mpsc::UnboundedSender<Save>,
     state: Mutex<State>,
 }
@@ -592,156 +800,69 @@ pub(crate) struct Kept {
 #[derive(Default)]
 struct State {
     last: Last,
-    outcome: Option<Outcome>,
     /// How many of the user's messages to the run it knows of, and how many
-    /// of those to itself.
+    /// of the messages to itself.
     heard: usize,
     read: usize,
 }
 
 impl Kept {
-    /// The subagent that `call` of the run `run_id` starts, or that goes on
-    /// with it after all in `events`.
+    /// The subagent that `call` of the run `run_id` started, setting to work.
     pub(crate) fn new(
         run_id: &str,
         call: &Call,
-        events: &[Event],
-        run: Arc<Work>,
+        run: Arc<Shared>,
         saves: mpsc::UnboundedSender<Save>,
-    ) -> Result<Self> {
-        let task = task(call).context("give the subagent a task")?;
-        let mut before = Vec::new();
-        if let Some(id) = goes_on(call) {
-            let over =
-                |event: &Event| matches!(event, Event::ToolResult { call_id, .. } if call_id == id);
-            before = conversation(events, id);
-            anyhow::ensure!(
-                !before.is_empty() && events.iter().any(over),
-                "no subagent {id} ended in this run; leave goes_on out to start a new one"
-            );
-        }
-        let ids = chain(events, &call.id);
-        let ids: Vec<String> = ids.into_iter().map(String::from).collect();
+    ) -> Self {
+        let (began, before) = run.read(|events| {
+            let began = saved(events, &call.id).any(is_task);
+            (began, conversation(events, &call.id))
+        });
+        let said = run.said();
         let state = State {
-            heard: run.known,
-            read: written(events, &ids).count(),
-            ..State::default()
+            last: Last::default(),
+            heard: messages(&said).count(),
+            read: written(&said, &call.id).count(),
         };
-        run.open().push(call.id.clone());
-        Ok(Self {
-            id: id(run_id, ids.last().unwrap_or(&call.id)),
+        Self {
+            id: id(run_id, &call.id),
             call_id: call.id.clone(),
-            ids,
-            task: (!began(events, &call.id)).then(|| task.to_owned()),
+            task: task(call).filter(|_| !began).map(str::to_owned),
             before,
-            own: told(events, &call.id),
             run,
             saves,
             state: Mutex::new(state),
-        })
-    }
-
-    /// Nothing more comes from it, so it wakes when the user writes to it.
-    pub(crate) fn close(&self) {
-        if self.state().outcome.is_none() {
-            self.run.close(&self.call_id);
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// What it is known by, also when it goes on.
-    pub(crate) fn name(&self) -> &str {
-        &self.id
-    }
-
-    /// What the agent that started it is told of its work. If it was stopped,
-    /// that was `alone` or else with the run.
-    pub(crate) fn report(&self, ran: Result<()>, alone: bool) -> (ToolStatus, String) {
-        let (last, outcome) = {
-            let state = self.state();
-            (state.last.clone(), state.outcome.clone())
-        };
-        let said = shortened(&last.said);
-        let (status, how) = match (ran, outcome) {
-            (Ok(()), Some(Outcome::Done)) if last.ended => return (ToolStatus::Ok, said),
-            (Ok(()), Some(Outcome::Done)) => {
-                (ToolStatus::Ok, "The subagent finished without a report.")
-            }
-            (Ok(()), Some(Outcome::Stopped)) if alone => (ToolStatus::Interrupted, STOPPED_ALONE),
-            (Ok(()), Some(Outcome::Stopped)) => (
-                ToolStatus::Interrupted,
-                "The user stopped the run, and the subagent with it.",
-            ),
-            (Ok(()), Some(Outcome::Limit)) => (
-                ToolStatus::Error,
-                "The subagent made as many model calls as one turn may, and stopped.",
-            ),
-            (Ok(()), Some(Outcome::Failed { error })) => {
-                let how = format!("The subagent failed: {error}");
-                return (ToolStatus::Error, last_words(how, &said));
-            }
-            (Ok(()), None) => (ToolStatus::Error, "The subagent ended unfinished."),
-            (Err(error), _) => {
-                let how = format!("The subagent could not go on: {error:#}");
-                return (ToolStatus::Error, last_words(how, &said));
-            }
-        };
-        (status, last_words(how.to_owned(), &said))
+    async fn ask<T>(&self, save: impl FnOnce(oneshot::Sender<Result<T>>) -> Save) -> Result<T> {
+        let (done, answer) = oneshot::channel();
+        self.saves
+            .send(save(done))
+            .ok()
+            .context("the run is over")?;
+        answer.await.context("the run is over")?
     }
 
     async fn save(&self, events: Vec<Event>, pictures: Vec<Picture>) -> Result<()> {
         {
-            let mut state = self.state();
+            let mut state = lock(&self.state);
             let last = std::mem::take(&mut state.last);
             state.last = events.iter().fold(last, Last::after);
         }
-        let (done, saved) = oneshot::channel();
         let call_id = self.call_id.clone();
-        let save = Save::Events {
+        let save = |done| Save::Events {
             call_id,
             events,
             pictures,
             done,
         };
-        self.saves.send(save).ok().context("the run is over")?;
-        saved.await.context("the run is over")?
+        self.ask(save).await
     }
-}
-
-/// As much of `said` as the agent is given.
-fn shortened(said: &str) -> String {
-    match said.len() <= MAX_REPORT {
-        true => said.to_owned(),
-        false => format!(
-            "{}\n\n[The report went on, {} characters in all. Have the subagent go on to ask for what is missing.]",
-            &said[..said.floor_char_boundary(MAX_REPORT)],
-            said.chars().count(),
-        ),
-    }
-}
-
-/// `how` it ended, with what it `said` last if anything.
-fn last_words(how: String, said: &str) -> String {
-    match said {
-        "" => how,
-        said => format!("{how} What it said last:\n\n{said}"),
-    }
-}
-
-/// The id of the conversation that the call `call_id` of a run began. Made
-/// from both and not simply of both, as a provider takes only so long a one.
-fn id(run_id: &str, call_id: &str) -> String {
-    let hash = Sha256::digest(format!("{run_id} {call_id}"));
-    hash[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
 }
 
 impl Store for Kept {
+    /// The same whenever it goes on.
     fn id(&self) -> String {
         self.id.clone()
     }
@@ -751,25 +872,20 @@ impl Store for Kept {
         if let Some(task) = &self.task {
             let task = Event::user(task);
             self.save(vec![task.clone()], Vec::new()).await?;
-            events.push(task);
+            events.insert(0, task);
         }
-        events.extend(self.own.iter().cloned());
         Ok(events)
     }
 
-    /// What the user wrote to it and to the run since it last looked. One
-    /// that has given its report is told nothing more of the run, or that
-    /// would not be its last word.
+    /// What was written to it, and what the user wrote to the run, since it
+    /// last looked. One that has given its report is told nothing more of the
+    /// run, or that would not be its last word.
     async fn take_inputs(&self) -> Result<Vec<Event>> {
-        let (done, taken) = oneshot::channel();
-        let asked = self.saves.send(Save::Inputs { done });
-        asked.ok().context("the run is over")?;
-        taken.await.context("the run is over")??;
+        self.ask(|done| Save::Inputs { done }).await?;
         let said = self.run.said();
         let (mut new, wrote) = {
-            let mut state = self.state();
-            let wrote = written(&said, &self.ids).skip(state.read);
-            let wrote: Vec<Event> = wrote.map(|event| as_told(event, true)).collect();
+            let mut state = lock(&self.state);
+            let wrote: Vec<Event> = written(&said, &self.call_id).skip(state.read).collect();
             if state.last.ended && wrote.is_empty() {
                 return Ok(Vec::new());
             }
@@ -785,9 +901,18 @@ impl Store for Kept {
         if !new.is_empty() {
             self.save(new.clone(), Vec::new()).await?;
         }
-        // That is saved, as the user's.
+        // That is saved, as from who wrote it.
         new.extend(wrote);
         Ok(new)
+    }
+
+    /// It has none.
+    async fn take_for_subagents(&self) -> Result<(Vec<Event>, Vec<Event>)> {
+        Ok(Default::default())
+    }
+
+    async fn wrote(&self) {
+        std::future::pending().await
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
@@ -795,31 +920,22 @@ impl Store for Kept {
     }
 
     async fn picture(&self, image: &Image) -> Result<Option<Picture>> {
-        let (done, found) = oneshot::channel();
         let image = image.clone();
-        let asked = self.saves.send(Save::Picture { image, done });
-        asked.ok().context("the run is over")?;
-        found.await.context("the run is over")?
+        self.ask(|done| Save::Picture { image, done }).await
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
-        let (done, ended) = oneshot::channel();
-        let who = Reader {
-            call_id: self.call_id.clone(),
-            ids: self.ids.clone(),
-            read: self.state().read,
-        };
-        let finish = Save::Finish {
-            who,
-            outcome: outcome.clone(),
+        let (call_id, read) = (self.call_id.clone(), lock(&self.state).read);
+        let finish = |done| Save::Finish {
+            call_id,
+            read,
+            outcome,
             done,
         };
-        self.saves.send(finish).ok().context("the run is over")?;
-        if !ended.await.context("the run is over")?? {
-            return self.take_inputs().await;
+        match self.ask(finish).await? {
+            true => Ok(Vec::new()),
+            false => self.take_inputs().await,
         }
-        self.state().outcome = Some(outcome);
-        Ok(Vec::new())
     }
 
     /// It never asks, so this ends its turn unfinished.
