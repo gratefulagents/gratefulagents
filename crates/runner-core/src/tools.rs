@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::sys::signal::{Signal, killpg};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use rig_core::completion::ToolDefinition;
 use serde::Deserialize;
@@ -17,8 +18,10 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::{Commands, Ending, HEAD, STOPPED_BY_USER, Session, TAIL, line, over};
-use crate::event::{Call, Event, ToolStatus};
+use crate::commands::{
+    Commands, Ending, HEAD, STOPPED_BY_USER, Session, TAIL, left_running, line, over, stopped,
+};
+use crate::event::{self, Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
 use crate::patch;
@@ -300,6 +303,7 @@ impl Tools {
         Ending {
             status: ToolStatus::Interrupted,
             how: how.into(),
+            cut: false,
         }
     }
 
@@ -401,11 +405,12 @@ impl Tools {
             tool(
                 "shell",
                 "Run a command with the user's shell in the workspace and return its output and exit \
-             code. Each command starts fresh: directory changes and variables do not carry over, \
-             and what it leaves in the background with & is stopped when it ends. One that is \
-             not done within yield_time_ms goes on running, and you get a session_id for \
-             write_stdin: start servers this way. Long output is shortened, with the full output \
-             saved to a file.",
+             code. Each command starts fresh: directory changes and variables do not carry over. \
+             To run something in the background, such as a server, run it by itself with a short \
+             yield_time_ms: if it is not done by then, it goes on running, and you get a \
+             session_id for write_stdin. The user sees it, its output and how it ends. Never use \
+             & or nohup for that: what a command leaves behind is stopped when it ends. Long \
+             output is shortened, with the full output saved to a file.",
                 shell,
             ),
             // Named, as are its first three arguments, as in Codex.
@@ -710,10 +715,15 @@ impl Tools {
         Ok((status, output))
     }
 
-    /// What the agent is told of `session`, which ended after its turn. None
-    /// if it did not end.
-    pub(crate) fn ended(&self, session: &Session) -> Option<Event> {
-        let Ending { status, how } = session.ending()?;
+    /// What the agent is told of `session`, which ended while it did something
+    /// else or after its turn, or which the user stopped. None if it did not
+    /// end. With `alone` that is all it goes on for.
+    pub(crate) fn ended(&self, session: &Session, alone: bool) -> Option<Event> {
+        let Ending { status, how, cut } = session.ending()?;
+        if session.was_stopped() {
+            let command = self.hide(line(&session.command));
+            return Some(stopped(Some(session.id), command));
+        }
         let printed = session
             .news(&self.hidden())
             .unwrap_or_else(|error| format!("[what it printed cannot be read: {error:#}]"));
@@ -721,9 +731,14 @@ impl Tools {
         let over = over(session.id, &how);
         let text = format!(
             "[From Grateful, not the user] A command that was left running ended: {command}\n\
-             {printed}\n[{over}]\n\
-             Go on with what you were waiting for it for. If nothing is left to do, tell the user \
-             in short how it ended."
+             {printed}{}\n[{over}]\n{}",
+            if cut { LEFT_BEHIND } else { "" },
+            match alone {
+                true =>
+                    "Go on with what you were waiting for it for. If nothing is left to do, tell \
+                     the user in short how it ended.",
+                false => "Take that into account in what you do now.",
+            },
         );
         Some(Event::CommandEnded {
             command,
@@ -733,10 +748,20 @@ impl Tools {
         })
     }
 
+    /// What the agent is told of those that it left running, by `events`, and
+    /// that are stopped now, as the user stopped it.
+    pub(crate) fn stopped(&self, events: &[Event]) -> Vec<Event> {
+        let left = left_running(&event::kept(events)).into_iter();
+        let sessions = left.filter_map(|(id, _)| self.commands.get(id));
+        sessions
+            .filter_map(|session| self.ended(&session, false))
+            .collect()
+    }
+
     /// What `session` printed since the model last looked, and how it ended.
     fn told(&self, session: &Session, ending: Option<Ending>) -> Result<(ToolStatus, String)> {
         let news = session.news(&self.hidden())?;
-        let Some(Ending { status, how }) = ending else {
+        let Some(Ending { status, how, cut }) = ending else {
             let running = format!("{news}\n[still running, session_id {}]", session.id);
             return Ok((ToolStatus::Running, running));
         };
@@ -744,6 +769,9 @@ impl Tools {
             Some(_) => format!("{news}\n[{}]", over(session.id, &how)),
             None => format!("{news}\n[{how}]"),
         };
+        if cut {
+            output.push_str(LEFT_BEHIND);
+        }
         let limited = self.sandbox.is_some() && session.reach != Reach::Full;
         if limited && status == ToolStatus::Error && NESTED.iter().any(|sign| news.contains(sign)) {
             output.push_str(&format!("\n{SANDBOXES_ITSELF}"));
@@ -760,6 +788,12 @@ impl Tools {
         Ok((status, output))
     }
 }
+
+/// What the agent is told when a command left something running, which then
+/// looks to it as if it went on.
+const LEFT_BEHIND: &str = "\n[What this command left running in the background was stopped when \
+    it ended, so it does not run now. Run it by itself, without & or nohup: it goes on once \
+    yield_time_ms is over.]";
 
 /// How long `write_stdin` waits, in milliseconds, after typing `chars` with
 /// `yield_time_ms` asked for: up to an hour for a command to end, as only
@@ -784,12 +818,13 @@ struct WriteStdin {
 /// Where the full output of `call` is kept. The id is the model's, so it must
 /// not choose the path.
 pub(crate) fn output_file(outputs: &Path, call: &Call, extension: &str) -> PathBuf {
-    let name: String = call
-        .id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c))
-        .collect();
-    outputs.join(format!("{name}.{extension}"))
+    outputs.join(format!("{}.{extension}", file_name(&call.id)))
+}
+
+/// What of a call's `id` names its files.
+pub(crate) fn file_name(id: &str) -> String {
+    let plain = |c: &char| c.is_ascii_alphanumeric() || "-_".contains(*c);
+    id.chars().filter(plain).collect()
 }
 
 /// A process group, stopped as a whole when this is dropped.
@@ -799,6 +834,20 @@ impl Group {
     /// The group `child` leads.
     pub fn of(child: &tokio::process::Child) -> Self {
         Self(child.id().and_then(|id| i32::try_from(id).ok()))
+    }
+
+    /// Whether anything in it still runs, once its first process is done with.
+    pub(crate) fn is_there(&self) -> bool {
+        let Some(id) = self.0 else { return false };
+        // In a container ours is the first process, which takes in those whose
+        // own parent is gone. They count as there until it has seen them end.
+        let group = Pid::from_raw(-id);
+        while let Ok(ended) = waitpid(group, Some(WaitPidFlag::WNOHANG)) {
+            if ended == WaitStatus::StillAlive {
+                break;
+            }
+        }
+        killpg(Pid::from_raw(id), None).is_ok()
     }
 
     pub(crate) fn signal(&self, signal: Signal) {
@@ -1214,9 +1263,31 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let started = Instant::now();
         let arguments = json!({"command": "sleep 60 & echo started"});
-        let (status, _) = call(dir.path(), "shell", arguments, &CancellationToken::new()).await;
+        let (status, output) =
+            call(dir.path(), "shell", arguments, &CancellationToken::new()).await;
         assert_eq!(status, ToolStatus::Ok);
         assert!(started.elapsed() < Duration::from_secs(10));
+        // It does not run any more, and the model must not think it does.
+        assert!(output.contains("was stopped when it ended"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn only_what_a_command_leaves_running_counts_as_stopped_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for command in [
+            "echo done",
+            "sleep 0.02 & echo done",
+            "(echo a; echo b) | cat",
+        ] {
+            let arguments = json!({"command": command});
+            let (status, output) =
+                call(dir.path(), "shell", arguments, &CancellationToken::new()).await;
+            assert_eq!(status, ToolStatus::Ok);
+            assert!(!output.contains("was stopped"), "{command}: {output}");
+        }
+        let arguments = json!({"command": "nohup sleep 60 > log 2>&1 &"});
+        let (_, output) = call(dir.path(), "shell", arguments, &CancellationToken::new()).await;
+        assert!(output.contains("was stopped when it ended"), "{output}");
     }
 
     #[tokio::test]

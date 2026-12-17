@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runner_core::commands::stopped_by_user;
+use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{
     Answerer, Event, Live, Outcome, Place, asks, last_own, said, to_subagent,
 };
@@ -1167,7 +1167,20 @@ impl Server for Memory {
 
     async fn ask_work(&self, run: &str, work: Work) -> Result<Worked> {
         self.shared.lock().entry(run).map(drop)?;
-        self.work.ask(run, work).await
+        let session = work.stops();
+        let worked = self.work.ask(run, work).await?;
+        if let (Some(session), Worked::Done) = (session, &worked) {
+            // While it works or asks, its agent says so as it goes on.
+            self.change(run, |entry| {
+                if !matches!(entry.run.status, Status::Running | Status::Asking) {
+                    let stopped = stopped_one(&entry.events, session);
+                    entry.events.extend(stopped);
+                    entry.touch();
+                }
+                Ok(((), None))
+            })?;
+        }
+        Ok(worked)
     }
 
     async fn next_work(&self, runner: &Runner, wait: Duration) -> Result<Option<Asked>> {

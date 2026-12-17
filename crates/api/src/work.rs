@@ -1,6 +1,6 @@
-//! The user's own work on a cloud run's files, such as seeing what the run
-//! changed and taking some of it back. Only the run's runner can reach its
-//! files, so the server passes each request on to it, and its answer back,
+//! The user's own work on a cloud run's files and commands, such as seeing
+//! what the run changed and taking some of it back. Only the run's runner can
+//! reach them, so the server passes each request on to it, and its answer back,
 //! keeping neither. A runner asks for the next one as long as it lives, also
 //! between turns; once it is gone, nothing can be done until the user's next
 //! message brings another.
@@ -18,7 +18,7 @@ use crate::{Code, Error, Result, STOP_POLL};
 /// How long the server waits for a runner to do the work.
 pub const WORK_TIME: Duration = Duration::from_secs(60);
 
-/// What the user asks of a run's files.
+/// What the user asks of a run's files and commands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Work {
@@ -30,6 +30,21 @@ pub enum Work {
     TakeBack { file: Changed, part: Option<usize> },
     /// Pack the run's files to move them to the Mac.
     Pack,
+    /// Stop the command that goes on as `session` alone.
+    StopCommand { session: u32 },
+    /// The end of what the command of the call `call_id` printed so far.
+    Printed { call_id: String },
+}
+
+impl Work {
+    /// The command it stops, if it stops one. The conversation is then to say
+    /// so, as [`runner_core::commands::stopped_one`] has it.
+    pub fn stops(&self) -> Option<u32> {
+        match self {
+            Self::StopCommand { session } => Some(*session),
+            _ => None,
+        }
+    }
 }
 
 /// What came of [`Work`].
@@ -41,6 +56,10 @@ pub enum Worked {
     },
     Packed {
         pack: runner_core::pack::Pack,
+    },
+    /// None if what it printed is not kept.
+    Printed {
+        text: Option<String>,
     },
     Done,
     /// Why it could not be done, for the user.

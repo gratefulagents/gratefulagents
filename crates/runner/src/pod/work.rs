@@ -1,5 +1,6 @@
-//! The user's own work on the run's files: what the run changed, and taking
-//! some of it back. The pod does it for as long as it lives, between turns as
+//! The user's own work on the run's files and commands: what the run changed,
+//! taking some of it back, stopping one command and seeing what one printed.
+//! The pod does it for as long as it lives, between turns as
 //! well, as only it can reach the files. See `api::work`.
 //!
 //! The run started from the commit the clone was made at. Nobody but the
@@ -7,14 +8,15 @@
 
 use std::path::Path;
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use api::work::{Did, Work, Worked};
 use api::{Code, RunnerClient};
 use runner_core::changes::{self, Changed, Changes};
+use runner_core::commands::{Commands, printed};
 use runner_core::tools::visible;
 use tokio::process::Command;
 
@@ -40,9 +42,37 @@ pub fn note_started(work: &Path, head: &[u8]) {
     }
 }
 
-/// Do the work the user asks of the files of `clone`, until this runner is to
-/// go. Nothing that changes them is done while `busy`, when the agent works.
-pub async fn serve(client: RunnerClient, clone: &Path, work: &Path, busy: Arc<AtomicBool>) {
+/// What the pod's turns have, for the user's own work beside them.
+#[derive(Default)]
+pub struct Beside {
+    pub commands: Arc<Commands>,
+    /// Whether the agent works, when nothing may change its files.
+    pub busy: AtomicBool,
+    /// What no output may show. None until the first turn has it.
+    hidden: Mutex<Option<Vec<(String, String)>>>,
+}
+
+impl Beside {
+    /// Also hide `more`: an earlier turn's output may still show what it had.
+    pub fn hide(&self, more: &[(String, String)]) {
+        let mut hidden = self.hidden.lock().unwrap_or_else(PoisonError::into_inner);
+        let hidden = hidden.get_or_insert_default();
+        for one in more {
+            if !hidden.contains(one) {
+                hidden.push(one.clone());
+            }
+        }
+    }
+
+    fn hidden(&self) -> Option<Vec<(String, String)>> {
+        let hidden = self.hidden.lock().unwrap_or_else(PoisonError::into_inner);
+        hidden.clone()
+    }
+}
+
+/// Do the work the user asks of the files of `clone` and the commands in
+/// `beside`, until this runner is to go.
+pub async fn serve(client: RunnerClient, clone: &Path, work: &Path, beside: Arc<Beside>) {
     loop {
         let asked = match client.next_work().await {
             Ok(Some(asked)) => asked,
@@ -54,8 +84,7 @@ pub async fn serve(client: RunnerClient, clone: &Path, work: &Path, busy: Arc<At
                 continue;
             }
         };
-        let busy = busy.load(Ordering::Relaxed);
-        let worked = match done(&asked.work, clone, work, busy).await {
+        let worked = match done(&asked.work, clone, work, &beside).await {
             Ok(worked) => worked,
             Err(error) => Worked::Failed {
                 why: format!("{error:#}"),
@@ -71,15 +100,32 @@ pub async fn serve(client: RunnerClient, clone: &Path, work: &Path, busy: Arc<At
     }
 }
 
-async fn done(work: &Work, clone: &Path, folder: &Path, busy: bool) -> Result<Worked> {
-    if *work == Work::Pack {
-        ensure!(
-            !busy,
-            "The run is at work in the cloud. Wait until it is done, or stop it first."
-        );
-        return Ok(Worked::Packed {
-            pack: pack(clone, folder).await?,
-        });
+async fn done(work: &Work, clone: &Path, folder: &Path, beside: &Beside) -> Result<Worked> {
+    let busy = beside.busy.load(Ordering::Relaxed);
+    match work {
+        Work::Pack => {
+            ensure!(
+                !busy,
+                "The run is at work in the cloud. Wait until it is done, or stop it first."
+            );
+            let pack = pack(clone, folder).await?;
+            return Ok(Worked::Packed { pack });
+        }
+        Work::StopCommand { session } => {
+            ensure!(
+                beside.commands.stop_one(*session).await,
+                "That command is over already."
+            );
+            return Ok(Worked::Done);
+        }
+        Work::Printed { call_id } => {
+            let text = match beside.hidden() {
+                Some(hidden) => printed(&folder.join("outputs"), call_id, &hidden)?,
+                None => None,
+            };
+            return Ok(Worked::Printed { text });
+        }
+        Work::Changes | Work::TakeBack { .. } => {}
     }
     let start = std::fs::read_to_string(folder.join(STARTED));
     let start = start.context(
@@ -111,7 +157,7 @@ async fn done(work: &Work, clone: &Path, folder: &Path, busy: bool) -> Result<Wo
             }
             Ok(Worked::Done)
         }
-        Work::Pack => unreachable!("packed above"),
+        _ => unreachable!("done above"),
     }
 }
 

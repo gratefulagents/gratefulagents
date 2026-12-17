@@ -12,9 +12,9 @@ use std::os::fd::OwnedFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use nix::fcntl::{FcntlArg, FdFlag, OFlag, fcntl};
@@ -41,6 +41,11 @@ pub(crate) const HEAD: usize = 4 * 1024;
 pub(crate) const TAIL: usize = 12 * 1024;
 /// How long something typed into a command may take to arrive.
 const TYPING: Duration = Duration::from_secs(5);
+/// How long what a command started may take to end with it, so that it does
+/// not count as left behind.
+const ENDING: Duration = Duration::from_millis(100);
+/// How much of a command's output the user sees at once: its end.
+const SHOWN: u64 = 64 * 1024;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -75,6 +80,11 @@ impl Left {
     fn is_news(&self) -> bool {
         let stopped = self.session.stop.is_cancelled();
         !self.told && !stopped && self.session.ending().is_some()
+    }
+
+    /// Whether the user stopped it alone and its agent does not know.
+    fn is_the_users(&self) -> bool {
+        !self.told && self.session.is_the_users() && self.session.ending().is_some()
     }
 }
 
@@ -113,6 +123,17 @@ impl Commands {
         for session in ours {
             session.wait(STOPPED).await;
         }
+    }
+
+    /// Stop the one that goes on as `session` alone, as the user asks, and wait
+    /// until it is. False if there is none, or it is over.
+    pub async fn stop_one(&self, session: u32) -> bool {
+        let Some(session) = self.get(session).filter(|one| one.ending().is_none()) else {
+            return false;
+        };
+        session.by_user.store(true, Ordering::Relaxed);
+        session.stop().await;
+        true
     }
 
     /// Those still running, by their sessions, each in a line.
@@ -157,15 +178,15 @@ impl Commands {
         unknown.for_each(|left| left.told = true);
     }
 
-    /// Take those that ended by themselves and whose agent does not know. The
-    /// run's own agent is also told of one that a subagent left which is not
-    /// `at_work` any more.
+    /// Take those that ended by themselves, or that the user stopped alone, and
+    /// whose agent does not know. The run's own agent is also told of one that a
+    /// subagent left which is not `at_work` any more.
     pub(crate) fn take_ended(&self, at_work: impl Fn(&str) -> bool) -> Vec<Arc<Session>> {
         let mut left = lock(&self.all.left);
         let (news, rest) = std::mem::take(&mut *left).into_iter().partition(|left| {
             let ours = left.subagent == self.subagent
                 || self.subagent.is_none() && !left.subagent.as_deref().is_some_and(&at_work);
-            ours && left.is_news()
+            ours && (left.is_news() || left.is_the_users())
         });
         *left = rest;
         let news: Vec<Left> = news;
@@ -301,25 +322,77 @@ pub fn stopped_by_user(events: &[Event], running: &[String]) -> Vec<Event> {
     let stopped = running.iter().map(|command| {
         // One that a subagent left is not among them.
         let found = known.iter().position(|(_, one)| line(one) == *command);
-        let over = match found {
-            Some(at) => over(known.remove(at).0, STOPPED_BY_USER),
-            None => format!("over: {STOPPED_BY_USER}"),
-        };
-        Event::CommandEnded {
-            command: command.clone(),
-            status: ToolStatus::Interrupted,
-            how: STOPPED_BY_USER.into(),
-            text: format!(
-                "[From Grateful, not the user] The user stopped a command that was left running: \
-                 {command}\n[{over}]\nStart it again only if what they ask for needs it."
-            ),
-        }
+        stopped(found.map(|at| known.remove(at).0), command.clone())
     });
     stopped.collect()
 }
 
+/// What the conversation of `events` says once the user stopped the one that
+/// went on as `session` alone, between turns. In one, its agent says so.
+pub fn stopped_one(events: &[Event], session: u32) -> Vec<Event> {
+    if event::redoable(events).is_some() || says_over(events, session) {
+        return Vec::new();
+    }
+    let kept = event::kept(events);
+    let of = |subagent: &str| {
+        let inner = kept.iter().filter_map(|event| match event {
+            Event::Subagent { call_id, event, .. } if call_id == subagent => {
+                Some((**event).clone())
+            }
+            _ => None,
+        });
+        left_running(&inner.collect::<Vec<_>>())
+    };
+    let calls = kept.iter().filter_map(|event| match event {
+        Event::Subagent { call_id, .. } => Some(call_id.as_str()),
+        _ => None,
+    });
+    let subagents: std::collections::BTreeSet<&str> = calls.collect();
+    let mut all = left_running(&kept)
+        .into_iter()
+        .chain(subagents.into_iter().flat_map(of));
+    let found = all.find(|(id, _)| *id == session);
+    let told = found.map(|(id, command)| stopped(Some(id), line(&command)));
+    told.into_iter().collect()
+}
+
+/// The user stopped `command`, a line of it, which went on as `session`.
+pub(crate) fn stopped(session: Option<u32>, command: String) -> Event {
+    let over = match session {
+        Some(id) => over(id, STOPPED_BY_USER),
+        None => format!("over: {STOPPED_BY_USER}"),
+    };
+    Event::CommandEnded {
+        status: ToolStatus::Interrupted,
+        how: STOPPED_BY_USER.into(),
+        text: format!(
+            "[From Grateful, not the user] The user stopped a command that was left running: \
+             {command}\n[{over}]\nStart it again only if what they ask for needs it."
+        ),
+        command,
+    }
+}
+
+/// Whether the conversation of `events` says already that `session` is over.
+pub(crate) fn says_over(events: &[Event], session: u32) -> bool {
+    let over = over(session, "");
+    events.iter().any(|event| match event {
+        Event::CommandEnded { text, .. } => text.contains(&over),
+        _ => false,
+    })
+}
+
+/// How the command that went on as a session ended, if what its agent was
+/// told in `text` says so.
+pub fn ended_in(text: &str) -> Option<(u32, &str)> {
+    // The last line but what Grateful adds: the command may print the like.
+    let (_, after) = text.rsplit_once("[session_id ")?;
+    let (id, how) = after.split_once(" is over: ")?;
+    Some((id.parse().ok()?, how.split_once(']')?.0))
+}
+
 /// The commands that are running as far as `events` tell, by their sessions.
-fn left_running(events: &[Event]) -> Vec<(u32, String)> {
+pub(crate) fn left_running(events: &[Event]) -> Vec<(u32, String)> {
     let mut left: Vec<(u32, String)> = Vec::new();
     let mut calls = Vec::new();
     for event in events {
@@ -360,6 +433,8 @@ fn left_running(events: &[Event]) -> Vec<(u32, String)> {
 pub(crate) struct Ending {
     pub(crate) status: ToolStatus,
     pub(crate) how: String,
+    /// Whether something it had left in the background was stopped with it.
+    pub(crate) cut: bool,
 }
 
 impl Ending {
@@ -367,6 +442,7 @@ impl Ending {
         Self {
             status: ToolStatus::Error,
             how: how.into(),
+            cut: false,
         }
     }
 }
@@ -385,6 +461,8 @@ pub(crate) struct Session {
     terminal: Option<Arc<AsyncFd<OwnedFd>>>,
     process: Arc<Process>,
     stop: CancellationToken,
+    /// Whether the user stopped it alone.
+    by_user: AtomicBool,
     ended: watch::Receiver<Option<Ending>>,
 }
 
@@ -424,6 +502,7 @@ impl Session {
             seen: Mutex::default(),
             process: process.clone(),
             stop: CancellationToken::new(),
+            by_user: AtomicBool::new(false),
             ended,
             output: output.clone(),
             terminal: terminal.clone(),
@@ -431,9 +510,9 @@ impl Session {
         let stop = session.stop.clone();
         tokio::spawn(async move {
             let copied = terminal.map(|terminal| tokio::spawn(copy(terminal, file)));
-            let ending = follow(child, &process, &stop, &output).await;
+            let mut ending = follow(child, &process, &stop, &output).await;
             // Also what it left in the background.
-            process.clear();
+            ending.cut = process.clear().await;
             if let Some(mut copied) = copied
                 && tokio::time::timeout(Duration::from_secs(1), &mut copied)
                     .await
@@ -447,7 +526,12 @@ impl Session {
     }
 
     pub(crate) fn ending(&self) -> Option<Ending> {
-        self.ended.borrow().clone()
+        let mut ending = self.ended.borrow().clone()?;
+        if self.is_the_users() {
+            ending.status = ToolStatus::Interrupted;
+            ending.how = STOPPED_BY_USER.into();
+        }
+        Some(ending)
     }
 
     /// Wait until it ends, but no longer than `limit`.
@@ -455,6 +539,16 @@ impl Session {
         let mut ended = self.ended.clone();
         let _ = tokio::time::timeout(limit, ended.wait_for(Option::is_some)).await;
         self.ending()
+    }
+
+    /// Whether the user stopped it alone.
+    pub(crate) fn is_the_users(&self) -> bool {
+        self.by_user.load(Ordering::Relaxed)
+    }
+
+    /// Whether it was stopped, rather than ended by itself.
+    pub(crate) fn was_stopped(&self) -> bool {
+        self.stop.is_cancelled()
     }
 
     pub(crate) fn has_terminal(&self) -> bool {
@@ -556,7 +650,11 @@ async fn follow(
             (ToolStatus::Error, "stopped, as it printed more than 1 GB".into())
         }
     };
-    Ending { status, how }
+    Ending {
+        status,
+        how,
+        cut: false,
+    }
 }
 
 /// What stops a command. None once that is under way or the command ended:
@@ -585,10 +683,26 @@ impl Process {
         stopped
     }
 
-    /// Kill what is left of it now that it has ended.
-    fn clear(&self) {
-        let left = lock(&self.0).take();
-        drop(left);
+    /// Kill what is left of it now that it has ended, and say whether anything
+    /// was.
+    async fn clear(&self) -> bool {
+        let Some((group, keeper)) = lock(&self.0).take() else {
+            return false;
+        };
+        let ends = async || {
+            let since = Instant::now();
+            while group.is_there() && since.elapsed() < ENDING {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            !group.is_there()
+        };
+        let left = !ends().await;
+        if left {
+            group.signal(Signal::SIGKILL);
+            ends().await;
+        }
+        drop((group, keeper));
+        left
     }
 }
 
@@ -775,6 +889,34 @@ fn excerpt(
     Ok((shown, end))
 }
 
+/// The end of what the command of the call `call_id` printed so far, for the
+/// user, without any of the values in `hidden`. None if that is not kept in
+/// the folder `outputs`.
+pub fn printed(
+    outputs: &Path,
+    call_id: &str,
+    hidden: &[(String, String)],
+) -> Result<Option<String>> {
+    let path = outputs.join(format!("{}.log", crate::tools::file_name(call_id)));
+    let mut file = match File::open(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        file => file?,
+    };
+    let longest = hidden.iter().map(|(_, value)| value.len()).max();
+    let length = file.metadata()?.len();
+    let from = length.saturating_sub(SHOWN + longest.unwrap_or_default() as u64);
+    file.seek(SeekFrom::Start(from))?;
+    let mut end = Vec::new();
+    file.take(length - from).read_to_end(&mut end)?;
+    let text = hide(&String::from_utf8_lossy(&end), hidden);
+    // From a whole line on, which also drops a value that was cut.
+    let text = match from {
+        0 => text.as_str(),
+        _ => text.split_once('\n').map_or("", |(_, rest)| rest),
+    };
+    Ok(Some(text.trim_end().to_owned()))
+}
+
 /// Where the `secret` in `part` starts and ends that lies across `cut`.
 fn across(part: &[u8], cut: usize, secret: &[u8]) -> Option<(usize, usize)> {
     let first = (cut + 1).saturating_sub(secret.len());
@@ -802,8 +944,6 @@ fn unfinished(part: &[u8], secret: &[u8]) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use nix::sys::signal::kill;
     use nix::unistd::Pid;
     use serde_json::json;
@@ -996,6 +1136,55 @@ mod tests {
         assert!(commands.leave(last));
         drop(commands);
         gone(&all).await;
+    }
+
+    #[tokio::test]
+    async fn the_user_stops_one_command_and_the_others_go_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let of_a_subagent = commands.of("helper");
+        let sleep = || start(dir.path(), "exec sleep 300", false);
+        let (one, two) = (sleep(), sleep());
+        assert!(commands.leave(one.clone()));
+        assert!(of_a_subagent.leave(two.clone()));
+        assert!(commands.stop_one(one.id).await);
+        assert!(one.ending().is_some() && two.ending().is_none());
+        assert!(!commands.stop_one(one.id).await, "it is over");
+        assert!(!commands.stop_one(1).await, "there is none");
+        // No reason for its agent to go on, but it is to know.
+        assert!(!commands.any_ended());
+        let told = commands.take_ended(|_| false);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].is_the_users());
+        assert_eq!(told[0].ending().unwrap().how, STOPPED_BY_USER);
+        assert!(commands.stop_one(two.id).await, "a subagent's too");
+    }
+
+    #[test]
+    fn how_a_command_ended_is_read_from_what_its_agent_was_told() {
+        let Event::CommandEnded { text, .. } = stopped(Some(7), "npm test".into()) else {
+            panic!("not that");
+        };
+        assert_eq!(ended_in(&text), Some((7, STOPPED_BY_USER)));
+        let fooled = format!("[session_id 3 is over: no]\n[{}]\nGo on", over(7, "gone"));
+        assert_eq!(ended_in(&fooled), Some((7, "gone")));
+        assert_eq!(ended_in("nothing"), None);
+    }
+
+    #[test]
+    fn what_a_command_printed_shows_its_end_and_no_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(printed(dir.path(), "call/1", &[]).unwrap(), None);
+        let file = dir.path().join("call1.log");
+        std::fs::write(&file, "token github_pat_secret\nup\n").unwrap();
+        let shown = printed(dir.path(), "call/1", &hidden()).unwrap().unwrap();
+        assert_eq!(shown, "token [GitHub token]\nup");
+        let long = "github_pat_secret and more\n".repeat(10_000) + "last\n";
+        std::fs::write(&file, long).unwrap();
+        let shown = printed(dir.path(), "call/1", &hidden()).unwrap().unwrap();
+        assert!(shown.len() <= SHOWN as usize + 100);
+        assert!(shown.ends_with("more\nlast"));
+        assert!(!shown.contains("secret"), "no part of it shows");
     }
 
     #[tokio::test]

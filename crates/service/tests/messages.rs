@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use rig_core::test_utils::MockHttpResponse;
-use runner_core::commands::session_of;
+use runner_core::commands::{ended_in, session_of};
 use runner_core::event::{Event, Outcome, ToolStatus};
 use serde_json::json;
 use service::{Run, Status};
@@ -319,4 +319,146 @@ async fn nobody_is_woken_for_what_the_user_stopped_or_undid() {
     assert!(now.iter().all(|run| run.commands.is_empty()));
     assert_eq!(finishes(&settled(&fixture, &run).await), 1);
     assert_eq!(fixture.brain.asked(&Who::Agent).len(), 4);
+}
+
+/// How each command that ended by itself or by the user did, by its session,
+/// as the conversation of `events` says.
+fn ends(events: &[Event]) -> Vec<(u32, &str)> {
+    let ends = events.iter().filter_map(|event| match event {
+        Event::CommandEnded { text, .. } => Some(ended_in(text).unwrap()),
+        _ => None,
+    });
+    ends.collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn stop_in_a_turn_says_what_became_of_each_command() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => leaves("server", "echo up; exec sleep 300"),
+        1 => leaves("tests", "touch began; exec sleep 300"),
+        2 => reply(&[call(
+            "long",
+            "shell",
+            json!({"command": "touch long; sleep 300", "yield_time_ms": 120_000}),
+        )]),
+        _ => says("I see."),
+    })
+    .await;
+    let run = fixture.start("Start both").await;
+    fixture.until(|fixture| there(fixture, "long")).await;
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    let events = ended(&fixture, &run, 1).await;
+    let session = |id: &str| session_of(result(&Vec::from_iter(&events), id).1).unwrap();
+    let stopped = "stopped by the user";
+    assert_eq!(
+        ends(&events),
+        [(session("server"), stopped), (session("tests"), stopped)]
+    );
+    let last = events.last();
+    assert!(matches!(
+        last,
+        Some(Event::Finished {
+            outcome: Outcome::Stopped
+        })
+    ));
+    // Told once, also with the next message.
+    let service = &fixture.service;
+    service.send_message(&run.id, "And now?").await.unwrap();
+    let events = ended(&fixture, &run, 2).await;
+    assert_eq!(ends(&events).len(), 2);
+    let last = fixture.brain.asked(&Who::Agent).pop().unwrap();
+    assert!(!last.knows("no longer running"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn the_user_stops_one_command_and_the_rest_goes_on() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => leaves("server", "echo up; exec sleep 300"),
+        1 => leaves("tests", "exec sleep 300"),
+        2 if ask.knows("Wait for the tests") => waits_on("wait", ask, "tests"),
+        3 => reply(&[call("look", "shell", json!({"command": "touch looked"}))]),
+        _ => says("Both run."),
+    })
+    .await;
+    let service = &fixture.service;
+    let run = fixture.start("Start both").await;
+    let events = ended(&fixture, &run, 1).await;
+    let session = |id: &str| session_of(result(&Vec::from_iter(&events), id).1).unwrap();
+    let (server, tests) = (session("server"), session("tests"));
+    let now = async || service.watch_runs().recv().await.unwrap().remove(0);
+    assert_eq!(now().await.commands.len(), 2);
+    let printed = service.printed(&run.id, "server").await.unwrap();
+    assert_eq!(printed.as_deref(), Some("up"));
+    assert_eq!(service.printed(&run.id, "none").await.unwrap(), None);
+    assert_eq!(service.printed("../x", "server").await.unwrap(), None);
+
+    // Between turns: the conversation says so, and the agent does not go on.
+    service.stop_command(&run.id, server).await.unwrap();
+    service.stop_command(&run.id, server).await.unwrap();
+    let left = now().await;
+    assert_eq!((left.status, left.commands.len()), (Status::Done, 1));
+    let events = settled(&fixture, &run).await;
+    let stopped = "stopped by the user";
+    assert_eq!(ends(&events), [(server, stopped)]);
+    assert_eq!(fixture.brain.asked(&Who::Agent).len(), 3);
+
+    // While the agent waits for it: it hears that, and goes on.
+    let sent = service.send_message(&run.id, "Wait for the tests");
+    sent.await.unwrap();
+    let waits = |fixture: &Thinking| fixture.brain.asked(&Who::Agent).len() == 4;
+    fixture.until(waits).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    service.stop_command(&run.id, tests).await.unwrap();
+    let events = ended(&fixture, &run, 2).await;
+    let (status, told) = result(&Vec::from_iter(&events), "wait");
+    assert_eq!(status, ToolStatus::Interrupted);
+    assert!(told.contains(stopped), "{told}");
+    assert!(there(&fixture, "looked"));
+    assert_eq!(ends(&events).len(), 1, "what it waited for said it");
+    assert!(now().await.commands.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn the_agent_hears_of_a_command_stopped_while_it_does_something_else() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => leaves("server", "exec sleep 300"),
+        1 => reply(&[call(
+            "other",
+            "shell",
+            json!({"command": "touch began; while [ ! -f go ]; do sleep 0.1; done",
+                   "yield_time_ms": 60_000}),
+        )]),
+        _ => says("I see you stopped it."),
+    })
+    .await;
+    let service = &fixture.service;
+    let run = fixture.start("Start it").await;
+    fixture.until(|fixture| there(fixture, "began")).await;
+    let mut updates = service.watch_run(&run.id, 0);
+    let server = loop {
+        if let Some(service::Update::Saved {
+            event: Event::ToolResult { output, .. },
+            ..
+        }) = updates.recv().await
+        {
+            break session_of(&output).unwrap();
+        }
+    };
+    service.stop_command(&run.id, server).await.unwrap();
+    std::fs::write(fixture.workspace.path().join("go"), "").unwrap();
+    let events = ended(&fixture, &run, 1).await;
+    assert_eq!(ends(&events), [(server, "stopped by the user")]);
+    let asked = fixture.brain.asked(&Who::Agent);
+    assert_eq!(asked.len(), 3);
+    assert!(asked[2].knows("The user stopped a command"));
+    // Its last word is what it said, not that end.
+    assert!(matches!(
+        events.last(),
+        Some(Event::Finished {
+            outcome: Outcome::Done
+        })
+    ));
 }

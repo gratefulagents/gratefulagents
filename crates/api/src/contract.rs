@@ -90,6 +90,7 @@ macro_rules! contract_tests {
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
             commands_left_running_show_and_stop,
+            one_command_is_stopped_alone,
             a_run_goes_on_as_a_command_left_running_ends,
             a_message_is_read_now,
             a_watch_carries_on_from_any_event,
@@ -974,6 +975,88 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
     assert_eq!(shown().await, ["npm run dev"]);
     subject.ended(&second, "It is gone.").await;
     assert!(shown().await.is_empty());
+}
+
+/// The runner stops the one, and the conversation says so: at once between
+/// turns, and else as its agent goes on.
+pub async fn one_command_is_stopped_alone(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    let call = Call {
+        id: "c1".into(),
+        name: "shell".into(),
+        arguments: serde_json::json!({"command": "npm run dev"}),
+    };
+    let left = [
+        Event::Assistant {
+            text: String::new(),
+            calls: vec![call],
+            usage: Default::default(),
+            compacted: false,
+            native: serde_json::Value::Null,
+        },
+        Event::ToolResult {
+            call_id: "c1".into(),
+            status: runner_core::event::ToolStatus::Running,
+            output: "up\n[still running, session_id 7]".into(),
+            images: Vec::new(),
+            subagent: None,
+        },
+    ];
+    save(&one, 1, append(left)).await.unwrap();
+    let pod = runner(subject, &first);
+    let serving = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while seen.len() < 4 {
+            let Some(asked) = pod.next_work().await.unwrap() else {
+                continue;
+            };
+            let worked = match (&asked.work, seen.len()) {
+                (Work::Printed { .. }, _) => Worked::Printed {
+                    text: Some("up".into()),
+                },
+                (_, 3) => Worked::Failed {
+                    why: "That command is over already.".into(),
+                },
+                _ => Worked::Done,
+            };
+            seen.push(asked.work);
+            let id = asked.id;
+            pod.did(&Did { id, worked }).await.unwrap();
+        }
+        seen
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let count = async || app.run(&run.id).await.unwrap().status;
+    let printed = app.printed(&run.id, "c1").await.unwrap();
+    assert_eq!(printed.as_deref(), Some("up"));
+    app.stop_command(&run.id, 7).await.unwrap();
+    assert_eq!(count().await, Status::Running);
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    // Nothing was added, or this would not be what comes next.
+    save(&one, 3, done).await.unwrap();
+
+    app.stop_command(&run.id, 7).await.unwrap();
+    assert_eq!(count().await, Status::Done);
+    let over = app.stop_command(&run.id, 7).await.unwrap_err();
+    assert_eq!(over.message, "That command is over already.");
+    let mut updates = app.watch_run(&run.id, 4).await.unwrap();
+    let Update::Saved { seq, event, .. } = next(&mut updates).await else {
+        panic!("nothing was saved");
+    };
+    let Event::CommandEnded { command, text, .. } = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!((seq, command.as_str()), (5, "npm run dev"));
+    let ended = runner_core::commands::ended_in(&text);
+    assert_eq!(ended, Some((7, "stopped by the user")));
+    let seen = timeout(Duration::from_secs(5), serving).await.unwrap();
+    let call_id = "c1".into();
+    assert_eq!(seen.unwrap()[0], Work::Printed { call_id });
 }
 
 pub async fn a_run_goes_on_as_a_command_left_running_ends(subject: &impl Subject) {
@@ -2215,7 +2298,7 @@ pub async fn work_on_the_files_goes_to_the_runner_and_back(subject: &impl Subjec
                 },
                 (Work::TakeBack { .. }, Err(why)) => Worked::Failed { why: why.into() },
                 (Work::TakeBack { .. }, Ok(())) => Worked::Done,
-                (Work::Pack, _) => Worked::Failed {
+                _ => Worked::Failed {
                     why: "Not asked.".into(),
                 },
             };

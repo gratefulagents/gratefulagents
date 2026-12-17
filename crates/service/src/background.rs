@@ -111,6 +111,11 @@ enum Request {
         call_id: String,
         stopped: bool,
     },
+    /// The user stopped one command the run's agent left running.
+    StopCommand {
+        run: String,
+        session: u32,
+    },
     Delete {
         run: String,
         lose_work: bool,
@@ -384,6 +389,7 @@ impl Host {
                 call_id,
                 stopped,
             } => service.stopped(&run, &call_id, stopped).await?,
+            Request::StopCommand { run, session } => service.stop_command(&run, session).await?,
             Request::Delete { run, lose_work } => service.delete_run(&run, lose_work).await?,
             Request::Idle { run } => return Ok(Value::Bool(service.idle(&run).await?)),
             Request::AtWork { run } => return Ok(Value::Bool(service.at_work(&run).await?)),
@@ -597,6 +603,13 @@ impl Background {
     pub(crate) async fn delete(&self, run: &str, lose_work: bool) -> Result<()> {
         let run = run.to_owned();
         self.ask(Request::Delete { run, lose_work }).await.map(drop)
+    }
+
+    pub(crate) async fn stop_command(&self, run: &str, session: u32) -> Result<()> {
+        let run = run.to_owned();
+        self.ask(Request::StopCommand { run, session })
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn idle(&self, run: &str) -> Result<bool> {

@@ -1943,7 +1943,7 @@ async fn what_a_cloud_run_changed_is_seen_and_taken_back() {
 async fn a_command_left_running_stays_as_long_as_the_pod() {
     let world = World::with_idle(Duration::from_secs(60)).await;
     let pids = world.path("pids");
-    let command = format!("echo $$ >> {}; exec sleep 300", pids.display());
+    let command = format!("echo $$ >> {}; echo up; exec sleep 300", pids.display());
     let leaves = |id: &str| {
         let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": 1500});
@@ -1976,6 +1976,10 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     let first = lines(&pids, 1).await;
     assert!(!gone(&first, Duration::ZERO).await);
     assert!(!world.model.requests()[2].contains("no longer running"));
+    // What it printed is in the pod, also between turns.
+    let printed = client.printed(&run.id, "c1").await.unwrap();
+    assert_eq!(printed.as_deref(), Some("up"));
+    assert_eq!(client.printed(&run.id, "none").await.unwrap(), None);
 
     client.cancel_run(&run.id).await.unwrap();
     shown(&run, 0).await;
@@ -2004,6 +2008,35 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     client.send_message(&run.id, "Still up?").await.unwrap();
     turns(&run, 4).await;
     assert!(world.model.requests()[5].contains("no longer running"));
+
+    // The user stops one alone, and the pod goes on waiting.
+    world.model.script([
+        leaves("c3"),
+        reply(&[says("Up once more.")]),
+        reply(&[says("You stopped it.")]),
+    ]);
+    client.send_message(&run.id, "Once more").await.unwrap();
+    turns(&run, 5).await;
+    shown(&run, 1).await;
+    let third = lines(&pids, 3).await.split_off(2);
+    let updates = until(&client, &run, |update| matches!(update, Update::Saved { event: Event::ToolResult { call_id, .. }, .. } if call_id == "c3")).await;
+    let Some(Update::Saved {
+        event: Event::ToolResult { output, .. },
+        ..
+    }) = updates.last()
+    else {
+        panic!("{updates:#?}");
+    };
+    let session = runner_core::commands::session_of(output).unwrap();
+    client.stop_command(&run.id, session).await.unwrap();
+    assert!(gone(&third, Duration::ZERO).await);
+    let again = client.stop_command(&run.id, session).await.unwrap_err();
+    assert_eq!(again.message, "That command is over already.");
+    shown(&run, 0).await;
+    client.send_message(&run.id, "Is it?").await.unwrap();
+    turns(&run, 6).await;
+    let told = &world.model.requests()[8];
+    assert_eq!(told.matches("The user stopped a command").count(), 2);
 }
 
 /// The pod cuts what its agent does short for a message the user wants read

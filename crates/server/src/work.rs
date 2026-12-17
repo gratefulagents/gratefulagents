@@ -1,4 +1,4 @@
-//! The user's work on a run's files, passed to its runner through the
+//! The user's work on a run's files and commands, passed to its runner through the
 //! database, so that it reaches the runner whichever copy each asks of. See
 //! `api::work`.
 
@@ -17,6 +17,7 @@ const THERE: Duration = Duration::from_secs(STOP_POLL.as_secs() + 15);
 
 pub(crate) async fn ask(server: &PgServer, run: &str, work: Work) -> Result<Worked> {
     let id = run_id(run)?;
+    let stops = work.stops();
     let work = serde_json::to_string(&work).map_err(Error::internal)?;
     let mut signals = server.0.signals.subscribe();
     let mut tx = runs::begin(&server.0.pool).await?;
@@ -58,7 +59,11 @@ pub(crate) async fn ask(server: &PgServer, run: &str, work: Work) -> Result<Work
                 .map_err(db)?;
         if let Some(Some(worked)) = worked {
             forget(server, asked).await;
-            return serde_json::from_str(&worked).map_err(Error::internal);
+            let worked: Worked = serde_json::from_str(&worked).map_err(Error::internal)?;
+            if let (Some(session), Worked::Done) = (stops, &worked) {
+                runs::stopped_command(server, id, session).await?;
+            }
+            return Ok(worked);
         }
         let cares = |signal| signal == Signal::Run(id);
         let waited = changed(server, &mut signals, std::future::pending(), cares);

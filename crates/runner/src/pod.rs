@@ -36,7 +36,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -242,14 +242,14 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
             return AGAIN;
         }
     };
-    let commands = Arc::new(Commands::default());
+    // The user's own work on the files and commands, also between turns.
+    let beside = Arc::new(work::Beside::default());
+    let commands = beside.commands.clone();
     let showing = tokio::spawn(show_running(client.clone(), commands.watch()));
     let _showing = AbortOnDropHandle::new(showing);
-    // The user's own work on the files, also between turns.
-    let busy = Arc::new(AtomicBool::new(false));
     let serving = {
-        let (client, work, busy) = (client.clone(), settings.work.clone(), busy.clone());
-        tokio::spawn(async move { work::serve(client, &repo::path(&work), &work, busy).await })
+        let (client, work, beside) = (client.clone(), settings.work.clone(), beside.clone());
+        tokio::spawn(async move { work::serve(client, &repo::path(&work), &work, beside).await })
     };
     let _serving = AbortOnDropHandle::new(serving);
     let code = async {
@@ -274,13 +274,13 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
                 }
             }
             let ours = Ours {
-                commands: &commands,
+                beside: &beside,
                 gate: &gate,
                 bearer: &bearer,
             };
-            busy.store(true, Ordering::Relaxed);
+            beside.busy.store(true, Ordering::Relaxed);
             let turned = turn(&settings, &client, ours, end.as_mut()).await;
-            busy.store(false, Ordering::Relaxed);
+            beside.busy.store(false, Ordering::Relaxed);
             woken = false;
             if let Err(code) = turned {
                 return code;
@@ -424,7 +424,7 @@ async fn listen(
 /// What lasts from turn to turn in the pod.
 #[derive(Clone, Copy)]
 struct Ours<'a> {
-    commands: &'a Arc<Commands>,
+    beside: &'a work::Beside,
     gate: &'a Gate,
     /// What signs in the pod's calls to the user's web servers.
     bearer: &'a Bearer,
@@ -439,7 +439,7 @@ async fn run(
     cancel: &CancellationToken,
 ) -> Result<(), u8> {
     let Ours {
-        commands,
+        beside,
         gate,
         bearer,
     } = ours;
@@ -525,10 +525,11 @@ async fn run(
     };
     env.extend(environment.variables.clone());
     let secrets: Vec<(String, String)> = environment.secrets.clone().into_iter().collect();
+    let token = loaded.github.iter();
+    let token = token.map(|github| ("GitHub token".to_owned(), github.token.clone()));
+    let hidden = runner_core::commands::to_hide(token.chain(secrets.iter().cloned()));
+    beside.hide(&hidden);
     if cloned && !cancel.is_cancelled() {
-        let token = loaded.github.iter();
-        let token = token.map(|github| ("GitHub token".to_owned(), github.token.clone()));
-        let hidden = runner_core::commands::to_hide(token.chain(secrets.iter().cloned()));
         let set_up = machine::set_up(&environment, &workspace, &settings.work, &env, &hidden);
         tokio::select! {
             // The agent then records that the user stopped the run.
@@ -549,7 +550,7 @@ async fn run(
         tools: Tools {
             workspace,
             outputs: settings.work.join("outputs"),
-            commands: commands.clone(),
+            commands: beside.commands.clone(),
             // The pod is the limit.
             sandbox: None,
             rules: Vec::new(),

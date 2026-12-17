@@ -30,7 +30,7 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt, Limits, Login, ModelChoice};
-use runner_core::commands::{Commands, stopped_by_user};
+use runner_core::commands::{Commands, printed, stopped_by_user, stopped_one};
 use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
 };
@@ -426,6 +426,43 @@ impl Service {
             }
         }
         Ok(())
+    }
+
+    /// Stop the command that goes on as `session` alone, and let the rest go
+    /// on. Does nothing if it is over.
+    pub async fn stop_command(&self, run: &str, session: u32) -> Result<()> {
+        if let Some(background) = &self.0.background {
+            return background.stop_command(run, session).await;
+        }
+        let commands = lock(&self.0.commands).get(run).cloned();
+        let Some(commands) = commands else {
+            return Ok(());
+        };
+        if !commands.stop_one(session).await {
+            return Ok(());
+        }
+        // While it works or asks, its agent says so as it goes on.
+        if let Some(now) = self.0.db.run(run).await?
+            && !matches!(now.status, Status::Running | Status::Asking)
+        {
+            let stopped = stopped_one(&self.all_events(run).await?, session);
+            if self.0.db.mark(run, &stopped, now.status).await? {
+                self.0.changed(run);
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of what the command of the call `call_id` of the run printed so
+    /// far. None if that is not kept.
+    pub async fn printed(&self, run: &str, call_id: &str) -> Result<Option<String>> {
+        // The id names a folder of ours, so it must be a run's.
+        if self.0.db.run(run).await?.is_none() {
+            return Ok(None);
+        }
+        let outputs = self.0.home.join("outputs").join(run);
+        let call_id = call_id.to_owned();
+        tokio::task::spawn_blocking(move || printed(&outputs, &call_id, &[])).await?
     }
 
     /// Give a subagent of the run another name, by the call that started it.

@@ -6,7 +6,7 @@ use api::{
     MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
     SubagentName, title,
 };
-use runner_core::commands::stopped_by_user;
+use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{Answerer, Event, Live, Outcome, Place, asks, last_own, to_subagent};
 use runner_core::picture::Picture;
 use runner_core::subagents;
@@ -415,6 +415,25 @@ pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
         }
         _ => return Ok(()),
     }
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
+}
+
+/// Have the conversation say that the user stopped the command that went on as
+/// `session` alone. While the run works or asks, its agent says so as it goes
+/// on.
+pub(crate) async fn stopped_command(server: &PgServer, id: Uuid, session: u32) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    if matches!(state.run.status, Status::Running | Status::Asking) {
+        return Ok(());
+    }
+    let events = events_after(&mut tx, id, 0).await?;
+    let last = events.last().map_or(0, |(seq, _)| *seq);
+    let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
+    let stopped = stopped_one(&events, session);
+    insert_events(&mut tx, id, last, &stopped).await?;
+    touch(&mut tx, id).await?;
     notify(&mut tx, "run", id).await?;
     commit(tx).await
 }

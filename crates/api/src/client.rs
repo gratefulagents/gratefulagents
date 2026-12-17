@@ -340,6 +340,24 @@ impl Client {
         self.work(run, &work).await.map(drop)
     }
 
+    /// Stop the command that goes on as `session` alone, and let the rest go
+    /// on.
+    pub async fn stop_command(&self, run: &str, session: u32) -> Result<()> {
+        self.work(run, &Work::StopCommand { session })
+            .await
+            .map(drop)
+    }
+
+    /// The end of what the command of the call `call_id` of the run printed
+    /// so far. None if that is not kept.
+    pub async fn printed(&self, run: &str, call_id: &str) -> Result<Option<String>> {
+        let call_id = call_id.to_owned();
+        match self.work(run, &Work::Printed { call_id }).await? {
+            Worked::Printed { text } => Ok(text),
+            _ => Err(Error::internal("the runner answered something else")),
+        }
+    }
+
     /// Say something to the subagent that the call `call_id` of the run
     /// started, which wakes it if it ended.
     pub async fn message_subagent(&self, run: &str, call_id: &str, text: &str) -> Result<()> {

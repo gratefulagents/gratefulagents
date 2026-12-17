@@ -16,6 +16,7 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{self, ChatGpt, Heard, ModelChoice, Reply};
+use crate::commands::{STOPPED_BY_USER, says_over};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::picture::{self, Picture, Pictures};
 use crate::review::Review;
@@ -80,7 +81,11 @@ fn next(events: &[Event]) -> Step {
     if !calls.is_empty() {
         return Step::Run(calls);
     }
-    match last_own(events) {
+    // That the user stopped a command asks nothing of the agent.
+    let stopped =
+        |event: &Event| matches!(event, Event::CommandEnded { how, .. } if how == STOPPED_BY_USER);
+    let mut latest = events.iter().rev();
+    match latest.find(|event| !matches!(event, Event::Subagent { .. }) && !stopped(event)) {
         // A question or its answer comes last only beside an open call, above,
         // or when the user answers again after the call is over.
         Some(
@@ -269,6 +274,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 }
                 Step::Ask => {
                     self.tell(run).await?;
+                    self.tell_ended(run, false).await?;
                     match self.ask(run, &mut sight, &now).await? {
                         Ok(()) => continue,
                         Err(error) => Outcome::Failed {
@@ -283,8 +289,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 // user asked for may be a server to look at.
                 run.until(|one| !one.at_work).await;
                 self.tools.commands.stop().await;
+                let stopped = run.read(|events| self.tools.stopped(events));
+                self.save(run, stopped, &[]).await?;
             } else if self.has_more(run, &mut wrote, cancel).await?
-                || outcome == Outcome::Done && self.tell_ended(run).await?
+                || outcome == Outcome::Done && self.tell_ended(run, true).await?
             {
                 continue;
             }
@@ -353,9 +361,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         self.save(run, reports, &[]).await
     }
 
-    /// Tell the agent how commands it left running ended, if any did by itself
-    /// and it does not know, and return whether that has it go on.
-    async fn tell_ended(&self, run: &Shared) -> Result<bool> {
+    /// Tell the agent how commands it left running ended, if it does not know,
+    /// and return whether that has it go on: not if the user stopped them.
+    /// With `alone` it has nothing else to do.
+    async fn tell_ended(&self, run: &Shared, alone: bool) -> Result<bool> {
         let id = self.store.id();
         let at_work: Vec<String> = run.read(|events| {
             let all = subagents::all(events).into_iter();
@@ -366,13 +375,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         });
         let commands = &self.tools.commands;
         let ended = commands.take_ended(|one| at_work.iter().any(|id| id == one));
-        let told: Vec<Event> = ended
+        // The user stopped some between turns, and the conversation says so.
+        let news = ended
             .iter()
-            .filter_map(|session| self.tools.ended(session))
-            .collect();
-        let any = !told.is_empty();
-        self.save(run, told, &[]).await?;
-        Ok(any)
+            .filter(|one| !one.is_the_users() || run.read(|events| !says_over(events, one.id)));
+        let told = news.filter_map(|session| self.tools.ended(session, alone));
+        self.save(run, told.collect(), &[]).await?;
+        Ok(ended.iter().any(|session| !session.is_the_users()))
     }
 
     /// Run `calls` in order, up to one the user has to allow first. Returns
@@ -1191,6 +1200,7 @@ mod tests {
         let browsed = Event::Browsed {
             step: Browse::Open { url: "a".into() },
         };
+        let stopped = || crate::commands::stopped(Some(1), "npm test".into());
         for (events, step) in [
             (vec![], Step::Finish(Outcome::Done)),
             // Cut off while it looked at the web.
@@ -1207,7 +1217,19 @@ mod tests {
                 Step::Run(vec![call("a")]),
             ),
             (vec![user(), assistant(&["a"]), result("a")], Step::Ask),
-            (vec![user(), assistant(&[]), finished, user()], Step::Ask),
+            (
+                vec![user(), assistant(&[]), finished.clone(), user()],
+                Step::Ask,
+            ),
+            // The user stopped a command: no reason to go on, nor to end.
+            (
+                vec![user(), assistant(&[]), finished, stopped()],
+                Step::Finish(Outcome::Done),
+            ),
+            (
+                vec![user(), assistant(&["a"]), result("a"), stopped()],
+                Step::Ask,
+            ),
         ] {
             assert_eq!(next(&events), step, "{events:?}");
         }
