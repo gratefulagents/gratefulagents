@@ -30,7 +30,7 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::chatgpt::{self, ChatGpt, Limits, Login, ModelChoice};
-use runner_core::commands::Commands;
+use runner_core::commands::{Commands, stopped_by_user};
 use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
 };
@@ -398,19 +398,32 @@ impl Service {
         if let Some(background) = &self.0.background {
             return background.cancel(run).await;
         }
-        if let Some(running) = lock(&self.0.running).get(run) {
+        let at_work = lock(&self.0.running).get(run).cloned();
+        if let Some(running) = &at_work {
             running.cancel.cancel();
         }
         // Nothing works on a run that is asking, so start an agent that has
         // been told to stop: it records how the run ended.
-        if let Some(run) = self.0.db.stop_asking(run).await? {
+        let asked = self.0.db.stop_asking(run).await?;
+        if let Some(run) = &asked {
             let stop = CancellationToken::new();
             stop.cancel();
-            self.launch(&run, stop);
+            self.launch(run, stop);
         }
         let commands = lock(&self.0.commands).get(run).cloned();
-        if let Some(commands) = commands {
-            commands.stop().await;
+        let Some(commands) = commands else {
+            return Ok(());
+        };
+        let running = commands.watch().borrow().clone();
+        commands.stop().await;
+        if at_work.is_none() && asked.is_none() && !running.is_empty() {
+            let stopped = stopped_by_user(&self.all_events(run).await?, &running);
+            // If an agent is at work by now, it finds out by itself.
+            if let Some(now) = self.0.db.run(run).await?
+                && self.0.db.mark(run, &stopped, now.status).await?
+            {
+                self.0.changed(run);
+            }
         }
         Ok(())
     }

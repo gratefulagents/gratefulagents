@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use runner_core::commands::stopped_by_user;
 use runner_core::event::{
     Answerer, Event, Live, Outcome, Place, asks, last_own, said, to_subagent,
 };
@@ -851,8 +852,11 @@ impl Server for Memory {
             }
             Status::Asking => Ok(((), entry.resume(true))),
             _ => {
-                if !entry.run.commands.is_empty() {
+                if !entry.run.commands.is_empty() && entry.waits != Waits::Over {
+                    let stopped = stopped_by_user(&entry.events, &entry.run.commands);
+                    entry.events.extend(stopped);
                     entry.waits = Waits::Over;
+                    entry.touch();
                 }
                 Ok(((), None))
             }

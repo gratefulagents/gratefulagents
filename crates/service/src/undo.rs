@@ -87,7 +87,11 @@ impl Service {
             },
         };
         let after = [&events[..], std::slice::from_ref(&undone)].concat();
-        let marked = self.0.db.mark(run, &undone, settled(&event::kept(&after)));
+        let marked = self.0.db.mark(
+            run,
+            std::slice::from_ref(&undone),
+            settled(&event::kept(&after)),
+        );
         ensure!(marked.await?, AT_WORK);
         self.0.changed(run);
         if let Some(back) = back {
@@ -134,7 +138,7 @@ impl Service {
         let marked = self
             .0
             .db
-            .mark(run, &Event::Redone, settled(&event::kept(&after)));
+            .mark(run, &[Event::Redone], settled(&event::kept(&after)));
         ensure!(marked.await?, AT_WORK);
         self.0.changed(run);
         if let Some((repo, tree, go)) = back {
@@ -314,7 +318,10 @@ fn before_message(snapshots: &[Snapshot], from: i64) -> Option<&Snapshot> {
 /// How the run stands once the conversation is `kept`: as its last turn
 /// ended, or stopped if that is not known.
 fn settled(kept: &[Event]) -> Status {
-    match kept.last() {
+    // A command the user stopped since changes nothing about how it ended.
+    let last = kept.iter().rev();
+    let mut last = last.skip_while(|event| matches!(event, Event::CommandEnded { .. }));
+    match last.next() {
         None => Status::Done,
         Some(Event::Finished { outcome }) => Status::from(outcome),
         Some(_) => Status::Stopped,

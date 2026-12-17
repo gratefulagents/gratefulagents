@@ -1608,13 +1608,30 @@ async fn a_command_left_running_outlasts_the_turn_until_stop() {
     assert_eq!((left.status, left.commands), (Status::Done, vec![]));
     service.send_message(&run.id, "And now?").await.unwrap();
     turn(&run, 3).await;
-    assert!(sent(3).contains("no longer running") && sent(3).contains("stopped"));
+    // The conversation says that the user did that, so the model knows.
+    assert!(sent(3).contains("The user stopped a command"));
+    assert!(!sent(3).contains("no longer running"), "told once");
     let updates = until(
         service,
         &run,
         |update| matches!(update, Update::Saved { event: Event::User { text, .. }, .. } if text == "And now?"),
     );
-    assert!(!format!("{:?}", updates.await).contains("no longer running"));
+    let updates = updates.await;
+    let ended = saved(&updates).into_iter().filter_map(|event| match event {
+        Event::CommandEnded { command, how, .. } => Some((command.as_str(), how.as_str())),
+        _ => None,
+    });
+    assert_eq!(
+        ended.collect::<Vec<_>>(),
+        [(
+            "echo $$ > one; echo up; exec sleep 300",
+            "stopped by the user"
+        )]
+    );
+    // It changes nothing about how the turn before it ended.
+    let from = service.undoing(&run.id).await.unwrap().from;
+    service.undo(&run.id, from).await.unwrap();
+    assert_eq!(now(service, &run).await.status, Status::Done);
 
     // A turn that fails is no reason to stop it, but deleting the run is.
     service

@@ -181,7 +181,11 @@ impl Service {
             "The run went on here while it moved. Delete the one in the cloud, or move this one \
              again."
         );
-        let marked = self.0.db.mark(run, moved, Status::Moved).await?;
+        let marked = self
+            .0
+            .db
+            .mark(run, std::slice::from_ref(moved), Status::Moved)
+            .await?;
         ensure!(marked, AT_WORK);
         self.0.changed(run);
         self.cancel_run(run).await

@@ -737,9 +737,10 @@ impl Db {
         Ok(())
     }
 
-    /// Save `event`, the user's undoing or redoing, with the run now
-    /// `status`. Nothing is done, and false returned, if the run is running.
-    pub async fn mark(&self, run: &str, event: &Event, status: Status) -> Result<bool> {
+    /// Save `events`, which tell what the user did to the run between turns,
+    /// with the run now `status`. Nothing is done, and false returned, if the
+    /// run is running.
+    pub async fn mark(&self, run: &str, events: &[Event], status: Status) -> Result<bool> {
         let mut tx = self.0.begin().await?;
         let idle = sqlx::query(
             "UPDATE runs SET status = $2, updated_at = $3
@@ -753,7 +754,7 @@ impl Db {
         if idle.is_none() {
             return Ok(false);
         }
-        insert_events(&mut tx, run, std::slice::from_ref(event), Some(now())).await?;
+        insert_events(&mut tx, run, events, Some(now())).await?;
         tx.commit().await?;
         Ok(true)
     }

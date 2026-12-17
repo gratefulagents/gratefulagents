@@ -943,6 +943,17 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
     assert!(!told.expect("told within a second").unwrap().unwrap());
     assert!(shown().await.is_empty());
     assert_eq!(status(subject, &run).await, Status::Done);
+    // The conversation says so, once.
+    app.cancel_run(&run.id).await.unwrap();
+    let mut updates = app.watch_run(&run.id, 2).await.unwrap();
+    let Update::Saved { seq, event, .. } = next(&mut updates).await else {
+        panic!("nothing was saved");
+    };
+    let Event::CommandEnded { command, how, .. } = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!((seq, command.as_str()), (3, "npm run dev"));
+    assert_eq!(how, "stopped by the user");
     app.send_message(&run.id, "more").await.unwrap();
     let (second, _) = subject.launches().next().await;
     assert!(shown().await.is_empty());
@@ -951,8 +962,8 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
 
     // With nothing left running, Stop leaves the runner waiting.
     let two = runner(subject, &second);
-    save(&two, 2, Change::TAKE_INPUTS).await.unwrap();
-    save(&two, 3, done()).await.unwrap();
+    save(&two, 3, Change::TAKE_INPUTS).await.unwrap();
+    save(&two, 4, done()).await.unwrap();
     let waiting = wait(&two).await;
     app.cancel_run(&run.id).await.unwrap();
     app.send_message(&run.id, "on").await.unwrap();

@@ -6,6 +6,7 @@ use api::{
     MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
     SubagentName, title,
 };
+use runner_core::commands::stopped_by_user;
 use runner_core::event::{Answerer, Event, Live, Outcome, Place, asks, last_own, to_subagent};
 use runner_core::picture::Picture;
 use runner_core::subagents;
@@ -405,6 +406,12 @@ pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
                 .execute(&mut *tx)
                 .await
                 .map_err(db)?;
+            let events = events_after(&mut tx, id, 0).await?;
+            let last = events.last().map_or(0, |(seq, _)| *seq);
+            let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
+            let stopped = stopped_by_user(&events, &state.run.commands);
+            insert_events(&mut tx, id, last, &stopped).await?;
+            touch(&mut tx, id).await?;
         }
         _ => return Ok(()),
     }
