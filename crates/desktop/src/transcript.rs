@@ -602,6 +602,16 @@ impl Transcript {
         });
     }
 
+    /// Show `text`, which the user sent to this subagent, as not read yet,
+    /// until it comes back as theirs; or no longer, if it did not go.
+    pub fn expect(&mut self, text: &str, sent: bool, cx: &mut Context<Self>) {
+        match sent {
+            true => self.waiting.push(text.to_owned().into()),
+            false => self.waiting.retain(|waiting| waiting != text),
+        }
+        cx.notify();
+    }
+
     /// The last event shown, and how many of the messages waiting read `text`.
     pub fn seen(&self, text: &str) -> (i64, usize) {
         let waiting = self.waiting.iter().filter(|said| said.trim() == text);

@@ -8,10 +8,12 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as Extra;
-use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{self, Input, InputEvent, InputState, Textarea};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::plan;
@@ -134,6 +136,7 @@ impl App {
             Some(_) => {
                 self.panel.chosen = Some(false);
                 self.panel.keep();
+                self.keep_draft(cx);
                 self.opened = None;
                 cx.notify();
             }
@@ -166,11 +169,16 @@ impl App {
         let (run, place) = (shown.run.clone(), shown.place.clone());
         let (working, at_work) = (shown.working, shown.at_work);
         let opened = cx.new(|cx| {
-            let mut opened = Transcript::new(&self.runs, run, place, Some(call), cx);
+            let mut opened = Transcript::new(&self.runs, run, place, Some(call.clone()), cx);
             (opened.working, opened.at_work) = (working, at_work);
             opened
         });
         cx.observe(&opened, |_, _, cx| cx.notify()).detach();
+        self.keep_draft(cx);
+        let draft = self.drafts.get(&call).cloned().unwrap_or_default();
+        self.subagent_box
+            .update(cx, |field, cx| field.set_value(draft, window, cx));
+        self.renaming = None;
         self.opened = Some(opened);
         self.open_panel(window, cx);
         // Where Esc is heard.
@@ -179,10 +187,108 @@ impl App {
 
     /// Back to the panel's sections.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.keep_draft(cx);
+        self.renaming = None;
         if self.opened.take().is_some() {
             self.panel_focus.focus(window, cx);
             cx.notify();
         }
+    }
+
+    /// The call of the subagent whose conversation is open.
+    fn opened_call(&self, cx: &gpui_kit::App) -> Option<String> {
+        let of = self.opened.as_ref()?.read(cx).of.as_ref()?;
+        Some(of.call.clone())
+    }
+
+    /// Keep what the user had half written to the subagent open, for when
+    /// it is open again.
+    fn keep_draft(&mut self, cx: &gpui_kit::App) {
+        let Some(call) = self.opened_call(cx) else {
+            return;
+        };
+        let draft = self.subagent_box.read(cx).value().to_string();
+        match draft.trim().is_empty() {
+            true => self.drafts.remove(&call),
+            false => self.drafts.insert(call, draft),
+        };
+    }
+
+    /// Send what is in the box to the subagent open, which shows it as not
+    /// read yet until it comes back as the user's. If it does not go, it is
+    /// back in the box.
+    pub(crate) fn message_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.subagent_box.read(cx).value().trim().to_owned();
+        let (Some(opened), Some(call)) = (self.opened.clone(), self.opened_call(cx)) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let run = opened.read(cx).run.clone();
+        opened.update(cx, |opened, cx| opened.expect(&text, true, cx));
+        self.subagent_box
+            .update(cx, |field, cx| field.set_value("", window, cx));
+        self.drafts.remove(&call);
+        let runs = self.runs.clone();
+        let sent = tokio::spawn({
+            let (call, text) = (call.clone(), text.clone());
+            async move { runs.message_subagent(&run, &call, &text).await }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let sent = sent.await.map_err(anyhow::Error::from).flatten();
+            this.update_in(cx, |this, window, cx| {
+                if sent.is_err() {
+                    opened.update(cx, |opened, cx| opened.expect(&text, false, cx));
+                    let here = this.opened_call(cx) == Some(call);
+                    if here && this.subagent_box.read(cx).value().is_empty() {
+                        this.subagent_box
+                            .update(cx, |field, cx| field.set_value(text, window, cx));
+                    }
+                }
+                this.done(sent, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Have the user type a new name for the subagent open, in its place.
+    fn start_renaming(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(one) = self.opened_subagent(cx) else {
+            return;
+        };
+        let (call, name) = (one.call.clone(), one.name.to_string());
+        let field = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        field.update(cx, |field, cx| {
+            field.focus(window, cx);
+            field.select_all(window, cx);
+        });
+        let typed = cx.subscribe_in(&field, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.keep_name(window, cx);
+            }
+        });
+        self.renaming = Some((call, field, typed));
+        cx.notify();
+    }
+
+    /// Give the subagent the name typed: an empty one brings back what its
+    /// agent called it.
+    fn keep_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((call, field, _)) = self.renaming.take() else {
+            return;
+        };
+        let Some(run) = self.shown.as_ref().map(|shown| shown.read(cx).run.clone()) else {
+            return;
+        };
+        let name = field.read(cx).value().trim().to_owned();
+        let runs = self.runs.clone();
+        self.start(
+            async move { runs.rename_subagent(&run, &call, &name).await },
+            cx,
+        );
+        self.panel_focus.focus(window, cx);
     }
 
     /// The subagent whose conversation is open, as the run's events tell.
@@ -431,7 +537,7 @@ impl App {
             }))
             .children(stop);
         let theme = cx.theme();
-        v_flex()
+        let row = v_flex()
             .id(SharedString::from(format!("subagent-{}", one.call)))
             .group("subagent")
             .role(Role::Button)
@@ -479,7 +585,20 @@ impl App {
                     .pl(px(24.))
                     .child(strip(&marks, state != State::Waiting, cx)),
             )
-            .test_support()
+            .test_support();
+        let (app, call) = (cx.entity().downgrade(), one.call.clone());
+        div()
+            .child(row)
+            .context_menu(move |menu, _, _| {
+                let (app, call) = (app.clone(), call.clone());
+                menu.item(PopupMenuItem::new("Rename").on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.open_subagent(call.clone(), window, cx);
+                        this.start_renaming(window, cx);
+                    })
+                    .ok();
+                }))
+            })
             .into_any_element()
     }
 
@@ -568,6 +687,7 @@ impl App {
                 false => one.told(at_work),
             };
             let stop = (live && !stopping).then(|| self.render_stop(&one, "Stop this one", cx));
+            let name = self.render_name(&one, cx);
             let theme = cx.theme();
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
             let mut more = String::new();
@@ -601,14 +721,7 @@ impl App {
                         .text_size(px(13.))
                         .child(back)
                         .child(subagents::glyph(&state, cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(one.name.clone()),
-                        )
+                        .child(name)
                         .children(took.map(|took| theme::note(cx).flex_none().child(took)))
                         .children(stop),
                 )
@@ -622,10 +735,92 @@ impl App {
                         .child(div().flex_none().child(more)),
                 )
         });
+        let name = self.opened_subagent(cx).map(|one| one.name.clone());
+        let empty = self.subagent_box.read(cx).value().trim().is_empty();
+        let theme = cx.theme();
+        let write = h_flex()
+            .id("subagent-box")
+            .flex_none()
+            .mx(px(12.))
+            .mt(px(6.))
+            .mb(px(12.))
+            .pl(px(10.))
+            .pr(px(5.))
+            .py(px(5.))
+            .gap_2()
+            .items_end()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.input)
+            .bg(match theme.is_dark() {
+                true => theme.sidebar,
+                false => theme.background,
+            })
+            .in_focus(|this| this.border_color(theme.ring))
+            .text_size(px(13.))
+            .child(
+                div().flex_1().min_w_0().py(px(2.)).child(
+                    Textarea::new(&self.subagent_box)
+                        .appearance(false)
+                        .aria_label("Message this subagent"),
+                ),
+            )
+            .child(
+                Button::new("send-to-subagent")
+                    .primary()
+                    .xsmall()
+                    .icon(IconName::ArrowUp)
+                    .accessibility_label(match &name {
+                        Some(name) => format!("Send to {name}"),
+                        None => "Send".into(),
+                    })
+                    .tooltip("Send (Return)")
+                    .disabled(empty)
+                    .on_click(cx.listener(|this, _, window, cx| this.message_subagent(window, cx))),
+            );
         v_flex()
             .size_full()
             .children(header)
             .child(div().flex_1().min_h_0().child(opened.clone()))
+            .child(write)
+            .into_any_element()
+    }
+
+    /// The name of the subagent open, which a double click renames in its
+    /// place: Return keeps the new name, Esc keeps the old one.
+    fn render_name(&self, one: &Subagent, cx: &mut Context<Self>) -> AnyElement {
+        if let Some((_, field, _)) = self
+            .renaming
+            .as_ref()
+            .filter(|(call, ..)| *call == one.call)
+        {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                    this.renaming = None;
+                    this.panel_focus.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }))
+                .child(Input::new(field).xsmall().aria_label("Name"))
+                .into_any_element();
+        }
+        div()
+            .id("subagent-name")
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_text()
+            .tooltip(|window, cx| Tooltip::new("Double-click to rename").build(window, cx))
+            .on_click(cx.listener(|this, click: &ClickEvent, window, cx| {
+                if click.click_count() == 2 {
+                    this.start_renaming(window, cx);
+                }
+            }))
+            .child(one.name.clone())
+            .test_support()
             .into_any_element()
     }
 

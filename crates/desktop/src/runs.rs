@@ -250,6 +250,31 @@ impl Runs {
         }
     }
 
+    /// Leave `text` for the subagent that the call `call_id` of the run
+    /// started, which wakes it if it rests.
+    pub async fn message_subagent(&self, run: &RunId, call_id: &str, text: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.message_subagent(&run.id, call_id, text).await,
+            Place::Cloud => Ok(self
+                .client()?
+                .message_subagent(&run.id, call_id, text)
+                .await?),
+        }
+    }
+
+    /// Call the subagent that the call `call_id` of the run started `name`,
+    /// or what its agent called it if that is empty.
+    pub async fn rename_subagent(&self, run: &RunId, call_id: &str, name: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.rename_subagent(&run.id, call_id, name).await,
+            Place::Cloud => {
+                let client = self.client()?;
+                client.rename_subagent(&run.id, call_id, name).await?;
+                Ok(())
+            }
+        }
+    }
+
     pub async fn cancel(&self, run: &RunId) -> Result<()> {
         match run.place {
             Place::Here => self.service.cancel_run(&run.id).await,
@@ -720,6 +745,63 @@ mod tests {
         let other = store.subagent_stopped("call-1");
         let other = tokio::time::timeout(Duration::from_millis(300), other).await;
         assert!(other.is_err() && !told.is_finished(), "the rest go on");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_subagent_in_the_cloud_is_written_to_and_named() {
+        let (_home, runs, server) = fixture().await;
+        let mut list = runs.watch();
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Look");
+        let run = runs.create_in_cloud(&new.unwrap()).await.unwrap();
+        let (runner, _) = server.launches().next().await;
+        let store = server.runner_client(&runner);
+        let save = async |after, change| store.save(&Save { after, change }).await;
+        save(0, Change::TAKE_INPUTS).await.unwrap();
+        let asked = Event::Assistant {
+            text: String::new(),
+            calls: vec![runner_core::event::Call {
+                id: "call-1".into(),
+                name: runner_core::subagents::TOOL.into(),
+                arguments: serde_json::json!({"description": "look", "task": "Look."}),
+            }],
+            usage: Default::default(),
+            compacted: false,
+            native: serde_json::Value::Null,
+        };
+        let started = Event::ToolResult {
+            call_id: "call-1".into(),
+            status: runner_core::event::ToolStatus::Running,
+            output: "Started.".into(),
+            images: Vec::new(),
+        };
+        let events = vec![asked, started];
+        let append = Change::Append {
+            events,
+            images: Vec::new(),
+        };
+        save(1, append).await.unwrap();
+        assert!(runs.message_subagent(&run, "call-9", "Hi").await.is_err());
+        runs.message_subagent(&run, "call-1", "Look again")
+            .await
+            .unwrap();
+        let taken = save(3, Change::TAKE_INPUTS).await.unwrap().inputs;
+        assert!(
+            matches!(&taken[..], [Event::Subagent { call_id, from: runner_core::event::Sender::User, .. }] if call_id == "call-1"),
+            "{taken:?}"
+        );
+        runs.rename_subagent(&run, "call-1", "Tokens")
+            .await
+            .unwrap();
+        next(&mut list, |runs| {
+            let names = runs.iter().find(|listed| listed.id == run);
+            names.is_some_and(|listed| {
+                listed
+                    .subagent_names
+                    .get("call-1")
+                    .is_some_and(|name| name == "Tokens")
+            })
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -8,7 +8,7 @@ use api::NewRun as CloudRun;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::shimmer::ShimmerText;
 use gpui_kit::component::spinner::Spinner;
@@ -119,6 +119,12 @@ pub struct App {
     /// The subagents of the run shown that the user stopped, by their calls,
     /// until they are over.
     pub(crate) stopping: HashSet<String>,
+    /// Where the user writes to the subagent open in the panel, and what they
+    /// had half written to others, by their calls.
+    pub(crate) subagent_box: Entity<TextareaState>,
+    pub(crate) drafts: HashMap<String, String>,
+    /// The subagent being renamed, by its call, and its name as it is typed.
+    pub(crate) renaming: Option<(String, Entity<InputState>, Subscription)>,
     /// What the run that is shown changed, and whether that is shown in
     /// place of its conversation.
     pub(crate) review: Option<Entity<Review>>,
@@ -223,6 +229,17 @@ impl App {
                 },
             );
         composer.update(cx, |composer, cx| composer.focus(window, cx));
+        let subagent_box = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .submit_on_enter(true)
+                .placeholder("Message this subagent")
+        });
+        let to_subagent = cx.subscribe_in(&subagent_box, window, |this, _, event, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = event {
+                this.message_subagent(window, cx);
+            }
+        });
 
         let mut updates = runs.watch();
         let listing = cx.spawn_in(window, async move |this, cx| {
@@ -286,6 +303,7 @@ impl App {
         });
         let subscriptions = vec![
             subscription,
+            to_subagent,
             cx.observe(&repos, |_, _, cx| cx.notify()),
             // The user may have been at work in the folder.
             cx.observe_window_activation(window, |this, window, cx| {
@@ -313,6 +331,9 @@ impl App {
             shown: None,
             opened: None,
             stopping: HashSet::new(),
+            subagent_box,
+            drafts: HashMap::new(),
+            renaming: None,
             review: None,
             reviewing: false,
             undone: None,
