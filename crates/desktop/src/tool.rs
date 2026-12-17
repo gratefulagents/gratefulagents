@@ -8,7 +8,6 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::diff::{Diff, DiffHunkSeparator, DiffState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -20,7 +19,7 @@ use runner_core::tools::visible;
 
 use crate::patch::{self, FilePatch, What};
 use crate::question::Question;
-use crate::theme;
+use crate::theme::{self, Spinner};
 use crate::transcript::{Open, Transcript};
 
 /// How much of a long output is shown at first.

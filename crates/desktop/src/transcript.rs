@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::assets::IconName as Extra;
@@ -26,12 +27,15 @@ use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
 use crate::subagents::{self, State, Subagents};
-use crate::theme;
+use crate::theme::{self, Spinner};
 use crate::tool::{self, Tool, Turn};
 
 /// What the line of subagents asked for in a row is called, before the call
 /// of the first.
 const ASKED: &str = "asked ";
+
+/// How long a conversation may take to appear before that is said.
+const SLOW: Duration = Duration::from_millis(400);
 
 /// How many finished calls in a row are summed up in one line.
 const MANY: usize = 3;
@@ -47,6 +51,8 @@ pub struct Transcript {
     pub place: SharedString,
     /// The number of the last event shown.
     after: i64,
+    /// Whether it takes long to appear.
+    loading: bool,
     rows: Vec<Row>,
     /// Whether the last row is a reply still being written.
     live: bool,
@@ -211,10 +217,20 @@ impl Transcript {
     ) -> Self {
         let mut updates = runs.watch_run(&run);
         let task = cx.spawn(async move |this, cx| {
-            while let Some(update) = updates.recv().await {
+            let mut next = tokio::select! {
+                first = updates.recv() => first,
+                () = cx.background_executor().timer(SLOW) => {
+                    this.update(cx, |this, cx| this.loading(true, cx)).ok();
+                    let first = updates.recv().await;
+                    this.update(cx, |this, cx| this.loading(false, cx)).ok();
+                    first
+                }
+            };
+            while let Some(update) = next {
                 if this.update(cx, |this, cx| this.update(update, cx)).is_err() {
                     return;
                 }
+                next = updates.recv().await;
             }
         });
         cx.on_release(|this, cx| {
@@ -229,6 +245,7 @@ impl Transcript {
             runs: runs.clone(),
             place,
             after: 0,
+            loading: false,
             rows: Vec::new(),
             live: false,
             thinking: None,
@@ -250,6 +267,11 @@ impl Transcript {
             events: Kept::default(),
             _updates: task,
         }
+    }
+
+    fn loading(&mut self, loading: bool, cx: &mut Context<Self>) {
+        self.loading = loading;
+        cx.notify();
     }
 
     fn update(&mut self, update: Update, cx: &mut Context<Self>) {
@@ -1682,6 +1704,18 @@ impl Render for Transcript {
         };
         v_flex()
             .size_full()
+            .when(self.loading, |this| {
+                this.child(
+                    column(false).pt_4().child(
+                        h_flex()
+                            .gap_2()
+                            .text_size(theme::SMALL)
+                            .text_color(cx.theme().muted_foreground)
+                            .child(Spinner::new().xsmall())
+                            .child("Loading the conversation…"),
+                    ),
+                )
+            })
             .child(div().flex_1().min_h_0().child(scroller))
             .when(!missing.is_empty() || !self.waiting.is_empty(), |this| {
                 let warning = cx.theme().warning;

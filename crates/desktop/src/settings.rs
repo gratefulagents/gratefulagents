@@ -4,7 +4,6 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -15,7 +14,7 @@ use gpui_kit::*;
 use crate::cloud::{Cloud, Reach, State};
 use crate::environments::Environments;
 use crate::share::Sharing;
-use crate::theme;
+use crate::theme::{self, Spinner};
 
 /// GitHub's page for a new token, filled in but for the repositories, which
 /// only the user can choose. It may read what a pull request needs read, and

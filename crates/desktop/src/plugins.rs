@@ -9,7 +9,6 @@ use std::sync::Arc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
@@ -26,7 +25,7 @@ use service::{McpServer, Service};
 
 use crate::app::{Abort, short};
 use crate::cloud::Cloud;
-use crate::theme::{self, dot};
+use crate::theme::{self, Spinner, dot};
 
 /// What the page shows.
 #[derive(Clone, Copy, PartialEq, Eq)]

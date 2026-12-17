@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
 use runner_core::github::Repo;
@@ -17,6 +16,7 @@ use crate::git;
 use crate::picker::{self, Group, Picker, Row};
 use crate::repository::{quiet, repos_foot, token_group};
 use crate::sidebar::now;
+use crate::theme::Spinner;
 
 /// How many folders are listed while nothing is typed.
 const RECENT: usize = 6;

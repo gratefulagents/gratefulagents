@@ -10,8 +10,6 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::shimmer::ShimmerText;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
@@ -42,7 +40,7 @@ use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::subagents::State;
-use crate::theme;
+use crate::theme::{self, Spinner};
 use crate::transcript::{Answered, Open, Transcript, Undo};
 use crate::usage::Plans;
 
@@ -1488,12 +1486,7 @@ impl App {
             .text_size(theme::SMALL)
             .text_color(cx.theme().muted_foreground)
             .child(Spinner::new().xsmall())
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .child(ShimmerText::new(doing.unwrap_or_default()).id("doing")),
-            )
+            .child(div().min_w_0().truncate().child(doing.unwrap_or_default()))
             .children(since.map(|since| {
                 let since = since.elapsed().as_millis() as i64;
                 div().flex_none().child(lasted(since))

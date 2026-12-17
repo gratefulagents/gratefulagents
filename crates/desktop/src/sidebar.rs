@@ -10,7 +10,6 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarItem, SidebarMenu, SidebarMenuItem,
 };
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Collapsible, Icon, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex,
@@ -24,7 +23,7 @@ use crate::app::{App, FindRun, NewRun, SignIn, ToggleSidebar};
 use crate::manage;
 use crate::runs::{Listed, Place};
 use crate::settings;
-use crate::theme;
+use crate::theme::{self, Spinner};
 
 /// How many runs of a folder are listed at first, and how many more at a time.
 const FEW: usize = 6;

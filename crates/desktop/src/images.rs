@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::Result;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::Button;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -17,7 +16,7 @@ use runner_core::event::Image as Known;
 use runner_core::picture::{self, MAX_IMAGES, Picture};
 
 use crate::app::App;
-use crate::theme;
+use crate::theme::{self, Spinner};
 
 /// The side of an image in the message box.
 const SIDE: Pixels = px(56.);

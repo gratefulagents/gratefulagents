@@ -5,14 +5,13 @@
 use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::assets::IconName as Extra;
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
 use runner_core::event::{Call, Event, Outcome, Sender, ToolStatus};
 use runner_core::subagents::{self as engine, TOOL};
 use runner_core::tools::visible;
 
-use crate::theme;
+use crate::theme::{self, Spinner};
 use crate::tool::Tool;
 
 /// A strip of steps covers at least this many milliseconds, so the first

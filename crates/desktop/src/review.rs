@@ -15,7 +15,6 @@ use gpui_kit::component::diff::{
     DiffLineRange, DiffSide, DiffState,
 };
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -29,7 +28,7 @@ use service::Shipping;
 use crate::app::{App, at_work};
 use crate::runs::{RunId, Runs};
 use crate::ship::Pulled;
-use crate::theme;
+use crate::theme::{self, Spinner};
 
 /// How often the changes are read again while the run is at work and they
 /// are shown.

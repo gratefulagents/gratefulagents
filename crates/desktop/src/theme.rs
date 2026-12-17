@@ -9,12 +9,13 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, Theme, ThemeMode, ThemeSet,
-    h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable, Size as Scale, StyledExt as _, Theme, ThemeMode,
+    ThemeSet, h_flex, v_flex,
 };
 use gpui_kit::*;
 
@@ -75,6 +76,36 @@ pub fn mark(size: Pixels, cx: &App) -> Svg {
         .flex_none()
         .size(size)
         .text_color(cx.theme().muted_foreground.opacity(0.55))
+}
+
+/// That something is at work. It turns in steps, and every spinner takes them
+/// at once. Each draws the whole window, and one that turned with every refresh
+/// of the screen left a slow build no time to take in anything new.
+#[derive(IntoElement)]
+pub struct Spinner(Icon);
+
+impl Spinner {
+    pub fn new() -> Self {
+        Self(Icon::new(IconName::Loader))
+    }
+}
+
+impl Sizable for Spinner {
+    fn with_size(self, size: impl Into<Scale>) -> Self {
+        Self(self.0.with_size(size))
+    }
+}
+
+impl RenderOnce for Spinner {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        // Twelve steps a second, each a third of the way to the next spoke.
+        let turning = Animation::new(Duration::from_secs(2))
+            .repeat_synced()
+            .with_steps(24);
+        div().child(self.0.with_animation("turning", turning, |icon, turned| {
+            icon.transform(Transformation::rotate(percentage(turned)))
+        }))
+    }
 }
 
 /// How high a row of text to be read letter by letter is.
