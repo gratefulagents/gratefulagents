@@ -91,6 +91,8 @@ impl Kept {
 struct Entry {
     run: Run,
     events: Vec<Event>,
+    /// When each was saved, as far as a watch has seen them.
+    times: Vec<Option<i64>>,
     inputs: Vec<Event>,
     images: Pictures,
     /// The latest runner's.
@@ -541,6 +543,7 @@ impl Server for Memory {
         let mut entry = Entry {
             run: run.clone(),
             events: Vec::new(),
+            times: Vec::new(),
             inputs: vec![prompt.event()],
             images: Pictures::new(),
             attempt: 0,
@@ -593,6 +596,7 @@ impl Server for Memory {
         };
         let mut entry = Entry {
             run: run.clone(),
+            times: vec![None; moved.events.len()],
             events: moved.events,
             inputs: Vec::new(),
             images: Pictures::new(),
@@ -1100,10 +1104,13 @@ async fn follow(shared: Arc<Shared>, run: String, mut after: i64, sender: mpsc::
             let Ok(entry) = state.entry(&run) else {
                 return;
             };
-            for (seq, event) in (1..).zip(&entry.events).skip(after.max(0) as usize) {
+            entry.times.resize(entry.events.len(), Some(now()));
+            let events = entry.events.iter().zip(&entry.times);
+            for (seq, (event, at)) in (1..).zip(events).skip(after.max(0) as usize) {
                 updates.push(Update::Saved {
                     seq,
                     event: event.clone(),
+                    at: *at,
                 });
                 after = seq;
             }

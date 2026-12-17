@@ -622,13 +622,13 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     assert_eq!(next(&mut all).await, Update::Waiting(vec!["go".into()]));
 
     save(&one, 0, Change::TakeInputs).await.unwrap();
-    assert_eq!(next(&mut all).await, saved_update(1, user("go")));
+    saw(&mut all, 1, user("go")).await;
     assert_eq!(next(&mut all).await, Update::Waiting(vec![]));
     save(&one, 1, append([reply("one"), reply("two")]))
         .await
         .unwrap();
-    assert_eq!(next(&mut all).await, saved_update(2, reply("one")));
-    assert_eq!(next(&mut all).await, saved_update(3, reply("two")));
+    saw(&mut all, 2, reply("one")).await;
+    saw(&mut all, 3, reply("two")).await;
 
     // Live text that follows the last event, and none that does not.
     live(&one, 3, [Live::Text("Hel".into())]).await;
@@ -639,7 +639,7 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
 
     // From the middle: the rest, then the reply so far.
     let mut later = app.watch_run(&run.id, 2).await.unwrap();
-    assert_eq!(next(&mut later).await, saved_update(3, reply("two")));
+    saw(&mut later, 3, reply("two")).await;
     assert_eq!(next(&mut later).await, text("Hello"));
 
     live(&one, 3, [Live::Restart, Live::Text("Hi".into())]).await;
@@ -665,7 +665,7 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     assert_eq!(next(&mut all).await, Update::Live(Live::Restart));
     assert_eq!(next(&mut all).await, text("Hi"));
     save(&one, 3, append([reply("Hi")])).await.unwrap();
-    assert_eq!(next(&mut all).await, saved_update(4, reply("Hi")));
+    saw(&mut all, 4, reply("Hi")).await;
     live(&one, 3, [Live::Text("late".into())]).await;
     app.send_message(&run.id, "more").await.unwrap();
     assert_eq!(next(&mut all).await, Update::Waiting(vec!["more".into()]));
@@ -1910,8 +1910,16 @@ fn saved<const N: usize>(last: i64, inputs: [Event; N]) -> Saved {
     }
 }
 
-fn saved_update(seq: i64, event: Event) -> Update {
-    Update::Saved { seq, event }
+/// Expect the event numbered `seq` next, and that it was saved just now.
+async fn saw(watch: &mut mpsc::Receiver<Update>, seq: i64, event: Event) {
+    let update = next(watch).await;
+    let Update::Saved { at: Some(at), .. } = update else {
+        panic!("no event with its time: {update:?}");
+    };
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as i64;
+    assert!((now - at).abs() < 60_000, "{at} is not now, {now}");
+    let at = Some(at);
+    assert_eq!(update, Update::Saved { seq, event, at });
 }
 
 fn text(text: &str) -> Update {
@@ -1962,7 +1970,7 @@ async fn events(subject: &impl Subject, run: &str) -> Vec<Event> {
                 continue;
             }
             match serde_json::from_slice(&line).unwrap() {
-                Update::Saved { seq, event } => {
+                Update::Saved { seq, event, .. } => {
                     assert_eq!(seq, events.len() as i64 + 1);
                     events.push(event);
                 }

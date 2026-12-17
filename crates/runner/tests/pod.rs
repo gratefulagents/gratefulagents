@@ -539,7 +539,7 @@ fn finished(update: &Update) -> bool {
 fn saved(updates: &[Update]) -> Vec<Event> {
     let mut events = Vec::new();
     for update in updates {
-        if let Update::Saved { seq, event } = update {
+        if let Update::Saved { seq, event, .. } = update {
             assert_eq!(*seq, events.len() as i64 + 1, "{updates:#?}");
             events.push(event.clone());
         }
@@ -1126,7 +1126,7 @@ async fn a_run_moves_to_the_cloud_and_back_with_its_files() {
     client.send_message(&run.id, "What is here?").await.unwrap();
     let (runner, _) = world.server.launches().next().await;
     let _pod = world.pod(&runner, "work");
-    let second = |update: &Update| matches!(update, Update::Saved { seq, event: Event::Finished { .. } } if *seq > 2);
+    let second = |update: &Update| matches!(update, Update::Saved { seq, event: Event::Finished { .. }, .. } if *seq > 2);
     let events = saved(&until(&client, &run, second).await);
     let (status, output) = output_of(&events[5]);
     assert_eq!(*status, ToolStatus::Ok, "{output}");

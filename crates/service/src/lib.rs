@@ -61,8 +61,13 @@ const STOP_TIME: Duration = Duration::from_secs(10);
 /// What [`Service::watch_run`] reports, in order.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Update {
-    /// An event was saved. Any live text before it is now part of it.
-    Saved { seq: i64, event: Event },
+    /// An event was saved, at `at` in milliseconds since 1970 if that is
+    /// known. Any live text before it is now part of it.
+    Saved {
+        seq: i64,
+        event: Event,
+        at: Option<i64>,
+    },
     /// Progress that is not saved yet.
     Live(Live),
     /// The messages the agent has not read yet, with their images only
@@ -691,9 +696,9 @@ impl Inner {
         let mut reply =
             Some(reply).filter(|reply| !reply.text.is_empty() || !reply.thinking.is_empty());
         loop {
-            for (seq, event) in self.db.events(run, after).await? {
+            for (seq, event, at) in self.db.timed_events(run, after).await? {
                 after = seq;
-                sender.send(Update::Saved { seq, event }).await?;
+                sender.send(Update::Saved { seq, event, at }).await?;
             }
             let now: Vec<String> = self
                 .db

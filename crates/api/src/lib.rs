@@ -321,8 +321,14 @@ pub struct AnswerTo {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Update {
-    /// An event was saved. Any live text before it is now part of it.
-    Saved { seq: i64, event: Event },
+    /// An event was saved, at `at` in milliseconds since 1970 if that is
+    /// known. Any live text before it is now part of it.
+    Saved {
+        seq: i64,
+        event: Event,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at: Option<i64>,
+    },
     /// Progress that is not saved yet.
     Live(#[serde(with = "LiveForm")] Live),
     /// The messages the agent has not read yet, with their images only
@@ -794,6 +800,12 @@ mod tests {
             Update::Saved {
                 seq: 1,
                 event: user("hi"),
+                at: None,
+            },
+            Update::Saved {
+                seq: 2,
+                event: user("ho"),
+                at: Some(1_797_000_000_000),
             },
             Update::Live(Live::Text("so far".into())),
             Update::Live(Live::Restart),

@@ -208,7 +208,7 @@ impl Transcript {
                 self.refold(cx);
             }
             Update::Live(Live::Restart) => self.drop_live(cx),
-            Update::Saved { seq, event } => {
+            Update::Saved { seq, event, .. } => {
                 self.after = seq;
                 let planned = self.events.saved(&event);
                 self.saved(seq, event, cx);

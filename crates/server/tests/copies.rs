@@ -84,11 +84,11 @@ mod postgres {
         assert_eq!(next(&mut watch).await, Update::Waiting(vec!["go".into()]));
         let one = b.runner(&first);
         save(&one, 0, Change::TakeInputs).await.unwrap();
-        let saved = Update::Saved {
-            seq: 1,
-            event: user("go"),
-        };
-        assert_eq!(next(&mut watch).await, saved);
+        let saved = next(&mut watch).await;
+        assert!(
+            matches!(&saved, Update::Saved { seq: 1, event, at: Some(_) } if *event == user("go")),
+            "{saved:?}"
+        );
         assert_eq!(next(&mut watch).await, Update::Waiting(vec![]));
         let live = LiveText {
             after: 1,
@@ -226,7 +226,7 @@ mod postgres {
         }
         let mut seen = Vec::new();
         while seen.len() < 20 {
-            if let Update::Saved { seq, event } = next(&mut watch).await {
+            if let Update::Saved { seq, event, .. } = next(&mut watch).await {
                 seen.push((seq, event));
             }
         }

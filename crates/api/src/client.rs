@@ -375,7 +375,9 @@ impl Client {
         let mut events = Vec::new();
         loop {
             match lines.next().await {
-                Some(Update::Saved { seq, event }) if seq == after + events.len() as i64 + 1 => {
+                Some(Update::Saved { seq, event, .. })
+                    if seq == after + events.len() as i64 + 1 =>
+                {
                     events.push(event);
                 }
                 Some(Update::Waiting(waiting)) => return Ok((events, waiting)),
@@ -1108,13 +1110,13 @@ impl Resume for Follow {
         let pass = match update {
             Update::Saved { seq, .. } if seq <= self.after => vec![],
             Update::Saved { seq, .. } if seq != self.after + 1 => return None,
-            Update::Saved { seq, event } => {
+            Update::Saved { seq, event, at } => {
                 self.after = seq;
                 self.text.clear();
                 self.thinking.clear();
                 self.catching_up = false;
                 self.caught = None;
-                vec![Update::Saved { seq, event }]
+                vec![Update::Saved { seq, event, at }]
             }
             Update::Waiting(texts) if texts == self.waiting => vec![],
             Update::Waiting(texts) => {
@@ -1286,6 +1288,7 @@ mod tests {
         let saved = |seq| Update::Saved {
             seq,
             event: Event::user("hi"),
+            at: None,
         };
         assert_eq!(follow.pass(saved(1)), Some(vec![saved(1)]));
         assert_eq!(follow.pass(saved(1)), Some(vec![]));

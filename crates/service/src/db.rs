@@ -212,7 +212,8 @@ impl Db {
         .execute(&mut *tx)
         .await?;
         insert_images(&mut tx, &run.id, &arriving.images).await?;
-        insert_events(&mut tx, &run.id, &arriving.events).await?;
+        // When they were first saved is not known here.
+        insert_events(&mut tx, &run.id, &arriving.events, None).await?;
         tx.commit().await?;
         Ok(run)
     }
@@ -290,19 +291,34 @@ impl Db {
 
     /// The events after `after`, each with its number.
     pub async fn events(&self, run: &str, after: i64) -> Result<Vec<(i64, Event)>> {
-        sqlx::query("SELECT seq, body FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq")
-            .bind(run)
-            .bind(after)
-            .fetch_all(&self.0)
-            .await?
-            .iter()
-            .map(|row| {
-                let seq = row.try_get("seq")?;
-                let event = serde_json::from_str(row.try_get("body")?)
-                    .with_context(|| format!("could not read event {seq} of run {run}"))?;
-                Ok((seq, event))
-            })
-            .collect()
+        let events = self.timed_events(run, after).await?;
+        Ok(events
+            .into_iter()
+            .map(|(seq, event, _)| (seq, event))
+            .collect())
+    }
+
+    /// As [`Db::events`], each with when it was saved if that is known.
+    pub async fn timed_events(
+        &self,
+        run: &str,
+        after: i64,
+    ) -> Result<Vec<(i64, Event, Option<i64>)>> {
+        sqlx::query(
+            "SELECT seq, body, saved_at FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq",
+        )
+        .bind(run)
+        .bind(after)
+        .fetch_all(&self.0)
+        .await?
+        .iter()
+        .map(|row| {
+            let seq = row.try_get("seq")?;
+            let event = serde_json::from_str(row.try_get("body")?)
+                .with_context(|| format!("could not read event {seq} of run {run}"))?;
+            Ok((seq, event, row.try_get("saved_at")?))
+        })
+        .collect()
     }
 
     /// The run's last event, if it has any.
@@ -398,7 +414,7 @@ impl Db {
     pub async fn wait(&self, run: &str, question: Option<Event>) -> Result<(i64, Vec<Event>)> {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
-        insert_events(&mut tx, run, question.as_slice()).await?;
+        insert_events(&mut tx, run, question.as_slice(), Some(now())).await?;
         let (last, more) = move_inputs(&mut tx, run).await?;
         if more.is_empty() {
             set_status(&mut tx, run, Status::Asking).await?;
@@ -424,7 +440,7 @@ impl Db {
         let mut tx = self.0.begin().await?;
         touch(&mut tx, run).await?;
         insert_images(&mut tx, run, images).await?;
-        let last = insert_events(&mut tx, run, events).await?;
+        let last = insert_events(&mut tx, run, events, Some(now())).await?;
         tx.commit().await?;
         Ok(last)
     }
@@ -440,7 +456,7 @@ impl Db {
             return Ok((last, more));
         }
         set_status(&mut tx, run, Status::from(&outcome)).await?;
-        let last = insert_events(&mut tx, run, &[Event::Finished { outcome }]).await?;
+        let last = insert_events(&mut tx, run, &[Event::Finished { outcome }], Some(now())).await?;
         tx.commit().await?;
         Ok((last, Vec::new()))
     }
@@ -524,7 +540,7 @@ async fn read_inputs(connection: &mut SqliteConnection, run: &str) -> Result<Vec
 
 async fn move_inputs(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<(i64, Vec<Event>)> {
     let events = read_inputs(tx, run).await?;
-    let last = insert_events(tx, run, &events).await?;
+    let last = insert_events(tx, run, &events, Some(now())).await?;
     if !events.is_empty() {
         sqlx::query("DELETE FROM inputs WHERE run_id = $1")
             .bind(run)
@@ -539,6 +555,7 @@ async fn insert_events(
     tx: &mut Transaction<'_, Sqlite>,
     run: &str,
     events: &[Event],
+    at: Option<i64>,
 ) -> Result<i64> {
     let mut last: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(seq), 0) FROM events WHERE run_id = $1")
@@ -547,10 +564,11 @@ async fn insert_events(
             .await?;
     for event in events {
         last += 1;
-        sqlx::query("INSERT INTO events (run_id, seq, body) VALUES ($1, $2, $3)")
+        sqlx::query("INSERT INTO events (run_id, seq, body, saved_at) VALUES ($1, $2, $3, $4)")
             .bind(run)
             .bind(last)
             .bind(serde_json::to_string(event)?)
+            .bind(at)
             .execute(&mut **tx)
             .await?;
     }
@@ -627,7 +645,7 @@ impl Db {
         if idle.is_none() {
             return Ok(false);
         }
-        insert_events(&mut tx, run, std::slice::from_ref(event)).await?;
+        insert_events(&mut tx, run, std::slice::from_ref(event), Some(now())).await?;
         tx.commit().await?;
         Ok(true)
     }

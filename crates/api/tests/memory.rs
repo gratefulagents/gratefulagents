@@ -192,7 +192,7 @@ fn finished(update: &Update) -> bool {
 fn saved(updates: &[Update]) -> Vec<Event> {
     let mut events = Vec::new();
     for update in updates {
-        if let Update::Saved { seq, event } = update {
+        if let Update::Saved { seq, event, .. } = update {
             assert_eq!(*seq, events.len() as i64 + 1, "{updates:#?}");
             events.push(event.clone());
         }

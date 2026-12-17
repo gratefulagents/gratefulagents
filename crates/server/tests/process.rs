@@ -418,7 +418,7 @@ mod postgres {
         let mut seen = Vec::new();
         while seen.len() < all.len() {
             let next = timeout(Duration::from_secs(20), watch.recv()).await;
-            if let Update::Saved { seq, event } = next.unwrap().unwrap() {
+            if let Update::Saved { seq, event, .. } = next.unwrap().unwrap() {
                 seen.push((seq, event));
             }
         }

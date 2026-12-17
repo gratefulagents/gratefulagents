@@ -1234,7 +1234,8 @@ async fn opens_from(version: usize) {
             update,
             Update::Saved {
                 seq: 9..,
-                event: Event::Finished { .. }
+                event: Event::Finished { .. },
+                at: Some(_),
             }
         )
     })
@@ -1278,7 +1279,8 @@ async fn runs_here_can_get_their_tokens_elsewhere() {
             update,
             Update::Saved {
                 seq: 5..,
-                event: Event::Finished { .. }
+                event: Event::Finished { .. },
+                at: Some(_),
             }
         )
     })

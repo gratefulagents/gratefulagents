@@ -738,18 +738,34 @@ pub(crate) async fn events_after(
     id: Uuid,
     after: i64,
 ) -> Result<Vec<(i64, Event)>> {
-    sqlx::query("SELECT seq, body FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq")
-        .bind(id)
-        .bind(after)
-        .fetch_all(connection)
-        .await
-        .map_err(db)?
-        .iter()
-        .map(|row| {
-            let seq: i64 = row.try_get("seq").map_err(db)?;
-            Ok((seq, event(id, row.try_get("body").map_err(db)?)?))
-        })
-        .collect()
+    let events = timed_events_after(connection, id, after).await?;
+    Ok(events
+        .into_iter()
+        .map(|(seq, event, _)| (seq, event))
+        .collect())
+}
+
+/// As [`events_after`], each with when it was saved if that is known.
+pub(crate) async fn timed_events_after(
+    connection: &mut PgConnection,
+    id: Uuid,
+    after: i64,
+) -> Result<Vec<(i64, Event, Option<i64>)>> {
+    sqlx::query(
+        "SELECT seq, body, saved_at FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq",
+    )
+    .bind(id)
+    .bind(after)
+    .fetch_all(connection)
+    .await
+    .map_err(db)?
+    .iter()
+    .map(|row| {
+        let seq: i64 = row.try_get("seq").map_err(db)?;
+        let event = event(id, row.try_get("body").map_err(db)?)?;
+        Ok((seq, event, row.try_get("saved_at").map_err(db)?))
+    })
+    .collect()
 }
 
 /// What waits for the agent, oldest first.
@@ -817,16 +833,32 @@ async fn move_inputs(tx: &mut Tx, id: Uuid, last: i64) -> Result<(Vec<Event>, i6
 
 /// Add `events` after the one numbered `last`. Returns the number of the
 /// last event now.
-async fn insert_events(tx: &mut Tx, id: Uuid, mut last: i64, events: &[Event]) -> Result<i64> {
+async fn insert_events(tx: &mut Tx, id: Uuid, last: i64, events: &[Event]) -> Result<i64> {
+    write_events(tx, id, last, events, true).await
+}
+
+/// As [`insert_events`]. They are `new` unless they happened elsewhere, at a
+/// time not known here.
+async fn write_events(
+    tx: &mut Tx,
+    id: Uuid,
+    mut last: i64,
+    events: &[Event],
+    new: bool,
+) -> Result<i64> {
     for event in events {
         last += 1;
-        sqlx::query("INSERT INTO events (run_id, seq, body) VALUES ($1, $2, $3)")
-            .bind(id)
-            .bind(last)
-            .bind(json(event))
-            .execute(&mut **tx)
-            .await
-            .map_err(db)?;
+        sqlx::query(
+            "INSERT INTO events (run_id, seq, body, saved_at) \
+             VALUES ($1, $2, $3, CASE WHEN $4 THEN now_ms() END)",
+        )
+        .bind(id)
+        .bind(last)
+        .bind(json(event))
+        .bind(new)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
     }
     Ok(last)
 }
@@ -882,7 +914,8 @@ async fn insert_moved(tx: &mut Tx, id: Uuid, moved: &MoveIn) -> Result<Option<St
     };
     let state = read_state(&made)?;
     insert_images(tx, id, &moved.images).await?;
-    insert_events(tx, id, 0, &moved.events).await?;
+    // When they were first saved is not known here.
+    write_events(tx, id, 0, &moved.events, false).await?;
     sqlx::query("INSERT INTO packs (run_id, pack) VALUES ($1, $2)")
         .bind(id)
         .bind(serde_json::to_string(&moved.pack).map_err(Error::internal)?)

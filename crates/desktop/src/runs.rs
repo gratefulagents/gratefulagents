@@ -595,7 +595,7 @@ fn follow(client: Client, run: String) -> mpsc::Receiver<Update> {
                 update = updates.recv() => update,
             };
             let update = match update {
-                Some(api::Update::Saved { seq, event }) => Update::Saved { seq, event },
+                Some(api::Update::Saved { seq, event, at }) => Update::Saved { seq, event, at },
                 Some(api::Update::Live(live)) => Update::Live(live),
                 Some(api::Update::Waiting(texts)) => Update::Waiting(texts),
                 None => return,
@@ -753,7 +753,8 @@ mod tests {
                 first,
                 Update::Saved {
                     seq: 1,
-                    event: Event::User { .. }
+                    event: Event::User { .. },
+                    at: Some(_),
                 }
             ),
             "{first:?}"

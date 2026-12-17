@@ -198,8 +198,8 @@ async fn follow(
             return;
         };
         let mut updates = Vec::new();
-        for (seq, event) in seen.events {
-            updates.push(Update::Saved { seq, event });
+        for (seq, event, at) in seen.events {
+            updates.push(Update::Saved { seq, event, at });
             after = seq;
         }
         if waiting.as_ref() != Some(&seen.waiting) {
@@ -225,7 +225,7 @@ async fn follow(
 
 /// What a watcher reads of a run, all as of one moment.
 struct Seen {
-    events: Vec<(i64, Event)>,
+    events: Vec<(i64, Event, Option<i64>)>,
     waiting: Vec<String>,
     reply: Option<Reply>,
 }
@@ -244,7 +244,7 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
         .map_err(db)?;
     // A deleted run's watches end.
     runs::read(&mut *tx, run).await?;
-    let events = runs::events_after(&mut tx, run, after).await?;
+    let events = runs::timed_events_after(&mut tx, run, after).await?;
     let waiting = runs::inputs(&mut tx, run)
         .await?
         .into_iter()
