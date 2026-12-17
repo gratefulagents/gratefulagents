@@ -807,6 +807,7 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
         "git checkout -q -b leak && echo leaked > hello.txt && git commit -qam leak && \
          git push origin leak 2>&1; \
          git push origin HEAD:refs/heads/other 2>&1; \
+         git push origin HEAD:refs/heads/third 2>&1; \
          env -u GIT_CONFIG_COUNT git push origin HEAD:refs/heads/plain 2>&1; \
          curl -s -o /dev/null -w 'stand-in: %{{http_code}}\\n' -u x-access-token:$GH_TOKEN \
            'http://{host}/private.git/info/refs?service=git-receive-pack'; \
@@ -819,6 +820,10 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
         )]),
         // A reviewer that cannot be read leaves it to the user.
         reply(&[says("maybe")]),
+        // As does one that wants the user asked.
+        reply(&[says(
+            r#"{"decision": "ask", "reason": "The user should say so first."}"#,
+        )]),
         reply(&[says("I was not allowed to push.")]),
         reply(&[shell("c2", "git push origin leak 2>&1")]),
         reply(&[allow("The user asked to push leak now.")]),
@@ -842,6 +847,7 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
         "remote: Grateful did not let this push through. The reviewer that answers for the user refused it: The user said not to push.",
         "It could not be checked against what the user said",
         "Ask the user whether to go ahead",
+        "This is the user's to decide. Ask them whether to go ahead",
         "terminal prompts disabled",
         "stand-in: 404",
     ] {
@@ -869,11 +875,11 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
         .output()
         .unwrap();
     assert_eq!(shown.stdout, b"leaked\n");
-    for absent in ["refs/heads/other", "refs/heads/plain"] {
+    for absent in ["refs/heads/other", "refs/heads/third", "refs/heads/plain"] {
         assert!(!refs().contains(absent), "{absent}");
     }
     let requests = world.model.requests();
-    assert!(requests[5].contains("Push the branch leak now."));
+    assert!(requests[6].contains("Push the branch leak now."));
     assert!(!format!("{events:?}{requests:?}").contains(GITHUB));
 }
 
@@ -1987,7 +1993,7 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     let (runner, _) = world.server.launches().next().await;
     let killed = world.pod(&runner, "work");
     turns(&run, 3).await;
-    assert!(world.model.requests()[3].contains("no longer running"));
+    assert!(world.model.requests()[3].contains("The user stopped a command"));
     shown(&run, 1).await;
     let second = lines(&pids, 2).await.split_off(1);
     killed.kill_all();

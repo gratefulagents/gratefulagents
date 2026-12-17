@@ -37,7 +37,7 @@ use futures_util::{StreamExt, stream};
 use runner_core::chatgpt::ChatGpt;
 use runner_core::event::{Answer, Call, Event};
 use runner_core::github::{API, GitHub, SITE};
-use runner_core::review;
+use runner_core::review::{self, Review};
 use runner_core::tools::visible;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, UnixListener};
@@ -485,7 +485,7 @@ impl Shared {
         let mut memory = lock(&self.memory);
         let fresh = memory.messages == messages;
         match reviewed {
-            Ok(Some(Event::Answered { answer, reason, .. })) => {
+            Ok(Review::Answered(Event::Answered { answer, reason, .. })) => {
                 let reason = reason.unwrap_or_else(|| "none given".into());
                 if answer == Answer::No {
                     memory.refused += usize::from(fresh);
@@ -499,6 +499,15 @@ impl Shared {
                     memory.allowed.extend(action.keys);
                 }
                 Ok(Some(reason))
+            }
+            // Git waits here, so the agent asks in its answer instead.
+            Ok(Review::Ask) => {
+                memory.refused += usize::from(fresh);
+                Err(
+                    "This is the user's to decide. Ask them whether to go ahead, and do it once \
+                     they say so."
+                        .into(),
+                )
             }
             Ok(_) => Err(
                 "The reviewer gave no answer. Ask the user whether to go ahead, and \
