@@ -648,6 +648,10 @@ impl PodStore {
 }
 
 impl Store for PodStore {
+    fn id(&self) -> String {
+        self.client.id()
+    }
+
     async fn load(&self) -> Result<Vec<Event>> {
         let mut events = Store::load(&self.client).await?;
         // The note is not the user's.

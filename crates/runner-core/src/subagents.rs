@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Context as _, Result};
 use rig_core::completion::ToolDefinition;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::Store;
@@ -85,6 +86,14 @@ pub fn definition() -> ToolDefinition {
 /// What the subagent that the call `id` started was told and did, as it
 /// remembers it: first what it went on from, if it did.
 pub fn conversation(events: &[Event], id: &str) -> Vec<Event> {
+    let ids = chain(events, id);
+    let theirs = ids.iter().rev().flat_map(|id| saved(events, id));
+    theirs.cloned().collect()
+}
+
+/// The call `id`, the one whose subagent it has go on, and so on back to the
+/// one that started that subagent.
+fn chain<'a>(events: &'a [Event], id: &'a str) -> Vec<&'a str> {
     let mut ids = vec![id];
     let mut before = events;
     while let Some((at, call)) = started(before, ids[ids.len() - 1]) {
@@ -92,8 +101,7 @@ pub fn conversation(events: &[Event], id: &str) -> Vec<Event> {
         ids.push(earlier);
         before = &before[..at];
     }
-    let theirs = ids.iter().rev().flat_map(|id| saved(events, id));
-    theirs.cloned().collect()
+    ids
 }
 
 /// What the subagent that the call `id` started saved under that call.
@@ -247,6 +255,7 @@ pub(crate) enum Save {
 
 /// A subagent's conversation, kept by the agent that started it.
 pub(crate) struct Kept {
+    id: String,
     /// The call that started it.
     call_id: String,
     task: String,
@@ -266,15 +275,17 @@ struct State {
 }
 
 impl Kept {
+    /// The subagent that `call` of the run `run_id` starts.
     pub(crate) fn new(
+        run_id: &str,
         call: &Call,
         run: Arc<Work>,
         saves: mpsc::UnboundedSender<Save>,
     ) -> Result<Self> {
         let task = call.arguments["task"].as_str().unwrap_or_default().trim();
         anyhow::ensure!(!task.is_empty(), "give the subagent a task");
-        let before = match goes_on(call) {
-            None => Vec::new(),
+        let (first, before) = match goes_on(call) {
+            None => (call.id.as_str(), Vec::new()),
             Some(id) => {
                 let over = |event: &Event| matches!(event, Event::ToolResult { call_id, .. } if call_id == id);
                 let before = conversation(&run.events, id);
@@ -282,10 +293,11 @@ impl Kept {
                     !before.is_empty() && run.events.iter().any(over),
                     "no subagent {id} ended in this run; leave goes_on out to start a new one"
                 );
-                before
+                (chain(&run.events, id).pop().unwrap_or(id), before)
             }
         };
         Ok(Self {
+            id: id(run_id, first),
             call_id: call.id.clone(),
             task: task.to_owned(),
             before,
@@ -374,7 +386,21 @@ fn last_words(how: String, said: &str) -> String {
     }
 }
 
+/// The id of the conversation that the call `call_id` of a run began. Made
+/// from both and not simply of both, as a provider takes only so long a one.
+fn id(run_id: &str, call_id: &str) -> String {
+    let hash = Sha256::digest(format!("{run_id} {call_id}"));
+    hash[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 impl Store for Kept {
+    fn id(&self) -> String {
+        self.id.clone()
+    }
+
     async fn load(&self) -> Result<Vec<Event>> {
         let task = Event::user(&self.task);
         self.save(vec![task.clone()], Vec::new()).await?;

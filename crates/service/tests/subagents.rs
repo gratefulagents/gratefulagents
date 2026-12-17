@@ -362,6 +362,8 @@ struct Ask {
     /// How many results of calls it holds.
     results: usize,
     body: Value,
+    /// What ChatGPT finds the conversation it kept by.
+    session: String,
 }
 
 impl Ask {
@@ -381,6 +383,7 @@ impl Ask {
             who,
             results: input.iter().filter(result).count(),
             body,
+            session: String::new(),
         }
     }
 
@@ -435,7 +438,9 @@ impl HttpClientExt for Brain {
         &self,
         request: Request<Bytes>,
     ) -> impl Future<Output = Sent<StreamingResponse>> + Send {
-        let ask = Ask::new(serde_json::from_slice(request.body()).unwrap_or_default());
+        let mut ask = Ask::new(serde_json::from_slice(request.body()).unwrap_or_default());
+        let session = request.headers().get("session-id");
+        ask.session = session.unwrap().to_str().unwrap().to_owned();
         let (wait, answer) = (self.answers)(&ask);
         self.asked.lock().unwrap().push(ask);
         async move {
@@ -781,4 +786,37 @@ async fn a_report_is_its_last_word_and_only_so_long() {
         "{silent}"
     );
     assert!(silent.contains("I'll fix it now"), "{silent}");
+}
+
+/// ChatGPT keeps what it read of a conversation, and finds it by its id, so
+/// each has one of its own for as long as it goes on.
+#[tokio::test]
+async fn every_request_says_which_conversation_it_belongs_to() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[hands("h1", "One"), hands("h2", "Two")]),
+        (Who::Agent, 2) => reply(&[call(
+            "h3",
+            "subagent",
+            json!({"description": "go on", "task": "Again", "goes_on": "h1"}),
+        )]),
+        _ => says("Done."),
+    })
+    .await;
+    let run = fixture.start("Go").await;
+    finished(&fixture.service, &run).await;
+    let sessions = |who: &Who| -> Vec<String> {
+        let asked = fixture.brain.asked(who);
+        for ask in &asked {
+            assert_eq!(ask.body["prompt_cache_key"], *ask.session);
+            assert!(ask.session.len() <= 64, "no longer one is taken");
+        }
+        asked.into_iter().map(|ask| ask.session).collect()
+    };
+    let agent = sessions(&Who::Agent);
+    assert_eq!(agent, vec![run.id.clone(); 3]);
+    let one = sessions(&Who::Subagent("One".into()));
+    let two = sessions(&Who::Subagent("Two".into()));
+    assert_eq!((one.len(), two.len()), (2, 1));
+    assert_eq!(one[0], one[1], "it went on");
+    assert!(one[0] != two[0] && one[0] != run.id && two[0] != run.id);
 }

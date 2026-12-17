@@ -4,9 +4,10 @@
 //! route only has to replace what is here.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher as _, RandomState};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, Result};
 use futures_util::StreamExt;
@@ -455,6 +456,22 @@ const RETRIES: [Duration; 4] = [
     Duration::from_secs(10),
     Duration::from_secs(30),
 ];
+/// The longest wait ChatGPT may ask for that is waited out.
+const MAX_WAIT: Duration = Duration::from_secs(5 * 60);
+
+/// How long to wait where `planned` is ours and `asked` what ChatGPT asked
+/// for, if it did. Up to a quarter more, by `chance` from 0 to 1, so that
+/// agents that failed together do not all come back at once. None if it asks
+/// for too long a wait.
+fn wait(planned: Duration, asked: Option<Duration>, chance: f64) -> Option<Duration> {
+    let least = asked.map_or(planned, |asked| asked.max(planned));
+    (least <= MAX_WAIT).then(|| least.mul_f64(1.0 + chance / 4.0))
+}
+
+/// A number from 0 to 1, another each time.
+fn chance() -> f64 {
+    RandomState::new().hash_one(()) as f64 / u64::MAX as f64
+}
 
 impl<T> ChatGpt<T> {
     /// What the agent's requests say about thinking: the level chosen, and
@@ -530,9 +547,11 @@ impl<T: Tokens> ChatGpt<T> {
             if let Some(reached) = limit_reached(&error) {
                 return Err(anyhow::anyhow!(reached));
             }
-            let wait = match waits.next() {
-                Some(wait) if error.is_retryable() => *wait,
-                _ => return Err(error).context("the model call failed"),
+            let planned = waits.next().filter(|_| error.is_retryable());
+            let asked = error.report().retry_after(SystemTime::now());
+            let wait = planned.and_then(|planned| wait(*planned, asked, chance()));
+            let Some(wait) = wait else {
+                return Err(error).context("the model call failed");
             };
             heard(Heard::Live(Live::Restart));
             tokio::select! {
@@ -827,6 +846,19 @@ pub fn http() -> DynHttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wait_is_as_long_as_chatgpt_asks_and_never_the_same_for_all() {
+        let seconds = Duration::from_secs;
+        assert_eq!(wait(seconds(1), None, 0.0), Some(seconds(1)));
+        assert_eq!(wait(seconds(4), None, 1.0), Some(seconds(5)));
+        assert_eq!(wait(seconds(1), Some(seconds(60)), 0.0), Some(seconds(60)));
+        assert_eq!(wait(seconds(30), Some(seconds(2)), 0.0), Some(seconds(30)));
+        assert_eq!(wait(seconds(1), Some(seconds(3600)), 0.0), None);
+        let some: Vec<f64> = (0..20).map(|_| chance()).collect();
+        assert!(some.iter().all(|chance| (0.0..=1.0).contains(chance)));
+        assert!(some.iter().any(|chance| *chance != some[0]));
+    }
 
     const NOW: i64 = 1_798_700_000;
 

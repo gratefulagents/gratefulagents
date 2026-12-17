@@ -10,7 +10,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
-use rig_core::completion::{CompletionRequest, Message};
+use rig_core::completion::{CompletionRequest, GenerationOptions, Message};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -257,7 +257,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         saves: mpsc::UnboundedSender<Save>,
         cancel: &CancellationToken,
     ) -> Event {
-        let (status, output) = match Kept::new(&call, run, saves) {
+        let (status, output) = match Kept::new(&self.store.id(), &call, run, saves) {
             _ if cancel.is_cancelled() => (
                 ToolStatus::Interrupted,
                 "The user stopped the run before the subagent started.".into(),
@@ -536,6 +536,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             tools.retain(|tool| tool.name.as_str() != setup::CHANGE);
         }
         CompletionRequest::new(last)
+            .options(GenerationOptions::default().cache_key(self.store.id()))
             .messages(history)
             .preamble(instructions.to_owned())
             .tools(tools)

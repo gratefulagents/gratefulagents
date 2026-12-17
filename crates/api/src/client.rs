@@ -595,6 +595,10 @@ impl RunnerClient {
 }
 
 impl Store for RunnerClient {
+    fn id(&self) -> String {
+        self.run.clone()
+    }
+
     async fn load(&self) -> anyhow::Result<Vec<Event>> {
         Ok(RunnerClient::load(self).await?.events)
     }

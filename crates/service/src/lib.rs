@@ -830,6 +830,10 @@ impl RunStore {
 }
 
 impl runner_core::Store for RunStore {
+    fn id(&self) -> String {
+        self.run.clone()
+    }
+
     async fn load(&self) -> Result<Vec<Event>> {
         let events = self.inner.db.events(&self.run, 0).await?;
         let last = events.last().map_or(0, |(seq, _)| *seq);

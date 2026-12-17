@@ -38,6 +38,10 @@ use picture::Picture;
 /// One run's saved state, as its agent sees it. The agent is the only writer
 /// of a run's events, so their order is the order things happened.
 pub trait Store: Send + Sync {
+    /// An id for this conversation alone, the same whenever it goes on. The
+    /// provider finds what it kept of the conversation by it.
+    fn id(&self) -> String;
+
     /// Everything saved so far.
     fn load(&self) -> impl Future<Output = Result<Vec<Event>>> + Send;
 
