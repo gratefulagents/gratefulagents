@@ -81,6 +81,7 @@ impl App {
 
     fn undo(&mut self, run: RunId, from: i64, window: &mut Window, cx: &mut Context<Self>) {
         let runs = self.runs.clone();
+        let of = Some(run.clone());
         let undone = tokio::spawn(async move { runs.undo(&run, from).await });
         cx.spawn_in(window, async move |this, cx| {
             let undone = undone.await.map_err(anyhow::Error::from).flatten();
@@ -91,15 +92,16 @@ impl App {
                 this.files_changed(cx);
                 let writing =
                     !this.composer.read(cx).value().trim().is_empty() || !this.attached.is_empty();
-                if writing {
-                    this.note = Some(
-                        format!(
-                            "Your message is not put back in the box, as you are writing another. \
-                             It said: {}",
-                            message.text
-                        )
-                        .into(),
+                let why = match this.unsent.here() == of {
+                    true => writing.then_some("you are writing another"),
+                    false => Some("you turned to another run"),
+                };
+                if let Some(why) = why {
+                    let text = &message.text;
+                    let note = format!(
+                        "Your message is not put back in the box, as {why}. It said: {text}"
                     );
+                    this.note = Some(note.into());
                     return;
                 }
                 let text = message.text.clone();

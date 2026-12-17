@@ -227,6 +227,12 @@ impl Render for Large {
     }
 }
 
+/// The images of `attached`, or none while one is still being read.
+pub(crate) fn pictures(attached: &[Attached]) -> Option<Vec<Picture>> {
+    let ready = |image: &Attached| image.ready.as_ref().map(|(picture, _)| picture.clone());
+    attached.iter().map(ready).collect()
+}
+
 /// All of `picture`, for GPUI to draw.
 fn whole(picture: &Picture) -> Image {
     let format = match picture.is_png() {
@@ -263,14 +269,16 @@ impl App {
                 let shown = this.update(cx, |this, cx| {
                     match read {
                         Ok(ready) => {
-                            // The user may have taken it out already.
-                            let mut attached = this.attached.iter_mut();
+                            // The user may have taken it out already, or
+                            // turned to another run.
+                            let mut attached = this.all_attached().flatten();
                             if let Some(attached) = attached.find(|image| image.id == id) {
                                 attached.ready = Some(ready);
                             }
                         }
                         Err(error) => {
-                            this.attached.retain(|image| image.id != id);
+                            this.all_attached()
+                                .for_each(|attached| attached.retain(|image| image.id != id));
                             problems.push(format!("{name} was not added: {error}."));
                             this.error = Some(problems.join("\n").into());
                         }
@@ -317,8 +325,7 @@ impl App {
 
     /// The images of the message, or none while one is still being read.
     pub(crate) fn pictures(&self) -> Option<Vec<Picture>> {
-        let ready = |image: &Attached| image.ready.as_ref().map(|(picture, _)| picture.clone());
-        self.attached.iter().map(ready).collect()
+        pictures(&self.attached)
     }
 
     /// The images of the message, over its text.

@@ -27,6 +27,7 @@ use service::{Start, Status};
 
 use crate::cloud::{self, Reach};
 use crate::copies::Copies;
+use crate::drafts::Drafts;
 use crate::finder::{Chosen, Finder, Goal};
 use crate::folders::Folders;
 use crate::github::Repos;
@@ -192,6 +193,8 @@ pub struct App {
     pub(crate) composer: Entity<TextareaState>,
     /// The images that go with what is in it.
     pub(crate) attached: Vec<Attached>,
+    /// What is half written to the other runs.
+    pub(crate) unsent: Drafts,
     /// The files and folders the message points at, as it is written.
     pub(crate) mentions: Mentions,
     /// What is known of the ChatGPT plan.
@@ -379,6 +382,7 @@ impl App {
             looking: false,
             composer,
             attached: Vec::new(),
+            unsent: Drafts::default(),
             mentions: Mentions::default(),
             plans: Plans::default(),
             sign_in,
@@ -425,7 +429,7 @@ impl App {
             })
             .collect();
         // One just started may not be listed yet.
-        let was_there = self.shown_run(cx).is_some();
+        let was_there = self.shown_run(cx).map(|run| run.id.clone());
         let was_working = self.shown_run(cx).filter(|run| at_work(run));
         let was_working = was_working.map(|run| run.id.clone());
         self.notice(&list, window, cx);
@@ -440,9 +444,10 @@ impl App {
         }
         self.review_changed(turn_ended, cx);
         self.run_changed(cx);
-        if was_there && self.shown_run(cx).is_none() {
+        if let Some(gone) = was_there.filter(|_| self.shown_run(cx).is_none()) {
             // It was deleted, here or elsewhere.
             self.turn_to(None, window, cx);
+            self.unsent.forget(gone);
             if self.page.is_none() && self.finder.is_none() {
                 self.focus_again(window, cx);
             }
@@ -539,6 +544,7 @@ impl App {
 
     /// Show `run`, or the start of a new one, where no page is in front.
     fn turn_to(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
+        let comments = self.turn_drafts(run.clone(), window, cx);
         self.shown = run.map(|run| {
             let listed = self.list.iter().find(|listed| listed.id == run);
             let place = listed.map(Listed::place);
@@ -553,6 +559,7 @@ impl App {
         self.review = None;
         self.reviewing = false;
         self.review(cx);
+        self.add_comments(comments, cx);
         match &self.shown {
             // What it is doing is also said beside the message box.
             Some(shown) => cx
@@ -604,7 +611,6 @@ impl App {
                 this.open_subagent(call.clone(), window, cx);
             })
         });
-        self.undone = None;
         self.error = None;
         self.note = None;
         self.looking = false;
@@ -739,27 +745,18 @@ impl App {
             }
         };
         // Cleared now so typing can go on, and given back if sending fails.
+        let written_to = self.unsent.here();
         let attached = std::mem::take(&mut self.attached);
-        let comments = review.map(|review| {
-            let kept = review.update(cx, |review, _| std::mem::take(&mut review.comments));
-            (review, kept)
-        });
+        let comments = review
+            .map(|review| review.update(cx, |review, _| std::mem::take(&mut review.comments)));
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         cx.spawn_in(window, async move |this, cx| {
             let sent = work.await.map_err(anyhow::Error::from).flatten();
             this.update_in(cx, |this, window, cx| {
-                let empty = this.composer.read(cx).value().is_empty() && this.attached.is_empty();
-                if sent.is_err() && empty {
-                    this.attached = attached;
-                    this.composer
-                        .update(cx, |composer, cx| composer.set_value(typed, window, cx));
-                }
-                if let Some((review, kept)) = comments.filter(|_| sent.is_err()) {
-                    review.update(cx, |review, cx| {
-                        review.comments.splice(0..0, kept);
-                        cx.notify();
-                    });
+                if sent.is_err() {
+                    let comments = comments.unwrap_or_default();
+                    this.give_back(written_to, typed, attached, comments, window, cx);
                 }
                 match (sent, lookout) {
                     (Err(error), Some(lookout)) if runs::lost(&error) => {
@@ -768,7 +765,7 @@ impl App {
                     (sent, _) => {
                         if let Some(Some(run)) = this.done(sent, cx) {
                             this.new_in_cloud = None;
-                            this.show(Some(run), window, cx);
+                            this.show_started(run, window, cx);
                         }
                     }
                 }
@@ -776,6 +773,15 @@ impl App {
             .ok();
         })
         .detach();
+    }
+
+    /// Show `run`, which just started, unless the user went on to something
+    /// else. What they wrote meanwhile is for it.
+    pub(crate) fn show_started(&mut self, run: RunId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shown.is_none() && self.page.is_none() {
+            self.unsent.follow(None, run.clone());
+            self.show(Some(run), window, cx);
+        }
     }
 
     /// Find out whether a message whose reply was lost arrived, rather than
@@ -792,6 +798,7 @@ impl App {
         );
         self.looking = true;
         let runs = self.runs.clone();
+        let written_to = Some(run.clone());
         let found = tokio::spawn(async move {
             loop {
                 match runs.arrived(&run, &wanted, after, already).await {
@@ -808,12 +815,8 @@ impl App {
                 if !arrived {
                     this.note =
                         Some("Your message did not arrive. It is still here to send again.".into());
-                } else if this.composer.read(cx).value().trim() == message.text.trim()
-                    && this.pictures().as_ref() == Some(&message.images)
-                {
-                    this.attached.clear();
-                    this.composer
-                        .update(cx, |composer, cx| composer.set_value("", window, cx));
+                } else {
+                    this.was_sent(written_to, &message, window, cx);
                 }
                 cx.notify();
             })

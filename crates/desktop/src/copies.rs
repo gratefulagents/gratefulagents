@@ -348,17 +348,8 @@ impl App {
                 let Some(run) = this.done(made, cx) else {
                     return;
                 };
-                if this.composer.read(cx).value() == message.text
-                    && this.pictures().as_ref() == Some(&message.images)
-                {
-                    this.attached.clear();
-                    this.composer
-                        .update(cx, |composer, cx| composer.set_value("", window, cx));
-                }
-                // The user may have gone on to something else.
-                if this.shown.is_none() && this.page.is_none() {
-                    this.show(Some(run), window, cx);
-                }
+                this.was_sent(None, &message, window, cx);
+                this.show_started(run, window, cx);
             })
             .ok();
         });

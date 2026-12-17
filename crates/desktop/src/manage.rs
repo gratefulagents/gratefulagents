@@ -601,6 +601,7 @@ impl App {
             Place::Cloud => "Moving the run to this Mac…".into(),
         });
         cx.notify();
+        let from = run.clone();
         let moved = tokio::spawn(async move {
             match run.place {
                 Place::Here => runs.move_to_cloud(&run).await,
@@ -612,6 +613,7 @@ impl App {
             this.update_in(cx, |this, window, cx| {
                 this.note = None;
                 if let Some(there) = this.done(moved, cx) {
+                    this.unsent.follow(Some(from), there.clone());
                     this.show(Some(there), window, cx);
                 }
             })
