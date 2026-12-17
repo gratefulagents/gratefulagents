@@ -17,7 +17,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::{Commands, Ending, HEAD, Session, TAIL, line, over};
+use crate::commands::{Commands, Ending, HEAD, STOPPED_BY_USER, Session, TAIL, line, over};
 use crate::event::{Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
@@ -294,7 +294,7 @@ impl Tools {
     fn interrupted(&self, halt: &Halt) -> Ending {
         let how = match (halt.stop.is_cancelled(), self.commands.are_a_subagents()) {
             (true, true) => "stopped before it ended",
-            (true, false) => "stopped by the user",
+            (true, false) => STOPPED_BY_USER,
             (false, _) => "stopped, as the user wrote to you and wants that read now",
         };
         Ending {

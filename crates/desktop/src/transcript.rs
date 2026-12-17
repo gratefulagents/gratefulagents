@@ -469,10 +469,10 @@ impl Transcript {
             Event::CommandEnded {
                 command,
                 status,
+                how,
                 text,
-                ..
             } => {
-                let ended = Tool::ended(self.after, &command, status, &text);
+                let ended = Tool::ended(self.after, &command, status, &how, &text);
                 self.push(Row::Tool(Box::new(ended)), cx);
             }
             // The user saw that end in the subagent's own work.

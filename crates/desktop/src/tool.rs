@@ -13,7 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::commands::session_of;
+use runner_core::commands::{STOPPED_BY_USER, session_of};
 use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
 use runner_core::plan::{self, Status};
 use runner_core::tools::visible;
@@ -282,7 +282,12 @@ impl Tool {
 
     /// A command that was left running ended after the agent's turn, with the
     /// `text` the agent was told, in the event numbered `seq`.
-    pub fn ended(seq: i64, command: &str, status: ToolStatus, text: &str) -> Self {
+    pub fn ended(seq: i64, command: &str, status: ToolStatus, how: &str, text: &str) -> Self {
+        // That needs nothing of the user, as they did it.
+        let (verb, status) = match how == STOPPED_BY_USER {
+            true => ("You stopped", ToolStatus::Ok),
+            false => ("Ended:", status),
+        };
         // Between what it was and what the agent is to do about it.
         let output = text.split_once('\n').map_or("", |(_, rest)| rest);
         let output = output.rsplit_once('\n').map_or("", |(output, _)| output);
@@ -298,7 +303,7 @@ impl Tool {
             images: Vec::new(),
             line: Line {
                 kind: Kind::Return,
-                verbs: ("Ended:", "Ended:", "end"),
+                verbs: (verb, verb, "end"),
                 subject: visible(command).into(),
                 detail: None,
             },
@@ -964,6 +969,7 @@ fn describe(call: &Call) -> Line {
 mod tests {
     use serde_json::json;
 
+    use runner_core::commands::STOPPED_BY_USER;
     use runner_core::event::{Browse, Call, ToolStatus};
 
     use super::{Tool, summary, untabbed};
@@ -1011,6 +1017,11 @@ mod tests {
             tool.name_session(started.left_running(tool.session().unwrap()).unwrap());
             assert_eq!(tool.doing(), doing);
         }
+        let ended = |how| Tool::ended(9, "npm run dev", ToolStatus::Interrupted, how, "");
+        let stopped = ended(STOPPED_BY_USER);
+        assert_eq!(stopped.doing(), "You stopped npm run dev");
+        assert_eq!(stopped.result.unwrap().0, ToolStatus::Ok, "no warning");
+        assert_eq!(ended("killed").doing(), "Ended: npm run dev");
     }
 
     #[test]

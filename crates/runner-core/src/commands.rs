@@ -281,6 +281,9 @@ pub fn session_of(output: &str) -> Option<u32> {
     id[..digits].parse().ok()
 }
 
+/// How a command ended that the user stopped.
+pub const STOPPED_BY_USER: &str = "stopped by the user";
+
 /// How the model is told that a command it left running is over.
 pub(crate) fn over(id: u32, how: &str) -> String {
     format!("session_id {id} is over: {how}")
@@ -296,17 +299,16 @@ pub fn stopped_by_user(events: &[Event], running: &[String]) -> Vec<Event> {
     }
     let mut known = left_running(&event::kept(events));
     let stopped = running.iter().map(|command| {
-        const HOW: &str = "stopped by the user";
         // One that a subagent left is not among them.
         let found = known.iter().position(|(_, one)| line(one) == *command);
         let over = match found {
-            Some(at) => over(known.remove(at).0, HOW),
-            None => format!("over: {HOW}"),
+            Some(at) => over(known.remove(at).0, STOPPED_BY_USER),
+            None => format!("over: {STOPPED_BY_USER}"),
         };
         Event::CommandEnded {
             command: command.clone(),
             status: ToolStatus::Interrupted,
-            how: HOW.into(),
+            how: STOPPED_BY_USER.into(),
             text: format!(
                 "[From Grateful, not the user] The user stopped a command that was left running: \
                  {command}\n[{over}]\nStart it again only if what they ask for needs it."
