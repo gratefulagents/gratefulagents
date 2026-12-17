@@ -342,6 +342,35 @@ async fn a_command_the_reviewer_allowed_still_cannot_reach_our_data() {
     assert_eq!(status, ToolStatus::Ok, "the user's own yes: {output}");
 }
 
+/// The system starts what runs with its own rights in no sandbox. `ps` and `top`
+/// only look, so they are let out of it, and nothing else is.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn what_runs_with_the_systems_rights_works_or_says_what_to_do() {
+    let fixture = Fixture::new();
+    for reach in [Reach::Sandbox, Reach::Reviewed] {
+        let run = |command: &str| fixture.run("shell", json!({"command": command}), reach);
+        let (status, output) = run("ps -p 1 -o comm= && top -l 1 -n 1 | head -1").await;
+        assert_eq!(status, ToolStatus::Ok, "{reach:?}: {output}");
+        assert!(output.contains("launchd"), "{reach:?}: {output}");
+        assert!(output.contains("Processes:"), "{reach:?}: {output}");
+
+        for command in ["sudo -n true", "bash -c '/usr/bin/sudo -n true'"] {
+            let (status, output) = run(command).await;
+            assert_eq!(status, ToolStatus::Error, "{reach:?}: {output}");
+            assert!(output.contains("never starts"), "{reach:?}: {output}");
+            assert!(output.contains("require_user"), "{reach:?}: {output}");
+        }
+        // Another reason for the same words.
+        let (status, output) = run("cat ../home/chatgpt.json").await;
+        assert_eq!(status, ToolStatus::Error, "{reach:?}: {output}");
+        assert!(!output.contains("never starts"), "{reach:?}: {output}");
+        // Being let out is for that one program, not for what starts it.
+        let (_, output) = run("ps -p 1 > /dev/null; cat ../home/chatgpt.json").await;
+        assert!(!output.contains("SECRET"), "{reach:?}: {output}");
+    }
+}
+
 /// What is typed into a command reaches as far as the command, so it asks as
 /// the command did, every time.
 #[cfg(target_os = "macos")]

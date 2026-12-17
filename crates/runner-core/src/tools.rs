@@ -128,7 +128,7 @@ pub enum Reach {
 /// Who may answer a [`Question`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decider {
-    /// The reviewer, or the user when it cannot decide.
+    /// The reviewer, or the user when it says so or cannot decide.
     Reviewer,
     /// Only the user.
     User,
@@ -390,7 +390,7 @@ impl Tools {
             shell["properties"]["sandbox_permissions"] = json!({
                 "type": "string",
                 "enum": ["use_default", ESCALATED, ASK_USER],
-                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {ASK_USER} only for a command that makes a sandbox of its own, when its output or the project's instructions say so: it then runs with none of ours, which only the user can allow."),
+                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {ASK_USER} only when a command's output or the project's instructions say so, as for one that makes a sandbox of its own: it then runs with none of ours, which only the user can allow."),
             });
             shell["properties"]["justification"] = json!({
                 "type": "string",
@@ -507,7 +507,7 @@ pub(crate) const VIEW_IMAGE: &str = "view_image";
 
 const ESCALATED: &str = "require_escalated";
 /// For a command that cannot run where the reviewer may let it: see
-/// [`SANDBOXES_ITSELF`].
+/// [`SANDBOXES_ITSELF`] and [`runs_as_system`].
 const ASK_USER: &str = "require_user";
 
 /// What the system says when a command in a sandbox makes one of its own, as
@@ -520,6 +520,32 @@ const SANDBOXES_ITSELF: &str = "[This command makes a sandbox of its own, which 
     inside Grateful's. If it has an option to leave its own out, as swift build has \
     --disable-sandbox, use that. Otherwise run it again with sandbox_permissions set to \
     require_user: the user decides, and it runs without Grateful's sandbox.]";
+
+/// The program that `printed` says did not start, if it is one that macOS
+/// starts in no sandbox, whatever that allows: those that run with the rights
+/// of the system, as `sudo` and `crontab` do. `seatbelt.sbpl` lets out `ps` and
+/// `top`, which only look.
+fn runs_as_system(printed: &str) -> Option<&str> {
+    use std::os::unix::fs::PermissionsExt;
+    const REFUSED: &str = "operation not permitted";
+    const SET_USER_ID: u32 = 0o4000;
+    let refused = printed
+        .lines()
+        .filter(|line| line.to_ascii_lowercase().contains(REFUSED));
+    refused
+        .flat_map(|line| line.split([' ', ':', '\'', '"', '`']))
+        .filter(|word| !word.is_empty())
+        .find(|word| {
+            let places = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
+            // A path stays itself when joined.
+            places.iter().any(|place| {
+                let file = Path::new(place).join(word).metadata();
+                file.is_ok_and(|file| {
+                    file.is_file() && file.permissions().mode() & SET_USER_ID != 0
+                })
+            })
+        })
+}
 
 #[derive(Deserialize)]
 struct Shell {
@@ -721,6 +747,15 @@ impl Tools {
         let limited = self.sandbox.is_some() && session.reach != Reach::Full;
         if limited && status == ToolStatus::Error && NESTED.iter().any(|sign| news.contains(sign)) {
             output.push_str(&format!("\n{SANDBOXES_ITSELF}"));
+        } else if limited
+            && status == ToolStatus::Error
+            && let Some(program) = runs_as_system(&news)
+        {
+            output.push_str(&format!(
+                "\n[macOS never starts {program} in a sandbox, as it runs with the system's own rights. \
+                 Do without it if you can. Otherwise run this again with sandbox_permissions set \
+                 to {ASK_USER}: the user decides, and it runs without Grateful's sandbox.]"
+            ));
         }
         Ok((status, output))
     }

@@ -4,6 +4,11 @@
 
 (version 1)
 (allow default)
+; As in `seatbelt.sbpl`.
+(allow process-exec
+  (literal "/bin/ps")
+  (literal "/usr/bin/top")
+  (with no-sandbox))
 (deny file-read* file-write* file-link (subpath (param "PRIVATE")))
 (deny file-write-unlink (path-ancestors (param "PRIVATE")))
 ; Nor the socket there that apps use to work with runs: a command could answer

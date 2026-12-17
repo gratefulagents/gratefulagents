@@ -128,6 +128,14 @@
 ; git warns on every call, in what the agent reads.
 (allow mach-lookup (global-name "com.apple.bsd.dirhelper"))
 
+; The system starts no program that runs with its own rights in a sandbox, not
+; even these two, which the agent needs to see what is running. They only look,
+; and show nothing that a command in here could not find out by itself.
+(allow process-exec
+  (literal "/bin/ps")
+  (literal "/usr/bin/top")
+  (with no-sandbox))
+
 ; Read anything, and write to the project and the temporary folders.
 (allow file-read*)
 (allow file-write*
