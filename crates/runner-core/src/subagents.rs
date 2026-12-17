@@ -79,6 +79,11 @@ const AGENT_WROTE: &str = "The agent you work for wrote this:\n\n";
 /// Comes before what the agent is told that nobody wrote.
 pub const FROM_GRATEFUL: &str = "[From Grateful, not the user]";
 
+/// What the user wrote to the run, if `text` passes it on to a subagent.
+pub fn wrote(text: &str) -> Option<&str> {
+    text.strip_prefix(WROTE)
+}
+
 pub fn definitions() -> Vec<ToolDefinition> {
     let id = json!({
         "type": "string",

@@ -375,18 +375,7 @@ impl App {
             self.read_limits(cx);
         }
         self.review_changed(turn_ended, cx);
-        // Undoing waits for the agent, not for an answer.
-        let working = self
-            .shown_run(cx)
-            .is_some_and(|run| run.status == Status::Running);
-        if let Some(shown) = &self.shown
-            && shown.read(cx).working != working
-        {
-            shown.update(cx, |shown, cx| {
-                shown.working = working;
-                cx.notify();
-            });
-        }
+        self.at_work_changed(cx);
         if was_there && self.shown_run(cx).is_none() {
             // It was deleted, here or elsewhere.
             self.turn_to(None, window, cx);
@@ -403,6 +392,23 @@ impl App {
             }
         }
         cx.notify();
+    }
+
+    /// Tell the run shown whether it is at work. Undoing waits for the
+    /// agent, not for an answer. One not listed yet was just started.
+    fn at_work_changed(&mut self, cx: &mut Context<Self>) {
+        let run = self.shown_run(cx);
+        let working = run.is_none_or(|run| run.status == Status::Running);
+        let busy = run.is_none_or(at_work);
+        if let Some(shown) = &self.shown
+            && (shown.read(cx).working, shown.read(cx).at_work) != (working, busy)
+        {
+            shown.update(cx, |shown, cx| {
+                shown.working = working;
+                shown.at_work = busy;
+                cx.notify();
+            });
+        }
     }
 
     /// Draw again if a time that is shown has changed.
@@ -468,6 +474,7 @@ impl App {
             let place = place.unwrap_or_default().into();
             cx.new(|cx| Transcript::new(&self.runs, run, place, cx))
         });
+        self.at_work_changed(cx);
         // Read now, for what the button over it says.
         self.review = None;
         self.reviewing = false;
@@ -1346,7 +1353,10 @@ impl App {
                     .truncate()
                     .child(ShimmerText::new(doing.unwrap_or_default()).id("doing")),
             )
-            .children(since.map(|since| div().flex_none().child(lasted(since.elapsed()))))
+            .children(since.map(|since| {
+                let since = since.elapsed().as_millis() as i64;
+                div().flex_none().child(lasted(since))
+            }))
             .into_any_element()
     }
 
@@ -1608,9 +1618,9 @@ pub(crate) fn at_work(run: &Listed) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
 }
 
-/// How long something took, to the second.
-fn lasted(time: Duration) -> String {
-    let seconds = time.as_secs();
+/// How long something took, to the second, from its milliseconds.
+pub(crate) fn lasted(milliseconds: i64) -> String {
+    let seconds = milliseconds.max(0) / 1000;
     match seconds / 60 {
         0 => format!("{seconds}s"),
         minutes @ 1..60 => format!("{minutes}m {:02}s", seconds % 60),
@@ -1659,16 +1669,14 @@ impl Drop for Abort {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::{end_of, lasted};
 
     #[test]
     fn how_long_it_took_is_short() {
-        let said = |seconds| lasted(Duration::from_secs(seconds));
+        let said = |seconds: i64| lasted(seconds * 1000 + 400);
         assert_eq!(
-            [said(7), said(65), said(3600), said(5000)],
-            ["7s", "1m 05s", "1h 00m", "1h 23m"]
+            [said(7), said(65), said(3600), said(5000), lasted(-5)],
+            ["7s", "1m 05s", "1h 00m", "1h 23m", "0s"]
         );
     }
 

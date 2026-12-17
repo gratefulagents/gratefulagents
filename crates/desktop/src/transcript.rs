@@ -24,8 +24,9 @@ use crate::images::{self, Small};
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
+use crate::subagents::{self, State, Subagents};
 use crate::theme;
-use crate::tool::{self, Tool, Work};
+use crate::tool::{self, Tool, Turn, Work};
 
 /// How many finished calls in a row are summed up in one line.
 const MANY: usize = 3;
@@ -62,6 +63,11 @@ pub struct Transcript {
     undone: Vec<Vec<Row>>,
     /// Whether the run's agent is at work, when nothing can be undone.
     pub working: bool,
+    /// Whether the run is at work or asking: if not, what it started and
+    /// did not finish never will be.
+    pub at_work: bool,
+    /// Its subagents, as its events tell.
+    pub subagents: Subagents,
     /// The agent's plan, as it last set it.
     plan: Option<Vec<plan::Step>>,
     /// Whether all of the plan is shown, rather than the step at hand.
@@ -180,6 +186,8 @@ impl Transcript {
             at_question: false,
             undone: Vec::new(),
             working: false,
+            at_work: true,
+            subagents: Subagents::default(),
             plan: None,
             plan_open: false,
             events: Kept::default(),
@@ -208,8 +216,9 @@ impl Transcript {
                 self.refold(cx);
             }
             Update::Live(Live::Restart) => self.drop_live(cx),
-            Update::Saved { seq, event, .. } => {
+            Update::Saved { seq, event, at } => {
                 self.after = seq;
+                self.subagents.saved(&event, at);
                 let planned = self.events.saved(&event);
                 self.saved(seq, event, cx);
                 if let Some(plan) = planned {
@@ -590,9 +599,38 @@ impl Transcript {
             _ => None,
         });
         match latest.filter(|tool| tool.result.is_none()).last() {
+            Some(tool) if tool.call.name == runner_core::subagents::TOOL => self.helping(),
             Some(tool) => tool.doing(),
             None if self.live => "Writing".into(),
             None => thinking.unwrap_or_else(|| "Thinking".into()).into(),
+        }
+    }
+
+    /// How many subagents work, and how many wait for a place.
+    fn helping(&self) -> SharedString {
+        let these = self.subagents.this_turn();
+        let states = these.iter().map(|one| one.state(self.at_work));
+        let (working, waiting) = states.fold((0, 0), |(working, waiting), state| match state {
+            State::Working => (working + 1, waiting),
+            State::Waiting => (working, waiting + 1),
+            _ => (working, waiting),
+        });
+        let working = match working {
+            1 => "1 subagent working".to_owned(),
+            _ => format!("{working} subagents working"),
+        };
+        match waiting {
+            0 => working.into(),
+            _ => format!("{working}, {waiting} waiting").into(),
+        }
+    }
+
+    /// Where a call without a result in the row `at` stands.
+    fn turn(&self, at: usize) -> Turn {
+        match () {
+            _ if !self.at_work => Turn::Never,
+            _ if self.waits(at) => Turn::Next,
+            _ => Turn::Now,
         }
     }
 
@@ -765,10 +803,20 @@ impl Transcript {
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
-                    let call = tool.render(!self.waits(at), open, all, cx);
+                    let part = self.subagents.part(id);
+                    let call = match part {
+                        Some(part) => self.render_helper(tool, part, open, cx),
+                        None => tool.render(self.turn(at), open, all, cx),
+                    };
+                    let turn = match part.map(|part| part.state(self.at_work)) {
+                        Some(State::Working) => Turn::Now,
+                        _ => Turn::Never,
+                    };
                     let opened = |id: &str| self.open.contains(id);
                     let whole = |id: &str| self.open.contains(&whole(id));
-                    let work = open.then(|| tool.render_work(opened, whole, cx)).flatten();
+                    let work = open
+                        .then(|| tool.render_work(turn, opened, whole, cx))
+                        .flatten();
                     // In line with what a call shows when it is opened.
                     let images = images.map(|images| images.pl(px(21.)).pt_1().pb_2());
                     v_flex()
@@ -820,6 +868,71 @@ impl Transcript {
             }
         };
         column().children(summary).child(row).into_any_element()
+    }
+
+    /// The row of a call that asked a subagent for something: what it is to
+    /// do, what it does now or came to, and for how long.
+    fn render_helper(
+        &self,
+        tool: &Tool,
+        part: &subagents::Part,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let state = part.state(self.at_work);
+        let told = part.told(self.at_work);
+        let took = part.took(crate::sidebar::now(), self.at_work);
+        let took = took.map(crate::app::lasted);
+        let mut label = format!("{}, {}", part.name, told.plain());
+        if let Some(took) = &took {
+            label.push_str(&format!(", {took}"));
+        }
+        let id = tool.call.id.clone();
+        let chevron = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        h_flex()
+            .id(SharedString::from(format!("tool-{id}")))
+            .group("tool")
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(26.))
+            .mx(px(-7.))
+            .px(px(6.))
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.list_hover))
+            .focus_visible(|row| row.border_color(theme.ring))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .child(subagents::glyph(&state, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .text_color(theme.sidebar_foreground)
+                    .child(part.name.clone()),
+            )
+            .child(subagents::told(&told, cx).flex_1())
+            .children(took.map(|took| theme::note(cx).flex_none().child(took)))
+            .child(
+                div()
+                    .flex_none()
+                    .when(!open, |this| {
+                        this.invisible().group_hover("tool", |this| this.visible())
+                    })
+                    .child(theme::icon(chevron, cx)),
+            )
+            .into_any_element()
     }
 
     /// The agent's plan while some of it is left: the step at hand, opening to
@@ -918,10 +1031,14 @@ impl Transcript {
             true => IconName::ChevronDown,
             false => IconName::ChevronRight,
         };
+        let label = match failed {
+            0 => did.clone(),
+            failed => format!("{did}, {failed} failed"),
+        };
         h_flex()
             .id(SharedString::from(id.clone()))
             .role(Role::Button)
-            .aria_label(did.clone())
+            .aria_label(label)
             .aria_expanded(open)
             .tab_index(0)
             .h(px(26.))

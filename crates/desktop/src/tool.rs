@@ -52,6 +52,16 @@ pub enum Work {
     Call(Box<Tool>),
 }
 
+/// Where a call without a result stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    /// It waits for those before it: they run one by one.
+    Next,
+    Now,
+    /// Its agent is over, so it never gets one.
+    Never,
+}
+
 /// What kind of thing a call does.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -299,6 +309,26 @@ impl Tool {
         format!("{} {subject}", verbs.0).into()
     }
 
+    /// What it is doing now in fewer words: the verb, and what it is done to,
+    /// files by their names only, with whether that is code.
+    pub fn briefly(&self) -> (SharedString, SharedString, bool) {
+        let Line {
+            kind,
+            verbs,
+            subject,
+            ..
+        } = &self.line;
+        let subject = match kind {
+            Kind::Read | Kind::See | Kind::Edit => {
+                let names = subject.split(", ").map(|path| path.rsplit('/').next());
+                names.flatten().collect::<Vec<_>>().join(", ").into()
+            }
+            _ => subject.clone(),
+        };
+        let code = !matches!(kind, Kind::Hand | Kind::Plan);
+        (verbs.0.into(), subject, code)
+    }
+
     /// Have the diffs ready to draw.
     pub fn prepare(&mut self, cx: &mut App) {
         if let Some(files) = &self.files
@@ -312,10 +342,9 @@ impl Tool {
         }
     }
 
-    /// `started` is whether it is this call's turn: they run one by one.
     pub fn render(
         &self,
-        started: bool,
+        turn: Turn,
         open: bool,
         whole: bool,
         cx: &Context<Transcript>,
@@ -336,11 +365,13 @@ impl Tool {
         let did = SharedString::from(*did);
         let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
         let danger = || mark(Icon::new(IconName::CircleX), theme.danger);
+        let interrupted = || mark(Icon::new(IconName::CircleAlert), theme.warning);
         let (icon, verb, note) = match status {
-            None if !started => {
+            None if turn == Turn::Next => {
                 let icon = mark(Icon::new(Extra::Clock), muted);
                 (icon, format!("Up next: {base}").into(), None)
             }
+            None if turn == Turn::Never => (interrupted(), did, Some("interrupted")),
             None => {
                 let spinner = Spinner::new().xsmall().into_any_element();
                 (spinner, (*doing).into(), None)
@@ -355,10 +386,7 @@ impl Tool {
             Some(ToolStatus::Ok | ToolStatus::Running) => (mark(kind.icon(), muted), did, None),
             Some(ToolStatus::Error) if ran => (danger(), did, Some("failed")),
             Some(ToolStatus::Error) => (danger(), format!("Could not {base}").into(), None),
-            Some(ToolStatus::Interrupted) => {
-                let icon = mark(Icon::new(IconName::CircleAlert), theme.warning);
-                (icon, did, Some("interrupted"))
-            }
+            Some(ToolStatus::Interrupted) => (interrupted(), did, Some("interrupted")),
         };
         let label = [&verb, " ", subject, " ", note.unwrap_or_default()].concat();
         let id = self.call.id.clone();
@@ -477,6 +505,7 @@ impl Tool {
     /// open as `open` says, with all of its output as `whole` says.
     pub fn render_work(
         &self,
+        turn: Turn,
         open: impl Fn(&str) -> bool,
         whole: impl Fn(&str) -> bool,
         cx: &Context<Transcript>,
@@ -494,7 +523,7 @@ impl Tool {
                 .into_any_element(),
             Work::Call(tool) => {
                 let id = &tool.call.id;
-                tool.render(true, open(id), whole(id), cx)
+                tool.render(turn, open(id), whole(id), cx)
             }
         });
         let work = v_flex()

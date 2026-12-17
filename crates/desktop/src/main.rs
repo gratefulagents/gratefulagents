@@ -27,6 +27,7 @@ mod setup;
 mod share;
 mod ship;
 mod sidebar;
+mod subagents;
 mod sync;
 #[cfg(test)]
 mod testing;
@@ -57,6 +58,7 @@ gpui_kit::assets::icon_assets!(
         BookOpen,
         Bot,
         Circle,
+        CircleDashed,
         CircleDot,
         CircleGauge,
         CircleStop,
