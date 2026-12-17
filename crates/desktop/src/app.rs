@@ -24,6 +24,7 @@ use runner_core::sandbox;
 use service::{Start, Status};
 
 use crate::cloud::{self, Reach};
+use crate::commands::Output;
 use crate::copies::Copies;
 use crate::drafts::Drafts;
 use crate::finder::{Chosen, Finder, Goal};
@@ -125,6 +126,8 @@ pub struct App {
     pub(crate) shown: Option<Entity<Transcript>>,
     /// The conversation of one of its subagents, when the panel shows it.
     pub(crate) opened: Option<Entity<Transcript>>,
+    /// What one of its commands printed, when the panel shows that.
+    pub(crate) output: Option<Entity<Output>>,
     /// The subagents of the run shown that the user stopped, by their calls,
     /// until they are over.
     pub(crate) stopping: HashSet<String>,
@@ -343,6 +346,7 @@ impl App {
             since: HashMap::new(),
             shown: None,
             opened: None,
+            output: None,
             stopping: HashSet::new(),
             unfolded: HashSet::new(),
             subagent_box,
@@ -480,8 +484,15 @@ impl App {
                 });
             }
         }
+        let left = run.map(|run| run.commands.clone()).unwrap_or_default();
         if let Some(shown) = &self.shown {
-            shown.update(cx, |shown, _| shown.subagents.name(&names));
+            shown.update(cx, |shown, cx| {
+                shown.subagents.name(&names);
+                if shown.left != left {
+                    shown.left = left;
+                    cx.notify();
+                }
+            });
         }
     }
 
@@ -494,7 +505,10 @@ impl App {
         if at_work && self.reviewing {
             self.review_changed(false, cx);
         }
-        if at_work || minute {
+        let goes_on = self
+            .shown_run(cx)
+            .is_some_and(|run| !run.commands.is_empty());
+        if at_work || minute || goes_on && self.panel_shown {
             cx.notify();
         }
     }
@@ -550,6 +564,7 @@ impl App {
             cx.new(|cx| Transcript::new(&self.runs, run, place, None, cx))
         });
         self.opened = None;
+        self.output = None;
         self.stopping.clear();
         self.unfolded.clear();
         self.run_changed(cx);
@@ -567,7 +582,8 @@ impl App {
                     let live = |call: &String| {
                         let one = shown.subagents.get(call);
                         let state = one.map(|one| one.state(shown.at_work));
-                        matches!(state, Some(State::Working | State::Waiting))
+                        let ran = shown.command(call).map(|(_, state)| state);
+                        matches!(state.or(ran), Some(State::Working | State::Waiting))
                     };
                     this.stopping.retain(live);
                     // One that was undone is gone.
@@ -575,6 +591,11 @@ impl App {
                         && shown.subagents.get(&call).is_none()
                     {
                         this.opened = None;
+                    }
+                    if let Some(output) = &this.output
+                        && shown.command(&output.read(cx).call).is_none()
+                    {
+                        this.output = None;
                     }
                     cx.notify();
                 })

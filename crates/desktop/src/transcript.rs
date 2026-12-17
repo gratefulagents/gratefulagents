@@ -15,6 +15,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
+use runner_core::commands::STOPPED_BY_USER;
 use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Sender, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
@@ -22,6 +23,7 @@ use runner_core::plan;
 use service::Update;
 
 use crate::app::ReadNow;
+use crate::commands::{Commands, Ran};
 use crate::images::{self, Small};
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
@@ -83,6 +85,10 @@ pub struct Transcript {
     pub at_work: bool,
     /// Its subagents, as its events tell.
     pub subagents: Subagents,
+    /// The commands its agents left running, as its events tell, and those of
+    /// them that run now, each in a line, as the list of runs has them.
+    pub commands: Commands,
+    pub left: Vec<String>,
     /// Whether the agent's turn is over, and nothing but subagents saved
     /// since.
     rested: bool,
@@ -262,6 +268,8 @@ impl Transcript {
             working: false,
             at_work: true,
             subagents: Subagents::default(),
+            commands: Commands::default(),
+            left: Vec::new(),
             rested: false,
             plan: None,
             events: Kept::default(),
@@ -320,14 +328,22 @@ impl Transcript {
             Update::Saved { seq, event, at } => {
                 self.after = seq;
                 self.subagents.saved(&event, at);
-                if !matches!(event, Event::Subagent { .. } | Event::Finished { .. }) {
+                self.commands.saved(&event, at, self.subagents.turn());
+                let rests = match &event {
+                    Event::Subagent { .. } | Event::Finished { .. } => true,
+                    Event::CommandEnded { how, .. } => how == STOPPED_BY_USER,
+                    _ => false,
+                };
+                if !rests {
                     self.rested = false;
                 }
                 let planned = self.events.saved(&event);
                 self.saved(seq, event, cx);
                 if let Some(plan) = planned {
                     self.plan = plan;
-                    self.subagents.undone(&event::hidden(&self.events.0));
+                    let hidden = event::hidden(&self.events.0);
+                    self.subagents.undone(&hidden);
+                    self.commands.undone(&hidden);
                 }
                 self.refold(cx);
             }
@@ -533,6 +549,11 @@ impl Transcript {
             }
         }
         None
+    }
+
+    /// The command that the call `call` left running, and how it stands now.
+    pub fn command(&self, call: &str) -> Option<(&Ran, subagents::State)> {
+        self.commands.get(call, &self.left, crate::sidebar::now())
     }
 
     /// The command that goes on as `session`.

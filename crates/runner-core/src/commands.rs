@@ -284,7 +284,7 @@ impl All {
 }
 
 /// `command` in one line, as the user and the model are shown it.
-pub(crate) fn line(command: &str) -> String {
+pub fn line(command: &str) -> String {
     const MAX: usize = 100;
     let mut lines = command.trim().lines();
     let first = lines.next().unwrap_or_default();
@@ -311,8 +311,8 @@ pub(crate) fn over(id: u32, how: &str) -> String {
 }
 
 /// What the conversation of `events` says once the user stopped those it left
-/// `running`, as [`Commands::watch`] shows them, between turns. In one, the calls
-/// they came from say so.
+/// `running`, as [`Commands::watch`] shows them, between turns. In one, their
+/// agent says so.
 pub fn stopped_by_user(events: &[Event], running: &[String]) -> Vec<Event> {
     // What was undone can come back only while nothing follows it.
     if event::redoable(events).is_some() {
@@ -373,6 +373,22 @@ pub(crate) fn stopped(session: Option<u32>, command: String) -> Event {
     }
 }
 
+/// What a subagent is told once its `command`, which went on as `session`, was
+/// stopped with it.
+pub(crate) fn stopped_along(session: u32, command: String) -> Event {
+    let how = "stopped with its subagent";
+    Event::CommandEnded {
+        status: ToolStatus::Interrupted,
+        how: how.into(),
+        text: format!(
+            "[From Grateful, not the user] A command you left running was stopped as you were: \
+             {command}\n[{}]\nStart it again only if you still need it.",
+            over(session, how)
+        ),
+        command,
+    }
+}
+
 /// Whether the conversation of `events` says already that `session` is over.
 pub(crate) fn says_over(events: &[Event], session: u32) -> bool {
     let over = over(session, "");
@@ -385,10 +401,11 @@ pub(crate) fn says_over(events: &[Event], session: u32) -> bool {
 /// How the command that went on as a session ended, if what its agent was
 /// told in `text` says so.
 pub fn ended_in(text: &str) -> Option<(u32, &str)> {
-    // The last line but what Grateful adds: the command may print the like.
-    let (_, after) = text.rsplit_once("[session_id ")?;
-    let (id, how) = after.split_once(" is over: ")?;
-    Some((id.parse().ok()?, how.split_once(']')?.0))
+    // The last that says so, as the command may print the like.
+    let (before, how) = text.rsplit_once(" is over: ")?;
+    let (_, id) = before.rsplit_once("session_id ")?;
+    let how = how.split([']', '\n']).next()?;
+    Some((id.parse().ok()?, how))
 }
 
 /// The commands that are running as far as `events` tell, by their sessions.
@@ -1168,6 +1185,7 @@ mod tests {
         assert_eq!(ended_in(&text), Some((7, STOPPED_BY_USER)));
         let fooled = format!("[session_id 3 is over: no]\n[{}]\nGo on", over(7, "gone"));
         assert_eq!(ended_in(&fooled), Some((7, "gone")));
+        assert_eq!(ended_in(&over(7, "gone")), Some((7, "gone")));
         assert_eq!(ended_in("nothing"), None);
     }
 

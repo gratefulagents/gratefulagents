@@ -1,9 +1,10 @@
 //! The panel at the right of a run: a column of short sections on what goes
 //! on beside its conversation, each there only while it has something to
-//! say, or the conversation of one of its subagents, opened from there or
-//! from the conversation. It is there or it is not: it never lies over the
-//! conversation, nor closes by itself, and it remembers being closed and how
-//! wide it was made.
+//! say, or one of its subagents or commands, opened from there or from the
+//! conversation. What is over stays with them until the user's next message,
+//! and from then on in one row at the end, which opens to show each. The panel
+//! is there or it is not: it never lies over the conversation, and it
+//! remembers being closed and how wide it was made.
 
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,7 @@ use runner_core::plan;
 use runner_core::tools::visible;
 
 use crate::app::{App, Back, TogglePanel, at_work, folder_name, lasted};
+use crate::commands::{Output, Ran};
 use crate::runs::{Listed, Place};
 use crate::subagents::{self, Look, Mark, State, Subagent};
 use crate::transcript::Transcript;
@@ -34,6 +36,9 @@ const CHAT: f32 = 460.;
 /// With more subagents than this, those done and those waiting are a row
 /// each, until it is opened.
 const MANY: usize = 6;
+/// How many of those that are over the panel lists at most, the last ones.
+const FINISHED_MOST: usize = 100;
+const FINISHED: &str = "finished";
 const DONE: &str = "folded-done";
 const WAITING: &str = "folded-waiting";
 
@@ -119,9 +124,13 @@ impl App {
         let shown = self.shown.as_ref()?.read(cx);
         let window = f32::from(window.viewport_size().width);
         let sidebar = self.sidebar_width();
+        let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
         let live = !shown.subagents.shown(shown.at_work).is_empty()
             || plan_left(shown.plan()).is_some()
-            || !run.commands.is_empty();
+            || !run.commands.is_empty()
+            || !shown.subagents.finished(shown.at_work).is_empty()
+            || !shown.commands.shown(&shown.left, turn, now).is_empty()
+            || !shown.commands.finished(&shown.left, turn, now).is_empty();
         let wanted = self
             .panel
             .chosen
@@ -143,6 +152,7 @@ impl App {
                 self.panel.keep();
                 self.keep_draft(cx);
                 self.opened = None;
+                self.output = None;
                 cx.notify();
             }
             None => self.open_panel(window, cx),
@@ -185,8 +195,22 @@ impl App {
             .update(cx, |field, cx| field.set_value(draft, window, cx));
         self.renaming = None;
         self.opened = Some(opened);
+        self.output = None;
         self.open_panel(window, cx);
         // Where Esc is heard.
+        self.panel_focus.focus(window, cx);
+    }
+
+    /// Show what the command of `call` printed in the panel.
+    fn open_command(&mut self, call: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown.clone() else {
+            return;
+        };
+        self.keep_draft(cx);
+        self.renaming = None;
+        self.opened = None;
+        self.output = Some(cx.new(|cx| Output::new(&self.runs, shown, call, cx)));
+        self.open_panel(window, cx);
         self.panel_focus.focus(window, cx);
     }
 
@@ -194,7 +218,8 @@ impl App {
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_draft(cx);
         self.renaming = None;
-        if self.opened.take().is_some() {
+        let output = self.output.take().is_some();
+        if self.opened.take().is_some() || output {
             self.panel_focus.focus(window, cx);
             cx.notify();
         }
@@ -324,9 +349,10 @@ impl App {
 
     /// The panel, which `fit` says where to put.
     pub(crate) fn render_panel(&self, fit: Fit, cx: &mut Context<Self>) -> AnyElement {
-        let body = match &self.opened {
-            Some(opened) => self.render_opened(opened, cx),
-            None => self.render_sections(cx),
+        let body = match (&self.opened, &self.output) {
+            (Some(opened), _) => self.render_opened(opened, cx),
+            (None, Some(output)) => self.render_output(output, cx),
+            (None, None) => self.render_sections(cx),
         };
         let theme = cx.theme();
         let edge = div()
@@ -382,7 +408,8 @@ impl App {
             .child(self.render_environment(run, cx))
             .children(self.render_plan_section(cx))
             .children(self.render_helpers(run, cx))
-            .children(self.render_left_running(run, cx))
+            .children(self.render_commands(run, cx))
+            .children(self.render_finished(cx))
             .into_any_element()
     }
 
@@ -602,7 +629,7 @@ impl App {
         let marks = one.strip(now, at_work);
         // Its time turns into Stop under the mouse.
         let stop = (live && !stopping).then(|| {
-            self.render_stop(one, "Stop", cx)
+            self.render_stop(&one.call, &one.name, "Stop", cx)
                 .absolute()
                 .top(px(-3.))
                 .right_0()
@@ -692,32 +719,46 @@ impl App {
             .into_any_element()
     }
 
-    /// The button that stops `one` subagent alone, which says so in `words`.
-    fn render_stop(&self, one: &Subagent, words: &'static str, cx: &mut Context<Self>) -> Button {
-        let call = one.call.clone();
-        Button::new(SharedString::from(format!("stop-{}", one.call)))
+    /// The button that stops the subagent or command of `call` alone, which
+    /// is called `name` and says so in `words`.
+    fn render_stop(
+        &self,
+        call: &str,
+        name: &str,
+        words: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let call = call.to_owned();
+        Button::new(SharedString::from(format!("stop-{call}")))
             .outline()
             .xsmall()
             .label(words)
-            .accessibility_label(format!("Stop {}", one.name))
+            .accessibility_label(format!("Stop {name}"))
             .tooltip("Stop it alone; the others go on")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.stop_subagent(call.clone(), cx);
+                this.stop_one(call.clone(), cx);
             }))
     }
 
-    /// Stop the subagent of `call` alone. Until it says it stopped, its row
-    /// says it is stopping; if it could not be asked, it is as it was.
-    fn stop_subagent(&mut self, call: String, cx: &mut Context<Self>) {
-        let Some(run) = self.shown.as_ref().map(|shown| shown.read(cx).run.clone()) else {
+    /// Stop the subagent or command of `call` alone. Until it says it stopped,
+    /// its row says it is stopping; if it could not be asked, it is as it was.
+    fn stop_one(&mut self, call: String, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown.as_ref().map(|shown| shown.read(cx)) else {
             return;
         };
+        let run = shown.run.clone();
+        let session = shown.command(&call).map(|(ran, _)| ran.session);
         self.stopping.insert(call.clone());
         let runs = self.runs.clone();
         let asked = tokio::spawn({
             let call = call.clone();
-            async move { runs.stop_subagent(&run, &call).await }
+            async move {
+                match session {
+                    Some(session) => runs.stop_command(&run, session).await,
+                    None => runs.stop_subagent(&run, &call).await,
+                }
+            }
         });
         cx.spawn(async move |this, cx| {
             let asked = asked.await.map_err(anyhow::Error::from).flatten();
@@ -733,32 +774,260 @@ impl App {
         cx.notify();
     }
 
-    /// The commands the run left running, which go on by themselves.
-    fn render_left_running(&self, run: &Listed, cx: &mut Context<Self>) -> Option<Div> {
-        if run.commands.is_empty() {
+    /// The commands the run left running, which go on by themselves, and those
+    /// of them that ended since the user's last message.
+    fn render_commands(&self, run: &Listed, cx: &mut Context<Self>) -> Option<Div> {
+        let shown = self.shown.as_ref()?.read(cx);
+        let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
+        let these = shown.commands.shown(&shown.left, turn, now);
+        // Taken out, as their rows need the window's context.
+        let these: Vec<(Ran, State)> = these
+            .into_iter()
+            .map(|(ran, state)| (ran.clone(), state))
+            .collect();
+        if these.is_empty() {
             return None;
         }
-        // While the run is at work, its own Stop is there already.
-        let stop = (!at_work(run)).then(|| {
+        let running = these.iter().filter(|(_, state)| *state == State::Working);
+        let running = running.count();
+        // While the run is at work, its own Stop is there already, and one
+        // has a Stop of its own.
+        let stop = (!at_work(run) && running > 1).then(|| {
             Button::new("panel-stop-commands")
                 .ghost()
                 .xsmall()
-                .label("Stop")
-                .accessibility_label("Stop what is still running")
-                .tooltip("Stop what is still running")
+                .label("Stop all")
+                .accessibility_label("Stop all commands that are still running")
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
         });
-        let count = run.commands.len().to_string();
-        let aside = h_flex()
-            .gap_2()
-            .child(count)
-            .children(stop)
-            .into_any_element();
-        let rows = run.commands.iter().map(|command| {
-            let command = theme::mono(cx).min_w_0().truncate().child(command.clone());
-            item(theme::icon(Extra::SquareTerminal, cx), "", cx).child(command)
+        let counted = (running > 0).then(|| format!("{running} running"));
+        let aside = h_flex().gap_2().children(counted).children(stop);
+        let rows = these
+            .iter()
+            .map(|(ran, state)| self.render_command_row(ran, state, now, cx));
+        let rows: Vec<AnyElement> = rows.collect();
+        Some(section(Some("Commands"), Some(aside.into_any_element()), cx).children(rows))
+    }
+
+    /// One command: what it runs, and for how long it does or how it ended.
+    fn render_command_row(
+        &self,
+        ran: &Ran,
+        state: &State,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let live = *state == State::Working;
+        let stopping = live && self.stopping.contains(&ran.call);
+        let icon = theme::icon(Extra::SquareTerminal, cx)
+            .when(live, |icon| icon.text_color(cx.theme().sidebar_foreground));
+        let name = theme::mono(cx)
+            .min_w_0()
+            .truncate()
+            .when(!live, |this| this.text_color(cx.theme().muted_foreground))
+            .child(ran.line.clone());
+        let stop = (live && !stopping).then(|| self.render_stop(&ran.call, &ran.line, "Stop", cx));
+        let aside = match stopping {
+            true => Aside::plain("Stopping…"),
+            false => Aside::of(state, ran.took(state, now)),
+        };
+        let call = ran.call.clone();
+        over_row(
+            SharedString::from(format!("command-{}", ran.call)),
+            icon,
+            name,
+            &ran.line,
+            aside,
+            stop,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.open_command(call.clone(), window, cx);
+        }))
+        .test_support()
+        .into_any_element()
+    }
+
+    /// All that is over since an earlier message of the user's, the latest
+    /// first, in one row until it is opened.
+    fn render_finished(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let shown = self.shown.as_ref()?.read(cx);
+        let (now, turn, at_work) = (crate::sidebar::now(), shown.subagents.turn(), shown.at_work);
+        let subagents = shown.subagents.finished(at_work);
+        let commands = shown.commands.finished(&shown.left, turn, now);
+        let count = subagents.len() + commands.len();
+        if count == 0 {
+            return None;
+        }
+        let open = self.unfolded.contains(FINISHED);
+        let mut these: Vec<(i64, Over)> = Vec::new();
+        if open {
+            let subagents = subagents.into_iter().map(|one| {
+                let last = one.ended().or(one.started()).unwrap_or_default();
+                (last, Over::Subagent(one.clone()))
+            });
+            these.extend(subagents);
+            let commands = commands.into_iter();
+            these.extend(
+                commands.map(|(ran, state)| (ran.last(), Over::Command(ran.clone(), state))),
+            );
+            these.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
+        }
+        let older = these.len().saturating_sub(FINISHED_MOST);
+        these.truncate(FINISHED_MOST);
+        let theme = cx.theme();
+        let chevron = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        let head = h_flex()
+            .id(FINISHED)
+            .role(Role::Button)
+            .aria_label(format!("Finished, {count}"))
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(26.))
+            .mx(px(-8.))
+            .px(px(8.))
+            .gap(px(6.))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .text_size(theme::SMALL)
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|this| this.bg(theme.list_hover))
+            .focus_visible(|this| this.border_color(theme.ring))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.unfolded.remove(FINISHED) {
+                    this.unfolded.insert(FINISHED);
+                }
+                cx.notify();
+            }))
+            .child("Finished")
+            .child(count.to_string())
+            .child(theme::icon(chevron, cx))
+            .test_support();
+        let rows: Vec<AnyElement> = these
+            .into_iter()
+            .map(|(_, one)| match one {
+                Over::Command(ran, state) => self.render_command_row(&ran, &state, now, cx),
+                Over::Subagent(one) => {
+                    let name = div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(one.name.clone());
+                    let aside = Aside::of(&one.state(at_work), one.took(now, at_work));
+                    let call = one.call.clone();
+                    over_row(
+                        SharedString::from(format!("subagent-{}", one.call)),
+                        theme::icon(Extra::Bot, cx),
+                        name,
+                        &one.name,
+                        aside,
+                        None,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_subagent(call.clone(), window, cx);
+                    }))
+                    .test_support()
+                    .into_any_element()
+                }
+            })
+            .collect();
+        let older = (older > 0).then(|| {
+            let note = theme::note(cx)
+                .py_1()
+                .child(format!("And {older} older ones"));
+            note.into_any_element()
         });
-        Some(section(Some("Commands left running"), Some(aside), cx).children(rows))
+        Some(
+            section(None, None, cx)
+                .child(head)
+                .children(rows)
+                .children(older),
+        )
+    }
+
+    /// What one command printed, under the command and how it stands.
+    fn render_output(&self, output: &Entity<Output>, cx: &mut Context<Self>) -> AnyElement {
+        let now = crate::sidebar::now();
+        let found = self.shown.as_ref().and_then(|shown| {
+            let (ran, state) = shown.read(cx).command(&output.read(cx).call)?;
+            Some((ran.clone(), state))
+        });
+        let header = found.map(|(ran, state)| {
+            let live = state == State::Working;
+            let stopping = live && self.stopping.contains(&ran.call);
+            let (words, failed) = match &state {
+                _ if stopping => ("Stopping…".into(), false),
+                State::Working | State::Waiting => ("Running".into(), false),
+                State::Done => ("Done, exit code 0".into(), false),
+                State::Failed(how) => (how.clone(), true),
+                State::Ended(how) => (how.clone(), false),
+            };
+            let stop =
+                (live && !stopping).then(|| self.render_stop(&ran.call, &ran.line, "Stop", cx));
+            let took = ran.took(&state, now).map(lasted);
+            let theme = cx.theme();
+            let words = h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .text_color(theme.muted_foreground)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(failed, |this| this.text_color(theme.danger))
+                        .child(words),
+                )
+                .children(took.map(|took| div().flex_none().child(format!("· {took}"))));
+            v_flex()
+                .flex_none()
+                .px(px(14.))
+                .pt(px(8.))
+                .pb(px(10.))
+                .gap(px(6.))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .h(px(24.))
+                        .text_size(px(13.))
+                        .child(self.render_back(cx))
+                        .child(subagents::glyph(&state, cx))
+                        .child(words)
+                        .children(stop),
+                )
+                .child(
+                    theme::mono(cx)
+                        .id("opened-command")
+                        .max_h(px(132.))
+                        .overflow_y_scroll()
+                        .child(ran.command.clone()),
+                )
+        });
+        v_flex()
+            .size_full()
+            .children(header)
+            .child(div().flex_1().min_h_0().child(output.clone()))
+            .into_any_element()
+    }
+
+    /// The button that leads back to the panel's sections.
+    fn render_back(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("panel-back")
+            .ghost()
+            .xsmall()
+            .ml(px(-6.))
+            .icon(theme::icon(IconName::ChevronLeft, cx))
+            .accessibility_label("Back to the panel")
+            .tooltip_with_action("Back to the panel", &Back, None)
+            .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
     }
 
     /// One subagent's conversation, under its name and how it stands.
@@ -776,11 +1045,13 @@ impl App {
                 true => stopping_told(),
                 false => one.told(at_work),
             };
-            let stop = (live && !stopping).then(|| self.render_stop(&one, "Stop this one", cx));
+            let stop = (live && !stopping)
+                .then(|| self.render_stop(&one.call, &one.name, "Stop this one", cx));
             let name = self.render_name(&one, cx);
             let model = self
                 .shown_run(cx)
                 .and_then(|run| self.helper_model(run, &one, cx));
+            let back = self.render_back(cx);
             let theme = cx.theme();
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
             let mut more = String::new();
@@ -792,14 +1063,6 @@ impl App {
             if one.tokens > 0 {
                 more.push_str(&format!(" · {} tokens", tokens(one.tokens)));
             }
-            let back = Button::new("panel-back")
-                .ghost()
-                .xsmall()
-                .ml(px(-6.))
-                .icon(theme::icon(IconName::ChevronLeft, cx))
-                .accessibility_label("Back to the panel")
-                .tooltip_with_action("Back to the panel", &Back, None)
-                .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)));
             v_flex()
                 .flex_none()
                 .px(px(14.))
@@ -958,7 +1221,7 @@ impl App {
             .focus_visible(|this| this.border_color(theme.ring))
             .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
-                this.opened = None;
+                this.back(window, cx);
                 this.open_panel(window, cx);
             }))
             .child(said)
@@ -1045,6 +1308,113 @@ impl App {
         });
         Some(v_flex().child(head).children(steps).into_any_element())
     }
+}
+
+/// What is over, in the list of all that is.
+enum Over {
+    Subagent(Subagent),
+    Command(Ran, State),
+}
+
+/// What stands at the end of the row of one that may be over: how long it
+/// took, or that it did not end well.
+struct Aside {
+    words: SharedString,
+    failed: bool,
+}
+
+impl Aside {
+    fn plain(words: impl Into<SharedString>) -> Self {
+        let words = words.into();
+        Self {
+            words,
+            failed: false,
+        }
+    }
+
+    fn of(state: &State, took: Option<i64>) -> Self {
+        let took = || took.map(lasted).unwrap_or_default();
+        match state {
+            State::Working | State::Waiting | State::Done => Self::plain(took()),
+            State::Failed(_) => Self {
+                words: "Failed".into(),
+                failed: true,
+            },
+            // Why is said where it is open.
+            State::Ended(how) if &**how == "Ended" => Self::plain("Ended"),
+            State::Ended(_) => Self::plain("Stopped"),
+        }
+    }
+}
+
+/// A row of one line that opens what it stands for, `spoken` aloud: what it
+/// is, and `aside`, which turns into `stop` under the mouse.
+fn over_row(
+    id: SharedString,
+    icon: Icon,
+    name: Div,
+    spoken: &str,
+    aside: Aside,
+    stop: Option<Button>,
+    cx: &gpui_kit::App,
+) -> Stateful<Div> {
+    let theme = cx.theme();
+    let label = format!("{spoken}, {}", aside.words);
+    let color = match aside.failed {
+        true => theme.danger,
+        false => theme.muted_foreground,
+    };
+    let stops = stop.is_some();
+    let words = div()
+        .text_size(theme::SMALL)
+        .text_color(color)
+        .when(stops, |this| {
+            this.group_hover("over", |this| this.invisible())
+        })
+        .child(aside.words);
+    let stop = stop.map(|stop| {
+        stop.absolute()
+            .top(px(-3.))
+            .right_0()
+            .invisible()
+            .group_hover("over", |this| this.visible())
+    });
+    h_flex()
+        .id(id)
+        .group("over")
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .h(px(28.))
+        .mx(px(-8.))
+        .px(px(8.))
+        .gap(px(10.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(transparent_black())
+        .text_size(px(13.))
+        .cursor_pointer()
+        .hover(|this| this.bg(theme.list_hover))
+        .focus_visible(|this| this.border_color(theme.ring))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .w(px(14.))
+                .justify_center()
+                .child(icon),
+        )
+        .child(div().flex_1().min_w_0().child(name))
+        .child(
+            div()
+                .relative()
+                .flex()
+                .flex_none()
+                .min_w(px(40.))
+                .justify_end()
+                .child(words)
+                .children(stop),
+        )
 }
 
 /// What the row of one being stopped says, between the click and its end.

@@ -812,6 +812,15 @@ async fn the_user_stops_one_and_the_rest_go_on() {
     assert_eq!(theirs(&events, "h6").len(), 1, "it never started");
     assert!(fixture.brain.asked(&Who::Subagent("6".into())).is_empty());
 
+    // Its command says what became of it.
+    let ends = theirs(&events, "h2")
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::CommandEnded { how, .. } => Some(how.as_str()),
+            _ => None,
+        });
+    assert_eq!(ends.collect::<Vec<_>>(), ["stopped with its subagent"]);
+
     // The agent went on, and the run is done, not stopped. Stopping one that
     // is over does nothing.
     fixture.service.stop_subagent(&run.id, "h1").await.unwrap();

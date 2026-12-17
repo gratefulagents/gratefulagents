@@ -253,6 +253,24 @@ impl Runs {
         }
     }
 
+    /// Stop the command that goes on as `session` alone, and let the rest go
+    /// on.
+    pub async fn stop_command(&self, run: &RunId, session: u32) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.stop_command(&run.id, session).await,
+            Place::Cloud => Ok(self.client()?.stop_command(&run.id, session).await?),
+        }
+    }
+
+    /// The end of what the command of the call `call_id` of the run printed
+    /// so far. None if that is not kept.
+    pub async fn printed(&self, run: &RunId, call_id: &str) -> Result<Option<String>> {
+        match run.place {
+            Place::Here => self.service.printed(&run.id, call_id).await,
+            Place::Cloud => Ok(self.client()?.printed(&run.id, call_id).await?),
+        }
+    }
+
     /// Leave `text` for the subagent that the call `call_id` of the run
     /// started, which wakes it if it rests.
     pub async fn message_subagent(&self, run: &RunId, call_id: &str, text: &str) -> Result<()> {

@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::commands::{
     Commands, Ending, HEAD, STOPPED_BY_USER, Session, TAIL, left_running, line, over, stopped,
+    stopped_along,
 };
 use crate::event::{self, Call, Event, ToolStatus};
 use crate::github::GitHub;
@@ -722,7 +723,13 @@ impl Tools {
         let Ending { status, how, cut } = session.ending()?;
         if session.was_stopped() {
             let command = self.hide(line(&session.command));
-            return Some(stopped(Some(session.id), command));
+            // Its agent may have stopped the subagent, rather than the user.
+            return Some(
+                match self.commands.are_a_subagents() && !session.is_the_users() {
+                    true => stopped_along(session.id, command),
+                    false => stopped(Some(session.id), command),
+                },
+            );
         }
         let printed = session
             .news(&self.hidden())

@@ -58,6 +58,8 @@ pub enum Kind {
     Run,
     /// It came back to a command left running.
     Return,
+    /// Such a command ended, or the user stopped it.
+    End,
     Read,
     /// At an image.
     See,
@@ -94,9 +96,10 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::Run,
         Self::Return,
+        Self::End,
         Self::Read,
         Self::See,
         Self::Edit,
@@ -115,7 +118,7 @@ impl Kind {
 
     fn icon(self) -> Icon {
         match self {
-            Self::Run | Self::Return => Icon::new(Extra::SquareTerminal),
+            Self::Run | Self::Return | Self::End => Icon::new(Extra::SquareTerminal),
             Self::Read => Icon::new(IconName::FileText),
             Self::See => Icon::new(Extra::Image),
             Self::Edit => Icon::new(Extra::Pencil),
@@ -135,6 +138,7 @@ impl Kind {
         match self {
             Self::Run => ("Running", "Ran", "run"),
             Self::Return => ("Waiting for", "Waited for", "wait for"),
+            Self::End => ("Ended:", "Ended:", "end"),
             Self::Read => ("Reading", "Read", "read"),
             Self::See => ("Looking at", "Looked at", "look at"),
             Self::Edit => ("Editing", "Edited", "edit"),
@@ -177,6 +181,8 @@ impl Kind {
         match self {
             Self::Run => some("ran", "command"),
             Self::Return => "came back to a running command".into(),
+            Self::End if count == 1 => "a command ended".into(),
+            Self::End => format!("{count} commands ended"),
             Self::Read => some("read", "file"),
             Self::See => some("looked at", "image"),
             Self::Edit => some("made", "edit"),
@@ -301,7 +307,7 @@ impl Tool {
             result: Some((status, output.trim().to_owned().into())),
             images: Vec::new(),
             line: Line {
-                kind: Kind::Return,
+                kind: Kind::End,
                 verbs: (verb, verb, "end"),
                 subject: visible(command).into(),
                 detail: None,
@@ -426,7 +432,10 @@ impl Tool {
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
         // A command, another server's tool or a subagent did run, even if it
         // failed.
-        let ran = matches!(kind, Kind::Run | Kind::Return | Kind::Use | Kind::Hand);
+        let ran = matches!(
+            kind,
+            Kind::Run | Kind::Return | Kind::End | Kind::Use | Kind::Hand
+        );
         let did = SharedString::from(*did);
         let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
         let danger = || mark(Icon::new(IconName::CircleX), theme.danger);
@@ -1100,5 +1109,9 @@ mod tests {
             "Ran 1 command, read 2 files, looked at 1 image, made 1 tool call"
         );
         assert_eq!(failed, 1);
+        let told = "[From Grateful] The user stopped it: ls\n[over]\nGo on.";
+        let stopped = Tool::ended(1, "ls", ToolStatus::Ok, super::STOPPED_BY_USER, told);
+        let (text, failed) = summary([&tools[0], &stopped].into_iter());
+        assert_eq!((&*text, failed), ("A command ended, read 1 file", 0));
     }
 }

@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
+use runner_core::commands::session_of;
 use runner_core::event::{Call, Event, Outcome, Sender, ToolStatus};
 use runner_core::subagents::{self as engine, TOOL};
 use runner_core::tools::visible;
@@ -46,8 +47,8 @@ pub struct Subagent {
     described: SharedString,
     /// The model and level it started with, kept when it wakes.
     choice: Option<engine::Choice>,
-    /// The turn of the run it was asked for in, and which of the run's events
-    /// that is, from 0.
+    /// The turn of the run it worked in last, and which of the run's events
+    /// asked for it, from 0.
     turn: usize,
     at: usize,
     /// Whether the user undid that.
@@ -67,6 +68,8 @@ pub struct Subagent {
     result: Option<(ToolStatus, SharedString)>,
     result_last: bool,
     steps: Vec<Step>,
+    /// The commands it left running, by their sessions.
+    commands: HashMap<u32, SharedString>,
     /// What its model calls read and wrote, added up, as the plan counts it:
     /// each call reads all of the conversation again.
     pub tokens: u64,
@@ -166,8 +169,14 @@ impl Subagents {
                 event,
                 from,
             } => {
+                let turns = self.turns;
                 if let Some(one) = self.get_mut(call_id) {
                     one.saved(event, at, *from);
+                    // Work in a later turn, as when it was woken, is that
+                    // turn's.
+                    if *from == Sender::Itself {
+                        one.turn = turns;
+                    }
                 }
             }
             _ => {}
@@ -208,14 +217,26 @@ impl Subagents {
         }
     }
 
-    /// Those asked for in the run's latest turn and those at work, in the
+    /// Which of the run's turns is its latest.
+    pub fn turn(&self) -> usize {
+        self.turns
+    }
+
+    /// Those that worked in the run's latest turn and those at work, in the
     /// order they were asked for.
     pub fn shown(&self, at_work: bool) -> Vec<&Subagent> {
-        let shown = |one: &&Subagent| {
-            one.turn == self.turns || matches!(one.state(at_work), State::Working | State::Waiting)
-        };
         let all = self.all.iter().filter(|one| !one.undone);
-        all.filter(shown).collect()
+        all.filter(|one| self.is_now(one, at_work)).collect()
+    }
+
+    /// Those of earlier turns, which are over.
+    pub fn finished(&self, at_work: bool) -> Vec<&Subagent> {
+        let all = self.all.iter().filter(|one| !one.undone);
+        all.filter(|one| !self.is_now(one, at_work)).collect()
+    }
+
+    fn is_now(&self, one: &Subagent, at_work: bool) -> bool {
+        one.turn == self.turns || matches!(one.state(at_work), State::Working | State::Waiting)
     }
 }
 
@@ -242,6 +263,7 @@ impl Subagent {
             result: None,
             result_last: false,
             steps: Vec::new(),
+            commands: HashMap::new(),
             tokens: 0,
         }
     }
@@ -285,24 +307,38 @@ impl Subagent {
                 if calls.is_empty() && !text.trim().is_empty() {
                     self.said = Some(first_line(text));
                 }
-                let steps = calls.iter().map(|call| Step {
-                    id: call.id.clone(),
-                    doing: Tool::new(call.clone()).briefly(),
-                    started: at,
-                    ended: None,
-                    over: false,
-                    failed: false,
-                });
-                self.steps.extend(steps);
+                for call in calls {
+                    let mut tool = Tool::new(call.clone());
+                    let command = tool.session().and_then(|id| self.commands.get(&id));
+                    if let Some(command) = command.cloned() {
+                        tool.name_session(command);
+                    }
+                    self.steps.push(Step {
+                        id: call.id.clone(),
+                        doing: tool.briefly(),
+                        started: at,
+                        ended: None,
+                        over: false,
+                        failed: false,
+                    });
+                }
             }
             Event::ToolResult {
-                call_id, status, ..
+                call_id,
+                status,
+                output,
+                ..
             } => {
                 let step = self.steps.iter_mut().rev().find(|step| step.id == *call_id);
                 if let Some(step) = step {
                     step.ended = at;
                     step.over = true;
                     step.failed = *status == ToolStatus::Error;
+                    if *status == ToolStatus::Running
+                        && let Some(session) = session_of(output)
+                    {
+                        self.commands.entry(session).or_insert(step.doing.1.clone());
+                    }
                 }
             }
             Event::Browsed { step } => self.steps.push(Step {
@@ -404,6 +440,11 @@ impl Subagent {
     /// When its latest work began, if that is known.
     pub fn started(&self) -> Option<i64> {
         self.started
+    }
+
+    /// When its latest work ended, if that is known.
+    pub fn ended(&self) -> Option<i64> {
+        self.ended
     }
 
     /// How many calls of tools it made.
@@ -943,6 +984,47 @@ mod tests {
         // Stopped while it waited for a place.
         subagents.saved(&theirs("c", finished(Outcome::Stopped)), None);
         assert_eq!(state(&subagents, "c", true), State::Ended("Stopped".into()));
+    }
+
+    #[test]
+    fn a_command_it_comes_back_to_is_called_by_what_it_runs() {
+        let left = "[still running, session_id 7]";
+        let mut subagents = fed(&[
+            (Event::user("Go"), None),
+            (asked(&["a"]), None),
+            (theirs("a", ran("c1", "npm test")), None),
+            (theirs("a", result("c1", ToolStatus::Running, left)), None),
+        ]);
+        let call = Call {
+            id: "c2".into(),
+            name: "write_stdin".into(),
+            arguments: json!({"session_id": 7}),
+        };
+        subagents.saved(&theirs("a", said("", vec![call])), None);
+        let one = subagents.get("a").unwrap();
+        assert_eq!(one.told(true).plain(), "Waiting for npm test");
+    }
+
+    #[test]
+    fn those_over_are_finished_from_the_next_message_on() {
+        let mut subagents = fed(&[
+            (Event::user("Go"), None),
+            (asked(&["a", "b"]), None),
+            (theirs("a", finished(Outcome::Done)), None),
+            (finished(Outcome::Done), None),
+        ]);
+        assert!(subagents.finished(true).is_empty());
+        subagents.saved(&Event::user("More"), None);
+        let names = |these: Vec<&super::Subagent>| {
+            let names = these.into_iter().map(|one| one.name.to_string());
+            names.collect::<Vec<_>>()
+        };
+        assert_eq!(names(subagents.finished(true)), ["Do a"]);
+        assert_eq!(names(subagents.shown(true)), ["Do b"], "it goes on");
+        // It ends in this turn, so it stays until the next.
+        subagents.saved(&theirs("b", said("Done.", vec![])), None);
+        subagents.saved(&theirs("b", finished(Outcome::Done)), None);
+        assert_eq!(names(subagents.shown(true)), ["Do b"]);
     }
 
     #[test]

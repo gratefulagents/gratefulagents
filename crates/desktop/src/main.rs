@@ -3,6 +3,7 @@
 
 mod app;
 mod cloud;
+mod commands;
 mod copies;
 mod drafts;
 mod environments;
