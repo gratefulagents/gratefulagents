@@ -404,6 +404,7 @@ impl Transcript {
                 status,
                 output,
                 images,
+                ..
             } => {
                 self.leave_question(cx);
                 self.change_tool(&call_id, cx, |tool| {

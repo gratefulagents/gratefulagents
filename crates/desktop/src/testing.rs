@@ -16,6 +16,13 @@ pub fn sign_in(home: &Path, refresh: &str) {
     std::fs::write(home.join("chatgpt.json"), record.to_string()).unwrap();
 }
 
+/// The list ChatGPT sends before the first turn.
+pub fn models() -> rig_core::test_utils::MockHttpResponse {
+    rig_core::test_utils::MockHttpResponse::success(
+        r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"}]}"#,
+    )
+}
+
 /// A model's whole reply saying `text`, as ChatGPT streams it.
 pub fn says(text: &str) -> rig_core::test_utils::MockHttpResponse {
     let item = json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",

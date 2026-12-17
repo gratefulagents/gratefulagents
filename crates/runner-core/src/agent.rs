@@ -15,10 +15,10 @@ use rig_core::completion::{CompletionRequest, GenerationOptions, Message};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::{self, ChatGpt, Heard, Reply};
+use crate::chatgpt::{self, ChatGpt, Heard, ModelChoice, Reply};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::picture::{self, Picture, Pictures};
-use crate::subagents::{self, Kept, Save, Shared, Subagent};
+use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
 use crate::{Store, Tokens, plan, review, sandbox, setup, skills};
 
@@ -172,22 +172,31 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     /// subagent is at work. An error here means the run could not be saved;
     /// every other failure is saved as the turn's outcome.
     pub async fn run(&self, cancel: &CancellationToken) -> Result<()> {
+        self.work(cancel, &self.model, Arc::default()).await
+    }
+
+    /// Choosing a subagent's model must not let the agent choose who reviews it.
+    async fn work(
+        &self,
+        cancel: &CancellationToken,
+        reviewer: &ChatGpt<T>,
+        models: Models,
+    ) -> Result<()> {
         // What the user undid is as if it never was.
-        let run = Arc::new(Shared::new(event::kept(&self.store.load().await?)));
+        let run = Arc::new(Shared::new(event::kept(&self.store.load().await?), models));
         let (saves, mut asked) = mpsc::unbounded_channel();
         // Given out in the order they were started.
         let places = Semaphore::new(subagents::AT_ONCE);
         let mut news = run.news.subscribe();
-        let turn = self.turn(&run, cancel);
+        let turn = self.turn(&run, cancel, reviewer);
         tokio::pin!(turn);
         let mut working = FuturesUnordered::new();
         // Nothing is waited for below but here, or those who hold what it
         // waits for could not go on.
         let mut keeping = FuturesUnordered::new();
         loop {
-            for (call, needs_place, stop) in run.open(cancel) {
-                let places = needs_place.then_some(&places);
-                working.push(self.subagent(&run, call, places, stop, saves.clone()));
+            for work in run.open(cancel) {
+                working.push(self.subagent(&run, work, &places, saves.clone()));
             }
             tokio::select! {
                 ended = &mut turn => return ended,
@@ -206,7 +215,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
 
     /// The agent's own work, which [`Agent::run`] does beside that of its
     /// subagents.
-    async fn turn(&self, run: &Shared, cancel: &CancellationToken) -> Result<()> {
+    async fn turn(
+        &self,
+        run: &Shared,
+        cancel: &CancellationToken,
+        reviewer: &ChatGpt<T>,
+    ) -> Result<()> {
         // Calls left open by a crash may have run in part. Running them again
         // could repeat their effects, so let the model look and decide.
         let cut_off = run.read(|events| {
@@ -223,6 +237,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 },
                 call_id: call.id,
                 images: Vec::new(),
+                subagent: None,
             };
             open.into_iter().map(result).collect()
         });
@@ -246,7 +261,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                         now,
                         wrote: Some(wrote.clone()),
                     };
-                    if !self.act(run, calls, &mut wrote, &halt).await? {
+                    if !self.act(run, calls, &mut wrote, &halt, reviewer).await? {
                         return Ok(());
                     }
                     continue;
@@ -367,17 +382,20 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         calls: Vec<Call>,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
+        reviewer: &ChatGpt<T>,
     ) -> Result<bool> {
         let helps = self.store.works_for().is_none();
         for call in calls {
             if helps && subagents::is_tool(&call.name) {
                 let mut new = Vec::new();
-                let (status, output) = self.direct(run, &call, &mut new, wrote, halt).await;
+                let (status, output, subagent) =
+                    self.direct(run, &call, &mut new, wrote, halt).await;
                 new.push(Event::ToolResult {
                     call_id: call.id,
                     status,
                     output,
                     images: Vec::new(),
+                    subagent,
                 });
                 self.save(run, new, &[]).await?;
                 continue;
@@ -388,7 +406,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             };
             let (status, output, pictures) = match question {
                 None => self.tools.run(&call, Reach::Sandbox, halt).await,
-                Some(question) => match self.allowed(run, &call, question, wrote, halt).await? {
+                Some(question) => match self
+                    .allowed(run, &call, question, wrote, halt, reviewer)
+                    .await?
+                {
                     Allowed::Yes if run.read(|events| reviewed(events, &call)) => {
                         self.tools.run(&call, Reach::Reviewed, halt).await
                     }
@@ -401,6 +422,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 call_id: call.id,
                 status,
                 output,
+                subagent: None,
                 images: pictures
                     .iter()
                     .map(|picture| picture.image.clone())
@@ -420,14 +442,39 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         new: &mut Vec<Event>,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
-    ) -> (ToolStatus, String) {
+    ) -> (ToolStatus, String, Option<Choice>) {
+        let models = if call.name == subagents::TOOL
+            && (call.arguments.get("model").is_some() || call.arguments.get("effort").is_some())
+        {
+            self.list(run, &halt.now, true).await
+        } else {
+            Arc::default()
+        };
         if halt.now.is_cancelled() {
-            return (ToolStatus::Interrupted, halt.not_started(false).into());
+            return (
+                ToolStatus::Interrupted,
+                halt.not_started(false).into(),
+                None,
+            );
         }
         let argument = |name: &str| call.arguments[name].as_str().unwrap_or_default().trim();
         let id = argument("id");
         let done = match call.name.as_str() {
-            subagents::TOOL => return run.read(|events| subagents::start(events, call)),
+            subagents::TOOL => {
+                let started = run.read(|events| {
+                    subagents::start(
+                        events,
+                        call,
+                        &models,
+                        &self.model.model,
+                        self.model.effort.as_deref(),
+                    )
+                });
+                match started {
+                    Ok((told, choice)) => return (ToolStatus::Running, told, Some(choice)),
+                    Err(error) => Err(error),
+                }
+            }
             subagents::MESSAGE => {
                 let text = argument("message");
                 let written =
@@ -443,7 +490,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 match self.wait(run, wrote, &halt.stop, waited_for).await {
                     Waited::Stopped => {
                         let stopped = "The user stopped the run.";
-                        return (ToolStatus::Interrupted, stopped.into());
+                        return (ToolStatus::Interrupted, stopped.into(), None);
                     }
                     waited => Ok(run.read(|events| {
                         subagents::waited(events, ids.as_deref(), waited == Waited::Over)
@@ -456,24 +503,29 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             }),
         };
         match done {
-            Ok(done) => (ToolStatus::Ok, done),
-            Err(error) => (ToolStatus::Error, format!("{error:#}")),
+            Ok(done) => (ToolStatus::Ok, done, None),
+            Err(error) => (ToolStatus::Error, format!("{error:#}"), None),
         }
     }
 
-    /// The subagent that `call` started at work, once it has one of the
-    /// `places` if it needs one. The user may stop it alone, also before that.
+    /// The subagent at work once it has a place, if it needs one. The user
+    /// may stop it alone, also before that.
     async fn subagent(
         &self,
         run: &Arc<Shared>,
-        call: Call,
-        places: Option<&Semaphore>,
-        stop: CancellationToken,
+        work: Work,
+        places: &Semaphore,
         saves: mpsc::UnboundedSender<Save>,
     ) -> Result<()> {
+        let Work {
+            call,
+            choice,
+            needs_place,
+            stop,
+        } = work;
         let work = async {
-            let _place = match places {
-                Some(places) => tokio::select! {
+            let _place = match needs_place {
+                true => tokio::select! {
                     biased;
                     () = stop.cancelled() => {
                         let stopped = subagents::finished(&call.id, Outcome::Stopped);
@@ -481,16 +533,16 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     }
                     place = places.acquire() => Some(place?),
                 },
-                None => None,
+                false => None,
             };
             let store = Kept::new(&self.store.id(), &call, run.clone(), saves);
+            let mut model = self.model.clone();
+            if let Some(choice) = choice {
+                model.model = choice.model;
+                model.effort = choice.effort;
+            }
             let agent = Agent {
-                model: ChatGpt {
-                    tokens: self.model.tokens.clone(),
-                    http: self.model.http.clone(),
-                    model: self.model.model.clone(),
-                    effort: self.model.effort.clone(),
-                },
+                model,
                 tools: Tools {
                     commands: Arc::new(self.tools.commands.of(&store.id())),
                     ..self.tools.clone()
@@ -498,7 +550,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 subagent_names: BTreeMap::new(),
                 store,
             };
-            boxed(&agent, &stop).await
+            boxed(&agent, &stop, &self.model, run.models.clone()).await
         };
         tokio::pin!(work);
         let ended = tokio::select! {
@@ -596,6 +648,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         question: Question,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
+        reviewer: &ChatGpt<T>,
     ) -> Result<Allowed> {
         // A change to Grateful's own setup is the user's alone: the reviewer
         // never answers it, and only the user's answer to this very call
@@ -633,7 +686,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 // They may have said more by now.
                 let said = of_run();
                 let review = review::review(
-                    &self.model,
+                    reviewer,
                     &said,
                     call,
                     &question.scope,
@@ -725,14 +778,53 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         Ok(())
     }
 
+    /// Keep a good list for the turn. Retry a failed lookup only when a
+    /// subagent needs the list to check an explicit choice.
+    async fn list(
+        &self,
+        run: &Shared,
+        cancel: &CancellationToken,
+        retry: bool,
+    ) -> Arc<[ModelChoice]> {
+        let list = async {
+            let mut cached = run.models.lock().await;
+            if let Some(models) = &*cached
+                && (!retry || !models.is_empty())
+            {
+                return models.clone();
+            }
+            let models: Arc<[ModelChoice]> = self
+                .model
+                .tokens
+                .models(&self.model.http)
+                .await
+                .unwrap_or_default()
+                .into();
+            *cached = Some(models.clone());
+            models
+        };
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Arc::default(),
+            models = list => models,
+        }
+    }
+
     /// Have at hand just the images the model is to be shown.
-    async fn look(&self, run: &Shared, sight: &mut Sight) -> Result<()> {
+    async fn look(
+        &self,
+        run: &Shared,
+        sight: &mut Sight,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
         let mut shown: Vec<Image> = run.read(|events| {
             let shown = picture::shown(event::current(events));
             shown.into_iter().cloned().collect()
         });
         if !shown.is_empty() && sight.sees.is_none() {
-            sight.sees = Some(self.model.sees_images().await);
+            let models = self.list(run, cancel, false).await;
+            let own = models.iter().find(|model| model.id == self.model.model);
+            sight.sees = Some(own.is_none_or(|model| model.images));
         }
         if sight.sees == Some(false) {
             shown.clear();
@@ -758,14 +850,19 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         sight: &mut Sight,
         cancel: &CancellationToken,
     ) -> Result<Result<()>> {
-        self.look(run, sight).await?;
+        let models = if self.store.works_for().is_none() {
+            self.list(run, cancel, false).await
+        } else {
+            Arc::default()
+        };
+        self.look(run, sight, cancel).await?;
         // Servers still starting have until their time limit.
         tokio::select! {
             () = cancel.cancelled() => {}
             () = self.tools.mcp.ready() => {}
         }
         let instructions = self.instructions().await;
-        let request = run.read(|events| self.request(events, sight, &instructions));
+        let request = run.read(|events| self.request(events, sight, &instructions, &models));
         let mut reply = self.hear(request, run, cancel).await?;
         if let Err(error) = &reply
             && !sight.pictures.is_empty()
@@ -777,7 +874,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 pictures: Pictures::new(),
                 sees: Some(false),
             };
-            let request = run.read(|events| self.request(events, sight, &instructions));
+            let request = run.read(|events| self.request(events, sight, &instructions, &models));
             reply = self.hear(request, run, cancel).await?;
         }
         let reply = match reply {
@@ -801,6 +898,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     status: ToolStatus::Error,
                     output: "The reply was cut off before this call was complete, so it did not run.".into(),
                     images: Vec::new(),
+                    subagent: None,
                 }));
                 new
             }
@@ -808,7 +906,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         self.save(run, new, &[]).await.map(Ok)
     }
 
-    fn request(&self, events: &[Event], sight: &Sight, instructions: &str) -> CompletionRequest {
+    fn request(
+        &self,
+        events: &[Event],
+        sight: &Sight,
+        instructions: &str,
+        models: &[ModelChoice],
+    ) -> CompletionRequest {
         let mut history = event::messages(events, &sight.pictures);
         // Last, so that everything before it stays as the provider cached it.
         history.extend(self.tools.commands.note(events).map(Message::user));
@@ -821,7 +925,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         // a change to the setup is the user's to allow, whom it cannot ask.
         if self.store.works_for().is_none() {
             tools.push(plan::definition());
-            tools.extend(subagents::definitions());
+            tools.extend(subagents::definitions(
+                models,
+                &self.model.model,
+                self.model.effort.as_deref(),
+            ));
         } else {
             tools.retain(|tool| tool.name.as_str() != setup::CHANGE);
         }
@@ -983,6 +1091,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         }
         if self.store.works_for().is_some() {
             text.push_str(subagents::TOLD);
+        } else {
+            text.push_str(
+                "\n\nIf the user specifies a model or reasoning effort for subagents, pass it to \
+                 every applicable subagent call. If unavailable, tell them rather than silently \
+                 substituting another. Do not change the run's model or defaults for this.",
+            );
         }
         text
     }
@@ -992,8 +1106,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
 fn boxed<'a, T: Tokens + Clone + 'a>(
     agent: &'a Agent<Kept, T>,
     cancel: &'a CancellationToken,
+    reviewer: &'a ChatGpt<T>,
+    models: Models,
 ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-    Box::pin(agent.run(cancel))
+    Box::pin(agent.work(cancel, reviewer, models))
 }
 
 /// Whether the reviewer, rather than the user, allowed `call`.
@@ -1060,6 +1176,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: String::new(),
             images: Vec::new(),
+            subagent: None,
         }
     }
 

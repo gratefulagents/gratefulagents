@@ -1,5 +1,7 @@
 //! Whole runs: the real loop, tools and database, with a scripted model.
 
+mod script;
+
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,11 +12,12 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
-use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
 use runner_core::picture::{MAX_IMAGES, Message, Picture};
 use runner_core::setup::Defaults;
+use script::Script;
 use serde_json::{Value, json};
 use service::{Run, Service, Status, TokenSource, Update};
 use tempfile::TempDir;
@@ -65,23 +68,26 @@ fn body(request: &CapturedHttpRequest) -> Value {
 struct Fixture {
     home: TempDir,
     workspace: TempDir,
-    http: SequencedHttpClient,
+    http: Script,
     service: Service,
 }
 
 impl Fixture {
     async fn new(replies: impl IntoIterator<Item = MockHttpResponse>) -> Self {
-        Self::wrapped(replies, |http| http).await
+        Self::with_models(replies, &[]).await
+    }
+
+    async fn with_models(
+        replies: impl IntoIterator<Item = MockHttpResponse>,
+        models: &[Value],
+    ) -> Self {
+        Self::wrapped(Script::new(replies, models), |http| http).await
     }
 
     /// As `new`, with `wrap` around the HTTP client the service uses.
-    async fn wrapped(
-        replies: impl IntoIterator<Item = MockHttpResponse>,
-        wrap: impl FnOnce(DynHttpClient) -> DynHttpClient,
-    ) -> Self {
+    async fn wrapped(http: Script, wrap: impl FnOnce(DynHttpClient) -> DynHttpClient) -> Self {
         let home = tempfile::tempdir().unwrap();
         sign_in(home.path());
-        let http = SequencedHttpClient::new(replies);
         let service = Service::open(home.path(), wrap(DynHttpClient::new(http.clone())));
         let service = service.await.unwrap();
         Self {
@@ -105,7 +111,7 @@ fn sign_in(home: &Path) {
     std::fs::write(home.join("chatgpt.json"), record.to_string()).unwrap();
 }
 
-async fn open(home: &Path, http: &SequencedHttpClient) -> Service {
+async fn open(home: &Path, http: &Script) -> Service {
     Service::open(home, DynHttpClient::new(http.clone()))
         .await
         .unwrap()
@@ -1010,7 +1016,8 @@ async fn a_run_can_be_stopped_while_the_reviewer_decides() {
     let replies = [asks("c1"), reviewed("allow", "Fine.")];
     let slow = SlowReview::default();
     let reviewer = slow.clone();
-    let fixture = Fixture::wrapped(replies, |http| http.with_middleware(slow)).await;
+    let http = Script::new(replies, &[]);
+    let fixture = Fixture::wrapped(http, |http| http.with_middleware(slow)).await;
     let run = fixture.start("go").await;
     reviewer.started().await;
     fixture.service.cancel_run(&run.id).await.unwrap();
@@ -1045,11 +1052,10 @@ fn images_in(request: &CapturedHttpRequest) -> usize {
         .count()
 }
 
-/// The models ChatGPT lists: the run's, which takes `kinds` of input.
-fn takes(kinds: &[&str]) -> MockHttpResponse {
-    let model = json!({"slug": "gpt-test", "display_name": "Test", "visibility": "list",
-                       "context_window": 272_000, "input_modalities": kinds});
-    MockHttpResponse::success(json!({"models": [model]}).to_string())
+/// The run's model, which takes `kinds` of input.
+fn takes(kinds: &[&str]) -> Value {
+    json!({"slug": "gpt-test", "display_name": "Test", "visibility": "list",
+           "context_window": 272_000, "input_modalities": kinds})
 }
 
 fn ended(update: &Update, at: i64) -> bool {
@@ -1058,16 +1064,15 @@ fn ended(update: &Update, at: i64) -> bool {
 
 #[tokio::test]
 async fn an_image_stays_with_its_run_until_that_is_deleted() {
-    let mut fixture = Fixture::new([
+    let replies = [
         reply(&[says("Hello.")]),
-        takes(&["text", "image"]),
         reply(&[says("It is red.")]),
-        takes(&["text", "image"]),
         reply(&[says("Still red.")]),
-    ])
-    .await;
+    ];
+    let mut fixture = Fixture::with_models(replies, &[takes(&["text", "image"])]).await;
     let run = fixture.start("Hi").await;
     until(&fixture.service, &run, finished).await;
+    assert_eq!(fixture.http.models.requests().len(), 1);
     // Nothing else is a message, but an image alone is.
     assert!(fixture.service.send_message(&run.id, " ").await.is_err());
     fixture
@@ -1081,6 +1086,7 @@ async fn an_image_stays_with_its_run_until_that_is_deleted() {
         images: vec![red().image],
     };
     assert_eq!(saved(&updates)[3], &sent);
+    assert_eq!(fixture.http.models.requests().len(), 1);
 
     // Nothing of it is in memory any more.
     restart(&mut fixture).await;
@@ -1090,9 +1096,10 @@ async fn an_image_stays_with_its_run_until_that_is_deleted() {
         .await
         .unwrap();
     until(&fixture.service, &run, |update| ended(update, 9)).await;
+    assert_eq!(fixture.http.models.requests().len(), 2);
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 5);
-    assert_eq!((images_in(&requests[2]), images_in(&requests[4])), (1, 1));
+    assert_eq!(requests.len(), 3);
+    assert_eq!((images_in(&requests[1]), images_in(&requests[2])), (1, 1));
 
     let id = red().image.id;
     let kept = fixture.service.image(&run.id, &id).await.unwrap();
@@ -1104,13 +1111,15 @@ async fn an_image_stays_with_its_run_until_that_is_deleted() {
 
 #[tokio::test]
 async fn a_run_can_start_with_an_image_alone() {
-    let fixture = Fixture::new([takes(&["text", "image"]), reply(&[says("Red.")])]).await;
+    let replies = [reply(&[says("Red.")])];
+    let fixture = Fixture::with_models(replies, &[takes(&["text", "image"])]).await;
     let workspace = fixture.workspace.path();
     let start = |message| fixture.service.create_run(workspace, "gpt-test", message);
     let run = start(with_image(" ")).await.unwrap();
     assert_eq!(run.title, "1 image");
     until(&fixture.service, &run, finished).await;
-    assert_eq!(images_in(&fixture.http.requests()[1]), 1);
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    assert_eq!(images_in(&fixture.http.requests()[0]), 1);
     let many = Message {
         text: "look".into(),
         images: vec![red(); MAX_IMAGES + 1],
@@ -1120,7 +1129,8 @@ async fn a_run_can_start_with_an_image_alone() {
 
 #[tokio::test]
 async fn a_model_that_sees_no_images_is_told_of_them() {
-    let fixture = Fixture::new([takes(&["text"]), reply(&[says("I cannot see it.")])]).await;
+    let replies = [reply(&[says("I cannot see it.")])];
+    let fixture = Fixture::with_models(replies, &[takes(&["text"])]).await;
     let workspace = fixture.workspace.path();
     let run = fixture
         .service
@@ -1128,7 +1138,8 @@ async fn a_model_that_sees_no_images_is_told_of_them() {
         .await
         .unwrap();
     until(&fixture.service, &run, finished).await;
-    let asked = &fixture.http.requests()[1];
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    let asked = &fixture.http.requests()[0];
     assert_eq!(images_in(asked), 0);
     let asked = body(asked);
     assert!(
@@ -1143,13 +1154,12 @@ async fn a_model_that_sees_no_images_is_told_of_them() {
 async fn an_image_the_service_refuses_does_not_end_the_run() {
     let refused = json!({"error": {"code": "invalid_value",
         "message": "The image data you provided does not represent a valid image."}});
-    let fixture = Fixture::new([
-        takes(&["text", "image"]),
+    let replies = [
         MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST, refused.to_string()),
         reply(&[calls("c1", "read_file", json!({"path": "none"}))]),
         reply(&[says("I went on without it.")]),
-    ])
-    .await;
+    ];
+    let fixture = Fixture::with_models(replies, &[takes(&["text", "image"])]).await;
     let workspace = fixture.workspace.path();
     let run = fixture
         .service
@@ -1158,7 +1168,8 @@ async fn an_image_the_service_refuses_does_not_end_the_run() {
         .unwrap();
     until(&fixture.service, &run, finished).await;
     assert_eq!(status(&fixture.service, &run).await, Status::Done);
-    let shown: Vec<usize> = fixture.http.requests()[1..].iter().map(images_in).collect();
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    let shown: Vec<usize> = fixture.http.requests().iter().map(images_in).collect();
     assert_eq!(shown, [1, 0, 0], "and not again in this turn");
 }
 
@@ -1218,7 +1229,7 @@ async fn opens_from(version: usize) {
     }
 
     sign_in(home.path());
-    let http = SequencedHttpClient::new([reply(&[says("Again.")])]);
+    let http = Script::new([reply(&[says("Again.")])], &[]);
     let service = open(home.path(), &http).await;
     let runs = service.watch_runs().recv().await.unwrap();
     let [old] = &runs[..] else {
@@ -1303,7 +1314,7 @@ async fn a_question_from_before_an_update_is_still_open() {
         pool.close().await;
     }
     sign_in(home.path());
-    let http = SequencedHttpClient::new([reply(&[says("It did not run.")])]);
+    let http = Script::new([reply(&[says("It did not run.")])], &[]);
     let service = open(home.path(), &http).await;
     let mut runs = service.watch_runs().recv().await.unwrap();
     runs.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1371,20 +1382,19 @@ async fn a_run_gets_another_name_and_goes_on_with_another_model() {
         json!({"slug": id, "display_name": id, "visibility": "list", "context_window": 272_000,
                "supported_reasoning_levels": levels, "default_reasoning_level": own})
     };
-    let models = json!({"models": [
+    let models = [
         model("gpt-test", &["low", "high"], "low"),
         model("gpt-other", &["low", "medium"], "medium"),
-    ]});
-    let fixture = Fixture::new([
-        MockHttpResponse::success(models.to_string()),
-        reply(&[says("One.")]),
-        reply(&[says("Two.")]),
-    ])
-    .await;
+    ];
+    let replies = [reply(&[says("One.")]), reply(&[says("Two.")])];
+    let fixture = Fixture::with_models(replies, &models).await;
     let service = &fixture.service;
     // The list is asked for once in a while only.
     assert_eq!(service.models().await.unwrap()[1].id, "gpt-other");
     service.models().await.unwrap();
+    let listed = fixture.http.models.requests();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].uri.contains("/models?client_version="));
     let thinks = Defaults {
         effort: Some("high".into()),
         ..Defaults::default()
@@ -1412,13 +1422,14 @@ async fn a_run_gets_another_name_and_goes_on_with_another_model() {
     )
     .await;
 
+    assert_eq!(fixture.http.models.requests().len(), 1);
     let asked = fixture.http.requests();
-    assert_eq!(asked.len(), 3);
-    assert_eq!(body(&asked[1])["model"], "gpt-test");
-    assert_eq!(body(&asked[1])["reasoning"]["effort"], "high");
-    assert_eq!(body(&asked[2])["model"], "gpt-other");
-    assert_eq!(body(&asked[2])["reasoning"]["effort"], "low");
-    assert!(body(&asked[2])["input"].to_string().contains("One."));
+    assert_eq!(asked.len(), 2);
+    assert_eq!(body(&asked[0])["model"], "gpt-test");
+    assert_eq!(body(&asked[0])["reasoning"]["effort"], "high");
+    assert_eq!(body(&asked[1])["model"], "gpt-other");
+    assert_eq!(body(&asked[1])["reasoning"]["effort"], "low");
+    assert!(body(&asked[1])["input"].to_string().contains("One."));
 
     assert!(service.rename_run(&run.id, " ").await.is_err());
     assert!(service.rename_run("none", "x").await.is_err());

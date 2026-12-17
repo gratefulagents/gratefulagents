@@ -80,7 +80,8 @@ impl Fixture {
             account_id: Some("acct_1".into()),
         };
         server.client().push_login(&login).await.unwrap();
-        let model = SequencedHttpClient::new(replies);
+        let models = MockHttpResponse::success(r#"{"models":[]}"#);
+        let model = SequencedHttpClient::new([models].into_iter().chain(replies));
         let workspace = tempfile::tempdir().unwrap();
         let operator = operate(server.clone(), model.clone(), workspace.path().into());
         tokio::spawn(operator);
@@ -268,14 +269,19 @@ async fn a_whole_run_goes_through_the_clients_despite_faults() {
     let file = std::fs::read_to_string(fixture.workspace.path().join("hello.txt"));
     assert_eq!(file.unwrap(), "hi\n");
     assert_eq!(
-        fixture.model.requests().len(),
+        fixture
+            .model
+            .requests()
+            .iter()
+            .filter(|r| !r.body.is_empty())
+            .count(),
         3,
         "no model call was repeated"
     );
     assert!(faults.injected() >= 6, "only {} faults", faults.injected());
     // A pod cannot reach the user's setup, so it offers no way to change it.
     let first: serde_json::Value =
-        serde_json::from_slice(&fixture.model.requests()[0].body).unwrap();
+        serde_json::from_slice(&fixture.model.requests()[1].body).unwrap();
     assert!(!first["tools"].to_string().contains("change_setup"));
     assert!(
         first["instructions"]
@@ -370,7 +376,6 @@ async fn subagents_work_in_the_cloud_too() {
 #[tokio::test(flavor = "multi_thread")]
 async fn images_reach_the_model_and_the_app_whole() {
     let fixture = Fixture::new([
-        MockHttpResponse::success(json!({"models": []}).to_string()),
         reply(&[calls("c1", "view_image", json!({"path": "shot.png"}))]),
         reply(&[says("Both are red.")]),
     ])

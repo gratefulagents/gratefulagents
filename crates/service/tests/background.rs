@@ -4,6 +4,8 @@
 
 #![cfg(unix)]
 
+mod script;
+
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -13,6 +15,7 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::sandbox::Sandbox;
+use script::Script;
 use serde_json::{Value, json};
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
@@ -61,7 +64,7 @@ fn runs(id: &str, command: &str) -> MockHttpResponse {
 struct Fixture {
     home: TempDir,
     workspace: TempDir,
-    model: SequencedHttpClient,
+    model: Script,
     /// Each background process started, in order.
     started: Arc<Mutex<Vec<JoinHandle<anyhow::Result<()>>>>>,
     linger: Duration,
@@ -76,7 +79,7 @@ impl Fixture {
         Self {
             home,
             workspace: tempfile::tempdir().unwrap(),
-            model: SequencedHttpClient::new(replies),
+            model: Script::new(replies, &[]),
             started: Arc::default(),
             linger,
         }

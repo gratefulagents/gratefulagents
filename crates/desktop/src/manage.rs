@@ -11,6 +11,7 @@ use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as
 use gpui_kit::*;
 use runner_core::chatgpt::{self, Level, ModelChoice};
 use runner_core::setup::Defaults;
+use runner_core::subagents::Choice;
 use runner_core::tools::visible;
 use service::{Status, Unsaved};
 
@@ -34,6 +35,15 @@ impl Models {
     fn name(&self, model: &str) -> SharedString {
         let known = self.list.iter().find(|choice| choice.id == model);
         known.map_or(model, |choice| &choice.name).to_owned().into()
+    }
+
+    /// A subagent's model and level, and how they are read aloud.
+    pub(crate) fn subagent(&self, choice: &Choice) -> (SharedString, String, String) {
+        let name = self.name(&choice.model);
+        let effort = choice.effort.as_deref();
+        let level = effort.map_or("Default".into(), level_name);
+        let spoken = format!("Model: {name}, thinking: {level}");
+        (name, level, spoken)
     }
 
     /// The level `model` is to think at when `wanted` was the last one chosen.
@@ -672,12 +682,37 @@ fn model_item(choice: &ModelChoice) -> PopupMenuItem {
 mod tests {
     use service::{Unsaved, Worktree};
 
-    use super::{Listed, Place, RunId, Status, what_goes};
+    use super::{Choice, Listed, ModelChoice, Models, Place, RunId, Status, what_goes};
 
     #[test]
     fn levels_have_plain_names() {
         let names = ["low", "medium", "xhigh", "none", "deep_think"].map(super::level_name);
         assert_eq!(names, ["Low", "Medium", "Extra high", "None", "Deep think"]);
+    }
+
+    #[test]
+    fn the_panel_names_the_model_and_level_in_text_and_aloud() {
+        let mut choice = Choice {
+            model: "kite-1".into(),
+            effort: Some("xhigh".into()),
+        };
+        let mut models = Models::default();
+        let (name, level, _) = models.subagent(&choice);
+        assert_eq!(name.as_ref(), "kite-1");
+        assert_eq!(level, "Extra high");
+        let long = "Little Kite with a name far too long to fit in the panel";
+        models.list.push(ModelChoice {
+            id: choice.model.clone(),
+            name: long.into(),
+            default_level: Some("low".into()),
+            ..ModelChoice::default()
+        });
+        let (name, level, spoken) = models.subagent(&choice);
+        assert_eq!(name.as_ref(), long);
+        assert_eq!(level, "Extra high");
+        assert_eq!(spoken, format!("Model: {long}, thinking: Extra high"));
+        choice.effort = None;
+        assert_eq!(models.subagent(&choice).1, "Default");
     }
 
     #[test]

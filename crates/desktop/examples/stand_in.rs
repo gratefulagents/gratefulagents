@@ -173,6 +173,7 @@ async fn script(store: &RunnerClient, run: &Run) -> anyhow::Result<()> {
             status,
             output: output.into(),
             images: Vec::new(),
+            subagent: None,
         };
         Store::append(store, &[result], &[]).await?;
     }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::picture::Pictures;
+use crate::subagents::Choice;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -41,6 +42,10 @@ pub enum Event {
         output: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
+        /// The model and effort fixed when a subagent starts, even if it
+        /// has to wait for a place. Older runs used the run's own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subagent: Option<Choice>,
     },
     /// The model looked at the web while writing the reply that follows.
     /// OpenAI does that for it, and what it has to be sent again of it is in
@@ -643,6 +648,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                 status,
                 output,
                 images,
+                ..
             } => {
                 if let Some(call) = calls.iter().find(|call| call.id.to_string() == *call_id) {
                     let mut content = vec![ToolResultContent::text(output)];
@@ -857,6 +863,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: id.into(),
             images: Vec::new(),
+            subagent: None,
         };
         let mut turn = assistant("", false, Value::Null);
         if let Event::Assistant { calls, .. } = &mut turn {
@@ -905,6 +912,7 @@ mod tests {
                 status: ToolStatus::Ok,
                 output: "a.png".into(),
                 images: vec![picture.image.clone(), gone],
+                subagent: None,
             },
         ];
         let image = UserContent::image_base64(

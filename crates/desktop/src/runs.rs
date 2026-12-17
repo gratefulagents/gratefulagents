@@ -685,7 +685,7 @@ mod tests {
     use super::*;
     use crate::cloud::{Reach, State};
     use crate::keychain::Fake;
-    use crate::testing::{says, sign_in, until};
+    use crate::testing::{models, says, sign_in, until};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_plan_of_runs_in_the_cloud_is_the_servers_to_tell() {
@@ -707,7 +707,7 @@ mod tests {
     async fn fixture() -> (tempfile::TempDir, Runs, TestServer) {
         let home = tempfile::tempdir().unwrap();
         sign_in(home.path(), "refresh-here");
-        let http = DynHttpClient::new(SequencedHttpClient::new([says("Done here.")]));
+        let http = DynHttpClient::new(SequencedHttpClient::new([models(), says("Done here.")]));
         let service = Service::open(home.path(), http).await.unwrap();
         let cloud = Cloud::open(home.path(), service.clone(), Arc::new(Fake::default()));
         let server = TestServer::start().await;
@@ -794,6 +794,7 @@ mod tests {
             status: runner_core::event::ToolStatus::Running,
             output: "Started.".into(),
             images: Vec::new(),
+            subagent: None,
         };
         let events = vec![asked, started];
         let append = Change::Append {

@@ -192,6 +192,7 @@ pub type Answers = dyn Fn(&Ask) -> (Duration, MockHttpResponse) + Send + Sync;
 pub struct Brain {
     pub asked: Arc<Mutex<Vec<Ask>>>,
     pub answers: Arc<Answers>,
+    pub models: Arc<Mutex<SequencedHttpClient>>,
     /// Lets one reply go on from its [`PAUSE`].
     pub goes_on: Arc<Notify>,
 }
@@ -238,8 +239,9 @@ impl HttpClientExt for Brain {
         &self,
         request: Request<Bytes>,
     ) -> impl Future<Output = Sent<Response<LazyBody>>> + Send + 'static {
-        let models = MockHttpResponse::success(json!({"models": []}).to_string());
-        async move { SequencedHttpClient::new([models]).send(request).await }
+        assert!(request.uri().path().ends_with("/models"));
+        let models = self.models.lock().unwrap().clone();
+        async move { models.send(request).await }
     }
 
     fn send_multipart(
@@ -305,6 +307,9 @@ impl Thinking {
         let brain = Brain {
             asked: Arc::default(),
             answers: Arc::new(answers),
+            models: Arc::new(Mutex::new(SequencedHttpClient::new([
+                MockHttpResponse::success(r#"{"models":[]}"#),
+            ]))),
             goes_on: Arc::default(),
         };
         let service = Service::open(home.path(), DynHttpClient::new(brain.clone()));

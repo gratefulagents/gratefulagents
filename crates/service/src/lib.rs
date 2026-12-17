@@ -216,6 +216,7 @@ impl Service {
     pub async fn models(&self) -> Result<Vec<ModelChoice>> {
         let mut listed = self.0.models.lock().await;
         if let Some((at, models)) = &*listed
+            && !models.is_empty()
             && at.elapsed() < MODELS_FOR
         {
             return Ok(models.clone());
@@ -868,6 +869,10 @@ impl Inner {
 struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
+    async fn models(&self, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
+        Service(self.0.clone()).models().await
+    }
+
     async fn access_token(&self) -> Result<AuthContext> {
         let source = lock(&self.0.tokens).clone();
         match source {

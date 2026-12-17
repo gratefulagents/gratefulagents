@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::MockHttpResponse;
+use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Answer, Event, Live, Outcome, Sender, ToolStatus, asks};
+use runner_core::setup::Defaults;
 use serde_json::{Value, json};
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
@@ -39,6 +40,316 @@ fn report<'a>(events: &[&'a Event], id: &str) -> &'a str {
         [report] => report,
         ref reports => panic!("{id}: {reports:#?}"),
     }
+}
+
+/// The same list the model menu reads. Some of ChatGPT's entries do not
+/// belong there, and each model has its own efforts.
+fn menu() -> MockHttpResponse {
+    let models = json!({"models": [
+        {"slug": "gpt-test", "display_name": "Test", "visibility": "list",
+         "supported_reasoning_levels": [{"effort": "high"}, {"effort": "thorough"}]},
+        {"slug": "swift", "display_name": "Swift Bird", "visibility": "list",
+         "description": "Fast and cheap", "default_reasoning_level": "skim",
+         "supported_reasoning_levels": [{"effort": "skim", "description": "Find facts"}, {"effort": "high"}]},
+        {"slug": "fixed", "display_name": "Fixed", "visibility": "list"},
+        {"slug": "hidden", "display_name": "Hidden", "visibility": "hide"},
+        {"slug": "tiny", "display_name": "Tiny", "visibility": "list", "context_window": 100}
+    ]});
+    MockHttpResponse::success(models.to_string())
+}
+
+fn list(fixture: &Thinking) {
+    *fixture.brain.models.lock().unwrap() = SequencedHttpClient::new([menu()]);
+    fixture
+        .service
+        .set_defaults(&Defaults {
+            model: None,
+            effort: Some("high".into()),
+        })
+        .unwrap();
+}
+
+fn hand(id: &str, mut settings: Value) -> Value {
+    settings["description"] = json!("look into it");
+    settings["task"] = json!(id);
+    call(id, "subagent", settings)
+}
+
+fn uses(ask: &Ask) -> (&str, Option<&str>) {
+    (
+        ask.body["model"].as_str().unwrap(),
+        ask.body["reasoning"]["effort"].as_str(),
+    )
+}
+
+#[tokio::test]
+async fn each_subagent_can_think_differently() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[
+            hands("same", "same"),
+            hand("review", json!({"effort": "thorough"})),
+            hand("lookup", json!({"model": "swift"})),
+            hand("both", json!({"model": "swift", "effort": "high"})),
+            hand("plain", json!({"model": "fixed"})),
+            call("wait", "wait_for_subagents", json!({})),
+        ]),
+        _ => says("Done."),
+    })
+    .await;
+    list(&fixture);
+    let run = fixture.start("Look it up and review it").await;
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    for (id, model, effort) in [
+        ("same", "gpt-test", Some("high")),
+        ("review", "gpt-test", Some("thorough")),
+        ("lookup", "swift", Some("skim")),
+        ("both", "swift", Some("high")),
+        ("plain", "fixed", None),
+    ] {
+        assert_eq!(result(&events, id).0, ToolStatus::Running);
+        let asks = fixture.brain.asked(&Who::Subagent(id.into()));
+        assert_eq!(asks.len(), 1, "{id}");
+        assert_eq!(uses(&asks[0]), (model, effort), "{id}");
+        assert!(!asks[0].tools().contains(&"subagent"));
+    }
+    let agent = fixture.brain.asked(&Who::Agent);
+    assert!(
+        agent
+            .iter()
+            .all(|ask| uses(ask) == ("gpt-test", Some("high")))
+    );
+    let tools = agent[0].body["tools"].as_array().unwrap();
+    let tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "subagent")
+        .unwrap();
+    let params = &tool["parameters"];
+    assert_eq!(params["required"], json!(["description", "task"]));
+    let fields = &params["properties"];
+    assert_eq!(
+        fields["model"]["enum"],
+        json!(["gpt-test", "swift", "fixed"])
+    );
+    assert_eq!(fields["effort"]["type"], "string");
+    let menu = fields["model"]["description"].as_str().unwrap();
+    for text in [
+        "Swift Bird",
+        "Fast and cheap",
+        "skim (default)",
+        "Find facts",
+        "thorough",
+    ] {
+        assert!(menu.contains(text), "{menu}");
+    }
+    assert_eq!(fixture.brain.models.lock().unwrap().requests().len(), 1);
+}
+
+#[tokio::test]
+async fn bad_choices_name_the_alternatives_and_start_nothing() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 if ask.who == Who::Agent => reply(&[
+            hand("bad", json!({"model": "hidden"})),
+            hand("small", json!({"model": "tiny"})),
+            hand("wrong", json!({"model": "swift", "effort": "thorough"})),
+            hand("own", json!({"effort": "skim"})),
+            hand("none", json!({"model": "fixed", "effort": "high"})),
+            hand("blank", json!({"model": " "})),
+            hand("number", json!({"effort": 7})),
+        ]),
+        _ => says("I could not start them."),
+    })
+    .await;
+    list(&fixture);
+    let run = fixture.start("Look into it").await;
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    let agent = fixture.brain.asked(&Who::Agent);
+    for (id, wrong, right) in [
+        ("bad", "hidden", "gpt-test, swift, fixed"),
+        ("small", "tiny", "gpt-test, swift, fixed"),
+        ("wrong", "thorough", "skim, high"),
+        ("own", "skim", "high, thorough"),
+        ("none", "fixed", "Omit effort"),
+        ("blank", "model", "gpt-test, swift, fixed"),
+        ("number", "7", "high, thorough"),
+    ] {
+        let (status, why) = result(&events, id);
+        assert_eq!(status, ToolStatus::Error, "{why}");
+        assert!(why.contains(wrong) && why.contains(right), "{why}");
+        assert!(agent[1].output(id).contains(right));
+        assert!(theirs(&events, id).is_empty());
+        assert!(reports(&events, id).is_empty());
+        assert!(
+            fixture
+                .service
+                .message_subagent(&run.id, id, "Hi")
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(fixture.brain.asked.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_choice_retries_a_missing_list_in_the_same_turn() {
+    for (first, choice, expected) in [
+        (
+            MockHttpResponse::error(reqwest::StatusCode::BAD_GATEWAY, "try later"),
+            json!({"model": "swift"}),
+            ("swift", Some("skim")),
+        ),
+        (
+            MockHttpResponse::success(r#"{"models":[]}"#),
+            json!({"effort": "thorough"}),
+            ("gpt-test", Some("thorough")),
+        ),
+    ] {
+        let fixture = Thinking::new(move |ask| match (&ask.who, ask.results) {
+            (Who::Agent, 0) => reply(&[
+                hand("look", choice.clone()),
+                call("wait", "wait_for_subagents", json!({})),
+            ]),
+            _ => says("Done."),
+        })
+        .await;
+        *fixture.brain.models.lock().unwrap() = SequencedHttpClient::new([first, menu()]);
+        let run = fixture.start("Look into it").await;
+        let updates = finished(&fixture.service, &run).await;
+        assert_eq!(result(&saved(&updates), "look").0, ToolStatus::Running);
+        let asks = fixture.brain.asked(&Who::Subagent("look".into()));
+        assert_eq!(uses(&asks[0]), expected);
+        let agent = fixture.brain.asked(&Who::Agent);
+        assert!(agent[0].body["tools"].to_string().contains("unavailable"));
+        assert!(agent[1].body["tools"].to_string().contains("Swift Bird"));
+        assert_eq!(fixture.brain.models.lock().unwrap().requests().len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn without_the_list_only_inheritance_works() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[
+            hand("bad", json!({"model": "swift"})),
+            hand("level", json!({"effort": "skim"})),
+            hands("same", "same"),
+        ]),
+        _ => says("Done."),
+    })
+    .await;
+    let failed = MockHttpResponse::error(reqwest::StatusCode::BAD_GATEWAY, "private error");
+    *fixture.brain.models.lock().unwrap() =
+        SequencedHttpClient::new([failed.clone(), failed.clone(), failed]);
+    let run = fixture.start("Look into it").await;
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    for id in ["bad", "level"] {
+        let (status, why) = result(&events, id);
+        assert_eq!(status, ToolStatus::Error);
+        assert!(
+            why.contains("unavailable") && !why.contains("private error"),
+            "{why}"
+        );
+        assert!(theirs(&events, id).is_empty());
+    }
+    assert_eq!(
+        uses(&fixture.brain.asked(&Who::Subagent("same".into()))[0]),
+        ("gpt-test", None)
+    );
+    // Once for the menu and once per choice, not for inheritance or later steps.
+    assert_eq!(fixture.brain.models.lock().unwrap().requests().len(), 3);
+}
+
+#[tokio::test]
+async fn the_user_chooses_a_model_and_the_agent_wakes_it() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[
+            hand("look", json!({"model": "swift", "effort": "high"})),
+            call("wait", "wait_for_subagents", json!({})),
+        ]),
+        (Who::Agent, 2) => reply(&[call(
+            "more",
+            "message_subagent",
+            json!({"id": "look", "message": "Again"}),
+        )]),
+        (Who::Subagent(_), _) if ask.knows("Again") => says("Again."),
+        _ => says("Done."),
+    })
+    .await;
+    list(&fixture);
+    let request = "Use Swift Bird at high effort for subagents";
+    let run = fixture.start(request).await;
+    finished(&fixture.service, &run).await;
+    let agent = &fixture.brain.asked(&Who::Agent)[0];
+    assert!(agent.knows(request));
+    let instructions = agent.body["instructions"].as_str().unwrap();
+    assert!(instructions.contains("pass it to every applicable subagent call"));
+    assert!(instructions.contains("rather than silently substituting"));
+    let asks = fixture.brain.asked(&Who::Subagent("look".into()));
+    assert_eq!(asks.len(), 2);
+    assert!(asks[1].knows("Again"));
+    assert!(asks.iter().all(|ask| uses(ask) == ("swift", Some("high"))));
+    assert_eq!(now(&fixture.service).await.model, "gpt-test");
+    assert_eq!(fixture.service.defaults().unwrap().model, None);
+}
+
+#[tokio::test]
+async fn inherited_and_chosen_settings_outlast_a_restart_and_a_change_to_the_run() {
+    let mut fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[
+            hands("old", "old"),
+            hands("same", "same"),
+            hand("review", json!({"effort": "thorough"})),
+            hand("look", json!({"model": "swift"})),
+        ]),
+        _ => says("Found it."),
+    })
+    .await;
+    list(&fixture);
+    let run = fixture.start("Find this").await;
+    settled(&fixture, &run).await;
+    // Before a choice was saved, a subagent used the run's current settings.
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(fixture.home.path().join("grateful.db"));
+    let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    let old = sqlx::query(
+        "UPDATE events SET body = json_remove(body, '$.subagent')
+         WHERE json_extract(body, '$.type') = 'tool_result' AND json_extract(body, '$.call_id') = 'old'",
+    ).execute(&pool).await.unwrap();
+    assert_eq!(old.rows_affected(), 1);
+    pool.close().await;
+    fixture
+        .service
+        .set_run_model(&run.id, "another")
+        .await
+        .unwrap();
+    fixture
+        .service
+        .set_run_effort(&run.id, "other")
+        .await
+        .unwrap();
+    let (_home, service) = crashed(&fixture, &run).await;
+    fixture.service = service;
+    *fixture.brain.models.lock().unwrap() = SequencedHttpClient::new([]);
+    for (id, model, effort) in [
+        ("old", "another", "other"),
+        ("same", "gpt-test", "high"),
+        ("review", "gpt-test", "thorough"),
+        ("look", "swift", "skim"),
+    ] {
+        fixture
+            .service
+            .message_subagent(&run.id, id, "Look closer")
+            .await
+            .unwrap();
+        settled(&fixture, &run).await;
+        let asks = fixture.brain.asked(&Who::Subagent(id.into()));
+        assert_eq!(asks.len(), 1, "{id}");
+        assert_eq!(uses(&asks[0]), (model, Some(effort)));
+        assert!(asks[0].knows("Found it."));
+    }
+    assert!(fixture.brain.models.lock().unwrap().requests().is_empty());
+    assert!(fixture.brain.asked(&Who::Agent).is_empty());
 }
 
 #[tokio::test]
@@ -1074,7 +1385,14 @@ async fn a_message_does_not_take_the_place_of_a_report() {
 async fn a_subagent_that_was_cut_off_goes_on_from_there() {
     const FOUND: &str = "Found it: the lock is missing in login.rs:88.";
     let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
-        (Who::Agent, 0) => reply(&[hands("h1", "One"), hands("h2", "Two")]),
+        (Who::Agent, 0) => reply(&[
+            hands("h1", "One"),
+            call(
+                "h2",
+                "subagent",
+                json!({"description": "fix it", "task": "Two", "model": "swift", "effort": "skim"}),
+            ),
+        ]),
         (Who::Agent, _) => says("They are at it."),
         (Who::Subagent(task), _) if task == "One" => says("Report of one."),
         (Who::Subagent(_), 0) => reply(&[
@@ -1085,6 +1403,7 @@ async fn a_subagent_that_was_cut_off_goes_on_from_there() {
         _ => says("I fixed it."),
     })
     .await;
+    list(&fixture);
     let run = fixture.start("Find the bug").await;
     let began = fixture.workspace.path().join("began");
     fixture.until(|_| began.exists()).await;
@@ -1098,6 +1417,7 @@ async fn a_subagent_that_was_cut_off_goes_on_from_there() {
     // It knows its task, what it found and what came of its command, and the
     // other was done.
     let again = &fixture.brain.asked(&Who::Subagent("Two".into()))[0];
+    assert_eq!(uses(again), ("swift", Some("skim")));
     assert!(again.knows(FOUND));
     assert!(again.output("long").contains("The runner stopped"));
     assert!(fixture.brain.asked(&Who::Subagent("One".into())).is_empty());
@@ -1152,14 +1472,19 @@ async fn a_subagents_call_is_reviewed_though_the_agents_had_its_id() {
     let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
         (Who::Reviewer, _) => decides("allow"),
         (Who::Agent, 0) => reply(&[escalated("same", "true")]),
-        (Who::Agent, 1) => reply(&[hands("h1", "Go")]),
+        (Who::Agent, 1) => reply(&[hand("h1", json!({"model": "swift"}))]),
         (Who::Subagent(_), 0) => reply(&[escalated("same", "echo hi")]),
         _ => says("Done."),
     })
     .await;
+    list(&fixture);
     let run = fixture.start("Go").await;
     finished(&fixture.service, &run).await;
-    assert_eq!(fixture.brain.asked(&Who::Reviewer).len(), 2);
+    let reviews = fixture.brain.asked(&Who::Reviewer);
+    assert_eq!(reviews.len(), 2);
+    assert!(reviews.iter().all(|ask| uses(ask) == ("gpt-test", None)));
+    let asks = fixture.brain.asked(&Who::Subagent("h1".into()));
+    assert_eq!(uses(&asks[0]), ("swift", Some("skim")));
 }
 
 #[tokio::test]

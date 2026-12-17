@@ -649,7 +649,7 @@ mod tests {
 
     use super::*;
     use crate::keychain::Fake;
-    use crate::testing::{FAR_OFF, TOKEN, says, sign_in, until};
+    use crate::testing::{FAR_OFF, TOKEN, models, says, sign_in, until};
 
     struct Fixture {
         home: TempDir,
@@ -765,7 +765,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn once_connected_runs_here_use_the_servers_sign_in_even_while_it_is_away() {
-        let fixture = Fixture::new([says("One."), says("Two."), says("Three.")]).await;
+        let fixture = Fixture::new([models(), says("One."), says("Two."), says("Three.")]).await;
         fixture.connect().await;
         let (url, token) = (fixture.server.url(), fixture.server.install_token());
         assert_eq!(fixture.keychain.get(url).unwrap().as_deref(), Some(token));
@@ -808,7 +808,7 @@ mod tests {
         };
         fixture.service.login().keep_access(&old, 1).await.unwrap();
         assert_eq!(fixture.run_here("three").await, None);
-        assert_eq!(fixture.model.requests().len(), 2);
+        assert_eq!(fixture.model.requests().len(), 3, "the list and two turns");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -845,7 +845,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_user_settles_a_server_with_another_accounts_sign_in() {
-        let fixture = Fixture::new([says("Mine.")]).await;
+        let fixture = Fixture::new([models(), says("Mine.")]).await;
         let theirs = PushLogin {
             access_token: "theirs".into(),
             refresh_token: "r".into(),

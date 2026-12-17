@@ -4,6 +4,8 @@
 //! This binary is also the stdio server: `<binary> serve <kind> <log>`
 //! answers MCP on stdin and stdout, which is why it runs its own tests.
 
+mod script;
+
 use std::future::Future;
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -12,8 +14,9 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse};
 use runner_core::event::{Answer, Event, ToolStatus};
+use script::Script;
 use serde_json::{Value, json};
 use service::{Run, Service, Update};
 use tempfile::TempDir;
@@ -205,13 +208,6 @@ fn changes(id: &str, change: Value) -> MockHttpResponse {
     calls(id, "change_setup", change)
 }
 
-/// The models ChatGPT lists.
-fn models() -> MockHttpResponse {
-    let model = |id: &str| json!({"slug": id, "display_name": id, "visibility": "list"});
-    let models = [model("gpt-test"), model("gpt-other")];
-    MockHttpResponse::success(json!({"models": models}).to_string())
-}
-
 fn reviewed(decision: &str, reason: &str) -> MockHttpResponse {
     says(&json!({"decision": decision, "reason": reason}).to_string())
 }
@@ -221,11 +217,7 @@ fn undecided() -> MockHttpResponse {
     says("I cannot tell.")
 }
 
-/// What was asked, which is nothing for the list of models.
 fn body(request: &CapturedHttpRequest) -> Value {
-    if request.body.is_empty() {
-        return Value::Null;
-    }
     serde_json::from_slice(&request.body).unwrap()
 }
 
@@ -247,7 +239,7 @@ fn tool_names(request: &CapturedHttpRequest) -> Vec<String> {
 struct Fixture {
     home: TempDir,
     workspace: TempDir,
-    http: SequencedHttpClient,
+    http: Script,
     service: Service,
 }
 
@@ -269,7 +261,8 @@ impl Fixture {
             let config = json!({"mcpServers": servers});
             std::fs::write(home.path().join("mcp.json"), config.to_string()).unwrap();
         }
-        let http = SequencedHttpClient::new(replies);
+        let model = |id: &str| json!({"slug": id, "display_name": id, "visibility": "list"});
+        let http = Script::new(replies, &[model("gpt-test"), model("gpt-other")]);
         let service = Service::open(home.path(), DynHttpClient::new(http.clone()))
             .await
             .unwrap();
@@ -481,7 +474,6 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
                 "c9",
                 json!({"change": "set_defaults", "model": "gpt-other"}),
             ),
-            models(),
             says("Nothing changed."),
         ],
         servers,
@@ -522,7 +514,8 @@ async fn every_change_is_the_users_to_answer_even_in_auto_mode() {
         assert!(output.contains("did not allow"), "{output}");
     }
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 11);
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    assert_eq!(requests.len(), 10);
     assert!(!fixture.home.path().join("settings.json").exists());
     assert_eq!(fixture.file("AGENTS.md"), "Use tabs.\n");
     assert!(old.join("SKILL.md").exists());
@@ -1354,7 +1347,6 @@ async fn the_model_for_new_runs_changes_and_this_run_keeps_its_own() {
             changes("c1", json!({"change": "set_mode", "mode": "auto"})),
             changes("c2", json!({"change": "set_defaults", "model": "gpt test"})),
             changes("c4", json!({"change": "set_defaults", "model": "gpt-best"})),
-            models(),
             changes(
                 "c3",
                 json!({"change": "set_defaults", "model": "gpt-other"}),
@@ -1388,6 +1380,7 @@ async fn the_model_for_new_runs_changes_and_this_run_keeps_its_own() {
         assert!(result(&updates, id).1.contains(why), "{id}");
     }
     assert_eq!(result(&updates, "c3").0, ToolStatus::Ok);
+    assert_eq!(fixture.http.models.requests().len(), 1);
     let runs = fixture.service.watch_runs().recv().await.unwrap();
     assert_eq!(runs[0].model, "gpt-test");
     assert_eq!(fixture.service.defaults().unwrap().model(), "gpt-other");

@@ -1,14 +1,17 @@
 //! Runs in a copy of their own, with real Git repositories.
 #![cfg(target_os = "macos")]
 
+mod script;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::MockHttpResponse;
 use runner_core::event::{Event, ToolStatus};
 use runner_core::picture::{Message, Picture};
+use script::Script;
 use serde_json::{Value, json};
 use service::{Run, Service, Start, Status, Update, Worktree};
 use tempfile::TempDir;
@@ -88,7 +91,7 @@ fn read(path: impl AsRef<Path>) -> String {
 struct Fixture {
     root: TempDir,
     service: Service,
-    http: SequencedHttpClient,
+    http: Script,
 }
 
 impl Fixture {
@@ -100,7 +103,7 @@ impl Fixture {
         write(home.join("chatgpt.json"), &record.to_string());
         // After those, the agent has nothing more to do.
         let more = std::iter::repeat_with(|| says("Done.")).take(20);
-        let http = SequencedHttpClient::new(replies.into_iter().chain(more));
+        let http = Script::new(replies.into_iter().chain(more), &[]);
         let service = Service::open(&home, DynHttpClient::new(http.clone()));
         let fixture = Self {
             service: service.await.unwrap(),
@@ -295,9 +298,7 @@ async fn a_run_in_a_copy_takes_images_and_looks_at_those_in_it() {
     const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
     let look = json!({"type": "function_call", "id": "fc_c", "call_id": "c", "name": "view_image",
                       "arguments": json!({"path": "red.png"}).to_string(), "status": "completed"});
-    // Which models there are is asked first, as one may not see images.
-    let models = MockHttpResponse::success(json!({"models": []}).to_string());
-    let fixture = Fixture::new([models, reply(look)]).await;
+    let fixture = Fixture::new([reply(look)]).await;
     let web = fixture.web();
     let red: Picture = serde_json::from_value(json!(RED)).unwrap();
     std::fs::write(web.join("red.png"), red.bytes()).unwrap();
@@ -316,6 +317,7 @@ async fn a_run_in_a_copy_takes_images_and_looks_at_those_in_it() {
     assert_eq!(status, ToolStatus::Ok, "{output}");
     let kept = fixture.service.image(&run.id, &red.image.id).await.unwrap();
     assert_eq!(kept.as_ref(), Some(&red));
+    assert_eq!(fixture.http.models.requests().len(), 1);
     let sent = fixture.http.requests();
     let last: Value = serde_json::from_slice(&sent.last().unwrap().body).unwrap();
     let input = last["input"].as_array().unwrap();

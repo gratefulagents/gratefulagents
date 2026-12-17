@@ -2,12 +2,15 @@
 //! bare one for the remote.
 #![cfg(target_os = "macos")]
 
+mod script;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::MockHttpResponse;
+use script::Script;
 use serde_json::{Value, json};
 use service::{Run, Service, Start, Status};
 use tempfile::TempDir;
@@ -78,7 +81,7 @@ impl Fixture {
                             "expires_at": 4102444800_i64, "account_id": "acct_1"});
         write(home.join("chatgpt.json"), &record.to_string());
         let more = std::iter::repeat_with(|| says("Done.")).take(20);
-        let http = SequencedHttpClient::new(replies.into_iter().chain(more));
+        let http = Script::new(replies.into_iter().chain(more), &[]);
         let service = Service::open(&home, DynHttpClient::new(http))
             .await
             .unwrap();

@@ -45,6 +45,8 @@ pub struct Subagent {
     /// What it is called: as the user named it, or as its job says.
     pub name: SharedString,
     described: SharedString,
+    /// The model and level it started with, kept when it wakes.
+    choice: Option<engine::Choice>,
     /// The turn of the run it was asked for in, and which of the run's events
     /// that is, from 0.
     turn: usize,
@@ -151,9 +153,11 @@ impl Subagents {
                 call_id,
                 status,
                 output,
+                subagent,
                 ..
             } => {
                 if let Some(one) = self.get_mut(call_id) {
+                    one.choice.clone_from(subagent);
                     one.result = Some((*status, first_line(output)));
                     one.result_last = true;
                 }
@@ -227,6 +231,7 @@ impl Subagent {
             call: call.id.clone(),
             name: name.clone(),
             described: name,
+            choice: None,
             turn,
             at,
             undone: false,
@@ -247,6 +252,13 @@ impl Subagent {
             Some(name) if !name.trim().is_empty() => name.trim().to_owned().into(),
             _ => self.described.clone(),
         };
+    }
+
+    /// Its saved choice, if it differs from what the run uses now.
+    pub fn choice(&self, model: &str, effort: Option<&str>) -> Option<&engine::Choice> {
+        self.choice
+            .as_ref()
+            .filter(|choice| choice.model != model || choice.effort.as_deref() != effort)
     }
 
     /// Take in what was saved in its conversation, at `at`, by `from`.
@@ -553,6 +565,7 @@ fn sentence(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use runner_core::event::{Call, Event, Outcome, ToolStatus, Usage};
+    use runner_core::subagents::Choice;
     use serde_json::json;
 
     use super::{Look, State, Subagents, first_line};
@@ -603,6 +616,17 @@ mod tests {
             status,
             output: output.into(),
             images: Vec::new(),
+            subagent: None,
+        }
+    }
+
+    fn started(id: &str, choice: Choice) -> Event {
+        Event::ToolResult {
+            call_id: id.into(),
+            status: ToolStatus::Running,
+            output: "Started.".into(),
+            images: Vec::new(),
+            subagent: Some(choice),
         }
     }
 
@@ -834,12 +858,45 @@ mod tests {
     }
 
     #[test]
+    fn the_choice_is_shown_only_when_the_model_or_level_differs() {
+        let choice = Choice {
+            model: "kite".into(),
+            effort: Some("low".into()),
+        };
+        let mut subagents = fed(&[
+            (asked(&["a", "b"]), None),
+            (theirs("b", Event::user("Do it.")), None),
+        ]);
+        assert_eq!(subagents.get("b").unwrap().choice("owl", None), None);
+        subagents.saved(&started("b", choice.clone()), None);
+        let one = subagents.get("b").unwrap();
+        assert_eq!(one.choice("kite", Some("low")), None);
+        assert_eq!(one.choice("kite", Some("high")), Some(&choice));
+        assert_eq!(one.choice("owl", Some("low")), Some(&choice));
+        assert_eq!(subagents.get("a").unwrap().choice("owl", None), None);
+    }
+
+    #[test]
+    fn an_old_start_says_nothing_about_the_model() {
+        let old = serde_json::from_value(json!({
+            "type": "tool_result", "call_id": "a", "status": "running", "output": "Started."
+        }))
+        .unwrap();
+        let subagents = fed(&[(asked(&["a"]), None), (old, None)]);
+        assert_eq!(subagents.get("a").unwrap().choice("owl", Some("low")), None);
+    }
+
+    #[test]
     fn one_that_rested_works_again_when_woken() {
+        let choice = Choice {
+            model: "kite".into(),
+            effort: None,
+        };
         let mut subagents = fed(&[
             (Event::user("Look"), Some(0)),
             (asked(&["a"]), Some(0)),
             // Its call's result may come first.
-            (result("a", ToolStatus::Ok, "Started."), Some(500)),
+            (started("a", choice.clone()), Some(500)),
             (theirs("a", Event::user("Do it.")), Some(1_000)),
             (theirs("a", said("Found it.", Vec::new())), Some(3_000)),
             (theirs("a", finished(Outcome::Done)), Some(4_000)),
@@ -848,10 +905,12 @@ mod tests {
         ]);
         assert_eq!(state(&subagents, "a", true), State::Done);
         assert!(subagents.shown(true).is_empty(), "it rests");
+        assert_eq!(subagents.get("a").unwrap().choice("kite", None), None);
         subagents.saved(&theirs("a", Event::user("Look again")), Some(60_000));
         assert_eq!(state(&subagents, "a", true), State::Working);
         assert_eq!(subagents.shown(true).len(), 1, "at work again");
         let one = subagents.get("a").unwrap();
+        assert_eq!(one.choice("kite", Some("low")), Some(&choice));
         assert_eq!(one.took(70_000, true), Some(10_000), "since it was woken");
         assert_eq!(one.report(), None);
     }

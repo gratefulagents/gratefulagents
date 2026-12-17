@@ -469,20 +469,26 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
         calls: vec![Call {
             id: "h1".into(),
             name: runner_core::subagents::TOOL.into(),
-            arguments: json!({"description": "look", "task": "Look."}),
+            arguments: json!({"description": "look", "task": "Look.", "model": "swift"}),
         }],
         usage: Default::default(),
         compacted: false,
         native: Default::default(),
     };
-    let its = |event| Event::Subagent {
+    let started = Event::ToolResult {
         call_id: "h1".into(),
-        event: Box::new(event),
-        from: Sender::Itself,
+        status: ToolStatus::Running,
+        output: "Started.".into(),
+        images: Vec::new(),
+        subagent: Some(runner_core::subagents::Choice {
+            model: "swift".into(),
+            effort: Some("skim".into()),
+        }),
     };
-    save(&one, 1, append([hands, its(user("Look."))]))
+    save(&one, 1, append([hands, started.clone()]))
         .await
         .unwrap();
+    assert_eq!(one.load().await.unwrap().events[2], started);
 
     // At work, and stopped until the user writes to it again.
     app.stop_subagent(&run.id, "h1").await.unwrap();
@@ -1454,6 +1460,7 @@ pub async fn images_go_with_what_names_them(subject: &impl Subject) {
         call_id: "c1".into(),
         status: ToolStatus::Ok,
         output: "a.png".into(),
+        subagent: None,
         images: pictures
             .iter()
             .map(|picture| picture.image.clone())

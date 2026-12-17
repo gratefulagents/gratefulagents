@@ -4,6 +4,8 @@
 //! This binary is also the stdio server: `<binary> serve <kind> <log>`
 //! answers MCP on stdin and stdout, which is why it runs its tests itself.
 
+mod script;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::{BufRead, Write};
@@ -14,10 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse};
 use runner_core::connectors::Connector;
 use runner_core::event::{Answer, Call, Event, Image, Outcome, ToolStatus};
 use runner_core::mcp::{Server, Status};
+use script::Script;
 use serde_json::{Value, json};
 use service::{Run, Service, Update, project_file};
 use tempfile::TempDir;
@@ -410,7 +413,7 @@ fn tool_names(request: &CapturedHttpRequest) -> Vec<String> {
 struct Fixture {
     home: TempDir,
     workspace: TempDir,
-    http: SequencedHttpClient,
+    http: Script,
     service: Service,
 }
 
@@ -423,7 +426,8 @@ impl Fixture {
         std::fs::write(home.path().join("chatgpt.json"), record.to_string()).unwrap();
         let config = json!({"mcpServers": servers});
         std::fs::write(home.path().join("mcp.json"), config.to_string()).unwrap();
-        let http = SequencedHttpClient::new(replies);
+        let test = json!({"slug": "gpt-test", "display_name": "Test", "visibility": "list"});
+        let http = Script::new(replies, &[test]);
         let service = Service::open(home.path(), DynHttpClient::new(http.clone()))
             .await
             .unwrap();
@@ -791,7 +795,6 @@ async fn an_image_from_a_tool_is_shown_to_the_model() {
         [
             calls("c1", "mcp__t__image", json!({})),
             undecided(),
-            MockHttpResponse::success(json!({"models": []}).to_string()),
             says("It is red."),
         ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
@@ -815,7 +818,8 @@ async fn an_image_from_a_tool_is_shown_to_the_model() {
     assert_eq!(images.len(), 2);
     let kept = fixture.service.image(&run.id, &images[0].id).await.unwrap();
     assert_eq!(kept.unwrap().image, *images[0]);
-    let last: Value = serde_json::from_slice(&fixture.http.requests()[3].body).unwrap();
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    let last = body(&fixture.http.requests()[2]);
     let output = &last["input"].as_array().unwrap().last().unwrap()["output"];
     assert_eq!(output[1]["type"], "input_image", "{output:#}");
     assert_eq!(output[2]["type"], "input_image", "{output:#}");

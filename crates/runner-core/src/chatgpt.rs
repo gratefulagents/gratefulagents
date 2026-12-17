@@ -289,6 +289,18 @@ pub struct ModelChoice {
     pub default_level: Option<String>,
 }
 
+impl ModelChoice {
+    pub(crate) fn has_effort(&self, effort: &str) -> bool {
+        self.levels.iter().any(|level| level.effort == effort)
+    }
+
+    pub(crate) fn default_effort(&self) -> Option<String> {
+        self.default_level
+            .clone()
+            .filter(|own| self.has_effort(own))
+    }
+}
+
 /// How hard a model thinks, as ChatGPT lists it. The name is sent as it is,
 /// so a level ChatGPT adds needs nothing new here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -308,10 +320,9 @@ pub fn effort_for(models: &[ModelChoice], model: &str, wanted: Option<&str>) -> 
     let Some(choice) = models.iter().find(|choice| choice.id == model) else {
         return wanted.map(Into::into);
     };
-    let has = |effort: &str| choice.levels.iter().any(|level| level.effort == effort);
     match wanted {
-        Some(wanted) if has(wanted) => Some(wanted.into()),
-        Some(_) => choice.default_level.clone().filter(|own| has(own)),
+        Some(wanted) if choice.has_effort(wanted) => Some(wanted.into()),
+        Some(_) => choice.default_effort(),
         None => None,
     }
 }
@@ -408,6 +419,7 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
 }
 
 /// A ChatGPT model the agent can ask.
+#[derive(Clone)]
 pub struct ChatGpt<T> {
     pub tokens: T,
     pub http: DynHttpClient,
@@ -486,17 +498,6 @@ impl<T> ChatGpt<T> {
 }
 
 impl<T: Tokens> ChatGpt<T> {
-    /// Whether the model can see images, as ChatGPT lists it. Taken to, if
-    /// that cannot be found out: nearly all of them can.
-    pub async fn sees_images(&self) -> bool {
-        let Ok(access) = self.tokens.access_token().await else {
-            return true;
-        };
-        let models = models(&access, &self.http).await.unwrap_or_default();
-        let own = models.into_iter().find(|model| model.id == self.model);
-        own.is_none_or(|model| model.images)
-    }
-
     /// Ask for the next turn, passing on what there is to tell of it as it is
     /// written. A reply is saved only once whole, so a failed attempt can
     /// simply start over. If the model does not take [`web_search`], it goes

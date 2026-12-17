@@ -381,7 +381,7 @@ impl App {
             .overflow_y_scroll()
             .child(self.render_environment(run, cx))
             .children(self.render_plan_section(cx))
-            .children(self.render_helpers(cx))
+            .children(self.render_helpers(run, cx))
             .children(self.render_left_running(run, cx))
             .into_any_element()
     }
@@ -457,7 +457,7 @@ impl App {
     }
 
     /// The subagents of this turn, in the order they were asked for.
-    fn render_helpers(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_helpers(&self, run: &Listed, cx: &mut Context<Self>) -> Option<Div> {
         let shown = self.shown.as_ref()?.read(cx);
         let at_work = shown.at_work;
         // Taken out, as their rows need the window's context.
@@ -497,7 +497,7 @@ impl App {
         }
         for (one, state) in these.iter().zip(&states) {
             if !folded(state) {
-                rows.push(self.render_helper_row(one, at_work, now, cx));
+                rows.push(self.render_helper_row(run, one, at_work, now, cx));
             }
         }
         let waiting = states
@@ -547,11 +547,36 @@ impl App {
             .into_any_element()
     }
 
+    /// Both the run's choice and the names in the menu can change after it starts.
+    fn helper_model(
+        &self,
+        run: &Listed,
+        one: &Subagent,
+        cx: &gpui_kit::App,
+    ) -> Option<(Div, String)> {
+        let choice = one.choice(&run.model, run.effort.as_deref())?;
+        let (name, level, spoken) = self.models.subagent(choice);
+        let line = theme::note(cx)
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap_1()
+            .child(div().min_w_0().truncate().child(name))
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .child(format!("· {level}")),
+            );
+        Some((line, spoken))
+    }
+
     /// One subagent: its job, what it does now or came to, how long it took,
     /// and its steps as they went. Every row has as many lines, whatever it
     /// does, so none moves when one ends.
     fn render_helper_row(
         &self,
+        run: &Listed,
         one: &Subagent,
         at_work: bool,
         now: i64,
@@ -565,9 +590,13 @@ impl App {
             false => one.told(at_work),
         };
         let took = one.took(now, at_work).map(lasted);
+        let model = self.helper_model(run, one, cx);
         let mut label = format!("{}, {}", one.name, told.plain());
         if let Some(took) = &took {
             label.push_str(&format!(", {took}"));
+        }
+        if let Some((_, spoken)) = &model {
+            label.push_str(&format!(", {spoken}"));
         }
         let call = one.call.clone();
         let marks = one.strip(now, at_work);
@@ -636,7 +665,10 @@ impl App {
                 subagents::told(&told, cx)
                     .pl(px(24.))
                     .text_size(theme::SMALL)
-                    .line_height(px(18.)),
+                    .line_height(px(18.))
+                    .children(
+                        model.map(|(line, _)| line.ml_auto().flex_none().max_w(relative(0.55))),
+                    ),
             )
             .child(
                 div()
@@ -746,6 +778,9 @@ impl App {
             };
             let stop = (live && !stopping).then(|| self.render_stop(&one, "Stop this one", cx));
             let name = self.render_name(&one, cx);
+            let model = self
+                .shown_run(cx)
+                .and_then(|run| self.helper_model(run, &one, cx));
             let theme = cx.theme();
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
             let mut more = String::new();
@@ -792,6 +827,12 @@ impl App {
                         .child(subagents::told(&told, cx))
                         .child(div().flex_none().child(more)),
                 )
+                .children(model.map(|(line, spoken)| {
+                    line.id("subagent-model")
+                        .role(Role::Label)
+                        .aria_value(spoken)
+                        .pl(px(46.))
+                }))
         });
         let name = self.opened_subagent(cx).map(|one| one.name.clone());
         let empty = self.subagent_box.read(cx).value().trim().is_empty();

@@ -812,6 +812,7 @@ mod tests {
             status: ToolStatus::Ok,
             output: String::new(),
             images: Vec::new(),
+            subagent: None,
         }
     }
 

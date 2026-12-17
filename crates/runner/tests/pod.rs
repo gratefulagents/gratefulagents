@@ -17,7 +17,7 @@ use api::{
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -140,9 +140,17 @@ struct Model {
 impl Model {
     async fn serve(&self) -> String {
         let model = self.clone();
-        let app = Router::new().fallback(move |body: Bytes| {
+        let app = Router::new().fallback(move |uri: Uri, body: Bytes| {
             let model = model.clone();
             async move {
+                if uri.path().ends_with("/models") {
+                    let list = json!({"models": [
+                        {"slug": "gpt-test", "display_name": "Test", "visibility": "list"},
+                        {"slug": "swift", "display_name": "Swift", "visibility": "list",
+                         "supported_reasoning_levels": [{"effort": "quick"}, {"effort": "deep"}]}
+                    ]});
+                    return Response::new(Body::from(list.to_string()));
+                }
                 model
                     .requests
                     .lock()
@@ -643,6 +651,58 @@ async fn a_pod_clones_the_repository_and_works_in_it() {
     assert_eq!(file, "bye\n");
     assert_eq!(world.model.requests().len(), 2);
     assert_eq!(world.status(&run).await, Status::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_keeps_its_model_in_a_new_pod() {
+    let world = World::new().await;
+    let hand = |id: &str, effort: &str| {
+        call(
+            id,
+            "subagent",
+            json!({
+                "description": "look", "task": "Look here.", "model": "swift", "effort": effort
+            }),
+        )
+    };
+    world.model.script([
+        reply(&[
+            hand("bad", "other"),
+            hand("look", "quick"),
+            call("wait", "wait_for_subagents", json!({})),
+        ]),
+        reply(&[says("I looked.")]),
+        reply(&[says("Done.")]),
+        reply(&[says("I looked again.")]),
+    ]);
+    let (run, first) = world.start("demo", "Use Swift for subagents").await;
+    let mut pod = world.pod(&first, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult {
+        call_id, status: ToolStatus::Error, output, ..
+    } if call_id == "bad" && output.contains("quick, deep"))));
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult {
+        call_id, status: ToolStatus::Running, subagent: Some(choice), ..
+    } if call_id == "look" && choice.model == "swift" && choice.effort.as_deref() == Some("quick"))));
+    let client = world.server.client();
+    client
+        .message_subagent(&run.id, "look", "Once more")
+        .await
+        .unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let mut pod = world.pod(&second, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 4);
+    let sent = |at: usize| serde_json::from_str::<Value>(&requests[at]).unwrap();
+    assert!(sent(0)["tools"].to_string().contains("swift"));
+    assert_eq!(sent(2)["model"], "gpt-test");
+    for at in [1, 3] {
+        assert_eq!(sent(at)["model"], "swift");
+        assert_eq!(sent(at)["reasoning"]["effort"], "quick");
+    }
+    assert!(sent(3)["input"].to_string().contains("I looked."));
 }
 
 #[tokio::test(flavor = "multi_thread")]

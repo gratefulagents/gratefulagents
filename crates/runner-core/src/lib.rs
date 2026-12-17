@@ -30,6 +30,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use anyhow::Result;
+use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 
 use event::{Event, Image, Live, Outcome};
@@ -101,4 +102,12 @@ pub trait Store: Send + Sync {
 /// call, so a long run outlives any one token.
 pub trait Tokens: Send + Sync {
     fn access_token(&self) -> impl Future<Output = Result<AuthContext>> + Send;
+
+    /// The models this sign-in offers. On the Mac the menu keeps a recent list.
+    fn models(
+        &self,
+        http: &DynHttpClient,
+    ) -> impl Future<Output = Result<Vec<chatgpt::ModelChoice>>> + Send {
+        async { chatgpt::models(&self.access_token().await?, http).await }
+    }
 }
