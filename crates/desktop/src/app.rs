@@ -35,6 +35,7 @@ use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
 use crate::notify::Notices;
 use crate::panel::{Fit, Panel};
+use crate::panel::{Opened, PanelView};
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
 use crate::review::Review;
@@ -133,6 +134,10 @@ pub struct App {
     pub(crate) stopping: HashSet<String>,
     /// Which rows that stand for many subagents of the run shown were opened.
     pub(crate) unfolded: HashSet<&'static str>,
+    /// How the panel was left in each run shown before, and what of that is
+    /// to open again once the run shown has it.
+    pub(crate) views: HashMap<RunId, PanelView>,
+    pub(crate) restore: Option<Opened>,
     /// Where the user writes to the subagent open in the panel, and what they
     /// had half written to others, by their calls.
     pub(crate) subagent_box: Entity<TextareaState>,
@@ -349,6 +354,8 @@ impl App {
             output: None,
             stopping: HashSet::new(),
             unfolded: HashSet::new(),
+            views: HashMap::new(),
+            restore: None,
             subagent_box,
             drafts: HashMap::new(),
             renaming: None,
@@ -557,6 +564,8 @@ impl App {
     /// Show `run`, or the start of a new one, where no page is in front.
     fn turn_to(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
         let comments = self.turn_drafts(run.clone(), window, cx);
+        self.keep_view(cx);
+        let view = run.as_ref().and_then(|run| self.views.remove(run));
         self.shown = run.map(|run| {
             let listed = self.list.iter().find(|listed| listed.id == run);
             let place = listed.map(Listed::place);
@@ -566,7 +575,9 @@ impl App {
         self.opened = None;
         self.output = None;
         self.stopping.clear();
-        self.unfolded.clear();
+        let view = view.unwrap_or_default();
+        self.unfolded = view.unfolded;
+        self.restore = view.open;
         self.run_changed(cx);
         // Read now, for what the button over it says.
         self.review = None;
@@ -576,7 +587,8 @@ impl App {
         match &self.shown {
             // What it is doing is also said beside the message box.
             Some(shown) => cx
-                .observe(shown, |this, shown, cx| {
+                .observe_in(shown, window, |this, shown, window, cx| {
+                    this.open_again(&shown, window, cx);
                     // A subagent that was stopped is over once it says so.
                     let shown = shown.read(cx);
                     let live = |call: &String| {
@@ -961,7 +973,8 @@ impl App {
         true
     }
 
-    /// Stop the run that is shown, if it is at work, and what it left running.
+    /// Stop the agent of the run shown if it is at work, or if it rests, what
+    /// it left running.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let run = self.shown_run(cx);
         let run = run.filter(|run| at_work(run) || !run.commands.is_empty());
@@ -1444,7 +1457,11 @@ impl App {
                                         .outline()
                                         .small()
                                         .label("Stop")
-                                        .tooltip_with_action("Stop the run", &Stop, None)
+                                        .tooltip_with_action(
+                                            "Stop the agent; commands it left running go on",
+                                            &Stop,
+                                            None,
+                                        )
                                         .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
                                 )
                             })
@@ -1553,17 +1570,14 @@ impl App {
         if let Some(run) = left {
             let left = format!("Still running: {}", run.commands.join(" · "));
             let icon = Icon::new(Extra::SquareTerminal);
-            // While the run is at work, its own Stop is there already.
-            let stop = (!at_work(run)).then(|| {
-                Button::new("stop-commands")
-                    .outline()
-                    .xsmall()
-                    .label("Stop")
-                    .accessibility_label("Stop what is still running")
-                    .tooltip_with_action("Stop what is still running", &Stop, None)
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-            });
-            notes.push(theme::notice(icon, muted, left, cx).children(stop));
+            let stop = Button::new("stop-commands")
+                .outline()
+                .xsmall()
+                .label("Stop")
+                .accessibility_label("Stop what is still running")
+                .tooltip("Stop what is still running")
+                .on_click(cx.listener(|this, _, _, cx| this.stop_commands(cx)));
+            notes.push(theme::notice(icon, muted, left, cx).child(stop));
         }
         if let Some(run) = run.filter(|run| run.status == Status::Interrupted) {
             let why = match &run.problem {

@@ -2114,9 +2114,9 @@ async fn a_look_at_the_web_reaches_the_app() {
     assert!(request["tools"].as_array().unwrap().contains(&hosted));
 }
 
-/// Stop ends the processes themselves, children and all, not only the run:
-/// those the agent waits for, and those it left running, as it works and
-/// later.
+/// Stop ends the processes themselves, children and all, not only the run: at
+/// once those the agent waits for, and once the run rests, those it left
+/// running.
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_ends_commands_and_all_they_started_promptly() {
     let world = World::with_idle(Duration::from_secs(60)).await;
@@ -2151,16 +2151,30 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
         assert!(gone(pids, Duration::from_millis(1800)).await);
         assert!(pressed.elapsed() < Duration::from_secs(2));
     };
-    stop(&lines(&pids, 6).await).await;
+    let first = lines(&pids, 6).await;
+    stop(&first[3..]).await;
     world.finished(&run).await;
+    assert!(!gone(&first[..3], Duration::ZERO).await, "it goes on");
+    while client.run(&run.id).await.unwrap().commands.len() != 1 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        pod.child.try_wait().unwrap().is_none(),
+        "it waits beside it"
+    );
+    stop(&first[..3]).await;
+    assert_eq!(pod.exit(Duration::from_secs(5)).await, 0);
 
+    // The next pod, with one left running after the turn.
     client.send_message(&run.id, "Again").await.unwrap();
+    let (runner, _) = world.server.launches().next().await;
+    let mut pod = world.pod(&runner, "work");
     let all = lines(&pids, 9).await;
     while world.status(&run).await != Status::Done {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(pod.child.try_wait().unwrap().is_none(), "it waits");
-    stop(&all).await;
+    stop(&all[6..]).await;
     assert_eq!(pod.exit(Duration::from_secs(5)).await, 0);
 }
 

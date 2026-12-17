@@ -37,6 +37,7 @@ pub struct Commands {
 enum Doing {
     Start {
         command: String,
+        name: Option<SharedString>,
         at: Option<i64>,
     },
     /// Come back to the one that goes on as this session.
@@ -51,6 +52,8 @@ pub struct Ran {
     /// All of it, and one line of it.
     pub command: SharedString,
     pub line: SharedString,
+    /// What it does in a few words, if its agent said.
+    pub name: Option<SharedString>,
     pub session: u32,
     /// The call of the subagent that started it, if one did.
     by: Option<String>,
@@ -102,7 +105,8 @@ impl Commands {
                         "shell" => {
                             let command = call.arguments["command"].as_str();
                             let command = command.unwrap_or_default().to_owned();
-                            Doing::Start { command, at }
+                            let name = call.arguments["description"].as_str().and_then(named);
+                            Doing::Start { command, name, at }
                         }
                         "write_stdin" => {
                             let session = call.arguments["session_id"].as_u64();
@@ -140,7 +144,11 @@ impl Commands {
                 }
                 doing => {
                     self.work_beside(by);
-                    if let Some(Doing::Start { command, at: began }) = doing
+                    if let Some(Doing::Start {
+                        command,
+                        name,
+                        at: began,
+                    }) = doing
                         && *status == ToolStatus::Running
                         && let Some(session) = session_of(output)
                     {
@@ -148,6 +156,7 @@ impl Commands {
                             call: call_id.clone(),
                             line: line(&command).into(),
                             command: visible(command.trim()).into(),
+                            name,
                             session,
                             by: by.cloned(),
                             started: began,
@@ -258,7 +267,25 @@ impl Commands {
     }
 }
 
+/// What a command does in a few words, as its agent said it: one line, cut
+/// short if it is long.
+fn named(said: &str) -> Option<SharedString> {
+    const MOST: usize = 80;
+    let said = theme::quoted(&visible(said));
+    let mut name: String = said.chars().take(MOST).collect();
+    if said.chars().count() > MOST {
+        name.push('…');
+    }
+    (!name.is_empty()).then(|| name.into())
+}
+
 impl Ran {
+    /// What the user knows it by: what it does if its agent said, or else
+    /// the command.
+    pub fn called(&self) -> &SharedString {
+        self.name.as_ref().unwrap_or(&self.line)
+    }
+
     /// Whether it is worth a row once it is over: what a subagent ran is in
     /// its own conversation, and what its agent only waited for in this one.
     fn is_listed(&self) -> bool {
@@ -707,6 +734,22 @@ mod tests {
         assert_eq!(commands.shown(&running, 1, LATER).len(), 1);
         assert!(commands.shown(&[], 1, LATER).is_empty());
         assert!(commands.finished(&[], 2, LATER).is_empty());
+    }
+
+    #[test]
+    fn one_is_called_what_its_agent_said_it_does() {
+        let named = |description: &str| {
+            let arguments = json!({"command": "npm run dev", "description": description});
+            let events = [(calls("a", "shell", arguments), 1), (left("a", 7), 1)];
+            let commands = fed(&events);
+            let (ran, _) = commands.get("a", &[], 0).unwrap();
+            (ran.called().to_string(), ran.line.to_string())
+        };
+        let dev = ("Start the dev server".to_owned(), "npm run dev".to_owned());
+        assert_eq!(named("Start the dev\nserver "), dev);
+        assert_eq!(named("  ").0, "npm run dev", "or by the command");
+        let long = named(&"x".repeat(200)).0;
+        assert_eq!(long.chars().count(), 81);
     }
 
     #[test]

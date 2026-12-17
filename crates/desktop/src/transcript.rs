@@ -92,8 +92,11 @@ pub struct Transcript {
     /// Whether the agent's turn is over, and nothing but subagents saved
     /// since.
     rested: bool,
-    /// The agent's plan, as it last set it.
+    /// The agent's plan, as it last set it, in which of the run's turns, and
+    /// when.
     plan: Option<Vec<plan::Step>>,
+    plan_turn: usize,
+    plan_at: Option<i64>,
     /// The run's events so far, without what only shows them, for what
     /// undoing leaves.
     events: Kept,
@@ -272,6 +275,8 @@ impl Transcript {
             left: Vec::new(),
             rested: false,
             plan: None,
+            plan_turn: 0,
+            plan_at: None,
             events: Kept::default(),
             _updates: task,
         }
@@ -338,9 +343,15 @@ impl Transcript {
                     self.rested = false;
                 }
                 let planned = self.events.saved(&event);
+                if let Event::Assistant { calls, .. } = &event
+                    && calls.iter().any(|call| plan::of(call).is_some())
+                {
+                    (self.plan_turn, self.plan_at) = (self.subagents.turn(), at);
+                }
                 self.saved(seq, event, cx);
                 if let Some(plan) = planned {
                     self.plan = plan;
+                    (self.plan_turn, self.plan_at) = (self.subagents.turn(), None);
                     let hidden = event::hidden(&self.events.0);
                     self.subagents.undone(&hidden);
                     self.commands.undone(&hidden);
@@ -1228,6 +1239,20 @@ impl Transcript {
         self.plan.as_deref()
     }
 
+    /// The plan among what goes on: while some of it is left, and once all is
+    /// done, until the user's next message.
+    pub fn plan_now(&self) -> Option<&[plan::Step]> {
+        let steps = self.plan.as_deref()?;
+        goes_on(steps, self.plan_turn, self.subagents.turn()).then_some(steps)
+    }
+
+    /// The plan, if all of it was done before the user's last message, and
+    /// when it was set.
+    pub fn plan_over(&self) -> Option<(&[plan::Step], i64)> {
+        let steps = self.plan.as_deref().filter(|_| self.plan_now().is_none())?;
+        Some((steps, self.plan_at.unwrap_or_default()))
+    }
+
     /// One line for the calls in `fold`, which opens to show them.
     fn render_fold(&self, fold: &Range<usize>, open: bool, cx: &mut Context<Self>) -> AnyElement {
         let tools = self.rows[fold.clone()].iter().filter_map(|row| match row {
@@ -1770,13 +1795,36 @@ impl Render for Transcript {
     }
 }
 
+/// Whether a plan set in the turn `set` is among what goes on in the turn
+/// `now`: while some of it is left, and once all is done, until the user's
+/// next message.
+fn goes_on(steps: &[plan::Step], set: usize, now: usize) -> bool {
+    set == now
+        || steps
+            .iter()
+            .any(|step| step.status != plan::Status::Completed)
+}
+
 #[cfg(test)]
 mod tests {
     use runner_core::event::{Call, Event, Outcome, Sender};
     use runner_core::plan;
     use serde_json::json;
 
-    use super::{Kept, Of, folds, heading, latest_words};
+    use super::{Kept, Of, folds, goes_on, heading, latest_words};
+
+    #[test]
+    fn a_plan_that_is_done_stays_until_the_next_message() {
+        let step = |status| plan::Step {
+            step: "Fix it".into(),
+            status,
+        };
+        let done = [step(plan::Status::Completed)];
+        assert!(goes_on(&done, 2, 2));
+        assert!(!goes_on(&done, 2, 3), "it is finished");
+        let left = [step(plan::Status::Completed), step(plan::Status::Pending)];
+        assert!(goes_on(&left, 2, 5));
+    }
 
     #[test]
     fn a_subagents_conversation_is_what_it_saved() {

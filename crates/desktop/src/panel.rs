@@ -20,7 +20,7 @@ use gpui_kit::*;
 use runner_core::plan;
 use runner_core::tools::visible;
 
-use crate::app::{App, Back, TogglePanel, at_work, folder_name, lasted};
+use crate::app::{App, Back, TogglePanel, folder_name, lasted};
 use crate::commands::{Output, Ran};
 use crate::runs::{Listed, Place};
 use crate::subagents::{self, Look, Mark, State, Subagent};
@@ -39,8 +39,24 @@ const MANY: usize = 6;
 /// How many of those that are over the panel lists at most, the last ones.
 const FINISHED_MOST: usize = 100;
 const FINISHED: &str = "finished";
+const PLAN: &str = "finished-plan";
 const DONE: &str = "folded-done";
 const WAITING: &str = "folded-waiting";
+
+/// What was open in the panel of a run, by the call it came from.
+#[derive(Clone)]
+pub enum Opened {
+    Subagent(String),
+    Command(String),
+}
+
+/// How the user left the panel of a run: what was open, and which rows that
+/// stand for many.
+#[derive(Default)]
+pub struct PanelView {
+    pub open: Option<Opened>,
+    pub unfolded: std::collections::HashSet<&'static str>,
+}
 
 /// Whether the panel is wanted, and how wide, as the user left it.
 pub struct Panel {
@@ -157,6 +173,7 @@ impl App {
             }
             None => self.open_panel(window, cx),
         }
+        self.restore = None;
     }
 
     fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,6 +195,16 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.show_subagent(call, window, cx);
+        self.open_panel(window, cx);
+        // Where Esc is heard.
+        self.panel_focus.focus(window, cx);
+    }
+
+    /// Have the panel show the conversation of the subagent of `call`, if it
+    /// is shown.
+    fn show_subagent(&mut self, call: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore = None;
         let Some(shown) = self.shown.as_ref().map(|shown| shown.read(cx)) else {
             return;
         };
@@ -196,13 +223,18 @@ impl App {
         self.renaming = None;
         self.opened = Some(opened);
         self.output = None;
-        self.open_panel(window, cx);
-        // Where Esc is heard.
-        self.panel_focus.focus(window, cx);
     }
 
     /// Show what the command of `call` printed in the panel.
     fn open_command(&mut self, call: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_command(call, cx);
+        self.open_panel(window, cx);
+        self.panel_focus.focus(window, cx);
+    }
+
+    /// Have the panel show what the command of `call` printed, if it is shown.
+    fn show_command(&mut self, call: String, cx: &mut Context<Self>) {
+        self.restore = None;
         let Some(shown) = self.shown.clone() else {
             return;
         };
@@ -210,14 +242,67 @@ impl App {
         self.renaming = None;
         self.opened = None;
         self.output = Some(cx.new(|cx| Output::new(&self.runs, shown, call, cx)));
-        self.open_panel(window, cx);
-        self.panel_focus.focus(window, cx);
+    }
+
+    /// Keep how the panel of the run shown is, for when it is shown again.
+    pub(crate) fn keep_view(&mut self, cx: &mut Context<Self>) {
+        self.keep_draft(cx);
+        let Some(run) = self.shown.as_ref().map(|shown| shown.read(cx).run.clone()) else {
+            return;
+        };
+        let open = match (self.opened_call(cx), &self.output) {
+            (Some(call), _) => Some(Opened::Subagent(call)),
+            (None, Some(output)) => Some(Opened::Command(output.read(cx).call.clone())),
+            (None, None) => self.restore.take(),
+        };
+        let unfolded = std::mem::take(&mut self.unfolded);
+        self.views.insert(run, PanelView { open, unfolded });
+    }
+
+    /// Open again what was open in the panel of the run `shown`, as soon as
+    /// it has it: it reads its events anew.
+    pub(crate) fn open_again(
+        &mut self,
+        shown: &Entity<Transcript>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let there = match &self.restore {
+            Some(Opened::Subagent(call)) => shown.read(cx).subagents.get(call).is_some(),
+            Some(Opened::Command(call)) => shown.read(cx).command(call).is_some(),
+            None => false,
+        };
+        match self.restore.take_if(|_| there) {
+            Some(Opened::Subagent(call)) => self.show_subagent(call, window, cx),
+            Some(Opened::Command(call)) => self.show_command(call, cx),
+            None => {}
+        }
+    }
+
+    /// Stop each command the run shown left running, and let its agent go on.
+    pub(crate) fn stop_commands(&mut self, cx: &mut Context<Self>) {
+        let Some(shown) = self.shown.as_ref().map(|shown| shown.read(cx)) else {
+            return;
+        };
+        let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
+        let running = shown.commands.shown(&shown.left, turn, now).into_iter();
+        let running = running.filter(|(_, state)| *state == State::Working);
+        let calls: Vec<String> = running.map(|(ran, _)| ran.call.clone()).collect();
+        // Those the conversation does not know of, as from an old version, end
+        // only with the run's Stop, once it rests.
+        if calls.is_empty() {
+            return self.stop(cx);
+        }
+        for call in calls {
+            self.stop_one(call, cx);
+        }
     }
 
     /// Back to the panel's sections.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keep_draft(cx);
         self.renaming = None;
+        self.restore = None;
         let output = self.output.take().is_some();
         if self.opened.take().is_some() || output {
             self.panel_focus.focus(window, cx);
@@ -408,7 +493,7 @@ impl App {
             .child(self.render_environment(run, cx))
             .children(self.render_plan_section(cx))
             .children(self.render_helpers(run, cx))
-            .children(self.render_commands(run, cx))
+            .children(self.render_commands(cx))
             .children(self.render_finished(cx))
             .into_any_element()
     }
@@ -459,7 +544,7 @@ impl App {
     }
 
     fn render_plan_section(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let steps = plan_left(self.shown.as_ref()?.read(cx).plan())?.to_vec();
+        let steps = self.shown.as_ref()?.read(cx).plan_now()?.to_vec();
         let done = steps
             .iter()
             .filter(|step| step.status == plan::Status::Completed);
@@ -574,14 +659,20 @@ impl App {
             .into_any_element()
     }
 
-    /// Both the run's choice and the names in the menu can change after it starts.
+    /// Both the run's choice and the names in the menu can change after it
+    /// starts. Its row says it only if it differs from the run's, but the
+    /// subagent open `always`.
     fn helper_model(
         &self,
         run: &Listed,
         one: &Subagent,
+        always: bool,
         cx: &gpui_kit::App,
     ) -> Option<(Div, String)> {
-        let choice = one.choice(&run.model, run.effort.as_deref())?;
+        let choice = match always {
+            true => one.chosen()?,
+            false => one.choice(&run.model, run.effort.as_deref())?,
+        };
         let (name, level, spoken) = self.models.subagent(choice);
         let line = theme::note(cx)
             .flex()
@@ -617,7 +708,7 @@ impl App {
             false => one.told(at_work),
         };
         let took = one.took(now, at_work).map(lasted);
-        let model = self.helper_model(run, one, cx);
+        let model = self.helper_model(run, one, false, cx);
         let mut label = format!("{}, {}", one.name, told.plain());
         if let Some(took) = &took {
             label.push_str(&format!(", {took}"));
@@ -776,7 +867,7 @@ impl App {
 
     /// The commands the run left running, which go on by themselves, and those
     /// of them that ended since the user's last message.
-    fn render_commands(&self, run: &Listed, cx: &mut Context<Self>) -> Option<Div> {
+    fn render_commands(&self, cx: &mut Context<Self>) -> Option<Div> {
         let shown = self.shown.as_ref()?.read(cx);
         let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
         let these = shown.commands.shown(&shown.left, turn, now);
@@ -790,15 +881,14 @@ impl App {
         }
         let running = these.iter().filter(|(_, state)| *state == State::Working);
         let running = running.count();
-        // While the run is at work, its own Stop is there already, and one
-        // has a Stop of its own.
-        let stop = (!at_work(run) && running > 1).then(|| {
+        // One has a Stop of its own.
+        let stop = (running > 1).then(|| {
             Button::new("panel-stop-commands")
                 .ghost()
                 .xsmall()
                 .label("Stop all")
                 .accessibility_label("Stop all commands that are still running")
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.stop_commands(cx)))
         });
         let counted = (running > 0).then(|| format!("{running} running"));
         let aside = h_flex().gap_2().children(counted).children(stop);
@@ -821,12 +911,31 @@ impl App {
         let stopping = live && self.stopping.contains(&ran.call);
         let icon = theme::icon(Extra::SquareTerminal, cx)
             .when(live, |icon| icon.text_color(cx.theme().sidebar_foreground));
-        let name = theme::mono(cx)
+        let theme = cx.theme();
+        let line = theme::mono(cx)
             .min_w_0()
             .truncate()
-            .when(!live, |this| this.text_color(cx.theme().muted_foreground))
+            .when(!live || ran.name.is_some(), |this| {
+                this.text_color(theme.muted_foreground)
+            })
             .child(ran.line.clone());
-        let stop = (live && !stopping).then(|| self.render_stop(&ran.call, &ran.line, "Stop", cx));
+        // What its agent said it does is no proof of it, so the command shows
+        // beside it.
+        let name = h_flex()
+            .min_w_0()
+            .gap_2()
+            .children(ran.name.clone().map(|name| {
+                div()
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .max_w(relative(0.7))
+                    .truncate()
+                    .when(!live, |this| this.text_color(theme.muted_foreground))
+                    .child(name)
+            }))
+            .child(line);
+        let stop =
+            (live && !stopping).then(|| self.render_stop(&ran.call, ran.called(), "Stop", cx));
         let aside = match stopping {
             true => Aside::plain("Stopping…"),
             false => Aside::of(state, ran.took(state, now)),
@@ -836,7 +945,7 @@ impl App {
             SharedString::from(format!("command-{}", ran.call)),
             icon,
             name,
-            &ran.line,
+            ran.called(),
             aside,
             stop,
             cx,
@@ -855,7 +964,8 @@ impl App {
         let (now, turn, at_work) = (crate::sidebar::now(), shown.subagents.turn(), shown.at_work);
         let subagents = shown.subagents.finished(at_work);
         let commands = shown.commands.finished(&shown.left, turn, now);
-        let count = subagents.len() + commands.len();
+        let plan = shown.plan_over();
+        let count = subagents.len() + commands.len() + usize::from(plan.is_some());
         if count == 0 {
             return None;
         }
@@ -871,6 +981,9 @@ impl App {
             these.extend(
                 commands.map(|(ran, state)| (ran.last(), Over::Command(ran.clone(), state))),
             );
+            if let Some((steps, at)) = plan {
+                these.push((at, Over::Plan(steps.to_vec())));
+            }
             these.sort_by_key(|(last, _)| std::cmp::Reverse(*last));
         }
         let older = these.len().saturating_sub(FINISHED_MOST);
@@ -912,6 +1025,7 @@ impl App {
             .into_iter()
             .map(|(_, one)| match one {
                 Over::Command(ran, state) => self.render_command_row(&ran, &state, now, cx),
+                Over::Plan(steps) => self.render_finished_plan(&steps, cx),
                 Over::Subagent(one) => {
                     let name = div()
                         .min_w_0()
@@ -951,6 +1065,41 @@ impl App {
         )
     }
 
+    /// A plan that is done, which opens to show its steps.
+    fn render_finished_plan(&self, steps: &[plan::Step], cx: &mut Context<Self>) -> AnyElement {
+        let open = self.unfolded.contains(PLAN);
+        let name = div()
+            .min_w_0()
+            .truncate()
+            .text_color(cx.theme().muted_foreground)
+            .child("Plan");
+        let counted = format!("{0} of {0}", steps.len());
+        let row = over_row(
+            PLAN.into(),
+            theme::icon(Extra::ListTodo, cx),
+            name,
+            "Plan",
+            Aside::plain(counted),
+            None,
+            cx,
+        )
+        .aria_expanded(open)
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !this.unfolded.remove(PLAN) {
+                this.unfolded.insert(PLAN);
+            }
+            cx.notify();
+        }))
+        .test_support();
+        let muted = cx.theme().muted_foreground;
+        let steps = open.then(|| {
+            v_flex().pl(px(24.)).children(steps.iter().map(|step| {
+                item(theme::icon(IconName::Check, cx), visible(&step.step), cx).text_color(muted)
+            }))
+        });
+        v_flex().child(row).children(steps).into_any_element()
+    }
+
     /// What one command printed, under the command and how it stands.
     fn render_output(&self, output: &Entity<Output>, cx: &mut Context<Self>) -> AnyElement {
         let now = crate::sidebar::now();
@@ -969,7 +1118,7 @@ impl App {
                 State::Ended(how) => (how.clone(), false),
             };
             let stop =
-                (live && !stopping).then(|| self.render_stop(&ran.call, &ran.line, "Stop", cx));
+                (live && !stopping).then(|| self.render_stop(&ran.call, ran.called(), "Stop", cx));
             let took = ran.took(&state, now).map(lasted);
             let theme = cx.theme();
             let words = h_flex()
@@ -1003,6 +1152,12 @@ impl App {
                         .child(words)
                         .children(stop),
                 )
+                .children(ran.name.clone().map(|name| {
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(name)
+                }))
                 .child(
                     theme::mono(cx)
                         .id("opened-command")
@@ -1050,7 +1205,7 @@ impl App {
             let name = self.render_name(&one, cx);
             let model = self
                 .shown_run(cx)
-                .and_then(|run| self.helper_model(run, &one, cx));
+                .and_then(|run| self.helper_model(run, &one, true, cx));
             let back = self.render_back(cx);
             let theme = cx.theme();
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
@@ -1314,6 +1469,7 @@ impl App {
 enum Over {
     Subagent(Subagent),
     Command(Ran, State),
+    Plan(Vec<plan::Step>),
 }
 
 /// What stands at the end of the row of one that may be over: how long it

@@ -387,6 +387,10 @@ impl Tools {
                     "type": "boolean",
                     "description": "Run it in a terminal, which a program that asks for input needs.",
                 },
+                "description": {
+                    "type": "string",
+                    "description": "What it does in a few words, which the user sees beside it, such as \"Start the dev server\" or \"Run the calendar tests\".",
+                },
             },
             "required": ["command"],
         });
@@ -628,9 +632,10 @@ impl Tools {
         let ending = tokio::select! {
             biased;
             () = halt.now.cancelled() => {
-                // Stop is for all of the agent's that runs, and at once.
+                // A subagent's Stop is for all it runs, and at once. What the
+                // run's agent left running goes on: the user stops that apart.
                 let others = async {
-                    if halt.stop.is_cancelled() {
+                    if halt.stop.is_cancelled() && self.commands.are_a_subagents() {
                         self.commands.stop().await;
                     }
                 };
@@ -689,8 +694,10 @@ impl Tools {
             }
             tokio::select! {
                 biased;
-                // The agent stops what it left running.
-                () = halt.stop.cancelled() => Some(self.interrupted(halt)),
+                // A subagent's ends with it. The run's agent only stops waiting.
+                () = halt.stop.cancelled(), if self.commands.are_a_subagents() => {
+                    Some(self.interrupted(halt))
+                }
                 ending = session.wait(Duration::from_millis(wait)) => ending,
                 // That costs nothing: the command goes on.
                 () = async {
@@ -707,6 +714,11 @@ impl Tools {
         let (status, mut output) = self.told(&session, ending)?;
         if session.ending().is_some() {
             self.commands.forget(session_id);
+        } else if wrote && halt.stop.is_cancelled() {
+            output.push_str(
+                "\n[The user stopped you while you waited. The command goes on running; they \
+                 can stop it themselves.]",
+            );
         } else if wrote {
             output.push_str(
                 "\n[The wait ended early, as the user wrote to you. Read that first, then wait \

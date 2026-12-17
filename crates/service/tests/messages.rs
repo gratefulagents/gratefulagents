@@ -333,37 +333,47 @@ fn ends(events: &[Event]) -> Vec<(u32, &str)> {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
-async fn stop_in_a_turn_says_what_became_of_each_command() {
+async fn stop_in_a_turn_leaves_what_the_agent_left_running() {
     let fixture = Thinking::new(|ask| match ask.results {
         0 => leaves("server", "echo up; exec sleep 300"),
         1 => leaves("tests", "touch began; exec sleep 300"),
-        2 => reply(&[call(
-            "long",
-            "shell",
-            json!({"command": "touch long; sleep 300", "yield_time_ms": 120_000}),
-        )]),
+        2 => waits_on("wait", ask, "tests"),
         _ => says("I see."),
     })
     .await;
+    let service = &fixture.service;
     let run = fixture.start("Start both").await;
-    fixture.until(|fixture| there(fixture, "long")).await;
-    fixture.service.cancel_run(&run.id).await.unwrap();
+    let waits = |fixture: &Thinking| fixture.brain.asked(&Who::Agent).len() == 3;
+    fixture.until(waits).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    service.cancel_run(&run.id).await.unwrap();
     let events = ended(&fixture, &run, 1).await;
-    let session = |id: &str| session_of(result(&Vec::from_iter(&events), id).1).unwrap();
-    let stopped = "stopped by the user";
-    assert_eq!(
-        ends(&events),
-        [(session("server"), stopped), (session("tests"), stopped)]
+    let (status, told) = result(&Vec::from_iter(&events), "wait");
+    assert_eq!(status, ToolStatus::Running, "{told}");
+    assert!(
+        told.contains("The user stopped you while you waited"),
+        "{told}"
     );
-    let last = events.last();
+    assert!(ends(&events).is_empty(), "nothing ended");
     assert!(matches!(
-        last,
+        events.last(),
         Some(Event::Finished {
             outcome: Outcome::Stopped
         })
     ));
-    // Told once, also with the next message.
-    let service = &fixture.service;
+    let now = async || service.watch_runs().recv().await.unwrap().remove(0);
+    assert_eq!(now().await.commands.len(), 2);
+
+    // Once it rests, Stop is for them, and the conversation says so once.
+    service.cancel_run(&run.id).await.unwrap();
+    assert!(now().await.commands.is_empty());
+    let session = |id: &str| session_of(result(&Vec::from_iter(&events), id).1).unwrap();
+    let stopped = "stopped by the user";
+    let events = settled(&fixture, &run).await;
+    assert_eq!(
+        ends(&events),
+        [(session("server"), stopped), (session("tests"), stopped)]
+    );
     service.send_message(&run.id, "And now?").await.unwrap();
     let events = ended(&fixture, &run, 2).await;
     assert_eq!(ends(&events).len(), 2);

@@ -392,8 +392,8 @@ impl Service {
         Ok(())
     }
 
-    /// Stop a run, with any commands it left running. Does nothing if it is
-    /// not working or asking and left none.
+    /// Stop a run's turn, or once it rests, the commands it left running.
+    /// Does nothing if it is not working or asking and left none.
     pub async fn cancel_run(&self, run: &str) -> Result<()> {
         if let Some(background) = &self.0.background {
             return background.cancel(run).await;
@@ -410,13 +410,17 @@ impl Service {
             stop.cancel();
             self.launch(run, stop);
         }
+        // Its turn is over once it says so, though its agent may not be gone
+        // yet: Stop is then for what it left running.
+        let now = self.0.db.run(run).await?;
+        let rests = asked.is_none() && now.is_some_and(|now| now.status != Status::Running);
         let commands = lock(&self.0.commands).get(run).cloned();
-        let Some(commands) = commands else {
+        let Some(commands) = commands.filter(|_| rests) else {
             return Ok(());
         };
         let running = commands.watch().borrow().clone();
         commands.stop().await;
-        if at_work.is_none() && asked.is_none() && !running.is_empty() {
+        if !running.is_empty() {
             let stopped = stopped_by_user(&self.all_events(run).await?, &running);
             // If an agent is at work by now, it finds out by itself.
             if let Some(now) = self.0.db.run(run).await?

@@ -1659,7 +1659,9 @@ const DEAF: &str = r#"trap '' TERM HUP; echo $$ >> pids; sleep 300 & echo $! >> 
     perl -MPOSIX -e 'POSIX::setsid(); open F, ">>pids"; print F "$$\n"; close F; sleep 300' &
     wait"#;
 
-/// Stop ends the processes themselves, children and all, not only the run.
+/// Stop ends the processes themselves, children and all, not only the run: at
+/// once what the agent waits for, and once the run rests, what it left
+/// running.
 #[tokio::test]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn stop_ends_commands_and_all_they_started_promptly() {
@@ -1683,18 +1685,24 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
         let alive = |pid: &&nix::unistd::Pid| nix::sys::signal::kill(**pid, None).is_ok();
         pids.len() == count && pids[count - 3..].iter().filter(alive).count() == 3
     };
-    let stop = async |run: &Run, count: usize| {
+    let alive = |pids: &[&str]| {
+        let pids = pids.iter().map(|pid| pid.parse().unwrap());
+        let pids = pids.map(nix::unistd::Pid::from_raw);
+        pids.filter(|pid| nix::sys::signal::kill(*pid, None).is_ok())
+            .count()
+    };
+    // Those of the commands `ended`, by the order they started in.
+    let stop = async |run: &Run, ended: std::ops::Range<usize>| {
         let pressed = Instant::now();
         service.cancel_run(&run.id).await.unwrap();
         let pids = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(pids.lines().count(), count);
-        while pids.lines().any(|pid| {
-            let pid = nix::unistd::Pid::from_raw(pid.parse().unwrap());
-            nix::sys::signal::kill(pid, None).is_ok()
-        }) {
-            assert!(pressed.elapsed() < Duration::from_millis(1500), "{pids}");
+        let pids: Vec<&str> = pids.lines().collect();
+        let (from, to) = (ended.start * 3, ended.end * 3);
+        while alive(&pids[from..to]) > 0 {
+            assert!(pressed.elapsed() < Duration::from_millis(1500), "{pids:?}");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        alive(&pids[..from])
     };
     let up = async |count: usize| {
         let started = Instant::now();
@@ -1704,11 +1712,14 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
         }
     };
 
-    // One left running, and one that the agent still waits for.
+    // One left running, and one that the agent still waits for, which is
+    // part of its turn.
     let run = fixture.start("Start both").await;
     up(6).await;
-    stop(&run, 6).await;
+    assert_eq!(stop(&run, 1..2).await, 3, "the other goes on");
     until(service, &run, finished).await;
+    assert_eq!(now(service, &run).await.commands.len(), 1);
+    stop(&run, 0..2).await;
 
     // One left running after the turn.
     service.send_message(&run.id, "Again").await.unwrap();
@@ -1717,7 +1728,7 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(there(9));
-    stop(&run, 9).await;
+    stop(&run, 2..3).await;
 }
 
 fn searched(id: &str, action: Value) -> Value {

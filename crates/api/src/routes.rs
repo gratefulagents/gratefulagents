@@ -38,8 +38,8 @@ pub const IMAGE: &str = "/v1/runs/{run}/images/{image}";
 /// POST [`crate::AnswerTo`]: answer the question the run stopped at. Does
 /// nothing if it is no longer waiting for that.
 pub const ANSWER: &str = "/v1/runs/{run}/answer";
-/// POST: stop the run, with any commands it left running. Does nothing if it
-/// is not working or asking and left none.
+/// POST: stop the run's turn, or once it rests, the commands it left running.
+/// Does nothing if it is not working or asking and left none.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
 /// POST: have the agent read what the user wrote now, cutting short what it
 /// does. Does nothing if it has read all of it.

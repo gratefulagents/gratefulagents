@@ -293,9 +293,17 @@ impl Tool {
             true => ("You stopped", ToolStatus::Ok),
             false => ("Ended:", status),
         };
-        // Between what it was and what the agent is to do about it.
+        // Between what it was and what the agent is to do about it, without
+        // the line that tells the agent which it was: the row says how.
         let output = text.split_once('\n').map_or("", |(_, rest)| rest);
         let output = output.rsplit_once('\n').map_or("", |(output, _)| output);
+        let output = output
+            .rfind("[session_id ")
+            .map_or(output, |at| &output[..at]);
+        let mut output = output.trim().to_owned();
+        if let Some(code) = how.strip_prefix("exit status: ") {
+            output.push_str(&format!("\n\nExit code {code}"));
+        }
         Self {
             call: Call {
                 id: format!("ended-{seq}"),
@@ -1030,6 +1038,10 @@ mod tests {
         assert_eq!(stopped.doing(), "You stopped npm run dev");
         assert_eq!(stopped.result.unwrap().0, ToolStatus::Ok, "no warning");
         assert_eq!(ended("killed").doing(), "Ended: npm run dev");
+        // What the agent was told, without what is for it alone.
+        let told = "[From Grateful] It ended: npm test\n2 failed\n[session_id 7 is over: exit status: 3]\nGo on.";
+        let failed = Tool::ended(9, "npm test", ToolStatus::Error, "exit status: 3", told);
+        assert_eq!(&*failed.result.unwrap().1, "2 failed\n\nExit code 3");
     }
 
     #[test]

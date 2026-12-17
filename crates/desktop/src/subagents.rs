@@ -275,6 +275,11 @@ impl Subagent {
         };
     }
 
+    /// The model and level it started with, if that was saved.
+    pub fn chosen(&self) -> Option<&engine::Choice> {
+        self.choice.as_ref()
+    }
+
     /// Its saved choice, if it differs from what the run uses now.
     pub fn choice(&self, model: &str, effort: Option<&str>) -> Option<&engine::Choice> {
         self.choice

@@ -285,12 +285,15 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 Step::Finish(outcome) => outcome,
             };
             if cancel.is_cancelled() {
-                // Stop means all of it. Otherwise commands go on, as what the
-                // user asked for may be a server to look at.
                 run.until(|one| !one.at_work).await;
-                self.tools.commands.stop().await;
-                let stopped = run.read(|events| self.tools.stopped(events));
-                self.save(run, stopped, &[]).await?;
+                // What a subagent left ends with it. What the run's agent left
+                // goes on, as after any turn: the user stops each, or all of
+                // them with Stop once the run rests.
+                if self.store.works_for().is_some() {
+                    self.tools.commands.stop().await;
+                    let stopped = run.read(|events| self.tools.stopped(events));
+                    self.save(run, stopped, &[]).await?;
+                }
             } else if self.has_more(run, &mut wrote, cancel).await?
                 || outcome == Outcome::Done && self.tell_ended(run, true).await?
             {
