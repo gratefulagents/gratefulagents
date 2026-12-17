@@ -241,6 +241,15 @@ impl Runs {
         }
     }
 
+    /// Stop the subagent that the call `call_id` of the run started, with
+    /// the commands it left running, and let the rest go on.
+    pub async fn stop_subagent(&self, run: &RunId, call_id: &str) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.stop_subagent(&run.id, call_id).await,
+            Place::Cloud => Ok(self.client()?.stop_subagent(&run.id, call_id).await?),
+        }
+    }
+
     pub async fn cancel(&self, run: &RunId) -> Result<()> {
         match run.place {
             Place::Here => self.service.cancel_run(&run.id).await,
@@ -623,6 +632,7 @@ mod tests {
     use api::{Change, Save};
     use rig_core::http_client::DynHttpClient;
     use rig_core::test_utils::SequencedHttpClient;
+    use runner_core::Store as _;
     use runner_core::event::Answerer;
     use runner_core::picture::MAX_IMAGES;
 
@@ -681,6 +691,35 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_subagent_in_the_cloud_is_stopped_alone() {
+        let (_home, runs, server) = fixture().await;
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Look");
+        let run = runs.create_in_cloud(&new.unwrap()).await.unwrap();
+        let (runner, _) = server.launches().next().await;
+        let store = server.runner_client(&runner);
+        store
+            .save(&Save {
+                after: 0,
+                change: Change::TAKE_INPUTS,
+            })
+            .await
+            .unwrap();
+        // The runner hears of it while it asks whether to stop.
+        let told = tokio::spawn({
+            let store = store.clone();
+            async move { store.stopped().await }
+        });
+        runs.stop_subagent(&run, "call-2").await.unwrap();
+        let heard = store.subagent_stopped("call-2");
+        tokio::time::timeout(Duration::from_secs(5), heard)
+            .await
+            .unwrap();
+        let other = store.subagent_stopped("call-1");
+        let other = tokio::time::timeout(Duration::from_millis(300), other).await;
+        assert!(other.is_err() && !told.is_finished(), "the rest go on");
     }
 
     #[tokio::test(flavor = "multi_thread")]

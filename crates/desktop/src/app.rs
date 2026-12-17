@@ -40,6 +40,7 @@ use crate::repository::{self, Repository};
 use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
+use crate::subagents::State;
 use crate::theme;
 use crate::transcript::{Answered, Open, Transcript, Undo};
 use crate::usage::Plans;
@@ -113,9 +114,11 @@ pub struct App {
     since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
     pub(crate) shown: Option<Entity<Transcript>>,
-    /// The conversation of one of its subagents, when that is shown in place
-    /// of the run's.
+    /// The conversation of one of its subagents, when the panel shows it.
     pub(crate) opened: Option<Entity<Transcript>>,
+    /// The subagents of the run shown that the user stopped, by their calls,
+    /// until they are over.
+    pub(crate) stopping: HashSet<String>,
     /// What the run that is shown changed, and whether that is shown in
     /// place of its conversation.
     pub(crate) review: Option<Entity<Review>>,
@@ -309,6 +312,7 @@ impl App {
             since: HashMap::new(),
             shown: None,
             opened: None,
+            stopping: HashSet::new(),
             review: None,
             reviewing: false,
             undone: None,
@@ -508,6 +512,7 @@ impl App {
             cx.new(|cx| Transcript::new(&self.runs, run, place, None, cx))
         });
         self.opened = None;
+        self.stopping.clear();
         self.run_changed(cx);
         // Read now, for what the button over it says.
         self.review = None;
@@ -515,7 +520,19 @@ impl App {
         self.review(cx);
         match &self.shown {
             // What it is doing is also said beside the message box.
-            Some(shown) => cx.observe(shown, |_, _, cx| cx.notify()).detach(),
+            Some(shown) => cx
+                .observe(shown, |this, shown, cx| {
+                    // A subagent that was stopped is over once it says so.
+                    let shown = shown.read(cx);
+                    let live = |call: &String| {
+                        let one = shown.subagents.get(call);
+                        let state = one.map(|one| one.state(shown.at_work));
+                        matches!(state, Some(State::Working | State::Waiting))
+                    };
+                    this.stopping.retain(live);
+                    cx.notify();
+                })
+                .detach(),
             None => {
                 self.read_model();
                 self.read_starts(cx);

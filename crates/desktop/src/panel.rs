@@ -393,19 +393,47 @@ impl App {
         now: i64,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
         let state = one.state(at_work);
-        let told = one.told(at_work);
+        let live = matches!(state, State::Working | State::Waiting);
+        let stopping = live && self.stopping.contains(&one.call);
+        let told = match stopping {
+            true => stopping_told(),
+            false => one.told(at_work),
+        };
         let took = one.took(now, at_work).map(lasted);
         let mut label = format!("{}, {}", one.name, told.plain());
         if let Some(took) = &took {
             label.push_str(&format!(", {took}"));
         }
-        let live = matches!(state, State::Working | State::Waiting);
         let call = one.call.clone();
         let marks = one.strip(now, at_work);
+        // Its time turns into Stop under the mouse.
+        let stop = (live && !stopping).then(|| {
+            self.render_stop(one, "Stop", cx)
+                .absolute()
+                .top(px(-3.))
+                .right_0()
+                .invisible()
+                .group_hover("subagent", |this| this.visible())
+        });
+        let time = div()
+            .relative()
+            .flex_none()
+            .min_w(px(40.))
+            .flex()
+            .justify_end()
+            .children(took.map(|took| {
+                theme::note(cx)
+                    .when(stop.is_some(), |this| {
+                        this.group_hover("subagent", |this| this.invisible())
+                    })
+                    .child(took)
+            }))
+            .children(stop);
+        let theme = cx.theme();
         v_flex()
             .id(SharedString::from(format!("subagent-{}", one.call)))
+            .group("subagent")
             .role(Role::Button)
             .aria_label(label)
             .tab_index(0)
@@ -438,7 +466,7 @@ impl App {
                             })
                             .child(one.name.clone()),
                     )
-                    .children(took.map(|took| theme::note(cx).flex_none().child(took))),
+                    .child(time),
             )
             .child(
                 subagents::told(&told, cx)
@@ -453,6 +481,47 @@ impl App {
             )
             .test_support()
             .into_any_element()
+    }
+
+    /// The button that stops `one` subagent alone, which says so in `words`.
+    fn render_stop(&self, one: &Subagent, words: &'static str, cx: &mut Context<Self>) -> Button {
+        let call = one.call.clone();
+        Button::new(SharedString::from(format!("stop-{}", one.call)))
+            .outline()
+            .xsmall()
+            .label(words)
+            .accessibility_label(format!("Stop {}", one.name))
+            .tooltip("Stop it alone; the others go on")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.stop_subagent(call.clone(), cx);
+            }))
+    }
+
+    /// Stop the subagent of `call` alone. Until it says it stopped, its row
+    /// says it is stopping; if it could not be asked, it is as it was.
+    fn stop_subagent(&mut self, call: String, cx: &mut Context<Self>) {
+        let Some(run) = self.shown.as_ref().map(|shown| shown.read(cx).run.clone()) else {
+            return;
+        };
+        self.stopping.insert(call.clone());
+        let runs = self.runs.clone();
+        let asked = tokio::spawn({
+            let call = call.clone();
+            async move { runs.stop_subagent(&run, &call).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let asked = asked.await.map_err(anyhow::Error::from).flatten();
+            this.update(cx, |this, cx| {
+                if asked.is_err() {
+                    this.stopping.remove(&call);
+                }
+                this.done(asked, cx);
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     /// The commands the run left running, which go on by themselves.
@@ -485,14 +554,21 @@ impl App {
 
     /// One subagent's conversation, under its name and how it stands.
     fn render_opened(&self, opened: &Entity<Transcript>, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
         let at_work = self
             .shown
             .as_ref()
             .is_some_and(|shown| shown.read(cx).at_work);
-        let header = self.opened_subagent(cx).map(|one| {
+        let one = self.opened_subagent(cx).cloned();
+        let header = one.map(|one| {
             let state = one.state(at_work);
-            let told = one.told(at_work);
+            let live = matches!(state, State::Working | State::Waiting);
+            let stopping = live && self.stopping.contains(&one.call);
+            let told = match stopping {
+                true => stopping_told(),
+                false => one.told(at_work),
+            };
+            let stop = (live && !stopping).then(|| self.render_stop(&one, "Stop this one", cx));
+            let theme = cx.theme();
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
             let mut more = String::new();
             match one.steps() {
@@ -533,7 +609,8 @@ impl App {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(one.name.clone()),
                         )
-                        .children(took.map(|took| theme::note(cx).flex_none().child(took))),
+                        .children(took.map(|took| theme::note(cx).flex_none().child(took)))
+                        .children(stop),
                 )
                 .child(
                     h_flex()
@@ -673,6 +750,15 @@ impl App {
                 }))
         });
         Some(v_flex().child(head).children(steps).into_any_element())
+    }
+}
+
+/// What the row of one being stopped says, between the click and its end.
+fn stopping_told() -> subagents::Told {
+    subagents::Told {
+        words: "Stopping…".into(),
+        code: None,
+        failed: false,
     }
 }
 
