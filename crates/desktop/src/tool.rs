@@ -36,20 +36,11 @@ pub struct Tool {
     pub result: Option<(ToolStatus, SharedString)>,
     /// The images that came of it.
     pub images: Vec<Image>,
-    /// What the subagent it started did, in order.
-    pub work: Vec<Work>,
     line: Line,
     /// What its patch changes, if it is one that can be shown as a diff.
     files: Option<Vec<FilePatch>>,
     /// The files' lines, once they have been shown.
     diffs: Vec<Option<Entity<DiffState>>>,
-}
-
-/// A step of a subagent's work.
-pub enum Work {
-    /// Something it wrote.
-    Said(SharedString),
-    Call(Box<Tool>),
 }
 
 /// Where a call without a result stands.
@@ -225,7 +216,6 @@ impl Tool {
             answer: None,
             result: None,
             images: Vec::new(),
-            work: Vec::new(),
             line,
             files,
             diffs: Vec::new(),
@@ -259,7 +249,6 @@ impl Tool {
             answer: None,
             result: Some((ToolStatus::Ok, "".into())),
             images: Vec::new(),
-            work: Vec::new(),
             line: Line {
                 kind,
                 verbs,
@@ -456,9 +445,6 @@ impl Tool {
                         .pb_2()
                         .gap_2()
                         .children(self.changes(cx))
-                        .when(*kind == Kind::Hand, |this| {
-                            this.child(theme::note(cx).child("Its task"))
-                        })
                         .when(self.files.is_none(), |this| {
                             this.children(detail.clone().map(|detail| {
                                 let id = format!("detail-{}", self.call.id);
@@ -475,15 +461,13 @@ impl Tool {
                             )
                         }))
                         // That it changed the files is said by showing how,
-                        // a look at the web has nothing more to show, and a
-                        // subagent's report is the last it said.
+                        // and a look at the web has nothing more to show.
                         .when(
                             !matches!(kind, Kind::Web | Kind::Page)
-                                && !(self.files.is_some() && status == Some(ToolStatus::Ok))
-                                && !(*kind == Kind::Hand && status == Some(ToolStatus::Ok)),
+                                && !(self.files.is_some() && status == Some(ToolStatus::Ok)),
                             |this| {
                                 this.children(self.result.as_ref().map(|(_, output)| {
-                                    let from_end = !matches!(kind, Kind::Read | Kind::Hand);
+                                    let from_end = *kind != Kind::Read;
                                     output_box(&self.call.id, output, from_end, whole, cx)
                                 }))
                             },
@@ -491,53 +475,6 @@ impl Tool {
                 )
             })
             .into_any_element()
-    }
-
-    /// The call of the subagent it started that is called `id`.
-    pub fn step(&mut self, id: &str) -> Option<&mut Tool> {
-        self.work.iter_mut().find_map(|step| match step {
-            Work::Call(tool) if tool.call.id == id => Some(&mut **tool),
-            _ => None,
-        })
-    }
-
-    /// What the subagent it started did, each call shown as the run's are,
-    /// open as `open` says, with all of its output as `whole` says.
-    pub fn render_work(
-        &self,
-        turn: Turn,
-        open: impl Fn(&str) -> bool,
-        whole: impl Fn(&str) -> bool,
-        cx: &Context<Transcript>,
-    ) -> Option<AnyElement> {
-        if self.work.is_empty() {
-            return None;
-        }
-        let theme = cx.theme();
-        let steps = self.work.iter().map(|step| match step {
-            Work::Said(text) => div()
-                .py_1()
-                .text_sm()
-                .text_color(theme.foreground)
-                .child(text.clone())
-                .into_any_element(),
-            Work::Call(tool) => {
-                let id = &tool.call.id;
-                tool.render(turn, open(id), whole(id), cx)
-            }
-        });
-        let work = v_flex()
-            .pl(px(21.))
-            .pb_2()
-            .child(theme::note(cx).pb_1().child("What it did"))
-            .child(
-                v_flex()
-                    .pl_3()
-                    .border_l_1()
-                    .border_color(theme.border)
-                    .children(steps),
-            );
-        Some(work.into_any_element())
     }
 
     /// What its patch changes, every line of it.

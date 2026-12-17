@@ -34,27 +34,35 @@ use crate::images::{Attached, Given};
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
 use crate::notify::Notices;
+use crate::panel::{Fit, Panel};
 use crate::plugins::PluginsPage;
 use crate::repository::{self, Repository};
 use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::theme;
-use crate::transcript::{Answered, Transcript, Undo};
+use crate::transcript::{Answered, Open, Transcript, Undo};
 use crate::usage::Plans;
 
-gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, Stop]);
+gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, TogglePanel, Stop, Back]);
 
 /// The keys that work anywhere in the window.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
-    cx.bind_keys([
+    cx.bind_keys(keys());
+}
+
+fn keys() -> [KeyBinding; 7] {
+    [
         KeyBinding::new("cmd-n", NewRun, None),
         KeyBinding::new("cmd-k", FindRun, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-alt-b", TogglePanel, None),
         KeyBinding::new("cmd-.", Stop, None),
         // Text fields have a use of their own for it, which none here needs.
         KeyBinding::new("cmd-.", Stop, Some("Input")),
-    ]);
+        // Only back from a subagent's conversation: it never stops anything.
+        KeyBinding::new("escape", Back, Some("Panel")),
+    ]
 }
 
 /// Where a first task could start: what it is called, and what is asked.
@@ -105,6 +113,9 @@ pub struct App {
     since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
     pub(crate) shown: Option<Entity<Transcript>>,
+    /// The conversation of one of its subagents, when that is shown in place
+    /// of the run's.
+    pub(crate) opened: Option<Entity<Transcript>>,
     /// What the run that is shown changed, and whether that is shown in
     /// place of its conversation.
     pub(crate) review: Option<Entity<Review>>,
@@ -115,6 +126,14 @@ pub struct App {
     pub(crate) page: Option<(&'static str, AnyView)>,
     /// Whether the sidebar is out of the way.
     pub(crate) sidebar_hidden: bool,
+    pub(crate) panel: Panel,
+    /// Where keys go while the panel is used.
+    pub(crate) panel_focus: FocusHandle,
+    /// Whether it is shown, as last drawn.
+    pub(crate) panel_shown: bool,
+    /// Whether all of the plan is shown above the message box, rather than
+    /// the step at hand.
+    pub(crate) plan_open: bool,
     /// The folders whose runs are not listed, and those with more listed.
     pub(crate) folded: HashSet<SharedString>,
     pub(crate) listed_more: HashMap<SharedString, usize>,
@@ -127,6 +146,7 @@ pub struct App {
     pub(crate) models: Models,
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
+    _open: Option<Subscription>,
     /// The folder for the next new run here.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) folders: Folders,
@@ -288,11 +308,16 @@ impl App {
             list: Vec::new(),
             since: HashMap::new(),
             shown: None,
+            opened: None,
             review: None,
             reviewing: false,
             undone: None,
             page: None,
             sidebar_hidden: false,
+            panel: Panel::new(&home),
+            panel_focus: cx.focus_handle(),
+            panel_shown: false,
+            plan_open: false,
             folded: HashSet::new(),
             listed_more: HashMap::new(),
             finder: None,
@@ -302,6 +327,7 @@ impl App {
             models: Models::default(),
             _answers: None,
             _undo: None,
+            _open: None,
             folder: None,
             folders: Folders::new(window, cx),
             copies: Copies::new(window, cx),
@@ -400,14 +426,14 @@ impl App {
         let run = self.shown_run(cx);
         let working = run.is_none_or(|run| run.status == Status::Running);
         let busy = run.is_none_or(at_work);
-        if let Some(shown) = &self.shown
-            && (shown.read(cx).working, shown.read(cx).at_work) != (working, busy)
-        {
-            shown.update(cx, |shown, cx| {
-                shown.working = working;
-                shown.at_work = busy;
-                cx.notify();
-            });
+        for shown in self.shown.iter().chain(&self.opened) {
+            if (shown.read(cx).working, shown.read(cx).at_work) != (working, busy) {
+                shown.update(cx, |shown, cx| {
+                    shown.working = working;
+                    shown.at_work = busy;
+                    cx.notify();
+                });
+            }
         }
     }
 
@@ -472,8 +498,9 @@ impl App {
             let listed = self.list.iter().find(|listed| listed.id == run);
             let place = listed.map(Listed::place);
             let place = place.unwrap_or_default().into();
-            cx.new(|cx| Transcript::new(&self.runs, run, place, cx))
+            cx.new(|cx| Transcript::new(&self.runs, run, place, None, cx))
         });
+        self.opened = None;
         self.at_work_changed(cx);
         // Read now, for what the button over it says.
         self.review = None;
@@ -505,6 +532,11 @@ impl App {
         self._undo = self.shown.as_ref().map(|shown| {
             cx.subscribe_in(shown, window, |this, _, undo: &Undo, window, cx| {
                 this.undo_asked(undo, window, cx);
+            })
+        });
+        self._open = self.shown.as_ref().map(|shown| {
+            cx.subscribe_in(shown, window, |this, _, Open(calls), window, cx| {
+                this.open_subagent(calls.clone(), window, cx);
             })
         });
         self.undone = None;
@@ -819,7 +851,7 @@ impl App {
     }
 
     /// Stop the run that is shown, if it is at work, and what it left running.
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let run = self.shown_run(cx);
         let run = run.filter(|run| at_work(run) || !run.commands.is_empty());
         if let Some(run) = run.map(|run| run.id.clone()) {
@@ -1223,10 +1255,12 @@ impl App {
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
+        let plan = self.render_plan_line(cx).filter(|_| !self.panel_shown);
         v_flex()
             .w_full()
             .gap_2()
             .children(self.render_notes(cx))
+            .children(plan)
             .child(
                 v_flex()
                     .id("composer")
@@ -1393,7 +1427,9 @@ impl App {
             let sign = Icon::new(IconName::Info);
             notes.push(theme::notice(sign, muted, shared, cx));
         }
-        if let Some(run) = run.filter(|run| !run.commands.is_empty()) {
+        // The panel says so, when it is shown.
+        let left = run.filter(|run| !run.commands.is_empty() && !self.panel_shown);
+        if let Some(run) = left {
             let left = format!("Still running: {}", run.commands.join(" · "));
             let icon = Icon::new(Extra::SquareTerminal);
             // While the run is at work, its own Stop is there already.
@@ -1447,6 +1483,8 @@ impl App {
         let theme = cx.theme().clone();
         let run = self.shown_run(cx).filter(|_| self.page.is_none());
         let title = run.map(|run| {
+            let changes = self.render_changes_button(cx);
+            let alone = changes.is_none();
             let place = SharedString::from(run.source.clone());
             let mark = match run.id.place {
                 Place::Here => Icon::new(IconName::Folder),
@@ -1489,7 +1527,12 @@ impl App {
                         ),
                 )
                 .children(self.render_copy(run, cx))
-                .children(self.render_changes_button(cx))
+                .children(changes)
+                .child(
+                    self.render_panel_button(self.panel_shown, cx)
+                        .flex_none()
+                        .when(alone, |this| this.ml_auto()),
+                )
         });
         TitleBar::new()
             .h(theme::BAR)
@@ -1531,6 +1574,8 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fit = self.panel_fit(window, cx);
+        self.panel_shown = fit.is_some();
         let signed_in = matches!(self.sign_in, SignIn::In);
         let review = self.review.clone().filter(|_| self.reviewing);
         let main = match (&self.page, &self.shown, review) {
@@ -1560,7 +1605,34 @@ impl Render for App {
         let writing = self.page.is_none() && signed_in;
         let managed = self.shown_run(cx).filter(|_| self.page.is_none());
         let managed = managed.map(|run| run.id.clone());
-        h_flex()
+        let chat = (fit != Some(Fit::Instead)).then(|| {
+            v_flex()
+                .h_full()
+                .flex_1()
+                .min_w_0()
+                .when(writing, |this| {
+                    this.group(PANE)
+                        .on_drag_move(|drag: &DragMoveEvent<ExternalPaths>, window, cx| {
+                            // After typing, GPUI takes nothing to be under
+                            // the mouse until it moves, and would drop the
+                            // files nowhere.
+                            if window.last_input_was_keyboard() {
+                                let moved = PlatformInput::MouseMove(drag.event.clone());
+                                window.defer(cx, |window, cx| {
+                                    window.dispatch_event(moved, cx);
+                                });
+                            }
+                        })
+                        .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
+                            let files = files.paths().iter().cloned();
+                            this.attach(files.map(Given::File).collect(), cx);
+                        }))
+                })
+                .child(v_flex().flex_1().min_h_0().justify_center().child(main))
+                .children(self.render_error(cx))
+                .children(below)
+        });
+        let root = h_flex()
             .size_full()
             .relative()
             .items_stretch()
@@ -1568,6 +1640,9 @@ impl Render for App {
             .on_action(cx.listener(|this, _: &NewRun, window, cx| this.show(None, window, cx)))
             .on_action(cx.listener(|this, _: &FindRun, window, cx| this.find_run(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(
+                cx.listener(|this, _: &TogglePanel, window, cx| this.toggle_panel(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             // Only with a run to do it to, so the menu bar offers it only then.
             .when_some(managed, |this, run| {
@@ -1587,30 +1662,18 @@ impl Render for App {
                     .h_full()
                     .flex_1()
                     .min_w_0()
-                    .when(writing, |this| {
-                        this.group(PANE)
-                            .on_drag_move(|drag: &DragMoveEvent<ExternalPaths>, window, cx| {
-                                // After typing, GPUI takes nothing to be under
-                                // the mouse until it moves, and would drop the
-                                // files nowhere.
-                                if window.last_input_was_keyboard() {
-                                    let moved = PlatformInput::MouseMove(drag.event.clone());
-                                    window.defer(cx, |window, cx| {
-                                        window.dispatch_event(moved, cx);
-                                    });
-                                }
-                            })
-                            .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
-                                let files = files.paths().iter().cloned();
-                                this.attach(files.map(Given::File).collect(), cx);
-                            }))
-                    })
                     .child(self.render_bar(cx))
-                    .child(v_flex().flex_1().min_h_0().justify_center().child(main))
-                    .children(self.render_error(cx))
-                    .children(below),
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .items_stretch()
+                            .children(chat)
+                            .children(fit.map(|fit| self.render_panel(fit, cx))),
+                    ),
             )
-            .children(self.finder.as_ref().map(|(finder, _)| finder.clone()))
+            .children(self.finder.as_ref().map(|(finder, _)| finder.clone()));
+        self.resize_panel(root, cx)
     }
 }
 
@@ -1669,7 +1732,20 @@ impl Drop for Abort {
 
 #[cfg(test)]
 mod tests {
-    use super::{end_of, lasted};
+    use super::{Back, end_of, keys, lasted};
+
+    #[test]
+    fn escape_only_goes_back() {
+        let escape = keys().into_iter().filter(|key| {
+            let typed = key
+                .keystrokes()
+                .iter()
+                .map(|typed| typed.inner().key.as_str());
+            typed.eq(["escape"])
+        });
+        let actions: Vec<_> = escape.map(|key| key.action().name()).collect();
+        assert_eq!(actions, [gpui_kit::Action::name(&Back)]);
+    }
 
     #[test]
     fn how_long_it_took_is_short() {

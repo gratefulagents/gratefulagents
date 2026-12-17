@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Usage};
+use runner_core::event::{self, Answer, Call, Event, Image, Live, Outcome, Place, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
 use runner_core::plan;
@@ -26,7 +26,7 @@ use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
 use crate::subagents::{self, State, Subagents};
 use crate::theme;
-use crate::tool::{self, Tool, Turn, Work};
+use crate::tool::{self, Tool, Turn};
 
 /// How many finished calls in a row are summed up in one line.
 const MANY: usize = 3;
@@ -35,6 +35,8 @@ const LATEST: usize = 4;
 
 pub struct Transcript {
     pub run: RunId,
+    /// The subagent whose conversation this is, rather than the run's.
+    pub of: Option<Of>,
     runs: Runs,
     /// Where the run works, as shown.
     pub place: SharedString,
@@ -70,17 +72,52 @@ pub struct Transcript {
     pub subagents: Subagents,
     /// The agent's plan, as it last set it.
     plan: Option<Vec<plan::Step>>,
-    /// Whether all of the plan is shown, rather than the step at hand.
-    plan_open: bool,
     /// The run's events so far, without what only shows them, for what
     /// undoing leaves.
     events: Kept,
     _updates: Task<()>,
 }
 
+/// The calls of a subagent's conversation, the first first, and whether the
+/// latest of them is over.
+pub struct Of {
+    pub calls: Vec<String>,
+    over: bool,
+}
+
+impl Of {
+    /// What of `event`, saved in the run, is the subagent's own.
+    fn theirs(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::Subagent { call_id, event, .. } if self.calls.contains(&call_id) => Some(*event),
+            Event::ToolResult { call_id, .. } if self.calls.last() == Some(&call_id) => {
+                self.over = true;
+                None
+            }
+            // Asked to go on, it goes on here.
+            Event::Assistant { calls, .. } => {
+                let goes_on = |call: &&Call| {
+                    let from = call.arguments["goes_on"].as_str().unwrap_or_default();
+                    call.name == runner_core::subagents::TOOL
+                        && self.calls.last().is_some_and(|last| last == from.trim())
+                };
+                if let Some(call) = calls.iter().find(goes_on) {
+                    self.calls.push(call.id.clone());
+                    self.over = false;
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
 enum Row {
-    /// What the user said, with the number of its event.
+    /// What the user said, with the number of its event. In a subagent's
+    /// conversation, what the agent it works for asked of it.
     User(SharedString, Vec<Image>, i64),
+    /// What the user wrote to the run, passed on to a subagent.
+    Wrote(SharedString),
     Reply(Entity<TextViewState>),
     /// The model's summary of its thinking before a reply.
     Thought(String),
@@ -142,6 +179,11 @@ pub enum Undo {
 
 impl EventEmitter<Undo> for Transcript {}
 
+/// The user wants to see the conversation of the subagent of these calls.
+pub struct Open(pub Vec<String>);
+
+impl EventEmitter<Open> for Transcript {}
+
 /// The user answered a question about a call.
 pub struct Answered {
     pub call_id: String,
@@ -153,7 +195,15 @@ pub struct Answered {
 impl EventEmitter<Answered> for Transcript {}
 
 impl Transcript {
-    pub fn new(runs: &Runs, run: RunId, place: SharedString, cx: &mut Context<Self>) -> Self {
+    /// The conversation of `run`, or with `of` that of the subagent of
+    /// those calls.
+    pub fn new(
+        runs: &Runs,
+        run: RunId,
+        place: SharedString,
+        of: Option<Vec<String>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut updates = runs.watch_run(&run);
         let task = cx.spawn(async move |this, cx| {
             while let Some(update) = updates.recv().await {
@@ -170,6 +220,7 @@ impl Transcript {
         .detach();
         Self {
             run,
+            of: of.map(|calls| Of { calls, over: false }),
             runs: runs.clone(),
             place,
             after: 0,
@@ -189,7 +240,6 @@ impl Transcript {
             at_work: true,
             subagents: Subagents::default(),
             plan: None,
-            plan_open: false,
             events: Kept::default(),
             _updates: task,
         }
@@ -197,6 +247,16 @@ impl Transcript {
 
     fn update(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
+            // A subagent's conversation shows only what it saved.
+            Update::Saved { seq, event, .. } if self.of.is_some() => {
+                self.after = seq;
+                let theirs = self.of.as_mut().and_then(|of| of.theirs(event));
+                if let Some(event) = theirs {
+                    self.saved(seq, event, cx);
+                    self.refold(cx);
+                }
+            }
+            Update::Live(_) | Update::Waiting(_) if self.of.is_some() => return,
             Update::Waiting(texts) => {
                 self.waiting = texts.into_iter().map(Into::into).collect();
             }
@@ -232,6 +292,10 @@ impl Transcript {
 
     fn saved(&mut self, seq: i64, event: Event, cx: &mut Context<Self>) {
         match event {
+            Event::User { text, .. } if runner_core::subagents::wrote(&text).is_some() => {
+                let wrote = runner_core::subagents::wrote(&text).unwrap_or_default();
+                self.push(Row::Wrote(theme::quoted(wrote).into()), cx);
+            }
             Event::User { text, images } => {
                 self.drop_live(cx);
                 // What was undone stays so now.
@@ -370,63 +434,15 @@ impl Transcript {
                     self.push(Row::Ended(outcome), cx);
                 }
             }
-            Event::Subagent { call_id, event, .. } => self.subagent(&call_id, *event, cx),
+            // Shown in a view of its own, and its use is the run's.
+            Event::Subagent { event, .. } => {
+                if let Event::Assistant { usage, .. } = *event {
+                    self.spend(usage);
+                }
+            }
             // The user saw that end in the subagent's own work.
             Event::Reported { .. } => {}
         }
-    }
-
-    /// Show what the subagent that the call `id` started saved, under it.
-    fn subagent(&mut self, id: &str, event: Event, cx: &mut Context<Self>) {
-        let seq = self.after;
-        if let Event::Assistant { usage, .. } = &event {
-            // Its use is the run's, but its conversation is its own.
-            self.spend(*usage);
-        }
-        self.change_tool(id, cx, |tool| match event {
-            Event::Assistant { text, calls, .. } => {
-                let text = text.trim();
-                if !text.is_empty() {
-                    tool.work.push(Work::Said(text.to_owned().into()));
-                }
-                let calls = calls.into_iter().map(|call| Box::new(Tool::new(call)));
-                tool.work.extend(calls.map(Work::Call));
-            }
-            Event::Browsed { step } => {
-                let browsed = Box::new(Tool::browsed(seq, &step));
-                tool.work.push(Work::Call(browsed));
-            }
-            Event::ToolResult {
-                call_id,
-                status,
-                output,
-                images,
-            } => {
-                if let Some(step) = tool.step(&call_id) {
-                    step.images = images;
-                    step.result = Some((status, output.trim().to_owned().into()));
-                }
-            }
-            Event::Answered {
-                call_id,
-                answer,
-                by,
-                reason,
-            } => {
-                if let Some(step) = tool.step(&call_id) {
-                    step.answer = Some((by, answer, reason.map(Into::into)));
-                }
-            }
-            // Its task is what the call says, and its end what it reports.
-            Event::User { .. }
-            | Event::Asked { .. }
-            | Event::Finished { .. }
-            | Event::Subagent { .. }
-            | Event::Reported { .. }
-            | Event::Undone { .. }
-            | Event::Redone
-            | Event::Moved { .. } => {}
-        });
     }
 
     /// Follow the run again once its question is over.
@@ -585,8 +601,16 @@ impl Transcript {
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
-    /// What the agent is doing now, in one line.
+    /// What the agent is doing now, in one line: what its subagents do,
+    /// when only they work.
     pub fn doing(&self) -> SharedString {
+        let shown = self.subagents.shown(self.at_work);
+        let working = shown
+            .iter()
+            .any(|one| one.state(self.at_work) == State::Working);
+        if working && !self.subagents.busy() {
+            return self.helping();
+        }
         // What the user writes meanwhile comes after the calls at work.
         let rows = self.rows.iter().rev();
         let rows = rows.filter(|row| !matches!(row, Row::User(..)));
@@ -608,7 +632,7 @@ impl Transcript {
 
     /// How many subagents work, and how many wait for a place.
     fn helping(&self) -> SharedString {
-        let these = self.subagents.this_turn();
+        let these = self.subagents.shown(self.at_work);
         let states = these.iter().map(|one| one.state(self.at_work));
         let (working, waiting) = states.fold((0, 0), |(working, waiting), state| match state {
             State::Working => (working + 1, waiting),
@@ -627,8 +651,9 @@ impl Transcript {
 
     /// Where a call without a result in the row `at` stands.
     fn turn(&self, at: usize) -> Turn {
+        let over = self.of.as_ref().is_some_and(|of| of.over);
         match () {
-            _ if !self.at_work => Turn::Never,
+            _ if !self.at_work || over => Turn::Never,
             _ if self.waits(at) => Turn::Next,
             _ => Turn::Now,
         }
@@ -673,13 +698,7 @@ impl Transcript {
                 .iter()
                 .enumerate()
                 .position(|(at, row)| match row {
-                    Row::Tool(tool) => {
-                        let theirs = tool.work.iter().any(|step| match step {
-                            Work::Call(step) => step.call.id == id,
-                            Work::Said(_) => false,
-                        });
-                        tool.call.id == id || theirs
-                    }
+                    Row::Tool(tool) => tool.call.id == id,
                     Row::User(..) => said_id(at) == id,
                     Row::Thought(_) => thought_id(at) == id,
                     _ => false,
@@ -740,6 +759,7 @@ impl Transcript {
     }
 
     fn render_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let narrow = self.of.is_some();
         let fold = self.fold(at).cloned();
         let folded = fold
             .as_ref()
@@ -749,20 +769,13 @@ impl Transcript {
             .map(|fold| self.render_fold(&fold, !folded, cx));
         if folded {
             return match summary {
-                Some(summary) => column().child(summary).into_any_element(),
+                Some(summary) => column(narrow).child(summary).into_any_element(),
                 None => div().into_any_element(),
             };
         }
         if let Row::Tool(tool) = &mut self.rows[at] {
             if self.open.contains(&tool.call.id) || tool.question.is_some() {
                 tool.prepare(cx);
-            }
-            for step in &mut tool.work {
-                if let Work::Call(step) = step
-                    && self.open.contains(&step.call.id)
-                {
-                    step.prepare(cx);
-                }
             }
             if let Some(question) = &mut tool.question
                 && question.fields.is_none()
@@ -773,7 +786,16 @@ impl Transcript {
         }
         let images = self.render_images(at, cx);
         let row = match &self.rows[at] {
+            Row::User(text, _, _) if self.of.is_some() => self.render_task(at, text, cx),
             Row::User(text, _, seq) => self.render_said(at, text, *seq, images, cx),
+            Row::Wrote(text) => theme::notice(
+                theme::icon(IconName::User, cx),
+                cx.theme().muted_foreground,
+                format!("You wrote to the main agent meanwhile, and it was passed on: “{text}”"),
+                cx,
+            )
+            .py_1()
+            .into_any_element(),
             Row::Thought(thought) => self.render_thought(at, thought, cx),
             Row::Reply(reply) => div()
                 .py_2()
@@ -803,27 +825,13 @@ impl Transcript {
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
-                    let part = self.subagents.part(id);
-                    let call = match part {
-                        Some(part) => self.render_helper(tool, part, open, cx),
+                    let call = match self.subagents.part(id) {
+                        Some(part) => self.render_helper(part, cx),
                         None => tool.render(self.turn(at), open, all, cx),
                     };
-                    let turn = match part.map(|part| part.state(self.at_work)) {
-                        Some(State::Working) => Turn::Now,
-                        _ => Turn::Never,
-                    };
-                    let opened = |id: &str| self.open.contains(id);
-                    let whole = |id: &str| self.open.contains(&whole(id));
-                    let work = open
-                        .then(|| tool.render_work(turn, opened, whole, cx))
-                        .flatten();
                     // In line with what a call shows when it is opened.
                     let images = images.map(|images| images.pl(px(21.)).pt_1().pb_2());
-                    v_flex()
-                        .child(call)
-                        .children(work)
-                        .children(images)
-                        .into_any_element()
+                    v_flex().child(call).children(images).into_any_element()
                 }
             },
             Row::Compacted => {
@@ -838,7 +846,7 @@ impl Transcript {
                     .child(line())
                     .into_any_element()
             }
-            Row::Ended(outcome) => ended(outcome, cx),
+            Row::Ended(outcome) => ended(outcome, self.of.is_some(), cx),
             Row::Undone => self.render_undone(at, cx),
             Row::Moved(to, left) => {
                 let line = || div().flex_1().h_px().bg(cx.theme().border);
@@ -867,18 +875,16 @@ impl Transcript {
                     .into_any_element()
             }
         };
-        column().children(summary).child(row).into_any_element()
+        column(narrow)
+            .children(summary)
+            .child(row)
+            .into_any_element()
     }
 
     /// The row of a call that asked a subagent for something: what it is to
-    /// do, what it does now or came to, and for how long.
-    fn render_helper(
-        &self,
-        tool: &Tool,
-        part: &subagents::Part,
-        open: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    /// do, what it does now or came to, and for how long. It opens its
+    /// conversation.
+    fn render_helper(&self, part: &subagents::Part, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let state = part.state(self.at_work);
         let told = part.told(self.at_work);
@@ -888,17 +894,16 @@ impl Transcript {
         if let Some(took) = &took {
             label.push_str(&format!(", {took}"));
         }
-        let id = tool.call.id.clone();
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
+        let calls = self
+            .subagents
+            .get(&part.call)
+            .map(subagents::Subagent::calls);
+        let calls = calls.unwrap_or_else(|| vec![part.call.clone()]);
         h_flex()
-            .id(SharedString::from(format!("tool-{id}")))
+            .id(SharedString::from(format!("tool-{}", part.call)))
             .group("tool")
             .role(Role::Button)
             .aria_label(label)
-            .aria_expanded(open)
             .tab_index(0)
             .h(px(26.))
             .mx(px(-7.))
@@ -912,7 +917,7 @@ impl Transcript {
             .cursor_pointer()
             .hover(|row| row.bg(theme.list_hover))
             .focus_visible(|row| row.border_color(theme.ring))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(calls.clone()))))
             .child(subagents::glyph(&state, cx))
             .child(
                 div()
@@ -927,95 +932,75 @@ impl Transcript {
             .child(
                 div()
                     .flex_none()
-                    .when(!open, |this| {
-                        this.invisible().group_hover("tool", |this| this.visible())
-                    })
-                    .child(theme::icon(chevron, cx)),
+                    .invisible()
+                    .group_hover("tool", |this| this.visible())
+                    .child(theme::icon(IconName::ChevronRight, cx)),
+            )
+            .test_support()
+            .into_any_element()
+    }
+
+    /// What the agent a subagent works for asked of it, as that agent's
+    /// words: its task, and what more it asked when it had it go on.
+    fn render_task(&self, at: usize, text: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let first = !self.rows[..at]
+            .iter()
+            .any(|row| matches!(row, Row::User(..)));
+        let from = match first {
+            true => "Its task, from the main agent",
+            false => "Then, from the main agent",
+        };
+        let id = said_id(at);
+        let long = text.lines().count() > 14 || text.len() > 1600;
+        let folded = long && !self.open.contains(&id);
+        let label = match folded {
+            true => "Show all",
+            false => "Show less",
+        };
+        v_flex()
+            .w_full()
+            .mt_4()
+            .mb_2()
+            .gap(px(6.))
+            .child(theme::note(cx).child(from))
+            .child(
+                v_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(10.))
+                    .gap_2()
+                    .items_start()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .text_size(theme::READING)
+                    .line_height(relative(1.55))
+                    .text_color(theme.sidebar_foreground)
+                    .child(
+                        div()
+                            .w_full()
+                            .when(folded, |this| this.line_clamp(10).text_ellipsis())
+                            .child(text.clone()),
+                    )
+                    .when(long, |this| {
+                        this.child(
+                            Button::new(SharedString::from(id.clone()))
+                                .ghost()
+                                .xsmall()
+                                .ml(px(-4.))
+                                .text_color(theme.muted_foreground)
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx))),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    /// The agent's plan while some of it is left: the step at hand, opening to
-    /// show every step.
-    fn render_plan(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let steps = self.plan.as_ref()?;
-        let done = steps
-            .iter()
-            .filter(|step| step.status == plan::Status::Completed);
-        let done = done.count();
-        if done == steps.len() {
-            return None;
-        }
-        let theme = cx.theme();
-        let open = self.plan_open;
-        let now = steps
-            .iter()
-            .find(|step| step.status == plan::Status::InProgress)
-            .filter(|_| !open);
-        let counted = format!("Plan, {done} of {} done", steps.len());
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
-        let head = h_flex()
-            .id("plan")
-            .role(Role::Button)
-            .aria_label(counted.clone())
-            .aria_expanded(open)
-            .tab_index(0)
-            .h(px(24.))
-            .mx(px(-7.))
-            .px(px(6.))
-            .gap_2()
-            .rounded(theme.radius)
-            .text_size(theme::SMALL)
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.plan_open = !this.plan_open;
-                cx.notify();
-            }))
-            .child(theme::icon(Extra::ListTodo, cx))
-            .child(div().flex_none().child(counted))
-            .children(now.map(|step| {
-                let step = runner_core::tools::visible(&step.step);
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.foreground)
-                    .child(step)
-            }))
-            .child(div().flex_1())
-            .child(theme::icon(chevron, cx));
-        let mark = |status| match status {
-            plan::Status::Completed => theme::icon(IconName::CircleCheck, cx),
-            plan::Status::InProgress => Icon::new(Extra::CircleDot)
-                .xsmall()
-                .text_color(theme.foreground),
-            plan::Status::Pending => theme::icon(Extra::Circle, cx),
-        };
-        let steps = open.then(|| {
-            v_flex()
-                .pl(px(1.))
-                .pb_1()
-                .children(steps.iter().map(|step| {
-                    let text = runner_core::tools::visible(&step.step);
-                    h_flex()
-                        .gap_2()
-                        .items_start()
-                        .py(px(2.))
-                        .text_size(theme::SMALL)
-                        .line_height(px(17.))
-                        .text_color(match step.status {
-                            plan::Status::InProgress => theme.foreground,
-                            _ => theme.muted_foreground,
-                        })
-                        .child(div().flex_none().mt(px(2.)).child(mark(step.status)))
-                        .child(div().min_w_0().child(text))
-                }))
-        });
-        Some(v_flex().child(head).children(steps).into_any_element())
+    /// The agent's plan, as it last set it.
+    pub fn plan(&self) -> Option<&[plan::Step]> {
+        self.plan.as_deref()
     }
 
     /// One line for the calls in `fold`, which opens to show them.
@@ -1364,13 +1349,17 @@ fn latest_words(thinking: &str) -> String {
     latest.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A row, as wide as text is set.
-fn column() -> Div {
+/// A row, as wide as text is set, with less room around it in the
+/// `narrow` panel.
+fn column(narrow: bool) -> Div {
     v_flex()
         .w_full()
         .max_w(theme::COLUMN)
         .mx_auto()
-        .px_6()
+        .map(|this| match narrow {
+            true => this.px_4(),
+            false => this.px_6(),
+        })
         .items_stretch()
 }
 
@@ -1406,14 +1395,20 @@ fn sentence(text: &str) -> String {
     first.chain(rest).collect()
 }
 
-/// How a turn ended, when it was not simply done.
-fn ended(outcome: &Outcome, cx: &App) -> AnyElement {
+/// How a turn ended, when it was not simply done. A subagent cannot be
+/// told to go on.
+fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (icon, color, text): (_, _, SharedString) = match outcome {
         Outcome::Failed { error } => (
             Icon::new(IconName::CircleX),
             theme.danger,
             sentence(error).into(),
+        ),
+        Outcome::Limit if subagent => (
+            Icon::new(IconName::CircleAlert),
+            theme.warning,
+            "Stopped after too many steps.".into(),
         ),
         Outcome::Limit => (
             Icon::new(IconName::CircleAlert),
@@ -1478,16 +1473,19 @@ impl Render for Transcript {
             true => scroller.jump_button(false),
             false => scroller.with_bottom_fade(cx.theme().background),
         };
-        let plan = self.render_plan(cx);
+        // What a subagent cannot use is the run's to say.
+        let missing = match self.of {
+            Some(_) => Vec::new(),
+            None => missing,
+        };
         v_flex()
             .size_full()
             .child(div().flex_1().min_h_0().child(scroller))
-            .children(plan.map(|plan| column().pt_1().child(plan)))
             .when(!missing.is_empty() || !self.waiting.is_empty(), |this| {
                 let warning = cx.theme().warning;
                 let muted = cx.theme().muted_foreground;
                 this.child(
-                    column()
+                    column(false)
                         .pt_1()
                         .gap_1()
                         .children(
@@ -1515,7 +1513,50 @@ mod tests {
     use runner_core::plan;
     use serde_json::json;
 
-    use super::{Kept, folds, heading, latest_words};
+    use super::{Kept, Of, folds, heading, latest_words};
+
+    #[test]
+    fn a_subagents_conversation_is_what_it_saved_and_goes_on() {
+        let theirs = |id: &str, event: Event| Event::Subagent {
+            call_id: id.into(),
+            event: Box::new(event),
+            from: Default::default(),
+        };
+        let mut of = Of {
+            calls: vec!["a".into()],
+            over: false,
+        };
+        let task = Event::user("Do it.");
+        assert_eq!(of.theirs(theirs("a", task.clone())), Some(task));
+        assert_eq!(of.theirs(theirs("b", Event::user("Not its."))), None);
+        assert_eq!(of.theirs(Event::user("The run's.")), None);
+        let result = Event::ToolResult {
+            call_id: "a".into(),
+            status: runner_core::event::ToolStatus::Ok,
+            output: "Found it.".into(),
+            images: Vec::new(),
+        };
+        assert_eq!(of.theirs(result), None, "its report is what it said");
+        assert!(of.over);
+        let goes_on = Event::Assistant {
+            text: String::new(),
+            calls: vec![Call {
+                id: "b".into(),
+                name: runner_core::subagents::TOOL.into(),
+                arguments: json!({"description": "fix it", "task": "Fix it.", "goes_on": "a"}),
+            }],
+            usage: Default::default(),
+            compacted: false,
+            native: serde_json::Value::Null,
+        };
+        assert_eq!(of.theirs(goes_on), None);
+        assert_eq!(
+            (of.calls.as_slice(), of.over),
+            (&["a".into(), "b".into()][..], false)
+        );
+        let next = Event::user("Fix it.");
+        assert_eq!(of.theirs(theirs("b", next.clone())), Some(next));
+    }
 
     #[test]
     fn the_plan_shown_is_that_of_what_undoing_leaves() {

@@ -15,6 +15,10 @@ use runner_core::tools::visible;
 use crate::theme;
 use crate::tool::Tool;
 
+/// A strip of steps covers at least this many milliseconds, so the first
+/// steps are not drawn as wide as the whole.
+const SPAN: i64 = 12_000;
+
 #[derive(Default)]
 pub struct Subagents {
     /// Each conversation, in the order it was first asked for.
@@ -38,27 +42,38 @@ pub struct Subagent {
     turn: usize,
 }
 
-/// What a subagent did for one call.
+/// What a subagent did for one call. Once it is over it only rests, and can
+/// work again under the same call, as when the user writes to it. How it
+/// stands comes from what it saved itself: its call's result can come before
+/// or after that.
 #[derive(Clone)]
 pub struct Part {
     pub call: String,
     pub name: SharedString,
     asked: usize,
-    /// Whether it began, which is when it saves its task.
+    /// Whether it saved anything of its own yet.
     began: bool,
-    /// When it began, and when its report came, in milliseconds since 1970.
+    /// How its latest work ended, if what it saved last says.
+    finished: Option<Outcome>,
+    /// When its latest work began and ended, in milliseconds since 1970.
     started: Option<i64>,
     ended: Option<i64>,
-    /// What its call came to, the first line of it.
+    /// The first line of what it said last, with no call after it.
+    said: Option<SharedString>,
+    /// What its call came to, the first line of it, and whether that came
+    /// after the last it saved of its own.
     result: Option<(ToolStatus, SharedString)>,
-    finished: Option<Outcome>,
+    result_last: bool,
     steps: Vec<Step>,
+    tokens: u64,
 }
 
 #[derive(Clone)]
 struct Step {
     id: String,
     doing: (SharedString, SharedString, bool),
+    started: Option<i64>,
+    ended: Option<i64>,
     over: bool,
     failed: bool,
 }
@@ -92,6 +107,22 @@ impl Told {
     }
 }
 
+/// A piece of the strip that shows a subagent's steps over time: where it
+/// starts and how wide it is, as parts of the whole.
+#[derive(Debug, PartialEq)]
+pub struct Mark {
+    pub from: f32,
+    pub width: f32,
+    pub how: Look,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Look {
+    Over,
+    Now,
+    Failed,
+}
+
 impl Subagents {
     /// Take in `event`, saved at `at`.
     pub fn saved(&mut self, event: &Event, at: Option<i64>) {
@@ -116,7 +147,7 @@ impl Subagents {
             } => {
                 if let Some(part) = self.part_mut(call_id) {
                     part.result = Some((*status, first_line(output)));
-                    part.ended = at;
+                    part.result_last = true;
                 }
             }
             Event::Subagent { call_id, event, .. } => {
@@ -164,6 +195,12 @@ impl Subagents {
             .find(|part| part.call == call)
     }
 
+    /// Whether the run's own agent is in a turn, rather than resting while
+    /// only a subagent works.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
     /// The subagent that the call `call` is a part of.
     pub fn get(&self, call: &str) -> Option<&Subagent> {
         self.all.get(*self.of.get(call)?)
@@ -174,13 +211,13 @@ impl Subagents {
         parts.iter().rev().find(|part| part.call == call)
     }
 
-    /// Those asked for in the run's latest turn, in the order they were.
-    pub fn this_turn(&self) -> Vec<&Subagent> {
-        let mut these: Vec<&Subagent> = self
-            .all
-            .iter()
-            .filter(|one| one.turn == self.turns)
-            .collect();
+    /// Those asked for in the run's latest turn and those at work, in the
+    /// order they were asked for.
+    pub fn shown(&self, at_work: bool) -> Vec<&Subagent> {
+        let shown = |one: &&Subagent| {
+            one.turn == self.turns || matches!(one.state(at_work), State::Working | State::Waiting)
+        };
+        let mut these: Vec<&Subagent> = self.all.iter().filter(shown).collect();
         these.sort_by_key(|one| one.latest().asked);
         these
     }
@@ -193,8 +230,29 @@ impl Subagent {
             .expect("a subagent is asked for by a call")
     }
 
+    /// The calls of its parts, the first first.
+    pub fn calls(&self) -> Vec<String> {
+        self.parts.iter().map(|part| part.call.clone()).collect()
+    }
+
     pub fn state(&self, at_work: bool) -> State {
         self.latest().state(at_work)
+    }
+
+    /// How long its latest work took, in milliseconds, if that is known.
+    pub fn took(&self, now: i64, at_work: bool) -> Option<i64> {
+        self.latest().took(now, at_work)
+    }
+
+    /// How many calls of tools it made.
+    pub fn steps(&self) -> usize {
+        self.parts.iter().map(|part| part.steps.len()).sum()
+    }
+
+    /// What its model calls read and wrote, added up, as the plan counts
+    /// it: each call reads all of the conversation again.
+    pub fn tokens(&self) -> u64 {
+        self.parts.iter().map(|part| part.tokens).sum()
     }
 }
 
@@ -210,25 +268,45 @@ impl Part {
             name: name.into(),
             asked,
             began: false,
+            finished: None,
             started: None,
             ended: None,
+            said: None,
             result: None,
-            finished: None,
+            result_last: false,
             steps: Vec::new(),
+            tokens: 0,
         }
     }
 
     fn saved(&mut self, event: &Event, at: Option<i64>) {
+        // What the user wrote to the run meanwhile is no work of its own.
+        if let Event::User { text, .. } = event
+            && engine::wrote(text).is_some()
+        {
+            return;
+        }
+        // Work again after it rested: its time is that of this work.
+        if !self.began || self.finished.is_some() {
+            self.started = at;
+            self.ended = None;
+        }
+        self.began = true;
+        self.finished = None;
+        self.result_last = false;
         match event {
-            // Its task, which it saves first, or what the user wrote meanwhile.
-            Event::User { text, .. } if engine::wrote(text).is_none() && !self.began => {
-                self.began = true;
-                self.started = at;
-            }
-            Event::Assistant { calls, .. } => {
+            Event::Assistant {
+                text, calls, usage, ..
+            } => {
+                self.tokens += usage.input_tokens + usage.output_tokens;
+                if calls.is_empty() && !text.trim().is_empty() {
+                    self.said = Some(first_line(text));
+                }
                 let steps = calls.iter().map(|call| Step {
                     id: call.id.clone(),
                     doing: Tool::new(call.clone()).briefly(),
+                    started: at,
+                    ended: None,
                     over: false,
                     failed: false,
                 });
@@ -239,6 +317,7 @@ impl Part {
             } => {
                 let step = self.steps.iter_mut().rev().find(|step| step.id == *call_id);
                 if let Some(step) = step {
+                    step.ended = at;
                     step.over = true;
                     step.failed = *status == ToolStatus::Error;
                 }
@@ -246,39 +325,40 @@ impl Part {
             Event::Browsed { step } => self.steps.push(Step {
                 id: String::new(),
                 doing: Tool::browsed(0, step).briefly(),
+                started: at,
+                ended: at,
                 over: true,
                 failed: false,
             }),
-            Event::Finished { outcome } => self.finished = Some(outcome.clone()),
+            Event::Finished { outcome } => {
+                self.finished = Some(outcome.clone());
+                self.ended = at;
+            }
             _ => {}
         }
     }
 
-    /// Where it stands, `at_work` saying whether the run is: if it is not, a
-    /// part without a result never gets one.
+    /// Where it stands, `at_work` saying whether the run is: if it is not,
+    /// what has not ended never will.
     pub fn state(&self, at_work: bool) -> State {
         let cut = || State::Ended("Cut short: the run stopped unexpectedly".into());
-        // Stopped alone or with the run, or the run stopped unexpectedly.
-        let unbegun = || State::Ended("Stopped before it started".into());
-        match (&self.result, &self.finished) {
-            (Some((ToolStatus::Ok | ToolStatus::Running, _)), _) => State::Done,
-            (Some((ToolStatus::Error, _)), Some(Outcome::Limit)) => {
-                State::Ended("Cut short: it used all its steps".into())
+        match (&self.finished, &self.result) {
+            (Some(Outcome::Done), _) => State::Done,
+            (Some(Outcome::Stopped), _) => State::Ended("You stopped it".into()),
+            (Some(Outcome::Failed { error }), _) => State::Failed(first_line(error)),
+            (Some(Outcome::Limit), _) => State::Ended("Cut short: it used all its steps".into()),
+            // Stopped alone or with the run, or refused, before it started.
+            (None, Some((ToolStatus::Interrupted, _))) if !self.began => {
+                State::Ended("Stopped before it started".into())
             }
-            (Some((ToolStatus::Error, _)), Some(Outcome::Failed { error })) => {
-                State::Failed(first_line(error))
+            (None, Some((ToolStatus::Error, why))) if !self.began => State::Failed(why.clone()),
+            (None, _) if !self.began && at_work => State::Waiting,
+            (None, _) if !self.began => State::Ended("Stopped before it started".into()),
+            // Over without saying so: its runner stopped, or it could not go on.
+            (None, Some((ToolStatus::Interrupted, _))) if self.result_last => cut(),
+            (None, Some((ToolStatus::Error, why))) if self.result_last => {
+                State::Failed(why.clone())
             }
-            (Some((ToolStatus::Error, why)), _) => State::Failed(why.clone()),
-            (Some((ToolStatus::Interrupted, _)), Some(Outcome::Stopped)) => {
-                State::Ended("You stopped it".into())
-            }
-            (Some((ToolStatus::Interrupted, _)), _) | (None, _) if !self.began => {
-                match (&self.result, at_work) {
-                    (None, true) => State::Waiting,
-                    _ => unbegun(),
-                }
-            }
-            (Some((ToolStatus::Interrupted, _)), _) => cut(),
             (None, _) if at_work => State::Working,
             (None, _) => cut(),
         }
@@ -324,19 +404,50 @@ impl Part {
 
     /// The first line of its report, once it is done.
     pub fn report(&self) -> Option<&SharedString> {
-        match &self.result {
-            Some((ToolStatus::Ok, said)) if !said.is_empty() => Some(said),
-            _ => None,
-        }
+        let said = self.said.as_ref().filter(|said| !said.is_empty());
+        said.filter(|_| self.finished == Some(Outcome::Done))
     }
 
-    /// How long it took, in milliseconds: until now while it works.
+    /// How long its latest work took, in milliseconds: until now while it
+    /// works.
     pub fn took(&self, now: i64, at_work: bool) -> Option<i64> {
         let end = match self.state(at_work) {
             State::Working => Some(now),
             _ => self.ended,
         };
         Some((end? - self.started?).max(0))
+    }
+}
+
+impl Part {
+    /// Its steps over the time it took, if that is known.
+    pub fn strip(&self, now: i64, at_work: bool) -> Vec<Mark> {
+        let working = self.state(at_work) == State::Working;
+        let (Some(start), Some(took)) = (self.started, self.took(now, at_work)) else {
+            return Vec::new();
+        };
+        let end = start + took;
+        let span = took.max(SPAN) as f32;
+        let timed = self
+            .steps
+            .iter()
+            .filter_map(|step| Some((step, step.started?)));
+        // Only the steps of its latest work.
+        let timed = timed.filter(|(_, from)| *from >= start);
+        let marks = timed.map(|(step, from)| {
+            let until = step.ended.unwrap_or(end).clamp(from, end);
+            let how = match step {
+                _ if step.failed => Look::Failed,
+                _ if !step.over && working => Look::Now,
+                _ => Look::Over,
+            };
+            Mark {
+                from: (from - start).max(0) as f32 / span,
+                width: (until - from) as f32 / span,
+                how,
+            }
+        });
+        marks.collect()
     }
 }
 
@@ -419,7 +530,7 @@ mod tests {
     use runner_core::event::{Call, Event, Outcome, ToolStatus, Usage};
     use serde_json::json;
 
-    use super::{State, Subagents, first_line};
+    use super::{Look, State, Subagents, first_line};
 
     fn asked(ids: &[&str]) -> Event {
         let calls = ids.iter().map(|id| Call {
@@ -535,7 +646,7 @@ mod tests {
         );
         assert_eq!(state(&subagents, "e", true), State::Waiting, "no place yet");
         let names: Vec<_> = subagents
-            .this_turn()
+            .shown(true)
             .iter()
             .map(|one| one.latest().name.clone())
             .collect();
@@ -608,6 +719,7 @@ mod tests {
             (theirs("a", Event::user("Do it.")), Some(1_000)),
             (theirs("a", ran("a1", "ls")), Some(2_000)),
             (theirs("a", result("a1", ToolStatus::Ok, "")), Some(3_000)),
+            (theirs("a", finished(Outcome::Done)), Some(4_000)),
             (result("a", ToolStatus::Ok, "Found it."), Some(5_000)),
             (finished(Outcome::Done), Some(6_000)),
             (Event::user("Fix it"), Some(10_000)),
@@ -618,13 +730,15 @@ mod tests {
         assert_eq!(one.parts.len(), 2);
         assert_eq!(&*one.latest().name, "Fix what it found");
         assert_eq!(one.state(true), State::Waiting);
-        assert_eq!(subagents.this_turn().len(), 1, "the turn it goes on in");
+        assert_eq!(subagents.shown(true).len(), 1, "the turn it goes on in");
         subagents.saved(&theirs("b", Event::user("Fix it.")), Some(12_000));
         subagents.saved(&theirs("b", ran("b1", "cargo test")), Some(13_000));
         let one = subagents.get("a").unwrap();
+        assert_eq!(one.calls(), ["a", "b"]);
         assert_eq!(one.state(true), State::Working);
-        assert_eq!(one.parts[0].took(20_000, true), Some(4_000));
-        assert_eq!(one.latest().took(20_000, true), Some(8_000));
+        assert_eq!(one.parts[0].took(20_000, true), Some(3_000));
+        assert_eq!(one.took(20_000, true), Some(8_000), "its latest work");
+        assert_eq!((one.steps(), one.tokens()), (2, 2020));
     }
 
     #[test]
@@ -643,9 +757,15 @@ mod tests {
         let mut subagents = fed(&events);
         let part = subagents.part("a").unwrap();
         assert_eq!(part.took(25_000, true), Some(15_000));
-        subagents.saved(&result("a", ToolStatus::Ok, "Done."), Some(30_000));
+        let strip = part.strip(25_000, true);
+        let looks: Vec<&Look> = strip.iter().map(|mark| &mark.how).collect();
+        assert_eq!(looks, [&Look::Failed, &Look::Now]);
+        assert_eq!((strip[0].from, strip[0].width), (2. / 15., 4. / 15.));
+        subagents.saved(&theirs("a", finished(Outcome::Done)), Some(30_000));
+        subagents.saved(&result("a", ToolStatus::Ok, "Done."), Some(31_000));
         let part = subagents.part("a").unwrap();
         assert_eq!(part.took(90_000, true), Some(20_000), "not counting on");
+        assert_eq!(part.strip(90_000, true)[1].how, Look::Over);
         assert_eq!(
             subagents.part("a").unwrap().took(90_000, false),
             Some(20_000)
@@ -662,15 +782,40 @@ mod tests {
         let mut subagents = fed(&[
             (Event::user("Look"), None),
             (asked(&["a"]), None),
+            (theirs("a", Event::user("Do it.")), None),
             (Event::user("Also look at the tests"), None),
         ]);
-        assert_eq!(subagents.this_turn().len(), 1);
+        assert_eq!(subagents.shown(true).len(), 1);
+        subagents.saved(&theirs("a", finished(Outcome::Done)), None);
         subagents.saved(&result("a", ToolStatus::Ok, "Done."), None);
         subagents.saved(&finished(Outcome::Done), None);
-        assert_eq!(subagents.this_turn().len(), 1, "until the next message");
+        assert_eq!(subagents.shown(true).len(), 1, "until the next message");
         subagents.saved(&Event::user("Thanks"), None);
-        assert!(subagents.this_turn().is_empty());
+        assert!(subagents.shown(true).is_empty());
         assert!(subagents.get("a").is_some(), "kept for the conversation");
+    }
+
+    #[test]
+    fn one_that_rested_works_again_when_woken() {
+        let mut subagents = fed(&[
+            (Event::user("Look"), Some(0)),
+            (asked(&["a"]), Some(0)),
+            // Its call's result may come first.
+            (result("a", ToolStatus::Ok, "Started."), Some(500)),
+            (theirs("a", Event::user("Do it.")), Some(1_000)),
+            (theirs("a", said("Found it.", Vec::new())), Some(3_000)),
+            (theirs("a", finished(Outcome::Done)), Some(4_000)),
+            (finished(Outcome::Done), Some(5_000)),
+            (Event::user("Thanks"), Some(6_000)),
+        ]);
+        assert_eq!(state(&subagents, "a", true), State::Done);
+        assert!(subagents.shown(true).is_empty(), "it rests");
+        subagents.saved(&theirs("a", Event::user("Look again")), Some(60_000));
+        assert_eq!(state(&subagents, "a", true), State::Working);
+        assert_eq!(subagents.shown(true).len(), 1, "at work again");
+        let one = subagents.get("a").unwrap();
+        assert_eq!(one.took(70_000, true), Some(10_000), "since it was woken");
+        assert_eq!(one.latest().report(), None);
     }
 
     #[test]

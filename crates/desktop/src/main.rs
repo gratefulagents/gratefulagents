@@ -15,6 +15,7 @@ mod keychain;
 mod manage;
 mod mention;
 mod notify;
+mod panel;
 mod patch;
 mod picker;
 mod plugins;
@@ -223,10 +224,10 @@ fn menus(cx: &mut App) {
             MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items([MenuItem::action(
-            "Show or Hide the Sidebar",
-            app::ToggleSidebar,
-        )]),
+        Menu::new("View").items([
+            MenuItem::action("Show or Hide the Sidebar", app::ToggleSidebar),
+            MenuItem::action("Show or Hide the Panel", app::TogglePanel),
+        ]),
     ]);
 }
 
