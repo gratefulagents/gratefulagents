@@ -30,7 +30,7 @@ const NO_SETUP: &str = "\n\nThis run does not use the user's own Grateful setup 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
 /// sees it, and can stop it. Waiting for a command is not doing the same.
-const MAX_REPEATS: usize = 20;
+const MAX_REPEATS: usize = 5;
 
 pub struct Agent<S, T> {
     pub store: S,
