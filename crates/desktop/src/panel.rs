@@ -31,6 +31,11 @@ const WIDTH: f32 = 400.;
 const LEAST: f32 = 320.;
 /// The least the conversation keeps beside it.
 const CHAT: f32 = 460.;
+/// With more subagents than this, those done and those waiting are a row
+/// each, until it is opened.
+const MANY: usize = 6;
+const DONE: &str = "folded-done";
+const WAITING: &str = "folded-waiting";
 
 /// Whether the panel is wanted, and how wide, as the user left it.
 pub struct Panel {
@@ -468,7 +473,7 @@ impl App {
         let working = count(|state| *state == State::Working);
         let waiting = count(|state| *state == State::Waiting);
         let failed = count(|state| matches!(state, State::Failed(_)));
-        let done = states.len() - working - waiting;
+        let done = states.len() - working - waiting - failed;
         let theme = cx.theme();
         let mut aside = h_flex().gap_1();
         let said = match (working, waiting) {
@@ -481,12 +486,72 @@ impl App {
             let failed = format!("· {failed} failed");
             aside = aside.child(div().text_color(theme.danger).child(failed));
         }
+        // With many, those done and those waiting are a row each until it
+        // is opened. Those that failed or ended otherwise never are.
+        let many = these.len() > MANY;
+        let folded = |state: &State| match state {
+            State::Done => many && !self.unfolded.contains(DONE),
+            State::Waiting => many && !self.unfolded.contains(WAITING),
+            _ => false,
+        };
         let now = crate::sidebar::now();
-        let rows: Vec<AnyElement> = these
+        let mut rows = Vec::new();
+        let done = states
             .iter()
-            .map(|one| self.render_helper_row(one, at_work, now, cx))
-            .collect();
+            .filter(|state| **state == State::Done && folded(state));
+        if let count @ 1.. = done.count() {
+            rows.push(self.render_folded(DONE, State::Done, format!("{count} done"), cx));
+        }
+        for (one, state) in these.iter().zip(&states) {
+            if !folded(state) {
+                rows.push(self.render_helper_row(one, at_work, now, cx));
+            }
+        }
+        let waiting = states
+            .iter()
+            .filter(|state| **state == State::Waiting && folded(state));
+        if let count @ 1.. = waiting.count() {
+            let said = format!("{count} waiting to start");
+            rows.push(self.render_folded(WAITING, State::Waiting, said, cx));
+        }
         Some(section(Some("Subagents"), Some(aside.into_any_element()), cx).children(rows))
+    }
+
+    /// One row for many subagents that stand alike, which opens to show each.
+    fn render_folded(
+        &self,
+        key: &'static str,
+        state: State,
+        said: String,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .id(key)
+            .role(Role::Button)
+            .aria_label(format!("{said}, show each"))
+            .tab_index(0)
+            .h(px(30.))
+            .mx(px(-8.))
+            .px(px(8.))
+            .gap(px(10.))
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(transparent_black())
+            .text_size(px(13.))
+            .text_color(theme.sidebar_foreground)
+            .cursor_pointer()
+            .hover(|this| this.bg(theme.list_hover))
+            .focus_visible(|this| this.border_color(theme.ring))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.unfolded.insert(key);
+                cx.notify();
+            }))
+            .child(subagents::glyph(&state, cx))
+            .child(div().flex_1().min_w_0().truncate().child(said))
+            .child(theme::icon(IconName::ChevronRight, cx))
+            .test_support()
+            .into_any_element()
     }
 
     /// One subagent: its job, what it does now or came to, how long it took,

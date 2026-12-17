@@ -361,6 +361,16 @@ impl Subagent {
         said.filter(|_| self.finished == Some(Outcome::Done))
     }
 
+    /// Whether it began: saved anything of its own.
+    pub fn began(&self) -> bool {
+        self.began
+    }
+
+    /// When its latest work began, if that is known.
+    pub fn started(&self) -> Option<i64> {
+        self.started
+    }
+
     /// How many calls of tools it made.
     pub fn steps(&self) -> usize {
         self.steps.len()

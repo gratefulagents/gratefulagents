@@ -24,9 +24,13 @@ use crate::images::{self, Small};
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
-use crate::subagents::{self, Subagents};
+use crate::subagents::{self, State, Subagents};
 use crate::theme;
 use crate::tool::{self, Tool, Turn};
+
+/// What the line of subagents asked for in a row is called, before the call
+/// of the first.
+const ASKED: &str = "asked ";
 
 /// How many finished calls in a row are summed up in one line.
 const MANY: usize = 3;
@@ -691,10 +695,43 @@ impl Transcript {
         self.remeasure(id, cx);
     }
 
+    /// Whether the row `at` asked a subagent for something.
+    fn helps(&self, at: usize) -> bool {
+        let row = self.rows.get(at);
+        matches!(row, Some(Row::Tool(tool)) if self.subagents.get(&tool.call.id).is_some())
+    }
+
+    /// The rows of the subagents asked for in a row with the one in the row
+    /// `at`, if there are more than one.
+    fn asked_together(&self, at: usize) -> Option<Range<usize>> {
+        let start = (0..=at).rev().take_while(|at| self.helps(*at)).last()?;
+        let end = (at..self.rows.len())
+            .take_while(|at| self.helps(*at))
+            .count()
+            + at;
+        (end - start > 1).then_some(start..end)
+    }
+
+    /// The subagents in `rows`.
+    fn asked(&self, rows: &Range<usize>) -> Vec<&subagents::Subagent> {
+        let calls = self.rows[rows.clone()].iter().filter_map(|row| match row {
+            Row::Tool(tool) => self.subagents.get(&tool.call.id),
+            _ => None,
+        });
+        calls.collect()
+    }
+
     /// Have the rows of what is called `id` drawn at their new height.
     fn remeasure(&mut self, id: &str, cx: &mut Context<Self>) {
         let fold = self.folds.iter().find(|fold| self.fold_id(fold) == id);
-        let rows = fold.cloned().or_else(|| {
+        let asked = id.strip_prefix(ASKED).and_then(|call| {
+            let at = self
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Tool(tool) if tool.call.id == call))?;
+            self.asked_together(at)
+        });
+        let rows = fold.cloned().or(asked).or_else(|| {
             let at = self
                 .rows
                 .iter()
@@ -738,6 +775,8 @@ impl Transcript {
             .iter()
             .enumerate()
             .map(|(at, row)| match row {
+                // Subagents asked for in a row are summed up by themselves.
+                Row::Tool(_) if self.helps(at) => None,
                 Row::Tool(tool) => Some(tool.is_quiet()),
                 // Summed up with the calls it led to, once it is whole.
                 Row::Thought(_) if self.thinking == Some(at) => Some(false),
@@ -762,6 +801,13 @@ impl Transcript {
 
     fn render_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let narrow = self.of.is_some();
+        if let Some(asked) = self.asked_together(at) {
+            return match at == asked.start {
+                true => column(narrow).child(self.render_asked(&asked, cx)),
+                false => div(),
+            }
+            .into_any_element();
+        }
         let fold = self.fold(at).cloned();
         let folded = fold
             .as_ref()
@@ -936,6 +982,102 @@ impl Transcript {
             )
             .test_support()
             .into_any_element()
+    }
+
+    /// One line for subagents asked for in a row: how many, how they stand
+    /// and how long they took together. It opens to show each, with the
+    /// first line of its report, and each opens its conversation.
+    fn render_asked(&self, rows: &Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let asked = self.asked(rows);
+        let states: Vec<State> = asked.iter().map(|one| one.state(self.at_work)).collect();
+        let count =
+            |wanted: fn(&State) -> bool| states.iter().filter(|state| wanted(state)).count();
+        let working = count(|state| *state == State::Working);
+        let waiting = count(|state| *state == State::Waiting);
+        let failed = count(|state| matches!(state, State::Failed(_)));
+        let done = asked.len() - working - waiting - failed;
+        let said = match (working, waiting) {
+            (0, 0) => format!("{done} done"),
+            (working, 0) => format!("{working} working"),
+            (working, waiting) => format!("{working} working · {waiting} waiting"),
+        };
+        let failed = (failed > 0).then(|| format!("{failed} failed"));
+        // From the first start to the last end, if every one that began
+        // says when.
+        let now = crate::sidebar::now();
+        let begun = asked.iter().filter(|one| one.began());
+        let spans: Option<Vec<(i64, i64)>> = begun
+            .map(|one| {
+                Some((
+                    one.started()?,
+                    one.started()? + one.took(now, self.at_work)?,
+                ))
+            })
+            .collect();
+        let took = spans.filter(|spans| !spans.is_empty()).map(|spans| {
+            let from = spans
+                .iter()
+                .map(|(from, _)| *from)
+                .min()
+                .unwrap_or_default();
+            let to = spans.iter().map(|(_, to)| *to).max().unwrap_or_default();
+            crate::app::lasted(to - from)
+        });
+        let first = asked
+            .first()
+            .map(|one| one.call.clone())
+            .unwrap_or_default();
+        let id = format!("{ASKED}{first}");
+        let open = self.open.contains(&id);
+        let what = format!("Asked {} subagents", asked.len());
+        let mut label = format!("{what}, {said}");
+        for more in failed.iter().chain(&took) {
+            label.push_str(&format!(", {more}"));
+        }
+        let theme = cx.theme();
+        let chevron = match open {
+            true => IconName::ChevronDown,
+            false => IconName::ChevronRight,
+        };
+        let line = h_flex()
+            .id(SharedString::from(id.clone()))
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_expanded(open)
+            .tab_index(0)
+            .h(px(26.))
+            .mx(px(-7.))
+            .px(px(6.))
+            .gap_2()
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .cursor_pointer()
+            .hover(|row| row.bg(theme.list_hover))
+            .focus_visible(|row| row.border_color(theme.ring))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
+            .child(theme::icon(chevron, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .text_color(theme.sidebar_foreground)
+                    .child(what),
+            )
+            .child(div().min_w_0().truncate().child(said))
+            .children(failed.map(|failed| div().flex_none().text_color(theme.danger).child(failed)))
+            .child(div().flex_1())
+            .children(took.map(|took| theme::note(cx).flex_none().child(took)))
+            // In line with the times of its rows, which end in a chevron.
+            .child(div().flex_none().w(px(14.)))
+            .test_support();
+        let each = open.then(|| {
+            let asked: Vec<subagents::Subagent> = asked.into_iter().cloned().collect();
+            let rows = asked.iter().map(|one| self.render_helper(one, cx));
+            v_flex().pl(px(21.)).children(rows.collect::<Vec<_>>())
+        });
+        v_flex().child(line).children(each).into_any_element()
     }
 
     /// What the agent a subagent works for asked of it, as that agent's

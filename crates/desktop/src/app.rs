@@ -119,6 +119,8 @@ pub struct App {
     /// The subagents of the run shown that the user stopped, by their calls,
     /// until they are over.
     pub(crate) stopping: HashSet<String>,
+    /// Which rows that stand for many subagents of the run shown were opened.
+    pub(crate) unfolded: HashSet<&'static str>,
     /// Where the user writes to the subagent open in the panel, and what they
     /// had half written to others, by their calls.
     pub(crate) subagent_box: Entity<TextareaState>,
@@ -331,6 +333,7 @@ impl App {
             shown: None,
             opened: None,
             stopping: HashSet::new(),
+            unfolded: HashSet::new(),
             subagent_box,
             drafts: HashMap::new(),
             renaming: None,
@@ -534,6 +537,7 @@ impl App {
         });
         self.opened = None;
         self.stopping.clear();
+        self.unfolded.clear();
         self.run_changed(cx);
         // Read now, for what the button over it says.
         self.review = None;
