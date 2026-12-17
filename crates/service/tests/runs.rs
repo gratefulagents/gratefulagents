@@ -884,6 +884,50 @@ async fn a_reviewer_refusal_and_its_reason_reach_the_model() {
 }
 
 #[tokio::test]
+async fn the_reviewer_can_have_the_user_asked() {
+    let ask = || reviewed("ask", "The user wants to be asked first.");
+    let mut fixture = Fixture::new([
+        asks("c1"),
+        ask(),
+        asks("c2"),
+        ask(),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = fixture.start("Log that it ran, but ask me first").await;
+    asked(&fixture.service, &run, "c1").await;
+    assert_eq!(status(&fixture.service, &run).await, Status::Asking);
+    assert_eq!(times_run(&fixture), 0);
+
+    // The question stays the user's: no reviewer looks at it again.
+    restart(&mut fixture).await;
+    let answer = |id: &'static str, answer| fixture.service.answer(&run.id, id, answer);
+    answer("c1", Answer::Once).await.unwrap();
+    asked(&fixture.service, &run, "c2").await;
+    assert_eq!(times_run(&fixture), 1);
+    answer("c2", Answer::No).await.unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(times_run(&fixture), 1);
+    let (status, output) = result(&updates, "c2");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(output.contains("user did not allow this"), "{output}");
+    let by: Vec<_> = answers(&updates)
+        .into_iter()
+        .map(|(.., by, _)| by)
+        .collect();
+    assert_eq!(by, [Answerer::User, Answerer::User]);
+
+    // It is told what the user said to the first one.
+    let requests = fixture.http.requests();
+    let reviews: Vec<_> = requests.iter().filter(|r| is_review(r)).collect();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(
+        shown(reviews[1])["user_answers"],
+        json!([{"tool": "shell", "action": "echo ran >> log", "answer": "allowed once"}])
+    );
+}
+
+#[tokio::test]
 async fn after_three_refusals_in_a_row_the_user_decides() {
     let deny = || reviewed("deny", "No.");
     let fixture = Fixture::new([

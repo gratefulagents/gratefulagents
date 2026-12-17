@@ -11,7 +11,7 @@ A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a 
 
 ## Decisions
 - ChatGPT only, with the user's own sign-in. Our own loop, and OpenAI's own condensing of long conversations.
-- No modes: the agent works by itself in its sandbox, a reviewer model decides when it wants to go further, and the user is asked only about what the reviewer cannot decide.
+- No modes: the agent works by itself in its sandbox, a reviewer model decides when it wants to go further, and the user is asked only when the reviewer says so or cannot decide.
 - GitHub through a token, not an app.
 - SQLite on the Mac and Postgres in the cloud, behind the same behaviour.
 - Secrets never pass through the model, an event, a log or a command's arguments.

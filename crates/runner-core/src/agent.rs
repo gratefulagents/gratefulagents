@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::chatgpt::{self, ChatGpt, Heard, ModelChoice, Reply};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::picture::{self, Picture, Pictures};
+use crate::review::Review;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
 use crate::{Store, Tokens, plan, review, sandbox, setup, skills};
@@ -706,15 +707,16 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 }
             };
             match review {
-                Ok(None) => {
+                Ok(Review::Stopped) => {
                     let why = halt.not_started(helps.is_some()).into();
                     return Ok(Allowed::No(ToolStatus::Interrupted, why));
                 }
-                Ok(Some(answered)) => {
+                Ok(Review::Answered(answered)) => {
                     self.save(run, vec![answered], &[]).await?;
                     permission_now = run.read(permission);
                 }
                 // The user decides instead.
+                Ok(Review::Ask) => {}
                 Err(_) => unreachable = true,
             }
         }
@@ -1026,9 +1028,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             text.push_str(
                 "\n\n\
                  A reviewer answers those requests in place of the user, judging them by what the \
-                 user asked for, and the user is asked when it cannot decide. If it refuses, you \
-                 are told why: find a safer way that stays within the sandbox, or stop and tell \
-                 the user what you need.",
+                 user asked for, or has the user asked. If they want to be asked first, make the \
+                 request all the same: it is how they are asked. If the reviewer refuses, you are \
+                 told why: find a safer way that stays within the sandbox, or stop and tell the \
+                 user what you need.",
             );
             if !self.tools.rules.is_empty() {
                 let rules = self

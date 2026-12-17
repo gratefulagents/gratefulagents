@@ -1350,6 +1350,32 @@ async fn what_the_user_writes_meanwhile_counts_for_subagents() {
     assert!(last.input().contains(LIMIT));
 }
 
+/// A subagent cannot ask, so it says what it needed, and the agent has the user
+/// asked.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn what_a_subagent_would_have_to_ask_the_agent_asks() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[hands("h1", "Publish it")]),
+        (Who::Agent, 1) => reply(&[escalated("mine", "echo mine > published.txt")]),
+        (Who::Subagent(_), 0) => reply(&[escalated("its", "echo its > published.txt")]),
+        (Who::Subagent(_), _) => says(&ask.output("its")),
+        (Who::Reviewer, _) => decides("ask"),
+        _ => says("Published."),
+    })
+    .await;
+    let run = fixture.start("Publish it, but ask me first").await;
+    let events = settled(&fixture, &run).await;
+    assert_eq!(asks(&events), Some("mine"));
+    assert_eq!(fixture.file("published.txt"), "");
+    let answer = fixture.service.answer(&run.id, "mine", Answer::Once);
+    answer.await.unwrap();
+    let updates = finished(&fixture.service, &run).await;
+    let told = report(&saved(&updates), "h1").to_owned();
+    assert!(told.contains("a subagent cannot ask"), "{told}");
+    assert_eq!(fixture.file("published.txt"), "mine\n");
+}
+
 /// A message that comes as a subagent gives its report must not have it say
 /// something else last.
 #[tokio::test(flavor = "multi_thread")]
