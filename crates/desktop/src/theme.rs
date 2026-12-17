@@ -4,7 +4,8 @@
 //!
 //! The look is near black, with hairlines rather than boxes and grey text
 //! with white for what matters. There is one accent, amber, and it means one
-//! thing: this needs you.
+//! thing: this needs you. A soft blue says only that subagents work, on the
+//! chip over the message box: `base.blue` and `base.blue.light`.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -420,6 +421,13 @@ mod tests {
                 color("primary.foreground"),
                 "it",
                 color("primary.background"),
+                4.5,
+            );
+            check(
+                "the chip of subagents at work",
+                color("base.blue"),
+                "its tint",
+                color("base.blue.light"),
                 4.5,
             );
             check(

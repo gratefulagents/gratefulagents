@@ -1,6 +1,7 @@
 //! Runs on this Mac and in the cloud, offered the same way, so the screens
 //! need not tell them apart beyond showing which is which.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -51,6 +52,8 @@ pub struct Listed {
     pub problem: Option<String>,
     /// The commands its agent left running, each in a line.
     pub commands: Vec<String>,
+    /// The names the user gave its subagents, by the calls that started them.
+    pub subagent_names: BTreeMap<String, String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -541,6 +544,7 @@ fn listed_here(run: &service::Run) -> Listed {
         status: run.status,
         problem: None,
         commands: run.commands.clone(),
+        subagent_names: run.subagent_names.clone(),
         updated_at: run.updated_at,
     }
 }
@@ -569,6 +573,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         },
         problem: run.problem.clone(),
         commands: run.commands.clone(),
+        subagent_names: run.subagent_names.clone(),
         updated_at: run.updated_at,
     }
 }

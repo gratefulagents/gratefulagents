@@ -2,7 +2,7 @@
 //! place, works or is over, what it does now, and for how long. Fed one event
 //! at a time, as the transcript is, so nothing is read twice.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::spinner::Spinner;
@@ -21,37 +21,32 @@ const SPAN: i64 = 12_000;
 
 #[derive(Default)]
 pub struct Subagents {
-    /// Each conversation, in the order it was first asked for.
+    /// Each, in the order it was asked for.
     all: Vec<Subagent>,
-    /// Which conversation each call is a part of.
+    /// Which is which, by the call that started it.
     of: HashMap<String, usize>,
+    /// The names the user gave them, by their calls.
+    names: BTreeMap<String, String>,
     /// The run's turns so far: a message that comes while the agent is not
     /// at work starts one.
     turns: usize,
     busy: bool,
-    /// The calls asked for so far, which keeps rows in that order.
-    asked: usize,
 }
 
-/// One subagent: what it did for the call that started it, and for each that
-/// had it go on.
+/// One subagent, known by the call that started it. Once it is over it only
+/// rests, and can work again, as when the user writes to it. How it stands
+/// comes from what it saved itself: its call's result can come before or
+/// after that.
 #[derive(Clone)]
 pub struct Subagent {
-    pub parts: Vec<Part>,
-    /// The turn its latest part was asked for in.
-    turn: usize,
-}
-
-/// What a subagent did for one call. Once it is over it only rests, and can
-/// work again under the same call, as when the user writes to it. How it
-/// stands comes from what it saved itself: its call's result can come before
-/// or after that.
-#[derive(Clone)]
-pub struct Part {
     pub call: String,
+    /// What it is called: as the user named it, or as its job says.
     pub name: SharedString,
-    asked: usize,
-    /// Whether it saved anything of its own yet.
+    described: SharedString,
+    /// The turn of the run it was asked for in.
+    turn: usize,
+    /// Whether it saved anything of its own yet, other than what the user
+    /// wrote to it.
     began: bool,
     /// How its latest work ended, if what it saved last says.
     finished: Option<Outcome>,
@@ -65,7 +60,9 @@ pub struct Part {
     result: Option<(ToolStatus, SharedString)>,
     result_last: bool,
     steps: Vec<Step>,
-    tokens: u64,
+    /// What its model calls read and wrote, added up, as the plan counts it:
+    /// each call reads all of the conversation again.
+    pub tokens: u64,
 }
 
 #[derive(Clone)]
@@ -136,7 +133,10 @@ impl Subagents {
             Event::Assistant { calls, .. } => {
                 self.busy = true;
                 for call in calls.iter().filter(|call| call.name == TOOL) {
-                    self.ask(call);
+                    let mut one = Subagent::new(call, self.turns);
+                    one.named(self.names.get(&call.id));
+                    self.of.insert(call.id.clone(), self.all.len());
+                    self.all.push(one);
                 }
             }
             Event::ToolResult {
@@ -145,54 +145,36 @@ impl Subagents {
                 output,
                 ..
             } => {
-                if let Some(part) = self.part_mut(call_id) {
-                    part.result = Some((*status, first_line(output)));
-                    part.result_last = true;
+                if let Some(one) = self.get_mut(call_id) {
+                    one.result = Some((*status, first_line(output)));
+                    one.result_last = true;
                 }
             }
-            Event::Subagent { call_id, event, .. } => {
-                if let Some(part) = self.part_mut(call_id) {
-                    part.saved(event, at);
+            Event::Subagent {
+                call_id,
+                event,
+                from,
+            } => {
+                if let Some(one) = self.get_mut(call_id) {
+                    one.saved(event, at, *from == runner_core::event::Sender::User);
                 }
             }
             _ => {}
         }
     }
 
-    fn ask(&mut self, call: &Call) {
-        let part = Part::new(call, self.asked);
-        self.asked += 1;
-        let earlier = goes_on(call).and_then(|from| Some((from, *self.of.get(from)?)));
-        let at = match earlier {
-            Some((from, at)) if self.all[at].latest().call == from => at,
-            // From a part that had already gone on: as the engine tells it,
-            // a conversation of its own from there.
-            Some((from, at)) => {
-                let parts = &self.all[at].parts;
-                let kept = parts.iter().position(|part| part.call == from);
-                let parts = parts[..=kept.unwrap_or_default()].to_vec();
-                self.all.push(Subagent { parts, turn: 0 });
-                self.all.len() - 1
+    /// Call them by the names the user gave them, by their calls.
+    pub fn name(&mut self, names: &BTreeMap<String, String>) {
+        if self.names != *names {
+            for one in &mut self.all {
+                one.named(names.get(&one.call));
             }
-            None => {
-                let parts = Vec::new();
-                self.all.push(Subagent { parts, turn: 0 });
-                self.all.len() - 1
-            }
-        };
-        self.of.insert(call.id.clone(), at);
-        let subagent = &mut self.all[at];
-        subagent.parts.push(part);
-        subagent.turn = self.turns;
+            self.names = names.clone();
+        }
     }
 
-    fn part_mut(&mut self, call: &str) -> Option<&mut Part> {
-        let subagent = self.all.get_mut(*self.of.get(call)?)?;
-        subagent
-            .parts
-            .iter_mut()
-            .rev()
-            .find(|part| part.call == call)
+    fn get_mut(&mut self, call: &str) -> Option<&mut Subagent> {
+        self.all.get_mut(*self.of.get(call)?)
     }
 
     /// Whether the run's own agent is in a turn, rather than resting while
@@ -201,14 +183,9 @@ impl Subagents {
         self.busy
     }
 
-    /// The subagent that the call `call` is a part of.
+    /// The subagent that the call `call` started.
     pub fn get(&self, call: &str) -> Option<&Subagent> {
         self.all.get(*self.of.get(call)?)
-    }
-
-    pub fn part(&self, call: &str) -> Option<&Part> {
-        let parts = &self.get(call)?.parts;
-        parts.iter().rev().find(|part| part.call == call)
     }
 
     /// Those asked for in the run's latest turn and those at work, in the
@@ -217,56 +194,22 @@ impl Subagents {
         let shown = |one: &&Subagent| {
             one.turn == self.turns || matches!(one.state(at_work), State::Working | State::Waiting)
         };
-        let mut these: Vec<&Subagent> = self.all.iter().filter(shown).collect();
-        these.sort_by_key(|one| one.latest().asked);
-        these
+        self.all.iter().filter(shown).collect()
     }
 }
 
 impl Subagent {
-    pub fn latest(&self) -> &Part {
-        self.parts
-            .last()
-            .expect("a subagent is asked for by a call")
-    }
-
-    /// The calls of its parts, the first first.
-    pub fn calls(&self) -> Vec<String> {
-        self.parts.iter().map(|part| part.call.clone()).collect()
-    }
-
-    pub fn state(&self, at_work: bool) -> State {
-        self.latest().state(at_work)
-    }
-
-    /// How long its latest work took, in milliseconds, if that is known.
-    pub fn took(&self, now: i64, at_work: bool) -> Option<i64> {
-        self.latest().took(now, at_work)
-    }
-
-    /// How many calls of tools it made.
-    pub fn steps(&self) -> usize {
-        self.parts.iter().map(|part| part.steps.len()).sum()
-    }
-
-    /// What its model calls read and wrote, added up, as the plan counts
-    /// it: each call reads all of the conversation again.
-    pub fn tokens(&self) -> u64 {
-        self.parts.iter().map(|part| part.tokens).sum()
-    }
-}
-
-impl Part {
-    fn new(call: &Call, asked: usize) -> Self {
+    fn new(call: &Call, turn: usize) -> Self {
         let name = visible(call.arguments["description"].as_str().unwrap_or_default());
-        let name = match name.trim() {
-            "" => "A subagent".to_owned(),
-            name => sentence(name),
+        let name: SharedString = match name.trim() {
+            "" => "A subagent".into(),
+            name => sentence(name).into(),
         };
         Self {
             call: call.id.clone(),
-            name: name.into(),
-            asked,
+            name: name.clone(),
+            described: name,
+            turn,
             began: false,
             finished: None,
             started: None,
@@ -279,19 +222,29 @@ impl Part {
         }
     }
 
-    fn saved(&mut self, event: &Event, at: Option<i64>) {
+    fn named(&mut self, name: Option<&String>) {
+        self.name = match name.map(|name| visible(name)) {
+            Some(name) if !name.trim().is_empty() => name.trim().to_owned().into(),
+            _ => self.described.clone(),
+        };
+    }
+
+    /// Take in what it saved, at `at`, which the user wrote to it if
+    /// `from_user`.
+    fn saved(&mut self, event: &Event, at: Option<i64>, from_user: bool) {
         // What the user wrote to the run meanwhile is no work of its own.
         if let Event::User { text, .. } = event
             && engine::wrote(text).is_some()
         {
             return;
         }
-        // Work again after it rested: its time is that of this work.
+        // Work again after it rested, as when the user wakes it: its time is
+        // that of this work.
         if !self.began || self.finished.is_some() {
             self.started = at;
             self.ended = None;
         }
-        self.began = true;
+        self.began |= !from_user;
         self.finished = None;
         self.result_last = false;
         match event {
@@ -408,6 +361,11 @@ impl Part {
         said.filter(|_| self.finished == Some(Outcome::Done))
     }
 
+    /// How many calls of tools it made.
+    pub fn steps(&self) -> usize {
+        self.steps.len()
+    }
+
     /// How long its latest work took, in milliseconds: until now while it
     /// works.
     pub fn took(&self, now: i64, at_work: bool) -> Option<i64> {
@@ -419,7 +377,7 @@ impl Part {
     }
 }
 
-impl Part {
+impl Subagent {
     /// Its steps over the time it took, if that is known.
     pub fn strip(&self, now: i64, at_work: bool) -> Vec<Mark> {
         let working = self.state(at_work) == State::Working;
@@ -494,10 +452,19 @@ pub fn told(told: &Told, cx: &App) -> Div {
         )
 }
 
-/// The subagent `call` has go on, by the call that started it.
-fn goes_on(call: &Call) -> Option<&str> {
-    let id = call.arguments["goes_on"].as_str()?.trim();
-    (!id.is_empty()).then_some(id)
+/// What the chip over the message box says while subagents work: how many,
+/// and how many wait for a place.
+pub fn at_work(working: usize, waiting: usize) -> Option<String> {
+    let some = |count: usize, one: &str| match count {
+        1 => format!("1 {one}"),
+        _ => format!("{count} {one}s"),
+    };
+    match (working, waiting) {
+        (0, 0) => None,
+        (working, 0) => Some(format!("{} working", some(working, "subagent"))),
+        (0, waiting) => Some(format!("{} waiting", some(waiting, "subagent"))),
+        (working, waiting) => Some(format!("{working} working, {waiting} waiting")),
+    }
 }
 
 /// The first line of what an agent wrote that says something, without the
@@ -630,7 +597,7 @@ mod tests {
         ];
         let subagents = fed(&events.map(|event| (event, None)));
         assert_eq!(state(&subagents, "a", true), State::Working);
-        let doing = |call| subagents.part(call).unwrap().doing(true).unwrap();
+        let doing = |call| subagents.get(call).unwrap().doing(true).unwrap();
         let (verb, what, code) = doing("a");
         assert_eq!(
             (&*verb, &*what, code),
@@ -638,7 +605,7 @@ mod tests {
         );
         assert_eq!(&*doing("b").0, "Thinking", "between steps");
         assert_eq!(state(&subagents, "c", true), State::Done);
-        let report = subagents.part("c").unwrap().report().unwrap();
+        let report = subagents.get("c").unwrap().report().unwrap();
         assert_eq!(&**report, "Two places matter.");
         assert_eq!(
             state(&subagents, "d", true),
@@ -648,7 +615,7 @@ mod tests {
         let names: Vec<_> = subagents
             .shown(true)
             .iter()
-            .map(|one| one.latest().name.clone())
+            .map(|one| one.name.clone())
             .collect();
         assert_eq!(names, ["Do a", "Do b", "Do c", "Do d", "Do e", "Do f"]);
     }
@@ -665,11 +632,11 @@ mod tests {
         // The run stopped unexpectedly: what has no result never gets one.
         let cut = State::Ended("Cut short: the run stopped unexpectedly".into());
         assert_eq!(state(&subagents, "a", false), cut);
-        assert_eq!(subagents.part("a").unwrap().doing(false), None);
+        assert_eq!(subagents.get("a").unwrap().doing(false), None);
         let unbegun = State::Ended("Stopped before it started".into());
         assert_eq!(state(&subagents, "b", false), unbegun);
         assert_eq!(
-            subagents.part("a").unwrap().took(9_000, false),
+            subagents.get("a").unwrap().took(9_000, false),
             None,
             "no time made up"
         );
@@ -707,38 +674,37 @@ mod tests {
     }
 
     #[test]
-    fn one_that_goes_on_is_one_conversation() {
-        let mut goes_on = asked(&["b"]);
-        if let Event::Assistant { calls, .. } = &mut goes_on {
-            calls[0].arguments["goes_on"] = json!("a");
-            calls[0].arguments["description"] = json!("fix what it found");
-        }
-        let events = [
+    fn what_the_user_writes_to_one_wakes_it_under_its_name() {
+        let mine = |text: &str| Event::Subagent {
+            call_id: "a".into(),
+            event: Box::new(Event::user(text)),
+            from: runner_core::event::Sender::User,
+        };
+        let mut subagents = fed(&[
             (Event::user("Look"), Some(0)),
-            (asked(&["a"]), Some(0)),
-            (theirs("a", Event::user("Do it.")), Some(1_000)),
-            (theirs("a", ran("a1", "ls")), Some(2_000)),
-            (theirs("a", result("a1", ToolStatus::Ok, "")), Some(3_000)),
-            (theirs("a", finished(Outcome::Done)), Some(4_000)),
-            (result("a", ToolStatus::Ok, "Found it."), Some(5_000)),
-            (finished(Outcome::Done), Some(6_000)),
-            (Event::user("Fix it"), Some(10_000)),
-            (goes_on, Some(11_000)),
-        ];
-        let mut subagents = fed(&events);
-        let one = subagents.get("b").unwrap();
-        assert_eq!(one.parts.len(), 2);
-        assert_eq!(&*one.latest().name, "Fix what it found");
-        assert_eq!(one.state(true), State::Waiting);
-        assert_eq!(subagents.shown(true).len(), 1, "the turn it goes on in");
-        subagents.saved(&theirs("b", Event::user("Fix it.")), Some(12_000));
-        subagents.saved(&theirs("b", ran("b1", "cargo test")), Some(13_000));
-        let one = subagents.get("a").unwrap();
-        assert_eq!(one.calls(), ["a", "b"]);
-        assert_eq!(one.state(true), State::Working);
-        assert_eq!(one.parts[0].took(20_000, true), Some(3_000));
-        assert_eq!(one.took(20_000, true), Some(8_000), "its latest work");
-        assert_eq!((one.steps(), one.tokens()), (2, 2020));
+            (asked(&["a", "b"]), Some(0)),
+            (mine("Look at the tests too"), Some(500)),
+        ]);
+        assert_eq!(
+            state(&subagents, "a", true),
+            State::Waiting,
+            "theirs is no start"
+        );
+        subagents.saved(&theirs("a", Event::user("Do it.")), Some(1_000));
+        subagents.saved(&theirs("a", finished(Outcome::Done)), Some(2_000));
+        assert_eq!(state(&subagents, "a", true), State::Done);
+        subagents.saved(&mine("Now fix it"), Some(10_000));
+        assert_eq!(state(&subagents, "a", true), State::Working, "woken");
+        let names = [("a".to_owned(), "Tokens".to_owned())].into();
+        subagents.name(&names);
+        let named: Vec<_> = subagents
+            .shown(true)
+            .iter()
+            .map(|one| one.name.clone())
+            .collect();
+        assert_eq!(named, ["Tokens", "Do b"]);
+        subagents.name(&Default::default());
+        assert_eq!(subagents.get("a").unwrap().name, "Do a", "its own again");
     }
 
     #[test]
@@ -755,7 +721,7 @@ mod tests {
             (theirs("a", ran("a2", "cargo test")), Some(18_000)),
         ];
         let mut subagents = fed(&events);
-        let part = subagents.part("a").unwrap();
+        let part = subagents.get("a").unwrap();
         assert_eq!(part.took(25_000, true), Some(15_000));
         let strip = part.strip(25_000, true);
         let looks: Vec<&Look> = strip.iter().map(|mark| &mark.how).collect();
@@ -763,18 +729,18 @@ mod tests {
         assert_eq!((strip[0].from, strip[0].width), (2. / 15., 4. / 15.));
         subagents.saved(&theirs("a", finished(Outcome::Done)), Some(30_000));
         subagents.saved(&result("a", ToolStatus::Ok, "Done."), Some(31_000));
-        let part = subagents.part("a").unwrap();
+        let part = subagents.get("a").unwrap();
         assert_eq!(part.took(90_000, true), Some(20_000), "not counting on");
         assert_eq!(part.strip(90_000, true)[1].how, Look::Over);
         assert_eq!(
-            subagents.part("a").unwrap().took(90_000, false),
+            subagents.get("a").unwrap().took(90_000, false),
             Some(20_000)
         );
         let unknown = fed(&[
             (asked(&["a"]), None),
             (theirs("a", Event::user("Do it.")), None),
         ]);
-        assert_eq!(unknown.part("a").unwrap().took(90_000, true), None);
+        assert_eq!(unknown.get("a").unwrap().took(90_000, true), None);
     }
 
     #[test]
@@ -815,7 +781,7 @@ mod tests {
         assert_eq!(subagents.shown(true).len(), 1, "at work again");
         let one = subagents.get("a").unwrap();
         assert_eq!(one.took(70_000, true), Some(10_000), "since it was woken");
-        assert_eq!(one.latest().report(), None);
+        assert_eq!(one.report(), None);
     }
 
     #[test]
@@ -825,6 +791,22 @@ mod tests {
                     with your part:\n\nAlso the tests";
         assert_eq!(runner_core::subagents::wrote(note), Some("Also the tests"));
         assert_eq!(runner_core::subagents::wrote("Do it."), None);
+    }
+
+    #[test]
+    fn the_chip_counts_those_at_work() {
+        let said = [(0, 0), (1, 0), (2, 0), (4, 2), (0, 1)]
+            .map(|(working, waiting)| super::at_work(working, waiting).unwrap_or_default());
+        assert_eq!(
+            said,
+            [
+                "",
+                "1 subagent working",
+                "2 subagents working",
+                "4 working, 2 waiting",
+                "1 subagent waiting"
+            ]
+        );
     }
 
     #[test]

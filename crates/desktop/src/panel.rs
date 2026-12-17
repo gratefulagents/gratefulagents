@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::Selectable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -152,10 +153,10 @@ impl App {
         cx.notify();
     }
 
-    /// Show the conversation of the subagent of `calls` in the panel.
+    /// Show the conversation of the subagent of `call` in the panel.
     pub(crate) fn open_subagent(
         &mut self,
-        calls: Vec<String>,
+        call: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -165,7 +166,7 @@ impl App {
         let (run, place) = (shown.run.clone(), shown.place.clone());
         let (working, at_work) = (shown.working, shown.at_work);
         let opened = cx.new(|cx| {
-            let mut opened = Transcript::new(&self.runs, run, place, Some(calls), cx);
+            let mut opened = Transcript::new(&self.runs, run, place, Some(call), cx);
             (opened.working, opened.at_work) = (working, at_work);
             opened
         });
@@ -188,7 +189,7 @@ impl App {
     fn opened_subagent<'a>(&'a self, cx: &'a gpui_kit::App) -> Option<&'a Subagent> {
         let of = self.opened.as_ref()?.read(cx).of.as_ref()?;
         let shown = self.shown.as_ref()?.read(cx);
-        shown.subagents.get(of.calls.last()?)
+        shown.subagents.get(&of.call)
     }
 
     /// The button over a run that shows the panel, or hides it.
@@ -393,19 +394,18 @@ impl App {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let part = one.latest();
         let state = one.state(at_work);
-        let told = part.told(at_work);
+        let told = one.told(at_work);
         let took = one.took(now, at_work).map(lasted);
-        let mut label = format!("{}, {}", part.name, told.plain());
+        let mut label = format!("{}, {}", one.name, told.plain());
         if let Some(took) = &took {
             label.push_str(&format!(", {took}"));
         }
         let live = matches!(state, State::Working | State::Waiting);
-        let calls = one.calls();
-        let marks = part.strip(now, at_work);
+        let call = one.call.clone();
+        let marks = one.strip(now, at_work);
         v_flex()
-            .id(SharedString::from(format!("subagent-{}", part.call)))
+            .id(SharedString::from(format!("subagent-{}", one.call)))
             .role(Role::Button)
             .aria_label(label)
             .tab_index(0)
@@ -420,7 +420,7 @@ impl App {
             .hover(|this| this.bg(theme.list_hover))
             .focus_visible(|this| this.border_color(theme.ring))
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_subagent(calls.clone(), window, cx);
+                this.open_subagent(call.clone(), window, cx);
             }))
             .child(
                 h_flex()
@@ -436,7 +436,7 @@ impl App {
                                 true => theme.foreground,
                                 false => theme.sidebar_foreground,
                             })
-                            .child(part.name.clone()),
+                            .child(one.name.clone()),
                     )
                     .children(took.map(|took| theme::note(cx).flex_none().child(took))),
             )
@@ -491,9 +491,8 @@ impl App {
             .as_ref()
             .is_some_and(|shown| shown.read(cx).at_work);
         let header = self.opened_subagent(cx).map(|one| {
-            let part = one.latest();
             let state = one.state(at_work);
-            let told = part.told(at_work);
+            let told = one.told(at_work);
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
             let mut more = String::new();
             match one.steps() {
@@ -501,8 +500,8 @@ impl App {
                 1 => more.push_str(" · 1 step"),
                 steps => more.push_str(&format!(" · {steps} steps")),
             }
-            if one.tokens() > 0 {
-                more.push_str(&format!(" · {} tokens", tokens(one.tokens())));
+            if one.tokens > 0 {
+                more.push_str(&format!(" · {} tokens", tokens(one.tokens)));
             }
             let back = Button::new("panel-back")
                 .ghost()
@@ -532,7 +531,7 @@ impl App {
                                 .min_w_0()
                                 .truncate()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child(part.name.clone()),
+                                .child(one.name.clone()),
                         )
                         .children(took.map(|took| theme::note(cx).flex_none().child(took))),
                 )
@@ -551,6 +550,49 @@ impl App {
             .children(header)
             .child(div().flex_1().min_h_0().child(opened.clone()))
             .into_any_element()
+    }
+
+    /// Over the message box while subagents work: how many, which opens the
+    /// panel at its list.
+    pub(crate) fn render_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let shown = self.shown.as_ref()?.read(cx);
+        let at_work = shown.at_work;
+        let these = shown.subagents.shown(at_work);
+        let live: Vec<(State, SharedString)> = these
+            .iter()
+            .map(|one| (one.state(at_work), one.name.clone()))
+            .filter(|(state, _)| matches!(state, State::Working | State::Waiting))
+            .collect();
+        let working = live.iter().filter(|(state, _)| *state == State::Working);
+        let working = working.count();
+        let said = subagents::at_work(working, live.len() - working)?;
+        let names: Vec<&str> = live.iter().map(|(_, name)| &**name).collect();
+        let names = SharedString::from(names.join("\n"));
+        let theme = cx.theme();
+        let chip = h_flex()
+            .id("subagents-chip")
+            .role(Role::Button)
+            .aria_label(format!("{said}: {}", names.replace('\n', ", ")))
+            .tab_index(0)
+            .h(px(24.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(transparent_black())
+            .bg(theme.blue_light)
+            .text_color(theme.blue)
+            .text_size(px(13.))
+            .cursor_pointer()
+            .hover(|this| this.border_color(theme.blue.opacity(0.35)))
+            .focus_visible(|this| this.border_color(theme.ring))
+            .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.opened = None;
+                this.open_panel(window, cx);
+            }))
+            .child(said)
+            .test_support();
+        Some(h_flex().child(chip).into_any_element())
     }
 
     /// The agent's plan while some of it is left, above the message box:

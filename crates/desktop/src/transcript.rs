@@ -14,7 +14,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::is_web;
-use runner_core::event::{self, Answer, Call, Event, Image, Live, Outcome, Place, Usage};
+use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Usage};
 use runner_core::mcp::Status;
 use runner_core::picture::Picture;
 use runner_core::plan;
@@ -24,7 +24,7 @@ use crate::images::{self, Small};
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
-use crate::subagents::{self, State, Subagents};
+use crate::subagents::{self, Subagents};
 use crate::theme;
 use crate::tool::{self, Tool, Turn};
 
@@ -70,6 +70,9 @@ pub struct Transcript {
     pub at_work: bool,
     /// Its subagents, as its events tell.
     pub subagents: Subagents,
+    /// Whether the agent's turn is over, and nothing but subagents saved
+    /// since.
+    rested: bool,
     /// The agent's plan, as it last set it.
     plan: Option<Vec<plan::Step>>,
     /// The run's events so far, without what only shows them, for what
@@ -78,34 +81,25 @@ pub struct Transcript {
     _updates: Task<()>,
 }
 
-/// The calls of a subagent's conversation, the first first, and whether the
-/// latest of them is over.
+/// The subagent whose conversation is shown, by the call that started it,
+/// and whether it rests.
 pub struct Of {
-    pub calls: Vec<String>,
+    pub call: String,
     over: bool,
 }
 
 impl Of {
-    /// What of `event`, saved in the run, is the subagent's own.
-    fn theirs(&mut self, event: Event) -> Option<Event> {
+    /// What of `event`, saved in the run, is the subagent's own, and whether
+    /// the user wrote it.
+    fn theirs(&mut self, event: Event) -> Option<(Event, bool)> {
         match event {
-            Event::Subagent { call_id, event, .. } if self.calls.contains(&call_id) => Some(*event),
-            Event::ToolResult { call_id, .. } if self.calls.last() == Some(&call_id) => {
-                self.over = true;
-                None
-            }
-            // Asked to go on, it goes on here.
-            Event::Assistant { calls, .. } => {
-                let goes_on = |call: &&Call| {
-                    let from = call.arguments["goes_on"].as_str().unwrap_or_default();
-                    call.name == runner_core::subagents::TOOL
-                        && self.calls.last().is_some_and(|last| last == from.trim())
-                };
-                if let Some(call) = calls.iter().find(goes_on) {
-                    self.calls.push(call.id.clone());
-                    self.over = false;
-                }
-                None
+            Event::Subagent {
+                call_id,
+                event,
+                from,
+            } if call_id == self.call => {
+                self.over = matches!(*event, Event::Finished { .. });
+                Some((*event, from == runner_core::event::Sender::User))
             }
             _ => None,
         }
@@ -113,9 +107,10 @@ impl Of {
 }
 
 enum Row {
-    /// What the user said, with the number of its event. In a subagent's
-    /// conversation, what the agent it works for asked of it.
+    /// What the user said, with the number of its event.
     User(SharedString, Vec<Image>, i64),
+    /// In a subagent's conversation, what the agent it works for asked of it.
+    Task(SharedString),
     /// What the user wrote to the run, passed on to a subagent.
     Wrote(SharedString),
     Reply(Entity<TextViewState>),
@@ -179,8 +174,8 @@ pub enum Undo {
 
 impl EventEmitter<Undo> for Transcript {}
 
-/// The user wants to see the conversation of the subagent of these calls.
-pub struct Open(pub Vec<String>);
+/// The user wants to see the conversation of the subagent of this call.
+pub struct Open(pub String);
 
 impl EventEmitter<Open> for Transcript {}
 
@@ -195,13 +190,13 @@ pub struct Answered {
 impl EventEmitter<Answered> for Transcript {}
 
 impl Transcript {
-    /// The conversation of `run`, or with `of` that of the subagent of
-    /// those calls.
+    /// The conversation of `run`, or with `of` that of the subagent of that
+    /// call.
     pub fn new(
         runs: &Runs,
         run: RunId,
         place: SharedString,
-        of: Option<Vec<String>>,
+        of: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut updates = runs.watch_run(&run);
@@ -220,7 +215,7 @@ impl Transcript {
         .detach();
         Self {
             run,
-            of: of.map(|calls| Of { calls, over: false }),
+            of: of.map(|call| Of { call, over: false }),
             runs: runs.clone(),
             place,
             after: 0,
@@ -239,6 +234,7 @@ impl Transcript {
             working: false,
             at_work: true,
             subagents: Subagents::default(),
+            rested: false,
             plan: None,
             events: Kept::default(),
             _updates: task,
@@ -250,11 +246,21 @@ impl Transcript {
             // A subagent's conversation shows only what it saved.
             Update::Saved { seq, event, .. } if self.of.is_some() => {
                 self.after = seq;
-                let theirs = self.of.as_mut().and_then(|of| of.theirs(event));
-                if let Some(event) = theirs {
-                    self.saved(seq, event, cx);
-                    self.refold(cx);
+                match self.of.as_mut().and_then(|of| of.theirs(event)) {
+                    Some((Event::User { text, .. }, false))
+                        if runner_core::subagents::wrote(&text).is_none() =>
+                    {
+                        self.push(Row::Task(text.into()), cx);
+                    }
+                    Some((event, from_user)) => {
+                        if let (Event::User { text, .. }, true) = (&event, from_user) {
+                            self.waiting.retain(|waiting| waiting != text);
+                        }
+                        self.saved(seq, event, cx);
+                    }
+                    None => return,
                 }
+                self.refold(cx);
             }
             Update::Live(_) | Update::Waiting(_) if self.of.is_some() => return,
             Update::Waiting(texts) => {
@@ -279,6 +285,9 @@ impl Transcript {
             Update::Saved { seq, event, at } => {
                 self.after = seq;
                 self.subagents.saved(&event, at);
+                if !matches!(event, Event::Subagent { .. } | Event::Finished { .. }) {
+                    self.rested = false;
+                }
                 let planned = self.events.saved(&event);
                 self.saved(seq, event, cx);
                 if let Some(plan) = planned {
@@ -430,7 +439,10 @@ impl Transcript {
             }
             Event::Finished { outcome } => {
                 self.drop_live(cx);
-                if outcome != Outcome::Done {
+                // Only a subagent the user woke worked: the run ends again as
+                // it had.
+                let again = std::mem::replace(&mut self.rested, true);
+                if outcome != Outcome::Done && !again {
                     self.push(Row::Ended(outcome), cx);
                 }
             }
@@ -601,16 +613,13 @@ impl Transcript {
             .update(cx, |scroller, cx| scroller.scroll_to_end(cx));
     }
 
-    /// What the agent is doing now, in one line: what its subagents do,
-    /// when only they work.
+    /// Whether the run's own agent rests, while only subagents may work.
+    pub fn resting(&self) -> bool {
+        !self.subagents.busy()
+    }
+
+    /// What the agent is doing now, in one line.
     pub fn doing(&self) -> SharedString {
-        let shown = self.subagents.shown(self.at_work);
-        let working = shown
-            .iter()
-            .any(|one| one.state(self.at_work) == State::Working);
-        if working && !self.subagents.busy() {
-            return self.helping();
-        }
         // What the user writes meanwhile comes after the calls at work.
         let rows = self.rows.iter().rev();
         let rows = rows.filter(|row| !matches!(row, Row::User(..)));
@@ -623,29 +632,12 @@ impl Transcript {
             _ => None,
         });
         match latest.filter(|tool| tool.result.is_none()).last() {
-            Some(tool) if tool.call.name == runner_core::subagents::TOOL => self.helping(),
+            Some(tool) if tool.call.name == runner_core::subagents::TOOL => {
+                "Waiting for subagents".into()
+            }
             Some(tool) => tool.doing(),
             None if self.live => "Writing".into(),
             None => thinking.unwrap_or_else(|| "Thinking".into()).into(),
-        }
-    }
-
-    /// How many subagents work, and how many wait for a place.
-    fn helping(&self) -> SharedString {
-        let these = self.subagents.shown(self.at_work);
-        let states = these.iter().map(|one| one.state(self.at_work));
-        let (working, waiting) = states.fold((0, 0), |(working, waiting), state| match state {
-            State::Working => (working + 1, waiting),
-            State::Waiting => (working, waiting + 1),
-            _ => (working, waiting),
-        });
-        let working = match working {
-            1 => "1 subagent working".to_owned(),
-            _ => format!("{working} subagents working"),
-        };
-        match waiting {
-            0 => working.into(),
-            _ => format!("{working}, {waiting} waiting").into(),
         }
     }
 
@@ -699,7 +691,7 @@ impl Transcript {
                 .enumerate()
                 .position(|(at, row)| match row {
                     Row::Tool(tool) => tool.call.id == id,
-                    Row::User(..) => said_id(at) == id,
+                    Row::User(..) | Row::Task(_) => said_id(at) == id,
                     Row::Thought(_) => thought_id(at) == id,
                     _ => false,
                 })?;
@@ -786,7 +778,7 @@ impl Transcript {
         }
         let images = self.render_images(at, cx);
         let row = match &self.rows[at] {
-            Row::User(text, _, _) if self.of.is_some() => self.render_task(at, text, cx),
+            Row::Task(text) => self.render_task(at, text, cx),
             Row::User(text, _, seq) => self.render_said(at, text, *seq, images, cx),
             Row::Wrote(text) => theme::notice(
                 theme::icon(IconName::User, cx),
@@ -825,8 +817,8 @@ impl Transcript {
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
-                    let call = match self.subagents.part(id) {
-                        Some(part) => self.render_helper(part, cx),
+                    let call = match self.subagents.get(id) {
+                        Some(one) => self.render_helper(one, cx),
                         None => tool.render(self.turn(at), open, all, cx),
                     };
                     // In line with what a call shows when it is opened.
@@ -884,23 +876,19 @@ impl Transcript {
     /// The row of a call that asked a subagent for something: what it is to
     /// do, what it does now or came to, and for how long. It opens its
     /// conversation.
-    fn render_helper(&self, part: &subagents::Part, cx: &mut Context<Self>) -> AnyElement {
+    fn render_helper(&self, one: &subagents::Subagent, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let state = part.state(self.at_work);
-        let told = part.told(self.at_work);
-        let took = part.took(crate::sidebar::now(), self.at_work);
+        let state = one.state(self.at_work);
+        let told = one.told(self.at_work);
+        let took = one.took(crate::sidebar::now(), self.at_work);
         let took = took.map(crate::app::lasted);
-        let mut label = format!("{}, {}", part.name, told.plain());
+        let mut label = format!("{}, {}", one.name, told.plain());
         if let Some(took) = &took {
             label.push_str(&format!(", {took}"));
         }
-        let calls = self
-            .subagents
-            .get(&part.call)
-            .map(subagents::Subagent::calls);
-        let calls = calls.unwrap_or_else(|| vec![part.call.clone()]);
+        let call = one.call.clone();
         h_flex()
-            .id(SharedString::from(format!("tool-{}", part.call)))
+            .id(SharedString::from(format!("tool-{}", one.call)))
             .group("tool")
             .role(Role::Button)
             .aria_label(label)
@@ -917,7 +905,7 @@ impl Transcript {
             .cursor_pointer()
             .hover(|row| row.bg(theme.list_hover))
             .focus_visible(|row| row.border_color(theme.ring))
-            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(calls.clone()))))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(call.clone()))))
             .child(subagents::glyph(&state, cx))
             .child(
                 div()
@@ -925,7 +913,7 @@ impl Transcript {
                     .max_w(relative(0.6))
                     .truncate()
                     .text_color(theme.sidebar_foreground)
-                    .child(part.name.clone()),
+                    .child(one.name.clone()),
             )
             .child(subagents::told(&told, cx).flex_1())
             .children(took.map(|took| theme::note(cx).flex_none().child(took)))
@@ -946,7 +934,7 @@ impl Transcript {
         let theme = cx.theme();
         let first = !self.rows[..at]
             .iter()
-            .any(|row| matches!(row, Row::User(..)));
+            .any(|row| matches!(row, Row::Task(_)));
         let from = match first {
             true => "Its task, from the main agent",
             false => "Then, from the main agent",
@@ -1232,7 +1220,7 @@ impl Transcript {
         let last = !self.rows[at + 1..]
             .iter()
             .any(|row| matches!(row, Row::User(..) | Row::Undone | Row::Moved(..)));
-        let undo = (last && !self.working).then(|| {
+        let undo = (last && !self.working && self.of.is_none()).then(|| {
             Button::new(("undo", at))
                 .ghost()
                 .xsmall()
@@ -1516,46 +1504,37 @@ mod tests {
     use super::{Kept, Of, folds, heading, latest_words};
 
     #[test]
-    fn a_subagents_conversation_is_what_it_saved_and_goes_on() {
-        let theirs = |id: &str, event: Event| Event::Subagent {
+    fn a_subagents_conversation_is_what_it_saved() {
+        let theirs = |id: &str, event: Event, mine: bool| Event::Subagent {
             call_id: id.into(),
             event: Box::new(event),
-            from: Default::default(),
+            from: match mine {
+                true => runner_core::event::Sender::User,
+                false => runner_core::event::Sender::Itself,
+            },
         };
         let mut of = Of {
-            calls: vec!["a".into()],
+            call: "a".into(),
             over: false,
         };
         let task = Event::user("Do it.");
-        assert_eq!(of.theirs(theirs("a", task.clone())), Some(task));
-        assert_eq!(of.theirs(theirs("b", Event::user("Not its."))), None);
-        assert_eq!(of.theirs(Event::user("The run's.")), None);
-        let result = Event::ToolResult {
-            call_id: "a".into(),
-            status: runner_core::event::ToolStatus::Ok,
-            output: "Found it.".into(),
-            images: Vec::new(),
-        };
-        assert_eq!(of.theirs(result), None, "its report is what it said");
-        assert!(of.over);
-        let goes_on = Event::Assistant {
-            text: String::new(),
-            calls: vec![Call {
-                id: "b".into(),
-                name: runner_core::subagents::TOOL.into(),
-                arguments: json!({"description": "fix it", "task": "Fix it.", "goes_on": "a"}),
-            }],
-            usage: Default::default(),
-            compacted: false,
-            native: serde_json::Value::Null,
-        };
-        assert_eq!(of.theirs(goes_on), None);
         assert_eq!(
-            (of.calls.as_slice(), of.over),
-            (&["a".into(), "b".into()][..], false)
+            of.theirs(theirs("a", task.clone(), false)),
+            Some((task, false))
         );
-        let next = Event::user("Fix it.");
-        assert_eq!(of.theirs(theirs("b", next.clone())), Some(next));
+        assert_eq!(of.theirs(theirs("b", Event::user("Not its."), false)), None);
+        assert_eq!(of.theirs(Event::user("The run's.")), None);
+        let done = Event::Finished {
+            outcome: Outcome::Done,
+        };
+        assert!(of.theirs(theirs("a", done, false)).is_some());
+        assert!(of.over, "it rests");
+        let mine = Event::user("Look again.");
+        assert_eq!(
+            of.theirs(theirs("a", mine.clone(), true)),
+            Some((mine, true))
+        );
+        assert!(!of.over, "woken");
     }
 
     #[test]

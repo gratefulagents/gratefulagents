@@ -401,7 +401,7 @@ impl App {
             self.read_limits(cx);
         }
         self.review_changed(turn_ended, cx);
-        self.at_work_changed(cx);
+        self.run_changed(cx);
         if was_there && self.shown_run(cx).is_none() {
             // It was deleted, here or elsewhere.
             self.turn_to(None, window, cx);
@@ -420,12 +420,16 @@ impl App {
         cx.notify();
     }
 
-    /// Tell the run shown whether it is at work. Undoing waits for the
-    /// agent, not for an answer. One not listed yet was just started.
-    fn at_work_changed(&mut self, cx: &mut Context<Self>) {
+    /// Tell the run shown whether it is at work, and what its subagents are
+    /// called. Undoing waits for the agent, not for an answer. One not
+    /// listed yet was just started.
+    fn run_changed(&mut self, cx: &mut Context<Self>) {
         let run = self.shown_run(cx);
         let working = run.is_none_or(|run| run.status == Status::Running);
         let busy = run.is_none_or(at_work);
+        let names = run
+            .map(|run| run.subagent_names.clone())
+            .unwrap_or_default();
         for shown in self.shown.iter().chain(&self.opened) {
             if (shown.read(cx).working, shown.read(cx).at_work) != (working, busy) {
                 shown.update(cx, |shown, cx| {
@@ -434,6 +438,9 @@ impl App {
                     cx.notify();
                 });
             }
+        }
+        if let Some(shown) = &self.shown {
+            shown.update(cx, |shown, _| shown.subagents.name(&names));
         }
     }
 
@@ -501,7 +508,7 @@ impl App {
             cx.new(|cx| Transcript::new(&self.runs, run, place, None, cx))
         });
         self.opened = None;
-        self.at_work_changed(cx);
+        self.run_changed(cx);
         // Read now, for what the button over it says.
         self.review = None;
         self.reviewing = false;
@@ -535,8 +542,8 @@ impl App {
             })
         });
         self._open = self.shown.as_ref().map(|shown| {
-            cx.subscribe_in(shown, window, |this, _, Open(calls), window, cx| {
-                this.open_subagent(calls.clone(), window, cx);
+            cx.subscribe_in(shown, window, |this, _, Open(call), window, cx| {
+                this.open_subagent(call.clone(), window, cx);
             })
         });
         self.undone = None;
@@ -1256,11 +1263,13 @@ impl App {
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
         let plan = self.render_plan_line(cx).filter(|_| !self.panel_shown);
+        let chip = self.render_chip(cx);
         v_flex()
             .w_full()
             .gap_2()
             .children(self.render_notes(cx))
             .children(plan)
+            .children(chip)
             .child(
                 v_flex()
                     .id("composer")
@@ -1373,7 +1382,12 @@ impl App {
                 .child("Waiting for your answer")
                 .into_any_element();
         }
-        let doing = self.shown.as_ref().map(|shown| shown.read(cx).doing());
+        let shown = self.shown.as_ref().map(|shown| shown.read(cx));
+        // At work only because a subagent is: the chip says so.
+        if shown.is_some_and(Transcript::resting) {
+            return div().into_any_element();
+        }
+        let doing = shown.map(Transcript::doing);
         let since = self.since.get(&run.id).copied().flatten();
         h_flex()
             .w_full()

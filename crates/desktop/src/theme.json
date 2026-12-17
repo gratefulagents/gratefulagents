@@ -42,6 +42,8 @@
         "success.foreground": "#121212",
         "info.background": "#9c9c9c",
         "info.foreground": "#121212",
+        "base.blue": "#86aee0",
+        "base.blue.light": "#16212d",
 
         "link": "#ededed",
         "link.hover": "#ffffff",
@@ -182,6 +184,8 @@
         "success.foreground": "#ffffff",
         "info.background": "#656565",
         "info.foreground": "#ffffff",
+        "base.blue": "#2d5d9c",
+        "base.blue.light": "#e6eef9",
 
         "link": "#1b1b1b",
         "link.hover": "#000000",

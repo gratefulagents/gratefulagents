@@ -697,6 +697,7 @@ mod tests {
             status: Status::Done,
             problem: None,
             commands: Vec::new(),
+            subagent_names: Default::default(),
             updated_at: 0,
         };
         let here = what_goes(&run, None);
