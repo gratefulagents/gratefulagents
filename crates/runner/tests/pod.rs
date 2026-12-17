@@ -1683,6 +1683,42 @@ async fn stop_is_prompt_for_the_processes_and_for_the_user() {
     assert!(pod.child.try_wait().unwrap().is_none(), "the pod waits");
 }
 
+/// The user stops one subagent in a pod, and the agent goes on without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subagent_is_stopped_alone() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let pids = world.path("pids");
+    let command = format!("echo $$ >> {}; sleep 300", pids.display());
+    let task = json!({"description": "wait", "task": "Wait."});
+    world.model.script([
+        reply(&[call("h1", "subagent", task)]),
+        reply(&[shell("c1", &command)]),
+        reply(&[says("I went on without it.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Wait").await;
+    let _pod = world.pod(&runner, "work");
+    let started = lines(&pids, 1).await;
+    let client = world.server.client();
+    client.stop_subagent(&run.id, "h1").await.unwrap();
+    let events = saved(&until(&client, &run, finished).await);
+    assert!(gone(&started, Duration::from_secs(1)).await);
+    let (status, output) = events
+        .iter()
+        .find_map(|event| match event {
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } if call_id == "h1" => Some((*status, output)),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(status, ToolStatus::Interrupted);
+    assert!(output.starts_with("The user stopped this subagent, and it alone."));
+    assert_eq!(world.status(&run).await, Status::Done);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaced_runner_exits_at_once_and_saves_nothing() {
     let world = World::new().await;

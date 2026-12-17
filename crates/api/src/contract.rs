@@ -81,6 +81,7 @@ macro_rules! contract_tests {
             a_message_while_the_run_finishes_is_read,
             a_message_while_the_run_asks_is_read,
             stop_reaches_the_runner_quickly,
+            a_subagent_is_stopped_alone,
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
             commands_left_running_show_and_stop,
@@ -398,6 +399,57 @@ pub async fn a_message_while_the_run_asks_is_read(subject: &impl Subject) {
     // Answering again starts nothing.
     app.answer(&run.id, "c3", Answer::Once).await.unwrap();
     no_launch(subject).await;
+}
+
+pub async fn a_subagent_is_stopped_alone(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    let told = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+    let second = || one.subagent_stopped("call-2");
+    let early = timeout(Duration::from_millis(300), second()).await;
+    assert!(early.is_err(), "nobody stopped it");
+    for call in ["call-2", "call-2", "call-3"] {
+        app.stop_subagent(&run.id, call).await.unwrap();
+    }
+    timeout(Duration::from_secs(1), second()).await.unwrap();
+    let third = one.subagent_stopped("call-3");
+    timeout(Duration::from_secs(1), third).await.unwrap();
+    let other = one.subagent_stopped("call-1");
+    let other = timeout(Duration::from_millis(300), other).await;
+    assert!(other.is_err() && !told.is_finished(), "the rest goes on");
+
+    // Each is told once, in order, and not at all to a runner from before.
+    let path = routes::STOP.replace("{run}", &run.id);
+    let ask = |query: &'static str| {
+        let (path, token) = (format!("{path}{query}"), subject.runner_token(&first));
+        async move {
+            let sent = raw(subject, reqwest::Method::GET, &path, Some(&token), None);
+            timeout(Duration::from_millis(500), sent).await
+        }
+    };
+    let (status, body) = ask("?subagents=1").await.unwrap();
+    let heard: crate::Stop = serde_json::from_str(&body).unwrap();
+    assert_eq!((status, heard.stop), (200, false));
+    assert_eq!(heard.subagents, ["call-2", "call-3"]);
+    assert!(ask("?subagents=2").await.is_err(), "it knows of both");
+    assert!(ask("").await.is_err(), "it would not know what to do");
+    assert_eq!(ask("?subagents=x").await.unwrap().0, 400);
+
+    // Stop still stops it all.
+    app.cancel_run(&run.id).await.unwrap();
+    let told = timeout(Duration::from_secs(1), told).await;
+    assert!(matches!(told, Ok(Ok(Ok(Told::Stop)))), "{told:?}");
+    let stopped = Change::Finish {
+        outcome: Outcome::Stopped,
+    };
+    save(&one, 1, stopped).await.unwrap();
+    // Too late, which is no mistake.
+    app.stop_subagent(&run.id, "call-4").await.unwrap();
 }
 
 pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {

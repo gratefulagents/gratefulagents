@@ -6,7 +6,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use api::{Code, Error, Result, Run, Runner, Update, catch_up};
+use api::{Code, Error, Result, Run, Runner, Stop, Update, catch_up};
 use runner_core::event::{Event, said};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgListener, PgPoolOptions};
@@ -271,16 +271,20 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
     })
 }
 
-/// Return once the user has asked `runner` to stop, or with
-/// [`Code::Replaced`] once it is not in charge.
-pub(crate) async fn stopped(server: &PgServer, runner: &Runner) -> Result<()> {
+/// Return once the user has asked `runner` to stop, or has stopped more of
+/// its subagents than the `known` it knows of, or with [`Code::Replaced`]
+/// once it is not in charge.
+pub(crate) async fn stopped(server: &PgServer, runner: &Runner, known: usize) -> Result<Stop> {
     let id = run_id(&runner.run)?;
     let mut signals = server.0.signals.subscribe();
     loop {
         let state = runs::read(&server.0.pool, id).await?;
         state.leads(runner)?;
-        if state.stop {
-            return Ok(());
+        if state.stop || state.stopped_subagents.len() > known {
+            return Ok(Stop {
+                stop: state.stop,
+                subagents: state.stopped_subagents,
+            });
         }
         let cares = |signal| signal == Signal::Run(id);
         if !changed(server, &mut signals, std::future::pending(), cares).await {

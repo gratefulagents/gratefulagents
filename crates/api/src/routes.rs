@@ -41,6 +41,9 @@ pub const ANSWER: &str = "/v1/runs/{run}/answer";
 /// POST: stop the run, with any commands it left running. Does nothing if it
 /// is not working or asking and left none.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
+/// POST [`crate::StopSubagent`]: stop one of the run's subagents, with any
+/// commands it left running. Does nothing if it is over.
+pub const STOP_SUBAGENT: &str = "/v1/runs/{run}/subagents/stop";
 /// GET: [`crate::SetupStatus`]. PUT [`crate::PushSetup`]: the same, once it
 /// is kept, with the changes in [`SETUP_CHANGES`] made on it again.
 pub const SETUP: &str = "/v1/setup";
@@ -71,8 +74,10 @@ pub const LIVE: &str = "/v1/runner/runs/{run}/live";
 /// POST [`crate::LeftRunning`]: show it to the user. Also while the run is not
 /// running.
 pub const COMMANDS: &str = "/v1/runner/runs/{run}/commands";
-/// GET: [`crate::Stop`], as soon as the user presses Stop, or after
-/// [`crate::STOP_POLL`] if they did not.
+/// GET `?subagents=N`: [`crate::Stop`], as soon as the user presses Stop or
+/// has stopped more than N of the run's subagents, or after
+/// [`crate::STOP_POLL`] if they did not. One that does not say N is from
+/// before they could stop a subagent alone, and is told only of Stop.
 pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 /// POST: [`crate::NextWork`], as soon as the run has work for this runner, or
 /// after [`crate::STOP_POLL`] if it has none. Asking is what keeps the run's

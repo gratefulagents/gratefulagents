@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 use std::future::Future;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,7 +27,7 @@ use crate::{
     LiveText, Loaded, LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut, NewRun,
     NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay,
     Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Status,
-    Stop, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
+    Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -140,6 +141,9 @@ pub trait Server: Send + Sync + 'static {
     /// record how it ended. Any other that left commands running has its runner
     /// go, and them with it.
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Have a running run's runner stop the subagent that the call `call_id`
+    /// started.
+    fn stop_subagent(&self, run: &str, call_id: &str) -> impl Future<Output = Result<()>> + Send;
     /// Follow a run from just after the event numbered `after`, as
     /// `service::Service::watch_run` does.
     fn watch_run(
@@ -167,8 +171,9 @@ pub trait Server: Send + Sync + 'static {
         runner: &Runner,
         left: LeftRunning,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Return once the user has asked `runner` to stop, which may be never.
-    fn stopped(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
+    /// Return once the user has asked `runner` to stop, or has stopped more
+    /// subagents of its run than the `known` it knows of, which may be never.
+    fn stopped(&self, runner: &Runner, known: usize) -> impl Future<Output = Result<Stop>> + Send;
     /// Return once the run is running, which may be never, and until then
     /// keep what the user does next for `runner`. [`Code::Replaced`] if
     /// another runner is in charge, or once this one is to go. Unlike the
@@ -289,6 +294,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::IMAGE, get(image::<S>))
         .route(routes::ANSWER, post(answer::<S>))
         .route(routes::CANCEL, post(cancel_run::<S>))
+        .route(routes::STOP_SUBAGENT, post(stop_subagent::<S>))
         .route(routes::RUNNER, get(load::<S>))
         .route(routes::SAVE, post(save::<S>))
         .route(routes::RUNNER_IMAGE, get(runner_image::<S>))
@@ -468,6 +474,16 @@ async fn cancel_run<S: Server>(
     Ok(ok(&Empty {}))
 }
 
+async fn stop_subagent<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(StopSubagent { call_id }): Json<StopSubagent>,
+) -> Result<Response> {
+    server.stop_subagent(&run, &call_id).await?;
+    Ok(ok(&Empty {}))
+}
+
 async fn load<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
     Ok(ok(&server.load(&runner).await.map_err(deleted)?))
 }
@@ -509,12 +525,16 @@ async fn left_running<S: Server>(
     Ok(ok(&Empty {}))
 }
 
-async fn stopped<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
-    let stop = match tokio::time::timeout(STOP_POLL, server.stopped(&runner)).await {
-        Ok(stopped) => stopped.map(|()| true).map_err(deleted)?,
-        Err(_) => false,
+async fn stopped<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Known(known): Known,
+) -> Result<Response> {
+    let stop = match tokio::time::timeout(STOP_POLL, server.stopped(&runner, known)).await {
+        Ok(stopped) => stopped.map_err(deleted)?,
+        Err(_) => Stop::default(),
     };
-    Ok(ok(&Stop { stop }))
+    Ok(ok(&stop))
 }
 
 async fn next<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
@@ -885,18 +905,33 @@ impl<S: Send + Sync> FromRequestParts<S> for After {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
-        let query = parts.uri.query().unwrap_or_default();
-        match query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("after="))
-        {
-            None => Ok(Self(0)),
-            Some(after) => after
-                .parse()
-                .map(Self)
-                .map_err(|_| Error::new(Code::BadRequest, "`after` has to be an event number.")),
-        }
+        let after = number(parts, "after")?;
+        Ok(Self(after.unwrap_or(0)))
     }
+}
+
+/// How many stopped subagents a runner knows of, in `?subagents=`. One from
+/// before they could be stopped alone does not say, and is never told of any.
+struct Known(usize);
+
+impl<S: Send + Sync> FromRequestParts<S> for Known {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        let known = number(parts, "subagents")?;
+        Ok(Self(known.unwrap_or(usize::MAX)))
+    }
+}
+
+/// The number `name` of the request's query, if it is there.
+fn number<N: FromStr>(parts: &Parts, name: &str) -> Result<Option<N>> {
+    let query = parts.uri.query().unwrap_or_default();
+    let mut pairs = query.split('&').filter_map(|pair| pair.split_once('='));
+    let Some((_, value)) = pairs.find(|(key, _)| *key == name) else {
+        return Ok(None);
+    };
+    let wrong = |_| Error::new(Code::BadRequest, format!("`{name}` has to be a number."));
+    value.parse().map(Some).map_err(wrong)
 }
 
 /// A JSON body. Saying what is wrong with one never repeats what it holds,

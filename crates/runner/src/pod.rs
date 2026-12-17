@@ -689,6 +689,10 @@ impl Store for PodStore {
     fn live(&self, live: Live) {
         self.client.live(live);
     }
+
+    async fn subagent_stopped(&self, call_id: &str) {
+        self.client.subagent_stopped(call_id).await;
+    }
 }
 
 /// Sends the model's requests to a stand-in on this machine instead of

@@ -33,6 +33,8 @@ pub(crate) struct State {
     pub(crate) attempt: i64,
     /// Whether the user asked the latest runner to stop.
     pub(crate) stop: bool,
+    /// The subagents the user stopped alone.
+    pub(crate) stopped_subagents: Vec<String>,
     /// Whether the latest runner was started with no turn.
     pub(crate) woken: bool,
 }
@@ -95,6 +97,7 @@ fn read_state(row: &PgRow) -> Result<State> {
         },
         attempt: row.try_get("attempt").map_err(db)?,
         stop: stop.is_some(),
+        stopped_subagents: row.try_get("stopped_subagents").map_err(db)?,
         woken: row.try_get("woken").map_err(db)?,
     })
 }
@@ -324,6 +327,26 @@ pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
         }
         _ => return Ok(()),
     }
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
+}
+
+/// Have the run's runner stop the subagent that the call `call_id` started.
+pub(crate) async fn stop_subagent(server: &PgServer, id: Uuid, call_id: &str) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    let call_id = plain(call_id);
+    if state.run.status != Status::Running || state.stopped_subagents.contains(&call_id) {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE runs SET stopped_subagents = array_append(stopped_subagents, $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(call_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
     notify(&mut tx, "run", id).await?;
     commit(tx).await
 }

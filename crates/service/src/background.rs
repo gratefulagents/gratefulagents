@@ -101,6 +101,10 @@ enum Request {
     Cancel {
         run: String,
     },
+    StopSubagent {
+        run: String,
+        call_id: String,
+    },
     Delete {
         run: String,
         lose_work: bool,
@@ -368,6 +372,9 @@ impl Host {
             }
             Request::Changed { run } => service.0.changed(&run),
             Request::Cancel { run } => service.cancel_run(&run).await?,
+            Request::StopSubagent { run, call_id } => {
+                service.stop_subagent(&run, &call_id).await?;
+            }
             Request::Delete { run, lose_work } => service.delete_run(&run, lose_work).await?,
             Request::Idle { run } => return Ok(Value::Bool(service.idle(&run).await?)),
             Request::AtWork { run } => return Ok(Value::Bool(service.at_work(&run).await?)),
@@ -562,6 +569,13 @@ impl Background {
     pub(crate) async fn cancel(&self, run: &str) -> Result<()> {
         let run = run.to_owned();
         self.call(Request::Cancel { run }).await.map(drop)
+    }
+
+    pub(crate) async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
+        let (run, call_id) = (run.to_owned(), call_id.to_owned());
+        self.call(Request::StopSubagent { run, call_id })
+            .await
+            .map(drop)
     }
 
     pub(crate) async fn delete(&self, run: &str, lose_work: bool) -> Result<()> {

@@ -346,6 +346,84 @@ async fn stop_reaches_subagents() {
     assert_eq!(listed[0].status, Status::Stopped);
 }
 
+/// Six are asked for, so two wait for a place. The user stops one at work and
+/// one that waits. The others, and the commands they left running, go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_stops_one_and_the_rest_go_on() {
+    let wait = "touch $N; while [ ! -f go ]; do sleep 0.05; done";
+    let fixture = Thinking::new(move |ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => {
+            reply(&["1", "2", "3", "4", "5", "6"].map(|n| hands(&format!("h{n}"), n)))
+        }
+        (Who::Subagent(n), 0) => reply(&[call(
+            "serve",
+            "shell",
+            json!({"command": format!("echo $$ > served{n}; sleep 60"), "yield_time_ms": 250}),
+        )]),
+        (Who::Subagent(n), 1) => runs("wait", &wait.replace("$N", n)),
+        (Who::Subagent(n), _) => says(&format!("{n} is done.")),
+        _ => says("Finished."),
+    })
+    .await;
+    let run = fixture.start("Have six look into it").await;
+    let path = |name: &str| fixture.workspace.path().join(name);
+    let four = ["1", "2", "3", "4"];
+    fixture
+        .until(|_| four.iter().all(|n| path(n).exists()))
+        .await;
+    let alive = |n: &str| {
+        let pid = fixture.file(&format!("served{n}"));
+        let sent = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .output();
+        sent.unwrap().status.success()
+    };
+    assert!(four.iter().all(|n| alive(n)));
+
+    for id in ["h2", "h6"] {
+        fixture.service.stop_subagent(&run.id, id).await.unwrap();
+    }
+    // The one that waited is stopped at once, and the place of the other goes
+    // to the next.
+    fixture.until(|_| path("5").exists()).await;
+    assert!(!alive("2"), "its command is stopped with it");
+    assert!(alive("1") && alive("3"), "theirs are not");
+    std::fs::write(path("go"), "").unwrap();
+
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    for (id, said) in [("h1", "1"), ("h3", "3"), ("h4", "4"), ("h5", "5")] {
+        let (status, report) = result(&events, id);
+        assert_eq!(status, ToolStatus::Ok);
+        assert!(report.starts_with(&format!("{said} is done.")), "{report}");
+        assert!(report.contains("It left these commands running:\n- session_id "));
+    }
+    let (status, report) = result(&events, "h2");
+    assert_eq!(status, ToolStatus::Interrupted);
+    assert!(
+        report.contains("do not start it again unless they ask."),
+        "{report}"
+    );
+    assert!(!report.contains("commands running"), "{report}");
+    let last = theirs(&events, "h2").last().copied().cloned();
+    let stopped = Outcome::Stopped;
+    assert_eq!(last, Some(Event::Finished { outcome: stopped }));
+    let (status, report) = result(&events, "h6");
+    assert_eq!(status, ToolStatus::Interrupted);
+    assert!(report.ends_with("It had not started."), "{report}");
+    assert!(theirs(&events, "h6").is_empty());
+    assert!(fixture.brain.asked(&Who::Subagent("6".into())).is_empty());
+
+    // The agent went on, and the run is done, not stopped. Stopping one that
+    // is over does nothing.
+    fixture.service.stop_subagent(&run.id, "h1").await.unwrap();
+    let listed = fixture.service.watch_runs().recv().await.unwrap();
+    assert_eq!(listed[0].status, Status::Done);
+    assert_eq!(listed[0].commands.len(), 4);
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    assert!(!alive("1") && !alive("5"), "Stop ends all that was left");
+}
+
 /// Who asks the model for a reply.
 #[derive(Clone, Debug, PartialEq)]
 enum Who {

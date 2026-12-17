@@ -74,6 +74,10 @@ pub trait Store: Send + Sync {
     /// Show progress that is not saved. It may be dropped.
     fn live(&self, live: Live);
 
+    /// Return once the user stops the subagent that the call `call_id`
+    /// started, which may be never.
+    fn subagent_stopped(&self, call_id: &str) -> impl Future<Output = ()> + Send;
+
     /// What the user and the reviewer have said until now in the run this
     /// agent works for as a subagent. None for the run's own agent.
     fn works_for(&self) -> Option<Arc<Vec<Event>>> {

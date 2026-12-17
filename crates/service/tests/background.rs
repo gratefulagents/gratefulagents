@@ -246,6 +246,35 @@ async fn a_run_goes_on_while_no_app_is_open() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_subagent_in_the_background_is_stopped_alone() {
+    let task = json!({"description": "wait", "task": "Wait."}).to_string();
+    let hands = json!({"type": "function_call", "id": "fc_h1", "call_id": "h1",
+                       "name": "subagent", "arguments": task, "status": "completed"});
+    let replies = [
+        reply(&[hands]),
+        runs("c1", "sleep 60"),
+        says("Went on without it."),
+    ];
+    let fixture = Fixture::new(replies, Duration::from_secs(60));
+    let app = fixture.app().await;
+    let run = app.create_run(fixture.workspace.path(), "gpt-test", "Wait");
+    let run = run.await.unwrap();
+    until(&app, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Subagent { event, .. },
+                ..
+            } if matches!(**event, Event::Assistant { .. })
+        )
+    })
+    .await;
+    app.stop_subagent(&run.id, "h1").await.unwrap();
+    listed(&app, &run, |run| run.status == Status::Done).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn stop_and_delete_reach_a_run_in_the_background() {
     let fixture = Fixture::new([runs("c1", "sleep 60")], Duration::from_secs(60));
     let app = fixture.app().await;

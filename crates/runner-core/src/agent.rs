@@ -11,7 +11,7 @@ use anyhow::Result;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use rig_core::completion::{CompletionRequest, GenerationOptions, Message};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::chatgpt::{self, ChatGpt, Heard, Reply};
@@ -231,55 +231,75 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     ) -> Result<()> {
         let (saves, mut asked) = mpsc::unbounded_channel();
         let run = Arc::new(Work::new(events));
-        let mut waiting = calls.into_iter();
-        let mut working = FuturesUnordered::new();
+        // Given out in the order of the calls.
+        let places = Semaphore::new(subagents::AT_ONCE);
+        let start = |call| self.subagent(call, run.clone(), saves.clone(), &places, cancel);
+        let mut working: FuturesUnordered<_> = calls.into_iter().map(start).collect();
         loop {
-            while working.len() < subagents::AT_ONCE
-                && let Some(call) = waiting.next()
-            {
-                working.push(self.subagent(call, run.clone(), saves.clone(), cancel));
-            }
-            if working.is_empty() {
-                return Ok(());
-            }
             tokio::select! {
-                Some(result) = working.next() => self.save(events, vec![result], &[]).await?,
+                result = working.next() => match result {
+                    Some(result) => self.save(events, vec![result], &[]).await?,
+                    None => return Ok(()),
+                },
                 Some(save) = asked.recv() => self.keep(events, &run, save).await,
             }
         }
     }
 
-    /// A subagent at work on `call`, to the result it comes to.
+    /// A subagent at work on `call` once there is a place for it, to the
+    /// result it comes to. The user may stop it alone, before that too.
     async fn subagent(
         &self,
         call: Call,
         run: Arc<Work>,
         saves: mpsc::UnboundedSender<Save>,
+        places: &Semaphore,
         cancel: &CancellationToken,
     ) -> Event {
-        let (status, output) = match Kept::new(&self.store.id(), &call, run, saves) {
-            _ if cancel.is_cancelled() => (
-                ToolStatus::Interrupted,
-                "The user stopped the run before the subagent started.".into(),
-            ),
-            Err(error) => (ToolStatus::Error, format!("{error:#}")),
-            Ok(store) => {
-                let agent = Agent {
-                    store,
-                    model: ChatGpt {
-                        tokens: self.model.tokens.clone(),
-                        http: self.model.http.clone(),
-                        model: self.model.model.clone(),
-                        effort: self.model.effort.clone(),
-                    },
-                    tools: self.tools.clone(),
-                };
-                let ran = boxed(&agent, cancel).await;
-                agent.store.report(ran)
+        let stop = cancel.child_token();
+        let alone = || !cancel.is_cancelled();
+        let work = async {
+            let place = tokio::select! {
+                biased;
+                () = stop.cancelled() => None,
+                place = places.acquire() => place.ok(),
+            };
+            if place.is_none() {
+                let told = subagents::never_started(alone());
+                return (ToolStatus::Interrupted, told);
+            }
+            let store = match Kept::new(&self.store.id(), &call, run, saves) {
+                Ok(store) => store,
+                Err(error) => return (ToolStatus::Error, format!("{error:#}")),
+            };
+            let agent = Agent {
+                model: ChatGpt {
+                    tokens: self.model.tokens.clone(),
+                    http: self.model.http.clone(),
+                    model: self.model.model.clone(),
+                    effort: self.model.effort.clone(),
+                },
+                tools: Tools {
+                    commands: Arc::new(self.tools.commands.of(store.name())),
+                    ..self.tools.clone()
+                },
+                store,
+            };
+            let ran = boxed(&agent, &stop).await;
+            let (status, report) = agent.store.report(ran, alone());
+            let left = subagents::left(&agent.tools.commands.running());
+            (status, report + &left)
+        };
+        tokio::pin!(work);
+        let (status, output) = tokio::select! {
+            done = &mut work => done,
+            () = self.store.subagent_stopped(&call.id) => {
+                stop.cancel();
+                work.await
             }
         };
         Event::ToolResult {
-            call_id: call.id,
+            call_id: call.id.clone(),
             status,
             output,
             images: Vec::new(),

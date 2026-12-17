@@ -46,14 +46,28 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The commands of one run that the model left running, and those that ended
-/// without it having read how.
+/// The commands of one run that its agents left running, and those that ended
+/// without one having read how. The run's own agent has them all, and a
+/// subagent those it left itself, though it can reach any.
+#[derive(Default)]
 pub struct Commands {
-    left: Mutex<Vec<Arc<Session>>>,
+    all: Arc<All>,
+    /// The subagent that has these.
+    subagent: Option<String>,
+}
+
+struct All {
+    left: Mutex<Vec<Left>>,
     running: watch::Sender<Vec<String>>,
 }
 
-impl Default for Commands {
+struct Left {
+    session: Arc<Session>,
+    /// Who left it, if not the run's own agent.
+    subagent: Option<String>,
+}
+
+impl Default for All {
     fn default() -> Self {
         Self {
             left: Mutex::default(),
@@ -65,66 +79,82 @@ impl Default for Commands {
 impl Commands {
     /// Those still running, each in a line for the user, now and as it changes.
     pub fn watch(&self) -> watch::Receiver<Vec<String>> {
-        self.running.subscribe()
+        self.all.running.subscribe()
     }
 
-    /// Stop them all, and wait until they are.
+    /// Those of the subagent `id`.
+    pub(crate) fn of(&self, id: &str) -> Self {
+        Self {
+            all: self.all.clone(),
+            subagent: Some(id.to_owned()),
+        }
+    }
+
+    /// Stop them, and wait until they are.
     pub async fn stop(&self) {
-        let left = lock(&self.left).clone();
-        left.iter().for_each(|session| session.stop.cancel());
-        for session in left {
+        let ours = self.ours();
+        ours.iter().for_each(|session| session.stop.cancel());
+        for session in ours {
             session.wait(STOPPED).await;
         }
     }
 
+    /// Those still running, by their sessions, each in a line.
+    pub(crate) fn running(&self) -> Vec<(u32, String)> {
+        let ours = self.ours().into_iter();
+        ours.filter(|session| session.ending().is_none())
+            .map(|session| (session.id, line(&session.command)))
+            .collect()
+    }
+
+    fn ours(&self) -> Vec<Arc<Session>> {
+        lock(&self.all.left)
+            .iter()
+            .filter(|left| self.subagent.is_none() || left.subagent == self.subagent)
+            .map(|left| left.session.clone())
+            .collect()
+    }
+
     pub(crate) fn get(&self, id: u32) -> Option<Arc<Session>> {
-        let left = lock(&self.left);
-        left.iter().find(|session| session.id == id).cloned()
+        let left = lock(&self.all.left);
+        let found = left.iter().find(|left| left.session.id == id);
+        found.map(|left| left.session.clone())
     }
 
     /// Let `session` go on by itself. False if too many do already.
-    pub(crate) fn leave(self: &Arc<Self>, session: Arc<Session>) -> bool {
+    pub(crate) fn leave(&self, session: Arc<Session>) -> bool {
         let mut ended = session.ended.clone();
         {
-            let mut left = lock(&self.left);
-            let going = left.iter().filter(|session| session.ending().is_none());
+            let mut left = lock(&self.all.left);
+            let going = left.iter().filter(|left| left.session.ending().is_none());
             if going.count() >= MOST {
                 return false;
             }
             // Nobody asked after the oldest one that ended.
             if left.len() >= 2 * MOST
-                && let Some(old) = left.iter().position(|session| session.ending().is_some())
+                && let Some(old) = left.iter().position(|left| left.session.ending().is_some())
             {
                 left.remove(old);
             }
-            left.push(session);
+            left.push(Left {
+                session,
+                subagent: self.subagent.clone(),
+            });
         }
-        self.look();
-        let this = Arc::downgrade(self);
+        self.all.look();
+        let all = Arc::downgrade(&self.all);
         tokio::spawn(async move {
             let _ = ended.wait_for(Option::is_some).await;
-            if let Some(this) = this.upgrade() {
-                this.look();
+            if let Some(all) = all.upgrade() {
+                all.look();
             }
         });
         true
     }
 
     pub(crate) fn forget(&self, id: u32) {
-        lock(&self.left).retain(|session| session.id != id);
-        self.look();
-    }
-
-    /// Tell those who watch what is running now.
-    fn look(&self) {
-        let left = lock(&self.left);
-        let now = left.iter().filter(|session| session.ending().is_none());
-        let now: Vec<String> = now.map(|session| line(&session.command)).collect();
-        self.running.send_if_modified(|shown| {
-            let changed = *shown != now;
-            *shown = now;
-            changed
-        });
+        lock(&self.all.left).retain(|left| left.session.id != id);
+        self.all.look();
     }
 
     /// What the model has to know before it goes on: which commands that it
@@ -150,6 +180,20 @@ impl Commands {
                 over.concat()
             )
         })
+    }
+}
+
+impl All {
+    /// Tell those who watch what is running now.
+    fn look(&self) {
+        let left = lock(&self.left);
+        let now = left.iter().filter(|left| left.session.ending().is_none());
+        let now: Vec<String> = now.map(|left| line(&left.session.command)).collect();
+        self.running.send_if_modified(|shown| {
+            let changed = *shown != now;
+            *shown = now;
+            changed
+        });
     }
 }
 
@@ -830,7 +874,7 @@ mod tests {
     #[tokio::test]
     async fn only_so_many_go_on_and_all_end_with_the_run() {
         let dir = tempfile::tempdir().unwrap();
-        let commands = Arc::new(Commands::default());
+        let commands = Commands::default();
         let mut shown = commands.watch();
         let sleep = || start(dir.path(), "sleep 60\n# and wait", false);
         for _ in 0..MOST {
@@ -839,13 +883,13 @@ mod tests {
         assert!(!commands.leave(sleep()));
         assert_eq!(*shown.borrow_and_update(), vec!["sleep 60…"; MOST]);
 
-        let first = lock(&commands.left)[0].clone();
+        let first = lock(&commands.all.left)[0].session.clone();
         first.stop().await;
         shown.changed().await.unwrap();
         assert_eq!(shown.borrow_and_update().len(), MOST - 1);
         assert!(commands.leave(sleep()), "there is room again");
 
-        let room = lock(&commands.left)[1].id;
+        let room = lock(&commands.all.left)[1].session.id;
         commands.forget(room);
         let last = start(dir.path(), DEAF, false);
         let all = three(&last).await;
@@ -857,7 +901,7 @@ mod tests {
     #[tokio::test]
     async fn the_model_is_told_once_what_it_left_running_no_longer_is() {
         let dir = tempfile::tempdir().unwrap();
-        let commands = Arc::new(Commands::default());
+        let commands = Commands::default();
         let session = start(dir.path(), "read -r _; exit 3", true);
         let id = session.id;
         assert!(commands.leave(session.clone()));

@@ -36,7 +36,7 @@ use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
     Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, MoveIn, MovedOut,
     NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
-    RunnerSetup, Save, Saved, SetupChange, SetupStatus, Update,
+    RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -367,6 +367,10 @@ impl api::Server for PgServer {
         runs::cancel(self, run_id(run)?).await
     }
 
+    async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
+        runs::stop_subagent(self, run_id(run)?, call_id).await
+    }
+
     async fn watch_run(&self, run: &str, after: i64) -> Result<mpsc::Receiver<Update>> {
         let id = run_id(run)?;
         runs::read(&self.0.pool, id).await?;
@@ -395,8 +399,8 @@ impl api::Server for PgServer {
         runs::left_running(self, runner, left).await
     }
 
-    async fn stopped(&self, runner: &Runner) -> Result<()> {
-        watch::stopped(self, runner).await
+    async fn stopped(&self, runner: &Runner, known: usize) -> Result<Stop> {
+        watch::stopped(self, runner, known).await
     }
 
     async fn next(&self, runner: &Runner) -> Result<()> {

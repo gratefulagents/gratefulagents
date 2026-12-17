@@ -10,8 +10,9 @@
 //! agent, not the user's word.
 //!
 //! What the user writes meanwhile reaches the reviewer and every subagent at
-//! their next step. One that ended, however it did, can go on: a new call
-//! names it, and starts from all it saved.
+//! their next step. They can stop one alone, and the rest go on. One that
+//! ended, however it did, can go on: a new call names it, and starts from all
+//! it saved.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -19,7 +20,7 @@ use anyhow::{Context as _, Result};
 use rig_core::completion::ToolDefinition;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::Store;
 use crate::event::{self, Call, Event, Image, Live, Outcome, ToolStatus};
@@ -42,6 +43,10 @@ pub(crate) const TOLD: &str = "\n\nYou are a subagent: another agent gave you on
      changes you did not make, and do not stage, commit, stash or switch branches unless your part \
      is to do that. You cannot ask the user anything. When something needs their permission, it is \
      refused: say so in your report, and the other agent can ask.";
+
+/// What the agent is told of a subagent the user stopped while the run goes on.
+const STOPPED_ALONE: &str = "The user stopped this subagent, and it alone. Go on without it, and do \
+     not start it again unless they ask.";
 
 /// Comes before what the user writes to the run while a subagent works.
 const WROTE: &str = "The user just wrote this to the agent you work for. Keep to any limit it sets \
@@ -146,6 +151,52 @@ pub(crate) fn cut_off(events: &[Event], call: &Call) -> String {
         how,
         &shortened(&theirs.fold(Last::default(), Last::after).said),
     )
+}
+
+/// The subagents of a run that the user stopped, by the calls that started
+/// them.
+pub struct Stops(watch::Sender<Vec<String>>);
+
+impl Default for Stops {
+    fn default() -> Self {
+        Self(watch::channel(Vec::new()).0)
+    }
+}
+
+impl Stops {
+    pub fn add(&self, calls: impl IntoIterator<Item = String>) {
+        self.0.send_modify(|stopped| stopped.extend(calls));
+    }
+
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.0.borrow().len()
+    }
+
+    /// Return once the one that the call `call_id` started is among them.
+    pub async fn wait(&self, call_id: &str) {
+        let named = |stopped: &Vec<String>| stopped.iter().any(|id| id == call_id);
+        let _ = self.0.subscribe().wait_for(named).await;
+    }
+}
+
+/// What the agent is told of a subagent stopped before it started: `alone`,
+/// or else with the run.
+pub(crate) fn never_started(alone: bool) -> String {
+    match alone {
+        true => format!("{STOPPED_ALONE} It had not started."),
+        false => "The user stopped the run before the subagent started.".into(),
+    }
+}
+
+/// Comes after the report of a subagent that left these commands `running`.
+pub(crate) fn left(running: &[(u32, String)]) -> String {
+    if running.is_empty() {
+        return String::new();
+    }
+    let each = |(id, command): &(u32, String)| format!("\n- session_id {id}: {command}");
+    let all: String = running.iter().map(each).collect();
+    format!("\n\n[It left these commands running:{all}]")
 }
 
 /// Comes with the report of the subagent that the call `id` started.
@@ -314,8 +365,14 @@ impl Kept {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// What the agent that started it is told of its work.
-    pub(crate) fn report(&self, ran: Result<()>) -> (ToolStatus, String) {
+    /// What it is known by, also when it goes on.
+    pub(crate) fn name(&self) -> &str {
+        &self.id
+    }
+
+    /// What the agent that started it is told of its work. If it was stopped,
+    /// that was `alone` or else with the run.
+    pub(crate) fn report(&self, ran: Result<()>, alone: bool) -> (ToolStatus, String) {
         let (last, outcome) = {
             let state = self.state();
             (state.last.clone(), state.outcome.clone())
@@ -326,6 +383,7 @@ impl Kept {
             (Ok(()), Some(Outcome::Done)) => {
                 (ToolStatus::Ok, "The subagent finished without a report.")
             }
+            (Ok(()), Some(Outcome::Stopped)) if alone => (ToolStatus::Interrupted, STOPPED_ALONE),
             (Ok(()), Some(Outcome::Stopped)) => (
                 ToolStatus::Interrupted,
                 "The user stopped the run, and the subagent with it.",
@@ -464,6 +522,11 @@ impl Store for Kept {
 
     /// Only what is saved is shown.
     fn live(&self, _live: Live) {}
+
+    /// It starts none.
+    async fn subagent_stopped(&self, _call_id: &str) {
+        std::future::pending().await
+    }
 
     fn works_for(&self) -> Option<Arc<Vec<Event>>> {
         Some(self.run.said())

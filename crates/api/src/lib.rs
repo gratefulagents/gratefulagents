@@ -681,10 +681,21 @@ pub struct LeftRunning {
     pub commands: Vec<String>,
 }
 
+/// Which of a run's subagents the user stops.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopSubagent {
+    /// The call that started it.
+    pub call_id: String,
+}
+
 /// The reply to a runner asking whether to stop.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
     pub stop: bool,
+    /// The subagents the user stopped in this run until now, in that order,
+    /// by the calls that started them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagents: Vec<String>,
 }
 
 /// The reply to a runner asking what is next.

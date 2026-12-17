@@ -35,6 +35,7 @@ use runner_core::event::{Answer, Event, Image, Live, Outcome, said};
 use runner_core::mcp::Servers;
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
+use runner_core::subagents::Stops;
 use runner_core::tools::Tools;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -120,6 +121,8 @@ struct Running {
     reply: Mutex<Reply>,
     /// The agent left the run waiting for the user's answer.
     asking: AtomicBool,
+    /// The subagents the user stopped alone.
+    stops: Stops,
     /// Cancelled once the agent is done and nothing of it is left.
     over: CancellationToken,
 }
@@ -319,6 +322,19 @@ impl Service {
         }
         if let Some(run) = self.0.db.answer(run, call_id, answer).await? {
             self.launch(&run, CancellationToken::new());
+        }
+        Ok(())
+    }
+
+    /// Stop the subagent that the call `call_id` of the run started, with any
+    /// commands it left running, and let the rest go on. Does nothing if it
+    /// is over.
+    pub async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
+        if let Some(background) = &self.0.background {
+            return background.stop_subagent(run, call_id).await;
+        }
+        if let Some(running) = lock(&self.0.running).get(run) {
+            running.stops.add([call_id.to_owned()]);
         }
         Ok(())
     }
@@ -578,6 +594,7 @@ impl Service {
             cancel: cancel.clone(),
             reply: Mutex::default(),
             asking: AtomicBool::new(false),
+            stops: Stops::default(),
             over: CancellationToken::new(),
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
@@ -837,6 +854,10 @@ impl RunStore {
 impl runner_core::Store for RunStore {
     fn id(&self) -> String {
         self.run.clone()
+    }
+
+    async fn subagent_stopped(&self, call_id: &str) {
+        self.running.stops.wait(call_id).await;
     }
 
     async fn load(&self) -> Result<Vec<Event>> {

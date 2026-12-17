@@ -541,7 +541,7 @@ impl Tools {
         let ending = tokio::select! {
             biased;
             () = cancel.cancelled() => {
-                // Stop is for all that runs, and at once.
+                // Stop is for all of the agent's that runs, and at once.
                 tokio::join!(session.stop(), self.commands.stop());
                 return self.told(&session, Some(interrupted()));
             }

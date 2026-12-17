@@ -9,6 +9,7 @@ use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, Image, Live, Outcome};
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
+use runner_core::subagents::Stops;
 use runner_core::{Store, Tokens};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -20,7 +21,8 @@ use crate::{
     ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
     LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut,
     NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run,
-    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, Update, routes,
+    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, StopSubagent, Update,
+    routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -338,6 +340,16 @@ impl Client {
         self.work(run, &work).await.map(drop)
     }
 
+    /// Stop the subagent that the call `call_id` of the run started, and let
+    /// the rest go on.
+    pub async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
+        let url = self.http.url(routes::STOP_SUBAGENT, Some(run));
+        let call_id = call_id.to_owned();
+        let body = StopSubagent { call_id };
+        let sent = self.http.send(Method::POST, url, Some(&body), Repeat::Safe);
+        sent.await.map(|Empty {}| ())
+    }
+
     pub async fn cancel_run(&self, run: &str) -> Result<()> {
         let url = self.http.url(routes::CANCEL, Some(run));
         let sent = self
@@ -420,6 +432,8 @@ pub struct RunnerClient {
     /// The number of the run's last event, when this runner knows it.
     last: Arc<Mutex<Option<i64>>>,
     live: Arc<OnceLock<mpsc::Sender<(i64, Live)>>>,
+    /// The subagents the user stopped alone, as far as [`Self::stopped`] heard.
+    stops: Arc<Stops>,
 }
 
 impl RunnerClient {
@@ -449,6 +463,7 @@ impl RunnerClient {
             run: run.into(),
             last: Arc::default(),
             live: Arc::default(),
+            stops: Arc::default(),
         })
     }
 
@@ -488,17 +503,21 @@ impl RunnerClient {
     }
 
     /// Return once this runner should stop, and why. Keeps asking through any
-    /// outage.
+    /// outage, and hears meanwhile which subagents the user stops alone.
     pub async fn stopped(&self) -> Result<Told> {
-        let url = self.http.url(routes::STOP, Some(&self.run));
+        let mut url = self.http.url(routes::STOP, Some(&self.run));
         loop {
+            let known = self.stops.count();
+            url.set_query(Some(&format!("subagents={known}")));
             let wait = STOP_POLL + Duration::from_secs(10);
             let asked = self
                 .http
                 .call(Method::GET, url.clone(), None::<Empty>, Repeat::Safe, wait);
             match asked.await {
-                Ok(Stop { stop: true }) => return Ok(Told::Stop),
-                Ok(Stop { stop: false }) => {}
+                Ok(Stop { stop: true, .. }) => return Ok(Told::Stop),
+                Ok(Stop { subagents, .. }) => {
+                    self.stops.add(subagents.into_iter().skip(known));
+                }
                 Err(error) if error.code == Code::Replaced => return Ok(Told::Replaced),
                 Err(error) if error.code.is_transient() => {}
                 Err(error) => return Err(error),
@@ -525,8 +544,6 @@ impl RunnerClient {
         }
     }
 
-    /// The next work the user asks of the run's files, if any comes within
-    /// [`STOP_POLL`].
     /// The files the run moved here with, if it did.
     pub async fn pack(&self) -> Result<Option<crate::Pack>> {
         let url = self.http.url(routes::RUNNER_PACK, Some(&self.run));
@@ -538,6 +555,8 @@ impl RunnerClient {
         Ok(packed.pack)
     }
 
+    /// The next work the user asks of the run's files, if any comes within
+    /// [`STOP_POLL`].
     pub async fn next_work(&self) -> Result<Option<Asked>> {
         let url = self.http.url(routes::RUNNER_WORK, Some(&self.run));
         let wait = STOP_POLL + Duration::from_secs(10);
@@ -599,6 +618,11 @@ impl RunnerClient {
 impl Store for RunnerClient {
     fn id(&self) -> String {
         self.run.clone()
+    }
+
+    /// As [`Self::stopped`] hears, while that is asked.
+    async fn subagent_stopped(&self, call_id: &str) {
+        self.stops.wait(call_id).await;
     }
 
     async fn load(&self) -> anyhow::Result<Vec<Event>> {

@@ -19,8 +19,8 @@ use crate::{
     EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem,
     LiveText, Loaded, LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment,
     PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, Server,
-    Setup, SetupChange, SetupStatus, Status, Update, allowed, catch_up, gone_from, moved_away,
-    no_server, not_allowed, reachable, repository, title,
+    Setup, SetupChange, SetupStatus, Status, Stop, Update, allowed, catch_up, gone_from,
+    moved_away, no_server, not_allowed, reachable, repository, title,
 };
 
 pub(crate) struct Memory {
@@ -99,6 +99,8 @@ struct Entry {
     attempt: i64,
     /// Whether the user asked the latest runner to stop.
     stop: bool,
+    /// The subagents the user stopped alone.
+    stopped_subagents: Vec<String>,
     waits: Waits,
     /// Whether the latest runner was waiting and has work it has not taken up.
     called: bool,
@@ -548,6 +550,7 @@ impl Server for Memory {
             images: Pictures::new(),
             attempt: 0,
             stop: false,
+            stopped_subagents: Vec::new(),
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -602,6 +605,7 @@ impl Server for Memory {
             images: Pictures::new(),
             attempt: 0,
             stop: false,
+            stopped_subagents: Vec::new(),
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -783,6 +787,16 @@ impl Server for Memory {
         })
     }
 
+    async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
+        self.change(run, |entry| {
+            let known = entry.stopped_subagents.iter().any(|id| id == call_id);
+            if entry.run.status == Status::Running && !known {
+                entry.stopped_subagents.push(call_id.to_owned());
+            }
+            Ok(((), None))
+        })
+    }
+
     async fn watch_run(&self, run: &str, after: i64) -> Result<mpsc::Receiver<Update>> {
         self.shared.lock().entry(run)?;
         let (sender, receiver) = mpsc::channel(256);
@@ -845,15 +859,18 @@ impl Server for Memory {
         })
     }
 
-    async fn stopped(&self, runner: &Runner) -> Result<()> {
+    async fn stopped(&self, runner: &Runner, known: usize) -> Result<Stop> {
         let mut changes = self.shared.changes.subscribe();
         loop {
             {
                 let mut state = self.shared.lock();
                 let entry = state.entry(&runner.run)?;
                 entry.leads(runner)?;
-                if entry.stop {
-                    return Ok(());
+                if entry.stop || entry.stopped_subagents.len() > known {
+                    return Ok(Stop {
+                        stop: entry.stop,
+                        subagents: entry.stopped_subagents.clone(),
+                    });
                 }
             }
             if changes.changed().await.is_err() {
