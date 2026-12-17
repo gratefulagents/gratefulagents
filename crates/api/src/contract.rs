@@ -1051,7 +1051,21 @@ pub async fn images_go_with_what_names_them(subject: &impl Subject) {
     let shown = append(result(&[&three, &one]), &[&three, &one]);
     assert_eq!(twice(&pod, 2, shown).await, saved(3, []));
     assert_eq!(seen(&three.image).await, Some(three.clone()));
-    let all = [said[0].clone(), said[1].clone(), result(&[&three, &one])];
+    // So does what a subagent saves.
+    let its = |pictures: &[&Picture]| Event::Subagent {
+        call_id: "h1".into(),
+        event: Box::new(result(pictures)),
+    };
+    let bad = append(its(&[&three]), &[]);
+    assert_eq!(code(save(&pod, 3, bad).await), Code::BadRequest);
+    let shown = append(its(&[&three]), &[&three]);
+    assert_eq!(twice(&pod, 3, shown).await, saved(4, []));
+    let all = [
+        said[0].clone(),
+        said[1].clone(),
+        result(&[&three, &one]),
+        its(&[&three]),
+    ];
     assert_eq!(events(subject, &run.id).await, all);
 
     // Only what was made to be kept, and only so many.

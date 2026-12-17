@@ -96,10 +96,15 @@ enum Decision {
 }
 
 /// Whether the reviewer has refused so much lately that the user should
-/// decide instead. Whatever the user says starts the count again.
+/// decide instead. Whatever the user says starts the count again. What was
+/// refused to subagents counts too.
 pub fn refused_too_often(events: &[Event]) -> bool {
     let (mut in_a_row, mut in_all) = (0, 0);
     for event in events {
+        let event = match event {
+            Event::Subagent { event, .. } if matches!(**event, Event::Answered { .. }) => event,
+            event => event,
+        };
         match event {
             Event::User { .. }
             | Event::Answered {

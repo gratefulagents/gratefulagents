@@ -575,7 +575,10 @@ impl Transcript {
 
     /// What the agent is doing now, in one line.
     pub fn doing(&self) -> SharedString {
-        let latest = self.rows.iter().rev().map_while(|row| match row {
+        // What the user writes meanwhile comes after the calls at work.
+        let rows = self.rows.iter().rev();
+        let rows = rows.filter(|row| !matches!(row, Row::User(..)));
+        let latest = rows.map_while(|row| match row {
             Row::Tool(tool) => Some(tool),
             _ => None,
         });
@@ -591,18 +594,19 @@ impl Transcript {
     }
 
     /// Whether the call in the row `at` waits for one before it to be over.
-    /// Subagents start together, before the rest.
+    /// Subagents called in a row work together.
     fn waits(&self, at: usize) -> bool {
-        if let Row::Tool(tool) = &self.rows[at]
-            && tool.call.name == runner_core::subagents::TOOL
-        {
-            return false;
-        }
-        let before = self.rows[..at].iter().rev().map_while(|row| match row {
+        let helps = |tool: &Tool| tool.call.name == runner_core::subagents::TOOL;
+        let mut before = self.rows[..=at].iter().rev().map_while(|row| match row {
             Row::Tool(tool) => Some(tool),
             _ => None,
         });
-        before.into_iter().any(|tool| tool.result.is_none())
+        match before.next() {
+            Some(tool) if helps(tool) => before
+                .skip_while(|tool| helps(tool))
+                .any(|tool| tool.result.is_none()),
+            _ => before.any(|tool| tool.result.is_none()),
+        }
     }
 
     /// Open what is called `id`, or close it.

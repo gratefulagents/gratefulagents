@@ -566,9 +566,11 @@ impl Change {
         let fits = match self {
             Self::TakeInputs | Self::Finish { .. } | Self::Wait { question: None } => true,
             Self::Append { events, images } => {
-                let named: Vec<&Image> = events.iter().flat_map(Event::images).collect();
+                let named: Vec<&Image> = events.iter().flat_map(Event::all_images).collect();
                 let given = |image: &Image| images.iter().any(|picture| picture.image == *image);
-                if events.iter().any(|event| event.images().len() > MAX_IMAGES)
+                if events
+                    .iter()
+                    .any(|event| event.all_images().len() > MAX_IMAGES)
                     || !named.iter().all(|image| given(image))
                     || !images.iter().all(|picture| named.contains(&&picture.image))
                 {

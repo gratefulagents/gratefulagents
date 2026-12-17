@@ -1,6 +1,7 @@
 //! Edits in the patch format OpenAI's models are trained to write.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -67,6 +68,10 @@ pub fn files(patch: &str) -> Result<Vec<&str>> {
 
 /// Apply `patch` to the files under `root`, and say what changed.
 pub fn apply(patch: &str, root: &Path) -> Result<Vec<String>> {
+    // One at a time: of two that change a file at the same moment, the later
+    // would write over the other's change.
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let changes = parse(patch)?;
     let mut seen: Vec<&str> = Vec::new();
     // Work out every result before writing any of them.
@@ -305,6 +310,31 @@ mod tests {
         let patch = format!("*** Begin Patch\n*** Update File: f\n{body}\n*** End Patch");
         apply(&patch, dir.path())?;
         Ok(std::fs::read_to_string(dir.path().join("f")).unwrap())
+    }
+
+    #[test]
+    fn patches_to_one_file_at_the_same_moment_both_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let lines = 3000;
+        for _ in 0..20 {
+            let body: String = (0..lines).map(|n| format!("line {n}\n")).collect();
+            std::fs::write(dir.path().join("f"), body).unwrap();
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                for at in [0, lines - 1] {
+                    let (start, root) = (&start, dir.path());
+                    scope.spawn(move || {
+                        let patch = format!(
+                            "*** Begin Patch\n*** Update File: f\n-line {at}\n+changed {at}\n*** End Patch"
+                        );
+                        start.wait();
+                        apply(&patch, root).unwrap();
+                    });
+                }
+            });
+            let after = std::fs::read_to_string(dir.path().join("f")).unwrap();
+            assert_eq!(after.matches("changed").count(), 2);
+        }
     }
 
     #[test]

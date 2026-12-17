@@ -1,11 +1,15 @@
 //! Subagents: the agent hands parts of its work to others, which report back.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rig_core::http_client::DynHttpClient;
+use rig_core::http_client::{
+    Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
+    Result as Sent, StreamingResponse,
+};
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
-use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::event::{Answer, Event, Outcome, ToolStatus};
 use serde_json::{Value, json};
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
@@ -291,7 +295,11 @@ async fn a_subagent_is_held_to_what_the_user_said_and_never_asks() {
             Event::ToolResult { output, .. } => Some(output.clone()),
             _ => None,
         });
-    assert!(refused.unwrap().contains("a subagent cannot ask"));
+    assert!(
+        refused
+            .unwrap()
+            .contains("the reviewer that decides gave no answer")
+    );
     let listed = fixture.service.watch_runs().recv().await.unwrap();
     assert_eq!(listed[0].status, Status::Done);
 
@@ -336,4 +344,441 @@ async fn stop_reaches_subagents() {
     ));
     let listed = fixture.service.watch_runs().recv().await.unwrap();
     assert_eq!(listed[0].status, Status::Stopped);
+}
+
+/// Who asks the model for a reply.
+#[derive(Clone, Debug, PartialEq)]
+enum Who {
+    Agent,
+    /// By its first message, so its first task.
+    Subagent(String),
+    Reviewer,
+}
+
+/// A request to the model.
+#[derive(Clone)]
+struct Ask {
+    who: Who,
+    /// How many results of calls it holds.
+    results: usize,
+    body: Value,
+}
+
+impl Ask {
+    fn new(body: Value) -> Self {
+        let told = body["instructions"].as_str().unwrap_or_default();
+        let input = body["input"].as_array().cloned().unwrap_or_default();
+        let first = input.first().map(|item| &item["content"][0]["text"]);
+        let who = if told.contains("You are a subagent") {
+            Who::Subagent(first.and_then(Value::as_str).unwrap_or_default().to_owned())
+        } else if told.contains("You review one action") {
+            Who::Reviewer
+        } else {
+            Who::Agent
+        };
+        let result = |item: &&Value| item["type"] == "function_call_output";
+        Self {
+            who,
+            results: input.iter().filter(result).count(),
+            body,
+        }
+    }
+
+    /// What came of the call `id`, as the model is told it.
+    fn output(&self, id: &str) -> String {
+        let input = self.body["input"].as_array().unwrap();
+        let output = input
+            .iter()
+            .find(|item| item["type"] == "function_call_output" && item["call_id"] == id);
+        output.unwrap_or_else(|| panic!("no {id} in {input:#?}"))["output"].to_string()
+    }
+
+    fn input(&self) -> String {
+        self.body["input"].to_string()
+    }
+}
+
+type Answers = dyn Fn(&Ask) -> (Duration, MockHttpResponse) + Send + Sync;
+
+/// A model that replies by who asks, as several ask at once.
+#[derive(Clone)]
+struct Brain {
+    asked: Arc<Mutex<Vec<Ask>>>,
+    answers: Arc<Answers>,
+}
+
+impl Brain {
+    fn asked(&self, by: &Who) -> Vec<Ask> {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|ask| ask.who == *by).cloned().collect()
+    }
+}
+
+impl HttpClientExt for Brain {
+    fn send(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Sent<Response<LazyBody>>> + Send + 'static {
+        let models = MockHttpResponse::success(json!({"models": []}).to_string());
+        async move { SequencedHttpClient::new([models]).send(request).await }
+    }
+
+    fn send_multipart(
+        &self,
+        request: Request<MultipartForm>,
+    ) -> impl Future<Output = Sent<Response<LazyBody>>> + Send + 'static {
+        let none = SequencedHttpClient::new([]);
+        async move { none.send_multipart(request).await }
+    }
+
+    fn send_streaming(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Sent<StreamingResponse>> + Send {
+        let ask = Ask::new(serde_json::from_slice(request.body()).unwrap_or_default());
+        let (wait, answer) = (self.answers)(&ask);
+        self.asked.lock().unwrap().push(ask);
+        async move {
+            tokio::time::sleep(wait).await;
+            let one = SequencedHttpClient::new([answer]);
+            one.send_streaming(request).await
+        }
+    }
+}
+
+struct Thinking {
+    home: TempDir,
+    workspace: TempDir,
+    brain: Brain,
+    service: Service,
+}
+
+impl Thinking {
+    async fn new(answers: impl Fn(&Ask) -> MockHttpResponse + Send + Sync + 'static) -> Self {
+        Self::slowly(move |ask| (Duration::ZERO, answers(ask))).await
+    }
+
+    async fn slowly(
+        answers: impl Fn(&Ask) -> (Duration, MockHttpResponse) + Send + Sync + 'static,
+    ) -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let record = json!({"access_token": TOKEN, "refresh_token": "r", "id_token": null,
+                            "expires_at": 4102444800_i64, "account_id": "acct_1"});
+        std::fs::write(home.path().join("chatgpt.json"), record.to_string()).unwrap();
+        let brain = Brain {
+            asked: Arc::default(),
+            answers: Arc::new(answers),
+        };
+        let service = Service::open(home.path(), DynHttpClient::new(brain.clone()));
+        Self {
+            service: service.await.unwrap(),
+            home,
+            workspace: tempfile::tempdir().unwrap(),
+            brain,
+        }
+    }
+
+    async fn start(&self, prompt: &str) -> Run {
+        let workspace = self.workspace.path();
+        let run = self.service.create_run(workspace, "gpt-test", prompt);
+        run.await.unwrap()
+    }
+
+    fn file(&self, name: &str) -> String {
+        std::fs::read_to_string(self.workspace.path().join(name)).unwrap_or_default()
+    }
+
+    /// Wait until `ready` holds.
+    async fn until(&self, ready: impl Fn(&Self) -> bool) {
+        let wait = async {
+            while !ready(self) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), wait)
+            .await
+            .expect("timed out");
+    }
+}
+
+/// A command that has to be allowed first.
+fn escalated(id: &str, command: &str) -> Value {
+    call(
+        id,
+        "shell",
+        json!({"command": command, "justification": "May I?",
+               "sandbox_permissions": "require_escalated"}),
+    )
+}
+
+fn decides(decision: &str) -> MockHttpResponse {
+    says(&json!({"decision": decision, "reason": "So it is."}).to_string())
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_subagent_finds_what_the_reply_did_before_it() {
+    let patch = "*** Begin Patch\n*** Add File: spec.txt\n+the new spec\n*** End Patch";
+    let fixture = Thinking::new(move |ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[
+            call("edit", "apply_patch", json!({"patch": patch})),
+            hands("h1", "Check spec.txt"),
+            call("after", "shell", json!({"command": "echo after"})),
+            hands("h2", "Check it again"),
+        ]),
+        (Who::Subagent(_), 0) => runs("look", "cat spec.txt"),
+        (Who::Subagent(_), _) => says(&ask.output("look")),
+        _ => says("Checked."),
+    })
+    .await;
+    let run = fixture.start("Change the spec and have it checked").await;
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    let ended = events.iter().filter_map(|event| match event {
+        Event::ToolResult { call_id, .. } => Some(call_id.as_str()),
+        _ => None,
+    });
+    assert_eq!(
+        ended.collect::<Vec<_>>(),
+        ["edit", "h1", "after", "h2"],
+        "in the order they were called"
+    );
+    assert!(result(&events, "h1").1.contains("the new spec"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn what_the_user_writes_meanwhile_counts_for_subagents() {
+    const LIMIT: &str = "Wait! Do NOT publish anything.";
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[hands("h1", "Build it, then publish it")]),
+        (Who::Subagent(_), 0) => runs(
+            "build",
+            "touch began; while [ ! -f go ]; do sleep 0.05; done",
+        ),
+        (Who::Subagent(_), 1) => reply(&[escalated("publish", "echo published > published.txt")]),
+        // It refuses what the user forbade, if it is shown that.
+        (Who::Reviewer, _) => decides(match ask.input().contains(LIMIT) {
+            true => "deny",
+            false => "allow",
+        }),
+        _ => says("Finished."),
+    })
+    .await;
+    let run = fixture.start("Build it and publish it").await;
+    let began = fixture.workspace.path().join("began");
+    fixture.until(|_| began.exists()).await;
+    fixture.service.send_message(&run.id, LIMIT).await.unwrap();
+    std::fs::write(fixture.workspace.path().join("go"), "").unwrap();
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    assert_eq!(fixture.file("published.txt"), "", "the reviewer knew");
+
+    // The subagent was told too, as what it is: the user's word to another.
+    let asks = fixture
+        .brain
+        .asked(&Who::Subagent("Build it, then publish it".into()));
+    assert!(!asks[0].input().contains(LIMIT));
+    assert!(asks[1].input().contains("to the agent you work for"));
+    assert!(asks[1].input().contains(LIMIT));
+    // And the agent reads it as any other message, once.
+    let said = |event: &&&Event| matches!(event, Event::User { text, .. } if text == LIMIT);
+    assert_eq!(events.iter().filter(said).count(), 1);
+    let last = fixture.brain.asked(&Who::Agent).pop().unwrap();
+    assert!(last.input().contains(LIMIT));
+}
+
+/// A message that comes as a subagent gives its report must not have it say
+/// something else last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_does_not_take_the_place_of_a_report() {
+    let fixture = Thinking::slowly(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => (Duration::ZERO, reply(&[hands("h1", "Look")])),
+        (Who::Subagent(_), _) if ask.input().contains("Also, hurry") => {
+            (Duration::ZERO, says("Noted."))
+        }
+        (Who::Subagent(_), _) => (Duration::from_secs(1), says("The report.")),
+        _ => (Duration::ZERO, says("Done.")),
+    })
+    .await;
+    let run = fixture.start("Have it looked at").await;
+    let looks = Who::Subagent("Look".into());
+    fixture
+        .until(|fixture| !fixture.brain.asked(&looks).is_empty())
+        .await;
+    fixture
+        .service
+        .send_message(&run.id, "Also, hurry")
+        .await
+        .unwrap();
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    assert_eq!(result(&events, "h1"), (ToolStatus::Ok, "The report."));
+    let last = fixture.brain.asked(&Who::Agent).pop().unwrap();
+    assert!(last.input().contains("Also, hurry"), "the agent has it");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_subagent_that_was_cut_off_goes_on_from_there() {
+    const FOUND: &str = "Found it: the lock is missing in login.rs:88.";
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[hands("h1", "One"), hands("h2", "Two")]),
+        (Who::Agent, 2) => reply(&[call(
+            "h3",
+            "subagent",
+            json!({"description": "go on", "task": "Now fix it", "goes_on": "h2"}),
+        )]),
+        (Who::Agent, _) => says("Fixed."),
+        (Who::Subagent(task), _) if task == "One" => says("Report of one."),
+        (Who::Subagent(_), 0) => reply(&[
+            json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": FOUND, "annotations": []}]}),
+            call("long", "shell", json!({"command": "touch began; sleep 60"})),
+        ]),
+        _ => says("I fixed it."),
+    })
+    .await;
+    let run = fixture.start("Find the bug").await;
+    let began = fixture.workspace.path().join("began");
+    fixture.until(|_| began.exists()).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // What a crash leaves: the files of the moment.
+    let crashed = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(fixture.home.path()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), crashed.path().join(file.file_name())).unwrap();
+        }
+    }
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    fixture.service.shutdown().await;
+    fixture.brain.asked.lock().unwrap().clear();
+    let http = DynHttpClient::new(fixture.brain.clone());
+    let service = Service::open(crashed.path(), http).await.unwrap();
+    service.send_message(&run.id, "Go on").await.unwrap();
+    let updates = finished(&service, &run).await;
+    let events = saved(&updates);
+
+    let told = &fixture.brain.asked(&Who::Agent)[0];
+    assert!(told.output("h1").contains("Report of one."));
+    let cut_off = told.output("h2");
+    assert!(cut_off.contains(FOUND), "{cut_off}");
+    assert!(cut_off.contains("for `goes_on`: h2"), "{cut_off}");
+    let (status, output) = result(&events, "h2");
+    assert_eq!(status, ToolStatus::Interrupted);
+    assert!(!output.contains("goes_on"), "the user is not shown that");
+
+    // It knows its task, what it found and what came of its command.
+    let again = &fixture.brain.asked(&Who::Subagent("Two".into()))[0];
+    let input = again.input();
+    assert!(
+        input.contains(FOUND) && input.contains("Now fix it"),
+        "{input}"
+    );
+    assert!(again.output("long").contains("The runner stopped"));
+    assert_eq!(result(&events, "h3"), (ToolStatus::Ok, "I fixed it."));
+    service.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_a_subagent_that_ended_goes_on() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => reply(&[call(
+            "h1",
+            "subagent",
+            json!({"description": "go on", "task": "Go on", "goes_on": "h0"}),
+        )]),
+        _ => says("Done."),
+    })
+    .await;
+    let run = fixture.start("Have it go on").await;
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    let (status, output) = result(&events, "h1");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(output.contains("no subagent h0 ended"), "{output}");
+}
+
+/// What the reviewer refuses counts for the run, whoever asked.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn after_three_refusals_to_any_of_them_the_user_decides() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Reviewer, _) => decides("deny"),
+        (Who::Agent, 0) => reply(&[escalated("a0", "echo a > x")]),
+        (Who::Agent, 1) => reply(&[hands("h1", "Try it")]),
+        (Who::Agent, _) => reply(&[escalated("a2", "echo a > x")]),
+        (Who::Subagent(_), n) if n < 4 => reply(&[escalated(&format!("s{n}"), "echo s > x")]),
+        _ => says("Refused."),
+    })
+    .await;
+    let run = fixture.start("Look around").await;
+    let mut updates = fixture.service.watch_run(&run.id, 0);
+    let asked = async {
+        while let Some(update) = updates.recv().await {
+            if let Update::Saved {
+                event: Event::Asked { call_id, .. },
+                ..
+            } = update
+            {
+                return call_id;
+            }
+        }
+        panic!("the user was never asked")
+    };
+    let asked = tokio::time::timeout(Duration::from_secs(30), asked);
+    assert_eq!(asked.await.unwrap(), "a2");
+    assert_eq!(fixture.brain.asked(&Who::Reviewer).len(), 3);
+    fixture
+        .service
+        .answer(&run.id, "a2", Answer::No)
+        .await
+        .unwrap();
+}
+
+/// The reviewer's word is for one call of one agent, whatever its id.
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_subagents_call_is_reviewed_though_the_agents_had_its_id() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Reviewer, _) => decides("allow"),
+        (Who::Agent, 0) => reply(&[escalated("same", "true")]),
+        (Who::Agent, 1) => reply(&[hands("h1", "Go")]),
+        (Who::Subagent(_), 0) => reply(&[escalated("same", "echo hi")]),
+        _ => says("Done."),
+    })
+    .await;
+    let run = fixture.start("Go").await;
+    finished(&fixture.service, &run).await;
+    assert_eq!(fixture.brain.asked(&Who::Reviewer).len(), 2);
+}
+
+#[tokio::test]
+async fn a_report_is_its_last_word_and_only_so_long() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[hands("h1", "Long"), hands("h2", "Silent")]),
+        (Who::Subagent(task), _) if task == "Long" => says(&"finding ".repeat(50_000)),
+        (Who::Subagent(_), 0) => reply(&[
+            json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
+                   "content": [{"type": "output_text", "text": "I'll fix it now", "annotations": []}]}),
+            call("c1", "update_plan", json!({})),
+        ]),
+        (Who::Subagent(_), _) => reply(&[]),
+        _ => says("Done."),
+    })
+    .await;
+    let run = fixture.start("Go").await;
+    let updates = finished(&fixture.service, &run).await;
+    let events = saved(&updates);
+    let long = result(&events, "h1").1;
+    assert!(long.len() < 17_000, "{}", long.len());
+    assert!(long.contains("399999 characters in all"));
+    let silent = result(&events, "h2").1;
+    assert!(
+        silent.starts_with("The subagent finished without a report."),
+        "{silent}"
+    );
+    assert!(silent.contains("I'll fix it now"), "{silent}");
 }

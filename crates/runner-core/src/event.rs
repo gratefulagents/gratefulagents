@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::picture::Pictures;
+use crate::subagents;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -153,10 +154,19 @@ impl Event {
         }
     }
 
+    /// The images it shows in its own conversation. See [`Event::all_images`].
     pub fn images(&self) -> &[Image] {
         match self {
             Self::User { images, .. } | Self::ToolResult { images, .. } => images,
             _ => &[],
+        }
+    }
+
+    /// The images it names, those a subagent saw included.
+    pub fn all_images(&self) -> &[Image] {
+        match self {
+            Self::Subagent { event, .. } => event.images(),
+            event => event.images(),
         }
     }
 }
@@ -312,19 +322,8 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
 
 /// The ids of the images `events` show, those its subagents saw included.
 pub fn image_ids(events: &[Event]) -> std::collections::BTreeSet<String> {
-    let mut ids = std::collections::BTreeSet::new();
-    let mut add = |event: &Event| {
-        if let Event::User { images, .. } | Event::ToolResult { images, .. } = event {
-            ids.extend(images.iter().map(|image| image.id.clone()));
-        }
-    };
-    for event in events {
-        match event {
-            Event::Subagent { event, .. } => add(event),
-            event => add(event),
-        }
-    }
-    ids
+    let images = events.iter().flat_map(Event::all_images);
+    images.map(|image| image.id.clone()).collect()
 }
 
 /// Those of `events` the conversation still has: none the user undid, and
@@ -456,6 +455,32 @@ pub fn permission(events: &[Event], call: &Call, scope: Option<&str>) -> Permiss
     }
 }
 
+/// Whether the user lets `call` do `scope` whenever it comes up. With no
+/// scope, whether they let its tool do anything.
+pub fn always_allowed(events: &[Event], call: &Call, scope: Option<&str>) -> bool {
+    let mut same = Vec::new();
+    events.iter().any(|event| match event {
+        Event::Asked {
+            call_id,
+            tool,
+            scope: theirs,
+            ..
+        } => {
+            if *tool == call.name && scope.is_none_or(|scope| theirs == scope) {
+                same.push(call_id);
+            }
+            false
+        }
+        Event::Answered {
+            call_id,
+            answer: Answer::Always,
+            by: Answerer::User,
+            ..
+        } => same.contains(&call_id),
+        _ => false,
+    })
+}
+
 /// Whether the agent stopped to ask about the next call to run. If so, it had
 /// started none of the calls still open.
 pub fn stopped_to_ask(events: &[Event]) -> bool {
@@ -540,7 +565,14 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                 images,
             } => {
                 if let Some(call) = calls.iter().find(|call| call.id.to_string() == *call_id) {
-                    let mut content = vec![ToolResultContent::text(output)];
+                    let helped = |event: &Event| matches!(event, Event::Subagent { call_id: id, .. } if id == call_id);
+                    let mut content = vec![match events.iter().any(helped) {
+                        true => ToolResultContent::text(format!(
+                            "{output}{}",
+                            subagents::footer(call_id)
+                        )),
+                        false => ToolResultContent::text(output),
+                    }];
                     content.extend(images.iter().map(|image| match pictures.get(&image.id) {
                         Some(picture) => ToolResultContent::image_base64(
                             picture.base64(),

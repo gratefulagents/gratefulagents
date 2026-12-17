@@ -27,6 +27,7 @@ pub mod subagents;
 pub mod tools;
 
 use std::future::Future;
+use std::sync::Arc;
 
 use anyhow::Result;
 use rig_core::providers::auth::AuthContext;
@@ -69,9 +70,9 @@ pub trait Store: Send + Sync {
     /// Show progress that is not saved. It may be dropped.
     fn live(&self, live: Live);
 
-    /// The events of the run this agent works for as a subagent, which say
-    /// what the user asked and answered. None for the run's own agent.
-    fn works_for(&self) -> Option<&[Event]> {
+    /// What the user and the reviewer have said until now in the run this
+    /// agent works for as a subagent. None for the run's own agent.
+    fn works_for(&self) -> Option<Arc<Vec<Event>>> {
         None
     }
 }
