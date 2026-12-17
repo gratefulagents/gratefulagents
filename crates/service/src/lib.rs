@@ -297,7 +297,7 @@ impl Service {
         self.0.db.image(run, id).await
     }
 
-    /// Answer the [`Event::Asked`] a run stopped at, with the values it asked
+    /// Answer the [`Event::Asked`] a run waits at, with the values it asked
     /// the user to type in. They are kept for the user alone, never in the
     /// run. Does nothing if the run is no longer waiting for that answer.
     pub async fn answer_with(
@@ -308,13 +308,8 @@ impl Service {
         values: Vec<(String, String)>,
     ) -> Result<()> {
         if answer != Answer::No && !values.is_empty() {
-            let asked = match self.0.db.last_event(run).await? {
-                Some(Event::Asked {
-                    call_id: asked,
-                    secrets,
-                    ..
-                }) if asked == call_id => secrets,
-                _ => return Ok(()),
+            let Some(asked) = self.asked_for(run, call_id).await? else {
+                return Ok(());
             };
             let values: Vec<(String, Option<String>)> = values
                 .into_iter()
@@ -326,15 +321,34 @@ impl Service {
         self.answer(run, call_id, answer).await
     }
 
-    /// Answer the [`Event::Asked`] a run stopped at. Does nothing if it is no
+    /// The names of the values the run asks for with the question about
+    /// `call_id`, if that is still open.
+    async fn asked_for(&self, run: &str, call_id: &str) -> Result<Option<Vec<String>>> {
+        let events = self.0.db.events(run, 0).await?;
+        let asked = events.into_iter().rev().find_map(|(_, event)| match event {
+            Event::Asked {
+                call_id: asked,
+                secrets,
+                ..
+            } if asked == call_id => Some(secrets),
+            _ => None,
+        });
+        let run = self.0.db.run(run).await?;
+        let open = run.is_some_and(|run| run.asks.as_deref() == Some(call_id));
+        Ok(asked.filter(|_| open))
+    }
+
+    /// Answer the [`Event::Asked`] a run waits at. Does nothing if it is no
     /// longer waiting for that. "Always" to a command also saves the rules of
     /// [`runner_core::rules::always`] for its project.
     pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<()> {
         if answer == Answer::Always {
             self.save_rules(run, call_id).await?;
         }
-        if let Some(run) = self.0.db.answer(run, call_id, answer).await? {
-            self.launch(&run, CancellationToken::new());
+        match self.0.db.answer(run, call_id, answer).await? {
+            Some(run) => self.launch(&run, CancellationToken::new()),
+            // Its agent waits for it while its subagents work.
+            None => self.0.wrote(run),
         }
         Ok(())
     }

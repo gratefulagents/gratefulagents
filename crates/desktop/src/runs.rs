@@ -48,6 +48,9 @@ pub struct Listed {
     /// How hard its model thinks, or None for as it does by default.
     pub effort: Option<String>,
     pub status: Status,
+    /// Whether its agent waits for the user's answer, also while its
+    /// subagents go on.
+    pub asks: bool,
     /// Why it stopped unexpectedly, if it is interrupted and that is known.
     pub problem: Option<String>,
     /// The commands its agent left running, each in a line.
@@ -576,6 +579,7 @@ fn listed_here(run: &service::Run) -> Listed {
         model: run.model.clone(),
         effort: run.effort.clone(),
         status: run.status,
+        asks: asks(run.status, run.asks.as_deref()),
         problem: None,
         commands: run.commands.clone(),
         subagent_names: run.subagent_names.clone(),
@@ -583,9 +587,25 @@ fn listed_here(run: &service::Run) -> Listed {
     }
 }
 
+/// Whether a run at `status` waits for the user's answer about `call`, if it
+/// asks about one. One that stopped unexpectedly says that first.
+fn asks(status: Status, call: Option<&str>) -> bool {
+    status == Status::Asking || status == Status::Running && call.is_some()
+}
+
 fn listed_in_cloud(run: &api::Run) -> Listed {
     let repo = run.repo.trim_start_matches("https://");
     let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    let status = match run.status {
+        api::Status::Running => Status::Running,
+        api::Status::Asking => Status::Asking,
+        api::Status::Done => Status::Done,
+        api::Status::Stopped => Status::Stopped,
+        api::Status::Limit => Status::Limit,
+        api::Status::Failed => Status::Failed,
+        api::Status::Interrupted => Status::Interrupted,
+        api::Status::Moved => Status::Moved,
+    };
     Listed {
         id: in_cloud(run.id.clone()),
         title: run.title.clone(),
@@ -595,16 +615,8 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         worktree: None,
         model: run.model.clone(),
         effort: run.effort.clone(),
-        status: match run.status {
-            api::Status::Running => Status::Running,
-            api::Status::Asking => Status::Asking,
-            api::Status::Done => Status::Done,
-            api::Status::Stopped => Status::Stopped,
-            api::Status::Limit => Status::Limit,
-            api::Status::Failed => Status::Failed,
-            api::Status::Interrupted => Status::Interrupted,
-            api::Status::Moved => Status::Moved,
-        },
+        status,
+        asks: asks(status, run.asks.as_deref()),
         problem: run.problem.clone(),
         commands: run.commands.clone(),
         subagent_names: run.subagent_names.clone(),

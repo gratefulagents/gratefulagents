@@ -86,6 +86,7 @@ macro_rules! contract_tests {
             a_subagent_is_stopped_alone,
             a_subagent_wakes_when_written_to,
             subagents_work_beside_the_agent,
+            the_agent_asks_while_subagents_work,
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
             commands_left_running_show_and_stop,
@@ -619,6 +620,109 @@ pub async fn subagents_work_beside_the_agent(subject: &impl Subject) {
     };
     Store::append(&one, &[reported], &[]).await.unwrap();
     told.abort();
+}
+
+/// A question to the user is open from when it is saved until they answer,
+/// whatever its subagents save and whoever works on the run.
+pub async fn the_agent_asks_while_subagents_work(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    let hands = Event::Assistant {
+        text: String::new(),
+        calls: vec![Call {
+            id: "h1".into(),
+            name: runner_core::subagents::TOOL.into(),
+            arguments: json!({"description": "look", "task": "Look."}),
+        }],
+        usage: Default::default(),
+        compacted: false,
+        native: Default::default(),
+    };
+    let its = |event| Event::Subagent {
+        call_id: "h1".into(),
+        event: Box::new(event),
+        from: Sender::Itself,
+    };
+    let stands = async || {
+        let run = app.run(&run.id).await.unwrap();
+        (run.status, run.asks)
+    };
+    let open = |call: &str| Some(call.to_owned());
+    save(&one, 1, append([hands, its(user("Look."))]))
+        .await
+        .unwrap();
+    assert_eq!(stands().await, (Status::Running, None));
+    let mut list = app.watch_runs().await.unwrap();
+    assert_eq!(next(&mut list).await[0].asks, None);
+    assert_eq!(twice(&one, 3, append([asked("c1")])).await, saved(4, []));
+    while next(&mut list).await[0].asks != open("c1") {}
+    save(&one, 4, append([its(reply("a note"))])).await.unwrap();
+    assert_eq!(stands().await, (Status::Running, open("c1")));
+    // A subagent has nobody to ask.
+    let theirs = append([its(asked("c2"))]);
+    assert_eq!(code(save(&one, 5, theirs).await), Code::BadRequest);
+
+    // The answer reaches the runner that is at work, and only the first one
+    // to the question that is open.
+    let told = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+    app.answer(&run.id, "c2", Answer::Once).await.unwrap();
+    assert_eq!(stands().await, (Status::Running, open("c1")));
+    app.answer(&run.id, "c1", Answer::Once).await.unwrap();
+    assert_eq!(stands().await, (Status::Running, None));
+    app.answer(&run.id, "c1", Answer::No).await.unwrap();
+    timeout(Duration::from_secs(1), Store::wrote(&one))
+        .await
+        .unwrap();
+    told.abort();
+    let answer = answered("c1", Answer::Once, Answerer::User);
+    let only = Change::TakeInputs {
+        only_for_subagents: true,
+    };
+    let left = Saved {
+        waiting: vec![answer.clone()],
+        ..saved(5, [])
+    };
+    assert_eq!(twice(&one, 5, only).await, left);
+    let taken = twice(&one, 5, Change::TAKE_INPUTS).await;
+    assert_eq!(taken, saved(6, [answer]));
+
+    // Still open once nobody works, and as the user wakes a subagent rather
+    // than answer.
+    save(&one, 6, append([asked("c3")])).await.unwrap();
+    let idle = Change::Wait { question: None };
+    assert_eq!(twice(&one, 7, idle).await, saved(7, []));
+    assert_eq!(stands().await, (Status::Asking, open("c3")));
+    app.message_subagent(&run.id, "h1", "Look closer.")
+        .await
+        .unwrap();
+    assert_eq!(stands().await, (Status::Running, open("c3")));
+    let (second, _) = subject.launches().next().await;
+    let two = runner(subject, &second);
+    save(&two, 7, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(stands().await, (Status::Running, open("c3")));
+
+    // Nor does it end with a runner that goes away: the answer starts another.
+    subject.ended(&second, "It is gone.").await;
+    assert_eq!(stands().await, (Status::Interrupted, open("c3")));
+    app.answer(&run.id, "c3", Answer::No).await.unwrap();
+    assert_eq!(stands().await, (Status::Running, None));
+    let (third, _) = subject.launches().next().await;
+    let three = runner(subject, &third);
+    let taken = save(&three, 8, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(taken.inputs, [answered("c3", Answer::No, Answerer::User)]);
+
+    // A message is an answer too.
+    save(&three, 9, append([asked("c4")])).await.unwrap();
+    app.send_message(&run.id, "Leave it").await.unwrap();
+    assert_eq!(stands().await, (Status::Running, None));
+    app.answer(&run.id, "c4", Answer::Once).await.unwrap();
+    let taken = save(&three, 10, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(taken.inputs, [user("Leave it")]);
 }
 
 /// Expect `event` next as the one numbered `seq`, or after word that no

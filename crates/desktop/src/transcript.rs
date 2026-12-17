@@ -159,6 +159,9 @@ impl Kept {
                 tree: None,
             },
             Event::Redone => Event::Redone,
+            Event::Subagent {
+                from: Sender::User, ..
+            } => event.clone(),
             // In its place, which is all that counts of it.
             _ => Event::Finished {
                 outcome: Outcome::Done,
@@ -297,6 +300,7 @@ impl Transcript {
                 self.saved(seq, event, cx);
                 if let Some(plan) = planned {
                     self.plan = plan;
+                    self.subagents.undone(&event::hidden(&self.events.0));
                 }
                 self.refold(cx);
             }
@@ -312,11 +316,7 @@ impl Transcript {
             }
             Event::User { text, images } => {
                 self.drop_live(cx);
-                // What was undone stays so now.
-                self.undone.clear();
-                if let Some(Row::Undone) = self.rows.last() {
-                    self.cut(self.rows.len() - 1, cx);
-                }
+                self.keep_undone(cx);
                 self.push(Row::User(text.into(), images, seq), cx);
             }
             Event::Undone { from, .. } => {
@@ -452,13 +452,24 @@ impl Transcript {
                 }
             }
             // Shown in a view of its own, and its use is the run's.
-            Event::Subagent { event, .. } => {
+            Event::Subagent { event, from, .. } => {
+                if from == Sender::User {
+                    self.keep_undone(cx);
+                }
                 if let Event::Assistant { usage, .. } = *event {
                     self.spend(usage);
                 }
             }
             // The user saw that end in the subagent's own work.
             Event::Reported { .. } => {}
+        }
+    }
+
+    /// The user went on, so what they undid stays so.
+    fn keep_undone(&mut self, cx: &mut Context<Self>) {
+        self.undone.clear();
+        if let Some(Row::Undone) = self.rows.last() {
+            self.cut(self.rows.len() - 1, cx);
         }
     }
 
@@ -647,13 +658,18 @@ impl Transcript {
             _ => None,
         });
         match latest.filter(|tool| tool.result.is_none()).last() {
-            Some(tool) if tool.call.name == runner_core::subagents::TOOL => {
-                "Waiting for subagents".into()
-            }
             Some(tool) => tool.doing(),
             None if self.live => "Writing".into(),
             None => thinking.unwrap_or_else(|| "Thinking".into()).into(),
         }
+    }
+
+    /// Whether the run's own agent only waits for its subagents.
+    pub fn waits_for_subagents(&self) -> bool {
+        let rows = self.rows.iter().rev();
+        let mut rows = rows.filter(|row| !matches!(row, Row::User(..)));
+        matches!(rows.next(), Some(Row::Tool(tool))
+            if tool.result.is_none() && tool.call.name == runner_core::subagents::WAIT)
     }
 
     /// Where a call without a result in the row `at` stands.
@@ -996,18 +1012,7 @@ impl Transcript {
     fn render_asked(&self, rows: &Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let asked = self.asked(rows);
         let states: Vec<State> = asked.iter().map(|one| one.state(self.at_work)).collect();
-        let count =
-            |wanted: fn(&State) -> bool| states.iter().filter(|state| wanted(state)).count();
-        let working = count(|state| *state == State::Working);
-        let waiting = count(|state| *state == State::Waiting);
-        let failed = count(|state| matches!(state, State::Failed(_)));
-        let done = asked.len() - working - waiting - failed;
-        let said = match (working, waiting) {
-            (0, 0) => format!("{done} done"),
-            (working, 0) => format!("{working} working"),
-            (working, waiting) => format!("{working} working · {waiting} waiting"),
-        };
-        let failed = (failed > 0).then(|| format!("{failed} failed"));
+        let (said, failed) = subagents::counted(&states);
         // From the first start to the last end, if every one that began
         // says when.
         let now = crate::sidebar::now();
@@ -1036,8 +1041,9 @@ impl Transcript {
         let id = format!("{ASKED}{first}");
         let open = self.open.contains(&id);
         let what = format!("Asked {} subagents", asked.len());
-        let mut label = format!("{what}, {said}");
-        for more in failed.iter().chain(&took) {
+        let mut label = what.clone();
+        let said = Some(said).filter(|said| !said.is_empty());
+        for more in said.iter().chain(&failed).chain(&took) {
             label.push_str(&format!(", {more}"));
         }
         let theme = cx.theme();
@@ -1071,7 +1077,7 @@ impl Transcript {
                     .text_color(theme.sidebar_foreground)
                     .child(what),
             )
-            .child(div().min_w_0().truncate().child(said))
+            .children(said.map(|said| div().min_w_0().truncate().child(said)))
             .children(failed.map(|failed| div().flex_none().text_color(theme.danger).child(failed)))
             .child(div().flex_1())
             .children(took.map(|took| theme::note(cx).flex_none().child(took)))

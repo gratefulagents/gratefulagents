@@ -540,6 +540,7 @@ mod tests {
             model: String::new(),
             effort: None,
             status: Status::Done,
+            asks: false,
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),

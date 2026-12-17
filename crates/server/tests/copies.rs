@@ -689,6 +689,53 @@ mod postgres {
         );
     }
 
+    /// One asked before questions were kept by the run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_question_from_before_an_update_is_still_open() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let mut connection = database.connect().await;
+        let mut before = sqlx::migrate!();
+        let migrations = before.migrations.iter().filter(|one| one.version < 36);
+        before.migrations = migrations.cloned().collect();
+        before.run(&mut connection).await.unwrap();
+        let id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
+             updated_at) VALUES ($1, 'Old', 'https://example.com/a', 'main', 'gpt-test', \
+             'asking', 1, 1, 1)",
+        )
+        .bind(id)
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        let asked = Event::Asked {
+            call_id: "c1".into(),
+            tool: "shell".into(),
+            scope: "printf '\0'".into(),
+            reason: "May I?".into(),
+            secrets: Vec::new(),
+        };
+        for (event, seq) in [user("go"), asked].iter().zip(1_i64..) {
+            sqlx::query("INSERT INTO events (run_id, seq, body) VALUES ($1, $2, $3)")
+                .bind(id)
+                .bind(seq)
+                .bind(serde_json::to_string(event).unwrap())
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
+        let launches = Launches::default();
+        let a = Replica::launching(&database, &openai, launches.clone()).await;
+        let app = a.client();
+        let id = id.to_string();
+        assert_eq!(app.run(&id).await.unwrap().asks.as_deref(), Some("c1"));
+        app.answer(&id, "c1", runner_core::event::Answer::Once)
+            .await
+            .unwrap();
+        assert_eq!(launches.next().await.0.attempt, 2);
+        assert_eq!(app.run(&id).await.unwrap().asks, None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_restart_interrupts_nothing_and_starts_nothing_twice() {
         let (database, openai) = (Database::new().await, OpenAi::start().await);

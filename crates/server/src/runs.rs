@@ -6,7 +6,7 @@ use api::{
     MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
     SubagentName, title,
 };
-use runner_core::event::{Answerer, Event, Live, Outcome, Place, to_subagent};
+use runner_core::event::{Answerer, Event, Live, Outcome, Place, asks, last_own, to_subagent};
 use runner_core::picture::Picture;
 use runner_core::subagents;
 use serde::Serialize;
@@ -97,6 +97,7 @@ fn read_state(row: &PgRow) -> Result<State> {
             model: get("model")?,
             effort: row.try_get("effort").map_err(db)?,
             status,
+            asks: row.try_get("asks").map_err(db)?,
             problem: row.try_get("problem").map_err(db)?,
             commands,
             subagent_names: names(id, &get("subagent_names")?)?,
@@ -339,17 +340,7 @@ pub(crate) async fn image(pool: &PgPool, id: Uuid, image: &str) -> Result<Option
 pub(crate) async fn answer(server: &PgServer, id: Uuid, answer: AnswerTo) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     let state = lock(&mut tx, id).await?;
-    if state.run.status != Status::Asking {
-        return Ok(());
-    }
-    let last: Option<String> =
-        sqlx::query_scalar("SELECT body FROM events WHERE run_id = $1 ORDER BY seq DESC LIMIT 1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-    let last = last.map(|body| event(id, &body)).transpose()?;
-    if !matches!(last, Some(Event::Asked { call_id, .. }) if call_id == answer.call_id) {
+    if state.run.asks != Some(plain(&answer.call_id)) {
         return Ok(());
     }
     let answered = Event::Answered {
@@ -359,7 +350,14 @@ pub(crate) async fn answer(server: &PgServer, id: Uuid, answer: AnswerTo) -> Res
         reason: None,
     };
     insert_input(&mut tx, id, &answered).await?;
-    resume(&mut tx, &state, false).await?;
+    if state.run.status != Status::Running {
+        resume(&mut tx, &state, false).await?;
+    }
+    sqlx::query("UPDATE runs SET changes = changes + 1, updated_at = now_ms() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
     notify(&mut tx, "run", id).await?;
     commit(tx).await
 }
@@ -462,6 +460,13 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
             last,
             inputs,
             waiting,
+        });
+    }
+    if change.made_already(state.run.status) {
+        return Ok(Saved {
+            last,
+            inputs: Vec::new(),
+            waiting: Vec::new(),
         });
     }
     state.leads(runner)?;
@@ -914,7 +919,22 @@ async fn insert_images(tx: &mut Tx, id: Uuid, images: &[Picture]) -> Result<()> 
     Ok(())
 }
 
+/// What the run asks the user about from now on.
+async fn set_asks(tx: &mut Tx, id: Uuid, call_id: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE runs SET asks = $2 WHERE id = $1 AND asks IS DISTINCT FROM $2")
+        .bind(id)
+        .bind(call_id.map(plain))
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
 async fn insert_input(tx: &mut Tx, id: Uuid, input: &Event) -> Result<()> {
+    // An answer, or a message in place of one.
+    if to_subagent(input).is_none() {
+        set_asks(tx, id, None).await?;
+    }
     sqlx::query("INSERT INTO inputs (run_id, body) VALUES ($1, $2)")
         .bind(id)
         .bind(json(input))
@@ -985,6 +1005,9 @@ async fn write_events(
         .execute(&mut **tx)
         .await
         .map_err(db)?;
+    }
+    if last_own(events, last).is_some() {
+        set_asks(tx, id, asks(events)).await?;
     }
     Ok(last)
 }

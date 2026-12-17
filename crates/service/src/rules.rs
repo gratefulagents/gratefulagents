@@ -56,10 +56,8 @@ impl Service {
     /// Save what the user's "always" to the call `run` asks about stands for.
     pub(crate) async fn save_rules(&self, run: &str, call_id: &str) -> Result<()> {
         let events = self.0.db.events(run, 0).await?;
-        let asks = matches!(
-            events.last(),
-            Some((_, Event::Asked { call_id: asked, .. })) if asked == call_id
-        );
+        let run = self.0.db.run(run).await?.context("there is no such run")?;
+        let asks = run.asks.as_deref() == Some(call_id);
         let calls = events.iter().rev().find_map(|(_, event)| match event {
             Event::Assistant { calls, .. } => Some(calls),
             _ => None,
@@ -69,7 +67,6 @@ impl Service {
         let Some(new) = call.and_then(rules::always) else {
             return Ok(());
         };
-        let run = self.0.db.run(run).await?.context("there is no such run")?;
         self.add_rules(run.folder(), new)
     }
 }

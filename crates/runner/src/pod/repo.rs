@@ -627,6 +627,7 @@ mod tests {
             model: String::new(),
             effort: None,
             status: api::Status::Running,
+            asks: None,
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),

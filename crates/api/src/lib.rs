@@ -46,6 +46,10 @@
 //!   that names it. They go with their run.
 //! - **Answers** from the app are always the user's. A runner saves its
 //!   reviewer's answers, and can never save the user's.
+//! - **A question** to the user stays open, as [`Run::asks`] says, until they
+//!   answer or write to the agent instead, or the agent goes on without them.
+//!   What subagents save does not change that, nor does a runner that goes
+//!   away: the answer then starts a new one.
 //! - **Watching** a run sends the events after `after`, then what is waiting
 //!   (always, even if nothing), then the reply so far as one piece of live
 //!   text, then each change. Live text only ever follows the last event sent.
@@ -135,6 +139,10 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     pub status: Status,
+    /// The call its agent asks the user about, until they answer. Its
+    /// subagents may be at work meanwhile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asks: Option<String>,
     /// Why its runner went away, for the user, if it is interrupted.
     #[serde(default)]
     pub problem: Option<String>,
@@ -152,7 +160,7 @@ pub struct Run {
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Running,
-    /// Idle until the user answers the question its events end with.
+    /// Idle until the user answers the question it [`Run::asks`].
     Asking,
     Done,
     Stopped,
@@ -323,7 +331,7 @@ pub(crate) fn checked(message: Message) -> Result<Message> {
     message.checked().map_err(wrong)
 }
 
-/// What the user says to the question a run stopped at. It is always saved
+/// What the user says to the question a run waits at. It is always saved
 /// as the user's: only a runner's reviewer answers for them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -618,7 +626,9 @@ impl Change {
                         Sender::Agent => matches!(**event, Event::User { .. }),
                         Sender::User => false,
                     },
-                    event => by_runner(event),
+                    // While its subagents go on, the agent asks without
+                    // ending anything.
+                    event => matches!(event, Event::Asked { .. }) || by_runner(event),
                 })
             }
             Self::Wait {
@@ -647,6 +657,12 @@ impl Change {
                 outcome: outcome.clone(),
             }],
         }
+    }
+
+    /// Whether a run at `status` is as this change leaves it, though it saves
+    /// no event that would tell: it was sent before, and its reply lost.
+    pub fn made_already(&self, status: Status) -> bool {
+        status == Status::Asking && matches!(self, Self::Wait { question: None })
     }
 
     /// If `saved`, the events after the save's `after`, are what this change
@@ -816,8 +832,18 @@ mod tests {
             events: vec![event],
             images: Vec::new(),
         };
-        assert!(append(answered(Answerer::Reviewer)).check().is_ok());
-        for theirs in [answered(Answerer::User), user("hi"), asked()] {
+        for own in [answered(Answerer::Reviewer), asked()] {
+            assert!(append(own).check().is_ok());
+        }
+        // The user is only ever asked by the run's own agent.
+        let by_subagent = |from| Event::Subagent {
+            call_id: "h1".into(),
+            event: Box::new(asked()),
+            from,
+        };
+        let by_subagent = [Sender::Itself, Sender::Agent].map(by_subagent);
+        let by_user = [answered(Answerer::User), user("hi")];
+        for theirs in by_user.into_iter().chain(by_subagent) {
             assert_eq!(append(theirs).check().unwrap_err().code, Code::BadRequest);
         }
         let question = Change::Wait {

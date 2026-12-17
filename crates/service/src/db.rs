@@ -30,6 +30,9 @@ pub struct Run {
     /// How hard its model thinks, or None for as it does by default.
     pub effort: Option<String>,
     pub status: Status,
+    /// The call its agent asks the user about, until they answer. Its
+    /// subagents may be at work meanwhile.
+    pub asks: Option<String>,
     /// The commands its agent left running, each in a line. They end with the
     /// app, so they are not saved.
     pub commands: Vec<String>,
@@ -50,7 +53,7 @@ impl Run {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Status {
     Running,
-    /// Idle until the user answers the question its events end with.
+    /// Idle until the user answers the question it [`Run::asks`].
     Asking,
     Done,
     Stopped,
@@ -156,6 +159,7 @@ impl Db {
             model: model.to_owned(),
             effort: effort.map(Into::into),
             status: Status::Running,
+            asks: None,
             commands: Vec::new(),
             subagent_names: BTreeMap::new(),
             updated_at: now(),
@@ -197,6 +201,7 @@ impl Db {
             model: arriving.model.clone(),
             effort: arriving.effort.clone(),
             status: Status::Done,
+            asks: None,
             commands: Vec::new(),
             subagent_names: arriving.subagent_names.clone(),
             updated_at: now(),
@@ -400,41 +405,32 @@ impl Db {
         images: &[Picture],
     ) -> Result<Option<Run>> {
         let mut tx = self.0.begin().await?;
-        let started = sqlx::query(
-            "UPDATE runs SET status = 'running', updated_at = $2
-             WHERE id = $1 AND status <> 'running' RETURNING *",
-        )
-        .bind(run)
-        .bind(now())
-        .fetch_optional(&mut *tx)
-        .await?;
+        let started = start_idle(&mut tx, run).await?;
         if started.is_none() {
             touch(&mut tx, run).await?;
         }
         insert_images(&mut tx, run, images).await?;
         insert_input(&mut tx, run, message).await?;
         tx.commit().await?;
-        started.as_ref().map(read_run).transpose()
+        Ok(started)
     }
 
-    /// Answer what `run` stopped to ask about `call_id`. Marks it running and
-    /// returns it, for the caller to start an agent, unless the question is no
-    /// longer open.
+    /// Answer what `run` asks about `call_id`, unless it no longer does. As
+    /// with [`Db::add_input`], the caller must start an agent for the run if
+    /// it is returned.
     pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<Option<Run>> {
         let mut tx = self.0.begin().await?;
-        let Some(started) = wake(&mut tx, run).await? else {
-            return Ok(None);
-        };
-        let last: &str = &sqlx::query_scalar::<_, String>(
-            "SELECT body FROM events WHERE run_id = $1 ORDER BY seq DESC LIMIT 1",
-        )
-        .bind(run)
-        .fetch_one(&mut *tx)
-        .await?;
-        if !matches!(serde_json::from_str(last)?, Event::Asked { call_id: asked, .. } if asked == call_id)
-        {
+        let open =
+            sqlx::query("UPDATE runs SET updated_at = $3 WHERE id = $1 AND asks = $2 RETURNING id")
+                .bind(run)
+                .bind(call_id)
+                .bind(now())
+                .fetch_optional(&mut *tx)
+                .await?;
+        if open.is_none() {
             return Ok(None);
         }
+        let started = start_idle(&mut tx, run).await?;
         let answered = Event::Answered {
             call_id: call_id.to_owned(),
             answer,
@@ -443,16 +439,23 @@ impl Db {
         };
         insert_input(&mut tx, run, &answered).await?;
         tx.commit().await?;
-        Ok(Some(started))
+        Ok(started)
     }
 
-    /// If `run` is waiting for an answer, marks it running and returns it: the
-    /// caller must start an agent.
+    /// If `run` is idle until the user answers, marks it running and returns
+    /// it: the caller must start an agent.
     pub async fn stop_asking(&self, run: &str) -> Result<Option<Run>> {
-        let mut tx = self.0.begin().await?;
-        let started = wake(&mut tx, run).await?;
-        tx.commit().await?;
-        Ok(started)
+        sqlx::query(
+            "UPDATE runs SET status = 'running', updated_at = $2
+             WHERE id = $1 AND status = 'asking' RETURNING *",
+        )
+        .bind(run)
+        .bind(now())
+        .fetch_optional(&self.0)
+        .await?
+        .as_ref()
+        .map(read_run)
+        .transpose()
     }
 
     /// See [`runner_core::Store::wait`]. Also returns the number of the last
@@ -532,11 +535,11 @@ async fn set_status(tx: &mut Transaction<'_, Sqlite>, run: &str, status: Status)
     Ok(())
 }
 
-/// Marks `run` running and returns it, if it was waiting for an answer.
-async fn wake(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<Option<Run>> {
+/// Marks `run` running and returns it, unless an agent works on it already.
+async fn start_idle(tx: &mut Transaction<'_, Sqlite>, run: &str) -> Result<Option<Run>> {
     sqlx::query(
         "UPDATE runs SET status = 'running', updated_at = $2
-         WHERE id = $1 AND status = 'asking' RETURNING *",
+         WHERE id = $1 AND status <> 'running' RETURNING *",
     )
     .bind(run)
     .bind(now())
@@ -566,7 +569,25 @@ async fn insert_images(
     Ok(())
 }
 
+/// What the run asks the user about from now on.
+async fn set_asks(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &str,
+    call_id: Option<&str>,
+) -> Result<()> {
+    sqlx::query("UPDATE runs SET asks = $2 WHERE id = $1 AND asks IS NOT $2")
+        .bind(run)
+        .bind(call_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 async fn insert_input(tx: &mut Transaction<'_, Sqlite>, run: &str, input: &Event) -> Result<()> {
+    // An answer, or a message in place of one.
+    if event::to_subagent(input).is_none() {
+        set_asks(tx, run, None).await?;
+    }
     sqlx::query("INSERT INTO inputs (id, run_id, body) VALUES ($1, $2, $3)")
         .bind(Uuid::now_v7().to_string())
         .bind(run)
@@ -637,6 +658,9 @@ async fn insert_events(
             .execute(&mut **tx)
             .await?;
     }
+    if event::last_own(events, last).is_some() {
+        set_asks(tx, run, event::asks(events)).await?;
+    }
     Ok(last)
 }
 
@@ -657,6 +681,7 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .into_iter()
             .find(|known| known.as_str() == status)
             .with_context(|| format!("unknown run status {status:?}"))?,
+        asks: row.try_get("asks")?,
         commands: Vec::new(),
         subagent_names: serde_json::from_str(row.try_get("subagent_names")?)
             .context("could not read what its subagents are called")?,

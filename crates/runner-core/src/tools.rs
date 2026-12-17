@@ -245,6 +245,19 @@ impl Tools {
             .collect())
     }
 
+    /// How a command ends that is stopped with its agent: the user stops the
+    /// run's own, and they or that agent a subagent.
+    fn interrupted(&self) -> Ending {
+        let how = match self.commands.are_a_subagents() {
+            true => "stopped before it ended",
+            false => "stopped by the user",
+        };
+        Ending {
+            status: ToolStatus::Interrupted,
+            how: how.into(),
+        }
+    }
+
     /// Run `call` as far as `reach`, and return what the model is told and
     /// shown. Whatever goes wrong is told to the model, never the caller.
     pub async fn run(
@@ -256,7 +269,10 @@ impl Tools {
         if cancel.is_cancelled() {
             return (
                 ToolStatus::Interrupted,
-                "The user stopped the run before this started.".into(),
+                match self.commands.are_a_subagents() {
+                    true => "You were stopped before this started.".into(),
+                    false => "The user stopped the run before this started.".into(),
+                },
                 Vec::new(),
             );
         }
@@ -543,7 +559,7 @@ impl Tools {
             () = cancel.cancelled() => {
                 // Stop is for all of the agent's that runs, and at once.
                 tokio::join!(session.stop(), self.commands.stop());
-                return self.told(&session, Some(interrupted()));
+                return self.told(&session, Some(self.interrupted()));
             }
             ending = session.wait(Duration::from_millis(wait)) => ending,
         };
@@ -597,7 +613,7 @@ impl Tools {
             tokio::select! {
                 biased;
                 // The agent stops what it left running.
-                () = cancel.cancelled() => Some(interrupted()),
+                () = cancel.cancelled() => Some(self.interrupted()),
                 ending = session.wait(Duration::from_millis(wait)) => ending,
             }
         };
@@ -636,13 +652,6 @@ fn waits(chars: &str, yield_time_ms: Option<u64>) -> u64 {
             .unwrap_or(WAIT)
             .clamp(MIN_WAIT, MAX_WAIT_FOR_END),
         _ => yield_time_ms.unwrap_or(TYPED_WAIT).min(MAX_WAIT),
-    }
-}
-
-fn interrupted() -> Ending {
-    Ending {
-        status: ToolStatus::Interrupted,
-        how: "stopped by the user".into(),
     }
 }
 

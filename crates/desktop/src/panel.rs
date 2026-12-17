@@ -201,7 +201,7 @@ impl App {
     }
 
     /// The call of the subagent whose conversation is open.
-    fn opened_call(&self, cx: &gpui_kit::App) -> Option<String> {
+    pub(crate) fn opened_call(&self, cx: &gpui_kit::App) -> Option<String> {
         let of = self.opened.as_ref()?.read(cx).of.as_ref()?;
         Some(of.call.clone())
     }
@@ -288,11 +288,14 @@ impl App {
             return;
         };
         let name = field.read(cx).value().trim().to_owned();
-        let runs = self.runs.clone();
-        self.start(
-            async move { runs.rename_subagent(&run, &call, &name).await },
-            cx,
-        );
+        let now = self.opened_subagent(cx).map(|one| one.name.clone());
+        if now.is_none_or(|now| now != name) {
+            let runs = self.runs.clone();
+            self.start(
+                async move { runs.rename_subagent(&run, &call, &name).await },
+                cx,
+            );
+        }
         self.panel_focus.focus(window, cx);
     }
 
@@ -468,24 +471,14 @@ impl App {
             return None;
         }
         let states: Vec<State> = these.iter().map(|one| one.state(at_work)).collect();
-        let count =
-            |wanted: fn(&State) -> bool| states.iter().filter(|state| wanted(state)).count();
-        let working = count(|state| *state == State::Working);
-        let waiting = count(|state| *state == State::Waiting);
-        let failed = count(|state| matches!(state, State::Failed(_)));
-        let done = states.len() - working - waiting - failed;
-        let theme = cx.theme();
-        let mut aside = h_flex().gap_1();
-        let said = match (working, waiting) {
-            (0, 0) => format!("{done} done"),
-            (working, 0) => format!("{working} working"),
-            (working, waiting) => format!("{working} working · {waiting} waiting"),
-        };
-        aside = aside.child(said);
-        if failed > 0 {
-            let failed = format!("· {failed} failed");
-            aside = aside.child(div().text_color(theme.danger).child(failed));
-        }
+        let (said, failed) = subagents::counted(&states);
+        let apart = (!said.is_empty() && failed.is_some()).then_some("·");
+        let danger = cx.theme().danger;
+        let aside = h_flex()
+            .gap_1()
+            .child(said)
+            .children(apart)
+            .children(failed.map(|failed| div().text_color(danger).child(failed)));
         // With many, those done and those waiting are a row each until it
         // is opened. Those that failed or ended otherwise never are.
         let many = these.len() > MANY;

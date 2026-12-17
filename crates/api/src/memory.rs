@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use runner_core::event::{Answerer, Event, Live, Outcome, Place, last_own, said, to_subagent};
+use runner_core::event::{
+    Answerer, Event, Live, Outcome, Place, asks, last_own, said, to_subagent,
+};
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
 use runner_core::{setup, subagents};
@@ -244,9 +246,17 @@ impl Entry {
         self.run.updated_at = now();
     }
 
+    /// The call the run asks the user about, if they neither answered nor
+    /// wrote to the agent yet.
+    fn asks(&self) -> Option<&str> {
+        let said = self.inputs.iter().any(|input| to_subagent(input).is_none());
+        asks(&self.events).filter(|_| !said)
+    }
+
     /// The run as the app sees it. Its commands are gone with its runner.
     fn run(&self) -> Run {
         let mut run = self.run.clone();
+        run.asks = self.asks().map(Into::into);
         if self.waits == Waits::Over {
             run.commands.clear();
         }
@@ -457,6 +467,13 @@ impl Entry {
                 waiting: self.waiting(&change),
             });
         }
+        if change.made_already(self.run.status) {
+            return Ok(Saved {
+                last,
+                inputs: Vec::new(),
+                waiting: Vec::new(),
+            });
+        }
         self.leads(runner)?;
         let inputs = self.apply(change.clone());
         if self.last() > last || self.run.status != Status::Running {
@@ -578,6 +595,7 @@ impl Server for Memory {
             model: new.model,
             effort: new.effort,
             status: Status::Running,
+            asks: None,
             problem: None,
             commands: Vec::new(),
             subagent_names: BTreeMap::new(),
@@ -635,6 +653,7 @@ impl Server for Memory {
             model: moved.model,
             effort: moved.effort,
             status: Status::Done,
+            asks: None,
             problem: None,
             commands: Vec::new(),
             subagent_names: moved.subagent_names,
@@ -804,18 +823,19 @@ impl Server for Memory {
 
     async fn answer(&self, run: &str, AnswerTo { call_id, answer }: AnswerTo) -> Result<()> {
         self.change(run, |entry| {
-            let open = matches!(entry.events.last(),
-                Some(Event::Asked { call_id: asked, .. }) if *asked == call_id);
-            if entry.run.status != Status::Asking || !open {
+            if entry.asks() != Some(&call_id) {
                 return Ok(((), None));
             }
+            let idle = entry.run.status != Status::Running;
             entry.inputs.push(Event::Answered {
                 call_id,
                 answer,
                 by: Answerer::User,
                 reason: None,
             });
-            Ok(((), entry.resume(false)))
+            entry.changes += 1;
+            entry.touch();
+            Ok(((), if idle { entry.resume(false) } else { None }))
         })
     }
 

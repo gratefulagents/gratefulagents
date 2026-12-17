@@ -89,10 +89,10 @@ pub fn now() -> i64 {
 }
 
 /// How a run is, in words, when it is not simply done.
-pub fn status_words(status: Status) -> Option<&'static str> {
-    match status {
-        Status::Running => Some("working"),
-        Status::Asking => Some("needs your answer"),
+pub fn status_words(run: &Listed) -> Option<&'static str> {
+    match run.status {
+        Status::Running if !run.asks => Some("working"),
+        Status::Running | Status::Asking => Some("needs your answer"),
         Status::Failed => Some("failed"),
         Status::Interrupted => Some("stopped unexpectedly"),
         Status::Limit => Some("stopped after too many steps"),
@@ -106,8 +106,8 @@ pub fn status_words(status: Status) -> Option<&'static str> {
 pub fn status_mark(run: &Listed, cx: &gpui_kit::App) -> Option<AnyElement> {
     let theme = cx.theme();
     let mark = match run.status {
-        Status::Running => Spinner::new().xsmall().into_any_element(),
-        Status::Asking => theme::dot(theme.warning).into_any_element(),
+        Status::Running if !run.asks => Spinner::new().xsmall().into_any_element(),
+        Status::Running | Status::Asking => theme::dot(theme.warning).into_any_element(),
         Status::Failed => Icon::new(IconName::CircleX)
             .xsmall()
             .text_color(theme.danger)
@@ -121,7 +121,7 @@ pub fn status_mark(run: &Listed, cx: &gpui_kit::App) -> Option<AnyElement> {
         Status::Moved => return Some(theme::note(cx).child("moved").into_any_element()),
         Status::Done | Status::Stopped => return None,
     };
-    let mut words = status_words(run.status).unwrap_or_default().to_owned();
+    let mut words = status_words(run).unwrap_or_default().to_owned();
     words[..1].make_ascii_uppercase();
     let words = SharedString::from(words);
     let mark = div()
@@ -252,8 +252,8 @@ impl App {
         let id = run.id.clone();
         let in_cloud = run.id.place == Place::Cloud;
         let in_copy = run.worktree.is_some();
-        let asking = run.status == Status::Asking;
-        let how = match status_words(run.status) {
+        let asking = run.asks;
+        let how = match status_words(run) {
             Some(words) => format!("{}, {words}", run.title),
             None => run.title.clone(),
         };
@@ -594,6 +594,7 @@ mod tests {
             model: String::new(),
             effort: None,
             status: Status::Done,
+            asks: false,
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),

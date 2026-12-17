@@ -31,6 +31,8 @@ pub struct Subagents {
     /// at work starts one.
     turns: usize,
     busy: bool,
+    /// How many events were saved.
+    saved: usize,
 }
 
 /// One subagent, known by the call that started it. Once it is over it only
@@ -43,8 +45,12 @@ pub struct Subagent {
     /// What it is called: as the user named it, or as its job says.
     pub name: SharedString,
     described: SharedString,
-    /// The turn of the run it was asked for in.
+    /// The turn of the run it was asked for in, and which of the run's events
+    /// that is, from 0.
     turn: usize,
+    at: usize,
+    /// Whether the user undid that.
+    undone: bool,
     /// Whether it saved anything of its own yet, other than what was written
     /// to it.
     began: bool,
@@ -123,6 +129,8 @@ pub enum Look {
 impl Subagents {
     /// Take in `event`, saved at `at`.
     pub fn saved(&mut self, event: &Event, at: Option<i64>) {
+        let number = self.saved;
+        self.saved += 1;
         match event {
             Event::User { .. } => {
                 if !std::mem::replace(&mut self.busy, true) {
@@ -133,7 +141,7 @@ impl Subagents {
             Event::Assistant { calls, .. } => {
                 self.busy = true;
                 for call in calls.iter().filter(|call| call.name == TOOL) {
-                    let mut one = Subagent::new(call, self.turns);
+                    let mut one = Subagent::new(call, self.turns, number);
                     one.named(self.names.get(&call.id));
                     self.of.insert(call.id.clone(), self.all.len());
                     self.all.push(one);
@@ -183,9 +191,18 @@ impl Subagents {
         self.busy
     }
 
-    /// The subagent that the call `call` started.
+    /// The subagent that the call `call` started, unless that was undone.
     pub fn get(&self, call: &str) -> Option<&Subagent> {
-        self.all.get(*self.of.get(call)?)
+        let one = self.all.get(*self.of.get(call)?)?;
+        (!one.undone).then_some(one)
+    }
+
+    /// The user undid or redid something, after which `hidden` says which of
+    /// the run's events are undone.
+    pub fn undone(&mut self, hidden: &[bool]) {
+        for one in &mut self.all {
+            one.undone = hidden.get(one.at).copied().unwrap_or_default();
+        }
     }
 
     /// Those asked for in the run's latest turn and those at work, in the
@@ -194,12 +211,13 @@ impl Subagents {
         let shown = |one: &&Subagent| {
             one.turn == self.turns || matches!(one.state(at_work), State::Working | State::Waiting)
         };
-        self.all.iter().filter(shown).collect()
+        let all = self.all.iter().filter(|one| !one.undone);
+        all.filter(shown).collect()
     }
 }
 
 impl Subagent {
-    fn new(call: &Call, turn: usize) -> Self {
+    fn new(call: &Call, turn: usize, at: usize) -> Self {
         let name = visible(call.arguments["description"].as_str().unwrap_or_default());
         let name: SharedString = match name.trim() {
             "" => "A subagent".into(),
@@ -210,6 +228,8 @@ impl Subagent {
             name: name.clone(),
             described: name,
             turn,
+            at,
+            undone: false,
             began: false,
             finished: None,
             started: None,
@@ -296,7 +316,7 @@ impl Subagent {
         let cut = || State::Ended("Cut short: the run stopped unexpectedly".into());
         match (&self.finished, &self.result) {
             (Some(Outcome::Done), _) => State::Done,
-            (Some(Outcome::Stopped), _) => State::Ended("You stopped it".into()),
+            (Some(Outcome::Stopped), _) => State::Ended("Stopped".into()),
             (Some(Outcome::Failed { error }), _) => State::Failed(first_line(error)),
             (Some(Outcome::Limit), _) => State::Ended("Cut short: it used all its steps".into()),
             // Stopped alone or with the run, or refused, before it started.
@@ -462,6 +482,30 @@ pub fn told(told: &Told, cx: &App) -> Div {
                 .clone()
                 .map(|code| theme::mono(cx).min_w_0().truncate().child(code)),
         )
+}
+
+/// How many of `states` stand how: at work, or over once none is, and how
+/// many failed.
+pub fn counted(states: &[State]) -> (String, Option<String>) {
+    let count = |wanted: fn(&State) -> bool, how: &str| {
+        let count = states.iter().filter(|state| wanted(state)).count();
+        (count > 0).then(|| format!("{count} {how}"))
+    };
+    let at_work = [
+        count(|state| *state == State::Working, "working"),
+        count(|state| *state == State::Waiting, "waiting"),
+    ];
+    let over = [
+        count(|state| *state == State::Done, "done"),
+        count(|state| matches!(state, State::Ended(_)), "stopped"),
+    ];
+    let of = match at_work.iter().any(Option::is_some) {
+        true => at_work,
+        false => over,
+    };
+    let said: Vec<String> = of.into_iter().flatten().collect();
+    let failed = count(|state| matches!(state, State::Failed(_)), "failed");
+    (said.join(" · "), failed)
 }
 
 /// What the chip over the message box says while subagents work: how many,
@@ -679,7 +723,7 @@ mod tests {
         let subagents = fed(&events.map(|event| (event, None)));
         assert_eq!(
             state(&subagents, "a", false),
-            State::Ended("You stopped it".into())
+            State::Ended("Stopped".into())
         );
         let unbegun = State::Ended("Stopped before it started".into());
         assert_eq!(state(&subagents, "b", false), unbegun);
@@ -717,6 +761,20 @@ mod tests {
         assert_eq!(named, ["Tokens", "Do b"]);
         subagents.name(&Default::default());
         assert_eq!(subagents.get("a").unwrap().name, "Do a", "its own again");
+    }
+
+    #[test]
+    fn those_of_an_undone_turn_are_gone_until_it_is_redone() {
+        let mut subagents = fed(&[
+            (Event::user("Look"), Some(0)),
+            (asked(&["a"]), Some(0)),
+            (finished(Outcome::Done), Some(1_000)),
+        ]);
+        subagents.undone(&[true, true, true, true]);
+        assert!(subagents.shown(false).is_empty() && subagents.get("a").is_none());
+        subagents.undone(&[false, false, false, true, true]);
+        assert_eq!(subagents.shown(false).len(), 1);
+        assert!(subagents.get("a").is_some());
     }
 
     #[test]
@@ -824,10 +882,24 @@ mod tests {
         assert_eq!(state(&subagents, "a", true), State::Working);
         // Stopped while it waited for a place.
         subagents.saved(&theirs("c", finished(Outcome::Stopped)), None);
-        assert_eq!(
-            state(&subagents, "c", true),
-            State::Ended("You stopped it".into())
-        );
+        assert_eq!(state(&subagents, "c", true), State::Ended("Stopped".into()));
+    }
+
+    #[test]
+    fn a_group_is_summed_up_by_those_at_work_and_then_by_how_they_ended() {
+        let failed = || State::Failed("It is overloaded.".into());
+        let stopped = || State::Ended("Stopped".into());
+        let said = |states: &[State]| {
+            let (said, failed) = super::counted(states);
+            (said, failed.unwrap_or_default())
+        };
+        let of = |said: &str, failed: &str| (said.to_owned(), failed.to_owned());
+        let mixed = [State::Working, State::Waiting, State::Done, failed()];
+        assert_eq!(said(&mixed), of("1 working · 1 waiting", "1 failed"));
+        assert_eq!(said(&[State::Waiting]), of("1 waiting", ""));
+        let over = [State::Done, stopped(), failed()];
+        assert_eq!(said(&over), of("1 done · 1 stopped", "1 failed"));
+        assert_eq!(said(&[failed()]), of("", "1 failed"));
     }
 
     #[test]

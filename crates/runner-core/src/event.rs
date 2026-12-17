@@ -337,6 +337,16 @@ pub fn last_own(events: &[Event], last: i64) -> Option<i64> {
     Some(last - after as i64)
 }
 
+/// The call the user is asked about in the conversation of `events`, if it
+/// waits for their answer. What subagents save meanwhile does not change that.
+pub fn asks(events: &[Event]) -> Option<&str> {
+    let mut latest = events.iter().rev();
+    match latest.find(|event| !matches!(event, Event::Subagent { .. }))? {
+        Event::Asked { call_id, .. } => Some(call_id),
+        _ => None,
+    }
+}
+
 /// Whether `event` is for a subagent to read: what its agent or the user
 /// wrote to it.
 pub fn to_subagent(event: &Event) -> Option<&str> {

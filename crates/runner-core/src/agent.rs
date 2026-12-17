@@ -43,7 +43,8 @@ pub struct Agent<S, T> {
 enum Allowed {
     Yes,
     No(ToolStatus, String),
-    /// The run waits for the user. True if they already answered or wrote.
+    /// The user is asked. True if they answered or wrote since, false if the
+    /// run is idle until they do.
     Waiting(bool),
 }
 
@@ -602,26 +603,29 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     .into(),
             ),
             Permission::Waiting | Permission::Unasked => {
-                // The run is idle while it asks, so nobody may be at work.
-                match self.wait(run, wrote, cancel, |one| one.at_work).await {
-                    Waited::Over => {}
-                    Waited::Wrote => return Ok(Allowed::Waiting(true)),
-                    Waited::Stopped => {
-                        return Ok(Allowed::No(ToolStatus::Interrupted, NOT_STARTED.into()));
-                    }
-                }
-                // Asked again if a subagent went on since, as what the user
-                // answers is the last thing in the run.
-                let open = run.read(|events| {
-                    matches!(events.last(), Some(Event::Asked { call_id, .. }) if *call_id == call.id)
-                });
-                let question = (!open).then(|| Event::Asked {
+                // It may be open already, as when the user woke a subagent
+                // rather than answer.
+                let open = run.read(|events| event::asks(events) == Some(&call.id));
+                let mut question = (!open).then(|| Event::Asked {
                     call_id: call.id.clone(),
                     tool: call.name.clone(),
                     scope: question.scope,
                     reason: question.reason,
                     secrets: question.secrets,
                 });
+                // The subagents go on meanwhile, and the run is idle only
+                // once none is at work.
+                if run.read(|events| subagents::all(events).iter().any(|one| one.at_work)) {
+                    let asked = question.take().into_iter().collect();
+                    self.save(run, asked, &[]).await?;
+                    match self.wait(run, wrote, cancel, |one| one.at_work).await {
+                        Waited::Over => {}
+                        Waited::Wrote => return Ok(Allowed::Waiting(true)),
+                        Waited::Stopped => {
+                            return Ok(Allowed::No(ToolStatus::Interrupted, NOT_STARTED.into()));
+                        }
+                    }
+                }
                 let _saving = run.saving.lock().await;
                 let more = self.store.wait(question.clone()).await?;
                 let answered = !more.is_empty();

@@ -555,6 +555,12 @@ impl App {
                         matches!(state, Some(State::Working | State::Waiting))
                     };
                     this.stopping.retain(live);
+                    // One that was undone is gone.
+                    if let Some(call) = this.opened_call(cx)
+                        && shown.subagents.get(&call).is_none()
+                    {
+                        this.opened = None;
+                    }
                     cx.notify();
                 })
                 .detach(),
@@ -1416,17 +1422,25 @@ impl App {
 
     /// What a run at work is doing, and for how long it has been.
     fn render_doing(&self, run: &Listed, cx: &gpui_kit::App) -> AnyElement {
-        if run.status == Status::Asking {
+        if run.asks {
+            // Where the words do not fit, they go to a line that is not
+            // seen, and the dot says it.
+            let line = px(18.);
+            let part = || h_flex().flex_none().h(line).whitespace_nowrap();
             return h_flex()
-                .gap_2()
+                .h(line)
+                .flex_wrap()
+                .content_start()
+                .gap_x_2()
+                .overflow_hidden()
                 .text_size(theme::SMALL)
-                .child(theme::dot(cx.theme().warning))
-                .child("Waiting for your answer")
+                .child(part().child(theme::dot(cx.theme().warning)))
+                .child(part().child("Waiting for your answer"))
                 .into_any_element();
         }
         let shown = self.shown.as_ref().map(|shown| shown.read(cx));
         // At work only because a subagent is: the chip says so.
-        if shown.is_some_and(Transcript::resting) {
+        if shown.is_some_and(|shown| shown.resting() || shown.waits_for_subagents()) {
             return div().into_any_element();
         }
         let doing = shown.map(Transcript::doing);

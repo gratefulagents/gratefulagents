@@ -1243,6 +1243,76 @@ async fn opens_from(version: usize) {
     .await;
 }
 
+/// A question asked before questions were kept by the run can be answered.
+#[tokio::test]
+async fn a_question_from_before_an_update_is_still_open() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(home.path().join("grateful.db"))
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        let mut before = sqlx::migrate!();
+        let migrations = before.migrations.iter().filter(|one| one.version < 14);
+        before.migrations = migrations.cloned().collect();
+        before.run(&pool).await.unwrap();
+        for (id, status) in [("r1", "asking"), ("r2", "done")] {
+            sqlx::query(
+                "INSERT INTO runs (id, title, workspace, model, status, created_at, updated_at)
+                 VALUES ($1, 'Old', $2, 'gpt-test', $3, 1, 1)",
+            )
+            .bind(id)
+            .bind(workspace.path().to_str().unwrap())
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let events = [
+            Event::user("go"),
+            Event::Assistant {
+                text: String::new(),
+                calls: vec![runner_core::event::Call {
+                    id: "c1".into(),
+                    name: "shell".into(),
+                    arguments: json!({"command": "ls", "justification": "May I?",
+                                      "sandbox_permissions": "require_escalated"}),
+                }],
+                usage: Default::default(),
+                compacted: false,
+                native: Value::Null,
+            },
+            Event::Asked {
+                call_id: "c1".into(),
+                tool: "shell".into(),
+                scope: "ls".into(),
+                reason: "May I?".into(),
+                secrets: Vec::new(),
+            },
+        ];
+        for (event, seq) in events.iter().zip(1..) {
+            sqlx::query("INSERT INTO events (run_id, seq, body) VALUES ('r1', $1, $2)")
+                .bind(seq)
+                .bind(serde_json::to_string(event).unwrap())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    }
+    sign_in(home.path());
+    let http = SequencedHttpClient::new([reply(&[says("It did not run.")])]);
+    let service = open(home.path(), &http).await;
+    let mut runs = service.watch_runs().recv().await.unwrap();
+    runs.sort_by(|a, b| a.id.cmp(&b.id));
+    let asks: Vec<_> = runs.iter().map(|run| run.asks.as_deref()).collect();
+    assert_eq!(asks, [Some("c1"), None]);
+    service.answer("r1", "c1", Answer::No).await.unwrap();
+    let updates = until(&service, &runs[0], finished).await;
+    assert_eq!(result(&updates, "c1").0, ToolStatus::Error);
+}
+
 /// Tokens from somewhere other than the sign-in kept here.
 struct Elsewhere(&'static str);
 

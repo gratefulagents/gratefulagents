@@ -51,7 +51,7 @@ fn matches(query: &str, text: &str) -> bool {
 fn found<'a>(runs: &'a [Listed], query: &str) -> (Vec<&'a Listed>, Vec<(Goal, &'static str)>) {
     let query = query.to_lowercase();
     let runs = runs.iter().filter(|run| {
-        let how = status_words(run.status).unwrap_or_default();
+        let how = status_words(run).unwrap_or_default();
         matches(&query, &format!("{} {} {how}", run.title, run.source))
     });
     let places = [
@@ -78,7 +78,7 @@ impl Render for Finder {
                 CommandGroup::new()
                     .label("Runs")
                     .items(runs.into_iter().map(|run| {
-                        let name = match status_words(run.status) {
+                        let name = match status_words(&run) {
                             Some(how) => format!("{}, {how}, {}", run.title, run.source),
                             None => format!("{}, {}", run.title, run.source),
                         };
@@ -214,6 +214,7 @@ mod tests {
             model: String::new(),
             effort: None,
             status,
+            asks: status == Status::Asking,
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),

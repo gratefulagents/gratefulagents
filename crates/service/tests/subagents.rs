@@ -10,7 +10,7 @@ use rig_core::http_client::{
     Result as Sent, StreamingResponse,
 };
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
-use runner_core::event::{Answer, Event, Live, Outcome, Sender, ToolStatus};
+use runner_core::event::{Answer, Event, Live, Outcome, Sender, ToolStatus, asks};
 use serde_json::{Value, json};
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
@@ -423,6 +423,8 @@ async fn the_agent_directs_its_subagents() {
         stopped.contains("You stopped the subagent long"),
         "{stopped}"
     );
+    let its = format!("{:?}", theirs(&events, "long"));
+    assert!(!its.contains("by the user") && !its.contains("The user stopped"));
 
     // It is told whose word that is, which is not the user's.
     let woken = fixture.brain.asked(&Who::Subagent("ends".into()));
@@ -872,17 +874,205 @@ async fn a_question_stays_open_while_a_subagent_goes_on() {
     })
     .await;
     let run = fixture.start("Look, then write").await;
-    let events = settled(&fixture, &run).await;
-    let open = |events: &[Event]| matches!(events.last(), Some(Event::Asked { call_id, .. }) if call_id == "a1");
-    assert!(open(&events), "{events:#?}");
+    let asked = |events: &[Event]| {
+        let asked = events
+            .iter()
+            .filter(|event| matches!(event, Event::Asked { .. }));
+        (asked.count(), asks(events).map(str::to_owned))
+    };
+    let open = (1, Some("a1".to_owned()));
+    assert_eq!(asked(&settled(&fixture, &run).await), open);
     let message = fixture.service.message_subagent(&run.id, "h1", "More");
     message.await.unwrap();
     let events = settled(&fixture, &run).await;
-    assert!(open(&events), "{events:#?}");
+    assert!(
+        matches!(events.last(), Some(Event::Subagent { .. })),
+        "{events:#?}"
+    );
+    // Not asked again, and the answer counts all the same.
+    assert_eq!(asked(&events), open);
     let answer = fixture.service.answer(&run.id, "a1", Answer::Once);
     answer.await.unwrap();
     settled(&fixture, &run).await;
     assert_eq!(fixture.file("allowed.txt"), "allowed\n");
+}
+
+/// One whose agent has to ask the user, while a subagent works until the file
+/// `go` is there.
+async fn asks_beside_one() -> Thinking {
+    Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[hands("h1", "go")]),
+        (Who::Agent, 1) => reply(&[escalated("a1", "echo allowed > allowed.txt")]),
+        (Who::Reviewer, _) => says("I cannot say."),
+        (Who::Subagent(file), 0) => runs("wait", &waits_for(file)),
+        (Who::Subagent(_), _) => says("It is there."),
+        _ => says("Done."),
+    })
+    .await
+}
+
+async fn now(service: &Service) -> Run {
+    service.watch_runs().recv().await.unwrap().remove(0)
+}
+
+/// Wait until the run asks about the call `a1`, with its subagent at work.
+async fn asking(fixture: &Thinking) -> Run {
+    let run = fixture.start("Look, then write").await;
+    let mut runs = fixture.service.watch_runs();
+    let asks = async {
+        loop {
+            let now = runs.recv().await.unwrap().remove(0);
+            if now.asks.is_some() {
+                return now;
+            }
+        }
+    };
+    let now = tokio::time::timeout(Duration::from_secs(30), asks).await;
+    let now = now.expect("timed out");
+    assert_eq!(
+        (now.status, now.asks.as_deref()),
+        (Status::Running, Some("a1"))
+    );
+    run
+}
+
+fn position(events: &[Event], wanted: impl Fn(&Event) -> bool) -> usize {
+    events.iter().position(wanted).expect("no such event")
+}
+
+/// The user is asked at once, and the agent goes on as soon as they answer.
+/// Neither waits for the subagent.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn the_user_is_asked_and_answers_while_a_subagent_works() {
+    let fixture = asks_beside_one().await;
+    let run = asking(&fixture).await;
+    let service = &fixture.service;
+    service
+        .answer(&run.id, "other", Answer::Once)
+        .await
+        .unwrap();
+    assert_eq!(now(service).await.asks.as_deref(), Some("a1"));
+    service.answer(&run.id, "a1", Answer::Once).await.unwrap();
+    assert_eq!(now(service).await.asks, None);
+    // Too late to take it back.
+    service.answer(&run.id, "a1", Answer::No).await.unwrap();
+    fixture
+        .until(|fixture| fixture.file("allowed.txt") == "allowed\n")
+        .await;
+    assert_eq!(now(service).await.status, Status::Running);
+    std::fs::write(fixture.workspace.path().join("go"), "").unwrap();
+    let events = settled(&fixture, &run).await;
+    let ran = position(
+        &events,
+        |event| matches!(event, Event::ToolResult { call_id, .. } if call_id == "a1"),
+    );
+    let ended = position(
+        &events,
+        |event| matches!(event, Event::Subagent { event, .. } if matches!(**event, Event::Finished { .. })),
+    );
+    assert!(ran < ended, "{events:#?}");
+    let answers = |event: &&Event| matches!(event, Event::Answered { .. });
+    assert_eq!(events.iter().filter(answers).count(), 1);
+    assert!(report(&Vec::from_iter(&events), "h1").ends_with("It is there."));
+}
+
+/// Left open, the question is all the run waits for once its subagent is
+/// done.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn the_run_is_idle_once_only_its_question_is_left() {
+    let fixture = asks_beside_one().await;
+    let run = asking(&fixture).await;
+    std::fs::write(fixture.workspace.path().join("go"), "").unwrap();
+    let events = settled(&fixture, &run).await;
+    let now = now(&fixture.service).await;
+    assert_eq!(
+        (now.status, now.asks.as_deref()),
+        (Status::Asking, Some("a1"))
+    );
+    let asked = |event: &&Event| matches!(event, Event::Asked { .. });
+    assert_eq!(events.iter().filter(asked).count(), 1, "asked once");
+    let answer = fixture.service.answer(&run.id, "a1", Answer::No);
+    answer.await.unwrap();
+    let events = settled(&fixture, &run).await;
+    let events = Vec::from_iter(&events);
+    let (status, told) = result(&events, "a1");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(told.starts_with("The user did not allow this"), "{told}");
+    assert!(report(&events, "h1").ends_with("It is there."));
+    assert_eq!(fixture.file("allowed.txt"), "");
+}
+
+/// Writing to the agent is an answer too, and Stop ends the question with all
+/// the rest.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_message_or_stop_ends_the_question_while_a_subagent_works() {
+    let fixture = asks_beside_one().await;
+    let run = asking(&fixture).await;
+    let service = &fixture.service;
+    service.send_message(&run.id, "Leave it").await.unwrap();
+    assert_eq!(now(service).await.asks, None);
+    let told = |fixture: &Thinking| {
+        let asked = fixture.brain.asked(&Who::Agent);
+        asked
+            .iter()
+            .any(|ask| ask.knows("They wrote a message instead"))
+    };
+    fixture.until(told).await;
+    assert_eq!(now(service).await.status, Status::Running);
+    std::fs::write(fixture.workspace.path().join("go"), "").unwrap();
+    settled(&fixture, &run).await;
+    assert_eq!(fixture.file("allowed.txt"), "");
+
+    let fixture = asks_beside_one().await;
+    let run = asking(&fixture).await;
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    let events = settled(&fixture, &run).await;
+    let now = now(&fixture.service).await;
+    assert_eq!((now.status, now.asks), (Status::Stopped, None));
+    let events = Vec::from_iter(&events);
+    assert_eq!(result(&events, "a1").0, ToolStatus::Interrupted);
+}
+
+/// A crash loses no question: the answer has the run go on, as the subagent
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_question_outlasts_a_crash() {
+    let fixture = asks_beside_one().await;
+    let run = asking(&fixture).await;
+    let (_home, service) = crashed(&fixture, &run).await;
+    let found = now(&service).await;
+    assert_eq!(
+        (found.status, found.asks.as_deref()),
+        (Status::Interrupted, Some("a1"))
+    );
+    service.answer(&run.id, "a1", Answer::Once).await.unwrap();
+    let updates = finished(&service, &run).await;
+    let events = saved(&updates);
+    assert_eq!(result(&events, "a1").0, ToolStatus::Ok);
+    assert!(report(&events, "h1").ends_with("It is there."));
+    assert_eq!(fixture.file("allowed.txt"), "allowed\n");
+    service.shutdown().await;
+}
+
+/// The service opened again with what a crash now would leave, and its home.
+async fn crashed(fixture: &Thinking, run: &Run) -> (TempDir, Service) {
+    let crashed = tempfile::tempdir().unwrap();
+    for file in std::fs::read_dir(fixture.home.path()).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            std::fs::copy(file.path(), crashed.path().join(file.file_name())).unwrap();
+        }
+    }
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    fixture.service.shutdown().await;
+    fixture.brain.asked.lock().unwrap().clear();
+    let http = DynHttpClient::new(fixture.brain.clone());
+    let service = Service::open(crashed.path(), http).await.unwrap();
+    (crashed, service)
 }
 
 /// Who asks the model for a reply.
@@ -1241,19 +1431,7 @@ async fn a_subagent_that_was_cut_off_goes_on_from_there() {
     fixture.until(|_| began.exists()).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // What a crash leaves: the files of the moment.
-    let crashed = tempfile::tempdir().unwrap();
-    for file in std::fs::read_dir(fixture.home.path()).unwrap() {
-        let file = file.unwrap();
-        if file.file_type().unwrap().is_file() {
-            std::fs::copy(file.path(), crashed.path().join(file.file_name())).unwrap();
-        }
-    }
-    fixture.service.cancel_run(&run.id).await.unwrap();
-    fixture.service.shutdown().await;
-    fixture.brain.asked.lock().unwrap().clear();
-    let http = DynHttpClient::new(fixture.brain.clone());
-    let service = Service::open(crashed.path(), http).await.unwrap();
+    let (_home, service) = crashed(&fixture, &run).await;
     service.send_message(&run.id, "Go on").await.unwrap();
     let updates = finished(&service, &run).await;
     let events = saved(&updates);

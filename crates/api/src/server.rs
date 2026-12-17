@@ -146,8 +146,8 @@ pub trait Server: Send + Sync + 'static {
     fn send_message(&self, run: &str, message: Message) -> impl Future<Output = Result<()>> + Send;
     /// The image `id` of the run's, if there are such a run and image.
     fn image(&self, run: &str, id: &str) -> impl Future<Output = Result<Option<Picture>>> + Send;
-    /// If the run is asking that question, leave the answer for the agent, as
-    /// the user's, and set the run going as a message does. Otherwise do
+    /// If the run [`Run::asks`] that question, leave the answer for the agent,
+    /// as the user's, and set the run going as a message does. Otherwise do
     /// nothing.
     fn answer(&self, run: &str, answer: AnswerTo) -> impl Future<Output = Result<()>> + Send;
     /// Ask a running run's runner to stop. A run that is asking is set going

@@ -684,6 +684,7 @@ fn run(runner: &Runner) -> Run {
         model: "gpt-5".into(),
         effort: None,
         status: Status::Running,
+        asks: None,
         problem: None,
         commands: Vec::new(),
         subagent_names: Default::default(),

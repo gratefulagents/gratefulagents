@@ -28,8 +28,9 @@ pub struct Notices {
     /// Where turning them off is kept.
     file: PathBuf,
     pub on: bool,
-    /// How each run was when last listed.
-    seen: HashMap<RunId, Status>,
+    /// How each run was when last listed, and whether it asked the user
+    /// something.
+    seen: HashMap<RunId, (Status, bool)>,
     /// The runs with news the user has not looked at, oldest first.
     unseen: Vec<RunId>,
 }
@@ -47,20 +48,23 @@ impl Notices {
     }
 
     /// The runs in `list` that the user is to hear about now, if they are
-    /// `away` from the app: those that were at work when last listed.
+    /// `away` from the app: those that were at work when last listed, and ask
+    /// something new or work no more.
     pub fn listed<'a>(&mut self, list: &'a [Listed], away: bool) -> Vec<(&'a Listed, News)> {
         let mut news = Vec::new();
         for run in list {
-            let before = self.seen.insert(run.id.clone(), run.status);
-            if before != Some(Status::Running) {
+            let before = self.seen.insert(run.id.clone(), (run.status, run.asks));
+            let Some((Status::Running, asked)) = before else {
                 continue;
-            }
+            };
             let what = match run.status {
+                // Told when it asked, while its subagents went on.
+                _ if run.asks && asked => continue,
+                _ if run.asks => News::Asking,
                 Status::Done => News::Done,
                 Status::Failed | Status::Limit | Status::Interrupted => News::Ended,
-                Status::Asking => News::Asking,
                 // The user stopped or moved it, or it is still at work.
-                Status::Stopped | Status::Moved | Status::Running => continue,
+                Status::Asking | Status::Stopped | Status::Moved | Status::Running => continue,
             };
             if self.on && away {
                 self.unseen.retain(|id| *id != run.id);
@@ -71,7 +75,7 @@ impl Notices {
         // Those at work again or gone are no news.
         let stale = |id: &RunId| {
             let now = list.iter().find(|run| run.id == *id);
-            now.is_none_or(|run| run.status == Status::Running)
+            now.is_none_or(|run| run.status == Status::Running && !run.asks)
         };
         self.unseen.retain(|id| !stale(id));
         self.seen
@@ -224,6 +228,7 @@ mod tests {
             model: String::new(),
             effort: None,
             status,
+            asks: status == Status::Asking,
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),
@@ -277,6 +282,22 @@ mod tests {
         told(&mut notices, &again, true);
         assert_eq!(notices.count(), 1);
         assert_eq!(notices.run_of("here:c"), Some(again[1].id.clone()));
+
+        // One that asks while its subagents work is news once: not again as
+        // it goes idle, nor once it was answered.
+        let asks = Listed {
+            asks: true,
+            ..run("b", Place::Cloud, Status::Running)
+        };
+        let asks = [asks, again[1].clone()];
+        let expected = [("b".to_owned(), News::Asking)];
+        assert_eq!(told(&mut notices, &asks, true), expected);
+        assert_eq!(notices.count(), 2);
+        let idle = [run("b", Place::Cloud, Status::Asking), again[1].clone()];
+        assert!(told(&mut notices, &idle, true).is_empty());
+        assert_eq!(notices.count(), 2);
+        assert!(told(&mut notices, &again, true).is_empty());
+        assert_eq!(notices.count(), 1);
 
         // Nobody is told while they look, or once it is off, even later.
         let asked = [run("b", Place::Cloud, Status::Asking)];

@@ -82,6 +82,11 @@ impl Commands {
         self.all.running.subscribe()
     }
 
+    /// Whether these are a subagent's, not the run's own agent's.
+    pub(crate) fn are_a_subagents(&self) -> bool {
+        self.subagent.is_some()
+    }
+
     /// Those of the subagent `id`.
     pub(crate) fn of(&self, id: &str) -> Self {
         Self {
