@@ -47,7 +47,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The commands of one run that its agents left running, and those that ended
-/// without one having read how. The run's own agent has them all, and a
+/// without one having read how. One that ends by itself after its agent's turn
+/// has the run's agent go on ([`Event::CommandEnded`]). The run's own agent has them all, and a
 /// subagent those it left itself, though it can reach any.
 #[derive(Default)]
 pub struct Commands {
@@ -65,6 +66,16 @@ struct Left {
     session: Arc<Session>,
     /// Who left it, if not the run's own agent.
     subagent: Option<String>,
+    /// Whether its agent was told that it ended.
+    told: bool,
+}
+
+impl Left {
+    /// Whether it ended by itself and its agent does not know.
+    fn is_news(&self) -> bool {
+        let stopped = self.session.stop.is_cancelled();
+        !self.told && !stopped && self.session.ending().is_some()
+    }
 }
 
 impl Default for All {
@@ -120,6 +131,47 @@ impl Commands {
             .collect()
     }
 
+    /// Return once a command ended by itself that the run's agent has not
+    /// been told of, which may be never.
+    pub async fn ended(&self) {
+        let mut running = self.watch();
+        while !self.any_ended() {
+            // It lasts as long as this.
+            let _ = running.changed().await;
+        }
+    }
+
+    /// Whether there is such a command now.
+    pub fn any_ended(&self) -> bool {
+        lock(&self.all.left).iter().any(Left::is_news)
+    }
+
+    /// Wake nobody for those that `events` no longer tell of, as the user undid
+    /// that.
+    pub fn forget_undone(&self, events: &[Event]) {
+        let known = left_running(events);
+        let mut left = lock(&self.all.left);
+        let unknown = left.iter_mut().filter(|left| {
+            left.subagent.is_none() && !known.iter().any(|(id, _)| *id == left.session.id)
+        });
+        unknown.for_each(|left| left.told = true);
+    }
+
+    /// Take those that ended by themselves and whose agent does not know. The
+    /// run's own agent is also told of one that a subagent left which is not
+    /// `at_work` any more.
+    pub(crate) fn take_ended(&self, at_work: impl Fn(&str) -> bool) -> Vec<Arc<Session>> {
+        let mut left = lock(&self.all.left);
+        let (news, rest) = std::mem::take(&mut *left).into_iter().partition(|left| {
+            let ours = left.subagent == self.subagent
+                || self.subagent.is_none() && !left.subagent.as_deref().is_some_and(&at_work);
+            ours && left.is_news()
+        });
+        *left = rest;
+        let news: Vec<Left> = news;
+        news.into_iter().map(|left| left.session).collect()
+    }
+
     pub(crate) fn get(&self, id: u32) -> Option<Arc<Session>> {
         let left = lock(&self.all.left);
         let found = left.iter().find(|left| left.session.id == id);
@@ -144,6 +196,7 @@ impl Commands {
             left.push(Left {
                 session,
                 subagent: self.subagent.clone(),
+                told: false,
             });
         }
         self.all.look();
@@ -162,6 +215,12 @@ impl Commands {
         self.all.look();
     }
 
+    fn told(&self, id: u32) {
+        let mut left = lock(&self.all.left);
+        let told = left.iter_mut().filter(|left| left.session.id == id);
+        told.for_each(|left| left.told = true);
+    }
+
     /// What the model has to know before it goes on: which commands that it
     /// left running, by `events`, no longer are. It is not saved, as it is
     /// worked out anew each time.
@@ -172,6 +231,7 @@ impl Commands {
                 let what = match self.get(id).map(|session| session.ending()) {
                     Some(None) => return None,
                     Some(Some(ending)) => {
+                        self.told(id);
                         format!("{}; write_stdin returns its last output", ending.how)
                     }
                     None => "gone, with the Grateful that ran it or by the user's Stop".into(),
@@ -203,7 +263,7 @@ impl All {
 }
 
 /// `command` in one line, as the user and the model are shown it.
-fn line(command: &str) -> String {
+pub(crate) fn line(command: &str) -> String {
     const MAX: usize = 100;
     let mut lines = command.trim().lines();
     let first = lines.next().unwrap_or_default();
@@ -253,6 +313,9 @@ fn left_running(events: &[Event]) -> Vec<(u32, String)> {
                     }
                     _ => {}
                 }
+            }
+            Event::CommandEnded { text, .. } => {
+                left.retain(|(id, _)| !text.contains(&over(*id, "")));
             }
             _ => {}
         }

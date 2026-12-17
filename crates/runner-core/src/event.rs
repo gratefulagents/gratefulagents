@@ -84,6 +84,15 @@ pub enum Event {
     /// The agent was told, in `text`, how the work of the subagent that the
     /// call `call_id` started ended.
     Reported { call_id: String, text: String },
+    /// The agent was told, in `text`, how a `command` that was left running
+    /// ended, after its turn was over. `command` is one line of it, and `how`
+    /// says how it ended, both for the user.
+    CommandEnded {
+        command: String,
+        status: ToolStatus,
+        how: String,
+        text: String,
+    },
     /// The user undid the conversation from their message numbered `from` to
     /// here, and put back as they were before it the `files` the run had
     /// changed since, which were as `tree` has them. Until they say
@@ -370,6 +379,7 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             | Event::Finished { .. }
             | Event::Subagent { .. }
             | Event::Reported { .. }
+            | Event::CommandEnded { .. }
             | Event::Undone { .. }
             | Event::Redone
             | Event::Moved { .. } => {}
@@ -588,7 +598,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
         let open = results.len() < calls.len();
         let note = match event {
             Event::Moved { to, left } => Some(Event::moved_note(*to, left)),
-            Event::Reported { text, .. } => Some(text.clone()),
+            Event::Reported { text, .. } | Event::CommandEnded { text, .. } => Some(text.clone()),
             _ => None,
         };
         let said = matches!(event, Event::Assistant { .. } | Event::User { .. }) || note.is_some();
@@ -655,6 +665,7 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
             | Event::Finished { .. }
             | Event::Subagent { .. }
             | Event::Reported { .. }
+            | Event::CommandEnded { .. }
             | Event::Undone { .. }
             | Event::Redone
             | Event::Moved { .. } => {}

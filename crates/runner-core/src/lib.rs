@@ -57,6 +57,10 @@ pub trait Store: Send + Sync {
     /// may be never. It may return without that, too.
     fn wrote(&self) -> impl Future<Output = ()> + Send;
 
+    /// Return once the user wants what they wrote to the agent read at once,
+    /// not after what it does now. This may be never.
+    fn hurried(&self) -> impl Future<Output = ()> + Send;
+
     /// Save `events` with the `pictures` of their images, all or none.
     fn append(
         &self,

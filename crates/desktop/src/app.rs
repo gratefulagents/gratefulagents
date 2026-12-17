@@ -45,14 +45,22 @@ use crate::theme;
 use crate::transcript::{Answered, Open, Transcript, Undo};
 use crate::usage::Plans;
 
-gpui_kit::actions!([NewRun, FindRun, ToggleSidebar, TogglePanel, Stop, Back]);
+gpui_kit::actions!([
+    NewRun,
+    FindRun,
+    ToggleSidebar,
+    TogglePanel,
+    Stop,
+    ReadNow,
+    Back
+]);
 
 /// The keys that work anywhere in the window.
 pub fn bind_keys(cx: &mut gpui_kit::App) {
     cx.bind_keys(keys());
 }
 
-fn keys() -> [KeyBinding; 7] {
+fn keys() -> [KeyBinding; 8] {
     [
         KeyBinding::new("cmd-n", NewRun, None),
         KeyBinding::new("cmd-k", FindRun, None),
@@ -61,7 +69,9 @@ fn keys() -> [KeyBinding; 7] {
         KeyBinding::new("cmd-.", Stop, None),
         // Text fields have a use of their own for it, which none here needs.
         KeyBinding::new("cmd-.", Stop, Some("Input")),
-        // Only back from a subagent's conversation: it never stops anything.
+        // Only if a message waits for the agent: it never stops a run.
+        KeyBinding::new("escape", ReadNow, None),
+        // Back from a subagent's conversation.
         KeyBinding::new("escape", Back, Some("Panel")),
     ]
 }
@@ -905,6 +915,30 @@ impl App {
         cx.notify();
     }
 
+    /// Have the agent of the run that is shown read what the user wrote now,
+    /// cutting short what it does. Returns whether there is anything to read.
+    pub(crate) fn read_now(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(shown) = self.shown.clone().filter(|_| self.page.is_none()) else {
+            return false;
+        };
+        if !shown.update(cx, Transcript::hurry) {
+            return false;
+        }
+        let (runs, run) = (self.runs.clone(), shown.read(cx).run.clone());
+        let work = tokio::spawn(async move { runs.read_now(&run).await });
+        cx.spawn(async move |this, cx| {
+            let result = work.await.map_err(anyhow::Error::from).flatten();
+            this.update(cx, |this, cx| {
+                if this.done(result, cx).is_none() {
+                    shown.update(cx, Transcript::not_hurried);
+                }
+            })
+            .ok();
+        })
+        .detach();
+        true
+    }
+
     /// Stop the run that is shown, if it is at work, and what it left running.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let run = self.shown_run(cx);
@@ -1714,6 +1748,11 @@ impl Render for App {
                 cx.listener(|this, _: &TogglePanel, window, cx| this.toggle_panel(window, cx)),
             )
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &ReadNow, _, cx| {
+                if !this.read_now(cx) {
+                    cx.propagate();
+                }
+            }))
             // Only with a run to do it to, so the menu bar offers it only then.
             .when_some(managed, |this, run| {
                 let named = run.clone();
@@ -1802,10 +1841,12 @@ impl Drop for Abort {
 
 #[cfg(test)]
 mod tests {
-    use super::{Back, end_of, keys, lasted};
+    use gpui_kit::Action;
+
+    use super::{Back, ReadNow, end_of, keys, lasted};
 
     #[test]
-    fn escape_only_goes_back() {
+    fn escape_never_stops_a_run() {
         let escape = keys().into_iter().filter(|key| {
             let typed = key
                 .keystrokes()
@@ -1814,7 +1855,7 @@ mod tests {
             typed.eq(["escape"])
         });
         let actions: Vec<_> = escape.map(|key| key.action().name()).collect();
-        assert_eq!(actions, [gpui_kit::Action::name(&Back)]);
+        assert_eq!(actions, [&ReadNow as &dyn Action, &Back].map(Action::name));
     }
 
     #[test]

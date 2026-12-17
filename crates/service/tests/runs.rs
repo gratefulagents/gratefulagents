@@ -258,6 +258,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::Undone { .. } | Event::Redone => "undo",
             Event::Subagent { .. } => "subagent",
             Event::Reported { .. } => "reported",
+            Event::CommandEnded { .. } => "ended",
             Event::Moved { .. } => "moved",
         })
         .collect();

@@ -142,6 +142,22 @@ impl Db {
         .transpose()
     }
 
+    /// `run`, marked running, if its last turn is done and nothing happened
+    /// since: the caller must start an agent.
+    pub async fn wake(&self, run: &str) -> Result<Option<Run>> {
+        sqlx::query(
+            "UPDATE runs SET status = 'running', updated_at = $2
+             WHERE id = $1 AND status = 'done' RETURNING *",
+        )
+        .bind(run)
+        .bind(now())
+        .fetch_optional(&self.0)
+        .await?
+        .as_ref()
+        .map(read_run)
+        .transpose()
+    }
+
     /// A new run, already running, with `prompt` waiting for its agent.
     pub async fn create_run(
         &self,

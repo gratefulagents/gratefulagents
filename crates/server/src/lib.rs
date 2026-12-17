@@ -367,6 +367,10 @@ impl api::Server for PgServer {
         runs::cancel(self, run_id(run)?).await
     }
 
+    async fn read_now(&self, run: &str) -> Result<()> {
+        runs::read_now(self, run_id(run)?).await
+    }
+
     async fn message_subagent(&self, run: &str, message: MessageSubagent) -> Result<()> {
         runs::message_subagent(self, run_id(run)?, message).await
     }

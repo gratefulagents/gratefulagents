@@ -14,9 +14,10 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::json;
 use tokio::process::Command;
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::{Commands, Ending, HEAD, Session, TAIL, over};
+use crate::commands::{Commands, Ending, HEAD, Session, TAIL, line, over};
 use crate::event::{Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
@@ -42,6 +43,48 @@ const MIN_WAIT: u64 = 5_000;
 const INTERRUPT: &str = "\u{3}";
 const MAX_LINES: usize = 2000;
 const MAX_READ: usize = 64 * 1024;
+
+/// What may end a call before it is done.
+#[derive(Clone)]
+pub struct Halt {
+    /// The user stops the run, or they or its agent the subagent.
+    pub stop: CancellationToken,
+    /// That, or the user wants what they wrote read now.
+    pub now: CancellationToken,
+    /// Changes when the user writes to the agent, which a mere wait ends for.
+    pub wrote: Option<watch::Receiver<()>>,
+}
+
+impl Halt {
+    /// Only a stop.
+    pub fn on(stop: &CancellationToken) -> Self {
+        Self {
+            stop: stop.clone(),
+            now: stop.clone(),
+            wrote: None,
+        }
+    }
+
+    /// Return once the user wrote, which may be never.
+    async fn wrote(&self) {
+        // The next wait is to end for the same message: it is not read yet.
+        if let Some(mut wrote) = self.wrote.clone()
+            && wrote.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+
+    /// Why a call did not start. `subagent` says whose it is.
+    pub(crate) fn not_started(&self, subagent: bool) -> &'static str {
+        match (self.stop.is_cancelled(), subagent) {
+            (true, true) => "You were stopped before this started.",
+            (true, false) => "The user stopped the run before this started.",
+            (false, _) => "This did not start: the user wrote to you, and wants that read first.",
+        }
+    }
+}
 
 /// The agent's tools, and where they work.
 #[derive(Clone)]
@@ -245,12 +288,14 @@ impl Tools {
             .collect())
     }
 
-    /// How a command ends that is stopped with its agent: the user stops the
-    /// run's own, and they or that agent a subagent.
-    fn interrupted(&self) -> Ending {
-        let how = match self.commands.are_a_subagents() {
-            true => "stopped before it ended",
-            false => "stopped by the user",
+    /// How a command ends that is stopped with its agent, where the user stops
+    /// the run's own, and they or that agent a subagent, or that the user did
+    /// not want to wait for.
+    fn interrupted(&self, halt: &Halt) -> Ending {
+        let how = match (halt.stop.is_cancelled(), self.commands.are_a_subagents()) {
+            (true, true) => "stopped before it ended",
+            (true, false) => "stopped by the user",
+            (false, _) => "stopped, as the user wrote to you and wants that read now",
         };
         Ending {
             status: ToolStatus::Interrupted,
@@ -264,23 +309,17 @@ impl Tools {
         &self,
         call: &Call,
         reach: Reach,
-        cancel: &CancellationToken,
+        halt: &Halt,
     ) -> (ToolStatus, String, Vec<Picture>) {
-        if cancel.is_cancelled() {
-            return (
-                ToolStatus::Interrupted,
-                match self.commands.are_a_subagents() {
-                    true => "You were stopped before this started.".into(),
-                    false => "The user stopped the run before this started.".into(),
-                },
-                Vec::new(),
-            );
+        if halt.now.is_cancelled() {
+            let why = halt.not_started(self.commands.are_a_subagents());
+            return (ToolStatus::Interrupted, why.into(), Vec::new());
         }
         if let (Some(setup), setup::SHOW | setup::CHANGE) = (&self.setup, call.name.as_str()) {
             // Never the reviewer: it does not answer for changes.
             let allowed = reach == Reach::Full;
             let (status, output) =
-                setup::run(setup.as_ref(), &self.mcp, call, allowed, cancel).await;
+                setup::run(setup.as_ref(), &self.mcp, call, allowed, &halt.now).await;
             return (status, output, Vec::new());
         }
         let reach = match reach {
@@ -293,13 +332,13 @@ impl Tools {
             .filter(|_| !matches!(reach, Reach::Full | Reach::Reviewed));
         let mut pictures = Vec::new();
         let result = match call.name.as_str() {
-            "shell" => self.shell(call, sandbox, reach, cancel).await,
-            "write_stdin" => self.write_stdin(call, reach, cancel).await,
+            "shell" => self.shell(call, sandbox, reach, halt).await,
+            "write_stdin" => self.write_stdin(call, reach, halt).await,
             "read_file" => self.read_file(call).await,
             VIEW_IMAGE => self.view_image(call, &mut pictures).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
             plan::TOOL => plan::update(call).map(|said| (ToolStatus::Ok, said)),
-            other => match self.mcp.call(call, &self.outputs, cancel).await {
+            other => match self.mcp.call(call, &self.outputs, &halt.now).await {
                 Some((status, output, shown)) => {
                     pictures = shown;
                     Ok((status, output))
@@ -351,7 +390,7 @@ impl Tools {
             shell["properties"]["sandbox_permissions"] = json!({
                 "type": "string",
                 "enum": ["use_default", ESCALATED, ASK_USER],
-                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {ASK_USER} only when a command's output tells you to."),
+                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {ASK_USER} only for a command that makes a sandbox of its own, when its output or the project's instructions say so: it then runs with none of ours, which only the user can allow."),
             });
             shell["properties"]["justification"] = json!({
                 "type": "string",
@@ -384,7 +423,7 @@ impl Tools {
                         },
                         "yield_time_ms": {
                             "type": "integer",
-                            "description": format!("How long to wait for the command to end. Default {WAIT}, or {TYPED_WAIT} after typing, at most {MAX_WAIT} after typing and {MAX_WAIT_FOR_END} without: wait once for long rather than often, as for a deploy to roll out. A message from the user is read once the wait is over."),
+                            "description": format!("How long to wait for the command to end. Default {WAIT}, or {TYPED_WAIT} after typing, at most {MAX_WAIT} after typing and {MAX_WAIT_FOR_END} without: wait once for long rather than often, as for a deploy to roll out. It also ends when the user writes to you."),
                         },
                         "stop": {
                             "type": "boolean",
@@ -521,7 +560,7 @@ impl Tools {
         call: &Call,
         sandbox: Option<&Sandbox>,
         reach: Reach,
-        cancel: &CancellationToken,
+        halt: &Halt,
     ) -> Result<(ToolStatus, String)> {
         let Shell {
             command,
@@ -556,10 +595,15 @@ impl Tools {
         let wait = yield_time_ms.unwrap_or(WAIT).min(MAX_WAIT);
         let ending = tokio::select! {
             biased;
-            () = cancel.cancelled() => {
+            () = halt.now.cancelled() => {
                 // Stop is for all of the agent's that runs, and at once.
-                tokio::join!(session.stop(), self.commands.stop());
-                return self.told(&session, Some(self.interrupted()));
+                let others = async {
+                    if halt.stop.is_cancelled() {
+                        self.commands.stop().await;
+                    }
+                };
+                tokio::join!(session.stop(), others);
+                return self.told(&session, Some(self.interrupted(halt)));
             }
             ending = session.wait(Duration::from_millis(wait)) => ending,
         };
@@ -581,7 +625,7 @@ impl Tools {
         &self,
         call: &Call,
         reach: Reach,
-        cancel: &CancellationToken,
+        halt: &Halt,
     ) -> Result<(ToolStatus, String)> {
         ensure!(
             reach != Reach::Sandbox || self.limits(call).is_none(),
@@ -598,6 +642,7 @@ impl Tools {
             .get(session_id)
             .with_context(|| over(session_id, "it is not running any more"))?;
         let chars = chars.unwrap_or_default();
+        let mut wrote = false;
         let ending = if let Some(ending) = session.ending() {
             Some(ending)
         } else if stop == Some(true) || (chars == INTERRUPT && !session.has_terminal()) {
@@ -613,15 +658,53 @@ impl Tools {
             tokio::select! {
                 biased;
                 // The agent stops what it left running.
-                () = cancel.cancelled() => Some(self.interrupted()),
+                () = halt.stop.cancelled() => Some(self.interrupted(halt)),
                 ending = session.wait(Duration::from_millis(wait)) => ending,
+                // That costs nothing: the command goes on.
+                () = async {
+                    tokio::select! {
+                        () = halt.now.cancelled() => {}
+                        () = halt.wrote(), if chars.is_empty() => {}
+                    }
+                } => {
+                    wrote = true;
+                    None
+                }
             }
         };
-        let told = self.told(&session, ending)?;
+        let (status, mut output) = self.told(&session, ending)?;
         if session.ending().is_some() {
             self.commands.forget(session_id);
+        } else if wrote {
+            output.push_str(
+                "\n[The wait ended early, as the user wrote to you. Read that first, then wait \
+                 again if you still need to.]",
+            );
         }
-        Ok(told)
+        Ok((status, output))
+    }
+
+    /// What the agent is told of `session`, which ended after its turn. None
+    /// if it did not end.
+    pub(crate) fn ended(&self, session: &Session) -> Option<Event> {
+        let Ending { status, how } = session.ending()?;
+        let printed = session
+            .news(&self.hidden())
+            .unwrap_or_else(|error| format!("[what it printed cannot be read: {error:#}]"));
+        let command = self.hide(line(&session.command));
+        let over = over(session.id, &how);
+        let text = format!(
+            "[From Grateful, not the user] A command that was left running ended: {command}\n\
+             {printed}\n[{over}]\n\
+             Go on with what you were waiting for it for. If nothing is left to do, tell the user \
+             in short how it ended."
+        );
+        Some(Event::CommandEnded {
+            command,
+            status,
+            how,
+            text: self.hide(text),
+        })
     }
 
     /// What `session` printed since the model last looked, and how it ended.
@@ -891,7 +974,7 @@ mod tests {
             name: name.into(),
             arguments,
         };
-        let (status, output, _) = tools.run(&call, Reach::Sandbox, cancel).await;
+        let (status, output, _) = tools.run(&call, Reach::Sandbox, &Halt::on(cancel)).await;
         (status, output)
     }
 
@@ -938,7 +1021,7 @@ mod tests {
                 arguments: json!({"path": path}),
             };
             let cancel = CancellationToken::new();
-            tools.run(&call, Reach::Sandbox, &cancel).await
+            tools.run(&call, Reach::Sandbox, &Halt::on(&cancel)).await
         };
         let (status, output, pictures) = look("wide.txt").await;
         assert_eq!(status, ToolStatus::Ok, "{output}");

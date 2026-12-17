@@ -157,7 +157,7 @@ pub fn tell(run: &Listed, news: News, window: &Window, cx: &mut App) {
     let body = match (news, run.status) {
         (News::Done, _) => "It is done.",
         (News::Asking, _) => "It needs your answer.",
-        (_, Status::Limit) => "It stopped after too many steps.",
+        (_, Status::Limit) => "It stopped, as it kept repeating the same step.",
         (_, Status::Interrupted) => "It stopped unexpectedly.",
         _ => "It failed.",
     };

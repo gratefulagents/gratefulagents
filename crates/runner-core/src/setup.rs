@@ -506,7 +506,7 @@ async fn change(
     let change = parse(call)?;
     let made = tokio::time::timeout(SIGN_IN, setup.change(&change));
     tokio::select! {
-        () = cancel.cancelled() => bail!("The user stopped the run before this was done."),
+        () = cancel.cancelled() => bail!("The user interrupted this before it was done."),
         made = made => made.map_err(|_| anyhow::anyhow!(
             "The user did not finish within {} minutes, so it was given up.",
             SIGN_IN.as_secs() / 60
@@ -544,7 +544,7 @@ async fn change(
         return Ok(done);
     }
     let started = tokio::select! {
-        () = cancel.cancelled() => bail!("{done} The user stopped the run while it started."),
+        () = cancel.cancelled() => bail!("{done} The user interrupted it while it started."),
         started = servers.started(name) => started,
     };
     Ok(match started {

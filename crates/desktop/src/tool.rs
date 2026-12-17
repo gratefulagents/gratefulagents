@@ -280,6 +280,33 @@ impl Tool {
         }
     }
 
+    /// A command that was left running ended after the agent's turn, with the
+    /// `text` the agent was told, in the event numbered `seq`.
+    pub fn ended(seq: i64, command: &str, status: ToolStatus, text: &str) -> Self {
+        // Between what it was and what the agent is to do about it.
+        let output = text.split_once('\n').map_or("", |(_, rest)| rest);
+        let output = output.rsplit_once('\n').map_or("", |(output, _)| output);
+        Self {
+            call: Call {
+                id: format!("ended-{seq}"),
+                name: "write_stdin".into(),
+                arguments: Default::default(),
+            },
+            question: None,
+            answer: None,
+            result: Some((status, output.trim().to_owned().into())),
+            images: Vec::new(),
+            line: Line {
+                kind: Kind::Return,
+                verbs: ("Ended:", "Ended:", "end"),
+                subject: visible(command).into(),
+                detail: None,
+            },
+            files: None,
+            diffs: Vec::new(),
+        }
+    }
+
     /// The web page it is about.
     fn page(&self) -> Option<SharedString> {
         let page = self.line.detail.clone()?;

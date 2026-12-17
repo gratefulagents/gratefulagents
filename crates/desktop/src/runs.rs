@@ -278,6 +278,15 @@ impl Runs {
         }
     }
 
+    /// Have the run's agent read what the user wrote now, cutting short what it
+    /// does.
+    pub async fn read_now(&self, run: &RunId) -> Result<()> {
+        match run.place {
+            Place::Here => self.service.read_now(&run.id).await,
+            Place::Cloud => Ok(self.client()?.read_now(&run.id).await?),
+        }
+    }
+
     pub async fn cancel(&self, run: &RunId) -> Result<()> {
         match run.place {
             Place::Here => self.service.cancel_run(&run.id).await,

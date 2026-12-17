@@ -106,6 +106,8 @@ struct Entry {
     /// the user wrote.
     stopped: Vec<String>,
     changes: i64,
+    /// What that was when they last wanted it read now.
+    read_now: i64,
     waits: Waits,
     /// Whether the latest runner was waiting and has work it has not taken up.
     called: bool,
@@ -611,6 +613,7 @@ impl Server for Memory {
             stop: false,
             stopped: Vec::new(),
             changes: 0,
+            read_now: 0,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -669,6 +672,7 @@ impl Server for Memory {
             stop: false,
             stopped: Vec::new(),
             changes: 0,
+            read_now: 0,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -855,6 +859,20 @@ impl Server for Memory {
         })
     }
 
+    async fn read_now(&self, run: &str) -> Result<()> {
+        self.change(run, |entry| {
+            let unread = entry
+                .inputs
+                .iter()
+                .any(|input| to_subagent(input).is_none());
+            if entry.run.status == Status::Running && unread {
+                entry.changes += 1;
+                entry.read_now = entry.changes;
+            }
+            Ok(((), None))
+        })
+    }
+
     async fn message_subagent(&self, run: &str, message: MessageSubagent) -> Result<()> {
         self.change(run, |entry| {
             if moved_away(&entry.events, Place::Cloud) {
@@ -939,6 +957,12 @@ impl Server for Memory {
                 return Err(Error::replaced());
             }
             entry.run.commands = left.commands;
+            if left.ended && entry.run.status == Status::Done && entry.waits != Waits::Over {
+                entry.called = true;
+                entry.stop = false;
+                entry.run.status = Status::Running;
+                entry.touch();
+            }
             Ok(((), None))
         })
     }
@@ -955,6 +979,7 @@ impl Server for Memory {
                         stop: entry.stop,
                         subagents: entry.stopped.clone(),
                         changes: entry.changes,
+                        read_now: entry.read_now,
                     });
                 }
             }

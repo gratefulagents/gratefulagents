@@ -29,7 +29,7 @@ Run these before you say that something is done, and report what they said:
     cargo test --workspace
 
 - Tests check behaviour with a made-up model and servers. They never use a real sign-in, token or repository.
-- The tests start sandboxes of their own, which cannot be done inside the agent's: run `cargo test` outside it.
+- The tests start sandboxes of their own, which no sandbox allows inside it. In Grateful, run `cargo test` with `sandbox_permissions` set to `require_user`: what the reviewer allows still runs in a sandbox. The user can allow it for good.
 - The server's tests need Postgres in `TEST_DATABASE_URL`, and skip themselves without it.
 - In tests import only what is needed from `gpui_kit`, as its `test` macro hides Rust's.
 - GitHub workflows are started by hand only, so never add a trigger for pushes or pull requests.

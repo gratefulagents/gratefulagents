@@ -20,6 +20,7 @@ use runner_core::picture::Picture;
 use runner_core::plan;
 use service::Update;
 
+use crate::app::ReadNow;
 use crate::images::{self, Small};
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
@@ -56,6 +57,8 @@ pub struct Transcript {
     /// How many tokens the conversation was at its last model call.
     pub context: Option<u64>,
     waiting: Vec<SharedString>,
+    /// Whether the user wants those read now.
+    hurried: bool,
     /// The rows that are summed up in one line, unless it is opened.
     folds: Vec<Range<usize>>,
     /// What the user opened, by the ids of the calls.
@@ -232,6 +235,7 @@ impl Transcript {
             spent: Usage::default(),
             context: None,
             waiting: Vec::new(),
+            hurried: false,
             folds: Vec::new(),
             open: HashSet::new(),
             images: HashMap::new(),
@@ -273,6 +277,7 @@ impl Transcript {
             Update::Live(_) | Update::Waiting(_) if self.of.is_some() => return,
             Update::Waiting(texts) => {
                 self.waiting = texts.into_iter().map(Into::into).collect();
+                self.hurried &= !self.waiting.is_empty();
             }
             Update::Live(Live::Text(text)) => match self.rows.last() {
                 Some(Row::Reply(reply)) if self.live => {
@@ -459,6 +464,15 @@ impl Transcript {
                 if let Event::Assistant { usage, .. } = *event {
                     self.spend(usage);
                 }
+            }
+            Event::CommandEnded {
+                command,
+                status,
+                text,
+                ..
+            } => {
+                let ended = Tool::ended(self.after, &command, status, &text);
+                self.push(Row::Tool(Box::new(ended)), cx);
             }
             // The user saw that end in the subagent's own work.
             Event::Reported { .. } => {}
@@ -662,6 +676,21 @@ impl Transcript {
             None if self.live => "Writing".into(),
             None => thinking.unwrap_or_else(|| "Thinking".into()).into(),
         }
+    }
+
+    /// Whether the agent has messages to read that the user could have it read
+    /// now. If so, they do from now on.
+    pub fn hurry(&mut self, cx: &mut Context<Self>) -> bool {
+        let can = self.of.is_none() && self.at_work && !self.waiting.is_empty();
+        self.hurried |= can;
+        cx.notify();
+        can
+    }
+
+    /// That failed.
+    pub fn not_hurried(&mut self, cx: &mut Context<Self>) {
+        self.hurried = false;
+        cx.notify();
     }
 
     /// Whether the run's own agent only waits for its subagents.
@@ -1560,12 +1589,12 @@ fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
         Outcome::Limit if subagent => (
             Icon::new(IconName::CircleAlert),
             theme.warning,
-            "Stopped after too many steps.".into(),
+            "Stopped, as it kept repeating the same step.".into(),
         ),
         Outcome::Limit => (
             Icon::new(IconName::CircleAlert),
             theme.warning,
-            "Stopped after too many steps. Send a message to continue.".into(),
+            "Stopped, as it kept repeating the same step. Say what to do differently.".into(),
         ),
         Outcome::Stopped | Outcome::Done => (
             Icon::new(Extra::CircleStop),
@@ -1581,6 +1610,26 @@ fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
                 .when(failed, |this| this.text_sm().text_color(theme.danger)),
         )
         .into_any_element()
+}
+
+impl Transcript {
+    /// What has the agent read the messages that wait now, not after its step.
+    fn render_now(&self, cx: &App) -> AnyElement {
+        if self.hurried {
+            return div().flex_none().child("Interrupting…").into_any_element();
+        }
+        // The key's sign looks like one for undoing.
+        let key = div().text_color(cx.theme().muted_foreground).child("esc");
+        Button::new("read-now")
+            .ghost()
+            .xsmall()
+            .flex_none()
+            .label("Send now")
+            .child(key)
+            .tooltip("Interrupt the agent, so that it reads this now")
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(ReadNow), cx))
+            .into_any_element()
+    }
 }
 
 impl Render for Transcript {
@@ -1645,14 +1694,20 @@ impl Render for Transcript {
                                 theme::notice(Icon::new(Extra::Plug), warning, text, cx)
                             }),
                         )
-                        .children(self.waiting.iter().map(|text| {
-                            theme::notice(Icon::new(Extra::Clock), muted, "", cx).child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("Up next: {text}")),
-                            )
+                        .children(self.waiting.iter().enumerate().map(|(at, text)| {
+                            // Once for all of them, as they are read together.
+                            let now = (at == 0 && self.of.is_none() && self.at_work)
+                                .then(|| self.render_now(cx));
+                            theme::notice(Icon::new(Extra::Clock), muted, "", cx)
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(format!("Up next: {text}")),
+                                )
+                                .children(now)
                         })),
                 )
             })

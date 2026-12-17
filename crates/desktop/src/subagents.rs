@@ -318,7 +318,9 @@ impl Subagent {
             (Some(Outcome::Done), _) => State::Done,
             (Some(Outcome::Stopped), _) => State::Ended("Stopped".into()),
             (Some(Outcome::Failed { error }), _) => State::Failed(first_line(error)),
-            (Some(Outcome::Limit), _) => State::Ended("Cut short: it used all its steps".into()),
+            (Some(Outcome::Limit), _) => {
+                State::Ended("Cut short: it kept repeating the same step".into())
+            }
             // Stopped alone or with the run, or refused, before it started.
             (None, Some((ToolStatus::Interrupted, _))) if !self.began => {
                 State::Ended("Stopped before it started".into())

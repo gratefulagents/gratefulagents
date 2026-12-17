@@ -377,6 +377,16 @@ impl Client {
         sent.await.map(|Empty {}| ())
     }
 
+    /// Have the run's agent read what the user wrote now, as
+    /// `service::Service::read_now` does.
+    pub async fn read_now(&self, run: &str) -> Result<()> {
+        let url = self.http.url(routes::READ_NOW, Some(run));
+        let sent = self
+            .http
+            .send(Method::POST, url, None::<&Empty>, Repeat::Safe);
+        sent.await.map(|Empty {}| ())
+    }
+
     pub async fn cancel_run(&self, run: &str) -> Result<()> {
         let url = self.http.url(routes::CANCEL, Some(run));
         let sent = self
@@ -464,6 +474,8 @@ pub struct RunnerClient {
     stops: Arc<Stops>,
     /// The user wrote to the run or to one of its subagents.
     wrote: Arc<Notify>,
+    /// They want it read now.
+    hurried: Arc<Notify>,
 }
 
 impl RunnerClient {
@@ -495,6 +507,7 @@ impl RunnerClient {
             live: Arc::default(),
             stops: Arc::default(),
             wrote: Arc::default(),
+            hurried: Arc::default(),
         })
     }
 
@@ -549,10 +562,16 @@ impl RunnerClient {
             match asked.await {
                 Ok(Stop { stop: true, .. }) => return Ok(Told::Stop),
                 Ok(Stop {
-                    subagents, changes, ..
+                    subagents,
+                    changes,
+                    read_now,
+                    ..
                 }) if changes > known => {
                     self.stops.set(subagents);
                     self.wrote.notify_one();
+                    if read_now > known {
+                        self.hurried.notify_one();
+                    }
                     known = changes;
                 }
                 Ok(_) => {}
@@ -689,6 +708,11 @@ impl Store for RunnerClient {
     /// As [`Self::stopped`] hears, while that is asked.
     async fn wrote(&self) {
         self.wrote.notified().await;
+    }
+
+    /// As [`Self::stopped`] hears, while that is asked.
+    async fn hurried(&self) {
+        self.hurried.notified().await;
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> anyhow::Result<()> {

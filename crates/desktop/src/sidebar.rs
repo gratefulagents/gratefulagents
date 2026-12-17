@@ -95,7 +95,7 @@ pub fn status_words(run: &Listed) -> Option<&'static str> {
         Status::Running | Status::Asking => Some("needs your answer"),
         Status::Failed => Some("failed"),
         Status::Interrupted => Some("stopped unexpectedly"),
-        Status::Limit => Some("stopped after too many steps"),
+        Status::Limit => Some("stopped, as it kept repeating itself"),
         Status::Stopped => Some("stopped"),
         Status::Moved => Some("moved"),
         Status::Done => None,

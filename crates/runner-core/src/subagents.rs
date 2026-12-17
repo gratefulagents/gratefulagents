@@ -406,8 +406,8 @@ pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]
                      it go on or start it again unless they ask."
                 ),
                 Some(Outcome::Limit) => format!(
-                    "The {who} made as many model calls as one turn may, and stopped. It can go \
-                     on if you write to it."
+                    "The {who} did the same thing over and over with the same result, and was \
+                     stopped. It can go on if you write to it: say what to do differently."
                 ),
                 Some(Outcome::Failed { error }) => format!("The {who} failed: {error}"),
             };
@@ -569,6 +569,8 @@ pub(crate) struct Shared {
     pub(crate) news: watch::Sender<()>,
     /// Changes when the user wrote to the agent.
     pub(crate) wrote: watch::Sender<()>,
+    /// What ends the agent's step when the user wants their message read now.
+    step: Mutex<CancellationToken>,
 }
 
 impl Shared {
@@ -582,6 +584,24 @@ impl Shared {
             open: Mutex::default(),
             news: watch::channel(()).0,
             wrote: watch::channel(()).0,
+            step: Mutex::default(),
+        }
+    }
+
+    /// A step of the agent's begins, which has read all the user wrote, for
+    /// who holds `saving`. Returns what ends it early, as `cancel` does too.
+    pub(crate) fn begin(&self, cancel: &CancellationToken) -> CancellationToken {
+        self.wait_for_agent(Vec::new());
+        let step = cancel.child_token();
+        lock(&self.step).clone_from(&step);
+        step
+    }
+
+    /// End the agent's step if the user wrote something it has not read, for
+    /// who holds `saving`.
+    pub(crate) fn hurry(&self) {
+        if !lock(&self.waiting).is_empty() {
+            lock(&self.step).cancel();
         }
     }
 
@@ -771,6 +791,8 @@ pub(crate) enum Save {
     },
     /// Have the run take what the user wrote meanwhile.
     Inputs { done: oneshot::Sender<Result<()>> },
+    /// That, and have its agent read it now.
+    Hurry,
     /// End the work of the subagent `call_id`, which read that many messages.
     /// If that is [`Outcome::Done`] but there is another by now, nothing ends,
     /// and false is returned.
@@ -809,6 +831,8 @@ struct State {
     /// of the messages to itself.
     heard: usize,
     read: usize,
+    /// How many of those it was told are there, to look at once it can.
+    noticed: usize,
 }
 
 impl Kept {
@@ -828,6 +852,7 @@ impl Kept {
             last: Last::default(),
             heard: messages(&said).count(),
             read: written(&said, &call.id).count(),
+            noticed: 0,
         };
         Self {
             id: id(run_id, &call.id),
@@ -911,12 +936,35 @@ impl Store for Kept {
         Ok(new)
     }
 
-    /// It has none.
+    /// It has none, but there may be more for itself.
     async fn take_for_subagents(&self) -> Result<(Vec<Event>, Vec<Event>)> {
-        Ok(Default::default())
+        self.ask(|done| Save::Inputs { done }).await?;
+        let read = lock(&self.state).read;
+        let waiting = written(&self.run.said(), &self.call_id)
+            .skip(read)
+            .collect();
+        Ok((Vec::new(), waiting))
     }
 
+    /// Its agent may write to it too.
     async fn wrote(&self) {
+        let mut news = self.run.news.subscribe();
+        loop {
+            let now = written(&self.run.said(), &self.call_id).count();
+            {
+                let mut state = lock(&self.state);
+                if now > state.read.max(state.noticed) {
+                    state.noticed = now;
+                    return;
+                }
+            }
+            // It lasts as long as this.
+            let _ = news.changed().await;
+        }
+    }
+
+    /// Its run hurries, not it.
+    async fn hurried(&self) {
         std::future::pending().await
     }
 

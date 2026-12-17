@@ -128,6 +128,8 @@ struct Running {
     stops: Stops,
     /// The user wrote to the run or to one of its subagents.
     wrote: Notify,
+    /// They want it read now.
+    hurried: Notify,
     /// Cancelled once the agent is done and nothing of it is left.
     over: CancellationToken,
 }
@@ -272,6 +274,23 @@ impl Service {
         match self.0.db.add_input(run, &event, images).await? {
             Some(run) => self.launch(&run, CancellationToken::new()),
             None => self.0.wrote(run),
+        }
+        Ok(())
+    }
+
+    /// Have a working agent read what the user wrote to it now: what it does is
+    /// cut short, but for its subagents and the commands it left running.
+    /// Does nothing if it has read all of it.
+    pub async fn read_now(&self, run: &str) -> Result<()> {
+        if let Some(background) = &self.0.background {
+            return background.read_now(run).await;
+        }
+        let waiting = self.0.db.inputs(run).await?;
+        let unread = waiting.iter().any(|input| to_subagent(input).is_none());
+        if let Some(running) = lock(&self.0.running).get(run)
+            && unread
+        {
+            running.hurried.notify_one();
         }
         Ok(())
     }
@@ -620,9 +639,35 @@ impl Service {
             while running.changed().await.is_ok() {
                 let Some(inner) = inner.upgrade() else { return };
                 inner.changed(&run);
+                Self(inner).wake(&run).await;
             }
         });
         commands
+    }
+
+    /// Have the agent of `run` go on if its turn is done and a command that was
+    /// left running ended since, which it does not know.
+    async fn wake(&self, run: &str) {
+        let commands = lock(&self.0.commands).get(run).cloned();
+        let Some(commands) = commands.filter(|commands| commands.any_ended()) else {
+            return;
+        };
+        let woken = async {
+            let now = self.0.db.run(run).await?;
+            if now.is_none_or(|run| run.status != Status::Done) {
+                return Ok(None);
+            }
+            commands.forget_undone(&kept(&self.all_events(run).await?));
+            if !commands.any_ended() || self.0.closing.is_cancelled() {
+                return Ok(None);
+            }
+            self.0.db.wake(run).await
+        };
+        // If it fails, the agent hears of it with the user's next message.
+        let woken: Result<Option<Run>> = woken.await;
+        if let Ok(Some(run)) = woken {
+            self.launch(&run, CancellationToken::new());
+        }
     }
 
     /// Run the agent for `run`, which the database already has as running.
@@ -637,6 +682,7 @@ impl Service {
             asking: AtomicBool::new(false),
             stops: Stops::default(),
             wrote: Notify::new(),
+            hurried: Notify::new(),
             over: CancellationToken::new(),
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
@@ -714,22 +760,22 @@ impl Service {
             // Only to show it: that of a run whose repository is gone has none.
             let _ = service.note_branch(&store.run).await;
             // The user may have started the run again already.
-            let mut all = lock(&store.inner.running);
-            let mut stopped = None;
-            if all
-                .get(&store.run)
-                .is_some_and(|now| Arc::ptr_eq(now, &running))
-            {
-                all.remove(&store.run);
+            let stopped = {
+                let mut all = lock(&store.inner.running);
+                let last = all.get(&store.run);
+                let last = last.is_some_and(|now| Arc::ptr_eq(now, &running));
+                if last {
+                    all.remove(&store.run);
+                }
                 // A run that waits for an answer keeps its servers, which may
                 // hold what the next call needs.
-                if !running.asking.load(Ordering::Relaxed) {
-                    stopped = lock(&store.inner.servers).remove(&store.run);
-                }
-            }
-            drop(all);
+                let keeps = running.asking.load(Ordering::Relaxed);
+                (last && !keeps).then(|| lock(&store.inner.servers).remove(&store.run))
+            };
             drop(stopped);
             running.over.cancel();
+            // One may have ended just as the turn did.
+            service.wake(&store.run).await;
         });
     }
 }
@@ -949,6 +995,10 @@ impl runner_core::Store for RunStore {
 
     async fn wrote(&self) {
         self.running.wrote.notified().await;
+    }
+
+    async fn hurried(&self) {
+        self.running.hurried.notified().await;
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {

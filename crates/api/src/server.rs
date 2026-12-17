@@ -155,6 +155,9 @@ pub trait Server: Send + Sync + 'static {
     /// record how it ended. Any other that left commands running has its runner
     /// go, and them with it.
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Have a running run's runner cut short what its agent does, as the user
+    /// wants what they wrote read now.
+    fn read_now(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
     /// Leave `message`, checked to have text, for a subagent of the run, and
     /// set the run going again if it is idle. [`message_to`] says what is
     /// left. The subagent is no longer stopped.
@@ -187,7 +190,8 @@ pub trait Server: Send + Sync + 'static {
     /// dropped.
     fn live(&self, runner: &Runner, live: LiveText) -> impl Future<Output = Result<()>> + Send;
     /// Keep what `runner` left running for [`Run::commands`], whether or not
-    /// the run is running.
+    /// the run is running. If one ended and the run is done, it is running
+    /// again, and `runner` is told so by [`Server::next`].
     fn left_running(
         &self,
         runner: &Runner,
@@ -317,6 +321,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::IMAGE, get(image::<S>))
         .route(routes::ANSWER, post(answer::<S>))
         .route(routes::CANCEL, post(cancel_run::<S>))
+        .route(routes::READ_NOW, post(read_now::<S>))
         .route(routes::MESSAGE_SUBAGENT, post(message_subagent::<S>))
         .route(routes::STOP_SUBAGENT, post(stop_subagent::<S>))
         .route(routes::RUNNER, get(load::<S>))
@@ -495,6 +500,15 @@ async fn cancel_run<S: Server>(
     RunId(run): RunId,
 ) -> Result<Response> {
     server.cancel_run(&run).await?;
+    Ok(ok(&Empty {}))
+}
+
+async fn read_now<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+) -> Result<Response> {
+    server.read_now(&run).await?;
     Ok(ok(&Empty {}))
 }
 

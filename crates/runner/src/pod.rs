@@ -253,9 +253,16 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     };
     let _serving = AbortOnDropHandle::new(serving);
     let code = async {
+        // Whether the run was to go on already, as a command ended.
+        let mut woken = false;
         loop {
             let next = tokio::select! {
                 next = client.next() => next,
+                () = commands.ended(), if !woken => {
+                    woken = true;
+                    wake(&client, &commands).await;
+                    continue;
+                }
                 () = &mut end => return ENDED,
             };
             match next {
@@ -274,6 +281,7 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
             busy.store(true, Ordering::Relaxed);
             let turned = turn(&settings, &client, ours, end.as_mut()).await;
             busy.store(false, Ordering::Relaxed);
+            woken = false;
             if let Err(code) = turned {
                 return code;
             }
@@ -284,12 +292,28 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     code
 }
 
+/// Have the run go on if its turn is done, as one of `commands` ended by itself
+/// since. If that fails, the agent hears of it with the user's next message.
+async fn wake(client: &RunnerClient, commands: &Commands) {
+    let left = LeftRunning {
+        commands: commands.watch().borrow().clone(),
+        ended: true,
+    };
+    if let Err(error) = client.left_running(&left).await {
+        eprintln!("runner pod: could not go on after a command: {error}");
+    }
+}
+
 /// Show the user which commands are running, now and whenever that changes:
 /// a container that starts again has none of those from before.
 async fn show_running(client: RunnerClient, mut running: watch::Receiver<Vec<String>>) {
     loop {
         let commands = running.borrow_and_update().clone();
-        match client.left_running(&LeftRunning { commands }).await {
+        let left = LeftRunning {
+            commands,
+            ended: false,
+        };
+        match client.left_running(&left).await {
             Err(error) if error.code == Code::Replaced => return,
             Err(error) => eprintln!("runner pod: could not tell what is running: {error}"),
             Ok(()) => {}
@@ -676,6 +700,10 @@ impl Store for PodStore {
 
     async fn wrote(&self) {
         self.client.wrote().await;
+    }
+
+    async fn hurried(&self) {
+        self.client.hurried().await;
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {

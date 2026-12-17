@@ -90,6 +90,8 @@ macro_rules! contract_tests {
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
             commands_left_running_show_and_stop,
+            a_run_goes_on_as_a_command_left_running_ends,
+            a_message_is_read_now,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
@@ -910,6 +912,7 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
     let one = runner(subject, &first);
     let left = |commands: &[&str]| LeftRunning {
         commands: commands.iter().map(|text| (*text).into()).collect(),
+        ended: false,
     };
     let shown = async || app.run(&run.id).await.unwrap().commands;
     let done = || Change::Finish {
@@ -954,6 +957,88 @@ pub async fn commands_left_running_show_and_stop(subject: &impl Subject) {
     assert_eq!(shown().await, ["npm run dev"]);
     subject.ended(&second, "It is gone.").await;
     assert!(shown().await.is_empty());
+}
+
+pub async fn a_run_goes_on_as_a_command_left_running_ends(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    let ended = || LeftRunning {
+        commands: Vec::new(),
+        ended: true,
+    };
+    let finish = |outcome| Change::Finish { outcome };
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    // While it works, the agent hears of it anyway.
+    one.left_running(&ended()).await.unwrap();
+    save(&one, 1, finish(Outcome::Done)).await.unwrap();
+
+    // Before the runner has asked what is next, and while it waits.
+    one.left_running(&ended()).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Running);
+    assert!(one.next().await.unwrap());
+    let told = Event::CommandEnded {
+        command: "npm test".into(),
+        status: runner_core::event::ToolStatus::Ok,
+        how: "exit status: 0".into(),
+        text: "It passed.".into(),
+    };
+    save(&one, 2, append([told])).await.unwrap();
+    save(&one, 3, finish(Outcome::Done)).await.unwrap();
+    let waiting = wait(&one).await;
+    one.left_running(&ended()).await.unwrap();
+    assert!(called(waiting).await);
+    no_launch(subject).await;
+
+    // Not a run that ended in another way, nor for a runner that is gone.
+    save(&one, 4, finish(Outcome::Stopped)).await.unwrap();
+    one.left_running(&ended()).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Stopped);
+    subject.ended(&first, "It is gone.").await;
+    app.send_message(&run.id, "more").await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    let late = one.left_running(&ended()).await;
+    assert_eq!(code(late), Code::Replaced);
+    let two = runner(subject, &second);
+    save(&two, 5, Change::TAKE_INPUTS).await.unwrap();
+    save(&two, 6, finish(Outcome::Done)).await.unwrap();
+    subject.ended(&second, "It is gone.").await;
+    two.left_running(&ended()).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Done);
+    no_launch(subject).await;
+}
+
+pub async fn a_message_is_read_now(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    let told = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+    // Nothing to read is nothing to hurry for.
+    app.read_now(&run.id).await.unwrap();
+    app.send_message(&run.id, "also this").await.unwrap();
+    timeout(Duration::from_secs(1), one.wrote()).await.unwrap();
+    let early = timeout(Duration::from_millis(300), one.hurried()).await;
+    assert!(early.is_err(), "it may read that after its step");
+    app.read_now(&run.id).await.unwrap();
+    let hurried = timeout(Duration::from_secs(1), one.hurried()).await;
+    hurried.unwrap();
+    // Once for each time, and not for what the user does after.
+    app.stop_subagent(&run.id, "call-1").await.unwrap();
+    let again = timeout(Duration::from_millis(300), one.hurried()).await;
+    assert!(again.is_err() && !told.is_finished());
+
+    save(&one, 1, Change::TAKE_INPUTS).await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&one, 2, done).await.unwrap();
+    app.read_now(&run.id).await.unwrap();
+    assert_eq!(status(subject, &run).await, Status::Done);
+    no_launch(subject).await;
 }
 
 pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {

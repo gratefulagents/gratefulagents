@@ -41,6 +41,9 @@ pub const ANSWER: &str = "/v1/runs/{run}/answer";
 /// POST: stop the run, with any commands it left running. Does nothing if it
 /// is not working or asking and left none.
 pub const CANCEL: &str = "/v1/runs/{run}/cancel";
+/// POST: have the agent read what the user wrote now, cutting short what it
+/// does. Does nothing if it has read all of it.
+pub const READ_NOW: &str = "/v1/runs/{run}/read-now";
 /// POST [`crate::MessageSubagent`]: leave it for one of the run's subagents,
 /// setting the run going again if it is idle.
 pub const MESSAGE_SUBAGENT: &str = "/v1/runs/{run}/subagents/message";
@@ -74,8 +77,8 @@ pub const SAVE: &str = "/v1/runner/runs/{run}/save";
 pub const RUNNER_IMAGE: &str = "/v1/runner/runs/{run}/images/{image}";
 /// POST [`crate::LiveText`]: show it to watchers.
 pub const LIVE: &str = "/v1/runner/runs/{run}/live";
-/// POST [`crate::LeftRunning`]: show it to the user. Also while the run is not
-/// running.
+/// POST [`crate::LeftRunning`]: show it to the user, and have the run go on if
+/// one ended. Also while the run is not running.
 pub const COMMANDS: &str = "/v1/runner/runs/{run}/commands";
 /// GET `?changes=N`: [`crate::Stop`], as soon as the user presses Stop or
 /// [`crate::Stop::changes`] is more than N, or after [`crate::STOP_POLL`] if

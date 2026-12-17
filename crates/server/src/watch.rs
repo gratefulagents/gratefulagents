@@ -291,6 +291,7 @@ pub(crate) async fn stopped(server: &PgServer, runner: &Runner, known: i64) -> R
                 stop: state.stop,
                 subagents: state.stopped_subagents,
                 changes: state.changes,
+                read_now: state.read_now,
             });
         }
         let cares = |signal| signal == Signal::Run(id);

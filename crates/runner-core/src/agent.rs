@@ -19,7 +19,7 @@ use crate::chatgpt::{self, ChatGpt, Heard, Reply};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::picture::{self, Picture, Pictures};
 use crate::subagents::{self, Kept, Save, Shared, Subagent};
-use crate::tools::{Decider, Question, Reach, Tools, VIEW_IMAGE};
+use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
 use crate::{Store, Tokens, plan, review, sandbox, setup, skills};
 
 /// What a run that cannot reach the user's setup, as in a pod, is told.
@@ -27,8 +27,10 @@ const NO_SETUP: &str = "\n\nThis run does not use the user's own Grateful setup 
     standing instructions and skills), and cannot change it. If they ask you to, say so plainly: \
     they can do it in a run on their own computer.";
 
-/// Model calls one turn may make before it stops and asks the user.
-const MAX_CALLS: usize = 200;
+/// How often in a row the agent may do the same with the same result before
+/// its turn ends. Other than that a turn may be as long as it takes: the user
+/// sees it, and can stop it. Waiting for a command is not doing the same.
+const MAX_REPEATS: usize = 20;
 
 pub struct Agent<S, T> {
     pub store: S,
@@ -86,20 +88,12 @@ fn next(events: &[Event]) -> Step {
             | Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
-            | Event::Reported { .. },
-        ) => {
-            let asked = events
-                .iter()
-                .rev()
-                .take_while(|event| !matches!(event, Event::User { .. }))
-                .filter(|event| matches!(event, Event::Assistant { .. }))
-                .count();
-            if asked < MAX_CALLS {
-                Step::Ask
-            } else {
-                Step::Finish(Outcome::Limit)
-            }
-        }
+            | Event::Reported { .. }
+            | Event::CommandEnded { .. },
+        ) => match repeats(events) < MAX_REPEATS {
+            true => Step::Ask,
+            false => Step::Finish(Outcome::Limit),
+        },
         // Only a subagent worked since, which changes nothing about how the
         // turn ended.
         Some(Event::Finished { outcome }) => Step::Finish(outcome.clone()),
@@ -114,6 +108,54 @@ fn next(events: &[Event]) -> Step {
     }
 }
 
+/// How often the agent did the last thing it did, in a row, with the same
+/// result. What anybody says to it begins that anew.
+fn repeats(events: &[Event]) -> usize {
+    type Did<'a> = (Vec<(&'a str, &'a serde_json::Value)>, Vec<&'a str>);
+    let mut last: Option<Did> = None;
+    let mut times = 0;
+    let mut results = Vec::new();
+    for event in events.iter().rev() {
+        match event {
+            Event::ToolResult {
+                status: ToolStatus::Running,
+                ..
+            }
+            | Event::User { .. }
+            | Event::Reported { .. }
+            | Event::CommandEnded { .. } => break,
+            Event::ToolResult { output, .. } => results.push(output.as_str()),
+            Event::Assistant { calls, .. } => {
+                let calls = calls.iter();
+                let calls = calls.map(|call| (call.name.as_str(), &call.arguments));
+                let did = (calls.collect(), std::mem::take(&mut results));
+                if last.as_ref().is_some_and(|last| *last != did) {
+                    break;
+                }
+                last = Some(did);
+                times += 1;
+            }
+            _ => {}
+        }
+    }
+    times
+}
+
+/// How many messages of the user's there are in `said`.
+fn messages_in(said: &[Event]) -> usize {
+    let theirs = said.iter().filter(|event| {
+        matches!(
+            event,
+            Event::User { .. }
+                | Event::Subagent {
+                    from: Sender::User,
+                    ..
+                }
+        )
+    });
+    theirs.count()
+}
+
 /// Why a wait for subagents ended.
 #[derive(PartialEq)]
 enum Waited {
@@ -124,9 +166,6 @@ enum Waited {
     /// The user stopped the run.
     Stopped,
 }
-
-/// The result of a call that did not run because the user stopped the run.
-const NOT_STARTED: &str = "The user stopped the run before this started.";
 
 impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     /// Work until the turn ends or the user has to allow something, and no
@@ -159,6 +198,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     let (done, _) = oneshot::channel();
                     keeping.push(self.keep(&run, Save::Inputs { done }));
                 }
+                () = self.store.hurried() => keeping.push(self.keep(&run, Save::Hurry)),
                 _ = news.changed() => {}
             }
         }
@@ -192,7 +232,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         loop {
             // From before it reads them, so that it misses none after that.
             let mut wrote = run.wrote.subscribe();
-            self.take_inputs(run).await?;
+            let now = self.begin(run, cancel).await?;
             let step = match run.read(next) {
                 // Even when stopping, so that each call gets a result saying so.
                 Step::Run(calls) => Step::Run(calls),
@@ -201,14 +241,19 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             };
             let outcome = match step {
                 Step::Run(calls) => {
-                    if !self.act(run, calls, &mut wrote, cancel).await? {
+                    let halt = Halt {
+                        stop: cancel.clone(),
+                        now,
+                        wrote: Some(wrote.clone()),
+                    };
+                    if !self.act(run, calls, &mut wrote, &halt).await? {
                         return Ok(());
                     }
                     continue;
                 }
                 Step::Ask => {
                     self.tell(run).await?;
-                    match self.ask(run, &mut sight, cancel).await? {
+                    match self.ask(run, &mut sight, &now).await? {
                         Ok(()) => continue,
                         Err(error) => Outcome::Failed {
                             error: format!("{error:#}"),
@@ -222,7 +267,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 // user asked for may be a server to look at.
                 run.until(|one| !one.at_work).await;
                 self.tools.commands.stop().await;
-            } else if self.has_more(run, &mut wrote, cancel).await? {
+            } else if self.has_more(run, &mut wrote, cancel).await?
+                || outcome == Outcome::Done && self.tell_ended(run).await?
+            {
                 continue;
             }
             let _saving = run.saving.lock().await;
@@ -290,6 +337,28 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         self.save(run, reports, &[]).await
     }
 
+    /// Tell the agent how commands it left running ended, if any did by itself
+    /// and it does not know, and return whether that has it go on.
+    async fn tell_ended(&self, run: &Shared) -> Result<bool> {
+        let id = self.store.id();
+        let at_work: Vec<String> = run.read(|events| {
+            let all = subagents::all(events).into_iter();
+            let at_work = all.filter(|one| one.at_work);
+            at_work
+                .map(|one| subagents::id(&id, &one.call.id))
+                .collect()
+        });
+        let commands = &self.tools.commands;
+        let ended = commands.take_ended(|one| at_work.iter().any(|id| id == one));
+        let told: Vec<Event> = ended
+            .iter()
+            .filter_map(|session| self.tools.ended(session))
+            .collect();
+        let any = !told.is_empty();
+        self.save(run, told, &[]).await?;
+        Ok(any)
+    }
+
     /// Run `calls` in order, up to one the user has to allow first. Returns
     /// false if the run now waits for them.
     async fn act(
@@ -297,13 +366,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         run: &Shared,
         calls: Vec<Call>,
         wrote: &mut watch::Receiver<()>,
-        cancel: &CancellationToken,
+        halt: &Halt,
     ) -> Result<bool> {
         let helps = self.store.works_for().is_none();
         for call in calls {
             if helps && subagents::is_tool(&call.name) {
                 let mut new = Vec::new();
-                let (status, output) = self.direct(run, &call, &mut new, wrote, cancel).await;
+                let (status, output) = self.direct(run, &call, &mut new, wrote, halt).await;
                 new.push(Event::ToolResult {
                     call_id: call.id,
                     status,
@@ -313,17 +382,17 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 self.save(run, new, &[]).await?;
                 continue;
             }
-            let question = match cancel.is_cancelled() {
+            let question = match halt.now.is_cancelled() {
                 true => None,
                 false => self.tools.asks(&call).await,
             };
             let (status, output, pictures) = match question {
-                None => self.tools.run(&call, Reach::Sandbox, cancel).await,
-                Some(question) => match self.allowed(run, &call, question, wrote, cancel).await? {
+                None => self.tools.run(&call, Reach::Sandbox, halt).await,
+                Some(question) => match self.allowed(run, &call, question, wrote, halt).await? {
                     Allowed::Yes if run.read(|events| reviewed(events, &call)) => {
-                        self.tools.run(&call, Reach::Reviewed, cancel).await
+                        self.tools.run(&call, Reach::Reviewed, halt).await
                     }
-                    Allowed::Yes => self.tools.run(&call, Reach::Full, cancel).await,
+                    Allowed::Yes => self.tools.run(&call, Reach::Full, halt).await,
                     Allowed::No(status, why) => (status, why, Vec::new()),
                     Allowed::Waiting(answered) => return Ok(answered),
                 },
@@ -350,10 +419,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         call: &Call,
         new: &mut Vec<Event>,
         wrote: &mut watch::Receiver<()>,
-        cancel: &CancellationToken,
+        halt: &Halt,
     ) -> (ToolStatus, String) {
-        if cancel.is_cancelled() {
-            return (ToolStatus::Interrupted, NOT_STARTED.into());
+        if halt.now.is_cancelled() {
+            return (ToolStatus::Interrupted, halt.not_started(false).into());
         }
         let argument = |name: &str| call.arguments[name].as_str().unwrap_or_default().trim();
         let id = argument("id");
@@ -371,7 +440,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             subagents::WAIT => {
                 let ids = subagents::waits_for(call);
                 let waited_for = |one: &Subagent| subagents::is_waited_for(one, ids.as_deref());
-                match self.wait(run, wrote, cancel, waited_for).await {
+                match self.wait(run, wrote, &halt.stop, waited_for).await {
                     Waited::Stopped => {
                         let stopped = "The user stopped the run.";
                         return (ToolStatus::Interrupted, stopped.into());
@@ -464,6 +533,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 let _saving = run.saving.lock().await;
                 let _ = done.send(self.take_for_subagents(run).await);
             }
+            Save::Hurry => {
+                let _saving = run.saving.lock().await;
+                // If it fails, so does the agent's next step.
+                let _ = self.take_for_subagents(run).await;
+                run.hurry();
+            }
             Save::Finish {
                 call_id,
                 read,
@@ -478,15 +553,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         }
     }
 
-    /// Take what the user wrote to the agent and its subagents. Returns
-    /// whether the agent was written to.
-    async fn take_inputs(&self, run: &Shared) -> Result<bool> {
+    /// Take what the user wrote to the agent and its subagents, as the agent's
+    /// next step begins. Returns what ends that step early.
+    async fn begin(&self, run: &Shared, cancel: &CancellationToken) -> Result<CancellationToken> {
         let _saving = run.saving.lock().await;
-        let new = self.store.take_inputs().await?;
-        let wrote = new.iter().any(|event| matches!(event, Event::User { .. }));
-        run.push(new);
-        run.wait_for_agent(Vec::new());
-        Ok(wrote)
+        run.push(self.store.take_inputs().await?);
+        Ok(run.begin(cancel))
     }
 
     /// Take what the user wrote to subagents, for who holds `saving`. What
@@ -523,7 +595,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         call: &Call,
         question: Question,
         wrote: &mut watch::Receiver<()>,
-        cancel: &CancellationToken,
+        halt: &Halt,
     ) -> Result<Allowed> {
         // A change to Grateful's own setup is the user's alone: the reviewer
         // never answers it, and only the user's answer to this very call
@@ -567,16 +639,24 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     &question.scope,
                     workspace,
                     instructions,
-                    cancel,
+                    &halt.now,
                 );
                 let review = review.await;
-                // What the user wrote meanwhile may change the answer.
-                if !self.take_inputs(run).await? {
+                {
+                    let _saving = run.saving.lock().await;
+                    self.take_for_subagents(run).await?;
+                }
+                // What the user wrote meanwhile may change the answer. The
+                // agent itself reads it at its next step.
+                if messages_in(&of_run()) == messages_in(&said) {
                     break review;
                 }
             };
             match review {
-                Ok(None) => return Ok(Allowed::No(ToolStatus::Interrupted, NOT_STARTED.into())),
+                Ok(None) => {
+                    let why = halt.not_started(helps.is_some()).into();
+                    return Ok(Allowed::No(ToolStatus::Interrupted, why));
+                }
                 Ok(Some(answered)) => {
                     self.save(run, vec![answered], &[]).await?;
                     permission_now = run.read(permission);
@@ -618,11 +698,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 if run.read(|events| subagents::all(events).iter().any(|one| one.at_work)) {
                     let asked = question.take().into_iter().collect();
                     self.save(run, asked, &[]).await?;
-                    match self.wait(run, wrote, cancel, |one| one.at_work).await {
+                    match self.wait(run, wrote, &halt.stop, |one| one.at_work).await {
                         Waited::Over => {}
                         Waited::Wrote => return Ok(Allowed::Waiting(true)),
                         Waited::Stopped => {
-                            return Ok(Allowed::No(ToolStatus::Interrupted, NOT_STARTED.into()));
+                            let why = halt.not_started(false).into();
+                            return Ok(Allowed::No(ToolStatus::Interrupted, why));
                         }
                     }
                 }
@@ -800,9 +881,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
              points at that file or folder in the workspace. Read it when it matters.\n\
              - Edit files with apply_patch rather than shell redirection.\n\
              - Check your work by running the project's own tests or build when there are any.\n\
-             - A command you leave running goes on after you finish, and nothing wakes you when it \
-               ends. Wait with write_stdin for any result you need, stop what is no longer needed, \
-               and tell the user what you leave running.\n\
+             - A command you leave running goes on after you finish, and you are woken once it ends \
+               by itself. Wait with write_stdin for a result you need before you can finish. Stop \
+               what is no longer needed, and tell the user what you leave running.\n\
              - Look up with web_search what you do not know or what may have changed since you \
                learned it, and link the pages you rely on in Markdown. It searches stored copies, \
                which may lag behind. Never put secrets or private code in a search.\n\
@@ -1054,12 +1135,31 @@ mod tests {
     }
 
     #[test]
-    fn a_turn_stops_at_its_limit_and_a_new_message_allows_more() {
+    fn a_turn_ends_only_once_it_goes_round_in_circles() {
         let mut events = vec![user()];
-        for _ in 0..MAX_CALLS {
-            events.extend([assistant(&["a"]), result("a")]);
+        let mut step = |status, output: &str| {
+            let mut done = result("a");
+            if let Event::ToolResult {
+                status: how,
+                output: said,
+                ..
+            } = &mut done
+            {
+                (*how, *said) = (status, output.into());
+            }
+            events.extend([assistant(&["a"]), done]);
+            next(&events)
+        };
+        for at in 0..500 {
+            assert_eq!(step(ToolStatus::Ok, &at.to_string()), Step::Ask);
         }
-        assert_eq!(next(&events), Step::Finish(Outcome::Limit));
+        for _ in 0..3 * MAX_REPEATS {
+            assert_eq!(step(ToolStatus::Running, "still running"), Step::Ask);
+        }
+        for _ in 1..MAX_REPEATS {
+            assert_eq!(step(ToolStatus::Error, "no"), Step::Ask);
+        }
+        assert_eq!(step(ToolStatus::Error, "no"), Step::Finish(Outcome::Limit));
         events.push(user());
         assert_eq!(next(&events), Step::Ask);
     }

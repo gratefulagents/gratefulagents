@@ -401,6 +401,8 @@ impl App {
                     this.mentions.closed = typed.map(|typed| typed.at);
                     cx.stop_propagation();
                     cx.notify();
+                } else if this.read_now(cx) {
+                    cx.stop_propagation();
                 }
             }))
     }

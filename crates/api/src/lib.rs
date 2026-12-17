@@ -694,6 +694,7 @@ fn by_runner(event: &Event) -> bool {
             | Event::Browsed { .. }
             | Event::ToolResult { .. }
             | Event::Reported { .. }
+            | Event::CommandEnded { .. }
             | Event::Answered {
                 by: Answerer::Reviewer,
                 ..
@@ -747,6 +748,10 @@ pub struct LiveItem(#[serde(with = "LiveForm")] pub Live);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftRunning {
     pub commands: Vec<String>,
+    /// One ended by itself that the run's agent does not know of: if its turn
+    /// is done, the run is set going again for this runner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
 }
 
 /// Which of a run's subagents the user stops.
@@ -775,6 +780,9 @@ pub struct Stop {
     /// How often those changed, or the user wrote, until now.
     #[serde(default)]
     pub changes: i64,
+    /// What that was when the user last wanted what they wrote read now.
+    #[serde(default)]
+    pub read_now: i64,
 }
 
 /// The reply to a runner asking what is next.

@@ -41,6 +41,8 @@ pub(crate) struct State {
     /// the user wrote.
     pub(crate) stopped_subagents: Vec<String>,
     pub(crate) changes: i64,
+    /// What that was when they last wanted it read now.
+    pub(crate) read_now: i64,
     /// Whether the latest runner was started with no turn.
     pub(crate) woken: bool,
 }
@@ -107,6 +109,7 @@ fn read_state(row: &PgRow) -> Result<State> {
         stop: stop.is_some(),
         stopped_subagents: row.try_get("stopped_subagents").map_err(db)?,
         changes: row.try_get("changes").map_err(db)?,
+        read_now: row.try_get("read_now").map_err(db)?,
         woken: row.try_get("woken").map_err(db)?,
     })
 }
@@ -269,6 +272,25 @@ pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) 
         .await
         .map_err(db)?;
     leave(tx, &state, &message.event()).await
+}
+
+/// Have the run's runner cut short what its agent does, to read what the user
+/// wrote.
+pub(crate) async fn read_now(server: &PgServer, id: Uuid) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    let waiting = inputs(&mut tx, id).await?;
+    let unread = waiting.iter().any(|input| to_subagent(input).is_none());
+    if state.run.status != Status::Running || !unread {
+        return Ok(());
+    }
+    sqlx::query("UPDATE runs SET changes = changes + 1, read_now = changes + 1 WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    notify(&mut tx, "run", id).await?;
+    commit(tx).await
 }
 
 /// As [`send_message`], for one of the run's subagents, which is then no
@@ -600,6 +622,18 @@ pub(crate) async fn left_running(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    if left.ended && state.run.status == Status::Done {
+        // Never with another runner: the command's output is with this one.
+        let woken = sqlx::query(
+            "UPDATE runs SET status = 'running', problem = NULL, called_at = now_ms(), \
+             stop_asked_at = NULL, updated_at = now_ms() \
+             WHERE id = $1 AND waits_until IS DISTINCT FROM 0",
+        );
+        let woken = woken.bind(id).execute(&mut *tx).await.map_err(db)?;
+        if woken.rows_affected() > 0 {
+            reset_reply(&mut tx, id).await?;
+        }
+    }
     notify(&mut tx, "run", id).await?;
     commit(tx).await
 }

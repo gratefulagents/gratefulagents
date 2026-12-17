@@ -423,6 +423,9 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 | Event::Redone
                 | Event::Moved { .. } => {}
                 Event::Subagent { .. } => {}
+                Event::CommandEnded { command, how, .. } => {
+                    writeln!(out, "[ended: {command}: {how}]")?;
+                }
                 Event::Reported { text, .. } => {
                     let first = text.lines().next().unwrap_or_default();
                     let what = first
@@ -434,7 +437,7 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     match &outcome {
                         Outcome::Done => {}
                         Outcome::Stopped => eprintln!("[stopped]"),
-                        Outcome::Limit => eprintln!("[stopped: too many model calls in one turn]"),
+                        Outcome::Limit => eprintln!("[stopped: it kept repeating the same step]"),
                         Outcome::Failed { error } => eprintln!("[failed: {error}]"),
                     }
                     return Ok(outcome == Outcome::Done);

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use runner_core::event::{Call, ToolStatus};
 use runner_core::sandbox::{ENFORCED, Sandbox};
-use runner_core::tools::{Reach, Tools};
+use runner_core::tools::{Halt, Reach, Tools};
 #[cfg(target_os = "macos")]
 use runner_core::{commands::session_of, tools::Decider};
 use serde_json::{Value, json};
@@ -56,7 +56,7 @@ impl Fixture {
     async fn run(&self, name: &str, arguments: Value, reach: Reach) -> (ToolStatus, String) {
         let call = call(name, arguments);
         let cancel = CancellationToken::new();
-        let (status, output, _) = self.tools.run(&call, reach, &cancel).await;
+        let (status, output, _) = self.tools.run(&call, reach, &Halt::on(&cancel)).await;
         (status, output)
     }
 
@@ -419,7 +419,10 @@ async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
     let other = command("sh out.sh 2", "require_escalated");
     assert!(fixture.tools.question(&other).is_some());
     let cancel = CancellationToken::new();
-    let (_, output, _) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    let (_, output, _) = fixture
+        .tools
+        .run(&plain, Reach::Sandbox, &Halt::on(&cancel))
+        .await;
     assert!(!output.contains("SECRET"), "{output}");
     let written = || std::fs::read_to_string(fixture.path("other/new.txt"));
     assert_eq!(written().unwrap(), "1\n");
@@ -429,7 +432,10 @@ async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
 
     fixture.tools.rules = free;
     assert!(fixture.tools.question(&freer).is_none());
-    let (status, output, _) = fixture.tools.run(&plain, Reach::Sandbox, &cancel).await;
+    let (status, output, _) = fixture
+        .tools
+        .run(&plain, Reach::Sandbox, &Halt::on(&cancel))
+        .await;
     assert_eq!(status, ToolStatus::Ok, "{output}");
     assert!(output.contains("SECRET"), "{output}");
 }

@@ -101,6 +101,10 @@ enum Request {
     Cancel {
         run: String,
     },
+    /// The user wants what they wrote read now.
+    ReadNow {
+        run: String,
+    },
     /// The user stopped a subagent, or wrote to it.
     Stopped {
         run: String,
@@ -374,6 +378,7 @@ impl Host {
             }
             Request::Changed { run } => service.0.wrote(&run),
             Request::Cancel { run } => service.cancel_run(&run).await?,
+            Request::ReadNow { run } => service.read_now(&run).await?,
             Request::Stopped {
                 run,
                 call_id,
@@ -573,6 +578,11 @@ impl Background {
     pub(crate) async fn cancel(&self, run: &str) -> Result<()> {
         let run = run.to_owned();
         self.call(Request::Cancel { run }).await.map(drop)
+    }
+
+    pub(crate) async fn read_now(&self, run: &str) -> Result<()> {
+        let run = run.to_owned();
+        self.call(Request::ReadNow { run }).await.map(drop)
     }
 
     pub(crate) async fn stopped(&self, run: &str, call_id: &str, stopped: bool) -> Result<()> {

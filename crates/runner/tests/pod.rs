@@ -1940,6 +1940,58 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     assert!(world.model.requests()[5].contains("no longer running"));
 }
 
+/// The pod cuts what its agent does short for a message the user wants read
+/// now, and goes on once a command that was left running ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let (go, began) = (world.path("go"), world.path("began"));
+    let shell = |id: &str, command: String, wait: u64| {
+        let mut call = shell(id, &command);
+        let arguments = json!({"command": command, "yield_time_ms": wait});
+        call["arguments"] = arguments.to_string().into();
+        reply(&[call])
+    };
+    let client = world.server.client();
+    let turns = async |run: &Run, count: usize| {
+        let seen = std::sync::atomic::AtomicUsize::new(0);
+        let ended =
+            |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
+        until(&client, run, ended).await
+    };
+    let build = format!(
+        "while [ ! -f {} ]; do sleep 0.1; done; echo built",
+        go.display()
+    );
+    let deploy = format!("touch {}; sleep 60", began.display());
+    world.model.script([
+        shell("c1", build, 500),
+        shell("c2", deploy, 120_000),
+        reply(&[says("Right, it is only building.")]),
+        reply(&[says("It is built.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Build and deploy it").await;
+    let _pod = world.pod(&runner, "work");
+    let started = Instant::now();
+    while !began.exists() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    client.send_message(&run.id, "Not yet").await.unwrap();
+    client.read_now(&run.id).await.unwrap();
+    let pressed = Instant::now();
+    turns(&run, 1).await;
+    assert!(pressed.elapsed() < Duration::from_secs(20));
+    let told = &world.model.requests()[2];
+    assert!(told.contains("Not yet") && told.contains("wants that read now"));
+
+    // The build outlasts all that, and the agent hears of its end.
+    assert!(!told.contains("is over"));
+    std::fs::write(&go, "").unwrap();
+    turns(&run, 2).await;
+    assert!(world.model.requests()[3].contains("is over: exit status: 0"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_look_at_the_web_reaches_the_app() {
     let world = World::new().await;
