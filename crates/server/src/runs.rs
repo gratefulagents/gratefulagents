@@ -3,12 +3,16 @@
 
 use api::{
     AnswerTo, Change, ChangeRun, Code, Error, LeftRunning, LiveItem, LiveText, Loaded, Message,
-    MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status, title,
+    MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
+    SubagentName, title,
 };
 use runner_core::event::{Answerer, Event, Live, Outcome, Place};
 use runner_core::picture::Picture;
+use runner_core::subagents;
+use serde::Serialize;
 use sqlx::postgres::PgRow;
 use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Row, Transaction};
+use std::collections::BTreeMap;
 use std::time::Duration;
 use tracing::error;
 use uuid::Uuid;
@@ -33,8 +37,9 @@ pub(crate) struct State {
     pub(crate) attempt: i64,
     /// Whether the user asked the latest runner to stop.
     pub(crate) stop: bool,
-    /// The subagents the user stopped alone.
+    /// The subagents the user stopped alone, and how often those changed.
     pub(crate) stopped_subagents: Vec<String>,
+    pub(crate) stopped_changes: i64,
     /// Whether the latest runner was started with no turn.
     pub(crate) woken: bool,
 }
@@ -93,13 +98,20 @@ fn read_state(row: &PgRow) -> Result<State> {
             status,
             problem: row.try_get("problem").map_err(db)?,
             commands,
+            subagent_names: names(id, &get("subagent_names")?)?,
             updated_at: row.try_get("updated_at").map_err(db)?,
         },
         attempt: row.try_get("attempt").map_err(db)?,
         stop: stop.is_some(),
         stopped_subagents: row.try_get("stopped_subagents").map_err(db)?,
+        stopped_changes: row.try_get("stopped_changes").map_err(db)?,
         woken: row.try_get("woken").map_err(db)?,
     })
+}
+
+fn names(id: Uuid, names: &str) -> Result<BTreeMap<String, String>> {
+    serde_json::from_str(names)
+        .map_err(|error| corrupt(format!("the subagents' names of run {id}: {error}")))
 }
 
 /// Something in the database that this server could not have written.
@@ -195,18 +207,22 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
 
 pub(crate) async fn change(server: &PgServer, id: Uuid, change: ChangeRun) -> Result<Run> {
     let mut tx = begin(&server.0.pool).await?;
+    let mut names = lock(&mut tx, id).await?.run.subagent_names;
+    if let Some(SubagentName { call_id, name }) = change.subagent {
+        subagents::name(&mut names, &plain(&call_id), &plain(&name));
+    }
     let changed = sqlx::query(
         "UPDATE runs SET title = COALESCE($2, title), model = COALESCE($3, model), \
-         effort = COALESCE($4, effort) WHERE id = $1 RETURNING *",
+         effort = COALESCE($4, effort), subagent_names = $5 WHERE id = $1 RETURNING *",
     )
     .bind(id)
     .bind(change.title.as_deref().map(plain))
     .bind(change.model.as_deref().map(plain))
     .bind(change.effort.as_deref().map(plain))
-    .fetch_optional(&mut *tx)
+    .bind(json(&names))
+    .fetch_one(&mut *tx)
     .await
     .map_err(db)?;
-    let changed = changed.ok_or_else(|| Error::not_found(&id.to_string()))?;
     notify(&mut tx, "run", id).await?;
     commit(tx).await?;
     Ok(read_state(&changed)?.run)
@@ -245,10 +261,43 @@ pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) 
         return Err(api::gone_from(Place::Cloud));
     }
     insert_images(&mut tx, id, &message.images).await?;
-    insert_input(&mut tx, id, &message.event()).await?;
+    leave(tx, &state, &message.event()).await
+}
+
+/// As [`send_message`], for one of the run's subagents, which is then no
+/// longer stopped.
+pub(crate) async fn message_subagent(
+    server: &PgServer,
+    id: Uuid,
+    message: MessageSubagent,
+) -> Result<()> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    let events = events_after(&mut tx, id, 0).await?;
+    let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
+    if api::moved_away(&events, Place::Cloud) {
+        return Err(api::gone_from(Place::Cloud));
+    }
+    let (message, call_id) = api::message_to(&events, &message)?;
+    sqlx::query(
+        "UPDATE runs SET stopped_subagents = array_remove(stopped_subagents, $2), \
+         stopped_changes = stopped_changes + 1 WHERE id = $1 AND $2 = ANY(stopped_subagents)",
+    )
+    .bind(id)
+    .bind(call_id)
+    .execute(&mut *tx)
+    .await
+    .map_err(db)?;
+    leave(tx, &state, &message).await
+}
+
+/// Leave `message` for the agent, setting the run going again if it is idle.
+async fn leave(mut tx: Tx, state: &State, message: &Event) -> Result<()> {
+    let id = state.id;
+    insert_input(&mut tx, id, message).await?;
     touch(&mut tx, id).await?;
     if state.run.status != Status::Running {
-        resume(&mut tx, &state, false).await?;
+        resume(&mut tx, state, false).await?;
     }
     notify(&mut tx, "run", id).await?;
     // Unlike the rest, a message is not safe to send again.
@@ -340,7 +389,8 @@ pub(crate) async fn stop_subagent(server: &PgServer, id: Uuid, call_id: &str) ->
         return Ok(());
     }
     sqlx::query(
-        "UPDATE runs SET stopped_subagents = array_append(stopped_subagents, $2) WHERE id = $1",
+        "UPDATE runs SET stopped_subagents = array_append(stopped_subagents, $2), \
+         stopped_changes = stopped_changes + 1 WHERE id = $1",
     )
     .bind(id)
     .bind(call_id)
@@ -806,8 +856,8 @@ fn event(id: Uuid, body: &str) -> Result<Event> {
     serde_json::from_str(body).map_err(|error| corrupt(format!("an event of run {id}: {error}")))
 }
 
-fn json(event: &Event) -> String {
-    serde_json::to_string(event).expect("events are plain data")
+fn json(saved: &impl Serialize) -> String {
+    serde_json::to_string(saved).expect("what is saved is plain data")
 }
 
 /// Keep `images`, those the run already has only once.
@@ -918,8 +968,8 @@ pub(crate) async fn move_in(server: &PgServer, moved: MoveIn) -> Result<Run> {
 async fn insert_moved(tx: &mut Tx, id: Uuid, moved: &MoveIn) -> Result<Option<State>> {
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
-         updated_at, disk, effort, moved_from) \
-         VALUES ($1, $2, $3, $4, $5, 'done', 0, now_ms(), now_ms(), FALSE, $6, $7) \
+         updated_at, disk, effort, moved_from, subagent_names) \
+         VALUES ($1, $2, $3, $4, $5, 'done', 0, now_ms(), now_ms(), FALSE, $6, $7, $8) \
          ON CONFLICT (moved_from) DO NOTHING RETURNING *",
     )
     .bind(id)
@@ -929,6 +979,7 @@ async fn insert_moved(tx: &mut Tx, id: Uuid, moved: &MoveIn) -> Result<Option<St
     .bind(&moved.model)
     .bind(moved.effort.as_deref().map(plain))
     .bind(&moved.from)
+    .bind(json(&moved.subagent_names))
     .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;

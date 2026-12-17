@@ -101,9 +101,11 @@ enum Request {
     Cancel {
         run: String,
     },
-    StopSubagent {
+    /// The user stopped a subagent, or wrote to it.
+    Stopped {
         run: String,
         call_id: String,
+        stopped: bool,
     },
     Delete {
         run: String,
@@ -372,9 +374,11 @@ impl Host {
             }
             Request::Changed { run } => service.0.changed(&run),
             Request::Cancel { run } => service.cancel_run(&run).await?,
-            Request::StopSubagent { run, call_id } => {
-                service.stop_subagent(&run, &call_id).await?;
-            }
+            Request::Stopped {
+                run,
+                call_id,
+                stopped,
+            } => service.stopped(&run, &call_id, stopped).await?,
             Request::Delete { run, lose_work } => service.delete_run(&run, lose_work).await?,
             Request::Idle { run } => return Ok(Value::Bool(service.idle(&run).await?)),
             Request::AtWork { run } => return Ok(Value::Bool(service.at_work(&run).await?)),
@@ -571,11 +575,13 @@ impl Background {
         self.call(Request::Cancel { run }).await.map(drop)
     }
 
-    pub(crate) async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
-        let (run, call_id) = (run.to_owned(), call_id.to_owned());
-        self.call(Request::StopSubagent { run, call_id })
-            .await
-            .map(drop)
+    pub(crate) async fn stopped(&self, run: &str, call_id: &str, stopped: bool) -> Result<()> {
+        let request = Request::Stopped {
+            run: run.to_owned(),
+            call_id: call_id.to_owned(),
+            stopped,
+        };
+        self.call(request).await.map(drop)
     }
 
     pub(crate) async fn delete(&self, run: &str, lose_work: bool) -> Result<()> {

@@ -1104,6 +1104,7 @@ async fn a_run_moves_to_the_cloud_and_back_with_its_files() {
         title: "Make it".into(),
         model: "gpt-test".into(),
         effort: None,
+        subagent_names: Default::default(),
         events: vec![
             Event::user("Make it"),
             Event::Finished {

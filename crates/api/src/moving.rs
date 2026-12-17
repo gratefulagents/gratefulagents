@@ -3,6 +3,8 @@
 //! and a move asked again is the same move, so one that breaks halfway can
 //! be asked again. Sign-ins and tokens never move: each side has its own.
 
+use std::collections::BTreeMap;
+
 use runner_core::event::{Event, Place};
 use runner_core::pack::Pack;
 use runner_core::picture::Picture;
@@ -39,6 +41,8 @@ pub struct MoveIn {
     pub model: String,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub subagent_names: BTreeMap<String, String>,
     /// All it saved, the undone included, ending with its move here.
     pub events: Vec<Event>,
     #[serde(default)]

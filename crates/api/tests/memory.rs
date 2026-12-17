@@ -142,6 +142,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
             env: Vec::new(),
             secrets: Vec::new(),
         },
+        subagent_names: Default::default(),
     };
     if let Err(error) = agent.run(&cancel).await {
         let replaced = error
@@ -322,7 +323,7 @@ async fn subagents_work_in_the_cloud_too() {
     let events = saved(&updates);
     let theirs = |id: &str| {
         let theirs = events.iter().filter_map(|event| match event {
-            Event::Subagent { call_id, event } if call_id == id => Some(&**event),
+            Event::Subagent { call_id, event, .. } if call_id == id => Some(&**event),
             _ => None,
         });
         theirs.cloned().collect::<Vec<_>>()

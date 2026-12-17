@@ -35,7 +35,7 @@ use runner_core::event::{Answer, Event, Image, Live, Outcome, said};
 use runner_core::mcp::Servers;
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
-use runner_core::subagents::Stops;
+use runner_core::subagents::{self, Stops};
 use runner_core::tools::Tools;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -261,18 +261,27 @@ impl Service {
     /// call; an idle run starts again.
     pub async fn send_message(&self, run: &str, message: impl Into<Message>) -> Result<()> {
         let message = message.into().checked()?;
-        let last = self.0.db.last_event(run).await?;
-        anyhow::ensure!(
-            !matches!(
-                last,
-                Some(Event::Moved {
-                    to: runner_core::event::Place::Cloud,
-                    ..
-                })
-            ),
-            "This run moved to the cloud. Go on with it there."
-        );
-        match self.0.db.add_input(run, &message).await? {
+        stays(self.0.db.last_event(run).await?.as_ref())?;
+        let (event, images) = (message.event(), &message.images);
+        match self.0.db.add_input(run, &event, images).await? {
+            Some(run) => self.launch(&run, CancellationToken::new()),
+            None => self.0.changed(run),
+        }
+        Ok(())
+    }
+
+    /// Say something to the subagent that the call `call_id` of the run
+    /// started. At work, it reads it before its next model call. One that
+    /// ended wakes up, and goes on with all it knows.
+    pub async fn message_subagent(&self, run: &str, call_id: &str, text: &str) -> Result<()> {
+        let events = self.0.db.events(run, 0).await?;
+        let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
+        stays(events.last())?;
+        let message = subagents::message(&events, call_id, text)?;
+        if let Event::Subagent { call_id, .. } = &message {
+            self.stopped(run, call_id, false).await?;
+        }
+        match self.0.db.add_input(run, &message, &[]).await? {
             Some(run) => self.launch(&run, CancellationToken::new()),
             None => self.0.changed(run),
         }
@@ -326,15 +335,21 @@ impl Service {
         Ok(())
     }
 
-    /// Stop the subagent that the call `call_id` of the run started, with any
-    /// commands it left running, and let the rest go on. Does nothing if it
-    /// is over.
+    /// Stop the subagent at work on the call `call_id` of the run, the last
+    /// one that had it go on, with any commands it left running, and let the
+    /// rest go on. Does nothing if it is over.
     pub async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
+        self.stopped(run, call_id, true).await
+    }
+
+    /// Whether the user stopped a subagent, as far as the run's agent is
+    /// concerned now.
+    async fn stopped(&self, run: &str, call_id: &str, stopped: bool) -> Result<()> {
         if let Some(background) = &self.0.background {
-            return background.stop_subagent(run, call_id).await;
+            return background.stopped(run, call_id, stopped).await;
         }
         if let Some(running) = lock(&self.0.running).get(run) {
-            running.stops.add([call_id.to_owned()]);
+            running.stops.change(call_id, stopped);
         }
         Ok(())
     }
@@ -359,6 +374,14 @@ impl Service {
         if let Some(commands) = commands {
             commands.stop().await;
         }
+        Ok(())
+    }
+
+    /// Give a subagent of the run another name, by the call that started it.
+    /// An empty one brings back what its agent called it.
+    pub async fn rename_subagent(&self, run: &str, call_id: &str, name: &str) -> Result<()> {
+        self.0.db.name_subagent(run, call_id, name).await?;
+        self.0.changed(run);
         Ok(())
     }
 
@@ -631,6 +654,7 @@ impl Service {
             folder,
             about: run.worktree.as_ref().map(Worktree::about),
         });
+        let subagent_names = run.subagent_names.clone();
         let agent = {
             let store = store.clone();
             async move {
@@ -652,6 +676,7 @@ impl Service {
                     store,
                     model,
                     tools,
+                    subagent_names,
                 };
                 agent.run(&cancel).await
             }
@@ -927,6 +952,16 @@ impl runner_core::Store for RunStore {
         let run = self.run.clone();
         let _ = self.inner.signals.send(Signal { run, live });
     }
+}
+
+/// Whether a run whose last event is `last` still goes on here.
+fn stays(last: Option<&Event>) -> Result<()> {
+    let to = runner_core::event::Place::Cloud;
+    ensure!(
+        !matches!(last, Some(Event::Moved { to: moved, .. }) if *moved == to),
+        "This run moved to the cloud. Go on with it there."
+    );
+    Ok(())
 }
 
 /// `prompt` trimmed, if a run can start from it in `folder`.

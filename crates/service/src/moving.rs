@@ -5,7 +5,7 @@
 //! folder of its own, made from the files that came, and the run in the
 //! cloud ends only once it is here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ pub struct Leaving {
     pub title: String,
     pub model: String,
     pub effort: Option<String>,
+    pub subagent_names: BTreeMap<String, String>,
     /// All it saved, the undone included, ending with its move.
     pub events: Vec<Event>,
     pub images: Vec<Picture>,
@@ -51,6 +52,7 @@ pub struct Arriving {
     pub title: String,
     pub model: String,
     pub effort: Option<String>,
+    pub subagent_names: BTreeMap<String, String>,
     /// All it saved, ending with its move here.
     pub events: Vec<Event>,
     pub images: Vec<Picture>,
@@ -156,6 +158,7 @@ impl Service {
             title: found.title,
             model: found.model,
             effort: found.effort,
+            subagent_names: found.subagent_names,
             events: all,
             images,
             pack: packed,

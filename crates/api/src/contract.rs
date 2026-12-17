@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use runner_core::Store;
 use runner_core::changes::{Changed, Changes};
-use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, Place, ToolStatus};
+use runner_core::event::{Answer, Answerer, Call, Event, Image, Live, Outcome, Place, ToolStatus};
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -82,6 +82,7 @@ macro_rules! contract_tests {
             a_message_while_the_run_asks_is_read,
             stop_reaches_the_runner_quickly,
             a_subagent_is_stopped_alone,
+            a_subagent_wakes_when_written_to,
             a_waiting_runner_gets_what_the_user_does_next,
             a_waiting_runner_that_is_gone_is_replaced,
             commands_left_running_show_and_stop,
@@ -432,13 +433,13 @@ pub async fn a_subagent_is_stopped_alone(subject: &impl Subject) {
             timeout(Duration::from_millis(500), sent).await
         }
     };
-    let (status, body) = ask("?subagents=1").await.unwrap();
+    let (status, body) = ask("?changes=1").await.unwrap();
     let heard: crate::Stop = serde_json::from_str(&body).unwrap();
     assert_eq!((status, heard.stop), (200, false));
     assert_eq!(heard.subagents, ["call-2", "call-3"]);
-    assert!(ask("?subagents=2").await.is_err(), "it knows of both");
+    assert!(ask("?changes=2").await.is_err(), "it knows of both");
     assert!(ask("").await.is_err(), "it would not know what to do");
-    assert_eq!(ask("?subagents=x").await.unwrap().0, 400);
+    assert_eq!(ask("?changes=x").await.unwrap().0, 400);
 
     // Stop still stops it all.
     app.cancel_run(&run.id).await.unwrap();
@@ -450,6 +451,99 @@ pub async fn a_subagent_is_stopped_alone(subject: &impl Subject) {
     save(&one, 1, stopped).await.unwrap();
     // Too late, which is no mistake.
     app.stop_subagent(&run.id, "call-4").await.unwrap();
+}
+
+pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
+    let app = app(subject);
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    save(&one, 0, Change::TakeInputs).await.unwrap();
+    let hands = Event::Assistant {
+        text: String::new(),
+        calls: vec![Call {
+            id: "h1".into(),
+            name: runner_core::subagents::TOOL.into(),
+            arguments: json!({"description": "look", "task": "Look."}),
+        }],
+        usage: Default::default(),
+        compacted: false,
+        native: Default::default(),
+    };
+    let its = |event| Event::Subagent {
+        call_id: "h1".into(),
+        event: Box::new(event),
+        from_user: false,
+    };
+    save(&one, 1, append([hands, its(user("Look."))]))
+        .await
+        .unwrap();
+
+    // At work, and stopped until the user writes to it again.
+    app.stop_subagent(&run.id, "h1").await.unwrap();
+    let mut watch = app.watch_run(&run.id, 3).await.unwrap();
+    app.message_subagent(&run.id, "h1", " Look closer. ")
+        .await
+        .unwrap();
+    let wrote = Event::Subagent {
+        call_id: "h1".into(),
+        event: Box::new(user("Look closer.")),
+        from_user: true,
+    };
+    let path = routes::STOP.replace("{run}", &run.id) + "?changes=0";
+    let token = subject.runner_token(&first);
+    let (_, body) = raw(subject, reqwest::Method::GET, &path, Some(&token), None).await;
+    let heard: crate::Stop = serde_json::from_str(&body).unwrap();
+    assert_eq!((heard.subagents, heard.changes), (vec![], 2));
+    assert_eq!(
+        twice(&one, 3, Change::TakeInputs).await,
+        saved(4, [wrote.clone()])
+    );
+    // It does not wait for the run's own agent, and no runner can say it.
+    saw_waiting_then(&mut watch, 4, &wrote).await;
+    let forged = append([wrote.clone()]);
+    assert_eq!(code(save(&one, 4, forged).await), Code::BadRequest);
+
+    // Idle, the run goes on for it. Only subagents it has can be written to.
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&one, 4, done).await.unwrap();
+    for (call, text) in [("h2", "Hello"), ("h1", "  ")] {
+        let refused = app.message_subagent(&run.id, call, text).await;
+        assert_eq!(code(refused), Code::BadRequest);
+    }
+    assert_eq!(status(subject, &run).await, Status::Done);
+    app.message_subagent(&run.id, "h1", "Look closer.")
+        .await
+        .unwrap();
+    assert_eq!(status(subject, &run).await, Status::Running);
+
+    // The user's name for it, until they take it back.
+    let named = app
+        .rename_subagent(&run.id, "h1", " The  scout ")
+        .await
+        .unwrap();
+    assert_eq!(named.subagent_names["h1"], "The scout");
+    let named = app.rename_subagent(&run.id, "h1", "").await.unwrap();
+    assert!(named.subagent_names.is_empty());
+    assert_eq!(named.title, run.title);
+}
+
+/// Expect `event` next as the one numbered `seq`, or after word that no
+/// message waits for the agent.
+async fn saw_waiting_then(watch: &mut mpsc::Receiver<Update>, seq: i64, event: &Event) {
+    loop {
+        match next(watch).await {
+            Update::Waiting(waiting) => assert_eq!(waiting, Vec::<String>::new()),
+            Update::Saved {
+                seq: at, event: it, ..
+            } => {
+                assert_eq!((at, &it), (seq, event));
+                return;
+            }
+            update => panic!("{update:?}"),
+        }
+    }
 }
 
 pub async fn stop_reaches_the_runner_quickly(subject: &impl Subject) {
@@ -1107,6 +1201,7 @@ pub async fn images_go_with_what_names_them(subject: &impl Subject) {
     let its = |pictures: &[&Picture]| Event::Subagent {
         call_id: "h1".into(),
         event: Box::new(result(pictures)),
+        from_user: false,
     };
     let bad = append(its(&[&three]), &[]);
     assert_eq!(code(save(&pod, 3, bad).await), Code::BadRequest);
@@ -1538,12 +1633,14 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
         title: "Make it".into(),
         model: "gpt-test".into(),
         effort: None,
+        subagent_names: [("h1".to_owned(), "Scout".to_owned())].into(),
         events: events.clone(),
         images: Vec::new(),
         pack: pack("2"),
     };
     let run = app.move_in(&moved).await.unwrap();
     assert_eq!(run.status, Status::Done);
+    assert_eq!(run.subagent_names, moved.subagent_names);
     assert_eq!(app.move_in(&moved).await.unwrap().id, run.id);
     // Asked again before it started, as the reply was lost, it takes the
     // files as they are now.

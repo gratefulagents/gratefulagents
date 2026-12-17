@@ -34,9 +34,9 @@ use anyhow::Context;
 use api::work::{Asked, Did, Work, Worked};
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
-    Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, MoveIn, MovedOut,
-    NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
-    RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Update,
+    Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn,
+    MovedOut, NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run,
+    Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -367,6 +367,10 @@ impl api::Server for PgServer {
         runs::cancel(self, run_id(run)?).await
     }
 
+    async fn message_subagent(&self, run: &str, message: MessageSubagent) -> Result<()> {
+        runs::message_subagent(self, run_id(run)?, message).await
+    }
+
     async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
         runs::stop_subagent(self, run_id(run)?, call_id).await
     }
@@ -399,7 +403,7 @@ impl api::Server for PgServer {
         runs::left_running(self, runner, left).await
     }
 
-    async fn stopped(&self, runner: &Runner, known: usize) -> Result<Stop> {
+    async fn stopped(&self, runner: &Runner, known: i64) -> Result<Stop> {
         watch::stopped(self, runner, known).await
     }
 

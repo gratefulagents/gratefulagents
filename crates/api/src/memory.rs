@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use runner_core::event::{Answerer, Event, Live, Outcome, Place, said};
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
-use runner_core::setup;
+use runner_core::{setup, subagents};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -17,10 +17,11 @@ use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
     ANSWER_FIRST, AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment,
     EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem,
-    LiveText, Loaded, LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment,
-    PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Save, Saved, Server,
-    Setup, SetupChange, SetupStatus, Status, Stop, Update, allowed, catch_up, gone_from,
-    moved_away, no_server, not_allowed, reachable, repository, title,
+    LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun, Pack,
+    PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup,
+    Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Update,
+    allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed, reachable,
+    repository, title,
 };
 
 pub(crate) struct Memory {
@@ -99,8 +100,9 @@ struct Entry {
     attempt: i64,
     /// Whether the user asked the latest runner to stop.
     stop: bool,
-    /// The subagents the user stopped alone.
-    stopped_subagents: Vec<String>,
+    /// The subagents the user stopped alone, and how often those changed.
+    stopped: Vec<String>,
+    stopped_changes: i64,
     waits: Waits,
     /// Whether the latest runner was waiting and has work it has not taken up.
     called: bool,
@@ -540,6 +542,7 @@ impl Server for Memory {
             status: Status::Running,
             problem: None,
             commands: Vec::new(),
+            subagent_names: BTreeMap::new(),
             updated_at: now(),
         };
         let mut entry = Entry {
@@ -550,7 +553,8 @@ impl Server for Memory {
             images: Pictures::new(),
             attempt: 0,
             stop: false,
-            stopped_subagents: Vec::new(),
+            stopped: Vec::new(),
+            stopped_changes: 0,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -595,6 +599,7 @@ impl Server for Memory {
             status: Status::Done,
             problem: None,
             commands: Vec::new(),
+            subagent_names: moved.subagent_names,
             updated_at: now(),
         };
         let mut entry = Entry {
@@ -605,7 +610,8 @@ impl Server for Memory {
             images: Pictures::new(),
             attempt: 0,
             stop: false,
-            stopped_subagents: Vec::new(),
+            stopped: Vec::new(),
+            stopped_changes: 0,
             waits: Waits::Unsaid,
             called: false,
             reply: Reply::default(),
@@ -694,6 +700,9 @@ impl Server for Memory {
             }
             if let Some(effort) = change.effort {
                 run.effort = Some(effort);
+            }
+            if let Some(SubagentName { call_id, name }) = change.subagent {
+                subagents::name(&mut run.subagent_names, &call_id, &name);
             }
             Ok((run.clone(), None))
         })
@@ -787,11 +796,29 @@ impl Server for Memory {
         })
     }
 
+    async fn message_subagent(&self, run: &str, message: MessageSubagent) -> Result<()> {
+        self.change(run, |entry| {
+            if moved_away(&entry.events, Place::Cloud) {
+                return Err(gone_from(Place::Cloud));
+            }
+            let (message, call_id) = message_to(&entry.events, &message)?;
+            if let Some(at) = entry.stopped.iter().position(|id| *id == call_id) {
+                entry.stopped.remove(at);
+                entry.stopped_changes += 1;
+            }
+            entry.inputs.push(message);
+            entry.touch();
+            let idle = entry.run.status != Status::Running;
+            Ok(((), if idle { entry.resume(false) } else { None }))
+        })
+    }
+
     async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
         self.change(run, |entry| {
-            let known = entry.stopped_subagents.iter().any(|id| id == call_id);
+            let known = entry.stopped.iter().any(|id| id == call_id);
             if entry.run.status == Status::Running && !known {
-                entry.stopped_subagents.push(call_id.to_owned());
+                entry.stopped.push(call_id.to_owned());
+                entry.stopped_changes += 1;
             }
             Ok(((), None))
         })
@@ -859,17 +886,18 @@ impl Server for Memory {
         })
     }
 
-    async fn stopped(&self, runner: &Runner, known: usize) -> Result<Stop> {
+    async fn stopped(&self, runner: &Runner, known: i64) -> Result<Stop> {
         let mut changes = self.shared.changes.subscribe();
         loop {
             {
                 let mut state = self.shared.lock();
                 let entry = state.entry(&runner.run)?;
                 entry.leads(runner)?;
-                if entry.stop || entry.stopped_subagents.len() > known {
+                if entry.stop || entry.stopped_changes > known {
                     return Ok(Stop {
                         stop: entry.stop,
-                        subagents: entry.stopped_subagents.clone(),
+                        subagents: entry.stopped.clone(),
+                        changes: entry.stopped_changes,
                     });
                 }
             }

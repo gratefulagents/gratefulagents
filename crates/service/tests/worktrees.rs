@@ -944,6 +944,7 @@ async fn a_run_leaves_for_the_cloud_and_another_arrives() {
         title: "Back".into(),
         model: "gpt-test".into(),
         effort: None,
+        subagent_names: Default::default(),
         events: events.clone(),
         images: Vec::new(),
         pack: leaving.pack.clone(),

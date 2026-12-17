@@ -24,15 +24,34 @@ use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
     ANSWER_FIRST, AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error,
     ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
-    LiveText, Loaded, LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut, NewRun,
-    NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Relay,
-    Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Status,
-    Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
+    LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut, MovedOut,
+    NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
+    Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus,
+    Status, Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
 pub(crate) const NO_ROUTE: &str = "There is no such route.";
 pub(crate) const NO_METHOD: &str = "That route does not take this method.";
+
+/// What `message` leaves for a subagent in a run with these `events`, and the
+/// call that started it.
+pub fn message_to(events: &[Event], message: &MessageSubagent) -> Result<(Event, String)> {
+    let left = runner_core::subagents::message(events, &message.call_id, &message.text);
+    let left = left.map_err(|error| Error::new(Code::BadRequest, capital(&error.to_string())))?;
+    let call_id = match &left {
+        Event::Subagent { call_id, .. } => call_id.clone(),
+        _ => message.call_id.clone(),
+    };
+    Ok((left, call_id))
+}
+
+/// `text` as a sentence of its own.
+fn capital(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().map(|first| first.to_uppercase().to_string());
+    format!("{}{}.", first.unwrap_or_default(), chars.as_str())
+}
 
 /// Who sent a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +160,14 @@ pub trait Server: Send + Sync + 'static {
     /// record how it ended. Any other that left commands running has its runner
     /// go, and them with it.
     fn cancel_run(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Leave `message`, checked to have text, for a subagent of the run, and
+    /// set the run going again if it is idle. [`message_to`] says what is
+    /// left, and that it is no longer stopped.
+    fn message_subagent(
+        &self,
+        run: &str,
+        message: MessageSubagent,
+    ) -> impl Future<Output = Result<()>> + Send;
     /// Have a running run's runner stop the subagent that the call `call_id`
     /// started.
     fn stop_subagent(&self, run: &str, call_id: &str) -> impl Future<Output = Result<()>> + Send;
@@ -171,9 +198,10 @@ pub trait Server: Send + Sync + 'static {
         runner: &Runner,
         left: LeftRunning,
     ) -> impl Future<Output = Result<()>> + Send;
-    /// Return once the user has asked `runner` to stop, or has stopped more
-    /// subagents of its run than the `known` it knows of, which may be never.
-    fn stopped(&self, runner: &Runner, known: usize) -> impl Future<Output = Result<Stop>> + Send;
+    /// Return once the user has asked `runner` to stop, or the subagents of
+    /// its run that they stopped changed more than `known` times, which may be
+    /// never.
+    fn stopped(&self, runner: &Runner, known: i64) -> impl Future<Output = Result<Stop>> + Send;
     /// Return once the run is running, which may be never, and until then
     /// keep what the user does next for `runner`. [`Code::Replaced`] if
     /// another runner is in charge, or once this one is to go. Unlike the
@@ -294,6 +322,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::IMAGE, get(image::<S>))
         .route(routes::ANSWER, post(answer::<S>))
         .route(routes::CANCEL, post(cancel_run::<S>))
+        .route(routes::MESSAGE_SUBAGENT, post(message_subagent::<S>))
         .route(routes::STOP_SUBAGENT, post(stop_subagent::<S>))
         .route(routes::RUNNER, get(load::<S>))
         .route(routes::SAVE, post(save::<S>))
@@ -471,6 +500,16 @@ async fn cancel_run<S: Server>(
     RunId(run): RunId,
 ) -> Result<Response> {
     server.cancel_run(&run).await?;
+    Ok(ok(&Empty {}))
+}
+
+async fn message_subagent<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(message): Json<MessageSubagent>,
+) -> Result<Response> {
+    server.message_subagent(&run, message).await?;
     Ok(ok(&Empty {}))
 }
 
@@ -910,16 +949,17 @@ impl<S: Send + Sync> FromRequestParts<S> for After {
     }
 }
 
-/// How many stopped subagents a runner knows of, in `?subagents=`. One from
-/// before they could be stopped alone does not say, and is never told of any.
-struct Known(usize);
+/// How many changes of the stopped subagents a runner knows of, in
+/// `?changes=`. One from before they could be stopped alone does not say, and
+/// is never told of any.
+struct Known(i64);
 
 impl<S: Send + Sync> FromRequestParts<S> for Known {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
-        let known = number(parts, "subagents")?;
-        Ok(Self(known.unwrap_or(usize::MAX)))
+        let known = number(parts, "changes")?;
+        Ok(Self(known.unwrap_or(i64::MAX)))
     }
 }
 

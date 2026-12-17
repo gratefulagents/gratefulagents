@@ -361,7 +361,7 @@ impl Transcript {
                     self.push(Row::Ended(outcome), cx);
                 }
             }
-            Event::Subagent { call_id, event } => self.subagent(&call_id, *event, cx),
+            Event::Subagent { call_id, event, .. } => self.subagent(&call_id, *event, cx),
         }
     }
 

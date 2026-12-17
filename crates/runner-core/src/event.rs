@@ -76,7 +76,14 @@ pub enum Event {
     Finished { outcome: Outcome },
     /// What a subagent that the call `call_id` started saved of its own
     /// conversation ([`crate::subagents`]), which is no part of this one.
-    Subagent { call_id: String, event: Box<Event> },
+    Subagent {
+        call_id: String,
+        event: Box<Event>,
+        /// The user wrote it to the subagent themselves, rather than the
+        /// agent that started it. Only what takes the user's words sets this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        from_user: bool,
+    },
     /// The user undid the conversation from their message numbered `from` to
     /// here, and put back as they were before it the `files` the run had
     /// changed since, which were as `tree` has them. Until they say
@@ -364,7 +371,11 @@ fn undoing(events: &[Event]) -> (Vec<bool>, Option<usize>) {
                     hidden[..was].copy_from_slice(&before[..was]);
                 }
             }
-            Event::User { .. } | Event::Moved { .. } => undone.clear(),
+            Event::User { .. }
+            | Event::Moved { .. }
+            | Event::Subagent {
+                from_user: true, ..
+            } => undone.clear(),
             _ => {}
         }
         if matches!(event, Event::Undone { .. } | Event::Redone) {
@@ -516,24 +527,34 @@ const RESULT_IMAGE: &str = "[An image was here, which you cannot see now.]";
 /// The conversation `events` tell, as the model is sent it, with those of
 /// its images that are in `pictures`.
 pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
-    let events = current(events);
+    let all = events;
+    let events = current(all);
+    let skipped = all.len() - events.len();
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
     // Messages written while calls were open, which go after their results.
     let mut held = Vec::new();
-    for event in events {
+    for (at, event) in events.iter().enumerate() {
         let open = results.len() < calls.len();
-        let said = matches!(
-            event,
-            Event::Assistant { .. } | Event::User { .. } | Event::Moved { .. }
-        );
+        let note = match event {
+            Event::Moved { to, left } => Some(Event::moved_note(*to, left)),
+            Event::Subagent { .. } => subagents::note(&all[..=skipped + at]),
+            _ => None,
+        };
+        let said = matches!(event, Event::Assistant { .. } | Event::User { .. }) || note.is_some();
         if said && !open {
             calls.clear();
             if !results.is_empty() {
                 messages.push(Message::tool_results(std::mem::take(&mut results)));
             }
             messages.append(&mut held);
+        }
+        if let Some(note) = note {
+            match open {
+                true => held.push(Message::user(note)),
+                false => messages.push(Message::user(note)),
+            }
         }
         match event {
             Event::User { text, images } => {
@@ -565,14 +586,8 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                 images,
             } => {
                 if let Some(call) = calls.iter().find(|call| call.id.to_string() == *call_id) {
-                    let helped = |event: &Event| matches!(event, Event::Subagent { call_id: id, .. } if id == call_id);
-                    let mut content = vec![match events.iter().any(helped) {
-                        true => ToolResultContent::text(format!(
-                            "{output}{}",
-                            subagents::footer(call_id)
-                        )),
-                        false => ToolResultContent::text(output),
-                    }];
+                    let footer = subagents::footer(&all[..skipped + at], call_id);
+                    let mut content = vec![ToolResultContent::text(output.clone() + &footer)];
                     content.extend(images.iter().map(|image| match pictures.get(&image.id) {
                         Some(picture) => ToolResultContent::image_base64(
                             picture.base64(),
@@ -586,20 +601,14 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                     results.push(result);
                 }
             }
-            Event::Moved { to, left } => {
-                let message = Message::user(Event::moved_note(*to, left));
-                match open {
-                    true => held.push(message),
-                    false => messages.push(message),
-                }
-            }
             Event::Browsed { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. }
             | Event::Subagent { .. }
             | Event::Undone { .. }
-            | Event::Redone => {}
+            | Event::Redone
+            | Event::Moved { .. } => {}
         }
     }
     if !results.is_empty() {
@@ -940,6 +949,7 @@ mod tests {
         let theirs = || Event::Subagent {
             call_id: "s1".into(),
             event: Box::new(user("look into it")),
+            from_user: false,
         };
         let mut events = vec![
             user("one"),

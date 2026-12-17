@@ -515,6 +515,7 @@ async fn run(
         }
     }
     let agent = Agent {
+        subagent_names: loaded.run.subagent_names.clone(),
         store: PodStore {
             client: client.clone(),
             note,

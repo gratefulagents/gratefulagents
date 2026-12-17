@@ -19,10 +19,10 @@ use tokio::time::Instant;
 use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, EnvironmentStatus, Error,
     ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
-    LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MoveIn, MoveOut, MovedOut,
-    NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn, Result, Run,
-    RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, StopSubagent, Update,
-    routes,
+    LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut,
+    MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
+    Result, Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, StopSubagent,
+    SubagentName, Update, routes,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -340,8 +340,35 @@ impl Client {
         self.work(run, &work).await.map(drop)
     }
 
-    /// Stop the subagent that the call `call_id` of the run started, and let
-    /// the rest go on.
+    /// Say something to the subagent that the call `call_id` of the run
+    /// started, which wakes it if it ended.
+    pub async fn message_subagent(&self, run: &str, call_id: &str, text: &str) -> Result<()> {
+        let url = self.http.url(routes::MESSAGE_SUBAGENT, Some(run));
+        let body = MessageSubagent {
+            call_id: call_id.to_owned(),
+            text: text.to_owned(),
+        };
+        let sent = self
+            .http
+            .send(Method::POST, url, Some(&body), Repeat::Never);
+        sent.await.map(|Empty {}| ())
+    }
+
+    /// Give a subagent of the run another name. An empty one brings back what
+    /// its agent called it.
+    pub async fn rename_subagent(&self, run: &str, call_id: &str, name: &str) -> Result<Run> {
+        let change = ChangeRun {
+            subagent: Some(SubagentName {
+                call_id: call_id.to_owned(),
+                name: name.to_owned(),
+            }),
+            ..ChangeRun::default()
+        };
+        self.change_run(run, &change).await
+    }
+
+    /// Stop the subagent at work on the call `call_id` of the run, the last
+    /// one that had it go on, and let the rest go on.
     pub async fn stop_subagent(&self, run: &str, call_id: &str) -> Result<()> {
         let url = self.http.url(routes::STOP_SUBAGENT, Some(run));
         let call_id = call_id.to_owned();
@@ -506,18 +533,22 @@ impl RunnerClient {
     /// outage, and hears meanwhile which subagents the user stops alone.
     pub async fn stopped(&self) -> Result<Told> {
         let mut url = self.http.url(routes::STOP, Some(&self.run));
+        let mut known = 0;
         loop {
-            let known = self.stops.count();
-            url.set_query(Some(&format!("subagents={known}")));
+            url.set_query(Some(&format!("changes={known}")));
             let wait = STOP_POLL + Duration::from_secs(10);
             let asked = self
                 .http
                 .call(Method::GET, url.clone(), None::<Empty>, Repeat::Safe, wait);
             match asked.await {
                 Ok(Stop { stop: true, .. }) => return Ok(Told::Stop),
-                Ok(Stop { subagents, .. }) => {
-                    self.stops.add(subagents.into_iter().skip(known));
+                Ok(Stop {
+                    subagents, changes, ..
+                }) if changes > known => {
+                    self.stops.set(subagents);
+                    known = changes;
                 }
+                Ok(_) => {}
                 Err(error) if error.code == Code::Replaced => return Ok(Told::Replaced),
                 Err(error) if error.code.is_transient() => {}
                 Err(error) => return Err(error),

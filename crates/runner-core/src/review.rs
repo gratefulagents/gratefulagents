@@ -102,7 +102,9 @@ pub fn refused_too_often(events: &[Event]) -> bool {
     let (mut in_a_row, mut in_all) = (0, 0);
     for event in events {
         let event = match event {
-            Event::Subagent { event, .. } if matches!(**event, Event::Answered { .. }) => event,
+            Event::Subagent {
+                event, from_user, ..
+            } if *from_user || matches!(**event, Event::Answered { .. }) => event,
             event => event,
         };
         match event {
@@ -211,6 +213,16 @@ fn input(
     for event in events {
         match event {
             Event::User { text, images } => messages.push(event::said(text, images.len())),
+            Event::Subagent {
+                event,
+                from_user: true,
+                ..
+            } => {
+                if let Event::User { text, images } = &**event {
+                    let said = event::said(text, images.len());
+                    messages.push(format!("(to one of the agent's subagents) {said}"));
+                }
+            }
             Event::Asked {
                 call_id,
                 tool,

@@ -629,6 +629,7 @@ mod tests {
             status: api::Status::Running,
             problem: None,
             commands: Vec::new(),
+            subagent_names: Default::default(),
             updated_at: 0,
         };
         let public = "https://github.com/octocat/Hello-World";

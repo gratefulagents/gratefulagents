@@ -85,6 +85,7 @@ mod setup;
 pub mod testing;
 pub mod work;
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome};
@@ -104,7 +105,7 @@ pub use moving::{
 pub use runner_core::chatgpt::Limits;
 pub use runner_core::pack::Pack;
 pub use runner_core::picture::Message;
-pub use server::{Caller, Ended, Launcher, NoRoom, Server, router};
+pub use server::{Caller, Ended, Launcher, NoRoom, Server, message_to, router};
 pub use setup::{
     ForgetSignIn, MakeChange, PushSetup, PushSignIn, Relay, RunnerServer, RunnerSetup, Setup,
     SetupChange, SetupStatus, SkillFiles, allowed, cloud_refuses, no_server, not_allowed, program,
@@ -140,6 +141,9 @@ pub struct Run {
     /// The commands its agent left running, each in a line.
     #[serde(default)]
     pub commands: Vec<String>,
+    /// What the user calls its subagents, by the calls that started them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub subagent_names: BTreeMap<String, String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -264,6 +268,16 @@ pub struct ChangeRun {
     /// How hard the model thinks, from the next turn on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<SubagentName>,
+}
+
+/// What the user calls the subagent that the call `call_id` started. An empty
+/// name brings back what its agent called it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentName {
+    pub call_id: String,
+    pub name: String,
 }
 
 impl ChangeRun {
@@ -286,6 +300,7 @@ impl ChangeRun {
             title,
             model,
             effort,
+            subagent: self.subagent,
         })
     }
 }
@@ -586,7 +601,11 @@ impl Change {
                 events.iter().all(|event| match event {
                     // What a subagent saves of its own conversation: its task,
                     // from the agent, and how its turn ended, too.
-                    Event::Subagent { event, .. } => {
+                    Event::Subagent {
+                        event,
+                        from_user: false,
+                        ..
+                    } => {
                         matches!(**event, Event::User { .. } | Event::Finished { .. })
                             || by_runner(event)
                     }
@@ -650,6 +669,10 @@ pub fn is_input(event: &Event) -> bool {
                 by: Answerer::User,
                 ..
             }
+            | Event::Subagent {
+                from_user: true,
+                ..
+            }
     )
 }
 
@@ -688,14 +711,25 @@ pub struct StopSubagent {
     pub call_id: String,
 }
 
+/// What the user writes to one of a run's subagents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageSubagent {
+    /// The call that started it.
+    pub call_id: String,
+    pub text: String,
+}
+
 /// The reply to a runner asking whether to stop.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Stop {
     pub stop: bool,
-    /// The subagents the user stopped in this run until now, in that order,
-    /// by the calls that started them.
+    /// The subagents the user stopped and did not write to since, by the
+    /// calls that started them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<String>,
+    /// How often those changed until now.
+    #[serde(default)]
+    pub changes: i64,
 }
 
 /// The reply to a runner asking what is next.

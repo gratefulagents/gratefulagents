@@ -3,12 +3,14 @@
 //! Every change starts by updating the run's own row. That makes changes to
 //! one run happen one at a time, in both databases.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use runner_core::event::{Answer, Answerer, Event, Outcome};
 use runner_core::picture::{Message, Picture};
+use runner_core::subagents;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteRow};
 use sqlx::{Row, Sqlite, SqliteConnection, Transaction};
@@ -31,6 +33,8 @@ pub struct Run {
     /// The commands its agent left running, each in a line. They end with the
     /// app, so they are not saved.
     pub commands: Vec<String>,
+    /// What the user calls its subagents, by the calls that started them.
+    pub subagent_names: BTreeMap<String, String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -153,6 +157,7 @@ impl Db {
             effort: effort.map(Into::into),
             status: Status::Running,
             commands: Vec::new(),
+            subagent_names: BTreeMap::new(),
             updated_at: now(),
         };
         let mut tx = self.0.begin().await?;
@@ -193,13 +198,15 @@ impl Db {
             effort: arriving.effort.clone(),
             status: Status::Done,
             commands: Vec::new(),
+            subagent_names: arriving.subagent_names.clone(),
             updated_at: now(),
         };
         let mut tx = self.0.begin().await?;
         sqlx::query(
             "INSERT INTO runs
-                (id, title, workspace, model, status, created_at, updated_at, worktree, effort)
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)",
+                (id, title, workspace, model, status, created_at, updated_at, worktree, effort,
+                 subagent_names)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9)",
         )
         .bind(&run.id)
         .bind(&run.title)
@@ -209,6 +216,7 @@ impl Db {
         .bind(run.updated_at)
         .bind(worktree.map(serde_json::to_string).transpose()?)
         .bind(&run.effort)
+        .bind(serde_json::to_string(&run.subagent_names)?)
         .execute(&mut *tx)
         .await?;
         insert_images(&mut tx, &run.id, &arriving.images).await?;
@@ -216,6 +224,25 @@ impl Db {
         insert_events(&mut tx, &run.id, &arriving.events, None).await?;
         tx.commit().await?;
         Ok(run)
+    }
+
+    /// Call the subagent that the call `call_id` started `name`, or what its
+    /// agent called it if that is empty.
+    pub async fn name_subagent(&self, run: &str, call_id: &str, name: &str) -> Result<()> {
+        let mut tx = self.0.begin().await?;
+        let found = sqlx::query("SELECT * FROM runs WHERE id = $1")
+            .bind(run)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let mut names = read_run(&found.context("the run is gone")?)?.subagent_names;
+        subagents::name(&mut names, call_id, name);
+        sqlx::query("UPDATE runs SET subagent_names = $2 WHERE id = $1")
+            .bind(run)
+            .bind(serde_json::to_string(&names)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Give the run another title, model or level of thinking, which does
@@ -350,9 +377,15 @@ impl Db {
         Ok(bytes.and_then(|bytes| Picture::kept(bytes).ok()))
     }
 
-    /// Leave a message for the agent. If no agent is working on the run, marks
-    /// it running and returns it: the caller must start one.
-    pub async fn add_input(&self, run: &str, message: &Message) -> Result<Option<Run>> {
+    /// Leave what the user wrote for the agent, with its `images`. If no agent
+    /// is working on the run, marks it running and returns it: the caller must
+    /// start one.
+    pub async fn add_input(
+        &self,
+        run: &str,
+        message: &Event,
+        images: &[Picture],
+    ) -> Result<Option<Run>> {
         let mut tx = self.0.begin().await?;
         let started = sqlx::query(
             "UPDATE runs SET status = 'running', updated_at = $2
@@ -365,8 +398,8 @@ impl Db {
         if started.is_none() {
             touch(&mut tx, run).await?;
         }
-        insert_images(&mut tx, run, &message.images).await?;
-        insert_input(&mut tx, run, &message.event()).await?;
+        insert_images(&mut tx, run, images).await?;
+        insert_input(&mut tx, run, message).await?;
         tx.commit().await?;
         started.as_ref().map(read_run).transpose()
     }
@@ -593,6 +626,8 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .find(|known| known.as_str() == status)
             .with_context(|| format!("unknown run status {status:?}"))?,
         commands: Vec::new(),
+        subagent_names: serde_json::from_str(row.try_get("subagent_names")?)
+            .context("could not read what its subagents are called")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
