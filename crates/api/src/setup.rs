@@ -510,6 +510,7 @@ mod tests {
                 calls: vec![call],
                 usage: Default::default(),
                 compacted: false,
+                paused: false,
                 native: Default::default(),
             },
             Event::Asked {

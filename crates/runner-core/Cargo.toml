@@ -8,6 +8,7 @@ anyhow = "1.0.105"
 async-trait = "0.1.92"
 base64 = "0.22"
 futures-util = "0.3.34"
+getrandom = "0.4.4"
 http = "1.6.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 jiff = { version = "1.1.1", default-features = false, features = ["serde", "std", "tz-system"] }
@@ -22,6 +23,7 @@ sha2 = "0.10"
 sse-stream = "0.2.6"
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-util = "0.7.20"
+url = "2.5.9"
 
 [dev-dependencies]
 rig-core = { version = "0.47.2", features = ["test-utils"] }

@@ -8,7 +8,7 @@ use api::NewRun as CloudRun;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -21,6 +21,7 @@ use runner_core::chatgpt::{SignInMethod, SignInPrompt};
 use runner_core::event::said;
 use runner_core::picture::{MAX_IMAGES, Message};
 use runner_core::sandbox;
+use runner_core::{ByProvider, Provider, claude};
 use service::{Start, Status};
 
 use crate::cloud::{self, Reach};
@@ -139,9 +140,9 @@ pub struct App {
     pub(crate) views: HashMap<RunId, PanelView>,
     pub(crate) restore: Option<Opened>,
     /// Where the user writes to the subagent open in the panel, and what they
-    /// had half written to others, by their calls.
+    /// had half written to others, by their run and call.
     pub(crate) subagent_box: Entity<TextareaState>,
-    pub(crate) drafts: HashMap<String, String>,
+    pub(crate) drafts: HashMap<(RunId, String), String>,
     /// The subagent being renamed, by its call, and its name as it is typed.
     pub(crate) renaming: Option<(String, Entity<InputState>, Subscription)>,
     /// What the run that is shown changed, and whether that is shown in
@@ -203,9 +204,9 @@ pub struct App {
     pub(crate) unsent: Drafts,
     /// The files and folders the message points at, as it is written.
     pub(crate) mentions: Mentions,
-    /// What is known of the ChatGPT plan.
+    /// What is known of each plan.
     pub(crate) plans: Plans,
-    pub(crate) sign_in: SignIn,
+    sign_in: SignIn,
     /// What the user is told of runs while away.
     pub(crate) notices: Notices,
     pub(crate) error: Option<SharedString>,
@@ -218,14 +219,19 @@ pub struct App {
     _clock: Task<()>,
 }
 
-pub(crate) enum SignIn {
-    Out,
-    /// Waiting for the user. Dropping the task gives up.
+enum SignIn {
+    Idle,
+    Claude {
+        pending: claude::SignIn,
+        code: Entity<InputState>,
+        _input: Subscription,
+    },
+    /// Dropping the task cancels the browser flow or code exchange.
     Waiting {
+        provider: Provider,
         prompt: Option<SignInPrompt>,
         _task: Task<()>,
     },
-    In,
 }
 
 impl App {
@@ -279,11 +285,11 @@ impl App {
         });
         let mut states = runs.cloud().state();
         let cloud = states.borrow_and_update().clone();
-        let watching = cx.spawn(async move |this, cx| {
+        let watching = cx.spawn_in(window, async move |this, cx| {
             while states.changed().await.is_ok() {
                 let state = states.borrow_and_update().clone();
                 if this
-                    .update(cx, |this, cx| this.cloud_changed(state, cx))
+                    .update_in(cx, |this, window, cx| this.cloud_changed(state, window, cx))
                     .is_err()
                 {
                     return;
@@ -299,11 +305,6 @@ impl App {
                 }
             }
         });
-        let signed_in = match cloud.server {
-            Some(_) => cloud.signed_in,
-            None => runs.service().login().is_signed_in(),
-        };
-        let sign_in = if signed_in { SignIn::In } else { SignIn::Out };
         let home = service::default_home().unwrap_or_default();
         let notices = Notices::new(&home);
         // A notification opens its run.
@@ -394,7 +395,7 @@ impl App {
             unsent: Drafts::default(),
             mentions: Mentions::default(),
             plans: Plans::default(),
-            sign_in,
+            sign_in: SignIn::Idle,
             notices,
             error: None,
             warned: None,
@@ -439,6 +440,9 @@ impl App {
             .collect();
         // One just started may not be listed yet.
         let was_there = self.shown_run(cx).map(|run| run.id.clone());
+        let provider = self
+            .shown_run(cx)
+            .map(|run| Provider::for_model(&run.model));
         let was_working = self.shown_run(cx).filter(|run| at_work(run));
         let was_working = was_working.map(|run| run.id.clone());
         self.notice(&list, window, cx);
@@ -449,6 +453,12 @@ impl App {
         let turn_ended = ended.is_some();
         if let Some(run) = ended {
             self.limits_changed(run.id.place);
+        }
+        if turn_ended
+            || self
+                .shown_run(cx)
+                .is_some_and(|run| Some(Provider::for_model(&run.model)) != provider)
+        {
             self.read_limits(cx);
         }
         self.review_changed(turn_ended, cx);
@@ -520,30 +530,34 @@ impl App {
         }
     }
 
-    fn cloud_changed(&mut self, state: cloud::State, cx: &mut Context<Self>) {
-        if !matches!(self.sign_in, SignIn::Waiting { .. }) {
-            let signed_in = match state.server {
-                Some(_) => state.signed_in,
-                None => self.runs.service().login().is_signed_in(),
-            };
-            let before = matches!(self.sign_in, SignIn::In);
-            self.sign_in = if signed_in { SignIn::In } else { SignIn::Out };
-            if !before {
-                self.read_models(cx);
-                self.read_limits(cx);
-            }
-        }
-        if state.server.is_none() {
-            self.place = Place::Here;
-            let shown = self.shown.as_ref().map(|shown| shown.read(cx).run.place);
-            if shown == Some(Place::Cloud) {
-                self.shown = None;
-            }
-        }
-        if state.server != self.cloud.server || state.github != self.cloud.github {
+    fn cloud_changed(&mut self, state: cloud::State, window: &mut Window, cx: &mut Context<Self>) {
+        let server_changed = state.server != self.cloud.server;
+        if server_changed || state.github != self.cloud.github {
             self.repos.update(cx, |repos, cx| repos.forget(cx));
         }
+        let changed = server_changed
+            || Provider::ALL
+                .into_iter()
+                .any(|p| state.accounts[p] != self.cloud.accounts[p]);
         self.cloud = state;
+        if server_changed {
+            self.new_in_cloud = None;
+            if self.cloud.server.is_none() {
+                self.place = Place::Here;
+            }
+            // The server state and the list arrive separately. Even if this
+            // comes first, put the cloud run's draft and panel away with it.
+            if self
+                .shown
+                .as_ref()
+                .is_some_and(|shown| shown.read(cx).run.place == Place::Cloud)
+            {
+                self.turn_to(None, window, cx);
+            }
+        }
+        if changed {
+            self.accounts_changed(cx);
+        }
         cx.notify();
     }
 
@@ -574,6 +588,7 @@ impl App {
         });
         self.opened = None;
         self.output = None;
+        self.renaming = None;
         self.stopping.clear();
         let view = view.unwrap_or_default();
         self.unfolded = view.unfolded;
@@ -655,6 +670,7 @@ impl App {
         self.composer.update(cx, |composer, cx| {
             composer.set_placeholder(placeholder, window, cx);
         });
+        self.read_limits(cx);
         cx.notify();
     }
 
@@ -701,7 +717,7 @@ impl App {
             .as_ref()
             .map_or(0, |review| review.read(cx).comments.len());
         let nothing = text.trim().is_empty() && images.is_empty() && comments == 0;
-        if nothing || !matches!(self.sign_in, SignIn::In) || self.looking {
+        if nothing || !self.can_send(cx) || self.looking {
             return;
         }
         // Once, before it goes to the model; sending it again sends it.
@@ -744,14 +760,7 @@ impl App {
                 let Some(new) = self.done(new, cx) else {
                     return;
                 };
-                let told = |new: &CloudRun| {
-                    let new = new.clone();
-                    (new.repo, new.branch, new.prompt, new.images, new.model)
-                };
-                let new = match self.new_in_cloud.take() {
-                    Some(before) if told(&before) == told(&new) => before,
-                    _ => new,
-                };
+                let new = retry(self.new_in_cloud.take(), new);
                 if let Err(error) = new.clone().checked() {
                     self.error = Some(error.message.into());
                     cx.notify();
@@ -858,6 +867,7 @@ impl App {
 
     fn switch_place(&mut self, place: Place, cx: &mut Context<Self>) {
         self.place = place;
+        self.read_limits(cx);
         if self.place == Place::Cloud {
             let folder = self.folder.clone();
             self.repository
@@ -1003,33 +1013,151 @@ impl App {
         .detach();
     }
 
-    fn start_sign_in(&mut self, method: SignInMethod, cx: &mut Context<Self>) {
-        let login = self.runs.service().login().clone();
-        let (sender, mut prompts) = tokio::sync::mpsc::unbounded_channel();
+    pub(crate) fn accounts(&self) -> ByProvider<bool> {
+        ByProvider::new(|p| self.signed_in(p))
+    }
+
+    fn accounts_changed(&mut self, cx: &mut Context<Self>) {
+        self.plans = Plans::default();
+        self.models = Models::default();
+        self.read_limits(cx);
+        self.read_models(cx);
+    }
+
+    pub(crate) fn signed_in(&self, provider: Provider) -> bool {
+        self.runs.service().signed_in(provider)
+    }
+
+    pub(crate) fn can_use(&self, place: Place, provider: Provider) -> bool {
+        match place {
+            Place::Here => self.signed_in(provider),
+            Place::Cloud => self.cloud.accounts[provider].on_server(),
+        }
+    }
+
+    /// With just one subscription, offer its default for new runs. A saved
+    /// run always keeps its original model, including after signing out.
+    pub(crate) fn new_model(&self) -> &str {
+        if self.place == Place::Cloud
+            && let Some(model) = self.cloud.model_for_cloud(&self.model)
+        {
+            return model;
+        }
+        self.runs.service().available_model(&self.model)
+    }
+
+    /// A just-started run may not be listed yet. Never use the new-run
+    /// default as a guess at its subscription or image support.
+    pub(crate) fn selection(&self, cx: &gpui_kit::App) -> Option<(Place, &str)> {
+        match self.shown_run(cx) {
+            Some(run) => Some((run.id.place, &run.model)),
+            None if self.shown.is_none() => Some((self.place, self.new_model())),
+            None => None,
+        }
+    }
+
+    pub(crate) fn can_send(&self, cx: &gpui_kit::App) -> bool {
+        matches!(self.sign_in, SignIn::Idle)
+            && self
+                .selection(cx)
+                .is_some_and(|(place, model)| self.can_use(place, Provider::for_model(model)))
+            && self
+                .shown_run(cx)
+                .is_none_or(|run| run.status != Status::Moved)
+    }
+
+    pub(crate) fn add_account(
+        &mut self,
+        provider: Provider,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match provider {
+            Provider::ChatGpt => self.start_sign_in(SignInMethod::Browser, cx),
+            Provider::Claude => self.start_claude(window, cx),
+        }
+    }
+
+    fn start_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = None;
+        let Some(pending) = self.done(claude::SignIn::start(), cx) else {
+            return;
+        };
+        let code = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("Paste code#state")
+        });
+        let input = cx.subscribe_in(&code, window, |this, _, event, _, cx| match event {
+            InputEvent::PressEnter { .. } => this.complete_claude(cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
+        });
+        code.update(cx, |input, cx| input.focus(window, cx));
+        cx.open_url(pending.url());
+        self.sign_in = SignIn::Claude {
+            pending,
+            code,
+            _input: input,
+        };
+        cx.notify();
+    }
+
+    fn complete_claude(&mut self, cx: &mut Context<Self>) {
+        let SignIn::Claude { code, .. } = &self.sign_in else {
+            return;
+        };
+        let pasted = code.read(cx).value().trim().to_owned();
+        if pasted.is_empty() {
+            return;
+        }
+        let SignIn::Claude { pending, .. } = std::mem::replace(&mut self.sign_in, SignIn::Idle)
+        else {
+            return;
+        };
+        let login = self.runs.service().login(Provider::Claude).clone();
+        let work = tokio::spawn(async move { login.complete_claude(pending, &pasted).await });
+        self.wait_for_sign_in(Provider::Claude, work, None, cx);
+    }
+
+    pub(crate) fn start_sign_in(&mut self, method: SignInMethod, cx: &mut Context<Self>) {
+        self.page = None;
+        let login = self.runs.service().login(Provider::ChatGpt).clone();
+        let (sender, prompts) = tokio::sync::mpsc::unbounded_channel();
         let work = tokio::spawn(async move {
             let shown = move |prompt| drop(sender.send(prompt));
             login.sign_in(method, shown).await
         });
+        self.wait_for_sign_in(Provider::ChatGpt, work, Some(prompts), cx);
+    }
+
+    fn wait_for_sign_in(
+        &mut self,
+        provider: Provider,
+        work: tokio::task::JoinHandle<anyhow::Result<()>>,
+        prompts: Option<tokio::sync::mpsc::UnboundedReceiver<SignInPrompt>>,
+        cx: &mut Context<Self>,
+    ) {
         // Giving up must also stop the work and free the port it listens on.
         let stop = Abort(work.abort_handle());
         let task = cx.spawn(async move |this, cx| {
             let _stop = stop;
-            while let Some(shown) = prompts.recv().await {
-                this.update(cx, |this, cx| {
-                    if let SignIn::Waiting { prompt, .. } = &mut this.sign_in {
-                        *prompt = Some(shown);
-                    }
-                    cx.notify();
-                })
-                .ok();
+            if let Some(mut prompts) = prompts {
+                while let Some(shown) = prompts.recv().await {
+                    this.update(cx, |this, cx| {
+                        if let SignIn::Waiting { prompt, .. } = &mut this.sign_in {
+                            *prompt = Some(shown);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
             }
-            let result = match work.await {
-                Ok(result) => result.map_err(anyhow::Error::from),
-                Err(error) => Err(error.into()),
-            };
+            let result = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
-                let signed_in = this.done(result, cx).is_some();
-                this.sign_in = if signed_in { SignIn::In } else { SignIn::Out };
+                this.done(result, cx);
+                this.sign_in = SignIn::Idle;
+                this.accounts_changed(cx);
                 // A server set up keeps the sign-in from now on.
                 this.runs.cloud().check_now();
             })
@@ -1037,30 +1165,30 @@ impl App {
         });
         self.error = None;
         self.sign_in = SignIn::Waiting {
+            provider,
             prompt: None,
             _task: task,
         };
         cx.notify();
     }
 
-    pub(crate) fn sign_out(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sign_out(&mut self, provider: Provider, cx: &mut Context<Self>) {
         let (login, cloud) = (
-            self.runs.service().login().clone(),
+            self.runs.service().login(provider).clone(),
             self.runs.cloud().clone(),
         );
-        let connected = self.cloud.server.is_some();
+        let connected = cloud.client().is_some();
         let work = tokio::spawn(async move {
             match connected {
-                true => cloud.sign_out().await,
-                false => login.sign_out().await.map(drop).map_err(Into::into),
+                true => cloud.sign_out(provider).await,
+                false => login.sign_out().await.map(drop),
             }
         });
         cx.spawn(async move |this, cx| {
             let result = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
-                if this.done(result, cx).is_some() {
-                    this.sign_in = SignIn::Out;
-                }
+                this.done(result, cx);
+                this.accounts_changed(cx);
             })
             .ok();
         })
@@ -1080,13 +1208,44 @@ impl App {
             .outline()
             .label("Cancel")
             .on_click(cx.listener(|this, _, _, cx| {
-                this.sign_in = SignIn::Out;
+                this.sign_in = SignIn::Idle;
                 cx.notify();
             }));
-        let actions = h_flex().gap_2().pt_2();
+        let actions = h_flex().flex_wrap().justify_center().gap_2().pt_2();
+        let required = self
+            .shown_run(cx)
+            .map(|run| Provider::for_model(&run.model));
+        let mut paste = None;
         let mut code_shown = None;
         let (title, description, actions): (_, SharedString, _) = match &self.sign_in {
-            SignIn::Waiting { prompt, .. } => match prompt {
+            SignIn::Claude { pending, code, .. } => {
+                paste = Some(
+                    div()
+                        .w_full()
+                        .max_w(px(340.))
+                        .child(Input::new(code).aria_label("Claude authorization code")),
+                );
+                let complete = Button::new("complete-claude")
+                    .primary()
+                    .label("Complete sign-in")
+                    .disabled(code.read(cx).value().trim().is_empty())
+                    .on_click(cx.listener(|this, _, _, cx| this.complete_claude(cx)));
+                let copy = Clipboard::new("copy-claude-link")
+                    .accessibility_label("Copy sign-in link")
+                    .value(pending.url().to_owned());
+                (
+                    "Finish signing in to Claude Code",
+                    "Approve access in your browser, then paste the full code#state here.".into(),
+                    actions
+                        .child(complete)
+                        .child(open(pending.url()).outline())
+                        .child(copy)
+                        .child(cancel),
+                )
+            }
+            SignIn::Waiting {
+                provider, prompt, ..
+            } => match prompt {
                 Some(SignInPrompt::Page { url, opened }) => (
                     "Finish signing in",
                     match opened {
@@ -1105,35 +1264,60 @@ impl App {
                 }
                 None => (
                     "Signing in",
-                    "Contacting ChatGPT…".into(),
+                    format!("Contacting {}…", provider.name()).into(),
                     actions.child(cancel),
                 ),
             },
-            SignIn::Out | SignIn::In => (
-                "Sign in to start",
-                match self.cloud.server {
-                    Some(_) => "Grateful uses your ChatGPT plan. The sign-in is kept on your server, for runs here and in the cloud.",
-                    None => "Grateful uses your ChatGPT plan. The sign-in stays on this computer.",
+            SignIn::Idle => {
+                let title = match required {
+                    None => "Sign in to start",
+                    Some(Provider::Claude) => "This run uses Claude Code",
+                    Some(Provider::ChatGpt) => "This run uses ChatGPT",
+                };
+                let description = match (&self.cloud.server, required) {
+                    (Some(_), _) => {
+                        "Your server keeps each sign-in for runs here and in the cloud."
+                    }
+                    (None, Some(_)) => "Sign in to continue this run on this computer.",
+                    (None, None) => {
+                        "Sign in with either plan. Add the other from Accounts. \
+                                     Your sign-ins stay on this computer."
+                    }
+                };
+                let mut actions = actions;
+                if required != Some(Provider::Claude) {
+                    let browser = Button::new("sign-in")
+                        .primary()
+                        .label("Sign in with ChatGPT")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_sign_in(SignInMethod::Browser, cx)
+                        }));
+                    let device = Button::new("use-code")
+                        .outline()
+                        .label("Use a ChatGPT device code")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.start_sign_in(SignInMethod::DeviceCode, cx)
+                        }));
+                    actions = actions.child(browser).child(device);
                 }
-                .into(),
-                actions
-                    .child(
-                        Button::new("sign-in")
-                            .primary()
-                            .label("Sign in with ChatGPT")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_sign_in(SignInMethod::Browser, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("use-code")
-                            .outline()
-                            .label("Use a code")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.start_sign_in(SignInMethod::DeviceCode, cx);
-                            })),
-                    ),
-            ),
+                if required != Some(Provider::ChatGpt) {
+                    let claude = Button::new("sign-in-claude")
+                        .outline()
+                        .label("Sign in with Claude Code")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_claude(window, cx)));
+                    actions = actions.child(claude);
+                }
+                // A different subscription is an explicit choice, never a
+                // silent change to an existing conversation.
+                if let Some(run) = self.shown_run(cx)
+                    && Provider::ALL
+                        .into_iter()
+                        .any(|p| self.can_use(run.id.place, p))
+                {
+                    actions = actions.children(self.render_model(cx));
+                }
+                (title, description.into(), actions)
+            }
         };
         let code = code_shown.map(|code| {
             h_flex()
@@ -1182,6 +1366,7 @@ impl App {
                     .child(description),
             )
             .children(code)
+            .children(paste)
             .child(actions)
             .into_any_element()
     }
@@ -1372,6 +1557,7 @@ impl App {
             && !comments;
         let reading = self.pictures().is_none();
         let waiting = home && !in_cloud && (self.folders.is_cloning() || self.copies.is_making());
+        let disabled = empty || reading || self.looking || waiting || !self.can_send(cx);
         let in_copy = match run {
             Some(run) => run.worktree.is_some(),
             None => home && self.copies.chosen().is_some(),
@@ -1472,7 +1658,7 @@ impl App {
                                     .icon(IconName::ArrowUp)
                                     .accessibility_label("Send")
                                     .tooltip("Send (Return)")
-                                    .disabled(empty || reading || self.looking || waiting)
+                                    .disabled(disabled)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.send(window, cx);
                                     })),
@@ -1539,9 +1725,30 @@ impl App {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let run = self.shown_run(cx);
-        let in_cloud = run.is_some_and(|run| run.id.place == Place::Cloud);
+        let in_cloud = self
+            .selection(cx)
+            .filter(|(place, _)| *place == Place::Cloud)
+            .map(|(_, model)| Provider::for_model(model));
         let mut notes = Vec::new();
-        if in_cloud && matches!(self.cloud.reach, Reach::Away(_)) {
+        if let Some(provider) = in_cloud
+            && !self.can_use(Place::Cloud, provider)
+        {
+            let name = provider.name();
+            let why = match self.cloud.accounts[provider].sharing {
+                crate::share::Sharing::Unsupported => {
+                    format!("Update the server to use {name} in the cloud.")
+                }
+                _ => format!(
+                    "The server needs a {name} sign-in. Check Cloud settings before sending."
+                ),
+            };
+            notes.push(theme::notice(
+                settings::cloud_off_icon(),
+                theme.warning,
+                why,
+                cx,
+            ));
+        } else if in_cloud.is_some() && matches!(self.cloud.reach, Reach::Away(_)) {
             let behind = "The server is not answering. What is shown may be behind; it catches up \
                           by itself.";
             notes.push(theme::notice(settings::cloud_off_icon(), muted, behind, cx));
@@ -1709,9 +1916,23 @@ impl App {
 
 impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let fit = self.panel_fit(window, cx);
+        // A panel filling a small window must not hide a sign-in in progress.
+        let idle = matches!(self.sign_in, SignIn::Idle);
+        let fit = self
+            .panel_fit(window, cx)
+            .filter(|fit| idle || *fit != Fit::Instead);
         self.panel_shown = fit.is_some();
-        let signed_in = matches!(self.sign_in, SignIn::In);
+        // Keep the place picker available with a local-only sign-in. The
+        // cloud cannot take a message until the server has that sign-in too.
+        let moved = self
+            .shown_run(cx)
+            .is_some_and(|run| run.status == Status::Moved);
+        let signed_in = idle
+            && (moved
+                || self.selection(cx).is_none_or(|(place, model)| {
+                    let provider = Provider::for_model(model);
+                    self.signed_in(provider) || self.can_use(place, provider)
+                }));
         let review = self.review.clone().filter(|_| self.reviewing);
         let main = match (&self.page, &self.shown, review) {
             (Some((_, page)), _, _) => page.clone().into_any_element(),
@@ -1737,7 +1958,7 @@ impl Render for App {
                 .border_color(cx.theme().border)
                 .child(self.render_sign_in(cx)),
         });
-        let writing = self.page.is_none() && signed_in;
+        let writing = self.page.is_none() && signed_in && !moved;
         let managed = self.shown_run(cx).filter(|_| self.page.is_none());
         let managed = managed.map(|run| run.id.clone());
         let chat = (fit != Some(Fit::Instead)).then(|| {
@@ -1821,6 +2042,17 @@ pub(crate) fn at_work(run: &Listed) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
 }
 
+/// Reuse a lost request's id only if nothing else changed, including effort.
+fn retry(before: Option<CloudRun>, mut new: CloudRun) -> CloudRun {
+    if let Some(before) = before {
+        let id = std::mem::replace(&mut new.id, before.id.clone());
+        if new != before {
+            new.id = id;
+        }
+    }
+    new
+}
+
 /// How long something took, to the second, from its milliseconds.
 pub(crate) fn lasted(milliseconds: i64) -> String {
     let seconds = milliseconds.max(0) / 1000;
@@ -1874,7 +2106,19 @@ impl Drop for Abort {
 mod tests {
     use gpui_kit::Action;
 
-    use super::{Back, ReadNow, end_of, keys, lasted};
+    use super::{Back, CloudRun, ReadNow, end_of, keys, lasted, retry};
+
+    #[test]
+    fn changing_the_plan_or_effort_is_not_a_retry() {
+        let first = CloudRun::new("https://example.com/r", "main", "Look", "claude-test");
+        let mut next = CloudRun::new(&first.repo, &first.branch, &first.prompt, &first.model);
+        assert_eq!(retry(Some(first.clone()), next.clone()), first);
+        next.effort = Some("low".into());
+        assert_eq!(retry(Some(first.clone()), next.clone()), next);
+        next.effort = None;
+        next.model = "gpt-test".into();
+        assert_eq!(retry(Some(first), next.clone()), next);
+    }
 
     #[test]
     fn escape_never_stops_a_run() {

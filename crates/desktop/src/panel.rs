@@ -22,7 +22,7 @@ use runner_core::tools::visible;
 
 use crate::app::{App, Back, TogglePanel, folder_name, lasted};
 use crate::commands::{Output, Ran};
-use crate::runs::{Listed, Place};
+use crate::runs::{Listed, Place, RunId};
 use crate::subagents::{self, Look, Mark, State, Subagent};
 use crate::transcript::Transcript;
 use crate::usage::tokens;
@@ -211,13 +211,14 @@ impl App {
         let (run, place) = (shown.run.clone(), shown.place.clone());
         let (working, at_work) = (shown.working, shown.at_work);
         let opened = cx.new(|cx| {
-            let mut opened = Transcript::new(&self.runs, run, place, Some(call.clone()), cx);
+            let mut opened =
+                Transcript::new(&self.runs, run.clone(), place, Some(call.clone()), cx);
             (opened.working, opened.at_work) = (working, at_work);
             opened
         });
         cx.observe(&opened, |_, _, cx| cx.notify()).detach();
         self.keep_draft(cx);
-        let draft = self.drafts.get(&call).cloned().unwrap_or_default();
+        let draft = self.drafts.remove(&(run, call)).unwrap_or_default();
         self.subagent_box
             .update(cx, |field, cx| field.set_value(draft, window, cx));
         self.renaming = None;
@@ -316,17 +317,36 @@ impl App {
         Some(of.call.clone())
     }
 
+    /// A call id belongs to one conversation, not to the account or server.
+    fn draft_key(&self, cx: &gpui_kit::App) -> Option<(RunId, String)> {
+        let opened = self.opened.as_ref()?.read(cx);
+        Some((opened.run.clone(), opened.of.as_ref()?.call.clone()))
+    }
+
     /// Keep what the user had half written to the subagent open, for when
     /// it is open again.
     fn keep_draft(&mut self, cx: &gpui_kit::App) {
-        let Some(call) = self.opened_call(cx) else {
+        let Some(key) = self.draft_key(cx) else {
             return;
         };
         let draft = self.subagent_box.read(cx).value().to_string();
-        match draft.trim().is_empty() {
-            true => self.drafts.remove(&call),
-            false => self.drafts.insert(call, draft),
+        if !draft.trim().is_empty() {
+            self.drafts.insert(key, draft);
+        }
+    }
+
+    fn message_blocked(&self, cx: &gpui_kit::App) -> Option<SharedString> {
+        let (Some(run), Some(one)) = (self.shown_run(cx), self.opened_subagent(cx)) else {
+            return Some("Waiting for this subagent’s conversation.".into());
         };
+        if run.status == service::Status::Moved {
+            return Some("This run has moved.".into());
+        }
+        if let Some(provider) = one.needs_switch(&run.model, crate::app::at_work(run)) {
+            let name = provider.name();
+            return Some(format!("Switch the run back to {name} to message this subagent.").into());
+        }
+        (!self.can_send(cx)).then(|| "Sign in to message this subagent.".into())
     }
 
     /// Send what is in the box to the subagent open, which shows it as not
@@ -334,20 +354,18 @@ impl App {
     /// back in the box.
     pub(crate) fn message_subagent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.subagent_box.read(cx).value().trim().to_owned();
-        let (Some(opened), Some(call)) = (self.opened.clone(), self.opened_call(cx)) else {
+        let (Some(opened), Some(key)) = (self.opened.clone(), self.draft_key(cx)) else {
             return;
         };
-        if text.is_empty() {
+        if text.is_empty() || self.message_blocked(cx).is_some() {
             return;
         }
-        let run = opened.read(cx).run.clone();
         opened.update(cx, |opened, cx| opened.expect(&text, true, cx));
         self.subagent_box
             .update(cx, |field, cx| field.set_value("", window, cx));
-        self.drafts.remove(&call);
         let runs = self.runs.clone();
         let sent = tokio::spawn({
-            let (call, text) = (call.clone(), text.clone());
+            let ((run, call), text) = (key.clone(), text.clone());
             async move { runs.message_subagent(&run, &call, &text).await }
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -355,8 +373,9 @@ impl App {
             this.update_in(cx, |this, window, cx| {
                 if sent.is_err() {
                     opened.update(cx, |opened, cx| opened.expect(&text, false, cx));
-                    let here = this.opened_call(cx) == Some(call);
-                    if here && this.subagent_box.read(cx).value().is_empty() {
+                    if this.draft_key(cx).as_ref() != Some(&key) {
+                        this.drafts.entry(key).or_insert(text);
+                    } else if this.subagent_box.read(cx).value().is_empty() {
                         this.subagent_box
                             .update(cx, |field, cx| field.set_value(text, window, cx));
                     }
@@ -1254,6 +1273,7 @@ impl App {
         });
         let name = self.opened_subagent(cx).map(|one| one.name.clone());
         let empty = self.subagent_box.read(cx).value().trim().is_empty();
+        let blocked = self.message_blocked(cx);
         let theme = cx.theme();
         let write = h_flex()
             .id("subagent-box")
@@ -1292,13 +1312,14 @@ impl App {
                         None => "Send".into(),
                     })
                     .tooltip("Send (Return)")
-                    .disabled(empty)
+                    .disabled(empty || blocked.is_some())
                     .on_click(cx.listener(|this, _, window, cx| this.message_subagent(window, cx))),
             );
         v_flex()
             .size_full()
             .children(header)
             .child(div().flex_1().min_h_0().child(opened.clone()))
+            .children(blocked.map(|why| theme::note(cx).px_3().child(why)))
             .child(write)
             .into_any_element()
     }

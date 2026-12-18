@@ -4,11 +4,13 @@
 //! they are our own types. Changing one means reading the old form too.
 
 use rig_core::completion::message::{
-    AssistantContent, ImageDetail, Message, ToolCall, ToolResultContent, UserContent,
+    AssistantContent, AssistantMessage, ImageDetail, Message, ToolCall, ToolResultContent,
+    UserContent,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::Provider;
 use crate::picture::Pictures;
 use crate::subagents::Choice;
 
@@ -27,9 +29,12 @@ pub enum Event {
         #[serde(default)]
         usage: Usage,
         /// The provider condensed the conversation so far into items that
-        /// `native` holds, so nothing before this reply is sent again.
+        /// `native` holds. Only that model can resume from those items.
         #[serde(default)]
         compacted: bool,
+        /// A hosted tool paused. Send its result back for the rest of the answer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paused: bool,
         /// The reply as rig holds it, which keeps the provider's own items
         /// (such as encrypted reasoning) for the next request. If rig stops
         /// reading it, `text` and `calls` still tell the conversation.
@@ -48,7 +53,7 @@ pub enum Event {
         subagent: Option<Choice>,
     },
     /// The model looked at the web while writing the reply that follows.
-    /// OpenAI does that for it, and what it has to be sent again of it is in
+    /// The provider does that for it, and what it has to be sent again of it is in
     /// that reply's `native`, so this is only to show.
     Browsed { step: Browse },
     /// A call needs the user's permission, and does not run until they give it.
@@ -239,7 +244,7 @@ pub struct Usage {
     /// All it read, the conversation so far included.
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Of those read, the ones ChatGPT had kept from before.
+    /// Of those read, the ones the provider had kept from before.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cached_input_tokens: u64,
     /// Of those written, the ones it thought with.
@@ -574,14 +579,64 @@ pub fn stopped_to_ask(events: &[Event]) -> bool {
     )
 }
 
-/// Those of `events` the conversation still consists of: what came before it
-/// was last condensed is not sent again.
+/// When replaying without a new model choice, continue on the last model.
+fn last_model(events: &[Event]) -> &str {
+    events
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            Event::Assistant { native, .. } => native["origin"]["model"].as_str(),
+            _ => None,
+        })
+        .unwrap_or(crate::chatgpt::DEFAULT_MODEL)
+}
+
+/// Those of `events` still in the conversation on its last model.
 pub fn current(events: &[Event]) -> &[Event] {
-    // Without a readable `native` the condensed history is lost, so go back
-    // to the events it was made from.
+    history(events, last_model(events))
+}
+
+/// Rig drops opaque items on a change of wire, provider *or model*. Never
+/// drop the original history unless the condensed item will actually replay.
+fn same_model(turn: &AssistantMessage, model: &str) -> bool {
+    let (api, provider) = match Provider::for_model(model) {
+        Provider::ChatGpt => (
+            "openai.responses",
+            rig_core::providers::chatgpt::PROVIDER_NAME,
+        ),
+        Provider::Claude => (
+            "anthropic.messages",
+            rig_core::providers::anthropic::PROVIDER_NAME,
+        ),
+    };
+    turn.origin
+        .as_ref()
+        .is_some_and(|origin| origin.same_model(&api.into(), provider, model))
+}
+
+pub(crate) fn history<'a>(events: &'a [Event], model: &str) -> &'a [Event] {
     let start = events.iter().rposition(|event| {
-        matches!(event, Event::Assistant { compacted: true, native, .. }
-            if Message::deserialize(native).is_ok())
+        let Event::Assistant {
+            compacted: true,
+            native,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let Ok(Message::Assistant(turn)) = Message::deserialize(native) else {
+            return false;
+        };
+        if turn.origin.is_none() {
+            // Pre-provider records can hold the summary itself as plain text.
+            return Provider::for_model(model) == Provider::ChatGpt && !turn.text().is_empty();
+        }
+        same_model(&turn, model)
+            && !turn.stop.is_some_and(|stop| stop.is_failure())
+            && turn.content.iter().any(|block| {
+                matches!(block, AssistantContent::Opaque(item)
+                if item.replay && item.kind() == Some("compaction"))
+            })
     });
     &events[start.unwrap_or(0)..]
 }
@@ -593,7 +648,13 @@ const RESULT_IMAGE: &str = "[An image was here, which you cannot see now.]";
 /// The conversation `events` tell, as the model is sent it, with those of
 /// its images that are in `pictures`.
 pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
-    let events = current(events);
+    let model = last_model(events);
+    messages_for(history(events, model), pictures, model)
+}
+
+/// Turn the selected history into messages. Keep each provider's native
+/// items private to its own protocol.
+pub(crate) fn messages_for(events: &[Event], pictures: &Pictures, model: &str) -> Vec<Message> {
     let mut messages = Vec::new();
     let mut calls: Vec<ToolCall> = Vec::new();
     let mut results = Vec::new();
@@ -634,8 +695,14 @@ pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
                 native,
                 ..
             } => {
-                let message =
-                    serde_json::from_value(native.clone()).unwrap_or_else(|_| rebuilt(text, own));
+                let message = match Message::deserialize(native) {
+                    Ok(Message::Assistant(turn)) if same_model(&turn, model) => {
+                        Message::Assistant(turn)
+                    }
+                    // `text` includes a Sources footer for display only.
+                    Ok(Message::Assistant(turn)) => rebuilt(&turn.text(), own),
+                    _ => rebuilt(text, own),
+                };
                 if let Message::Assistant(turn) = &message {
                     calls = turn.tool_calls().cloned().collect();
                     if !turn.content.is_empty() {
@@ -738,6 +805,7 @@ mod tests {
             calls: Vec::new(),
             usage: Usage::default(),
             compacted,
+            paused: false,
             native,
         }
     }

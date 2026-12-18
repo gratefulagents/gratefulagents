@@ -1,6 +1,6 @@
 //! A server to run tasks on as well as this Mac. Its address is kept in the
 //! app's data folder and its install token in the keychain. While one is set
-//! up it keeps the ChatGPT sign-in ([`crate::share`]), and runs here ask it
+//! up it keeps the sign-ins ([`crate::share`]), and runs here ask it
 //! for access tokens. Nothing here waits for it: a server that is away, slow
 //! or wrong only shows as such.
 //!
@@ -18,9 +18,10 @@ use api::{
     Client, Code, GitHubAccount, GitHubStatus, LoginStatus, PushGitHub, PushSignIn, SetupStatus,
 };
 use rig_core::providers::auth::AuthContext;
-use runner_core::chatgpt::Login;
 use runner_core::github::{self, GitHub};
+use runner_core::login::Login;
 use runner_core::mcp::{self, Server};
+use runner_core::{ByProvider, Provider, RejectedToken};
 use serde::{Deserialize, Serialize};
 use service::{Service, TokenSource};
 use tokio::sync::{Notify, watch};
@@ -67,16 +68,45 @@ pub struct State {
     pub server: Option<String>,
     client: Option<Client>,
     pub reach: Reach,
-    /// The ChatGPT sign-in it holds, as it last said.
-    pub login: Option<LoginStatus>,
+    pub accounts: ByProvider<Account>,
     /// The GitHub access it last said it holds, or while none is set up, the
     /// one kept here.
     pub github: Option<GitHubStatus>,
-    pub sharing: Sharing,
-    /// Whether runs have a ChatGPT sign-in to use, here or there.
-    pub signed_in: bool,
-    /// What the server holds of the user's setup, as it last said.
     pub setup: Option<SetupStatus>,
+}
+
+impl State {
+    /// Only for new runs. Keep a custom default if the server has its plan.
+    pub fn model_for_cloud<'a>(&self, preferred: &'a str) -> Option<&'a str> {
+        if self.accounts[Provider::for_model(preferred)].on_server() {
+            return Some(preferred);
+        }
+        Provider::ALL
+            .into_iter()
+            .find(|&provider| self.accounts[provider].on_server())
+            .map(Provider::default_model)
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Account {
+    pub login: Option<LoginStatus>,
+    pub sharing: Sharing,
+    pub signed_in: bool,
+}
+
+impl Account {
+    /// A sign-in kept only on this Mac cannot start a run on the server.
+    pub fn on_server(&self) -> bool {
+        self.login.as_ref().is_some_and(|login| login.signed_in)
+    }
+
+    fn local(service: &Service) -> ByProvider<Self> {
+        ByProvider::new(|provider| Self {
+            signed_in: service.login(provider).is_signed_in(),
+            ..Self::default()
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,7 +172,7 @@ impl Cloud {
         cloud.0.state.send_replace(State {
             server: Some(server),
             reach: Reach::Refused(why),
-            signed_in: cloud.0.service.login().is_signed_in(),
+            accounts: Account::local(&cloud.0.service),
             ..State::default()
         });
         cloud
@@ -179,7 +209,7 @@ impl Cloud {
         }
         let client = Client::new(&server, &token).map_err(|error| error.message)?;
         let probe = client.clone().with_patience(Duration::from_secs(3));
-        if let Err(error) = probe.login().await {
+        if let Err(error) = probe.login(Provider::ChatGpt).await {
             return Err(explain(&server, &error));
         }
         let (keychain, at, kept) = (self.0.keychain.clone(), server.clone(), token.clone());
@@ -204,13 +234,15 @@ impl Cloud {
     pub async fn disconnect(&self) -> Result<()> {
         let _one = self.0.sharing.lock().await;
         self.stop();
-        let login = self.0.service.login();
-        if login.whole().await?.is_some() {
-            login.take_back().await?;
-        } else {
-            login.forget().await?;
+        for provider in Provider::ALL {
+            let login = self.0.service.login(provider);
+            if login.whole().await?.is_some() {
+                login.take_back().await?;
+            } else {
+                login.forget().await?;
+            }
+            self.0.service.set_tokens(provider, None);
         }
-        self.0.service.set_tokens(None);
         self.0.service.share_server(None);
         let server = self.0.state.borrow().server.clone();
         if let Some(server) = server {
@@ -226,12 +258,21 @@ impl Cloud {
         Ok(())
     }
 
-    /// Sign out of ChatGPT here and on the server, which revokes its sign-in.
-    pub async fn sign_out(&self) -> Result<()> {
-        let client = self.client().context("No server is set up.")?;
+    /// Sign out of one provider here and on the server.
+    pub async fn sign_out(&self, provider: Provider) -> Result<()> {
         let one = self.0.sharing.lock().await;
-        client.delete_login().await?;
-        let login = self.0.service.login();
+        let client = self.client().context("No server is set up.")?;
+        let login = self.0.service.login(provider);
+        if let Err(error) = client.delete_login(provider).await {
+            // An older server has no Claude route. A whole local login
+            // has never been handed to it and can still be forgotten.
+            if provider != Provider::Claude
+                || error.code != Code::NotFound
+                || login.whole().await?.is_none()
+            {
+                return Err(error.into());
+            }
+        }
         // One being handed over that never arrived is revoked here.
         login.take_back().await?;
         if login.whole().await?.is_some() {
@@ -239,6 +280,14 @@ impl Cloud {
         } else {
             login.forget().await?;
         }
+        self.0.state.send_modify(|state| {
+            let account = &mut state.accounts[provider];
+            account.signed_in = false;
+            account.login = None;
+            if account.sharing != Sharing::Unsupported {
+                account.sharing = Sharing::Done;
+            }
+        });
         drop(one);
         self.check_now();
         Ok(())
@@ -246,18 +295,20 @@ impl Cloud {
 
     /// Settle a server that has another account's sign-in: replace it with
     /// the one here, or give up the one here and use the server's.
-    pub async fn choose(&self, mine: bool) -> Result<()> {
-        let client = self.client().context("No server is set up.")?;
+    pub async fn choose(&self, provider: Provider, mine: bool) -> Result<()> {
         let one = self.0.sharing.lock().await;
-        let login = self.0.service.login();
+        let client = self.client().context("No server is set up.")?;
+        let login = self.0.service.login(provider);
         let sharing = if mine {
-            let server = client.login().await?;
+            let server = client.login(provider).await?;
             share::share(login, &client, &server, true).await?
         } else {
             login.forget().await?;
             Sharing::Done
         };
-        self.0.state.send_modify(|state| state.sharing = sharing);
+        self.0
+            .state
+            .send_modify(|state| state.accounts[provider].sharing = sharing);
         drop(one);
         self.check_now();
         Ok(())
@@ -396,17 +447,20 @@ impl Cloud {
         self.0.state.send_replace(State {
             server: Some(server),
             client: Some(client.clone()),
-            signed_in: self.0.service.login().is_signed_in(),
+            accounts: Account::local(&self.0.service),
             ..State::default()
         });
         // Runs here ask the server for tokens from now on.
-        let tokens = ServerTokens {
-            client: client.clone().with_patience(Duration::from_secs(1)),
-            login: self.0.service.login().clone(),
-            away: Mutex::default(),
-            kept: Mutex::default(),
-        };
-        self.0.service.set_tokens(Some(Arc::new(tokens)));
+        for provider in Provider::ALL {
+            let tokens = ServerTokens {
+                state: Some(self.state()),
+                client: client.clone().with_patience(Duration::from_secs(1)),
+                login: self.0.service.login(provider).clone(),
+                away: Mutex::default(),
+                kept: Mutex::default(),
+            };
+            self.0.service.set_tokens(provider, Some(Arc::new(tokens)));
+        }
         let inner = Arc::downgrade(&self.0);
         let checking = tokio::spawn(check(inner.clone(), self.0.poke.clone(), client.clone()));
         let following = tokio::spawn(follow_runs(inner, client));
@@ -465,34 +519,30 @@ fn explain(server: &str, error: &api::Error) -> String {
 async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
     let quick = client.clone().with_patience(Duration::ZERO);
     // A failure to hand the sign-in over is not tried again until asked.
-    let mut stuck = false;
+    let mut stuck = ByProvider::default();
     loop {
         let Some(this) = inner.upgrade() else { return };
-        let mut probed = quick.login().await;
-        let github = match &probed {
-            Ok(_) => quick.github().await.ok(),
-            Err(_) => None,
-        };
         let one = this.sharing.lock().await;
-        let login = this.service.login();
-        let had = has_login(login).await;
-        let mut sharing = None;
-        if let Ok(server) = &probed
-            && !stuck
-            && let Ok(now) = share::share(login, &client, server, false).await
-        {
-            stuck = matches!(now, Sharing::Kept(_));
-            sharing = Some(now);
-        }
-        if had && sharing == Some(Sharing::Done) {
-            // What the server holds now.
-            probed = quick.login().await;
-        }
-        let signed_in = match &probed {
-            Ok(server) => server.signed_in || has_login(login).await,
-            Err(_) => login.is_signed_in(),
-        };
-        let answering = probed.is_ok();
+        let mut accounts = this.state.borrow().accounts.clone();
+        let (github, probe, _) = tokio::join!(
+            quick.github(),
+            check_account(
+                this.service.login(Provider::ChatGpt),
+                &client,
+                &quick,
+                &mut accounts.chatgpt,
+                &mut stuck.chatgpt
+            ),
+            check_account(
+                this.service.login(Provider::Claude),
+                &client,
+                &quick,
+                &mut accounts.claude,
+                &mut stuck.claude
+            ),
+        );
+        // The original login path works on older servers too.
+        let answering = probe.is_ok();
         // One that does not keep a setup yet is simply left out.
         let setup = match answering {
             true => {
@@ -504,31 +554,72 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
             false => None,
         };
         this.state.send_modify(|state| {
-            state.reach = match &probed {
+            state.reach = match &probe {
                 Ok(_) => Reach::Answering,
                 Err(error) if error.code.is_transient() => Reach::Away(error.message.clone()),
                 Err(error) => {
                     Reach::Refused(explain(state.server.as_deref().unwrap_or_default(), error))
                 }
             };
-            if let Ok(server) = &probed {
-                state.login = Some(server.clone());
-                state.github = github;
-            }
-            if let Some(sharing) = sharing.take() {
-                state.sharing = sharing;
+            state.accounts = accounts;
+            if answering {
+                state.github = github.ok();
             }
             if setup.is_some() {
                 state.setup = setup;
             }
-            state.signed_in = signed_in;
         });
         drop(one);
         drop(this);
         let wait = if answering { CHECK } else { RECHECK };
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
-            () = poke.notified() => stuck = false,
+            () = poke.notified() => stuck = ByProvider::default(),
+        }
+    }
+}
+
+async fn check_account(
+    login: &Login,
+    client: &Client,
+    quick: &Client,
+    account: &mut Account,
+    stuck: &mut bool,
+) -> api::Result<()> {
+    let provider = login.provider();
+    let mut probed = quick.login(provider).await;
+    if let Ok(server) = &probed
+        && !*stuck
+    {
+        let had = has_login(login).await;
+        if let Ok(now) = share::share(login, client, server, false).await {
+            *stuck = matches!(now, Sharing::Kept(_));
+            if had && now == Sharing::Done {
+                probed = quick.login(provider).await;
+            }
+            account.sharing = now;
+        }
+    }
+    match probed {
+        Ok(server) => {
+            account.signed_in = server.signed_in || has_login(login).await;
+            account.login = Some(server);
+            Ok(())
+        }
+        Err(error) => {
+            if error.code == Code::NotFound {
+                account.login = None;
+                account.sharing = Sharing::Unsupported;
+            }
+            // An access-only copy does not undo a sign-out the server told us about.
+            account.signed_in = if account.login.as_ref().is_some_and(|it| !it.signed_in)
+                || account.sharing == Sharing::Unsupported
+            {
+                has_login(login).await
+            } else {
+                login.is_signed_in()
+            };
+            Err(error)
         }
     }
 }
@@ -562,6 +653,7 @@ async fn follow_runs(inner: Weak<Inner>, client: Client) {
 pub fn tokens_from(server: &service::Server, login: &Login) -> Option<Arc<dyn TokenSource>> {
     let client = Client::new(&server.address, &server.install_token).ok()?;
     Some(Arc::new(ServerTokens {
+        state: None,
         client: client.with_patience(Duration::from_secs(1)),
         login: login.clone(),
         away: Mutex::default(),
@@ -570,6 +662,7 @@ pub fn tokens_from(server: &service::Server, login: &Login) -> Option<Arc<dyn To
 }
 
 struct ServerTokens {
+    state: Option<watch::Receiver<State>>,
     client: Client,
     login: Login,
     /// When the server last failed to give one.
@@ -579,12 +672,17 @@ struct ServerTokens {
 }
 
 impl ServerTokens {
-    async fn ask(&self) -> Result<AuthContext> {
+    async fn ask(&self, rejected: Option<RejectedToken>) -> Result<AuthContext> {
         let away = *lock(&self.away);
         if away.is_some_and(|since| since.elapsed() < AWAY) {
             return Err(anyhow!("The server did not give an access token just now."));
         }
-        let token = match tokio::time::timeout(ASK, self.client.access_token()).await {
+        let token = match tokio::time::timeout(
+            ASK,
+            self.client.access_after(self.login.provider(), rejected),
+        )
+        .await
+        {
             Ok(Ok(token)) => token,
             Ok(Err(error)) if error.code == Code::SignedOut => return Err(error.into()),
             Ok(Err(error)) => {
@@ -617,16 +715,26 @@ impl ServerTokens {
 }
 
 impl TokenSource for ServerTokens {
-    fn access_token(&self) -> Pin<Box<dyn Future<Output = Result<AuthContext>> + Send + '_>> {
+    fn signed_in(&self) -> bool {
+        self.state.as_ref().map_or_else(
+            || self.login.is_signed_in(),
+            |state| state.borrow().accounts[self.login.provider()].signed_in,
+        )
+    }
+
+    fn access_token(
+        &self,
+        rejected: Option<RejectedToken>,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthContext>> + Send + '_>> {
         Box::pin(async move {
             if self.login.whole().await.ok().flatten().is_some() {
-                return Ok(self.login.access_token().await?);
+                return self.login.access_after(rejected).await;
             }
-            match self.ask().await {
+            match self.ask(rejected).await {
                 Ok(context) => Ok(context),
                 Err(error) if signed_out(&error) => Err(error),
                 // The token kept here, while it lasts.
-                Err(error) => self.login.access_token().await.map_err(|_| error),
+                Err(error) => self.login.access_after(rejected).await.map_err(|_| error),
             }
         })
     }
@@ -650,6 +758,34 @@ mod tests {
     use super::*;
     use crate::keychain::Fake;
     use crate::testing::{FAR_OFF, TOKEN, models, says, sign_in, until};
+
+    #[test]
+    fn cloud_defaults_follow_only_the_sign_ins_on_the_server() {
+        use Provider::{ChatGpt, Claude};
+
+        for chatgpt in [false, true] {
+            for claude in [false, true] {
+                let mut state = State::default();
+                for (provider, signed_in) in [(ChatGpt, chatgpt), (Claude, claude)] {
+                    // Both work here, even if one could not be handed over.
+                    state.accounts[provider].signed_in = true;
+                    state.accounts[provider].login = Some(LoginStatus {
+                        signed_in,
+                        account_id: None,
+                    });
+                }
+                let gpt = state.model_for_cloud("custom");
+                let other = state.model_for_cloud("claude-custom");
+                let expected = match (chatgpt, claude) {
+                    (false, false) => (None, None),
+                    (true, false) => (Some("custom"), Some(ChatGpt.default_model())),
+                    (false, true) => (Some(Claude.default_model()), Some("claude-custom")),
+                    (true, true) => (Some("custom"), Some("claude-custom")),
+                };
+                assert_eq!((gpt, other), expected);
+            }
+        }
+    }
 
     struct Fixture {
         home: TempDir,
@@ -692,7 +828,7 @@ mod tests {
         /// The state once the server has answered and the sign-in is settled.
         async fn settled(&self) -> State {
             until(&mut self.cloud.state(), |state| {
-                state.reach == Reach::Answering && state.sharing == Sharing::Done
+                state.reach == Reach::Answering && state.accounts.chatgpt.sharing == Sharing::Done
             })
             .await
         }
@@ -735,6 +871,45 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn handing_over_and_signing_out_are_independent_for_each_plan() {
+        let fixture = Fixture::new([]).await;
+        let record = serde_json::json!({
+            "access_token": "claude-access", "refresh_token":"claude-refresh",
+            "expires_at": FAR_OFF, "account_id": "claude-uuid"
+        });
+        std::fs::write(fixture.home.path().join("claude.json"), record.to_string()).unwrap();
+        fixture.connect().await;
+        let state = fixture.settled().await;
+        assert!(state.accounts.chatgpt.signed_in && state.accounts.claude.signed_in);
+        let client = fixture.server.client();
+        for provider in Provider::ALL {
+            let login = fixture.service.login(provider);
+            assert!(login.whole().await.unwrap().is_none());
+            assert!(login.handing().await.unwrap().is_none());
+        }
+        assert_eq!(
+            client
+                .access_token(Provider::Claude)
+                .await
+                .unwrap()
+                .access_token,
+            "claude-access"
+        );
+        fixture.cloud.sign_out(Provider::Claude).await.unwrap();
+        assert!(!fixture.service.login(Provider::Claude).is_signed_in());
+        assert!(!client.login(Provider::Claude).await.unwrap().signed_in);
+        assert_eq!(
+            client
+                .access_token(Provider::ChatGpt)
+                .await
+                .unwrap()
+                .access_token,
+            TOKEN
+        );
+        assert!(fixture.model.requests().is_empty());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_wrong_address_or_token_is_said_and_nothing_is_kept() {
         let fixture = Fixture::new([]).await;
@@ -760,7 +935,15 @@ mod tests {
         assert_eq!(fixture.keychain.get(fixture.server.url()).unwrap(), None);
         assert!(!fixture.home.path().join("cloud.json").exists());
         assert!(cloud.state().borrow().server.is_none());
-        assert!(fixture.service.login().whole().await.unwrap().is_some());
+        assert!(
+            fixture
+                .service
+                .login(Provider::ChatGpt)
+                .whole()
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -772,9 +955,20 @@ mod tests {
         let kept = std::fs::read_to_string(fixture.home.path().join("cloud.json")).unwrap();
         assert!(kept.contains(url) && !kept.contains(token), "{kept}");
         let state = fixture.settled().await;
-        assert!(state.signed_in);
-        assert_eq!(state.login.unwrap().account_id.as_deref(), Some("acct_1"));
-        assert!(fixture.service.login().whole().await.unwrap().is_none());
+        assert!(state.accounts.chatgpt.signed_in);
+        assert_eq!(
+            state.accounts.chatgpt.login.unwrap().account_id.as_deref(),
+            Some("acct_1")
+        );
+        assert!(
+            fixture
+                .service
+                .login(Provider::ChatGpt)
+                .whole()
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // The server's token reaches the model, and is kept here for later.
         let fresh = PushLogin {
@@ -784,7 +978,12 @@ mod tests {
             expires_at: FAR_OFF,
             account_id: Some("acct_1".into()),
         };
-        fixture.server.client().push_login(&fresh).await.unwrap();
+        fixture
+            .server
+            .client()
+            .push_login(Provider::ChatGpt, &fresh)
+            .await
+            .unwrap();
         assert_eq!(
             fixture.run_here("one").await.as_deref(),
             Some("fresh-from-the-server")
@@ -800,13 +999,23 @@ mod tests {
         );
 
         // Until it expires.
-        fixture.service.login().forget().await.unwrap();
+        fixture
+            .service
+            .login(Provider::ChatGpt)
+            .forget()
+            .await
+            .unwrap();
         let old = rig_core::providers::auth::AuthContext {
             api_key: "old".to_owned().into(),
             account_id: None,
             api_base: None,
         };
-        fixture.service.login().keep_access(&old, 1).await.unwrap();
+        fixture
+            .service
+            .login(Provider::ChatGpt)
+            .keep_access(&old, 1)
+            .await
+            .unwrap();
         assert_eq!(fixture.run_here("three").await, None);
         assert_eq!(fixture.model.requests().len(), 3, "the list and two turns");
     }
@@ -818,10 +1027,18 @@ mod tests {
         fixture.cloud.disconnect().await.unwrap();
         assert_eq!(fixture.keychain.get(fixture.server.url()).unwrap(), None);
         assert!(!fixture.home.path().join("cloud.json").exists());
-        assert!(!fixture.service.login().is_signed_in());
+        assert!(!fixture.service.login(Provider::ChatGpt).is_signed_in());
         assert!(fixture.cloud.client().is_none());
         // The server still has it, for the runs there.
-        assert!(fixture.server.client().login().await.unwrap().signed_in);
+        assert!(
+            fixture
+                .server
+                .client()
+                .login(Provider::ChatGpt)
+                .await
+                .unwrap()
+                .signed_in
+        );
 
         // One never handed over stays.
         sign_in(fixture.home.path(), "refresh-two");
@@ -832,15 +1049,28 @@ mod tests {
             expires_at: FAR_OFF,
             account_id: Some("acct_2".into()),
         };
-        fixture.server.client().push_login(&theirs).await.unwrap();
+        fixture
+            .server
+            .client()
+            .push_login(Provider::ChatGpt, &theirs)
+            .await
+            .unwrap();
         let (url, token) = (fixture.server.url(), fixture.server.install_token());
         fixture.cloud.connect(url, token).await.unwrap();
         until(&mut fixture.cloud.state(), |state| {
-            state.sharing == Sharing::Other
+            state.accounts.chatgpt.sharing == Sharing::Other
         })
         .await;
         fixture.cloud.disconnect().await.unwrap();
-        assert!(fixture.service.login().whole().await.unwrap().is_some());
+        assert!(
+            fixture
+                .service
+                .login(Provider::ChatGpt)
+                .whole()
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -853,22 +1083,47 @@ mod tests {
             expires_at: FAR_OFF,
             account_id: Some("acct_2".into()),
         };
-        fixture.server.client().push_login(&theirs).await.unwrap();
+        fixture
+            .server
+            .client()
+            .push_login(Provider::ChatGpt, &theirs)
+            .await
+            .unwrap();
         let (url, token) = (fixture.server.url(), fixture.server.install_token());
         fixture.cloud.connect(url, token).await.unwrap();
         let mut state = fixture.cloud.state();
-        until(&mut state, |state| state.sharing == Sharing::Other).await;
-        assert!(fixture.service.login().whole().await.unwrap().is_some());
+        until(&mut state, |state| {
+            state.accounts.chatgpt.sharing == Sharing::Other
+        })
+        .await;
+        assert!(
+            fixture
+                .service
+                .login(Provider::ChatGpt)
+                .whole()
+                .await
+                .unwrap()
+                .is_some()
+        );
         // Until the user chooses, runs here use the sign-in kept here.
         assert_eq!(fixture.run_here("mine").await.as_deref(), Some(TOKEN));
 
-        fixture.cloud.choose(false).await.unwrap();
+        fixture
+            .cloud
+            .choose(Provider::ChatGpt, false)
+            .await
+            .unwrap();
         until(&mut state, |state| {
-            state.sharing == Sharing::Done && state.signed_in
+            state.accounts.chatgpt.sharing == Sharing::Done && state.accounts.chatgpt.signed_in
         })
         .await;
-        assert!(!fixture.service.login().is_signed_in());
-        let token = fixture.server.client().access_token().await.unwrap();
+        assert!(!fixture.service.login(Provider::ChatGpt).is_signed_in());
+        let token = fixture
+            .server
+            .client()
+            .access_token(Provider::ChatGpt)
+            .await
+            .unwrap();
         assert_eq!(token.access_token, "theirs");
     }
 
@@ -876,10 +1131,21 @@ mod tests {
     async fn signing_out_while_connected_signs_out_everywhere() {
         let fixture = Fixture::new([]).await;
         fixture.connect().await;
-        fixture.cloud.sign_out().await.unwrap();
-        assert!(!fixture.server.client().login().await.unwrap().signed_in);
-        assert!(!fixture.service.login().is_signed_in());
-        until(&mut fixture.cloud.state(), |state| !state.signed_in).await;
+        fixture.cloud.sign_out(Provider::ChatGpt).await.unwrap();
+        assert!(
+            !fixture
+                .server
+                .client()
+                .login(Provider::ChatGpt)
+                .await
+                .unwrap()
+                .signed_in
+        );
+        assert!(!fixture.service.login(Provider::ChatGpt).is_signed_in());
+        until(&mut fixture.cloud.state(), |state| {
+            !state.accounts.chatgpt.signed_in
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -960,19 +1226,40 @@ mod tests {
     async fn a_server_that_lost_its_sign_in_asks_for_a_new_one_and_gets_it() {
         let fixture = Fixture::new([]).await;
         fixture.connect().await;
-        fixture.server.client().delete_login().await.unwrap();
+        fixture
+            .server
+            .client()
+            .delete_login(Provider::ChatGpt)
+            .await
+            .unwrap();
         fixture.cloud.check_now();
         let mut state = fixture.cloud.state();
-        until(&mut state, |state| !state.signed_in).await;
+        until(&mut state, |state| !state.accounts.chatgpt.signed_in).await;
 
         sign_in(fixture.home.path(), "refresh-again");
         fixture.cloud.check_now();
         until(&mut state, |state| {
-            state.signed_in && state.sharing == Sharing::Done
+            state.accounts.chatgpt.signed_in && state.accounts.chatgpt.sharing == Sharing::Done
         })
         .await;
-        assert!(fixture.server.client().login().await.unwrap().signed_in);
-        assert!(fixture.service.login().whole().await.unwrap().is_none());
+        assert!(
+            fixture
+                .server
+                .client()
+                .login(Provider::ChatGpt)
+                .await
+                .unwrap()
+                .signed_in
+        );
+        assert!(
+            fixture
+                .service
+                .login(Provider::ChatGpt)
+                .whole()
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A server on a local port that takes requests and answers them with
@@ -995,9 +1282,36 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_server_does_not_take_or_claim_a_local_claude_login() {
+        let fixture = Fixture::new([]).await;
+        let login = fixture.service.login(Provider::Claude);
+        let reply = "HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n\
+                     {\"code\":\"not_found\",\"message\":\"There is no such route.\"}";
+        let client = Client::new(&odd_server(Some(reply)).await, "t").unwrap();
+        let mut account = Account::default();
+        for signed_in in [false, true] {
+            if signed_in {
+                let record = serde_json::json!({
+                    "access_token":"access", "refresh_token":"refresh", "expires_at":FAR_OFF
+                });
+                std::fs::write(fixture.home.path().join("claude.json"), record.to_string())
+                    .unwrap();
+            }
+            let mut stuck = false;
+            let result = check_account(login, &client, &client, &mut account, &mut stuck).await;
+            assert_eq!(result.unwrap_err().code, Code::NotFound);
+            assert_eq!(account.sharing, Sharing::Unsupported);
+            assert!(!account.on_server());
+            assert_eq!(account.signed_in, signed_in);
+            assert_eq!(login.whole().await.unwrap().is_some(), signed_in);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn runs_here_do_not_wait_on_a_slow_or_wrong_server() {
         let home = tempfile::tempdir().unwrap();
         let login = Login::open(
+            Provider::ChatGpt,
             home.path(),
             DynHttpClient::new(SequencedHttpClient::default()),
         );
@@ -1011,6 +1325,7 @@ mod tests {
         for reply in [None, Some(wrong)] {
             let url = odd_server(reply).await;
             let tokens = ServerTokens {
+                state: None,
                 client: Client::new(&url, "t")
                     .unwrap()
                     .with_patience(Duration::from_secs(1)),
@@ -1019,7 +1334,7 @@ mod tests {
                 kept: Mutex::default(),
             };
             let started = Instant::now();
-            let token = tokens.access_token().await.unwrap();
+            let token = tokens.access_token(None).await.unwrap();
             assert_eq!(token.api_key.expose(), "kept-here");
             assert!(
                 started.elapsed() < ASK + Duration::from_secs(1),
@@ -1027,7 +1342,7 @@ mod tests {
             );
             // And it is not asked again for a while.
             let started = Instant::now();
-            tokens.access_token().await.unwrap();
+            tokens.access_token(None).await.unwrap();
             assert!(started.elapsed() < Duration::from_millis(500));
         }
     }
@@ -1117,6 +1432,7 @@ mod tests {
             calls: vec![call],
             usage: Default::default(),
             compacted: false,
+            paused: false,
             native: Default::default(),
         };
         let asked = Event::Asked {

@@ -11,12 +11,13 @@ use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, Htt
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
+use runner_core::Provider::ChatGpt;
 use runner_core::Tokens;
-use runner_core::chatgpt::{
-    self, ChatGpt, DEFAULT_MODEL, Heard, Level, Login, ModelChoice, Reply, SignInMethod,
-    SignInPrompt,
-};
+use runner_core::chatgpt::{self, DEFAULT_MODEL, SignInMethod, SignInPrompt};
 use runner_core::event::{self, Event, Live};
+use runner_core::login::Login;
+use runner_core::model::{Heard, Reply, RunModel};
+use runner_core::model::{Level, ModelChoice, effort_for};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -77,7 +78,7 @@ async fn an_expired_login_refreshes_once_and_the_model_sees_only_the_access_toke
         sse(&reply("pong")),
     ]);
     let http = DynHttpClient::new(mock.clone());
-    let login = Login::open(dir.path(), http.clone());
+    let login = Login::open(ChatGpt, dir.path(), http.clone());
 
     let (first, second) = tokio::join!(login.access_token(), login.access_token());
     let access = first.unwrap();
@@ -112,7 +113,7 @@ async fn an_expired_login_refreshes_once_and_the_model_sees_only_the_access_toke
 async fn without_a_login_nothing_is_sent() {
     let dir = tempfile::tempdir().unwrap();
     let mock = SequencedHttpClient::default();
-    let login = Login::open(dir.path(), DynHttpClient::new(mock.clone()));
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
 
     assert!(login.access_token().await.is_err());
     assert!(mock.requests().is_empty());
@@ -148,7 +149,7 @@ async fn signing_in_with_a_code_shows_the_code_and_keeps_the_login() {
                 .to_string(),
         ),
     ]);
-    let login = Login::open(dir.path(), DynHttpClient::new(mock));
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock));
     assert!(!login.is_signed_in());
 
     let (sender, prompts) = std::sync::mpsc::channel();
@@ -180,7 +181,7 @@ async fn a_login_handed_over_keeps_only_its_access_token_until_taken_back() {
     let dir = tempfile::tempdir().unwrap();
     keep(dir.path(), FRESH, "refresh-1", 4_102_444_800);
     let mock = SequencedHttpClient::default();
-    let login = Login::open(dir.path(), DynHttpClient::new(mock.clone()));
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
 
     let handed = login.hand_over().await.unwrap().unwrap();
     assert_eq!(handed.refresh_token, "refresh-1");
@@ -211,6 +212,7 @@ async fn a_newer_login_is_not_replaced_by_one_taken_back() {
     let dir = tempfile::tempdir().unwrap();
     keep(dir.path(), FRESH, "refresh-old", 4_102_444_800);
     let login = Login::open(
+        ChatGpt,
         dir.path(),
         DynHttpClient::new(SequencedHttpClient::default()),
     );
@@ -274,7 +276,7 @@ async fn a_refresh_under_way_finishes_before_the_login_is_handed_over() {
     )]);
     let slow = SlowRefresh::default();
     let http = DynHttpClient::new(mock).with_middleware(slow.clone());
-    let login = Login::open(dir.path(), http);
+    let login = Login::open(ChatGpt, dir.path(), http);
 
     let refreshing = tokio::spawn({
         let login = login.clone();
@@ -393,7 +395,7 @@ fn a_level_carries_over_to_a_model_that_has_it() {
             ..ModelChoice::default()
         },
     ];
-    let effort = |model: &str, wanted: Option<&str>| chatgpt::effort_for(&models, model, wanted);
+    let effort = |model: &str, wanted: Option<&str>| effort_for(&models, model, wanted);
     assert_eq!(effort("deep", Some("xhigh")).as_deref(), Some("xhigh"));
     // Not there: the model's own, which is sent as nothing if not known.
     assert_eq!(effort("deep", Some("high")).as_deref(), Some("medium"));
@@ -402,14 +404,18 @@ fn a_level_carries_over_to_a_model_that_has_it() {
     assert_eq!(effort("deep", None), None);
     // A model not listed, or no list at all, keeps what was chosen.
     assert_eq!(effort("other", Some("xhigh")).as_deref(), Some("xhigh"));
-    let none = chatgpt::effort_for(&[], "deep", Some("high"));
+    let none = effort_for(&[], "deep", Some("high"));
     assert_eq!(none.as_deref(), Some("high"));
 }
 
 struct Fixed;
 
 impl Tokens for Fixed {
-    async fn access_token(&self) -> anyhow::Result<AuthContext> {
+    async fn access_token(
+        &self,
+        _: runner_core::Provider,
+        _: Option<runner_core::RejectedToken>,
+    ) -> anyhow::Result<AuthContext> {
         Ok(access())
     }
 }
@@ -459,8 +465,9 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
         )),
         sse(&reply("Again.")),
     ]);
-    let model = ChatGpt {
+    let model = RunModel {
         tokens: Fixed,
+        run_id: "test".into(),
         http: DynHttpClient::new(mock.clone()),
         model: "gpt-test".into(),
         effort: Some("xhigh".into()),
@@ -468,7 +475,7 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
     let heard = std::sync::Mutex::new(Vec::new());
     let cancel = CancellationToken::new();
     let ask = |request: CompletionRequest| {
-        let request = request.additional_params(model.thinking());
+        let request = model.configure(request, &[]);
         model.ask(request, &cancel, |heard_now| {
             if let Heard::Live(live) = heard_now {
                 heard.lock().unwrap().push(live);
@@ -530,11 +537,15 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
     assert!(input.contains("sealed-thinking"), "{input}");
 
     // A model left to think as it does by default is sent no level.
-    let plain = ChatGpt {
+    let plain = RunModel {
         effort: None,
         ..model
     };
-    assert_eq!(plain.thinking(), json!({"reasoning": {"summary": "auto"}}));
+    let request = plain.configure(CompletionRequest::new("hi"), &[]);
+    assert_eq!(
+        request.additional_params.unwrap()["reasoning"],
+        json!({"summary": "auto"})
+    );
 }
 
 #[tokio::test]
@@ -546,8 +557,9 @@ async fn a_reached_limit_is_not_asked_again() {
         http_client::StatusCode::TOO_MANY_REQUESTS,
         body.to_string(),
     )]);
-    let model = ChatGpt {
+    let model = RunModel {
         tokens: Fixed,
+        run_id: "test".into(),
         http: DynHttpClient::new(mock.clone()),
         model: "gpt-test".into(),
         effort: None,

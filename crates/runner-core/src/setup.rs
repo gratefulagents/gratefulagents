@@ -18,10 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::ModelChoice;
 use crate::connectors::{self, Connector};
 use crate::event::{Call, ToolStatus};
 use crate::mcp::{self, Server, Servers, Start, Status};
+use crate::model::ModelChoice;
 use crate::rules::{self, Rule};
 use crate::skills::{self, Skill};
 use crate::tools::{Decider, Question, visible};
@@ -87,7 +87,7 @@ pub trait Setup: Send + Sync {
 pub struct Defaults {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// How hard the model thinks, as ChatGPT names the level. None leaves it
+    /// How hard the model thinks, as the provider names the level. None leaves it
     /// to the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,

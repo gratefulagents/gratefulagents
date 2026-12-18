@@ -8,15 +8,19 @@
 pub mod agent;
 pub mod changes;
 pub mod chatgpt;
+pub mod claude;
 pub mod commands;
 pub mod connectors;
 pub mod event;
 pub mod github;
+pub mod login;
 pub mod mcp;
+pub mod model;
 pub mod pack;
 pub mod patch;
 pub mod picture;
 pub mod plan;
+mod provider;
 pub mod public;
 pub mod review;
 pub mod rules;
@@ -35,6 +39,7 @@ use rig_core::providers::auth::AuthContext;
 
 use event::{Event, Image, Live, Outcome};
 use picture::Picture;
+pub use provider::{ByProvider, Provider};
 
 /// One run's saved state, as its agent sees it. The agent is the only writer
 /// of a run's events, so their order is the order things happened.
@@ -98,16 +103,38 @@ pub trait Store: Send + Sync {
     }
 }
 
-/// Where the agent gets its ChatGPT access token. Asked before every model
+/// Where the agent gets its provider’s access token. Asked before every model
 /// call, so a long run outlives any one token.
 pub trait Tokens: Send + Sync {
-    fn access_token(&self) -> impl Future<Output = Result<AuthContext>> + Send;
+    fn access_token(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> impl Future<Output = Result<AuthContext>> + Send;
 
-    /// The models this sign-in offers. On the Mac the menu keeps a recent list.
+    /// Only models on this turn's subscription. On the Mac the menu keeps a recent list.
     fn models(
         &self,
+        provider: Provider,
         http: &DynHttpClient,
-    ) -> impl Future<Output = Result<Vec<chatgpt::ModelChoice>>> + Send {
-        async { chatgpt::models(&self.access_token().await?, http).await }
+    ) -> impl Future<Output = Result<Vec<model::ModelChoice>>> + Send {
+        async move { model::models(provider, &self.access_token(provider, None).await?, http).await }
+    }
+}
+
+/// A fingerprint of the access token the provider just refused. A second
+/// caller reporting the same refusal must not rotate a new token again.
+/// Only this digest goes back to the server, never a bearer credential.
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
+pub struct RejectedToken([u8; 32]);
+
+impl RejectedToken {
+    pub fn of(token: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        Self(Sha256::digest(token.as_bytes()).into())
+    }
+
+    pub fn matches(self, token: &str) -> bool {
+        self == Self::of(token)
     }
 }

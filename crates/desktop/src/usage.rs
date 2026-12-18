@@ -1,5 +1,5 @@
 //! How much is used: of the conversation, before it is condensed, by the
-//! run, in tokens, and of the ChatGPT plan, in its windows of time. Quiet
+//! run, in tokens, and of the subscription, in its windows of time. Quiet
 //! beside the message box, with the details a click away. The user pays by
 //! plan, so no money is shown.
 
@@ -12,15 +12,17 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::chatgpt::{COMPACT_AT, Limits, Window, when};
+use runner_core::Provider;
+use runner_core::chatgpt::COMPACT_AT;
 use runner_core::event::Usage;
+use runner_core::model::{Limits, ModelChoice, Window, when};
 
-use crate::app::{Abort, App, SignIn};
+use crate::app::{Abort, App};
 use crate::runs::Place;
 use crate::sidebar;
 use crate::theme;
 
-/// How long what ChatGPT said of the plan is taken to be all there is.
+/// How long what the provider said of the plan is taken to be all there is.
 const FRESH: Duration = Duration::from_secs(60);
 /// Older than this, it says when it was found out.
 const OLD: i64 = 5 * 60;
@@ -30,7 +32,7 @@ const NEARLY: f64 = 90.0;
 /// What is known of the plan, where runs work.
 #[derive(Default)]
 pub struct Plans {
-    known: HashMap<Place, Known>,
+    known: HashMap<(Place, Provider), Known>,
 }
 
 #[derive(Default)]
@@ -72,40 +74,49 @@ pub fn window_name(minutes: Option<i64>) -> String {
 
 /// How full the conversation is, from 0 to 100, compared with where it is
 /// condensed.
-pub fn fullness(context: u64) -> u64 {
-    (context * 100 / u64::from(COMPACT_AT)).min(100)
+pub fn fullness(context: u64, at: u32) -> u64 {
+    (context.saturating_mul(100) / u64::from(at)).min(100)
+}
+
+/// Show a percentage only where the agent actually requests compaction.
+fn compact_at(model: &str, listed: Option<&ModelChoice>) -> Option<u32> {
+    if let Some(choice) = listed {
+        return choice.compact_at.filter(|&at| at > 0);
+    }
+    match Provider::for_model(model) {
+        Provider::ChatGpt => Some(COMPACT_AT),
+        Provider::Claude if runner_core::claude::compacts(model) => {
+            Some(runner_core::claude::COMPACT_AT)
+        }
+        Provider::Claude => None,
+    }
 }
 
 impl App {
-    /// Where the run shown, or the next new one, works.
-    fn usage_place(&self, cx: &gpui_kit::App) -> Place {
-        match self.shown_run(cx) {
-            Some(run) => run.id.place,
-            None => self.place,
-        }
-    }
-
     /// Find out what is left of the plan where runs work, unless that was
     /// just done.
     pub(crate) fn read_limits(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.sign_in, SignIn::In) {
+        let Some((place, model)) = self.selection(cx) else {
+            return;
+        };
+        let provider = Provider::for_model(model);
+        if !self.can_use(place, provider) {
             return;
         }
-        let place = self.usage_place(cx);
-        let known = self.plans.known.entry(place).or_default();
+        let known = self.plans.known.entry((place, provider)).or_default();
         let fresh = known.asked.is_some_and(|asked| asked.elapsed() < FRESH);
         if fresh || known.reading.is_some() {
             return;
         }
         known.asked = Some(Instant::now());
         let runs = self.runs.clone();
-        let work = tokio::spawn(async move { runs.limits(place).await });
+        let work = tokio::spawn(async move { runs.limits(place, provider).await });
         let stop = Abort(work.abort_handle());
         known.reading = Some(cx.spawn(async move |this, cx| {
             let _stop = stop;
             let read = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
-                let known = this.plans.known.entry(place).or_default();
+                let known = this.plans.known.entry((place, provider)).or_default();
                 known.reading = None;
                 match read {
                     Ok(limits) => {
@@ -122,20 +133,23 @@ impl App {
 
     /// Ask again after a turn, which used some.
     pub(crate) fn limits_changed(&mut self, place: Place) {
-        if let Some(known) = self.plans.known.get_mut(&place) {
-            known.asked = None;
+        for provider in Provider::ALL {
+            if let Some(known) = self.plans.known.get_mut(&(place, provider)) {
+                known.asked = None;
+            }
         }
     }
 
     /// A quiet gauge beside the model: how full the conversation is, and a
     /// sign when the plan is nearly used up. The details open from it.
     pub(crate) fn render_usage(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !matches!(self.sign_in, SignIn::In) {
+        let (place, model) = self.selection(cx)?;
+        let provider = Provider::for_model(model);
+        if !self.can_use(place, provider) {
             return None;
         }
         let theme = cx.theme().clone();
-        let place = self.usage_place(cx);
-        let known = self.plans.known.get(&place);
+        let known = self.plans.known.get(&(place, provider));
         let limits = known.and_then(|known| known.limits.clone());
         let shown = self.shown.as_ref().map(|shown| shown.read(cx));
         let (spent, context) = match shown {
@@ -145,7 +159,10 @@ impl App {
         let tight = limits.as_ref().is_some_and(|limits| {
             limits.reached || limits.windows.iter().any(|w| w.used_percent >= NEARLY)
         });
-        let full = context.map(fullness);
+        let compact_at = compact_at(model, self.models.choice(model));
+        let full = context
+            .zip(compact_at)
+            .map(|(context, at)| fullness(context, at));
         let label = full.map(|full| format!("{full}%"));
         let said = match (&label, tight) {
             (Some(label), false) => format!("Usage: the conversation is {label} full"),
@@ -169,6 +186,8 @@ impl App {
             .accessibility_label(said)
             .tooltip("How much is used");
         let details = Details {
+            compact_at,
+            provider,
             spent,
             context,
             limits,
@@ -192,6 +211,8 @@ impl App {
 /// What the details say.
 #[derive(Clone)]
 struct Details {
+    compact_at: Option<u32>,
+    provider: Provider,
     spent: Option<Usage>,
     context: Option<u64>,
     limits: Option<Limits>,
@@ -205,16 +226,22 @@ impl Details {
         let heading = |text: &'static str| div().font_weight(FontWeight::MEDIUM).child(text);
         let mut parts = Vec::new();
         if let Some(context) = self.context {
-            let line = format!(
-                "{} of {} tokens. Past that, the earlier steps are condensed to make room.",
-                tokens(context),
-                tokens(u64::from(COMPACT_AT))
-            );
+            let line = match self.compact_at {
+                Some(at) => format!(
+                    "{} of {} tokens. Past that, the earlier steps are condensed to make room.",
+                    tokens(context),
+                    tokens(u64::from(at))
+                ),
+                None => format!("{} tokens at the last reply.", tokens(context)),
+            };
+            let gauge = self
+                .compact_at
+                .map(|at| bar(fullness(context, at) as f64, false, cx));
             parts.push(
                 v_flex()
                     .gap_1()
                     .child(heading("Conversation"))
-                    .child(bar(fullness(context) as f64, false, cx))
+                    .children(gauge)
                     .child(theme::note(cx).child(line)),
             );
         }
@@ -237,7 +264,10 @@ impl Details {
                     .child(theme::note(cx).child(format!("{wrote}."))),
             );
         }
-        let mut plan = v_flex().gap_1().child(heading("ChatGPT plan"));
+        let mut plan = v_flex().gap_1().child(heading(match self.provider {
+            Provider::ChatGpt => "ChatGPT plan",
+            Provider::Claude => "Claude Code plan",
+        }));
         match (&self.limits, &self.problem) {
             (Some(limits), _) => {
                 if limits.reached {
@@ -253,12 +283,12 @@ impl Details {
                     plan = plan.child(self.render_window(window, cx));
                 }
                 if limits.windows.is_empty() && !limits.reached {
-                    plan = plan.child(theme::note(cx).child("ChatGPT says no limit for now."));
+                    plan = plan.child(theme::note(cx).child("No limit reported."));
                 }
                 let age = sidebar::now() / 1000 - limits.at;
                 if age > OLD || self.problem.is_some() {
                     let ago = sidebar::ago(limits.at * 1000, sidebar::now());
-                    plan = plan.child(theme::note(cx).child(format!("As ChatGPT said {ago} ago.")));
+                    plan = plan.child(theme::note(cx).child(format!("Checked {ago} ago.")));
                 }
             }
             (None, Some(problem)) => {
@@ -267,7 +297,7 @@ impl Details {
             }
             (None, None) => {
                 let said = match self.reading {
-                    true => "Asking ChatGPT…",
+                    true => "Checking the plan…",
                     false => "Not known yet.",
                 };
                 plan = plan.child(theme::note(cx).child(said));
@@ -322,7 +352,25 @@ fn bar(percent: f64, warn: bool, cx: &gpui_kit::App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{fullness, tokens, window_name};
+    use super::{compact_at, fullness, tokens, window_name};
+
+    #[test]
+    fn the_gauge_follows_the_model_not_the_other_subscription() {
+        use runner_core::{chatgpt, claude};
+
+        assert_eq!(compact_at("gpt-test", None), Some(chatgpt::COMPACT_AT));
+        let default = claude::DEFAULT_MODEL;
+        assert_eq!(compact_at(default, None), Some(claude::COMPACT_AT));
+        assert_eq!(compact_at("claude-unknown", None), None);
+
+        let mut listed = super::ModelChoice {
+            id: default.into(),
+            ..super::ModelChoice::default()
+        };
+        assert_eq!(compact_at(default, Some(&listed)), None);
+        listed.compact_at = Some(100_000);
+        assert_eq!(compact_at(default, Some(&listed)), Some(100_000));
+    }
 
     #[test]
     fn counts_and_windows_are_short_and_plain() {
@@ -342,7 +390,7 @@ mod tests {
             ["5 hours", "Week", "Day", "3 days", "90 minutes", "Plan"]
         );
         assert_eq!(
-            [0, 120_000, 240_000, 300_000].map(fullness),
+            [0, 120_000, 240_000, 300_000].map(|c| fullness(c, super::COMPACT_AT)),
             [0, 50, 100, 100]
         );
     }

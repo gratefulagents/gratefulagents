@@ -29,16 +29,19 @@ use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
-use runner_core::chatgpt::{self, ChatGpt, Limits, Login, ModelChoice};
+use runner_core::claude;
 use runner_core::commands::{Commands, printed, stopped_by_user, stopped_one};
 use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
 };
+use runner_core::login::Login;
 use runner_core::mcp::Servers;
+use runner_core::model::{self, Limits, ModelChoice, RunModel};
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
 use runner_core::subagents::{self, Stops};
 use runner_core::tools::Tools;
+use runner_core::{ByProvider, Provider, RejectedToken};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -56,7 +59,8 @@ pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
 /// The name of our folder among those of other apps.
 const HOME: &str = "grateful-next";
-/// How long the models ChatGPT listed are taken to be all there are.
+type ModelCache = tokio::sync::Mutex<Option<(Instant, RejectedToken, Vec<ModelChoice>)>>;
+/// How long to keep each subscription's model list.
 const MODELS_FOR: Duration = Duration::from_secs(300);
 /// How long a run that is being deleted has to stop.
 const STOP_TIME: Duration = Duration::from_secs(10);
@@ -79,10 +83,18 @@ pub enum Update {
     Waiting(Vec<String>),
 }
 
-/// Where runs here get their ChatGPT access tokens instead of from the
+/// Where runs here get their access tokens instead of from the
 /// sign-in kept here: a server that keeps the sign-in for this machine.
 pub trait TokenSource: Send + Sync + 'static {
-    fn access_token(&self) -> Pin<Box<dyn Future<Output = Result<AuthContext>> + Send + '_>>;
+    /// The last status the server reported, without asking it for a token.
+    fn signed_in(&self) -> bool {
+        true
+    }
+
+    fn access_token(
+        &self,
+        rejected: Option<RejectedToken>,
+    ) -> Pin<Box<dyn Future<Output = Result<AuthContext>> + Send + '_>>;
 }
 
 #[derive(Clone)]
@@ -94,8 +106,8 @@ struct Inner {
     /// Where the copies that runs work in are.
     copies: PathBuf,
     http: DynHttpClient,
-    login: Login,
-    tokens: Mutex<Option<Arc<dyn TokenSource>>>,
+    login: ByProvider<Login>,
+    tokens: ByProvider<Mutex<Option<Arc<dyn TokenSource>>>>,
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// The MCP servers of each run that is working or asking.
     servers: Mutex<HashMap<String, Arc<Servers>>>,
@@ -103,8 +115,8 @@ struct Inner {
     commands: Mutex<HashMap<String, Arc<Commands>>>,
     /// Those started to see how they are.
     checks: Mutex<Vec<Weak<Servers>>>,
-    /// The models ChatGPT last listed, and when.
-    models: tokio::sync::Mutex<Option<(Instant, Vec<ModelChoice>)>>,
+    /// Model lists are private to the account that requested them.
+    models: ByProvider<ModelCache>,
     signals: broadcast::Sender<Signal>,
     tasks: TaskTracker,
     /// Cancelled when the app ends.
@@ -184,14 +196,14 @@ impl Service {
             db,
             home: home.to_owned(),
             copies: worktree::copies_in(home),
-            login: Login::open(home, http.clone()),
-            tokens: Mutex::default(),
+            login: ByProvider::new(|provider| Login::open(provider, home, http.clone())),
+            tokens: ByProvider::default(),
             http,
             running: Mutex::default(),
             servers: Mutex::default(),
             commands: Mutex::default(),
             checks: Mutex::default(),
-            models: tokio::sync::Mutex::default(),
+            models: ByProvider::default(),
             signals: broadcast::channel(4096).0,
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
@@ -201,48 +213,96 @@ impl Service {
         }))
     }
 
-    pub fn login(&self) -> &Login {
-        &self.0.login
+    pub fn login(&self, provider: Provider) -> &Login {
+        &self.0.login[provider]
     }
 
     /// Have runs here get their access tokens from `source`, or with None
     /// from the sign-in kept here again. Runs under way switch at their next
     /// model call.
-    pub fn set_tokens(&self, source: Option<Arc<dyn TokenSource>>) {
-        *lock(&self.0.tokens) = source;
+    pub fn set_tokens(&self, provider: Provider, source: Option<Arc<dyn TokenSource>>) {
+        *lock(&self.0.tokens[provider]) = source;
     }
 
-    /// The models the user's plan offers, best first.
+    pub fn signed_in(&self, provider: Provider) -> bool {
+        let source = lock(&self.0.tokens[provider]).clone();
+        source.map_or_else(
+            || self.login(provider).is_signed_in(),
+            |source| source.signed_in(),
+        )
+    }
+
+    /// A failed lookup must not hide the other subscription's choices.
     pub async fn models(&self) -> Result<Vec<ModelChoice>> {
-        let mut listed = self.0.models.lock().await;
-        if let Some((at, models)) = &*listed
+        let available = |provider| async move {
+            if !self.signed_in(provider) {
+                return Ok(Vec::new());
+            }
+            self.provider_models(provider).await
+        };
+        let (chatgpt, claude) =
+            tokio::join!(biased; available(Provider::ChatGpt), available(Provider::Claude));
+        let models = match (chatgpt, claude) {
+            (Ok(mut chatgpt), Ok(claude)) => {
+                chatgpt.extend(claude);
+                chatgpt
+            }
+            (Ok(list), Err(_)) | (Err(_), Ok(list)) if !list.is_empty() => list,
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
+        ensure!(!models.is_empty(), "sign in to list models");
+        Ok(models)
+    }
+
+    async fn provider_models(&self, provider: Provider) -> Result<Vec<ModelChoice>> {
+        let mut listed = self.0.models[provider].lock().await;
+        let access =
+            runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None).await?;
+        let fingerprint = RejectedToken::of(access.api_key.expose());
+        if let Some((at, key, models)) = &*listed
+            && *key == fingerprint
             && !models.is_empty()
             && at.elapsed() < MODELS_FOR
         {
             return Ok(models.clone());
         }
-        let access = runner_core::Tokens::access_token(&RunTokens(self.0.clone())).await?;
-        let models = chatgpt::models(&access, &self.0.http).await?;
-        *listed = Some((Instant::now(), models.clone()));
+        let models = model::models(provider, &access, &self.0.http).await?;
+        *listed = Some((Instant::now(), fingerprint, models.clone()));
         Ok(models)
     }
 
-    /// What is left of the user's ChatGPT plan, as ChatGPT says now.
-    pub async fn limits(&self) -> Result<Limits> {
-        let access = runner_core::Tokens::access_token(&RunTokens(self.0.clone())).await?;
+    /// Select a model for a new run, keeping a custom default whenever
+    /// its provider is available.
+    pub fn available_model<'a>(&self, preferred: &'a str) -> &'a str {
+        if !self.signed_in(Provider::for_model(preferred))
+            && let Some(only) = Provider::ALL.into_iter().find(|&p| self.signed_in(p))
+        {
+            return only.default_model();
+        }
+        preferred
+    }
+
+    /// What is left of the selected subscription.
+    pub async fn limits(&self, provider: Provider) -> Result<Limits> {
+        let access =
+            runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None).await?;
         let (token, account) = (access.api_key.expose(), access.account_id.as_deref());
-        chatgpt::limits(token, account, &self.0.http).await
+        model::limits(provider, token, account, &self.0.http).await
     }
 
     /// How hard a new run with `model` thinks: the level last chosen, if the
     /// model has it as the models were last listed, else the model's own.
     pub fn effort_for(&self, model: &str) -> Option<String> {
         let wanted = self.defaults().ok()?.effort;
+        let provider = Provider::for_model(model);
         // Not while they are being listed, which can take long.
-        let listed = self.0.models.try_lock().ok();
+        let listed = self.0.models[provider].try_lock().ok();
         let models = listed.as_ref().and_then(|listed| listed.as_ref());
-        let models = models.map_or(&[][..], |(_, models)| models);
-        chatgpt::effort_for(models, model, wanted.as_deref())
+        if models.is_none() && provider == Provider::Claude {
+            return model::effort_for(&claude::models(), model, wanted.as_deref());
+        }
+        let models = models.map_or(&[][..], |(_, _, models)| models);
+        model::effort_for(models, model, wanted.as_deref())
     }
 
     /// Start a run in the directory `workspace`.
@@ -252,6 +312,8 @@ impl Service {
         model: &str,
         prompt: impl Into<Message>,
     ) -> Result<Run> {
+        let model = model.trim();
+        ensure!(!model.is_empty(), "choose a model");
         let prompt = checked(workspace, prompt.into())?;
         let workspace = workspace
             .to_str()
@@ -489,9 +551,16 @@ impl Service {
     /// Have a run use `model`. An agent at work goes on with the one it has
     /// until it is done.
     pub async fn set_run_model(&self, run: &str, model: &str) -> Result<()> {
+        self.set_run_choice(run, model, None).await
+    }
+
+    /// Save both together so a turn cannot start between the two changes.
+    pub async fn set_run_choice(&self, run: &str, model: &str, effort: Option<&str>) -> Result<()> {
         let model = model.trim();
         ensure!(!model.is_empty(), "choose a model");
-        self.0.db.change_run(run, None, Some(model), None).await?;
+        let effort = effort.map(str::trim);
+        ensure!(effort != Some(""), "choose how hard the model thinks");
+        self.0.db.change_run(run, None, Some(model), effort).await?;
         self.0.changed(run);
         Ok(())
     }
@@ -750,11 +819,12 @@ impl Service {
             workspace: PathBuf::from(&run.workspace),
             noted: Arc::default(),
         };
-        let model = ChatGpt {
+        let model = RunModel {
             tokens: RunTokens(self.0.clone()),
             http: self.0.http.clone(),
             model: run.model.clone(),
             effort: run.effort.clone(),
+            run_id: run.id.clone(),
         };
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);
@@ -923,19 +993,25 @@ impl Inner {
 struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
-    async fn models(&self, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
-        Service(self.0.clone()).models().await
+    async fn models(&self, provider: Provider, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
+        Service(self.0.clone()).provider_models(provider).await
     }
 
-    async fn access_token(&self) -> Result<AuthContext> {
-        let source = lock(&self.0.tokens).clone();
+    async fn access_token(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AuthContext> {
+        let source = lock(&self.0.tokens[provider]).clone();
         match source {
-            Some(source) => source.access_token().await,
+            Some(source) => source.access_token(rejected).await,
             // Read again each time: an app may have signed in or out since,
             // in another process.
-            None => Ok(Login::open(&self.0.home, self.0.http.clone())
-                .access_token()
-                .await?),
+            None => {
+                Login::open(provider, &self.0.home, self.0.http.clone())
+                    .access_after(rejected)
+                    .await
+            }
         }
     }
 }

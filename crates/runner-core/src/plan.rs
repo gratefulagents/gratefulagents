@@ -13,7 +13,7 @@ use rig_core::completion::ToolDefinition;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::event::{self, Call, Event};
+use crate::event::{Call, Event};
 
 pub const TOOL: &str = "update_plan";
 /// The most steps a plan may have.
@@ -110,9 +110,9 @@ pub fn current(events: &[Event]) -> Option<Vec<Step>> {
 
 /// What to remind the model of, if the conversation was condensed since it
 /// last set a plan that is not done.
-pub fn note(events: &[Event]) -> Option<String> {
+pub(crate) fn note(events: &[Event], current: &[Event]) -> Option<String> {
     let (at, plan) = last(events)?;
-    let since = events.len() - event::current(events).len();
+    let since = events.len() - current.len();
     if at >= since || plan.iter().all(|step| step.status == Status::Completed) {
         return None;
     }
@@ -151,6 +151,7 @@ mod tests {
             }],
             usage: Default::default(),
             compacted: false,
+            paused: false,
             native: Value::Null,
         }
     }
@@ -164,6 +165,7 @@ mod tests {
             calls: Vec::new(),
             usage: Default::default(),
             compacted: true,
+            paused: false,
             native,
         }
     }
@@ -182,11 +184,15 @@ mod tests {
         ];
         let now = current(&events).unwrap();
         assert_eq!(now[1].status, Status::InProgress, "not the one refused");
-        assert_eq!(note(&events), None, "the model still sees it");
+        assert_eq!(
+            note(&events, crate::event::current(&events)),
+            None,
+            "the model still sees it"
+        );
 
         let mut events = events;
         events.push(condensed());
-        let told = note(&events).unwrap();
+        let told = note(&events, crate::event::current(&events)).unwrap();
         assert!(told.contains("[x] Read\n[~] Fix"), "{told}");
 
         let refused = Call {
@@ -200,6 +206,10 @@ mod tests {
         let done = json!([{"step": "Read", "status": "completed"}, {"step": "Fix", "status": "completed"}]);
         events.push(plan("p4", done));
         events.push(condensed());
-        assert_eq!(note(&events), None, "nothing left to do");
+        assert_eq!(
+            note(&events, crate::event::current(&events)),
+            None,
+            "nothing left to do"
+        );
     }
 }

@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use runner_core::chatgpt::ModelChoice;
 use runner_core::connectors;
 use runner_core::mcp::{self, Config, Server, Start};
+use runner_core::model::ModelChoice;
 use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};
@@ -257,7 +257,7 @@ impl Setup for RunSetup {
         ));
         text.push_str(&format!(
             "\nNew runs use the model {}, as {} has it.\n",
-            service.defaults()?.model(),
+            service.available_model(service.defaults()?.model()),
             service.settings_file().display()
         ));
         let file = service.instructions_file();
@@ -362,7 +362,9 @@ impl Setup for RunSetup {
     }
 
     async fn defaults(&self) -> Result<Defaults> {
-        self.service.defaults()
+        let mut defaults = self.service.defaults()?;
+        defaults.model = Some(self.service.available_model(defaults.model()).to_owned());
+        Ok(defaults)
     }
 
     async fn models(&self) -> Result<Vec<ModelChoice>> {

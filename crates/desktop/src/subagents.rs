@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
 use gpui_kit::*;
+use runner_core::Provider;
 use runner_core::commands::session_of;
 use runner_core::event::{Call, Event, Outcome, Sender, ToolStatus};
 use runner_core::subagents::{self as engine, TOOL};
@@ -278,6 +279,15 @@ impl Subagent {
     /// The model and level it started with, if that was saved.
     pub fn chosen(&self) -> Option<&engine::Choice> {
         self.choice.as_ref()
+    }
+
+    /// Waking one uses its saved choice, but a turn has only one sign-in.
+    /// An active turn still has the sign-in it started with.
+    pub fn needs_switch(&self, model: &str, at_work: bool) -> Option<Provider> {
+        let provider = Provider::for_model(&self.chosen()?.model);
+        (provider != Provider::for_model(model)
+            && !matches!(self.state(at_work), State::Working | State::Waiting))
+        .then_some(provider)
     }
 
     /// Its saved choice, if it differs from what the run uses now.
@@ -634,6 +644,7 @@ mod tests {
                 ..Usage::default()
             },
             compacted: false,
+            paused: false,
             native: serde_json::Value::Null,
         }
     }
@@ -919,6 +930,28 @@ mod tests {
         assert_eq!(one.choice("kite", Some("high")), Some(&choice));
         assert_eq!(one.choice("owl", Some("low")), Some(&choice));
         assert_eq!(subagents.get("a").unwrap().choice("owl", None), None);
+    }
+
+    #[test]
+    fn waking_a_subagent_needs_its_own_plan_but_not_the_same_model() {
+        let choice = Choice {
+            model: "claude-test".into(),
+            effort: Some("low".into()),
+        };
+        let mut agents = fed(&[
+            (asked(&["a"]), None),
+            (started("a", choice), None),
+            (theirs("a", Event::user("Look.")), None),
+        ]);
+        let one = agents.get("a").unwrap();
+        assert_eq!(one.needs_switch("gpt-test", true), None, "still working");
+        agents.saved(&theirs("a", finished(Outcome::Done)), None);
+        let one = agents.get("a").unwrap();
+        assert_eq!(one.needs_switch("claude-other", false), None);
+        assert_eq!(
+            one.needs_switch("gpt-test", false),
+            Some(super::Provider::Claude)
+        );
     }
 
     #[test]

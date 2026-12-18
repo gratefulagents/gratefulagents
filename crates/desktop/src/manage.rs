@@ -9,13 +9,14 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
-use runner_core::chatgpt::{self, Level, ModelChoice};
+use runner_core::model::{self, Level, ModelChoice};
 use runner_core::setup::Defaults;
 use runner_core::subagents::Choice;
 use runner_core::tools::visible;
+use runner_core::{ByProvider, Provider, claude};
 use service::{Status, Unsaved};
 
-use crate::app::{App, SignIn};
+use crate::app::{Abort, App};
 use crate::runs::{Listed, Place, RunId};
 use crate::theme;
 
@@ -31,10 +32,56 @@ pub struct Models {
 }
 
 impl Models {
+    pub(crate) fn choice(&self, model: &str) -> Option<&ModelChoice> {
+        self.list.iter().find(|choice| choice.id == model)
+    }
+
+    fn has(&self, provider: Provider) -> bool {
+        self.list
+            .iter()
+            .any(|choice| Provider::for_model(&choice.id) == provider)
+    }
+
+    /// Do not mistake missing image information for a model known not to see.
+    fn blind(&self, model: &str) -> Option<SharedString> {
+        let choice = self.choice(model).filter(|choice| !choice.images)?;
+        Some(choice.name.clone().into())
+    }
+
     /// What the user knows `model` by.
     fn name(&self, model: &str) -> SharedString {
-        let known = self.list.iter().find(|choice| choice.id == model);
+        let known = self.choice(model);
         known.map_or(model, |choice| &choice.name).to_owned().into()
+    }
+
+    /// Keep a way back to either account if only one list came through.
+    /// An unlisted run still shows its own model.
+    fn choices(&self, available: ByProvider<bool>, now: &str) -> Vec<ModelChoice> {
+        let mut choices = self.list.clone();
+        choices.retain(|choice| available[Provider::for_model(&choice.id)]);
+        if available.chatgpt && !self.has(Provider::ChatGpt) {
+            choices.insert(
+                0,
+                ModelChoice {
+                    id: Provider::ChatGpt.default_model().into(),
+                    name: "ChatGPT default".into(),
+                    ..ModelChoice::default()
+                },
+            );
+        }
+        if available.claude && !self.has(Provider::Claude) {
+            choices.extend(claude::models());
+        }
+        if !choices.iter().any(|choice| choice.id == now) {
+            let unlisted = ModelChoice {
+                id: now.into(),
+                name: now.into(),
+                images: true,
+                ..ModelChoice::default()
+            };
+            choices.insert(0, unlisted);
+        }
+        choices
     }
 
     /// A subagent's model and level, and how they are read aloud.
@@ -48,7 +95,7 @@ impl Models {
 
     /// The level `model` is to think at when `wanted` was the last one chosen.
     pub(crate) fn effort(&self, model: &str, wanted: Option<&str>) -> Option<String> {
-        chatgpt::effort_for(&self.list, model, wanted)
+        model::effort_for(&self.list, model, wanted)
     }
 }
 
@@ -220,18 +267,32 @@ pub fn ask_text(
 impl App {
     /// Read which models there are to choose from.
     pub(crate) fn read_models(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.sign_in, SignIn::In) {
+        let accounts = self.accounts();
+        // Keep the last image and effort information when switching runs.
+        // A change of account clears it in accounts_changed.
+        if accounts.claude && !self.models.has(Provider::Claude) {
+            self.models.list.extend(claude::models());
+        }
+        if (!accounts.chatgpt && !accounts.claude) || self.models.reading.is_some() {
             return;
         }
         let service = self.runs.service().clone();
         let read = tokio::spawn(async move { service.models().await });
+        let stop = Abort(read.abort_handle());
         self.models.reading = Some(cx.spawn(async move |this, cx| {
+            let _stop = stop;
             let read = read.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
+                this.models.reading = None;
                 match read {
                     Ok(list) => {
                         this.models.list = list;
-                        this.models.problem = None;
+                        // A partial list still works. Let the user retry the
+                        // missing plan without first signing out of the other.
+                        this.models.problem = Provider::ALL
+                            .into_iter()
+                            .find(|&p| accounts[p] && !this.models.has(p))
+                            .map(|p| format!("{}’s model list is unavailable.", p.name()).into());
                     }
                     Err(error) => {
                         let problem = format!("The list is not here: {error:#}.");
@@ -246,25 +307,16 @@ impl App {
 
     /// The name of the model in use, if it is known not to see images.
     pub(crate) fn blind_model(&self, cx: &gpui_kit::App) -> Option<SharedString> {
-        let now = match self.shown_run(cx) {
-            Some(run) => &run.model,
-            None => &*self.model,
-        };
-        let mut known = self.models.list.iter();
-        let model = known.find(|choice| choice.id == *now && !choice.images)?;
-        Some(model.name.clone().into())
+        let (_, model) = self.selection(cx)?;
+        self.models.blind(model)
     }
 
     /// The model in use, and the others to choose from: for the run that is
     /// shown, or for new ones.
     pub(crate) fn render_model(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (place, now) = self.selection(cx)?;
+        let now = now.to_owned();
         let run = self.shown_run(cx);
-        let now = match run {
-            Some(run) => run.model.clone(),
-            None if self.shown.is_none() => self.model.to_string(),
-            // It is not listed yet.
-            None => return None,
-        };
         let about = match run.map(|run| run.status) {
             None => "For new runs",
             Some(Status::Running) => "For this run, after what it does now",
@@ -278,16 +330,8 @@ impl App {
         let run = run.map(|run| run.id.clone());
         let name = self.models.name(&now);
         let app = cx.entity().downgrade();
-        let mut choices = self.models.list.clone();
-        if !choices.iter().any(|choice| choice.id == now) {
-            let unlisted = ModelChoice {
-                id: now.clone(),
-                name: now.clone(),
-                images: true,
-                ..ModelChoice::default()
-            };
-            choices.insert(0, unlisted);
-        }
+        let available = ByProvider::new(|p| self.can_use(place, p));
+        let choices = self.models.choices(available, &now);
         let problem = self.models.problem.clone();
         let button = Button::new("model")
             .ghost()
@@ -361,6 +405,7 @@ impl App {
                 let saved = chosen.and_then(|chosen| runs.service().set_defaults(&chosen));
                 if self.done(saved, cx).is_some() {
                     self.read_model();
+                    self.read_limits(cx);
                 }
             }
         }
@@ -372,25 +417,30 @@ impl App {
     pub(crate) fn render_effort(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.shown_run(cx);
         let (model, now) = match run {
-            Some(run) => (run.model.clone(), run.effort.clone()),
+            Some(run) => (
+                run.model.clone(),
+                self.models.effort(&run.model, run.effort.as_deref()),
+            ),
             None if self.shown.is_none() => {
-                let model = self.model.to_string();
+                let model = self.new_model().to_string();
                 let now = self.models.effort(&model, self.effort.as_deref());
                 (model, now)
             }
             None => return None,
         };
-        let choice = self.models.list.iter().find(|choice| choice.id == model);
+        let choice = self.models.choice(&model);
         if choice.is_some_and(|choice| choice.levels.is_empty()) {
             return None;
         }
         let levels: Vec<Level> = choice
             .map(|choice| choice.levels.clone())
             .unwrap_or_default();
-        // None is sent as nothing, which is the model's own level.
-        let shown = now
-            .clone()
-            .or_else(|| choice.and_then(|choice| choice.default_level.clone()));
+        // With no explicit effort, show only a default the provider lists.
+        // Claude's fallback for an unsupported level is not a declared default.
+        let shown = now.or_else(|| {
+            let choice = choice.filter(|_| Provider::for_model(&model) == Provider::ChatGpt)?;
+            choice.default_level.clone()
+        });
         let label = shown.as_deref().map_or("Default".into(), level_name);
         let about = match run.map(|run| run.status) {
             None => "How hard new runs think",
@@ -682,9 +732,38 @@ fn model_item(choice: &ModelChoice) -> PopupMenuItem {
 
 #[cfg(test)]
 mod tests {
+    use runner_core::{ByProvider, Provider, claude};
     use service::{Unsaved, Worktree};
 
     use super::{Choice, Listed, ModelChoice, Models, Place, RunId, Status, what_goes};
+
+    #[test]
+    fn the_picker_keeps_the_other_plan_and_checks_images_on_the_selected_model() {
+        let mut models = Models {
+            list: claude::models(),
+            ..Models::default()
+        };
+        let both = ByProvider::new(|_| true);
+        let choices = models.choices(both.clone(), claude::DEFAULT_MODEL);
+        assert_eq!(choices[0].id, Provider::ChatGpt.default_model());
+        assert_eq!(models.blind("gpt-test"), None, "not known yet");
+        models.list.push(ModelChoice {
+            id: "gpt-test".into(),
+            name: "Text only".into(),
+            images: false,
+            ..ModelChoice::default()
+        });
+        assert_eq!(models.blind("gpt-test").as_deref(), Some("Text only"));
+        assert_eq!(models.blind(claude::DEFAULT_MODEL), None);
+        let choices = models.choices(both, "gpt-test");
+        assert_eq!(choices.len(), models.list.len());
+        let only = ByProvider::new(|p| p == Provider::Claude);
+        let choices = models.choices(only, claude::DEFAULT_MODEL);
+        assert_eq!(choices, claude::models());
+        models.list.retain(|m| m.id == "gpt-test");
+        let choices = models.choices(ByProvider::new(|_| true), "gpt-test");
+        assert_eq!(choices[1..], claude::models());
+    }
 
     #[test]
     fn levels_have_plain_names() {

@@ -5,17 +5,18 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{StatusCode, header};
 use axum::response::Response;
 use axum::routing::{any, get, post};
+use axum::{Extension, Router};
 use futures_util::stream;
 use runner_core::event::{Event, Place, Sender, kept};
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
+use runner_core::{Provider, RejectedToken};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -64,17 +65,29 @@ pub trait Server: Send + Sync + 'static {
     /// Who holds `token`, or [`Code::Unauthorized`].
     fn caller(&self, token: &str) -> impl Future<Output = Result<Caller>> + Send;
 
-    fn login(&self) -> impl Future<Output = Result<LoginStatus>> + Send;
-    /// Keep `login`, replacing any other.
-    fn push_login(&self, login: PushLogin) -> impl Future<Output = Result<LoginStatus>> + Send;
-    /// Revoke the sign-in and forget it. Does nothing if there is none.
-    fn delete_login(&self) -> impl Future<Output = Result<()>> + Send;
+    fn login(&self, provider: Provider) -> impl Future<Output = Result<LoginStatus>> + Send;
+    /// Keep `login`, replacing only this provider's sign-in.
+    fn push_login(
+        &self,
+        provider: Provider,
+        login: PushLogin,
+    ) -> impl Future<Output = Result<LoginStatus>> + Send;
+    /// Forget this sign-in and revoke it when supported. Does nothing if there is none.
+    fn delete_login(&self, provider: Provider) -> impl Future<Output = Result<()>> + Send;
     /// An access token that works for at least another minute, refreshed
     /// first if need be, or [`Code::SignedOut`].
-    fn access_token(&self) -> impl Future<Output = Result<AccessToken>> + Send;
+    fn access_token(&self, provider: Provider) -> impl Future<Output = Result<AccessToken>> + Send {
+        self.access_after(provider, None)
+    }
+
+    fn access_after(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> impl Future<Output = Result<AccessToken>> + Send;
     /// What is left of the plan the sign-in is on, or [`Code::Unavailable`]
-    /// if ChatGPT could not say.
-    fn limits(&self) -> impl Future<Output = Result<Limits>> + Send;
+    /// if the provider could not say.
+    fn limits(&self, provider: Provider) -> impl Future<Output = Result<Limits>> + Send;
 
     fn github(&self) -> impl Future<Output = Result<GitHubStatus>> + Send;
     /// The access to GitHub it is, if there is any.
@@ -206,7 +219,12 @@ pub trait Server: Send + Sync + 'static {
     /// another runner is in charge, or once this one is to go. Unlike the
     /// rest, `runner` may ask this while the run is not running.
     fn next(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
-    fn runner_token(&self, runner: &Runner) -> impl Future<Output = Result<AccessToken>> + Send;
+    fn runner_token(
+        &self,
+        provider: Provider,
+        runner: &Runner,
+        rejected: Option<RejectedToken>,
+    ) -> impl Future<Output = Result<AccessToken>> + Send;
     /// Make `change` for `runner`, once for each call of its run that asked
     /// for it and that the user allowed ([`crate::allowed`]), and keep it for
     /// the app.
@@ -294,15 +312,29 @@ const MOVE_LIMIT: usize = 96 << 20;
 
 /// Every route in [`routes`], served from `server`.
 pub fn router<S: Server>(server: Arc<S>) -> Router {
+    let sign_in = |provider| {
+        let paths = routes::sign_in(provider);
+        let mut token = get(access_token::<S>);
+        let mut runner = get(runner_token::<S>);
+        if provider == Provider::Claude {
+            token = token.post(rejected_token::<S>);
+            runner = runner.post(rejected_runner_token::<S>);
+        }
+        Router::new()
+            .route(
+                paths.login,
+                get(login::<S>)
+                    .put(push_login::<S>)
+                    .delete(delete_login::<S>),
+            )
+            .route(paths.limits, get(limits::<S>))
+            .route(paths.token, token)
+            .route(paths.runner_token, runner)
+            .layer(Extension(provider))
+    };
     Router::new()
-        .route(
-            routes::LOGIN,
-            get(login::<S>)
-                .put(push_login::<S>)
-                .delete(delete_login::<S>),
-        )
-        .route(routes::LOGIN_TOKEN, get(access_token::<S>))
-        .route(routes::LIMITS, get(limits::<S>))
+        .merge(sign_in(Provider::ChatGpt))
+        .merge(sign_in(Provider::Claude))
         .route(routes::GITHUB_TOKEN, get(github_token::<S>))
         .route(
             routes::GITHUB,
@@ -331,7 +363,6 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::COMMANDS, post(left_running::<S>))
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
-        .route(routes::RUNNER_TOKEN, get(runner_token::<S>))
         .route(routes::SETUP, get(setup::<S>).put(push_setup::<S>))
         .route(
             routes::SETUP_CHANGES,
@@ -371,29 +402,67 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
 
 type Shared<S> = State<Arc<S>>;
 
-async fn login<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
-    Ok(ok(&server.login().await?))
+async fn login<S: Server>(
+    Extension(provider): Extension<Provider>,
+    State(server): Shared<S>,
+    _: User,
+) -> Result<Response> {
+    Ok(ok(&server.login(provider).await?))
 }
 
 async fn push_login<S: Server>(
+    Extension(provider): Extension<Provider>,
     State(server): Shared<S>,
     _: User,
     Json(login): Json<PushLogin>,
 ) -> Result<Response> {
-    Ok(ok(&server.push_login(login).await?))
+    Ok(ok(&server.push_login(provider, login).await?))
 }
 
-async fn delete_login<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
-    server.delete_login().await?;
+async fn delete_login<S: Server>(
+    Extension(provider): Extension<Provider>,
+    State(server): Shared<S>,
+    _: User,
+) -> Result<Response> {
+    server.delete_login(provider).await?;
     Ok(ok(&Empty {}))
 }
 
-async fn access_token<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
-    Ok(ok(&server.access_token().await?))
+async fn access_token<S: Server>(
+    Extension(provider): Extension<Provider>,
+    State(server): Shared<S>,
+    _: User,
+) -> Result<Response> {
+    Ok(ok(&server.access_token(provider).await?))
 }
 
-async fn limits<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
-    Ok(ok(&server.limits().await?))
+async fn rejected_token<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(bad): Json<RejectedToken>,
+) -> Result<Response> {
+    Ok(ok(&server
+        .access_after(Provider::Claude, Some(bad))
+        .await?))
+}
+
+async fn rejected_runner_token<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(bad): Json<RejectedToken>,
+) -> Result<Response> {
+    Ok(ok(&server
+        .runner_token(Provider::Claude, &runner, Some(bad))
+        .await
+        .map_err(deleted)?))
+}
+
+async fn limits<S: Server>(
+    State(server): Shared<S>,
+    Extension(provider): Extension<Provider>,
+    _: User,
+) -> Result<Response> {
+    Ok(ok(&server.limits(provider).await?))
 }
 
 async fn github<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
@@ -593,9 +662,15 @@ async fn next<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<R
     Ok(ok(&NextWork { work }))
 }
 
-async fn runner_token<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
-    let token = server.runner_token(&runner).await.map_err(deleted)?;
-    Ok(ok(&token))
+async fn runner_token<S: Server>(
+    Extension(provider): Extension<Provider>,
+    State(server): Shared<S>,
+    Own(runner): Own,
+) -> Result<Response> {
+    Ok(ok(&server
+        .runner_token(provider, &runner, None)
+        .await
+        .map_err(deleted)?))
 }
 
 async fn setup<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {

@@ -12,8 +12,9 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
-use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse};
+use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
+use runner_core::Provider::ChatGpt;
 use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
 use runner_core::picture::{MAX_IMAGES, Message, Picture};
 use runner_core::setup::Defaults;
@@ -82,6 +83,23 @@ impl Fixture {
         models: &[Value],
     ) -> Self {
         Self::wrapped(Script::new(replies, models), |http| http).await
+    }
+
+    async fn with_claude(
+        replies: impl IntoIterator<Item = MockHttpResponse>,
+        models: impl IntoIterator<Item = MockHttpResponse>,
+    ) -> Self {
+        let mut http = Script::new(
+            replies,
+            &[
+                json!({"slug":"gpt-test","display_name":"GPT","visibility":"list"}),
+                json!({"slug":"claude-impostor","display_name":"Fake","visibility":"list"}),
+            ],
+        );
+        http.claude = SequencedHttpClient::new(models);
+        let fixture = Self::wrapped(http, |http| http).await;
+        signed_in_to_claude(fixture.home.path());
+        fixture
     }
 
     /// As `new`, with `wrap` around the HTTP client the service uses.
@@ -1337,6 +1355,7 @@ async fn a_question_from_before_an_update_is_still_open() {
                 }],
                 usage: Default::default(),
                 compacted: false,
+                paused: false,
                 native: Value::Null,
             },
             Event::Asked {
@@ -1375,6 +1394,7 @@ struct Elsewhere(&'static str);
 impl TokenSource for Elsewhere {
     fn access_token(
         &self,
+        _: Option<runner_core::RejectedToken>,
     ) -> Pin<Box<dyn Future<Output = anyhow::Result<AuthContext>> + Send + '_>> {
         Box::pin(async move {
             Ok(AuthContext {
@@ -1391,11 +1411,11 @@ async fn runs_here_can_get_their_tokens_elsewhere() {
     let fixture = Fixture::new([reply(&[says("One.")]), reply(&[says("Two.")])]).await;
     fixture
         .service
-        .set_tokens(Some(Arc::new(Elsewhere("from-the-server"))));
+        .set_tokens(ChatGpt, Some(Arc::new(Elsewhere("from-the-server"))));
     let run = fixture.start("go").await;
     until(&fixture.service, &run, finished).await;
 
-    fixture.service.set_tokens(None);
+    fixture.service.set_tokens(ChatGpt, None);
     fixture
         .service
         .send_message(&run.id, "again")
@@ -1942,4 +1962,855 @@ async fn a_run_that_waits_for_an_answer_does_not_move() {
         format!("{refused:#}").contains("Answer its question first"),
         "{refused:#}"
     );
+}
+
+/// A streamed Messages reply containing either text or one shell call.
+fn claude_reply(text: Option<&str>) -> MockHttpResponse {
+    let (start, delta, stop) = match text {
+        Some(text) => (
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":text}),
+            "end_turn",
+        ),
+        None => (
+            json!({"type":"tool_use","id":"toolu_1","name":"shell","input":{}}),
+            json!({"type":"input_json_delta","partial_json":json!({
+                "command":"echo ran >> log","sandbox_permissions":"require_escalated","justification":"May I?"
+            }).to_string()}),
+            "tool_use",
+        ),
+    };
+    let events = [
+        json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",
+            "model":runner_core::claude::DEFAULT_MODEL,"content":[], "stop_reason":null,
+            "stop_sequence":null,"usage":{"input_tokens":3,"output_tokens":0,
+                "cache_read_input_tokens":10,"cache_creation_input_tokens":4}}}),
+        json!({"type":"content_block_start","index":0,"content_block":start}),
+        json!({"type":"content_block_delta","index":0,"delta":delta}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ];
+    let body: String = events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    MockHttpResponse::success_typed(body, "text/event-stream")
+}
+
+#[tokio::test]
+async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
+    let fixture = Fixture::new([
+        claude_reply(None),
+        claude_reply(Some(
+            r#"{"decision":"deny","reason":"No log was requested."}"#,
+        )),
+        claude_reply(Some("Done.")),
+        reply(&[says("ChatGPT here.")]),
+    ])
+    .await;
+    signed_in_to_claude(fixture.home.path());
+
+    let run = fixture
+        .service
+        .create_run(
+            fixture.workspace.path(),
+            &format!(" {} ", runner_core::claude::DEFAULT_MODEL),
+            "Say hello",
+        )
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(
+        status(&fixture.service, &run).await,
+        Status::Done,
+        "{updates:?}"
+    );
+    assert_eq!(answers(&updates)[0].1, Answer::No);
+    assert_eq!(times_run(&fixture), 0);
+    assert!(!format!("{updates:?}").contains("claude-only"));
+    let usage = saved(&updates)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Assistant { usage, .. } => Some((usage.input_tokens, usage.output_tokens)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(usage, [(17, 1), (17, 1)]);
+    let chatgpt = fixture.start("Hello").await;
+    until(&fixture.service, &chatgpt, finished).await;
+
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests[..3] {
+        assert_eq!(
+            request.uri,
+            "https://api.anthropic.com/v1/messages?beta=true"
+        );
+        assert_eq!(request.headers["x-claude-code-session-id"], run.id);
+        assert_eq!(request.headers["x-app"], "cli");
+        assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+        assert_eq!(request.headers["authorization"], "Bearer claude-only");
+        assert!(!request.headers.contains_key("x-api-key"));
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+        assert_eq!(
+            request.headers["user-agent"],
+            "claude-cli/2.1.280 (external, cli)"
+        );
+        assert_eq!(
+            request.headers["anthropic-dangerous-direct-browser-access"],
+            "true"
+        );
+        let betas = request.headers["anthropic-beta"].to_str().unwrap();
+        for beta in [
+            "oauth-2025-04-20",
+            "claude-code-20250219",
+            "context-management-2025-06-27",
+            "prompt-caching-scope-2026-01-05",
+            "interleaved-thinking-2025-05-14",
+        ] {
+            assert!(betas.split(',').any(|b| b.trim() == beta), "{betas}");
+        }
+        let received = body(request);
+        assert_eq!(received["model"], runner_core::claude::DEFAULT_MODEL);
+        assert_eq!(
+            received["system"][0]["text"],
+            "You are Claude Code, Anthropic's official CLI for Claude."
+        );
+        assert!(received["system"][1]["text"].is_string());
+        assert_eq!(received["system"][1]["cache_control"]["type"], "ephemeral");
+        assert_eq!(received["max_tokens"], 16_384);
+        assert_eq!(received["stream"], true);
+        assert!(received.get("input").is_none());
+        assert!(received.get("text").is_none());
+        let search = received["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .any(|tool| tool["type"] == "web_search_20250305")
+        });
+        if received["output_config"]["format"].is_object() {
+            assert!(!search);
+            assert!(received.get("context_management").is_none());
+            assert!(received.get("thinking").is_none());
+        } else {
+            assert!(search);
+            assert!(betas.contains("compact-2026-01-12"));
+            assert_eq!(
+                received["context_management"]["edits"][0]["type"],
+                "compact_20260112"
+            );
+        }
+        assert!(!received.to_string().contains("private-refresh"));
+    }
+    assert_eq!(
+        body(&requests[1])["output_config"]["format"]["type"],
+        "json_schema"
+    );
+    let follow_up = body(&requests[2]);
+    let tools = follow_up["tools"].as_array().unwrap();
+    assert_eq!(tools.last().unwrap()["cache_control"]["type"], "ephemeral");
+    let messages = &follow_up["messages"];
+    assert_eq!(messages[1]["role"], "assistant");
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+    assert_eq!(messages[1]["content"][0]["id"], "toolu_1");
+    assert_eq!(messages[2]["role"], "user");
+    let result = &messages[2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(result["tool_use_id"], "toolu_1");
+    assert_eq!(result["is_error"], true);
+    assert_eq!(result["cache_control"]["type"], "ephemeral");
+    assert!(requests[3].uri.ends_with("/responses"));
+    assert!(!requests[3].headers.contains_key("x-claude-code-session-id"));
+    assert_eq!(
+        requests[3].headers["authorization"],
+        format!("Bearer {TOKEN}")
+    );
+    assert!(!requests[3].headers.contains_key("anthropic-beta"));
+
+    // Hosted search has a different wire format. All our own tools must
+    // be offered on both wires, including ones newly added to the agent.
+    let tools = |request: &CapturedHttpRequest| {
+        body(request)["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["type"] == "function" || tool["input_schema"].is_object())
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let claude = tools(&requests[0]);
+    assert_eq!(claude, tools(&requests[3]));
+    for tool in [
+        "shell",
+        "apply_patch",
+        "view_image",
+        "subagent",
+        "update_plan",
+    ] {
+        assert!(claude.contains(tool), "{tool} missing from {claude:?}");
+    }
+}
+
+#[tokio::test]
+async fn claude_asks_the_user_on_request_or_when_review_fails() {
+    for review in [
+        claude_reply(Some(
+            r#"{"decision":"ask","reason":"Check with the user."}"#,
+        )),
+        claude_blocks(
+            &[json!({"type":"text", "text":r#"{"decision":"allow","reason":"Incomplete."}"#})],
+            "refusal",
+        ),
+    ] {
+        let fixture = Fixture::with_claude(
+            [claude_reply(None), review, claude_reply(Some("Done."))],
+            [claude_vision(true)],
+        )
+        .await;
+        let service = &fixture.service;
+        let run = service
+            .create_run(
+                fixture.workspace.path(),
+                runner_core::claude::DEFAULT_MODEL,
+                "Ask before writing.",
+            )
+            .await
+            .unwrap();
+        asked(service, &run, "toolu_1").await;
+        let request = body(&fixture.http.requests()[1]);
+        let schema = &request["output_config"]["format"]["schema"];
+        assert_eq!(
+            schema["properties"]["decision"]["enum"],
+            json!(["allow", "deny", "ask"])
+        );
+        assert!(request.get("tools").is_none());
+        service
+            .answer(&run.id, "toolu_1", Answer::No)
+            .await
+            .unwrap();
+        let updates = until(service, &run, finished).await;
+        assert_eq!(answers(&updates)[0].2, Answerer::User);
+        assert_eq!(times_run(&fixture), 0);
+        assert_eq!(status(service, &run).await, Status::Done);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn claude_edits_a_file_and_checks_it_with_the_same_tools() {
+    let patch = "*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch";
+    let fixture = Fixture::with_claude([
+        claude_blocks(&[json!({"type":"tool_use","id":"toolu_edit","name":"apply_patch","input":{"patch":patch}})], "tool_use"),
+        claude_blocks(&[json!({"type":"tool_use","id":"toolu_check","name":"shell","input":{"command":"cat hello.txt"}})], "tool_use"),
+        claude_reply(Some("Done.")),
+    ], [claude_vision(true)]).await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Make hello.txt saying hi and check it.",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+    assert_eq!(result(&updates, "toolu_edit").0, ToolStatus::Ok);
+    assert!(result(&updates, "toolu_check").1.starts_with("hi\n"));
+    let messages = body(&fixture.http.requests()[2])["messages"].to_string();
+    for expected in ["toolu_edit", "added hello.txt", "toolu_check", "hi\\n"] {
+        assert!(
+            messages.contains(expected),
+            "{expected} is missing from {messages}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_claude_run_never_falls_back_to_chatgpt() {
+    let fixture = Fixture::new([]).await;
+    let run = fixture
+        .service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Hi",
+        )
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert!(
+        matches!(saved(&updates).last(), Some(Event::Finished {outcome: Outcome::Failed {error}}) if error.contains("Claude"))
+    );
+    assert!(fixture.http.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_rejected_claude_token_is_refreshed_and_retried_only_once() {
+    for success in [true, false] {
+        let denied =
+            || MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "rejected-secret");
+        let fixture = Fixture::new([
+            denied(),
+            MockHttpResponse::success(
+                r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#,
+            ),
+            if success {
+                claude_reply(Some("Back."))
+            } else {
+                denied()
+            },
+        ])
+        .await;
+        std::fs::write(
+            fixture.home.path().join("claude.json"),
+            json!({
+                "access_token":"rejected","refresh_token":"refresh-once","expires_at":4102444800_i64
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run = fixture
+            .service
+            .create_run(
+                fixture.workspace.path(),
+                runner_core::claude::DEFAULT_MODEL,
+                "Hi",
+            )
+            .await
+            .unwrap();
+        let updates = until(&fixture.service, &run, finished).await;
+        assert!(!format!("{updates:?}").contains("rejected-secret"));
+        if success {
+            assert_eq!(
+                status(&fixture.service, &run).await,
+                Status::Done,
+                "{updates:?}"
+            );
+        } else {
+            assert!(
+                matches!(saved(&updates).last(), Some(Event::Finished {outcome: Outcome::Failed {error}}) if error.contains("Sign in again"))
+            );
+        }
+        let requests = fixture.http.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].headers["authorization"], "Bearer rejected");
+        assert_eq!(requests[1].uri, runner_core::claude::TOKEN_URL);
+        assert_eq!(body(&requests[1])["refresh_token"], "refresh-once");
+        assert_eq!(requests[2].headers["authorization"], "Bearer new");
+    }
+}
+
+fn signed_in_to_claude(home: &Path) {
+    std::fs::write(
+        home.join("claude.json"),
+        json!({"access_token":"claude-only","refresh_token":"private-refresh",
+            "expires_at":4102444800_i64,"account_id":"claude-account"})
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn switching_to_claude_keeps_the_history_behind_chatgpt_compaction() {
+    let compact = json!({"type":"compaction","id":"cmp_1","encrypted_content":"sealed-history"});
+    let fixture = Fixture::new([
+        reply(&[compact, says("One.")]),
+        claude_reply(Some("Two.")),
+        reply(&[says("Three.")]),
+    ])
+    .await;
+    signed_in_to_claude(fixture.home.path());
+    let service = &fixture.service;
+    let run = fixture.start("Remember green").await;
+    until(service, &run, finished).await;
+    for (model, prompt, after) in [
+        (runner_core::claude::DEFAULT_MODEL, "Go on", 6),
+        ("gpt-test", "Again", 9),
+    ] {
+        service.set_run_model(&run.id, model).await.unwrap();
+        service.send_message(&run.id, prompt).await.unwrap();
+        until(
+            service,
+            &run,
+            |update| matches!(update, Update::Saved { seq, .. } if *seq == after),
+        )
+        .await;
+        assert_eq!(status(service, &run).await, Status::Done);
+    }
+    let requests = fixture.http.requests();
+    let history = body(&requests[1])["messages"].to_string();
+    assert!(history.contains("Remember green"), "{history}");
+    assert!(history.contains("One."));
+    assert!(!history.contains("sealed-history"));
+    let input = body(&requests[2])["input"].to_string();
+    assert!(input.contains("sealed-history"));
+    assert!(input.contains("Two."));
+    assert!(!input.contains("Remember green"));
+}
+
+#[tokio::test]
+async fn model_choices_follow_the_signed_in_accounts_even_while_cached() {
+    let fixture = Fixture::with_claude(
+        [],
+        [
+            MockHttpResponse::success(
+                json!({"data":[
+            {"id":runner_core::claude::DEFAULT_MODEL,"display_name":"Sonnet"},
+            {"id":"gpt-impostor"}
+        ], "has_more":true, "last_id":"cursor&extra"})
+                .to_string(),
+            ),
+            MockHttpResponse::success(
+                json!({"data":[
+                    {"id":runner_core::claude::DEFAULT_MODEL},
+                    {"id":"claude-other","display_name":"Other","capabilities":{
+                        "image_input":{"supported":false},"thinking":{"supported":false}
+                    }}
+                ]})
+                .to_string(),
+            ),
+        ],
+    )
+    .await;
+    let service = &fixture.service;
+    service
+        .login(runner_core::Provider::Claude)
+        .forget()
+        .await
+        .unwrap();
+    assert_eq!(service.models().await.unwrap().len(), 1);
+    signed_in_to_claude(fixture.home.path());
+    let both = service.models().await.unwrap();
+    assert!(both.iter().any(|m| m.id == "gpt-test"));
+    assert!(
+        both.iter()
+            .any(|m| m.id == runner_core::claude::DEFAULT_MODEL)
+    );
+    service.login(ChatGpt).forget().await.unwrap();
+    let only = service.models().await.unwrap();
+    assert!(only.iter().all(|m| m.id.starts_with("claude-")));
+    assert_eq!(
+        service.available_model("gpt-test"),
+        runner_core::claude::DEFAULT_MODEL
+    );
+    assert_eq!(only.len(), 2);
+    assert_eq!(only[1].name, "Other");
+    assert!(!only[1].images && only[1].levels.is_empty());
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    let requests = fixture.http.claude.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].uri, "https://api.anthropic.com/v1/models");
+    assert_eq!(
+        requests[1].uri,
+        "https://api.anthropic.com/v1/models?after_id=cursor%26extra"
+    );
+    for request in &requests {
+        assert_eq!(request.headers["authorization"], "Bearer claude-only");
+        assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+        assert_eq!(request.headers["anthropic-beta"], "oauth-2025-04-20");
+    }
+}
+
+#[tokio::test]
+async fn claude_model_discovery_can_fail_without_losing_either_subscription() {
+    let fixture = Fixture::with_claude(
+        [],
+        [MockHttpResponse::error(
+            http_client::StatusCode::FORBIDDEN,
+            "private-error",
+        )],
+    )
+    .await;
+    let models = fixture.service.models().await.unwrap();
+    assert_eq!(models[0].id, "gpt-test");
+    assert_eq!(models[1..], runner_core::claude::models());
+}
+
+#[tokio::test]
+async fn a_claude_failure_never_saves_the_provider_error_body() {
+    let fixture = Fixture::new([MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"Bearer claude-only private-error"}}"#)]).await;
+    signed_in_to_claude(fixture.home.path());
+    let run = fixture
+        .service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Hello",
+        )
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(status(&fixture.service, &run).await, Status::Failed);
+    let report = format!("{updates:?}");
+    assert!(!report.contains("private-error") && !report.contains("claude-only"));
+    assert!(report.contains("400"));
+    assert_eq!(fixture.http.requests().len(), 1);
+}
+
+/// A complete Messages stream with provider-specific content.
+fn claude_blocks(blocks: &[Value], reason: &str) -> MockHttpResponse {
+    let mut events = vec![json!({"type":"message_start","message":{
+        "id":"msg_test","type":"message","role":"assistant","model":runner_core::claude::DEFAULT_MODEL,
+        "content":[], "usage":{"input_tokens":5,"output_tokens":0,"cache_read_input_tokens":9}
+    }})];
+    for (index, block) in blocks.iter().enumerate() {
+        events.push(json!({"type":"content_block_start","index":index,"content_block":block}));
+        events.push(json!({"type":"content_block_stop","index":index}));
+    }
+    events.push(json!({"type":"message_delta","delta":{"stop_reason":reason,"stop_sequence":null},"usage":{"output_tokens":8}}));
+    events.push(json!({"type":"message_stop"}));
+    let data: String = events
+        .into_iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect();
+    MockHttpResponse::success_typed(data, "text/event-stream")
+}
+
+fn claude_vision(supported: bool) -> MockHttpResponse {
+    MockHttpResponse::success(
+        json!({"data":[{"id": runner_core::claude::DEFAULT_MODEL,
+            "capabilities":{"image_input":{"supported":supported}}
+        }]})
+        .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn claude_skips_images_when_unsupported_or_rejected() {
+    for supported in [false, true] {
+        let mut replies = Vec::new();
+        if supported {
+            replies.push(MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+                r#"{"type":"error","error":{"type":"invalid_request_error","message":"Invalid image data"}}"#));
+        }
+        replies.push(claude_reply(Some("I cannot see it.")));
+        let fixture = Fixture::with_claude(replies, [claude_vision(supported)]).await;
+        let service = &fixture.service;
+        let run = service
+            .create_run(
+                fixture.workspace.path(),
+                runner_core::claude::DEFAULT_MODEL,
+                with_image("What is this?"),
+            )
+            .await
+            .unwrap();
+        let updates = until(service, &run, finished).await;
+        assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+        let requests = fixture.http.requests();
+        assert_eq!(requests.len(), if supported { 2 } else { 1 });
+        assert_eq!(fixture.http.claude.requests().len(), 1);
+        let sent = body(requests.last().unwrap());
+        assert!(
+            sent["messages"]
+                .to_string()
+                .contains("which you cannot see now")
+        );
+        assert!(!sent["tools"].to_string().contains("view_image"));
+    }
+}
+
+#[tokio::test]
+async fn claude_reads_images_thinks_searches_and_cites_its_sources() {
+    let fixture=Fixture::with_claude([claude_blocks(&[
+        json!({"type":"thinking","thinking":"Checking the image.","signature":"signed"}),
+        json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"red"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
+            {"type":"web_search_result","url":"https://example.test/red","title":"Red","encrypted_content":"test-only"}
+        ]}),
+        json!({"type":"text","text":"It's red.","citations":[
+            {"type":"web_search_result_location","url":"https://example.test/red","title":"Red","cited_text":"red","encrypted_index":"fake"}
+        ]}),
+    ],"end_turn"), reply(&[says("Got it.")])], [claude_vision(true)]).await;
+    let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            effort: Some("medium".into()),
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            with_image("Look"),
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+    let events = saved(&updates);
+    assert!(events.iter().any(|event|matches!(event, Event::Browsed{step:Browse::Search{queries}} if queries==&["red"])), "{events:?}");
+    let Some(Event::Assistant {
+        text,
+        native,
+        usage,
+        ..
+    }) = events.iter().find(|e| matches!(e, Event::Assistant { .. }))
+    else {
+        panic!()
+    };
+    assert_eq!(runner_core::event::thinking(native), "Checking the image.");
+    assert!(text.contains("https://example.test/red"), "{text}");
+    assert_eq!(usage.cached_input_tokens, 9);
+    let requests = fixture.http.claude.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].uri, "https://api.anthropic.com/v1/models");
+    assert_eq!(requests[0].headers["authorization"], "Bearer claude-only");
+    let sent = body(&fixture.http.requests()[0]);
+    assert_eq!(sent["thinking"]["type"], "adaptive");
+    assert_eq!(sent["output_config"]["effort"], "medium");
+    let parts = sent["messages"][0]["content"].as_array().unwrap();
+    assert!(
+        parts
+            .iter()
+            .any(|b| b["type"] == "image" && b["source"]["type"] == "base64")
+    );
+    assert!(!sent.to_string().contains("web_fetch"));
+    service.set_run_model(&run.id, "gpt-test").await.unwrap();
+    service.send_message(&run.id, "Continue.").await.unwrap();
+    until(service, &run, |u| ended(u, 7)).await;
+    let gpt = body(&fixture.http.requests()[1]);
+    // This ChatGPT model lists no effort settings. It must not get Claude's.
+    assert_eq!(gpt["reasoning"], json!({"summary":"auto"}));
+    let history = gpt["input"].to_string();
+    assert!(history.contains("It's red."));
+    for private in [
+        "Checking the image.",
+        "test-only",
+        "Sources:",
+        "example.test/red",
+    ] {
+        assert!(!history.contains(private), "{history}");
+    }
+}
+
+#[tokio::test]
+async fn a_paused_claude_search_resumes_from_its_native_blocks() {
+    let blocks = [
+        json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"red"}}),
+        json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
+            {"type":"web_search_result","url":"https://example.test/red","title":"Red","encrypted_content":"test-only"}
+        ]}),
+    ];
+    let fixture = Fixture::with_claude(
+        [
+            claude_blocks(&blocks, "pause_turn"),
+            claude_reply(Some("Found it.")),
+        ],
+        [claude_vision(true)],
+    )
+    .await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Find red.",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    let turns: Vec<_> = saved(&updates)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Assistant { paused, text, .. } => Some((*paused, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(turns, [(true, ""), (false, "Found it.")], "{updates:?}");
+    let request = body(&fixture.http.requests()[1]);
+    let last = request["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "assistant");
+    assert_eq!(last["content"][0]["id"], "srvtoolu_1");
+    assert_eq!(
+        last["content"][1]["content"][0]["encrypted_content"],
+        "test-only"
+    );
+}
+
+#[tokio::test]
+async fn claude_subagents_use_the_same_plan_and_their_own_session() {
+    let child_model = "claude-opus-4-7";
+    let models = json!({"data":[{"id":runner_core::claude::DEFAULT_MODEL},{"id":child_model}]});
+    let fixture=Fixture::with_claude([
+        claude_blocks(&[json!({"type":"tool_use","id":"toolu_child","name":"subagent","input":{
+            "description":"look into it","task":"Check it.","model":child_model,"effort":"xhigh"
+        }})],"tool_use"),
+        claude_reply(Some("Checked.")),claude_reply(Some("Done.")),claude_reply(Some("Done.")),
+    ], [MockHttpResponse::success(models.to_string())]).await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Hand it off.",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+    let requests = fixture.http.requests();
+    assert!(
+        requests
+            .iter()
+            .all(|q| q.headers["authorization"] == "Bearer claude-only"
+                && q.uri.ends_with("/messages?beta=true"))
+    );
+    assert!(fixture.http.models.requests().is_empty());
+    let parent = body(&requests[0]);
+    let menu = parent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "subagent")
+        .unwrap();
+    assert_eq!(
+        menu["input_schema"]["properties"]["model"]["enum"],
+        json!([runner_core::claude::DEFAULT_MODEL, child_model])
+    );
+    let child = requests
+        .iter()
+        .find(|q| q.headers["x-claude-code-session-id"] != run.id)
+        .unwrap();
+    let child = body(child);
+    assert!(child["messages"].to_string().contains("Check it."));
+    assert_eq!(child["model"], child_model);
+    assert_eq!(child["output_config"]["effort"], "xhigh");
+    assert!(
+        saved(&updates)
+            .iter()
+            .any(|event| matches!(event, Event::Reported { .. }))
+    );
+}
+
+#[tokio::test]
+async fn claude_uses_its_own_compaction_on_follow_up() {
+    let fixture = Fixture::new([
+        claude_blocks(
+            &[
+                json!({"type":"tool_use","id":"toolu_plan","name":"update_plan",
+            "input":{"plan":[{"step":"Run checks","status":"in_progress"}]}}),
+            ],
+            "tool_use",
+        ),
+        claude_blocks(
+            &[
+                json!({"type":"compaction","content":"condensed"}),
+                json!({"type":"text","text":"One."}),
+            ],
+            "end_turn",
+        ),
+        claude_reply(Some("Two.")),
+        claude_reply(Some("Three.")),
+        reply(&[says("Four.")]),
+    ])
+    .await;
+    signed_in_to_claude(fixture.home.path());
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Original",
+        )
+        .await
+        .unwrap();
+    until(service, &run, finished).await;
+    service.send_message(&run.id, "More").await.unwrap();
+    until(service, &run, |u| ended(u, 8)).await;
+    service
+        .set_run_model(&run.id, "claude-opus-4-6")
+        .await
+        .unwrap();
+    service
+        .send_message(&run.id, "Another model")
+        .await
+        .unwrap();
+    until(service, &run, |u| ended(u, 11)).await;
+    service.set_run_model(&run.id, "gpt-test").await.unwrap();
+    service.send_message(&run.id, "Again").await.unwrap();
+    until(service, &run, |u| ended(u, 14)).await;
+    let requests = fixture.http.requests();
+    let claude = body(&requests[2])["messages"].to_string();
+    assert!(
+        claude.contains("condensed") && !claude.contains("Original"),
+        "{claude}"
+    );
+    assert!(claude.contains("[~] Run checks"), "{claude}");
+    let opus = body(&requests[3])["messages"].to_string();
+    assert!(
+        opus.contains("Original") && !opus.contains("condensed"),
+        "{opus}"
+    );
+    let gpt = body(&requests[4])["input"].to_string();
+    assert!(
+        gpt.contains("Original") && !gpt.contains("condensed"),
+        "{gpt}"
+    );
+}
+
+#[tokio::test]
+async fn claude_retries_without_unsupported_options_and_preserves_its_tools() {
+    let denied = |message: &str| {
+        MockHttpResponse::error(
+            http_client::StatusCode::BAD_REQUEST,
+            json!({"type":"error","error":{"type":"invalid_request_error","message":message}})
+                .to_string(),
+        )
+    };
+    let fixture = Fixture::new([
+        denied("web_search unavailable"),
+        denied("compact edit unavailable"),
+        claude_reply(Some("Done.")),
+    ])
+    .await;
+    signed_in_to_claude(fixture.home.path());
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Hello",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    let sent = body(&requests[2]);
+    assert!(!sent["tools"].to_string().contains("web_search"));
+    assert!(sent["tools"].to_string().contains("shell"));
+    assert!(sent.get("context_management").is_none());
+    assert!(
+        !requests[2].headers["anthropic-beta"]
+            .to_str()
+            .unwrap()
+            .contains("compact-2026")
+    );
+}
+
+#[tokio::test]
+async fn claude_usage_stays_with_its_own_subscription() {
+    use runner_core::Provider::Claude;
+    let fixture=Fixture::new([
+        MockHttpResponse::success(json!({"five_hour":{"utilization":31.5,"resets_at":"2030-01-01T00:00:00Z"},"seven_day":{"utilization":100.0}}).to_string()),
+        MockHttpResponse::error(http_client::StatusCode::FORBIDDEN,"private-error")
+    ]).await;
+    signed_in_to_claude(fixture.home.path());
+    let limits = fixture.service.limits(Claude).await.unwrap();
+    assert!(limits.reached);
+    assert_eq!(limits.windows[0].used_percent, 31.5);
+    assert_eq!(limits.windows[0].resets_at, Some(1893456000));
+    assert_eq!(limits.windows[1].minutes, Some(10080));
+    let error = fixture.service.limits(Claude).await.unwrap_err();
+    assert!(!format!("{error:#}").contains("private-error"));
+    for request in fixture.http.requests() {
+        assert_eq!(request.uri, "https://api.anthropic.com/api/oauth/usage");
+        assert_eq!(request.headers["authorization"], "Bearer claude-only");
+        assert_eq!(request.headers["anthropic-beta"], "oauth-2025-04-20");
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+    }
 }

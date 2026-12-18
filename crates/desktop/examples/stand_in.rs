@@ -8,8 +8,8 @@
 //!
 //! - `away <seconds>`: answer nothing, as while the server restarts
 //! - `interrupt`: the latest run's pod goes away
-//! - `other`: sign the server in to another ChatGPT account
-//! - `forget`: the server loses its ChatGPT sign-in
+//! - `other [claude]`: sign the server in to another ChatGPT or Claude Code account
+//! - `forget [claude]`: the server loses that sign-in (ChatGPT by default)
 //! - `lose`: lose the reply to the next message sent
 //! - `lose-away <seconds>`: that, and then answer nothing for a while
 
@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use api::testing::TestServer;
 use api::{PushLogin, Run, Runner, RunnerClient, Told};
+use runner_core::Provider::{ChatGpt, Claude};
 use runner_core::Store;
 use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus, said};
 use serde_json::json;
@@ -67,17 +68,19 @@ async fn main() -> anyhow::Result<()> {
                     server.ended(&runner, why).await;
                 }
             }
-            ["other"] => {
+            ["other"] | ["other", "claude"] => {
+                let provider = if words.len() == 1 { ChatGpt } else { Claude };
                 let other = PushLogin {
-                    access_token: "another-account".into(),
-                    refresh_token: "another-refresh".into(),
+                    access_token: format!("another-{}-account", provider.key()),
+                    refresh_token: format!("another-{}-refresh", provider.key()),
                     id_token: None,
                     expires_at: 4_102_444_800,
                     account_id: Some("acct_other".into()),
                 };
-                server.client().push_login(&other).await?;
+                server.client().push_login(provider, &other).await?;
             }
-            ["forget"] => server.client().delete_login().await?,
+            ["forget"] => server.client().delete_login(ChatGpt).await?,
+            ["forget", "claude"] => server.client().delete_login(Claude).await?,
             ["lose"] => server.faults().lose_next_reply("/messages"),
             ["lose-away", seconds] => {
                 let seconds = seconds.parse().unwrap_or(10);
@@ -203,6 +206,7 @@ fn reply(text: &str, calls: Vec<Call>) -> Event {
         calls,
         usage: Default::default(),
         compacted: false,
+        paused: false,
         native: Default::default(),
     }
 }

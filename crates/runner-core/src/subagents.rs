@@ -35,8 +35,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::Store;
-use crate::chatgpt::ModelChoice;
 use crate::event::{self, Call, Event, Image, Live, Outcome, Sender, ToolStatus};
+use crate::model::ModelChoice;
 use crate::picture::Picture;
 
 /// The tool that starts one.
@@ -96,11 +96,11 @@ pub struct Choice {
     pub effort: Option<String>,
 }
 
-/// The choices as the agent sees them, with ChatGPT's own hints about what
+/// The choices as the agent sees them, with the provider's hints about what
 /// each is good at. An effort belongs to one model, not the whole list.
 fn menu(models: &[ModelChoice]) -> String {
     if models.is_empty() {
-        return "ChatGPT's model list is unavailable. Give a model or effort to try the list again, or omit both to inherit.".into();
+        return "The model list is unavailable. Give a model or effort to try the list again, or omit both to inherit.".into();
     }
     let mut menu = String::new();
     for model in models {
@@ -352,7 +352,7 @@ pub(crate) fn finished(id: &str, outcome: Outcome) -> Event {
     }
 }
 
-/// Resolve both settings once. A change to the run or ChatGPT's list must
+/// Resolve both settings once. A change to the run or the provider's list must
 /// not change which model reads a subagent's conversation when it wakes.
 fn choose(
     call: &Call,
@@ -370,7 +370,7 @@ fn choose(
     }
     ensure!(
         !models.is_empty(),
-        "ChatGPT's model list is unavailable. Omit both model and effort to use the run's settings."
+        "The model list is unavailable. Omit both model and effort to use the run's settings."
     );
     let id = wanted.map_or(Some(model), Value::as_str);
     let Some(chosen) = models.iter().find(|item| Some(item.id.as_str()) == id) else {
@@ -572,8 +572,11 @@ pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]
 /// What the agent has to know of its subagents before it goes on, and cannot
 /// tell from the conversation it still has: who is at work, whom the user
 /// gave which of the `names`, and who was there before it was condensed.
-pub(crate) fn note(events: &[Event], names: &BTreeMap<String, String>) -> Option<String> {
-    let current = event::current(events);
+pub(crate) fn note(
+    events: &[Event],
+    current: &[Event],
+    names: &BTreeMap<String, String>,
+) -> Option<String> {
     let each = all(events).into_iter().filter_map(|one| {
         let id = &one.call.id;
         let name = names.get(id);

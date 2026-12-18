@@ -14,10 +14,10 @@ use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::chatgpt::is_web;
 use runner_core::commands::STOPPED_BY_USER;
 use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Place, Sender, Usage};
 use runner_core::mcp::Status;
+use runner_core::model::is_web;
 use runner_core::picture::Picture;
 use runner_core::plan;
 use service::Update;
@@ -168,6 +168,7 @@ impl Kept {
                     .collect(),
                 usage: Usage::default(),
                 compacted: false,
+                paused: false,
                 native: serde_json::Value::Null,
             },
             Event::User { .. } => Event::user(""),
@@ -407,6 +408,7 @@ impl Transcript {
                 compacted,
                 native,
                 usage,
+                ..
             } => {
                 self.count(usage);
                 self.thought(&event::thinking(&native), cx);
@@ -1871,6 +1873,7 @@ mod tests {
             }],
             usage: Default::default(),
             compacted: false,
+            paused: false,
             native: serde_json::Value::Null,
         };
         let finished = || Event::Finished {

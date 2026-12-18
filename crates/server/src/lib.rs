@@ -9,7 +9,7 @@
 //!   order for each run by whichever copy gets to them first, so a crash
 //!   loses none. A restart interrupts nothing: pods keep trying for five
 //!   minutes.
-//! - **The ChatGPT sign-in** is refreshed here only, under its row's lock, and
+//! - **Each sign-in** is refreshed here only, under its row's lock, and
 //!   kept sealed.
 //! - **The GitHub token** is kept sealed too, and lent to the runs' pods.
 
@@ -45,6 +45,7 @@ use axum::routing::get;
 use runner_core::event::Event;
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
+use runner_core::{ByProvider, Provider, RejectedToken};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use tokio::net::TcpListener;
@@ -76,10 +77,12 @@ pub struct Config {
     pub database_url: String,
     /// The token the desktop app sends.
     pub install_token: String,
-    /// Seals the ChatGPT and GitHub tokens in the database.
+    /// Seals subscription and GitHub tokens in the database.
     pub token_key: TokenKey,
     /// Where ChatGPT tokens are refreshed and revoked: [`OPENAI`].
     pub openai: String,
+    /// The token endpoint for Claude subscription refresh.
+    pub claude_token_url: String,
     /// Where GitHub tokens are checked: [`GITHUB`].
     pub github: String,
     /// How long a runner waits for what the user does next, or zero for one
@@ -105,7 +108,7 @@ struct Inner {
     launches: PgPool,
     install_token: [u8; 32],
     pods: Pods,
-    login: login::Login,
+    login: ByProvider<login::Login>,
     github: github::Access,
     setup: setup::Kept,
     environments: environments::Environments,
@@ -129,7 +132,7 @@ impl PgServer {
             .application_name("grateful-server")
             // A copy that vanishes mid-change, with no word to Postgres,
             // does not keep its locks for long. No transaction of ours is
-            // idle for more than a minute, waiting for OpenAI or a launcher.
+            // idle for more than a minute, waiting for a provider or a launcher.
             .options([("idle_in_transaction_session_timeout", "120s")]);
         let pool = PgPoolOptions::new()
             .max_connections(32)
@@ -149,7 +152,14 @@ impl PgServer {
             launches,
             install_token: digest(&config.install_token),
             pods,
-            login: login::Login::new(&config.openai, &config.token_key)?,
+            login: ByProvider {
+                chatgpt: login::Login::new(Provider::ChatGpt, &config.openai, &config.token_key)?,
+                claude: login::Login::new(
+                    Provider::Claude,
+                    &config.claude_token_url,
+                    &config.token_key,
+                )?,
+            },
             github: github::Access::new(&config.github, &config.token_key)?,
             setup: setup::Kept::new(&config.token_key, config.private_web)?,
             environments: environments::Environments::new(&config.token_key)?,
@@ -208,7 +218,7 @@ impl PgServer {
             .await
             .is_err()
         {
-            warn!("stopped in the middle of changing the ChatGPT sign-in");
+            warn!("stopped in the middle of changing a sign-in");
         }
         served
     }
@@ -222,7 +232,7 @@ impl PgServer {
         match self.0.unfinished.spawn(work).await {
             Ok(done) => done,
             Err(failure) => {
-                error!(%failure, "could not finish a change to the ChatGPT sign-in");
+                error!(%failure, "could not finish a change to a sign-in");
                 let message = "The server failed; its log says why.";
                 Err(Error::new(Code::Internal, message))
             }
@@ -272,36 +282,46 @@ impl api::Server for PgServer {
         self.0.pods.runner(token).await.map(Caller::Runner)
     }
 
-    async fn login(&self) -> Result<LoginStatus> {
-        self.0.login.status(&self.0.pool).await
+    async fn login(&self, provider: Provider) -> Result<LoginStatus> {
+        self.0.login[provider].status(&self.0.pool).await
     }
 
-    async fn push_login(&self, login: PushLogin) -> Result<LoginStatus> {
-        self.0.login.push(&self.0.pool, login).await
+    async fn push_login(&self, provider: Provider, login: PushLogin) -> Result<LoginStatus> {
+        self.0.login[provider].push(&self.0.pool, login).await
     }
 
-    async fn delete_login(&self) -> Result<()> {
+    async fn delete_login(&self, provider: Provider) -> Result<()> {
         let server = self.clone();
-        self.finish(async move { server.0.login.delete(&server.0.pool).await })
+        self.finish(async move { server.0.login[provider].delete(&server.0.pool).await })
             .await
     }
 
-    async fn access_token(&self) -> Result<AccessToken> {
-        if let Some(token) = self.0.login.fresh(&self.0.pool).await? {
+    async fn access_after(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
+        if let Some(token) = self.0.login[provider].fresh(&self.0.pool, rejected).await? {
             return Ok(token);
         }
         let server = self.clone();
-        self.finish(async move { server.0.login.refreshed(&server.0.pool).await })
-            .await
+        self.finish(async move {
+            server.0.login[provider]
+                .refreshed(&server.0.pool, rejected)
+                .await
+        })
+        .await
     }
 
-    async fn limits(&self) -> Result<Limits> {
-        let token = self.access_token().await?;
+    async fn limits(&self, provider: Provider) -> Result<Limits> {
+        let token = self.access_token(provider).await?;
         let account = token.account_id.as_deref();
-        let http = runner_core::chatgpt::http();
-        let asked = runner_core::chatgpt::limits(&token.access_token, account, &http);
+
         let unknown = |error: anyhow::Error| Error::new(Code::Unavailable, format!("{error:#}"));
-        asked.await.map_err(unknown)
+        let http = runner_core::model::http().map_err(unknown)?;
+        runner_core::model::limits(provider, &token.access_token, account, &http)
+            .await
+            .map_err(unknown)
     }
 
     async fn github(&self) -> Result<GitHubStatus> {
@@ -415,11 +435,14 @@ impl api::Server for PgServer {
         watch::next(self, runner).await
     }
 
-    async fn runner_token(&self, runner: &Runner) -> Result<AccessToken> {
-        runs::read(&self.0.pool, run_id(&runner.run)?)
-            .await?
-            .leads(runner)?;
-        self.access_token().await
+    async fn runner_token(
+        &self,
+        provider: Provider,
+        runner: &Runner,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
+        runs::check_provider(&self.0.pool, runner, provider).await?;
+        self.access_after(provider, rejected).await
     }
 
     async fn setup(&self) -> Result<SetupStatus> {

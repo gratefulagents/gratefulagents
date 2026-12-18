@@ -1221,6 +1221,7 @@ mod tests {
             }],
             usage: Default::default(),
             compacted: false,
+            paused: false,
             native: Default::default(),
         };
         let result = |status, output: String| Event::ToolResult {

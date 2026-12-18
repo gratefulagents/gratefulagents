@@ -10,10 +10,11 @@ use api::testing::TestServer;
 use api::{Client, Code, Message, NewRun, PushLogin, Run, RunnerClient, Status, Update};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::Provider::ChatGpt;
 use runner_core::Store;
 use runner_core::agent::Agent;
-use runner_core::chatgpt::ChatGpt;
 use runner_core::event::{Event, Live, Outcome, ToolStatus};
+use runner_core::model::RunModel;
 use runner_core::picture::Picture;
 use runner_core::tools::Tools;
 use serde_json::{Value, json};
@@ -79,7 +80,7 @@ impl Fixture {
             expires_at: 4_102_444_800,
             account_id: Some("acct_1".into()),
         };
-        server.client().push_login(&login).await.unwrap();
+        server.client().push_login(ChatGpt, &login).await.unwrap();
         let models = MockHttpResponse::success(r#"{"models":[]}"#);
         let model = SequencedHttpClient::new([models].into_iter().chain(replies));
         let workspace = tempfile::tempdir().unwrap();
@@ -107,13 +108,13 @@ async fn operate(server: TestServer, model: SequencedHttpClient, workspace: Path
     while let Some((runner, run)) = server.launches().next_within(Duration::from_secs(60)).await {
         let client = server.runner_client(&runner);
         let model = DynHttpClient::new(model.clone());
-        tokio::spawn(drive(client, model, workspace.clone(), run.model));
+        tokio::spawn(drive(client, model, workspace.clone(), run));
     }
 }
 
 /// What a pod does: run the agent, stop it when told to, and record a
 /// failure unless it was replaced.
-async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, model: String) {
+async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, run: Run) {
     let cancel = CancellationToken::new();
     let stop = tokio::spawn({
         let (client, cancel) = (client.clone(), cancel.clone());
@@ -125,11 +126,12 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, mo
     });
     let agent = Agent {
         store: client.clone(),
-        model: ChatGpt {
+        model: RunModel {
             tokens: client.clone(),
             http,
-            model,
-            effort: None,
+            model: run.model,
+            effort: run.effort,
+            run_id: run.id,
         },
         tools: Tools {
             outputs: workspace.join(".outputs"),
@@ -432,10 +434,10 @@ async fn images_reach_the_model_and_the_app_whole() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_server_is_sent_nothing_with_images() {
+async fn an_older_server_is_sent_neither_images_nor_claude_runs() {
     use axum::http::StatusCode;
 
-    // As a server from before there were images answers.
+    // As a server from before there were images or a choice of providers answers.
     let sent = Arc::new(AtomicUsize::new(0));
     let count = sent.clone();
     let taken = move || {
@@ -448,6 +450,7 @@ async fn an_older_server_is_sent_nothing_with_images() {
     };
     let app = axum::Router::new()
         .route(api::routes::RUNS, axum::routing::post(taken.clone()))
+        .route(api::routes::RUN, axum::routing::patch(taken.clone()))
         .route(api::routes::MESSAGES, axum::routing::post(taken))
         .fallback(older);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -467,6 +470,19 @@ async fn an_older_server_is_sent_nothing_with_images() {
         ..new_run("look")
     };
     let refused = client.create_run(&new).await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
+
+    let new = NewRun {
+        model: runner_core::claude::DEFAULT_MODEL.into(),
+        ..new_run("Claude only")
+    };
+    let refused = client.create_run(&new).await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
+    let change = api::ChangeRun {
+        model: Some(new.model),
+        ..Default::default()
+    };
+    let refused = client.change_run("r", &change).await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
     assert_eq!(sent.load(Ordering::SeqCst), 0);
     client.send_message("r", "words alone").await.unwrap();
@@ -521,6 +537,7 @@ async fn a_save_whose_reply_was_lost_is_saved_once() {
         calls: Vec::new(),
         usage: Default::default(),
         compacted: false,
+        paused: false,
         native: Default::default(),
     };
     let (answer, another) = (answer("one"), answer("two"));
@@ -674,7 +691,7 @@ async fn a_lost_reply_stays_in_doubt_whatever_comes_after() {
         expires_at: 4_102_444_800,
         account_id: None,
     };
-    let error = client.push_login(&login).await.unwrap_err();
+    let error = client.push_login(ChatGpt, &login).await.unwrap_err();
     assert_eq!(error.code, Code::Unreachable, "{error:?}");
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }

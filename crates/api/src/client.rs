@@ -10,7 +10,7 @@ use runner_core::event::{Answer, Event, Image, Live, Outcome, last_own, to_subag
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
 use runner_core::subagents::Stops;
-use runner_core::{Store, Tokens};
+use runner_core::{Provider, RejectedToken, Store, Tokens};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Notify, mpsc};
@@ -52,7 +52,7 @@ pub struct Client {
 
 impl Client {
     /// `server` has to be `https`, unless it is on this machine: the install
-    /// token and the ChatGPT sign-in are sent to it.
+    /// token and the sign-ins are sent to it.
     pub fn new(server: &str, install_token: &str) -> Result<Self> {
         let token = Token::Fixed(install_token.into());
         let http = Http::new(server, token, Duration::from_secs(15))?;
@@ -69,40 +69,50 @@ impl Client {
         self
     }
 
-    pub async fn login(&self) -> Result<LoginStatus> {
-        self.http.get(routes::LOGIN, None).await
+    pub async fn login(&self, provider: Provider) -> Result<LoginStatus> {
+        self.http.get(routes::sign_in(provider).login, None).await
     }
 
-    /// Give the server the user's ChatGPT sign-in. If no answer comes it may
+    /// Give the server the user's sign-in. If no answer comes it may
     /// have it, and is not sent it again: by then it may have refreshed it,
     /// and the one here would put a used-up token back. Ask
     /// [`Client::login`] first.
-    pub async fn push_login(&self, login: &PushLogin) -> Result<LoginStatus> {
-        let url = self.http.url(routes::LOGIN, None);
+    pub async fn push_login(&self, provider: Provider, login: &PushLogin) -> Result<LoginStatus> {
+        let url = self.http.url(routes::sign_in(provider).login, None);
         self.http
             .send(Method::PUT, url, Some(login), Repeat::IfUnsent)
             .await
     }
 
-    pub async fn delete_login(&self) -> Result<()> {
-        let url = self.http.url(routes::LOGIN, None);
+    pub async fn delete_login(&self, provider: Provider) -> Result<()> {
+        let url = self.http.url(routes::sign_in(provider).login, None);
         let deleted = self
             .http
             .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
         deleted.await.map(|Empty {}| ())
     }
 
-    pub async fn access_token(&self) -> Result<AccessToken> {
-        self.http.get(routes::LOGIN_TOKEN, None).await
+    pub async fn access_token(&self, provider: Provider) -> Result<AccessToken> {
+        self.access_after(provider, None).await
+    }
+
+    pub async fn access_after(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
+        self.http
+            .token(routes::sign_in(provider).token, None, rejected)
+            .await
     }
 
     pub async fn github(&self) -> Result<GitHubStatus> {
         self.http.get(routes::GITHUB, None).await
     }
 
-    /// What is left of the ChatGPT plan the server's sign-in is on.
-    pub async fn limits(&self) -> Result<Limits> {
-        self.http.get(routes::LIMITS, None).await
+    /// What is left of the selected subscription on the server.
+    pub async fn limits(&self, provider: Provider) -> Result<Limits> {
+        self.http.get(routes::sign_in(provider).limits, None).await
     }
 
     /// The access to GitHub the server holds, if any, for one use.
@@ -176,6 +186,7 @@ impl Client {
     /// Have a run of the Mac go on here. Asked again, the same move finds
     /// the run it made.
     pub async fn move_in(&self, moved: &MoveIn) -> Result<Run> {
+        self.check_model(&moved.model).await?;
         let url = self.http.url(routes::MOVED_IN, None);
         let wait = Duration::from_secs(300);
         self.http
@@ -235,7 +246,17 @@ impl Client {
         sent.await.map(|Empty {}| ())
     }
 
+    /// Older servers accept any model name but send every run to ChatGPT.
+    /// Check for Claude support before sending a prompt, files or a change.
+    async fn check_model(&self, model: &str) -> Result<()> {
+        if Provider::for_model(model) == Provider::Claude {
+            self.login(Provider::Claude).await?;
+        }
+        Ok(())
+    }
+
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
+        self.check_model(&new.model).await?;
         self.takes(&new.id, &new.images).await?;
         let url = self.http.url(routes::RUNS, None);
         self.http
@@ -252,6 +273,9 @@ impl Client {
     }
 
     pub async fn change_run(&self, run: &str, change: &ChangeRun) -> Result<Run> {
+        if let Some(model) = &change.model {
+            self.check_model(model).await?;
+        }
         let url = self.http.url(routes::RUN, Some(run));
         self.http
             .send(Method::PATCH, url, Some(change), Repeat::Safe)
@@ -463,8 +487,12 @@ impl Client {
 
 /// Runs on the desktop get their tokens from the server too.
 impl Tokens for Client {
-    async fn access_token(&self) -> anyhow::Result<AuthContext> {
-        Ok(context(Client::access_token(self).await?))
+    async fn access_token(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> anyhow::Result<AuthContext> {
+        Ok(context(self.access_after(provider, rejected).await?))
     }
 }
 
@@ -651,7 +679,13 @@ impl RunnerClient {
 
     /// A ChatGPT access token, while this runner is in charge of its run.
     pub async fn token(&self) -> Result<AccessToken> {
-        self.http.get(routes::RUNNER_TOKEN, Some(&self.run)).await
+        self.token_for(Provider::ChatGpt).await
+    }
+
+    pub async fn token_for(&self, provider: Provider) -> Result<AccessToken> {
+        self.http
+            .get(routes::sign_in(provider).runner_token, Some(&self.run))
+            .await
     }
 
     /// Make `change` to the user's setup, which the user allowed a call of
@@ -780,8 +814,20 @@ impl Store for RunnerClient {
 }
 
 impl Tokens for RunnerClient {
-    async fn access_token(&self) -> anyhow::Result<AuthContext> {
-        Ok(context(self.token().await?))
+    async fn access_token(
+        &self,
+        provider: Provider,
+        rejected: Option<RejectedToken>,
+    ) -> anyhow::Result<AuthContext> {
+        Ok(context(
+            self.http
+                .token(
+                    routes::sign_in(provider).runner_token,
+                    Some(&self.run),
+                    rejected,
+                )
+                .await?,
+        ))
     }
 }
 
@@ -905,6 +951,21 @@ impl Http {
             }
         }
         url
+    }
+
+    async fn token(
+        &self,
+        route: &str,
+        run: Option<&str>,
+        rejected: Option<RejectedToken>,
+    ) -> Result<AccessToken> {
+        match rejected {
+            None => self.get(route, run).await,
+            Some(bad) => {
+                self.send(Method::POST, self.url(route, run), Some(&bad), Repeat::Safe)
+                    .await
+            }
+        }
     }
 
     async fn get<T: DeserializeOwned>(&self, route: &str, run: Option<&str>) -> Result<T> {
@@ -1378,7 +1439,7 @@ mod tests {
             expires_at: 0,
             account_id: None,
         };
-        assert!(client.push_login(&login).await.is_err());
+        assert!(client.push_login(Provider::ChatGpt, &login).await.is_err());
         let followed = tokio::time::timeout(Duration::from_millis(200), elsewhere.accept());
         assert!(followed.await.is_err(), "the sign-in went elsewhere");
     }

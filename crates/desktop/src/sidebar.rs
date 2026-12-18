@@ -17,9 +17,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::Provider;
+use runner_core::chatgpt::SignInMethod;
 use service::Status;
 
-use crate::app::{App, FindRun, NewRun, SignIn, ToggleSidebar};
+use crate::app::{App, FindRun, NewRun, ToggleSidebar};
 use crate::manage;
 use crate::runs::{Listed, Place};
 use crate::settings;
@@ -506,6 +508,7 @@ impl App {
     /// used, notifications and the look.
     fn render_account(&self, cx: &mut Context<Self>) -> Div {
         let app = cx.entity().downgrade();
+        let accounts = self.accounts();
         let dark = cx.theme().is_dark();
         let look = match dark {
             true => "Use the light look",
@@ -525,26 +528,60 @@ impl App {
                 h_flex()
                     .w_full()
                     .justify_between()
-                    .child(match &self.sign_in {
-                        SignIn::In => Button::new("account")
+                    .child(
+                        Button::new("account")
                             .ghost()
                             .small()
                             .icon(theme::icon(IconName::CircleUser, cx))
-                            .label("ChatGPT")
-                            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                                let app = app.clone();
-                                menu.item(PopupMenuItem::new("Sign out of ChatGPT").on_click(
-                                    move |_, _, cx| {
-                                        app.update(cx, |this, cx| this.sign_out(cx)).ok();
-                                    },
-                                ))
-                            })
-                            .into_any_element(),
-                        _ => theme::note(cx)
-                            .px_2()
-                            .child("Not signed in")
-                            .into_any_element(),
-                    })
+                            .label("Accounts")
+                            .dropdown_menu_with_anchor(
+                                Anchor::BottomLeft,
+                                move |mut menu, _, _| {
+                                    for provider in Provider::ALL {
+                                        let account = app.clone();
+                                        let signed_in = accounts[provider];
+                                        let action = if signed_in {
+                                            "Sign out of"
+                                        } else {
+                                            "Sign in with"
+                                        };
+                                        menu = menu.item(
+                                            PopupMenuItem::new(format!(
+                                                "{action} {}",
+                                                provider.name()
+                                            ))
+                                            .on_click(move |_, window, cx| {
+                                                account
+                                                    .update(cx, |this, cx| {
+                                                        if signed_in {
+                                                            this.sign_out(provider, cx);
+                                                        } else {
+                                                            this.add_account(provider, window, cx);
+                                                        }
+                                                    })
+                                                    .ok();
+                                            }),
+                                        );
+                                        if provider == Provider::ChatGpt && !signed_in {
+                                            let app = app.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new("Use a ChatGPT device code")
+                                                    .on_click(move |_, _, cx| {
+                                                        app.update(cx, |this, cx| {
+                                                            this.start_sign_in(
+                                                                SignInMethod::DeviceCode,
+                                                                cx,
+                                                            );
+                                                        })
+                                                        .ok();
+                                                    }),
+                                            );
+                                        }
+                                    }
+                                    menu
+                                },
+                            ),
+                    )
                     .child(
                         h_flex().child(self.render_notices(cx)).child(
                             Button::new("look")

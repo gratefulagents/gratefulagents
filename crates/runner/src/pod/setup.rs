@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
-use api::{RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
-use runner_core::chatgpt::ModelChoice;
+use api::{Loaded, RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
+use runner_core::Provider;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
+use runner_core::model::ModelChoice;
 use runner_core::rules::Rule;
 use runner_core::setup::{Change, Defaults, Setup};
 use runner_core::skills::{self, Skill};
@@ -22,6 +23,8 @@ const COMMAND: &str = "it is a command on the user's Mac, so it runs only in run
 pub struct PodSetup {
     client: RunnerClient,
     status: Mutex<RunnerSetup>,
+    /// The model loaded for this turn, not the Mac's default for new runs.
+    model: String,
     /// Where the skills are written out, for the agent to read.
     skills: PathBuf,
     /// The folder servers start in.
@@ -33,7 +36,7 @@ pub struct PodSetup {
 impl PodSetup {
     pub fn new(
         client: RunnerClient,
-        status: RunnerSetup,
+        loaded: &Loaded,
         work: &Path,
         about: String,
         bearer: Bearer,
@@ -41,12 +44,14 @@ impl PodSetup {
         let setup = Self {
             client,
             status: Mutex::new(RunnerSetup::default()),
+            model: loaded.run.model.clone(),
             skills: work.join("skills"),
             work: work.into(),
             about,
             bearer,
         };
-        setup.keep(status);
+        // Even before the app sends a setup, the agent may start one here.
+        setup.keep(loaded.setup.clone().unwrap_or_default());
         setup
     }
 
@@ -145,6 +150,11 @@ impl Setup for PodSetup {
             }
         ));
         text.push_str(&format!(
+            "\nThis run uses {} ({}). The default for new runs is set in the app.\n",
+            Provider::for_model(&self.model).name(),
+            visible(&self.model),
+        ));
+        text.push_str(&format!(
             "\nStanding instructions for every project: {}\n",
             match status.instructions {
                 Some(_) => "as in your instructions above",
@@ -203,7 +213,7 @@ impl Setup for PodSetup {
     }
 
     async fn defaults(&self) -> Result<Defaults> {
-        Ok(Defaults::default())
+        bail!("{}", cloud_refuses())
     }
 
     async fn models(&self) -> Result<Vec<ModelChoice>> {

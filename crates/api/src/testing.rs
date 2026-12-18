@@ -86,8 +86,8 @@ impl TestServer {
     }
 
     /// Say `limits` is what is left of the ChatGPT plan.
-    pub fn set_limits(&self, limits: Limits) {
-        self.0.memory.set_limits(limits);
+    pub fn set_limits(&self, provider: runner_core::Provider, limits: Limits) {
+        self.0.memory.set_limits(provider, limits);
     }
 
     /// What the server asked its launcher to do.

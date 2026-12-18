@@ -557,6 +557,7 @@ mod tests {
             }],
             usage: Default::default(),
             compacted: false,
+            paused: false,
             native: serde_json::Value::Null,
         }
     }

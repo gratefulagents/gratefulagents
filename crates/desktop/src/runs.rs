@@ -123,7 +123,11 @@ impl Runs {
     /// Start a run in `folder` on this Mac, with the model new runs use.
     pub async fn create_here(&self, folder: &Path, message: impl Into<Message>) -> Result<RunId> {
         let defaults = self.service.defaults()?;
-        let run = self.service.create_run(folder, defaults.model(), message);
+        let run = self.service.create_run(
+            folder,
+            self.service.available_model(defaults.model()),
+            message,
+        );
         Ok(here(run.await?.id))
     }
 
@@ -137,7 +141,7 @@ impl Runs {
         told: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<RunId> {
         let defaults = self.service.defaults()?;
-        let model = defaults.model();
+        let model = self.service.available_model(defaults.model());
         let run = self
             .service
             .create_run_in_copy(folder, start, model, message, told);
@@ -154,7 +158,12 @@ impl Runs {
     ) -> Result<NewRun> {
         let defaults = self.service.defaults()?;
         let Message { text, images } = message.into();
-        let model = defaults.model();
+        let model = self
+            .cloud
+            .state()
+            .borrow()
+            .model_for_cloud(defaults.model())
+            .context("The server needs a sign-in before a run can start in the cloud.")?;
         let effort = self.service.effort_for(model);
         Ok(NewRun {
             images,
@@ -332,13 +341,7 @@ impl Runs {
     /// is given, from its agent's next turn on.
     pub async fn set_model(&self, run: &RunId, model: &str, effort: Option<&str>) -> Result<()> {
         match run.place {
-            Place::Here => {
-                self.service.set_run_model(&run.id, model).await?;
-                match effort {
-                    Some(effort) => self.service.set_run_effort(&run.id, effort).await,
-                    None => Ok(()),
-                }
-            }
+            Place::Here => self.service.set_run_choice(&run.id, model, effort).await,
             Place::Cloud => {
                 let change = ChangeRun {
                     model: Some(model.to_owned()),
@@ -351,12 +354,12 @@ impl Runs {
         }
     }
 
-    /// What is left of the ChatGPT plan that runs in `place` use, as their
+    /// What is left of the plan that runs in `place` use, as their
     /// own sign-in there has it.
-    pub async fn limits(&self, place: Place) -> Result<Limits> {
+    pub async fn limits(&self, place: Place, provider: runner_core::Provider) -> Result<Limits> {
         match place {
-            Place::Here => self.service.limits().await,
-            Place::Cloud => Ok(self.client()?.limits().await?),
+            Place::Here => self.service.limits(provider).await,
+            Place::Cloud => Ok(self.client()?.limits(provider).await?),
         }
     }
 
@@ -696,6 +699,7 @@ mod tests {
     use api::{Change, Save};
     use rig_core::http_client::DynHttpClient;
     use rig_core::test_utils::SequencedHttpClient;
+    use runner_core::Provider::{ChatGpt, Claude};
     use runner_core::Store as _;
     use runner_core::event::Answerer;
     use runner_core::picture::MAX_IMAGES;
@@ -705,10 +709,33 @@ mod tests {
     use crate::keychain::Fake;
     use crate::testing::{models, says, sign_in, until};
 
+    async fn add_claude(runs: &Runs, server: &TestServer) {
+        server
+            .client()
+            .push_login(
+                Claude,
+                &api::PushLogin {
+                    access_token: "claude-only".into(),
+                    refresh_token: "synthetic".into(),
+                    id_token: None,
+                    expires_at: 4102444800,
+                    account_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        runs.cloud().check_now();
+        until(&mut runs.cloud().state(), |state| {
+            state.accounts.claude.on_server()
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn the_plan_of_runs_in_the_cloud_is_the_servers_to_tell() {
         let (_home, runs, server) = fixture().await;
-        let window = runner_core::chatgpt::Window {
+        add_claude(&runs, &server).await;
+        let window = runner_core::model::Window {
             minutes: Some(300),
             used_percent: 23.0,
             resets_at: Some(1_798_700_000),
@@ -718,8 +745,12 @@ mod tests {
             reached: false,
             at: 1_798_699_000,
         };
-        server.set_limits(limits.clone());
-        assert_eq!(runs.limits(Place::Cloud).await.unwrap(), limits);
+        server.set_limits(ChatGpt, limits.clone());
+        let mut second = limits.clone();
+        second.windows[0].used_percent = 57.0;
+        server.set_limits(Claude, second.clone());
+        assert_eq!(runs.limits(Place::Cloud, Claude).await.unwrap(), second);
+        assert_eq!(runs.limits(Place::Cloud, ChatGpt).await.unwrap(), limits);
     }
 
     async fn fixture() -> (tempfile::TempDir, Runs, TestServer) {
@@ -805,6 +836,7 @@ mod tests {
             }],
             usage: Default::default(),
             compacted: false,
+            paused: false,
             native: serde_json::Value::Null,
         };
         let started = Event::ToolResult {
@@ -969,7 +1001,10 @@ mod tests {
             .await;
             assert!(runs.rename(run, " ").await.is_err());
             assert!(runs.set_effort(run, " ").await.is_err());
+            assert!(runs.set_model(run, "claude-test", Some(" ")).await.is_err());
         }
+        let listed = next(&mut runs.watch(), |runs| runs.len() == 2).await;
+        assert!(listed.iter().all(|run| run.model == "gpt-other"));
         runs.delete(&here, false).await.unwrap();
         let left = next(&mut list, |runs| runs.len() == 1).await;
         assert_eq!(left[0].id, there);
@@ -981,6 +1016,45 @@ mod tests {
 
     /// A PNG of one red pixel.
     const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_runs_follow_the_remaining_plan_but_saved_runs_keep_their_model() {
+        let (_home, runs, server) = fixture().await;
+        add_claude(&runs, &server).await;
+        let preferred = "gpt-chosen";
+        let defaults = runner_core::setup::Defaults {
+            model: Some(preferred.into()),
+            effort: Some("low".into()),
+        };
+        runs.service().set_defaults(&defaults).unwrap();
+        let repo = "https://github.com/acme/web.git";
+        let first = runs.new_in_cloud(repo, "main", "Look").unwrap();
+        assert_eq!(first.model, preferred);
+        let saved = runs.create_in_cloud(&first).await.unwrap();
+        runs.cloud().sign_out(ChatGpt).await.unwrap();
+        assert_eq!(
+            runs.service().available_model(preferred),
+            Claude.default_model()
+        );
+        let red: Picture = serde_json::from_value(serde_json::json!(RED)).unwrap();
+        let message = Message {
+            text: String::new(),
+            images: vec![red.clone()],
+        };
+        let next = runs.new_in_cloud(repo, "main", message).unwrap();
+        assert_eq!(next.model, Claude.default_model());
+        assert_eq!(next.effort.as_deref(), Some("low"));
+        let there = runs.create_in_cloud(&next).await.unwrap();
+        let image = runs.image(&there, &red.image.id).await.unwrap();
+        assert_eq!(image, Some(red));
+        assert_eq!(
+            server.client().run(&saved.id).await.unwrap().model,
+            preferred
+        );
+        assert_eq!(runs.service().defaults().unwrap().model(), preferred);
+        runs.cloud().sign_out(Claude).await.unwrap();
+        assert!(runs.new_in_cloud(repo, "main", "Look").is_err());
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn images_go_with_messages_here_and_in_the_cloud() {

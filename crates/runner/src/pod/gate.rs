@@ -34,9 +34,9 @@ use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::{StreamExt, stream};
-use runner_core::chatgpt::ChatGpt;
 use runner_core::event::{Answer, Call, Event};
 use runner_core::github::{API, GitHub, SITE};
+use runner_core::model::RunModel;
 use runner_core::review::{self, Review};
 use runner_core::tools::visible;
 use serde_json::{Value, json};
@@ -82,7 +82,7 @@ pub struct Gate {
 pub struct Turn {
     pub github: GitHub,
     /// The reviewer's.
-    pub model: ChatGpt<RunnerClient>,
+    pub model: RunModel<RunnerClient>,
     pub workspace: PathBuf,
     /// The repository and branch the run started from.
     pub repo: String,
@@ -1167,9 +1167,10 @@ mod tests {
     async fn gate(work: &Path, site: &str) -> Gate {
         let gate = Gate::start(work).await.unwrap();
         let client = RunnerClient::new("http://127.0.0.1:9", "run", "token").unwrap();
-        let model = ChatGpt {
+        let model = RunModel {
             tokens: client,
-            http: runner_core::chatgpt::http(),
+            http: runner_core::model::http().unwrap(),
+            run_id: "test".into(),
             model: "gpt-test".into(),
             effort: None,
         };

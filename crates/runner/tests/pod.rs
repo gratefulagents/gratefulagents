@@ -23,6 +23,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
+use runner_core::Provider::{ChatGpt, Claude};
+use runner_core::claude;
 use runner_core::event::{Browse, Event, Outcome, ToolStatus};
 use runner_core::github::GitHub;
 use serde_json::{Value, json};
@@ -352,7 +354,7 @@ impl World {
             expires_at: 4_102_444_800,
             account_id: Some("acct_1".into()),
         };
-        server.client().push_login(&login).await.unwrap();
+        server.client().push_login(ChatGpt, &login).await.unwrap();
         let scratch = tempfile::tempdir().unwrap();
         let repos = scratch.path().join("repos");
         std::fs::create_dir_all(&repos).unwrap();
@@ -603,6 +605,112 @@ fn output_of(event: &Event) -> (&ToolStatus, &str) {
         Event::ToolResult { status, output, .. } => (status, output),
         other => panic!("not a result: {other:?}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claude_pod_uses_its_own_subscription_and_messages_endpoint() {
+    let mut world = World::new().await;
+    let client = world.server.client();
+    let login = PushLogin {
+        access_token: "claude-access".into(),
+        refresh_token: "private-refresh".into(),
+        id_token: None,
+        expires_at: 4_102_444_800,
+        account_id: Some("claude-account".into()),
+    };
+    client.push_login(Claude, &login).await.unwrap();
+    let mut new = NewRun::new(
+        "https://repos.test/demo.git",
+        "main",
+        "Hello",
+        claude::DEFAULT_MODEL,
+    );
+    new.effort = Some("medium".into());
+    let run = client.create_run(&new).await.unwrap();
+    let (runner, _) = world.server.launches().next().await;
+    let session = run.id.clone();
+    let models = axum::routing::get(|request: Request| async move {
+        assert_eq!(request.headers()["authorization"], "Bearer claude-access");
+        assert!(!request.headers().contains_key("chatgpt-account-id"));
+        json!({"data": [
+            {"id": claude::DEFAULT_MODEL},
+            {"id": "claude-test", "display_name": "Test"},
+        ]})
+        .to_string()
+    });
+    let messages = axum::routing::post(move |request: Request| async move {
+        assert_eq!(request.uri().query(), Some("beta=true"));
+        let headers = request.headers();
+        assert_eq!(headers["authorization"], "Bearer claude-access");
+        assert_eq!(headers["x-claude-code-session-id"], session);
+        assert!(!headers.contains_key("chatgpt-account-id"));
+        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["model"], claude::DEFAULT_MODEL);
+        assert_eq!(body["output_config"]["effort"], "medium");
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert!(!body.to_string().contains("private-refresh"));
+        // The subagent menu came from Claude's model list, not ChatGPT's.
+        let tools = body["tools"].to_string();
+        assert!(tools.contains("claude-test") && !tools.contains("gpt-test"));
+        let (start, delta, stop) = if body["messages"][1].is_null() {
+            (
+                json!({"type":"tool_use","id":"toolu_1","name":"setup","input":{}}),
+                json!({"type":"input_json_delta","partial_json":"{}"}),
+                "tool_use",
+            )
+        } else {
+            (
+                json!({"type":"text","text":""}),
+                json!({"type":"text_delta","text":"Hello!"}),
+                "end_turn",
+            )
+        };
+        let events = [
+            json!({"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant",
+                "model":claude::DEFAULT_MODEL,"content":[],"stop_reason":null,"stop_sequence":null,
+                "usage":{"input_tokens":3,"output_tokens":0}}}),
+            json!({"type":"content_block_start","index":0,"content_block":start}),
+            json!({"type":"content_block_delta","index":0,"delta":delta}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":1}}),
+            json!({"type":"message_stop"}),
+        ];
+        let reply: String = events
+            .iter()
+            .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+            .collect();
+        ([(header::CONTENT_TYPE, "text/event-stream")], reply)
+    });
+    let app = Router::new()
+        .route("/v1/models", models)
+        .route("/v1/messages", messages);
+    world.model_url = serve(app).await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let [
+        Event::User { .. },
+        Event::Assistant { .. },
+        Event::ToolResult {
+            status: ToolStatus::Ok,
+            output,
+            ..
+        },
+        Event::Assistant { text, .. },
+        Event::Finished {
+            outcome: Outcome::Done,
+        },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    let shown = format!("This run uses Claude Code ({})", claude::DEFAULT_MODEL);
+    assert!(output.contains(&shown), "{output}");
+    assert_eq!(text, "Hello!");
 }
 
 #[tokio::test(flavor = "multi_thread")]

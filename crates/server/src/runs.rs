@@ -6,6 +6,7 @@ use api::{
     MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
     SubagentName, title,
 };
+use runner_core::Provider;
 use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{Answerer, Event, Live, Outcome, Place, asks, last_own, to_subagent};
 use runner_core::picture::Picture;
@@ -34,6 +35,8 @@ const REUSED_FOR: Duration = Duration::from_secs(api::pod::LIFE.as_secs() / 2);
 pub(crate) struct State {
     pub(crate) id: Uuid,
     pub(crate) run: Run,
+    turn_model: Option<String>,
+    turn_effort: Option<String>,
     /// The latest runner's.
     pub(crate) attempt: i64,
     /// Whether the user asked the latest runner to stop.
@@ -106,6 +109,8 @@ fn read_state(row: &PgRow) -> Result<State> {
             subagent_names: names(id, &get("subagent_names")?)?,
             updated_at: row.try_get("updated_at").map_err(db)?,
         },
+        turn_model: row.try_get("turn_model").map_err(db)?,
+        turn_effort: row.try_get("turn_effort").map_err(db)?,
         attempt: row.try_get("attempt").map_err(db)?,
         stop: stop.is_some(),
         stopped_subagents: row.try_get("stopped_subagents").map_err(db)?,
@@ -459,16 +464,62 @@ pub(crate) async fn stop_subagent(server: &PgServer, id: Uuid, call_id: &str) ->
     commit(tx).await
 }
 
-pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
+/// Pin the same model for repeated loads and token requests. A change
+/// the user makes while the runner works takes effect when it resumes.
+async fn turn(tx: &mut Tx, runner: &Runner) -> Result<State> {
     let id = run_id(&runner.run)?;
-    let mut tx = pool
-        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .await
-        .map_err(db)?;
-    let state = read(&mut *tx, id).await?;
+    let mut state = lock(tx, id).await?;
     state.leads(runner)?;
+    // A reload of the same model can pick up a new effort. If another
+    // model was chosen, keep the last effort loaded for the active one.
+    if let Some(model) = &state.turn_model
+        && model != &state.run.model
+    {
+        state.run.model = model.clone();
+        state.run.effort = state.turn_effort.clone();
+    } else if state.turn_model.is_none() || state.turn_effort != state.run.effort {
+        sqlx::query("UPDATE runs SET turn_model = model, turn_effort = effort WHERE id = $1")
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(db)?;
+    }
+    Ok(state)
+}
+
+pub(crate) async fn check_provider(
+    pool: &PgPool,
+    runner: &Runner,
+    provider: Provider,
+) -> Result<()> {
+    let check = |model: &str| {
+        if Provider::for_model(model) != provider {
+            return Err(Error::new(
+                Code::Forbidden,
+                "This run uses a different provider.",
+            ));
+        }
+        Ok(())
+    };
+    let state = read(pool, run_id(&runner.run)?).await?;
+    state.leads(runner)?;
+    if let Some(model) = state.turn_model {
+        return check(&model);
+    }
+    // A token request before the first load must pin the model too.
+    let mut tx = begin(pool).await?;
+    let state = turn(&mut tx, runner).await?;
+    check(&state.run.model)?;
+    commit(tx).await
+}
+
+pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
+    let mut tx = begin(pool).await?;
+    let state = turn(&mut tx, runner).await?;
+    let id = state.id;
     let events = events_after(&mut tx, id, 0).await?;
     let moved = moved(&mut tx, id).await?;
+    commit(tx).await?;
     Ok(Loaded {
         run: state.run,
         events: events.into_iter().map(|(_, event)| event).collect(),
@@ -651,7 +702,7 @@ pub(crate) async fn left_running(
     if left.ended && state.run.status == Status::Done {
         // Never with another runner: the command's output is with this one.
         let woken = sqlx::query(
-            "UPDATE runs SET status = 'running', problem = NULL, called_at = now_ms(), \
+            "UPDATE runs SET status = 'running', turn_model = NULL, turn_effort = NULL, problem = NULL, called_at = now_ms(), \
              stop_asked_at = NULL, updated_at = now_ms() \
              WHERE id = $1 AND waits_until IS DISTINCT FROM 0",
         );
@@ -802,7 +853,7 @@ pub(crate) async fn interrupt(tx: &mut Tx, id: Uuid, why: &str) -> Result<()> {
 /// or else a new one. It is told to stop from the start if `stop`.
 async fn resume(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
     let called = sqlx::query(
-        "UPDATE runs SET status = 'running', problem = NULL, called_at = now_ms(), \
+        "UPDATE runs SET status = 'running', turn_model = NULL, turn_effort = NULL, problem = NULL, called_at = now_ms(), \
          stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms() \
          WHERE id = $1 AND waits_until > now_ms()",
     )
@@ -829,7 +880,7 @@ pub(crate) async fn replace(tx: &mut Tx, state: &State) -> Result<()> {
 async fn relaunch(tx: &mut Tx, state: &State, stop: bool) -> Result<()> {
     let id = state.id;
     sqlx::query(
-        "UPDATE runs SET attempt = attempt + 1, status = 'running', problem = NULL, \
+        "UPDATE runs SET attempt = attempt + 1, status = 'running', turn_model = NULL, turn_effort = NULL, problem = NULL, \
          stop_asked_at = CASE WHEN $2 THEN now_ms() END, updated_at = now_ms(), \
          launched_at = now_ms(), waits_until = NULL, called_at = NULL, disk = TRUE, \
          commands = '[]', woken = FALSE WHERE id = $1",

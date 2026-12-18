@@ -24,9 +24,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::{ChatGpt, Reply};
 use crate::event::{self, Answer, Answerer, Call, Event, Sender};
-use crate::{Tokens, mcp};
+use crate::model::{Reply, RunModel};
+use crate::{Provider, Tokens, chatgpt, claude, mcp};
 
 /// The model that reviews, or None for the run's own. Codex uses
 /// "codex-auto-review", which our ChatGPT sign-in may call too.
@@ -147,7 +147,7 @@ pub fn refused_too_often(events: &[Event]) -> bool {
 /// The reviewer's answer to whether `call` may do `scope`. An error is
 /// anything but the run being stopped that kept it from deciding.
 pub async fn review<T: Tokens>(
-    model: &ChatGpt<T>,
+    model: &RunModel<T>,
     events: &[Event],
     call: &Call,
     scope: &str,
@@ -157,32 +157,35 @@ pub async fn review<T: Tokens>(
 ) -> Result<Review> {
     let input = input(events, call, scope, workspace, instructions);
     ensure!(input.len() <= MAX_INPUT, "there is too much to review");
-    let request = CompletionRequest::new(Message::user(input))
-        .preamble(POLICY.to_owned())
-        .model::<&str>(MODEL)
-        .additional_params(json!({"text": {"format": {
-            "type": "json_schema",
-            "name": "review",
-            "strict": true,
-            "schema": {
-                "type": "object",
-                "properties": {
-                    "decision": {"type": "string", "enum": ["allow", "deny", "ask"]},
-                    "reason": {"type": "string"},
-                },
-                "required": ["decision", "reason"],
-                "additionalProperties": false,
-            },
-        }}}));
+    let request = CompletionRequest::new(Message::user(input)).preamble(POLICY.to_owned());
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "decision": {"type": "string", "enum": ["allow", "deny", "ask"]},
+            "reason": {"type": "string"},
+        },
+        "required": ["decision", "reason"],
+        "additionalProperties": false,
+    });
+    let request = match model.provider() {
+        Provider::ChatGpt => chatgpt::review(request, schema),
+        Provider::Claude => claude::messages::review(request, schema),
+    };
     let reply = tokio::time::timeout(TIMEOUT, model.ask(request, cancel, |_| {}))
         .await
         .with_context(|| format!("the review took over {} seconds", TIMEOUT.as_secs()))??;
     let text = match reply {
         Reply::Stopped(_) => return Ok(Review::Stopped),
         Reply::Whole {
-            turn: Event::Assistant { text, .. },
+            turn:
+                Event::Assistant {
+                    text,
+                    paused: false,
+                    calls,
+                    ..
+                },
             ..
-        } => text,
+        } if calls.is_empty() => text,
         Reply::Whole { .. } => bail!("the reviewer did not reply"),
     };
     let Verdict { decision, reason } = serde_json::from_str(text.trim())
@@ -346,6 +349,7 @@ mod tests {
                 calls: Vec::new(),
                 usage: Default::default(),
                 compacted: false,
+                paused: false,
                 native: Value::Null,
             },
             Event::ToolResult {

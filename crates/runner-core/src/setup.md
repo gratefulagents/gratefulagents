@@ -44,4 +44,4 @@ When the user asks you to turn something into a skill, or to make something you 
 
 ## Defaults
 
-New runs use a default model, on this computer and in the cloud. When the user asks for new runs to use another, use set_defaults; a name that is not among the user's models is refused, and you are told which there are. The run under way keeps its own: the user can change that in the app, under the message box.
+The user can choose a default model for new runs or change the model for an existing run under the message box. Changes to an active run apply on the next turn. When the user asks for a new default, use set_defaults. If the model is unavailable, check the choices the tool returns. Model IDs starting with `claude-` use Claude Code. Other IDs use ChatGPT.
