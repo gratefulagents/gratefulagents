@@ -111,6 +111,7 @@ struct Inner {
     pods: Pods,
     login: ByProvider<login::Login>,
     github: github::Access,
+    slack: slack::Connection,
     setup: setup::Kept,
     environments: environments::Environments,
     signals: broadcast::Sender<watch::Signal>,
@@ -128,6 +129,15 @@ impl PgServer {
     /// Connect, bring the database up to date, and start following changes.
     /// Nothing is launched until [`PgServer::launch`].
     pub async fn open(config: Config, pods: Pods) -> anyhow::Result<Self> {
+        Self::open_with_slack(config, pods, None).await
+    }
+
+    /// Deployment settings, if present, take precedence over the desktop.
+    pub async fn open_with_slack(
+        config: Config,
+        pods: Pods,
+        managed: Option<slack::Settings>,
+    ) -> anyhow::Result<Self> {
         let options = PgConnectOptions::from_str(&config.database_url)
             .context("DATABASE_URL is not a Postgres URL")?
             .application_name("grateful-server")
@@ -162,6 +172,7 @@ impl PgServer {
                 )?,
             },
             github: github::Access::new(&config.github, &config.token_key)?,
+            slack: slack::Connection::new(&config.token_key, managed)?,
             setup: setup::Kept::new(&config.token_key, config.private_web)?,
             environments: environments::Environments::new(&config.token_key)?,
             signals: broadcast::channel(4096).0,
@@ -174,6 +185,7 @@ impl PgServer {
         let listening = options.application_name("grateful-listen");
         tokio::spawn(watch::listen(server.clone(), listening));
         tokio::spawn(watch::ping(server.clone()));
+        tokio::spawn(slack::watch(server.clone()));
         Ok(server)
     }
 
@@ -339,6 +351,22 @@ impl api::Server for PgServer {
 
     async fn delete_github(&self) -> Result<()> {
         self.0.github.delete(&self.0.pool).await
+    }
+
+    async fn slack(&self) -> Result<api::slack::Status> {
+        slack::status(self).await
+    }
+
+    async fn check_slack(&self, probe: api::slack::Probe) -> Result<api::slack::Check> {
+        slack::check(self, probe).await
+    }
+
+    async fn save_slack(&self, update: api::slack::Update) -> Result<api::slack::Status> {
+        slack::save(self, update).await
+    }
+
+    async fn delete_slack(&self, version: i64) -> Result<api::slack::Status> {
+        slack::disconnect(self, version).await
     }
 
     async fn create_run(&self, new: NewRun) -> Result<Run> {

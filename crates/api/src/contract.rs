@@ -30,7 +30,7 @@ use crate::{
     Change, ChangeRun, Client, Code, Error, GitHubStatus, LeftRunning, LiveItem, LiveText,
     LoginStatus, Message, MoveIn, MovedOut, NewRun, Pack, PushEnvironment, PushGitHub, PushLogin,
     PushSetup, PushSignIn, Result, Run, Runner, RunnerClient, Save, Saved, Setup, SetupStatus,
-    SkillFiles, Status, Told, Update, routes,
+    SkillFiles, Status, Told, Update, routes, slack,
 };
 
 /// A server under test.
@@ -97,6 +97,7 @@ macro_rules! contract_tests {
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
+            slack_requires_the_app_and_never_echoes_bad_input,
             runs_only_receive_their_own_providers_token,
             switching_providers_takes_effect_on_the_next_turn,
             a_run_is_made_once_and_listed,
@@ -1406,6 +1407,39 @@ pub async fn runs_only_receive_their_own_providers_token(subject: &impl Subject)
         gpt.token_for(ChatGpt).await.unwrap().access_token,
         "chatgpt"
     );
+}
+
+pub async fn slack_requires_the_app_and_never_echoes_bad_input(subject: &impl Subject) {
+    use reqwest::Method as M;
+
+    let (_, first) = start(subject, "go").await;
+    let pod = subject.runner_token(&first);
+    let install = subject.install_token();
+    // A token in a boolean field would be quoted in serde's error.
+    const SECRET: &str = "made-up-slack-secret";
+    let tokens = json!({"app": SECRET, "bot": SECRET, "user": SECRET, "remove_user": SECRET});
+    let probe = json!({"version": 1, "owner": "U1", "tokens": tokens});
+    let update = json!({"version": 1, "config": slack::Config::default(), "tokens": tokens});
+    for (method, path, body) in [
+        (M::GET, routes::SLACK, None),
+        (M::POST, routes::SLACK_CHECK, Some(probe)),
+        (M::PUT, routes::SLACK, Some(update)),
+        (M::DELETE, routes::SLACK, None), // Missing version.
+    ] {
+        // Check the caller before reading even a malformed request.
+        for (token, expected) in [(None, 401), (Some(pod.as_str()), 403)] {
+            let (status, reply) = raw(subject, method.clone(), path, token, body.clone()).await;
+            assert_eq!(status, expected, "{method} {path}");
+            assert!(!reply.contains(SECRET));
+        }
+        if method != M::GET {
+            let (status, reply) = raw(subject, method, path, Some(&install), body).await;
+            assert_eq!(status, 400);
+            assert!(!reply.contains(SECRET));
+            let error: Error = serde_json::from_str(&reply).unwrap();
+            assert_eq!(error.code, Code::BadRequest);
+        }
+    }
 }
 
 pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {

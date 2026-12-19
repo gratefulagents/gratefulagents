@@ -1,11 +1,12 @@
-//! The account window uses the main window's sign-ins and plan cache. Opening
-//! it never changes which model or conversation the user is working with.
+//! The Settings window shares the main window's sign-ins and plan cache,
+//! without changing which model or conversation the user is working with.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::sidebar::{SidebarItem, SidebarMenu, SidebarMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, TitleBar, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -16,7 +17,9 @@ use runner_core::{ByProvider, Provider};
 use crate::app::{Abort, App as Main};
 use crate::cloud::Account;
 use crate::runs::Place;
+use crate::settings::{self, CloudSettings};
 use crate::share::Sharing;
+use crate::slack::{Integrations, OpenCloud};
 use crate::theme;
 
 gpui_kit::actions!([OpenSettings, CloseSettings]);
@@ -70,10 +73,21 @@ fn scopes(here: bool, profile: bool, account: &Account) -> Vec<Scope> {
     vec![Scope::Shared]
 }
 
-struct Accounts {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Accounts,
+    Cloud,
+    Integrations,
+}
+
+struct SettingsWindow {
     main: WeakEntity<Main>,
     home: AnyWindowHandle,
     focus: FocusHandle,
+    pane: Pane,
+    accounts_scroll: ScrollHandle,
+    cloud: Option<Entity<CloudSettings>>,
+    integrations: Option<Entity<Integrations>>,
 }
 
 impl Main {
@@ -92,11 +106,14 @@ impl Main {
         self.settings.opening = true;
         let home = window.window_handle();
         let main = cx.entity();
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(710.), px(490.)), cx)),
-            window_min_size: Some(size(px(600.), px(360.))),
+        let mut options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(None, size(px(840.), px(610.)), cx)),
+            window_min_size: Some(size(px(675.), px(455.))),
             ..TitleBar::window_options()
         };
+        if let Some(titlebar) = &mut options.titlebar {
+            titlebar.traffic_light_position = Some(point(px(15.), px(15.)));
+        }
         let opening = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("Settings");
             window
@@ -105,8 +122,22 @@ impl Main {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
-                cx.observe(&main, |_, _, cx| cx.notify()).detach();
-                cx.on_release(|this: &mut Accounts, cx| {
+                cx.observe(&main, |this: &mut SettingsWindow, _, cx| {
+                    if this.pane == Pane::Accounts {
+                        cx.notify();
+                    }
+                })
+                .detach();
+                // A successful edit can remove the focused field. Keep ⌘W and
+                // ⌘, on the Settings action path, leaving dialogs to the kit.
+                cx.on_focus_lost(window, |this, window, cx| {
+                    if !window.has_active_dialog(cx) && !window.has_active_sheet(cx) {
+                        this.focus.focus(window, cx);
+                        window.defer(cx, |window, _| window.refresh());
+                    }
+                })
+                .detach();
+                cx.on_release(|this, cx| {
                     this.main
                         .update(cx, |app, _| {
                             app.settings.window = None;
@@ -117,10 +148,14 @@ impl Main {
                         .ok();
                 })
                 .detach();
-                Accounts {
+                SettingsWindow {
                     main: main.downgrade(),
                     home,
                     focus,
+                    pane: Pane::Accounts,
+                    accounts_scroll: ScrollHandle::new(),
+                    cloud: None,
+                    integrations: None,
                 }
             })
         });
@@ -237,6 +272,8 @@ impl Main {
             let id = if code { "code" } else { "sign-in" };
             Button::new(SharedString::from(format!("{id}-{}", provider.key())))
                 .small()
+                .h(px(26.))
+                .min_w(px(68.))
                 .label(label)
                 .accessibility_label(format!("{label} — {}", provider.name()))
                 .disabled(self.signing_in() || self.settings.signing_out[provider])
@@ -261,7 +298,7 @@ impl Main {
                     .ok();
                 })
         };
-        let buttons = h_flex().gap_1().flex_wrap();
+        let buttons = h_flex().gap(px(6.)).flex_none();
         if provider == Provider::Claude && self.cloud.server.is_some() {
             return buttons.child(button(true, "Use a sign-in code").primary());
         }
@@ -270,11 +307,21 @@ impl Main {
             Provider::Claude => "Use a sign-in code",
         };
         buttons
+            .child(
+                button(true, method)
+                    .ghost()
+                    .text_color(cx.theme().sidebar_foreground),
+            )
             .child(button(false, "Sign in").primary())
-            .child(button(true, method).ghost())
     }
 
-    fn account(&self, provider: Provider, scope: Scope, cx: &mut Context<Self>) -> Div {
+    fn account(
+        &self,
+        provider: Provider,
+        scope: Scope,
+        first: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let label = match scope {
             Scope::Mac => self.settings.labels[provider].clone(),
             _ => self.cloud.accounts[provider]
@@ -285,28 +332,41 @@ impl Main {
                 .map(Into::into),
         };
         let plan = self.plans.summary(scope.place(), provider);
-        let usage = plan.render(v_flex().gap_3().text_size(theme::SMALL), cx);
+        let usage = plan.render(
+            v_flex()
+                .gap(px(10.))
+                .text_size(theme::SMALL)
+                .line_height(px(17.)),
+            cx,
+        );
+        let status = h_flex()
+            .flex_none()
+            .gap(px(7.))
+            .child(theme::dot(cx.theme().success))
+            .child(theme::note(cx).child(format!("Signed in · {}", scope.name())));
         let info = v_flex()
-            .gap_2()
             .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .when(first, |info| info.child(provider_name(provider)))
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(theme::dot(cx.theme().success))
-                    .child(theme::note(cx).child(format!("Signed in · {}", scope.name()))),
-            )
-            .children(label.map(|s| div().text_sm().truncate().child(s)))
-            .child(
-                div()
-                    .mt_1()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .pt_3()
-                    .child(usage),
+                    .flex_wrap()
+                    .gap_x(px(12.))
+                    .line_height(px(18.))
+                    .child(status)
+                    .children(
+                        label.map(|s| div().min_w_0().truncate().text_size(px(13.)).child(s)),
+                    ),
             );
-        let mut row = v_flex().gap_4().flex_1().child(info);
+        let header = h_flex().gap_3().child(info);
+        let row = v_flex().gap(px(12.)).when(!first, |row| {
+            row.border_t_1().border_color(cx.theme().border).pt(px(14.))
+        });
         if matches!(self.cloud.accounts[provider].sharing, Sharing::Unsure(_)) {
             return row
+                .child(header)
+                .child(usage)
                 .child(theme::note(cx).child("Waiting for the server to confirm this sign-in."));
         }
         if scope == Scope::Server
@@ -318,7 +378,7 @@ impl Main {
                 .claude_profile()
                 .is_none()
         {
-            return row.child(
+            return row.child(header).child(usage).child(
                 theme::note(cx)
                     .child("Sign out on this Mac first or choose an account in Cloud settings."),
             );
@@ -330,96 +390,114 @@ impl Main {
         };
         let id = format!("{}-{:?}", provider.key(), scope.place());
         let asking = self.settings.confirming == Some((provider, scope));
-        if asking {
-            row = row.child(
-                theme::note(cx).child(format!("Sign out of {} {destination}?", provider.name())),
-            );
-        }
         let busy = self.settings.signing_out[provider];
-        row.child(
-            h_flex()
-                .gap_2()
-                .when(asking, |row| {
-                    row.child(
-                        Button::new("cancel-sign-out")
-                            .small()
-                            .outline()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.confirming = None;
-                                cx.notify();
-                            })),
-                    )
-                })
-                .child(
-                    Button::new(SharedString::from(format!("sign-out-{id}")))
+        let buttons = h_flex()
+            .flex_none()
+            .gap_2()
+            .when(asking, |row| {
+                row.child(
+                    Button::new("cancel-sign-out")
                         .small()
+                        .h(px(26.))
                         .outline()
-                        .when(asking, |button| button.danger())
-                        .disabled(busy || self.signing_in())
-                        .label(if busy { "Signing out…" } else { "Sign out" })
-                        .accessibility_label(format!(
-                            "{} of {} {destination}",
-                            if asking {
-                                "Confirm sign out"
-                            } else {
-                                "Sign out"
-                            },
-                            provider.name()
-                        ))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if asking {
-                                this.sign_out(provider, scope, cx);
-                            } else {
-                                this.settings.confirming = Some((provider, scope));
-                                cx.notify();
-                            }
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.confirming = None;
+                            cx.notify();
                         })),
-                ),
-        )
+                )
+            })
+            .child(
+                Button::new(SharedString::from(format!("sign-out-{id}")))
+                    .small()
+                    .h(px(26.))
+                    .min_w(px(68.))
+                    .outline()
+                    .when(asking, |button| button.danger())
+                    .disabled(busy || self.signing_in())
+                    .label(if busy { "Signing out…" } else { "Sign out" })
+                    .accessibility_label(format!(
+                        "{} of {} {destination}",
+                        if asking {
+                            "Confirm sign out"
+                        } else {
+                            "Sign out"
+                        },
+                        provider.name()
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if asking {
+                            this.sign_out(provider, scope, cx);
+                        } else {
+                            this.settings.confirming = Some((provider, scope));
+                            cx.notify();
+                        }
+                    })),
+            );
+        if asking {
+            let question = theme::note(cx)
+                .flex_1()
+                .min_w_0()
+                .child(format!("Sign out of {} {destination}?", provider.name()));
+            row.child(header)
+                .child(h_flex().gap_3().child(question).child(buttons))
+                .child(usage)
+        } else {
+            row.child(header.child(buttons)).child(usage)
+        }
     }
 
-    fn card(&self, provider: Provider, home: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
-        let mut card = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_3()
-            .p_4()
-            .border_1()
-            .border_color(cx.theme().border)
-            .rounded(cx.theme().radius_lg)
-            .bg(cx.theme().sidebar)
-            .child(
-                div()
-                    .text_size(px(16.))
-                    .font_semibold()
-                    .child(provider.name()),
-            );
+    fn provider_row(
+        &self,
+        provider: Provider,
+        home: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut details = v_flex().flex_1().min_w_0().gap(px(12.));
         let scopes = self.scopes(provider);
         if scopes.is_empty() {
             let about = match (provider, self.cloud.server.is_some()) {
                 (Provider::Claude, false) => {
-                    "Sign in through Claude Code on this Mac to use your subscription and see usage."
+                    "Sign in through Claude Code to run tasks on this Mac and track usage."
                 }
-                (_, true) => "Your server keeps this sign-in for runs here and in the cloud.",
-                _ => "Sign in with your ChatGPT subscription to use it on this Mac and see usage.",
+                (_, true) => "Sign in once for runs on this Mac and your server.",
+                _ => "Sign in with ChatGPT to run tasks on this Mac and track usage.",
             };
-            card = card
+            let info = v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(2.))
+                .child(provider_name(provider))
+                .child(
+                    h_flex()
+                        .gap(px(7.))
+                        .line_height(px(18.))
+                        .child(theme::dot(cx.theme().muted_foreground))
+                        .child(theme::note(cx).child("Signed out")),
+                );
+            details = details
                 .child(
                     h_flex()
                         .gap_2()
-                        .child(theme::dot(cx.theme().muted_foreground))
-                        .child(theme::note(cx).child("Signed out")),
+                        .child(info)
+                        .child(self.sign_in_buttons(provider, home, cx)),
                 )
-                .child(theme::note(cx).flex_1().child(about))
-                .child(self.sign_in_buttons(provider, home, cx));
+                .child(theme::note(cx).line_height(px(18.)).child(about));
         }
-        for scope in scopes {
-            card = card.child(self.account(provider, scope, cx));
+        for (i, scope) in scopes.into_iter().enumerate() {
+            details = details.child(self.account(provider, scope, i == 0, cx));
         }
-        card.when_some(self.settings.problem[provider].clone(), |card, problem| {
-            card.child(theme::note(cx).text_color(cx.theme().danger).child(problem))
-        })
+        h_flex()
+            .w_full()
+            .items_start()
+            .py(px(18.))
+            .gap(px(14.))
+            .child(provider_mark(provider, cx))
+            .child(
+                details.when_some(self.settings.problem[provider].clone(), |row, problem| {
+                    row.child(theme::note(cx).text_color(cx.theme().danger).child(problem))
+                }),
+            )
     }
 
     fn subscriptions(&self, home: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
@@ -436,67 +514,209 @@ impl Main {
             .accessibility_label("Refresh subscription usage")
             .disabled(reading)
             .on_click(cx.listener(|this, _, _, cx| this.read_accounts(true, cx)));
-        v_flex()
+        let providers = v_flex()
             .w_full()
-            .p_6()
-            .gap_4()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_semibold()
-                            .child("Accounts and usage"),
-                    )
-                    .child(refresh),
-            )
-            .child(
-                h_flex()
-                    .items_stretch()
-                    .gap_4()
-                    .min_h(px(284.))
-                    .children(Provider::ALL.map(|p| self.card(p, home, cx))),
-            )
-            .child(theme::note(cx).child("Each run uses the subscription for its selected model."))
+            .px(px(18.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().sidebar)
+            .child(self.provider_row(Provider::ChatGpt, home, cx))
+            .child(div().h_px().bg(cx.theme().border))
+            .child(self.provider_row(Provider::Claude, home, cx));
+        settings::pane(
+            "Accounts",
+            "Each run uses the subscription for its selected model.",
+            Some(refresh),
+            cx,
+        )
+        .child(providers)
     }
 }
 
-impl Render for Accounts {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let content = self
-            .main
-            .update(cx, |app, cx| app.subscriptions(self.home, cx))
-            .ok();
+fn provider_name(provider: Provider) -> Div {
+    div()
+        .text_size(px(15.))
+        .line_height(px(20.))
+        .font_semibold()
+        .child(provider.name())
+}
+
+/// Small, single-ink marks. Only the status dot carries a color.
+fn provider_mark(provider: Provider, cx: &App) -> Div {
+    let mark: &[u8] = match provider {
+        Provider::ChatGpt => {
+            br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+            xmlns:xlink="http://www.w3.org/1999/xlink" fill="none" stroke="black"
+            stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round">
+                <path id="arm" d="M9.25 13.59V7.24l4.77-2.75a5.5 5.5 0 0 1 7.51 7.51"/>
+                <use xlink:href="#arm" transform="rotate(60 12 12)"/>
+                <use xlink:href="#arm" transform="rotate(120 12 12)"/>
+                <use xlink:href="#arm" transform="rotate(180 12 12)"/>
+                <use xlink:href="#arm" transform="rotate(240 12 12)"/>
+                <use xlink:href="#arm" transform="rotate(300 12 12)"/>
+        </svg>"##
+        }
+        Provider::Claude => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+            <polygon points="10.5,1.1 12,.6 12.6,8.9 16.4,1.8 17.8,2.5 14.6,9.7
+                21.3,5.1 22.4,6.7 15.6,11.1 23.2,10.4 23.4,12.1 15.6,13.2
+                22.3,16.6 21.4,18.4 14.4,14.6 18,21.7 16.3,22.5 12.9,15.3
+                12.3,23.5 10.3,23.4 10.8,15 5.7,21.8 4.1,20.5 9.2,14.4
+                1.6,17.1 1,15.3 8.9,12.7 .7,11 1,9.2 9,10.9
+                2.7,5.7 3.9,4.2 9.9,9.6 6.5,2.8 7.9,2.1 10.9,9"/>
+        </svg>"#
+        }
+    };
+    theme::tile(cx)
+        .size(px(40.))
+        .rounded(px(9.))
+        .bg(cx.theme().background)
+        .child(
+            svg()
+                .data(mark)
+                .size(px(23.))
+                .text_color(cx.theme().foreground),
+        )
+}
+
+impl SettingsWindow {
+    fn show(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane == pane {
+            return;
+        }
+        let Some(main) = self.main.upgrade() else {
+            return;
+        };
+        // Keep each form and its work alive, but only put the visible one in
+        // the tab order. An input in the old pane must give up the keyboard.
+        self.focus.focus(window, cx);
+        let app = main.read(cx);
+        match pane {
+            Pane::Cloud if self.cloud.is_none() => {
+                let cloud = app.runs.cloud().clone();
+                self.cloud = Some(cx.new(|cx| CloudSettings::new(cloud, window, cx).embedded()));
+            }
+            Pane::Integrations if self.integrations.is_none() => {
+                let cloud = app.runs.cloud().clone();
+                let repos = app.repos.clone();
+                let view = cx.new(|cx| Integrations::new(cloud, repos, window, cx));
+                cx.subscribe_in(&view, window, |this, _, _: &OpenCloud, window, cx| {
+                    this.show(Pane::Cloud, window, cx);
+                })
+                .detach();
+                self.integrations = Some(view);
+            }
+            _ => {}
+        }
+        self.pane = pane;
+        cx.notify();
+    }
+
+    fn sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let item = |pane, id: &'static str, label: &'static str, icon: IconName| {
+            let selected = self.pane == pane;
+            let color = if selected {
+                theme.sidebar_accent_foreground
+            } else {
+                theme.muted_foreground
+            };
+            SidebarMenuItem::new(label)
+                .id(id)
+                .icon(Icon::new(icon).size(px(17.)).text_color(color))
+                .min_h(px(34.))
+                .px(px(11.))
+                .gap_x(px(10.))
+                .rounded(theme.radius_lg)
+                .active(selected)
+                .on_click(cx.listener(move |this, _, window, cx| this.show(pane, window, cx)))
+        };
+        let nav = SidebarMenu::new()
+            .gap(px(4.))
+            .child(item(
+                Pane::Accounts,
+                "settings-accounts",
+                "Accounts",
+                IconName::CircleUser,
+            ))
+            .child(item(
+                Pane::Cloud,
+                "settings-cloud",
+                "Cloud",
+                IconName::Cloud,
+            ))
+            .child(item(
+                Pane::Integrations,
+                "settings-integrations",
+                "Integrations",
+                IconName::Plug,
+            ));
         v_flex()
+            .id("settings-sidebar")
+            .flex_none()
+            .w(px(184.))
+            .bg(theme.sidebar)
+            .text_color(theme.sidebar_foreground)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .child(
+                TitleBar::new()
+                    .window_controls(false)
+                    .h(theme::BAR)
+                    .pl(px(90.))
+                    .border_b_0()
+                    .bg(theme.sidebar)
+                    .child(div().text_sm().font_semibold().child("Settings")),
+            )
+            .child(div().pt(px(9.)).px(px(10.)).child(SidebarItem::render(
+                nav,
+                "settings-panes",
+                window,
+                cx,
+            )))
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let area = div().flex_1().min_h_0().overflow_hidden();
+        let content =
+            match self.pane {
+                Pane::Accounts => {
+                    let parts = self
+                        .main
+                        .update(cx, |app, cx| app.subscriptions(self.home, cx))
+                        .ok();
+                    area.children(parts.map(|parts| {
+                        settings::scroll("settings-scroll", &self.accounts_scroll, parts)
+                    }))
+                }
+                Pane::Cloud => area.children(self.cloud.clone()),
+                Pane::Integrations => area.children(self.integrations.clone()),
+            };
+        h_flex()
             .size_full()
+            .items_stretch()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .key_context("Settings")
             .track_focus(&self.focus)
             .on_action(|_: &CloseSettings, window, _| window.remove_window())
             .on_action(|_: &OpenSettings, window, _| window.activate_window())
+            .child(self.sidebar(window, cx))
             .child(
-                TitleBar::new()
-                    .h(theme::BAR)
-                    .bg(cx.theme().background)
-                    .child(
-                        div()
-                            .w_full()
-                            .pr(px(80.))
-                            .text_center()
-                            .text_sm()
-                            .font_medium()
-                            .child("Settings"),
-                    ),
-            )
-            .child(
-                div()
+                v_flex()
+                    .id("settings-detail")
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .id("settings-scroll")
-                    .children(content),
+                    .min_w_0()
+                    .child(
+                        TitleBar::new()
+                            .h(theme::BAR)
+                            .border_b_0()
+                            .bg(cx.theme().background),
+                    )
+                    .child(content),
             )
     }
 }

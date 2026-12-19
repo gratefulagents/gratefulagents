@@ -29,11 +29,17 @@ use crate::{
     NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
     Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus,
     Status, Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
+    slack,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
 pub(crate) const NO_ROUTE: &str = "There is no such route.";
 pub(crate) const NO_METHOD: &str = "That route does not take this method.";
+
+/// Servers without Slack support answer just as older servers do.
+async fn no_slack<T>() -> Result<T> {
+    Err(Error::new(Code::NotFound, NO_ROUTE))
+}
 
 /// What `message` leaves for a subagent in a run with these `events`.
 pub fn message_to(events: &[Event], message: &MessageSubagent) -> Result<Event> {
@@ -97,6 +103,29 @@ pub trait Server: Send + Sync + 'static {
     fn push_github(&self, token: &str) -> impl Future<Output = Result<GitHubStatus>> + Send;
     /// Forget the GitHub token. Does nothing if there is none.
     fn delete_github(&self) -> impl Future<Output = Result<()>> + Send;
+
+    /// The Slack settings, never the tokens.
+    fn slack(&self) -> impl Future<Output = Result<slack::Status>> + Send {
+        no_slack()
+    }
+    /// Check the tokens and owner without saving anything.
+    fn check_slack(
+        &self,
+        _probe: slack::Probe,
+    ) -> impl Future<Output = Result<slack::Check>> + Send {
+        no_slack()
+    }
+    /// Save the settings and token changes if the version still matches.
+    fn save_slack(
+        &self,
+        _update: slack::Update,
+    ) -> impl Future<Output = Result<slack::Status>> + Send {
+        no_slack()
+    }
+    /// Forget the settings and tokens if the version still matches.
+    fn delete_slack(&self, _version: i64) -> impl Future<Output = Result<slack::Status>> + Send {
+        no_slack()
+    }
 
     /// The user's setup, as it holds it.
     fn setup(&self) -> impl Future<Output = Result<SetupStatus>> + Send;
@@ -342,6 +371,13 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                 .put(push_github::<S>)
                 .delete(delete_github::<S>),
         )
+        .route(
+            routes::SLACK,
+            get(slack::<S>)
+                .put(save_slack::<S>)
+                .delete(delete_slack::<S>),
+        )
+        .route(routes::SLACK_CHECK, post(check_slack::<S>))
         .route(routes::RUNS, get(runs::<S>).post(create_run::<S>))
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
         .route(
@@ -485,6 +521,34 @@ async fn push_github<S: Server>(
 async fn delete_github<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
     server.delete_github().await?;
     Ok(ok(&Empty {}))
+}
+
+async fn slack<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.slack().await?))
+}
+
+async fn check_slack<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(probe): Json<slack::Probe>,
+) -> Result<Response> {
+    Ok(ok(&server.check_slack(probe).await?))
+}
+
+async fn save_slack<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(update): Json<slack::Update>,
+) -> Result<Response> {
+    Ok(ok(&server.save_slack(update).await?))
+}
+
+async fn delete_slack<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Version(version): Version,
+) -> Result<Response> {
+    Ok(ok(&server.delete_slack(version).await?))
 }
 
 async fn runs<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
@@ -978,6 +1042,19 @@ impl<S: Send + Sync> FromRequestParts<S> for ServerName {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
         named(parts, state, "server").await.map(Self)
+    }
+}
+
+/// The Slack settings to delete must be named by version, even at version zero.
+struct Version(i64);
+
+impl<S: Send + Sync> FromRequestParts<S> for Version {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        number(parts, "version")?
+            .map(Self)
+            .ok_or_else(|| Error::new(Code::BadRequest, "Give the version of the Slack settings."))
     }
 }
 

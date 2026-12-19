@@ -55,8 +55,8 @@
 //!   text, then each change. Live text only ever follows the last event sent.
 //! - **Errors.** [`Code::Unavailable`] means nothing was done, so anything may
 //!   be sent again. With no complete reply, send again only what is safe to
-//!   repeat: everything except a message, and live text. Any other code
-//!   answers the same every time.
+//!   repeat. In particular, do not resend a message, live text, or a Slack
+//!   check or change. Any other code answers the same every time.
 //! - The desktop hands off refresh tokens through `PUT /v1/login` for
 //!   ChatGPT and `PUT /v1/claude/login` for Claude Code. After that, only
 //!   the server refreshes. A runner can only get an access token for the
@@ -74,6 +74,8 @@
 //!   runner in charge of its run, with [`Loaded`], which adds it to what its
 //!   agent's commands send GitHub, once a change is allowed, and to the user's
 //!   app, which lists and clones repositories with it.
+//! - **Slack** tokens go from the app to the server for a check or a change.
+//!   Neither the app nor a runner can read them back.
 
 mod client;
 #[cfg(feature = "test-server")]
@@ -87,6 +89,7 @@ pub mod pod;
 pub mod routes;
 mod server;
 mod setup;
+pub mod slack;
 #[cfg(feature = "test-server")]
 pub mod testing;
 pub mod work;

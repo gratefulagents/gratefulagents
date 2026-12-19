@@ -1,8 +1,9 @@
-//! Cloud settings for the server connection, model subscriptions and GitHub access.
+//! Settings panes and the Cloud page, also shown in the main window.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
@@ -15,6 +16,63 @@ use crate::cloud::{Cloud, Reach, State};
 use crate::environments::Environments;
 use crate::share::Sharing;
 use crate::theme::{self, Spinner};
+
+/// The column inside a Settings pane. An action sits beside the title, not
+/// beside the description, so it never changes where the text wraps.
+pub(crate) fn pane(
+    title: &'static str,
+    about: impl Into<SharedString>,
+    action: Option<Button>,
+    cx: &App,
+) -> Div {
+    let heading = v_flex()
+        .gap(px(4.))
+        .child(
+            h_flex()
+                .h(px(28.))
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .line_height(px(28.))
+                        .font_semibold()
+                        .child(title),
+                )
+                .children(action),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .line_height(px(19.))
+                .text_color(cx.theme().muted_foreground)
+                .child(about.into()),
+        );
+    v_flex()
+        .w_full()
+        .max_w(theme::COLUMN)
+        .mx_auto()
+        .px(px(28.))
+        .pt(px(12.))
+        .pb(px(32.))
+        .gap(px(22.))
+        .child(heading)
+}
+
+/// Keep the position in the view, even while another pane is on screen.
+pub(crate) fn scroll(id: &'static str, handle: &ScrollHandle, parts: Div) -> Div {
+    div()
+        .relative()
+        .size_full()
+        .child(
+            div()
+                .id(id)
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .child(parts),
+        )
+        .vertical_scrollbar(handle)
+}
 
 /// GitHub's page for a new token, filled in but for the repositories, which
 /// only the user can choose. It may read what a pull request needs read, and
@@ -29,6 +87,8 @@ const SOON: i64 = 7;
 pub struct CloudSettings {
     cloud: Cloud,
     state: State,
+    /// Only the Settings window keeps this page when it is not showing.
+    embedded: Option<ScrollHandle>,
     address: Entity<InputState>,
     token: Entity<InputState>,
     github: Entity<InputState>,
@@ -78,6 +138,7 @@ impl CloudSettings {
         Self {
             cloud,
             state,
+            embedded: None,
             address,
             token,
             github,
@@ -89,6 +150,11 @@ impl CloudSettings {
             environments,
             _watching: watching,
         }
+    }
+
+    pub(crate) fn embedded(mut self) -> Self {
+        self.embedded = Some(ScrollHandle::new());
+        self
     }
 
     fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -170,7 +236,10 @@ impl CloudSettings {
 
     fn close_github(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.giving = false;
-        self.focus.focus(window, cx);
+        // Saving can finish after the user has switched panes.
+        if self.focus.contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
         self.error = None;
         self.github
             .update(cx, |token, cx| token.set_value("", window, cx));
@@ -180,7 +249,7 @@ impl CloudSettings {
     fn render_connect(&self, cx: &mut Context<Self>) -> AnyElement {
         let label = |text: &'static str| div().text_sm().font_medium().child(text);
         v_flex()
-            .max_w(px(460.))
+            .when(self.embedded.is_none(), |form| form.max_w(px(460.)))
             .gap(px(18.))
             .child(
                 v_flex()
@@ -260,6 +329,7 @@ impl CloudSettings {
             let (login_color, login) = self.login(provider, cx);
             let choice = (self.state.accounts[provider].sharing == Sharing::Other).then(|| {
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new(SharedString::from(format!("use-theirs-{}", provider.key())))
@@ -313,7 +383,7 @@ impl CloudSettings {
             .child(
                 v_flex()
                     .w_full()
-                    .rounded(theme.radius_lg)
+                    .rounded(px(10.))
                     .border_1()
                     .border_color(theme.border)
                     .bg(theme.sidebar)
@@ -348,15 +418,11 @@ impl CloudSettings {
             ),
             Some(None) if alone => (
                 theme.muted_foreground,
-                "No token. With one you can choose from your repositories, and have them cloned \
-                 here."
-                    .into(),
+                "Add a token to browse and clone your GitHub repositories on this Mac.".into(),
             ),
             Some(None) => (
                 theme.muted_foreground,
-                "No token, so runs in the cloud can only read public repositories, and yours are \
-                 not listed."
-                    .into(),
+                "Public repositories only. Add a token for private repositories.".into(),
             ),
             Some(Some(account)) => {
                 let reach = match account.limited {
@@ -511,11 +577,11 @@ impl CloudSettings {
                 ),
                 Some(login) if login.signed_in => (
                     theme.success,
-                    "Signed in on the server. Runs here and in the cloud use it.".into(),
+                    "Signed in on this Mac and the server.".into(),
                 ),
                 _ => (
-                    theme.warning,
-                    "Sign in from Settings to use this plan.".into(),
+                    theme.muted_foreground,
+                    "Signed out. Sign in under Accounts.".into(),
                 ),
             },
         }
@@ -586,7 +652,12 @@ impl Render for CloudSettings {
                 .child(self.render_connect(cx))
                 .child(
                     v_flex()
-                        .max_w(px(460.))
+                        .when(self.embedded.is_none(), |form| form.max_w(px(460.)))
+                        .when(self.embedded.is_some(), |form| {
+                            form.border_t_1()
+                                .border_color(cx.theme().border)
+                                .pt(px(20.))
+                        })
                         .gap(px(6.))
                         .child(div().text_sm().font_medium().child("GitHub"))
                         .child(self.render_github(cx).text_sm()),
@@ -600,6 +671,20 @@ impl Render for CloudSettings {
             });
             theme::problem("cloud-error", error, close, cx)
         });
+        if let Some(handle) = &self.embedded {
+            let parts = pane(
+                "Cloud",
+                "Run tasks on your own Grateful server. It keeps your sign-ins and shares access \
+                 with this Mac.",
+                None,
+                cx,
+            )
+            .children(error)
+            .child(body);
+            return scroll("settings-cloud-scroll", handle, parts)
+                .track_focus(&self.focus)
+                .into_any_element();
+        }
         let (page, parts) = theme::page("cloud");
         page.track_focus(&self.focus).child(
             parts
@@ -614,6 +699,7 @@ impl Render for CloudSettings {
                 .children(error)
                 .child(body),
         )
+        .into_any_element()
     }
 }
 

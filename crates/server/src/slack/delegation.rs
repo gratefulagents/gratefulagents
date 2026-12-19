@@ -357,7 +357,7 @@ impl Slack<'_> {
              FOR UPDATE OF r,s",
         )
         .bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(&p.channel).bind(&p.thread)
-        .bind(self.idle).bind(&p.requester).bind(&p.ts).fetch_optional(&mut **tx).await?;
+        .bind(self.idle()).bind(&p.requester).bind(&p.ts).fetch_optional(&mut **tx).await?;
         let Some((run_id, true, can_send)) = current else {
             ensure!(p.run_id.is_none(), Stale);
             return Ok(());

@@ -4,46 +4,53 @@
 mod actions;
 mod approval;
 mod code;
+mod connection;
 mod context;
 mod delegation;
 mod drafts;
 mod input;
 mod output;
+mod probe;
 mod pulls;
 mod read;
 mod views;
 mod web;
 
 use std::env;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use api::slack::Config;
 use serde_json::{Value, json};
-use tokio::time::{interval, sleep, timeout};
+use tokio::time::interval;
 use tracing::warn;
 
 use self::web::Web;
 use crate::seal::Sealer;
 use crate::{PgServer, TokenKey};
+pub(crate) use connection::{Connection, check, disconnect, save, status, watch};
 
 pub struct Settings {
     web: Web,
-    seal: Sealer,
-    team: String,
-    owner: String,
-    repos: Vec<String>,
-    branch: String,
-    model: String,
-    effort: Option<String>,
-    channels: Vec<String>,
-    commanders: Vec<String>,
-    direct: bool,
-    code: bool,
-    idle: i64,
+    seal: Arc<Sealer>,
+    config: Config,
+    version: i64,
+}
+
+impl std::ops::Deref for Settings {
+    type Target = Config;
+    fn deref(&self) -> &Config {
+        &self.config
+    }
 }
 
 impl Settings {
-    /// With nothing set, neither a Slack connection nor a listener is started.
+    fn idle(&self) -> i64 {
+        self.idle_minutes * 60_000
+    }
+
+    /// Without an override the desktop can manage the installation.
     pub fn from_env(key: &TokenKey) -> Result<Option<Self>> {
         if !env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("GRATEFUL_SLACK_")) {
             return Ok(None);
@@ -92,18 +99,15 @@ impl Settings {
             valid_branch(&branch),
             "GRATEFUL_SLACK_BRANCH is not a branch name"
         );
-        let idle = value("IDLE_MINUTES")?
+        let idle_minutes = value("IDLE_MINUTES")?
             .as_deref()
             .unwrap_or("720")
             .parse::<i64>()
             .ok()
             .filter(|m| (1..=525600).contains(m))
-            .context("GRATEFUL_SLACK_IDLE_MINUTES must be between 1 and 525600")?
-            * 60_000;
+            .context("GRATEFUL_SLACK_IDLE_MINUTES must be between 1 and 525600")?;
         let web = Web::new(need("APP_TOKEN")?, need("BOT_TOKEN")?, value("USER_TOKEN")?)?;
-        Ok(Some(Self {
-            web,
-            seal: Sealer::new(key)?,
+        let config = Config {
             team,
             owner,
             repos,
@@ -115,60 +119,23 @@ impl Settings {
             effort: value("EFFORT")?,
             direct: boolean("DIRECT_REPLIES")?,
             code: boolean("CODE")?,
-            idle,
-        }))
-    }
-
-    pub fn start(self, server: PgServer) {
-        tokio::spawn(async move {
-            tokio::select! {
-                () = server.0.closing.cancelled() => (),
-                () = self.serve(&server) => (),
-            }
-        });
-    }
-
-    async fn serve(&self, server: &PgServer) {
-        loop {
-            if self.lead(server).await.is_err() {
-                warn!(
-                    "Slack disconnected. Check the Slack app, its credentials and the database. Retrying."
-                );
-            }
-            sleep(Duration::from_secs(10)).await;
-        }
-    }
-
-    /// Socket Mode distributes messages across connections. Keep one reader,
-    /// including during a rolling upgrade. Closing this connection releases
-    /// the lock; it must never go back into the pool still holding it.
-    async fn lead(&self, server: &PgServer) -> Result<()> {
-        let mut guard = server.0.pool.acquire().await?;
-        guard.close_on_drop();
-        if !sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock(381922428773)")
-            .fetch_one(&mut *guard)
-            .await?
-        {
-            return Ok(());
-        }
-        let slack = self.connect(server).await?;
-        let check = async {
-            loop {
-                sleep(Duration::from_secs(5)).await;
-                timeout(
-                    Duration::from_secs(5),
-                    sqlx::query("SELECT 1").execute(&mut *guard),
-                )
-                .await??;
-            }
+            idle_minutes,
         };
-        tokio::select! {
-            failed = check => failed,
-            result = slack.listen() => result,
-            result = slack.requests() => result,
-            result = slack.updates() => result,
-            result = slack.maintenance() => result,
-        }
+        ensure!(
+            !config
+                .repos
+                .iter()
+                .chain([&config.branch, &config.model])
+                .chain(&config.effort)
+                .any(|s| sensitive(s)),
+            "Keep credentials out of Slack repository, branch and model settings"
+        );
+        Ok(Some(Self {
+            web,
+            seal: Arc::new(Sealer::new(key)?),
+            config,
+            version: connection::MANAGED,
+        }))
     }
 
     async fn connect<'a>(&'a self, server: &PgServer) -> Result<Slack<'a>> {
@@ -203,6 +170,7 @@ impl Settings {
             settings: self,
             bot_id: field(&bot, "user_id").into(),
             app_id: app_id.into(),
+            workspace: field(&bot, "team").into(),
             im: im.into(),
             arrived: tokio::sync::Notify::new(),
         })
@@ -214,6 +182,7 @@ struct Slack<'a> {
     settings: &'a Settings,
     bot_id: String,
     app_id: String,
+    workspace: String,
     im: String,
     arrived: tokio::sync::Notify,
 }

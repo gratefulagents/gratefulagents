@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use api::testing::TestServer;
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Event, Outcome, ToolStatus};
@@ -193,6 +194,84 @@ impl Window {
         Ok(())
     }
 
+    async fn click(&mut self, selector: &str) -> Result<()> {
+        self.wait(selector).await?;
+        self.send(&format!("click {selector}")).await?;
+        Ok(())
+    }
+
+    async fn settings(&mut self, server: &TestServer) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        self.send("key secondary-,").await?;
+        self.send("wait 400").await?;
+        self.send("target Settings").await?;
+        self.wait("label:Accounts").await?;
+        self.wait("id:refresh-usage").await?;
+        self.capture("accounts").await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 200").await?;
+        self.capture("compact").await?;
+        self.send("resize 840 610").await?;
+        self.click("label:Cloud").await?;
+        self.wait("id:disconnect").await?;
+        self.capture("cloud").await?;
+        self.click("label:Integrations").await?;
+        self.wait("id:setup-slack").await?;
+        self.capture("integrations").await?;
+        self.click("id:setup-slack").await?;
+        self.wait("id:next-slack").await?;
+        self.capture("setup").await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 150").await?;
+        self.capture("compact-setup").await?;
+        self.send("resize 840 610").await?;
+        for (name, value) in [
+            ("Your Slack member ID", "U1"),
+            ("App-level token", "xapp-fake"),
+            ("Bot token", "xoxb-fake"),
+        ] {
+            self.click(&format!(r#""label:{name}""#)).await?;
+            self.send(&format!("type {value:?}")).await?;
+        }
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Find a repository""#).await?;
+        self.send("type acme/api").await?;
+        self.click(r#""label:Add repository""#).await?;
+        self.click(r#""label:Add #general""#).await?;
+        self.wait(r#""label:Remove #general""#).await?;
+        self.send("wait 200").await?;
+        self.capture("access").await?;
+        ensure!(server.client().slack().await?.config.is_none());
+        self.click("id:next-slack").await?;
+        self.wait(r#""label:Default branch""#).await?;
+        self.capture("defaults").await?;
+        self.click("id:slack-model").await?;
+        self.send("wait 200").await?;
+        self.capture("models").await?;
+        self.send("key escape").await?;
+        self.click("id:back-slack").await?;
+        self.wait(r#""label:Remove #general""#).await?;
+        self.click("id:next-slack").await?;
+        self.click("id:next-slack").await?;
+        self.wait("id:test-slack").await?;
+        self.capture("connected").await?;
+        let saved = server.client().slack().await?;
+        ensure!(saved.connected);
+        let config = saved.config.context("No Slack settings saved")?;
+        ensure!(config.repos == ["acme/api"] && config.channels == ["C1"] && !config.direct);
+        self.click("id:setup-slack").await?;
+        self.capture("edit").await?;
+        self.click("id:next-slack").await?;
+        self.wait(r#""label:Remove #general""#).await?;
+        self.click("id:cancel-slack").await?;
+        self.click("id:ask-disconnect-slack").await?;
+        self.click("id:disconnect-slack").await?;
+        self.wait("id:setup-slack").await?;
+        ensure!(server.client().slack().await?.config.is_none());
+        self.send("key secondary-w").await?;
+        Ok(())
+    }
+
     async fn exercise(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.capture("new").await?;
@@ -246,7 +325,13 @@ impl Window {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; make qa"]
 async fn desktop() -> Result<()> {
-    drive(false).await
+    drive(Exercise::Run).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; uses the in-memory cloud server"]
+async fn settings() -> Result<()> {
+    drive(Exercise::Settings).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -254,18 +339,56 @@ async fn desktop() -> Result<()> {
 async fn explore() -> Result<()> {
     // Never hold up an unattended run of all ignored tests.
     if std::env::args().any(|arg| arg == "explore") {
-        drive(true).await?;
+        drive(Exercise::Explore).await?;
     }
     Ok(())
 }
 
-async fn drive(interactive: bool) -> Result<()> {
+enum Exercise {
+    Run,
+    Settings,
+    Explore,
+}
+
+async fn drive(exercise: Exercise) -> Result<()> {
     let root = tempfile::tempdir_in("/tmp")?;
     let root_path = root.path().canonicalize()?;
     let (home, folder) = (root_path.join("home"), root_path.join("calculator"));
     let service = timeout(WAIT, fixture(&home, &folder))
         .await
         .context("Starting the fixture")??;
+    let cloud = if matches!(exercise, Exercise::Settings) {
+        let server = TestServer::start().await;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        server.set_limits(
+            runner_core::Provider::ChatGpt,
+            api::Limits {
+                at: now,
+                windows: [(300, 34.), (10080, 17.)]
+                    .into_iter()
+                    .map(|(minutes, used_percent)| runner_core::model::Window {
+                        minutes: Some(minutes),
+                        used_percent,
+                        resets_at: Some(now + minutes * 30),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
+        std::fs::write(
+            home.join("cloud.json"),
+            json!({"server":server.url()}).to_string(),
+        )?;
+        std::fs::write(
+            home.join("keychain-for-tests.json"),
+            json!({(server.url()):server.install_token()}).to_string(),
+        )?;
+        Some(server)
+    } else {
+        None
+    };
     // A newer window retires an older background process. Cargo can link
     // these two binaries in either order, so mark them as the same build.
     let desktop = root_path.join("desktop");
@@ -285,7 +408,7 @@ async fn drive(interactive: bool) -> Result<()> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .kill_on_drop(true);
-    if interactive {
+    if matches!(exercise, Exercise::Explore) {
         println!(
             "Project: {}. Enter driver commands, then quit.",
             folder.display()
@@ -306,10 +429,15 @@ async fn drive(interactive: bool) -> Result<()> {
         replies,
         pictures,
     };
-    let result = timeout(WAIT, window.exercise(&service, &folder))
-        .await
-        .context("Driving the desktop")
-        .and_then(|r| r);
+    let result = timeout(WAIT, async {
+        match &cloud {
+            Some(server) => window.settings(server).await,
+            None => window.exercise(&service, &folder).await,
+        }
+    })
+    .await
+    .context("Driving the desktop")
+    .and_then(|r| r);
     if result.is_err() {
         let _ = timeout(Duration::from_secs(3), window.capture("failure")).await;
     }

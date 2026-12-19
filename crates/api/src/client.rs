@@ -22,7 +22,7 @@ use crate::{
     LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut,
     MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
     Result, Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, StopSubagent,
-    SubagentName, Update, routes,
+    SubagentName, Update, routes, slack,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -135,6 +135,40 @@ impl Client {
             .http
             .send(Method::DELETE, url, None::<&Empty>, Repeat::Safe);
         deleted.await.map(|Empty {}| ())
+    }
+
+    /// The Slack settings and the version to use for a check or change.
+    pub async fn slack(&self) -> Result<slack::Status> {
+        let url = self.http.url(routes::SLACK, None);
+        self.http
+            .send(Method::GET, url, None::<&Empty>, Repeat::Never)
+            .await
+    }
+
+    /// Check the tokens and owner without saving anything.
+    pub async fn check_slack(&self, probe: &slack::Probe) -> Result<slack::Check> {
+        let url = self.http.url(routes::SLACK_CHECK, None);
+        self.http
+            .send(Method::POST, url, Some(probe), Repeat::Never)
+            .await
+    }
+
+    /// If the reply is lost, ask [`Self::slack`] what was saved before trying again.
+    pub async fn save_slack(&self, update: &slack::Update) -> Result<slack::Status> {
+        let url = self.http.url(routes::SLACK, None);
+        self.http
+            .send(Method::PUT, url, Some(update), Repeat::Never)
+            .await
+    }
+
+    /// Forget only the version of the settings the user saw.
+    pub async fn delete_slack(&self, version: i64) -> Result<slack::Status> {
+        let mut url = self.http.url(routes::SLACK, None);
+        url.query_pairs_mut()
+            .append_pair("version", &version.to_string());
+        self.http
+            .send(Method::DELETE, url, None::<&Empty>, Repeat::Never)
+            .await
     }
 
     /// The user's setup as the server holds it.
@@ -1127,8 +1161,13 @@ impl Http {
 }
 
 fn read<T: DeserializeOwned>(reply: &[u8]) -> Result<T> {
+    // A deserialization error can quote a credential from a malformed reply.
     serde_json::from_slice(reply).map_err(|error| {
-        let message = format!("The server's reply was not understood: {error}");
+        let message = format!(
+            "The server's reply was not understood, at line {} column {}.",
+            error.line(),
+            error.column()
+        );
         Error::new(Code::Internal, message)
     })
 }
@@ -1392,6 +1431,14 @@ mod tests {
 
     fn text(text: &str) -> Update {
         Update::Live(Live::Text(text.into()))
+    }
+
+    #[test]
+    fn a_malformed_reply_never_quotes_a_token() {
+        let reply = br#"{"version":"made-up-slack-secret"}"#;
+        let error = read::<slack::Status>(reply).unwrap_err();
+        assert_eq!(error.code, Code::Internal);
+        assert!(!error.message.contains("made-up-slack-secret"));
     }
 
     #[test]

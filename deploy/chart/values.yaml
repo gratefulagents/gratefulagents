@@ -14,8 +14,8 @@ server:
     # With type NodePort, the port on every node. Empty lets Kubernetes choose.
     nodePort: ""
 
-# See docs/slack.md for the app manifest and setup. Slack is off until
-# existingSecret names a Secret in the release namespace.
+# See docs/slack.md. Leave existingSecret empty to use Settings → Integrations.
+# A Secret in the release namespace overrides any setup saved in the app.
 # Only the server reads its bot-token and app-token keys, and user-token if
 # present. Keep the tokens out of Helm values.
 slack:

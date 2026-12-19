@@ -10,21 +10,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use api::{Change, NewRun, Runner, Save, Server};
+use api::slack::{Probe, Status, Tokens, Update};
+use api::{Change, Client, Code, NewRun, Runner, Save, Server};
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Uri};
+use axum::response::Response;
 use futures_util::{SinkExt, TryStreamExt};
 use runner_core::event::{Event, Outcome};
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
-use tokio_tungstenite::{accept_async, tungstenite::Message};
+use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use uuid::Uuid;
 
 use super::{Settings, Slack, Web};
 use crate::seal::Sealer;
 use crate::{Config, FakeReviews, PgServer, Pods, TokenKey, lock};
+
+type Socket = WebSocketStream<TcpStream>;
 
 pub(super) struct Fixture {
     pub(super) server: PgServer,
@@ -39,7 +43,11 @@ pub(super) struct Fixture {
 
 // The server in this build has cfg(test), unlike the library used by the
 // integration tests. Share their database, but open our own PgServer.
-async fn open(database: &common::Database, base: &str) -> Result<PgServer> {
+async fn open(
+    database: &common::Database,
+    base: &str,
+    managed: Option<Settings>,
+) -> Result<PgServer> {
     let config = Config {
         database_url: database.url.clone(),
         install_token: common::INSTALL.into(),
@@ -51,11 +59,25 @@ async fn open(database: &common::Database, base: &str) -> Result<PgServer> {
         keep_disks: Duration::from_secs(86400),
         private_web: true,
     };
-    PgServer::open(
+    let server = PgServer::open_with_slack(
         config,
         Pods::new(FakeReviews, common::NAMESPACE, common::ACCOUNT),
+        managed,
     )
-    .await
+    .await?;
+    // The watcher builds a new Web from the saved tokens, including on restart.
+    server.0.slack.base.set(base.to_owned()).unwrap();
+    Ok(server)
+}
+
+fn no_tokens(text: &str) {
+    for prefix in ["xapp-", "xoxb-", "xoxp-"] {
+        assert!(!text.contains(prefix), "exposed a Slack token");
+    }
+}
+
+fn code<T: std::fmt::Debug>(result: api::Result<T>) -> Code {
+    result.unwrap_err().code
 }
 
 impl Fixture {
@@ -93,7 +115,9 @@ impl Fixture {
                     "conversations.history" => json!({"ok":true,"messages":[
                         {"user":"U2","text":"look into timeout"}, {"user":"U3","text":"!aside not context"}
                     ]}),
-                    "auth.test" => json!({"ok":true,"team_id":"T1","user_id":"UB","bot_id":"B1"}),
+                    "auth.test" => json!({"ok":true,"team_id":"T1","team":"Example","user_id":"UB","bot_id":"B1"}),
+                    "users.info" => json!({"ok":true,"user":{"id":"U1","team_id":"T1","deleted":false,"is_bot":false,"real_name":"Alex"}}),
+                    "users.conversations" => json!({"ok":true,"channels":[{"id":"C1","name":"general","is_private":false,"is_ext_shared":false}]}),
                     "bots.info" => json!({"ok":true,"bot":{"app_id":"A1"}}),
                     "conversations.open" if body["users"] == "U1" => {
                         json!({"ok":true,"channel":{"id":"D1"}})
@@ -101,7 +125,7 @@ impl Fixture {
                     "apps.connections.open" => json!({"ok":true,"url":url}),
                     "conversations.replies" => json!({"ok":true,"messages":[]}),
                     "apps.event.authorizations.list" if body["event_context"] == "visible" => json!({"ok":true,"authorizations":[{"is_bot":true,"user_id":"UB","team_id":"T1"}]}),
-                    "conversations.info" => json!({"ok":true,"channel":{"is_private":true,"is_ext_shared":public.load(Ordering::Relaxed),
+                    "conversations.info" => json!({"ok":true,"channel":{"name":"general","is_private":true,"is_member":true,"is_ext_shared":public.load(Ordering::Relaxed),
                         "id":uri.query().and_then(|q| q.strip_prefix("channel=")),
                         "properties":{"record_channel":{"record_type":"agent_channel"}}}}),
                     "agents.conversations.create" => json!({"ok":true,"channel_id":"C7"}),
@@ -123,10 +147,8 @@ impl Fixture {
             async move { (axum::http::StatusCode::from_u16(status).unwrap(),[("retry-after","1")], reply.to_string()) }
         });
         let database = common::Database::new().await;
-        let server = open(&database, &web.base).await?;
-        let settings = Settings {
-            web,
-            seal: Sealer::new(&TokenKey::from_base64(common::KEY)?)?,
+        let server = open(&database, &web.base, None).await?;
+        let config = api::slack::Config {
             team: "T1".into(),
             owner: "U1".into(),
             repos: vec!["team/api".into(), "team/web".into()],
@@ -137,7 +159,13 @@ impl Fixture {
             commanders: vec!["U2".into(), "U3".into()],
             direct: false,
             code: false,
-            idle: 3_600_000,
+            idle_minutes: 60,
+        };
+        let settings = Settings {
+            web,
+            seal: Arc::new(Sealer::new(&TokenKey::from_base64(common::KEY)?)?),
+            config,
+            version: 0,
         };
         let web = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Ok(Self {
@@ -154,6 +182,88 @@ impl Fixture {
 
     pub(super) async fn connect(&self) -> Result<Slack<'_>> {
         self.settings.connect(&self.server).await
+    }
+
+    async fn restart(&mut self, managed: Option<Settings>) -> Result<()> {
+        self.server.close();
+        self.server = open(&self.database, &self.settings.web.base, managed).await?;
+        Ok(())
+    }
+
+    async fn client(&self) -> Result<Client> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        // Inspect the wire replies, including fields the client would ignore.
+        let app = api::router(Arc::new(self.server.clone())).layer(axum::middleware::map_response(
+            |uri: Uri, response: Response| async move {
+                if !uri.path().starts_with(api::routes::SLACK) {
+                    return response;
+                }
+                let (parts, body) = response.into_parts();
+                let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+                no_tokens(&String::from_utf8_lossy(&bytes));
+                Response::from_parts(parts, bytes.into())
+            },
+        ));
+        let closing = self.server.0.closing.clone();
+        tokio::spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(closing.cancelled_owned())
+                .await
+                .unwrap()
+        });
+        Ok(Client::new(&url, common::INSTALL)?)
+    }
+
+    async fn stored(&self) -> Result<bool> {
+        // The default hex output of bytea would hide plaintext too.
+        let (saved, row): (bool, String) = sqlx::query_as(
+            "SELECT sealed IS NOT NULL, concat(to_json(s), encode(sealed, 'escape')) FROM slack_settings s",
+        )
+        .fetch_one(&self.server.0.pool)
+        .await?;
+        no_tokens(&row);
+        Ok(saved)
+    }
+
+    fn update(&self) -> Update {
+        Update {
+            config: self.settings.config.clone(),
+            tokens: Tokens {
+                app: "xapp-fake".into(),
+                bot: "xoxb-fake".into(),
+                ..Tokens::default()
+            },
+            ..Update::default()
+        }
+    }
+
+    async fn hello(&self, app: &str) -> Result<Socket> {
+        let (stream, _) = self.socket.accept().await?;
+        let mut socket = accept_async(stream).await?;
+        let hello = json!({"type":"hello", "connection_info":{"app_id":app}});
+        socket.send(Message::text(hello.to_string())).await?;
+        Ok(socket)
+    }
+
+    // A probe must close its own socket, never start listening on it.
+    async fn probed<T>(&self, request: impl Future<Output = api::Result<T>>) -> Result<T> {
+        let peer = async {
+            let mut socket = self.hello("A1").await?;
+            assert!(matches!(socket.try_next().await?, Some(Message::Close(_))));
+            anyhow::Ok(())
+        };
+        let (reply, ()) = tokio::try_join!(async { anyhow::Ok(request.await?) }, peer)?;
+        Ok(reply)
+    }
+
+    async fn live(&self, client: &Client) -> Result<Socket> {
+        let socket = self.hello("A1").await?;
+        common::eventually("Slack connected", || async {
+            client.slack().await.unwrap().connected
+        })
+        .await;
+        Ok(socket)
     }
 
     pub(super) fn calls(&self, method: &str) -> Vec<Value> {
@@ -339,7 +449,7 @@ async fn channels_hold_replies_for_the_owner_or_fall_back_to_markdown_when_opted
 {
     for direct in [false, true] {
         let mut test = Fixture::new().await?;
-        test.settings.direct = direct;
+        test.settings.config.direct = direct;
         let slack = test.connect().await?;
         accept(&slack, json!({"type":"app_mention","user":"U1","channel":"C1","ts":"10.1","text":"<@UB> Fix it"})).await?;
         drain(&slack).await?;
@@ -542,22 +652,247 @@ async fn owner_search_returns_ephemeral_links_but_only_an_explicit_read_sends_co
     Ok(())
 }
 
+async fn closed(mut socket: Socket) -> Result<()> {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+
+    // Giving up the lease drops the stream without a WebSocket close handshake.
+    let next = timeout(Duration::from_secs(5), socket.try_next())
+        .await
+        .context("Slack listener still open")?;
+    match next {
+        Ok(None | Some(Message::Close(_)))
+        | Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake)) => Ok(()),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        _ => anyhow::bail!("expected Slack socket to close"),
+    }
+}
+
+async fn deliver(socket: &mut Socket, event: Value) -> Result<()> {
+    let sent = envelope(event);
+    socket.send(Message::text(sent.to_string())).await?;
+    let ack = socket.try_next().await?.context("missing ACK")?;
+    assert_eq!(
+        serde_json::from_str::<Value>(ack.to_text()?)?,
+        json!({"envelope_id":sent["envelope_id"]})
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Result<()> {
+    let test = Fixture::new().await?;
+    timeout(Duration::from_secs(30), async {
+        let client = test.client().await?;
+        assert_eq!(client.slack().await?, Status::default());
+        let mut update = test.update();
+        update.tokens.user = "xoxp-fake".into();
+        let probe = Probe {
+            version: update.version,
+            owner: update.config.owner.clone(),
+            tokens: update.tokens.clone(),
+        };
+        let checked = test.probed(client.check_slack(&probe)).await?;
+        assert_eq!(checked.team, "T1");
+        assert_eq!(checked.workspace, "Example");
+        assert_eq!(checked.owner, "U1");
+        assert_eq!(checked.owner_name, "Alex");
+        assert_eq!(checked.app_id, "A1");
+        assert_eq!(checked.bot_id, "UB");
+        assert_eq!(checked.channels.len(), 1);
+        assert_eq!(checked.channels[0].id, "C1");
+        assert_eq!(checked.channels[0].name, "general");
+        assert_eq!(client.slack().await?, Status::default());
+        assert!(!test.stored().await?);
+
+        let mut expected = Status {
+            version: 1,
+            config: Some(update.config.clone()),
+            has_user_token: true,
+            workspace: checked.workspace,
+            owner_name: checked.owner_name,
+            channels: vec![api::slack::Channel {
+                id: "C1".into(),
+                name: "general".into(),
+                private: true,
+            }],
+            app_id: checked.app_id,
+            bot_id: checked.bot_id,
+            ..Status::default()
+        };
+        assert_eq!(test.probed(client.save_slack(&update)).await?, expected);
+        let first = test.live(&client).await?;
+        assert!(test.stored().await?);
+
+        update.version = expected.version;
+        update.config.branch = "release".into();
+        update.tokens = Tokens::default();
+        expected.version += 1;
+        expected.config = Some(update.config.clone());
+        assert_eq!(client.save_slack(&update).await?, expected);
+        closed(first).await?;
+        let second = test.live(&client).await?;
+        assert_eq!(code(client.save_slack(&update).await), Code::Conflict);
+
+        update.version = expected.version;
+        update.tokens.remove_user = true;
+        expected.version += 1;
+        expected.has_user_token = false;
+        assert_eq!(client.save_slack(&update).await?, expected);
+        closed(second).await?;
+        let last = test.live(&client).await?;
+        expected.connected = true;
+        assert_eq!(client.slack().await?, expected);
+
+        let off = client.delete_slack(expected.version).await?;
+        closed(last).await?;
+        let version = expected.version + 1;
+        assert_eq!(
+            off,
+            Status {
+                version,
+                ..Status::default()
+            }
+        );
+        assert_eq!(client.slack().await?, off);
+        assert!(!test.stored().await?);
+        assert_eq!(
+            code(client.delete_slack(expected.version).await),
+            Code::Conflict
+        );
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn bot_only_setup_reconnects_and_rejected_edits_keep_the_listener() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    timeout(Duration::from_secs(30), async {
+        let client = test.client().await?;
+        let mut update = test.update();
+        update.config.branch = "stable".into();
+        let (bad, peer) = tokio::join!(client.save_slack(&update), test.hello("A2"));
+        drop(peer?);
+        assert_eq!(code(bad), Code::BadRequest);
+        assert!(!test.stored().await?);
+
+        let mut saved = test.probed(client.save_slack(&update)).await?;
+        assert!(!saved.has_user_token);
+        let first = test.live(&client).await?;
+        test.restart(None).await?;
+        closed(first).await?;
+        let client = test.client().await?;
+        let mut socket = test.live(&client).await?;
+        saved.connected = true;
+        assert_eq!(client.slack().await?, saved);
+
+        update.version = saved.version;
+        assert_eq!(
+            code(client.delete_slack(saved.version - 1).await),
+            Code::Conflict
+        );
+        update.config.owner = "U4".into();
+        assert_eq!(code(client.save_slack(&update).await), Code::BadRequest);
+        update.config.owner = "U1".into();
+        update.config.branch = "other".into();
+        update.tokens.bot = "xoxb-refused".into();
+        assert_eq!(code(client.save_slack(&update).await), Code::BadRequest);
+        update.tokens = Tokens::default();
+        test.external.store(true, Ordering::Relaxed);
+        assert_eq!(code(client.save_slack(&update).await), Code::BadRequest);
+        test.external.store(false, Ordering::Relaxed);
+        assert_eq!(client.slack().await?, saved);
+
+        // A recent heartbeat alone wouldn't prove this same socket still works.
+        let mut runs = client.watch_runs().await?;
+        assert!(runs.recv().await.context("initial runs")?.is_empty());
+        deliver(&mut socket, dm("1.1", "Fix login")).await?;
+        loop {
+            if let Some(run) = runs.recv().await.context("run watch ended")?.pop() {
+                assert_eq!(run.title, "Fix login");
+                assert_eq!(run.branch, "stable");
+                return Ok(());
+            }
+        }
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn another_replica_can_edit_the_running_listener_without_starting_a_second_one() -> Result<()>
+{
+    let test = Fixture::new().await?;
+    timeout(Duration::from_secs(30), async {
+        let client = test.client().await?;
+        let mut update = test.update();
+        let saved = test.probed(client.save_slack(&update)).await?;
+        let first = test.live(&client).await?;
+        let other = open(&test.database, &test.settings.web.base, None).await?;
+        assert!(other.slack().await?.connected);
+        update.version = saved.version;
+        update.config.branch = "release".into();
+        update.tokens = Tokens::default();
+        let changed = other.save_slack(update).await?;
+        closed(first).await?;
+        let next = test.live(&client).await?;
+        assert_eq!(other.slack().await?, client.slack().await?);
+        assert_eq!(client.slack().await?.config.unwrap().branch, "release");
+        // One probe and exactly one listener per revision, across both servers.
+        assert_eq!(test.calls("apps.connections.open").len(), 3);
+        client.delete_slack(changed.version).await?;
+        closed(next).await?;
+        assert!(other.slack().await?.config.is_none());
+        other.close();
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn deployment_slack_can_be_checked_but_not_changed() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    timeout(Duration::from_secs(20), async {
+        let mut update = test.update();
+        let mut web = Web::new(update.tokens.app.clone(), update.tokens.bot.clone(), None)?;
+        web.base.clone_from(&test.settings.web.base);
+        let managed = Settings {
+            web,
+            seal: test.settings.seal.clone(),
+            config: update.config.clone(),
+            version: super::connection::MANAGED,
+        };
+        test.restart(Some(managed)).await?;
+        let client = test.client().await?;
+        let _socket = test.live(&client).await?;
+        let status = client.slack().await?;
+        assert!(status.managed && status.connected);
+        assert_eq!(status.config.as_ref(), Some(&update.config));
+        update.version = status.version;
+        let mut probe = Probe {
+            version: status.version,
+            owner: update.config.owner.clone(),
+            tokens: Tokens::default(),
+        };
+        assert_eq!(client.check_slack(&probe).await?.workspace, "Example");
+        probe.tokens = update.tokens.clone();
+        assert_eq!(code(client.check_slack(&probe).await), Code::Forbidden);
+        assert_eq!(code(client.save_slack(&update).await), Code::Forbidden);
+        assert_eq!(
+            code(client.delete_slack(status.version).await),
+            Code::Forbidden
+        );
+        assert_eq!(client.slack().await?, status);
+        assert!(!test.stored().await?);
+        Ok(())
+    })
+    .await?
+}
+
 #[tokio::test]
 async fn a_socket_for_a_different_app_cannot_enqueue_commands() -> Result<()> {
     let test = Fixture::new().await?;
     let slack = test.connect().await?;
-    let send = async {
-        let (stream, _) = test.socket.accept().await?;
-        let mut socket = accept_async(stream).await?;
-        socket
-            .send(Message::text(
-                r#"{"type":"hello","connection_info":{"app_id":"A2"}}"#,
-            ))
-            .await?;
-        let next = socket.try_next().await;
-        assert!(!matches!(next, Ok(Some(Message::Text(_)))));
-        anyhow::Ok(())
-    };
+    let send = async { closed(test.hello("A2").await?).await };
     tokio::select! {
         result = slack.listen() => result?,
         result = timeout(Duration::from_secs(5),send) => result??,
@@ -579,21 +914,9 @@ async fn socket_ack_survives_restart_and_delivers_the_thread_once_in_order() -> 
     // correction's read-now signal, not just its database commit.
     let aside = reply("U1", "10.3", "!aside Ignore this");
     let send = async {
-        let (stream, _) = test.socket.accept().await?;
-        let mut socket = accept_async(stream).await?;
-        socket
-            .send(Message::text(
-                r#"{"type":"hello","connection_info":{"app_id":"A1"}}"#,
-            ))
-            .await?;
+        let mut socket = test.hello("A1").await?;
         for event in [mention, duplicate, steer.clone(), aside] {
-            let sent = envelope(event);
-            socket.send(Message::text(sent.to_string())).await?;
-            let ack = socket.try_next().await?.context("missing ACK")?;
-            assert_eq!(
-                serde_json::from_str::<Value>(ack.to_text()?)?,
-                json!({"envelope_id":sent["envelope_id"]})
-            );
+            deliver(&mut socket, event).await?;
         }
         anyhow::Ok(())
     };
@@ -608,8 +931,7 @@ async fn socket_ack_survives_restart_and_delivers_the_thread_once_in_order() -> 
     assert!(!String::from_utf8_lossy(&waiting[1]).contains("Keep old clients working"));
     assert!(test.server.runs().await?.is_empty());
     drop(slack);
-    test.server.close();
-    test.server = open(&test.database, &test.settings.web.base).await?;
+    test.restart(None).await?;
     let slack = test.connect().await?;
     drain(&slack).await?;
     // A retry with a different envelope and event ID still finds the receipt.
@@ -841,7 +1163,7 @@ async fn a_new_slack_connect_share_blocks_drafts_and_reads() -> Result<()> {
 #[tokio::test]
 async fn code_commands_are_scoped_to_the_private_session_and_owner() -> Result<()> {
     let mut test = Fixture::new().await?;
-    test.settings.code = true;
+    test.settings.config.code = true;
     let slack = test.connect().await?;
     accept(&slack, dm("10.1", "!code repo=web Fix login")).await?;
     drain(&slack).await?;

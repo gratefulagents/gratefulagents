@@ -11,12 +11,14 @@ use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 use tracing::{info, warn};
 
 use super::{Slack, field, identifier};
+
+type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 // Never interpolate a Slack error string into a diagnostic. Only distinguish
 // cases where it is safe to fall back, finish, or reschedule the request.
@@ -89,22 +91,17 @@ impl Web {
     }
 
     // A channel can become externally shared while a draft awaits review.
-    pub(super) async fn internal(&self, channel: &str) -> Result<()> {
+    pub(super) async fn internal(&self, channel: &str) -> Result<Value> {
         ensure!(identifier(channel, "CG"), "Expected a Slack channel");
-        let reply = self
+        let mut reply = self
             .bot_read("conversations.info", json!({"channel":channel}))
             .await?;
-        let info = &reply["channel"];
+        let info = reply["channel"].take();
         ensure!(
-            info["id"] == channel
-                && info["is_ext_shared"] == false
-                && info["is_pending_ext_shared"] != true
-                && info["is_archived"] != true
-                && info["is_mpim"] != true
-                && info["is_member"] != false,
+            info["id"] == channel && internal_channel(&info),
             "Expected an active, internal Slack channel"
         );
-        Ok(())
+        Ok(info)
     }
 
     async fn request(&self, method: &str, token: &str, body: Value, get: bool) -> Result<Value> {
@@ -204,26 +201,10 @@ impl Web {
         .await?;
         Ok(())
     }
-}
 
-impl Slack<'_> {
-    pub(super) async fn listen(&self) -> Result<()> {
-        let mut delay = 1;
-        loop {
-            let before = Instant::now();
-            if self.socket().await.is_err() {
-                warn!("Slack Socket Mode connection lost. Reconnecting.");
-            }
-            if before.elapsed().as_secs() > 60 {
-                delay = 1;
-            }
-            sleep(Duration::from_secs(delay)).await;
-            delay = (delay * 2).min(60);
-        }
-    }
-
-    async fn socket(&self) -> Result<()> {
-        let opened = self.web.call("apps.connections.open", json!({})).await?;
+    // The socket belongs to the app token, not necessarily the bot's app.
+    pub(super) async fn open_socket(&self, app_id: &str) -> Result<Socket> {
+        let opened = self.call("apps.connections.open", json!({})).await?;
         let url = field(&opened, "url");
         let secure = url.starts_with("wss://");
         #[cfg(test)]
@@ -234,39 +215,84 @@ impl Slack<'_> {
             Duration::from_secs(12),
             connect_async_with_config(url, Some(config), false),
         )
-        .await??;
+        .await?
+        .ok()
+        .context("Could not open the Slack socket")?;
+        let hello = timeout(Duration::from_secs(12), receive(&mut socket))
+            .await??
+            .context("Slack closed the socket before hello")?;
+        ensure!(
+            hello["type"] == "hello" && hello["connection_info"]["app_id"] == app_id,
+            "Wrong Slack app token"
+        );
+        Ok(socket)
+    }
+}
+
+pub(super) fn internal_channel(info: &Value) -> bool {
+    info["is_ext_shared"] == false
+        && info["is_pending_ext_shared"] != true
+        && info["is_ext_ws_shared"] != true
+        && (info["is_shared"] != true || info["is_org_shared"] == true)
+        && info["is_archived"] != true
+        && info["is_frozen"] != true
+        && info["is_file"] != true
+        && info["is_im"] != true
+        && info["is_mpim"] != true
+        && (info["is_channel"] != false || info["is_group"] == true)
+        && info["is_member"] != false
+}
+
+async fn receive(socket: &mut Socket) -> Result<Option<Value>> {
+    while let Some(frame) = timeout(Duration::from_secs(90), socket.next()).await? {
+        match frame.ok().context("Slack socket read failed")? {
+            Message::Text(text) => {
+                let envelope = serde_json::from_str(&text)
+                    .ok()
+                    .context("Invalid Slack message")?;
+                return Ok(Some(envelope));
+            }
+            Message::Close(_) => break,
+            // Tungstenite answers pings on the next read.
+            _ => continue,
+        }
+    }
+    Ok(None)
+}
+
+impl Slack<'_> {
+    pub(super) async fn listen(&self) -> Result<()> {
+        let mut delay = 1;
+        loop {
+            let before = Instant::now();
+            if self.socket().await.is_err() {
+                warn!("Slack Socket Mode connection lost. Reconnecting.");
+            }
+            let _ = self.connected(false).await;
+            if before.elapsed().as_secs() > 60 {
+                delay = 1;
+            }
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(60);
+        }
+    }
+
+    async fn socket(&self) -> Result<()> {
+        let mut socket = self.web.open_socket(&self.app_id).await?;
+        self.connected(true).await?;
+        info!("Slack connected");
         let mut openings = FuturesUnordered::new();
-        let mut verified = false;
         loop {
             let next = tokio::select! {
                 done = openings.next(), if !openings.is_empty() => {
                     if let Some(Err(_)) = done { warn!("Could not open a Slack form"); }
                     continue;
                 }
-                received = timeout(Duration::from_secs(90), socket.next()) => received?,
+                received = receive(&mut socket) => received?,
             };
-            let Some(frame) = next else { return Ok(()) };
-            let text = match frame? {
-                Message::Text(text) => text,
-                Message::Close(_) => return Ok(()),
-                // Tungstenite answers pings on the next read.
-                _ => continue,
-            };
-            let envelope: Value = serde_json::from_str(&text)?;
+            let Some(envelope) = next else { return Ok(()) };
             if envelope["type"] == "disconnect" {
                 return Ok(());
-            }
-            // The app token opens the socket; it must belong to the same
-            // app as the bot token that publishes results and approves work.
-            if !verified {
-                ensure!(
-                    envelope["type"] == "hello"
-                        && envelope["connection_info"]["app_id"] == self.app_id,
-                    "Wrong Slack app token"
-                );
-                verified = true;
-                info!("Slack connected");
-                continue;
             }
             let Some(id) = envelope["envelope_id"].as_str() else {
                 continue;
@@ -278,7 +304,9 @@ impl Slack<'_> {
                 Duration::from_secs(2),
                 socket.send(Message::text(ack.to_string())),
             )
-            .await??;
+            .await?
+            .ok()
+            .context("Could not acknowledge a Slack event")?;
             // Opening a modal needs an unexpired trigger, not a place in a job queue.
             if open && openings.len() < 12 {
                 openings.push(self.open(envelope["payload"].clone()));

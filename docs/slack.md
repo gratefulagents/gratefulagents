@@ -4,6 +4,18 @@ Grateful connects **one Slack workspace and one owner** to an existing Grateful 
 
 Start with the owner's DM. Channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
 
+## Connect from the Mac
+
+Open **Grateful → Settings…** (⌘,) **→ Integrations → Slack → Connect Slack**. If you see **Open Cloud settings**, connect your Grateful server first. Use a current desktop and server; the server applies the database migration at startup. In **Accounts**, check that the selected subscription is signed in on the server. In **Cloud**, add a narrowly scoped GitHub token if you need private repositories. Try a cloud run on the repository before granting access in Slack.
+
+1. **Verify the app.** Choose **Copy manifest** and **Open Slack apps**. In Slack, create an app **From a manifest**, choose the workspace, paste the copied YAML and install the app. In your Slack profile, copy your member ID. Under **Basic Information → App-Level Tokens**, generate an app token with `connections:write` and `authorizations:read`. Under **OAuth & Permissions**, copy the bot token. Enter these in Settings, not in a chat. **Test connection** checks the credentials, owner, DM access and Socket Mode before saving anything. Confirm the workspace and person shown: this person can operate the installation.
+2. **Choose access.** Select at least one repository, or enter `owner/name` and choose **Add repository**. The first is the default. Leave channels empty for private DMs only. To enable a channel, invite the bot, then **Refresh channels** and select it, or add its ID. Grateful verifies membership and rejects externally shared channels on save.
+3. **Review and connect.** Check the branch, model and permissions. Channel replies are drafts for your private review by default. Teammates can only propose work. **Advanced settings** includes Slack Code, reasoning effort and the thread timeout. Choose **Connect Slack**, wait for **Connected**, then **Open in Slack** and DM `!help`.
+
+**Edit settings** lets you rotate tokens and change access without restarting the server. Blank token fields keep their saved values. Use **Optional search access** to add or remove the owner's user token. The server encrypts saved settings with `GRATEFUL_TOKEN_KEY` and never sends the tokens back. **Disconnect Slack** forgets them and drops queued requests and proposals. It doesn't uninstall the Slack app, revoke tokens in Slack, or stop or erase existing cloud runs. Disconnect before changing the owner, app or workspace. Disconnecting the Mac from its cloud server is separate and does not stop Slack.
+
+If Settings says **Managed by your server deployment**, the deployment controls Slack. You can still check its status and test the connection. The deployment override does not erase a setup saved from the app; removing the override can reactivate it. Disconnect the desktop-managed setup before switching to deployment management if you don't want to keep it.
+
 ## Try a task
 
 1. DM Grateful: `repo=acme/api branch=main Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.` Attach a screenshot or a small log if useful.
@@ -13,7 +25,7 @@ Start with the owner's DM. Channel access, other requesters, direct channel repl
 
 **Run tests** and **Draft PR** open editable requests. They don't immediately execute a command, push, or merge. A submitted request can authorize real work with the installation's credentials.
 
-## Connect the server
+## Alternative: manage Slack in the deployment
 
 1. First verify a cloud run can check out the intended GitHub repository in Grateful. Configure the [cloud sign-in for the selected model](../PROVIDERS.md), GitHub token, repository environment and tools there. Use the narrowest GitHub permissions you need.
 2. In [Slack app management](https://api.slack.com/apps), create an internal app **From a manifest** using [deploy/slack-manifest.yaml](../deploy/slack-manifest.yaml). Pick the owner's workspace. The manifest enables Agent view, Home, two shortcuts, events, interactivity and Socket Mode. No public callback, signing secret or global slash command is needed. If not using Slack Code, you can remove `features.code_channels` and the `code_channels:manage` bot scope before installing.
@@ -46,7 +58,7 @@ slack:
 | `bot-token` | `GRATEFUL_SLACK_BOT_TOKEN` | `xoxb-` · Messages, Home, session controls, bot-accessible history, files and reactions. |
 | `user-token` (optional) | `GRATEFUL_SLACK_USER_TOKEN` | `xoxp-` · The configured owner's token, only for identity verification and `!search`. Omit the key entirely otherwise. |
 
-The chart injects these into the **server only**. Without Helm, use the environment variables above and prefix each suffix below with `GRATEFUL_SLACK_`. Separate list entries with commas. Omit unused variables rather than setting them to empty strings. With no Slack variables the integration is off; incomplete configuration prevents startup.
+The chart injects these into the **server only**. Without Helm, use the environment variables above and prefix each suffix below with `GRATEFUL_SLACK_`. Separate list entries with commas. Omit unused variables rather than setting them to empty strings. With no Slack variables the server uses the setup saved in Settings, if any. Incomplete deployment configuration prevents startup.
 
 | Helm `slack.` field | Environment suffix | Meaning |
 | --- | --- | --- |
@@ -101,6 +113,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 ## Operations and checks
 
 - One server replica holds a Postgres advisory lock. Accepted work is queued encrypted and processed in order per conversation. Consumed payloads are cleared; duplicate receipts expire after seven days. Keep the existing `GRATEFUL_TOKEN_KEY` stable. A restart resumes pending work and delivery checkpoints. Slack sends and database commits are not atomic: a network interruption can still repeat a message or leave a multi-part draft partially sent. Check the thread before reposting.
-- If nothing arrives, check `Slack connected`, the team and owner IDs, both app-level scopes, the bot installation, and any optional user token. If only DMs work, check membership, channel ID, external sharing and event subscriptions. Reapply the manifest if Home, shortcuts or native Stop are missing. Rotate tokens via the Secret and restart the server pods. Disable Slack by clearing `slack.existingSecret` and rolling out again; this doesn't cancel or erase cloud runs.
+- If nothing arrives, try **Test connection**. Check `Slack connected`, the team and owner IDs, both app-level scopes, the bot installation, and any optional user token. If only DMs work, check membership, channel ID, external sharing and event subscriptions. Reapply the manifest if Home, shortcuts or native Stop are missing. For deployment-managed apps, rotate tokens via the Secret and restart the server pods. Clear `slack.existingSecret` and roll out again to return control to the desktop.
 - For a live smoke test, use a test repository. Verify a DM, a mid-run correction, **Stop** and **Resume**, a diff and a test request. Then try an internal test channel: confirm a bystander's reply doesn't steer, a teammate proposal needs consent, and a dismissed draft never posts. Verify optional features separately before inviting collaborators.
 - For automated checks, run `dev/postgres cargo test --locked -p server` for the server suite on a disposable Postgres instance, or append `--lib slack::` to select just the Slack tests. They use fake Slack, GitHub and runner responses. Ordinary `cargo test --workspace` skips database-backed tests without `TEST_DATABASE_URL`. `make charts` checks the Helm chart.
+- On a graphical Mac, `cargo test --locked -p desktop --features driver --test dogfood settings -- --ignored --exact --nocapture` exercises the Settings window against a temporary cloud server with fake credentials. It prints the screenshot directory.

@@ -31,6 +31,7 @@ mod setup;
 mod share;
 mod ship;
 mod sidebar;
+mod slack;
 mod subagents;
 mod sync;
 #[cfg(test)]

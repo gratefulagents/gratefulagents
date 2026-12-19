@@ -20,10 +20,8 @@ use gpui_kit::*;
 use crate::cloud::{Cloud, Reach};
 use crate::theme;
 
-const ABOUT: &str = "What a run in the cloud starts with, for each repository: a script that \
-    sets up its machine before the agent starts, such as mise install or npm ci, and the \
-    variables and secrets its commands get. The server keeps the secrets sealed, no output \
-    shows them, and this Mac is never shown them again.";
+const ABOUT: &str = "Set a startup script, variables and secrets for each repository. \
+    The server encrypts secrets and never sends them back to this Mac.";
 
 pub struct Environments {
     cloud: Cloud,
@@ -444,7 +442,7 @@ impl Render for Environments {
                 .child("Shown once the server answers.")
                 .into_any_element(),
             Some(kept) if kept.is_empty() => theme::note(cx)
-                .child("None yet: runs start on the image as it is.")
+                .child("All repositories use the default environment.")
                 .into_any_element(),
             Some(kept) => {
                 let rows = kept.iter().enumerate().map(|(at, status)| {

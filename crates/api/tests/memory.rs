@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use api::testing::TestServer;
-use api::{Client, Code, Message, NewRun, PushLogin, Run, RunnerClient, Status, Update};
+use api::{
+    Client, Code, Message, NewRun, PushLogin, Run, RunnerClient, Status, Update, routes, slack,
+};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::Provider::ChatGpt;
@@ -434,7 +436,7 @@ async fn images_reach_the_model_and_the_app_whole() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_server_is_sent_neither_images_nor_claude_runs() {
+async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     use axum::http::StatusCode;
 
     // As a server from before there were images or a choice of providers answers.
@@ -484,9 +486,106 @@ async fn an_older_server_is_sent_neither_images_nor_claude_runs() {
     };
     let refused = client.change_run("r", &change).await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
+
+    // An unsupported route is not a disconnected workspace or a successful change.
+    let probe = slack::Probe::default();
+    let update = slack::Update::default();
+    for refused in [
+        client.slack().await.unwrap_err(),
+        client.check_slack(&probe).await.unwrap_err(),
+        client.save_slack(&update).await.unwrap_err(),
+        client.delete_slack(1).await.unwrap_err(),
+    ] {
+        assert_eq!(refused.code, Code::NotFound);
+        assert!(refused.message.contains("older than this app"));
+    }
     assert_eq!(sent.load(Ordering::SeqCst), 0);
     client.send_message("r", "words alone").await.unwrap();
     assert_eq!(sent.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
+    let server = TestServer::start().await;
+    let client = server.client();
+    let mut probe = slack::Probe {
+        version: 0,
+        owner: "U1".into(),
+        tokens: slack::Tokens {
+            app: "xapp-fake".into(),
+            bot: "xoxb-fake".into(),
+            ..Default::default()
+        },
+    };
+    let check = client.check_slack(&probe).await.unwrap();
+    assert_eq!(check.workspace, "Example");
+    assert_eq!(check.channels.len(), 2);
+    assert_eq!(check.channels[0].id, "C1");
+    assert_eq!(check.channels[1].id, "C2");
+    assert!(check.channels[1].private);
+    assert_eq!(client.slack().await.unwrap(), slack::Status::default());
+
+    probe.tokens.user = "xoxp-fake-extra".into();
+    let error = client.check_slack(&probe).await.unwrap_err();
+    assert_eq!(error.code, Code::BadRequest);
+    assert!(!error.message.contains("xoxp-fake-extra"));
+    probe.tokens.user = "xoxp-fake".into();
+    let mut update = slack::Update {
+        version: probe.version,
+        config: slack::Config {
+            team: check.team,
+            owner: check.owner,
+            channels: vec!["C2".into()],
+            ..Default::default()
+        },
+        tokens: probe.tokens,
+    };
+    let saved = client.save_slack(&update).await.unwrap();
+    assert!(saved.connected && saved.has_user_token);
+    assert_eq!(saved.version, 1);
+    assert_eq!(client.slack().await.unwrap(), saved);
+    assert_eq!(
+        client.delete_slack(0).await.unwrap_err().code,
+        Code::Conflict
+    );
+
+    update.version = saved.version;
+    update.tokens = slack::Tokens::default();
+    update.config.direct = true;
+    let edited = client.save_slack(&update).await.unwrap();
+    assert!(edited.has_user_token);
+    assert!(edited.config.unwrap().direct);
+    update.version = edited.version;
+    update.tokens.remove_user = true;
+    let removed = client.save_slack(&update).await.unwrap();
+    assert!(!removed.has_user_token);
+    let deleted = client.delete_slack(removed.version).await.unwrap();
+    assert_eq!(
+        deleted,
+        slack::Status {
+            version: 4,
+            ..Default::default()
+        }
+    );
+    assert_eq!(client.slack().await.unwrap(), deleted);
+}
+
+#[tokio::test]
+async fn a_slack_check_or_change_is_not_repeated_after_a_lost_reply() {
+    let server = TestServer::start().await;
+    let client = server.client();
+    let faults = server.faults();
+
+    faults.lose_next_reply(routes::SLACK_CHECK);
+    let check = client.check_slack(&slack::Probe::default()).await;
+    assert_eq!(check.unwrap_err().code, Code::Unreachable);
+    faults.lose_next_reply(routes::SLACK);
+    let save = client.save_slack(&slack::Update::default()).await;
+    assert_eq!(save.unwrap_err().code, Code::Unreachable);
+    faults.lose_next_reply(routes::SLACK);
+    let delete = client.delete_slack(1).await;
+    assert_eq!(delete.unwrap_err().code, Code::Unreachable);
+    assert_eq!(faults.injected(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread")]

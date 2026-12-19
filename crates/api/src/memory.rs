@@ -25,7 +25,7 @@ use crate::{
     PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup,
     Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Update,
     allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed, reachable,
-    repository, title,
+    repository, slack, title,
 };
 
 pub(crate) struct Memory {
@@ -50,6 +50,7 @@ struct Shared {
 struct State {
     login: ByProvider<Option<PushLogin>>,
     github: Option<GitHub>,
+    slack: slack::Status,
     limits: ByProvider<Option<Limits>>,
     runs: HashMap<String, Entry>,
     /// Each runner's token.
@@ -218,6 +219,58 @@ impl Shared {
 impl State {
     fn entry(&mut self, run: &str) -> Result<&mut Entry> {
         self.runs.get_mut(run).ok_or_else(|| Error::not_found(run))
+    }
+
+    fn slack_version(&self, version: i64) -> Result<()> {
+        if self.slack.version != version {
+            return Err(Error::new(
+                Code::Conflict,
+                "The Slack settings have changed.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The stand-in knows just one workspace. The status alone tells us which
+    /// tokens can be left blank; we never keep the tokens themselves.
+    fn check_slack(
+        &self,
+        version: i64,
+        owner: &str,
+        tokens: &slack::Tokens,
+    ) -> Result<slack::Check> {
+        self.slack_version(version)?;
+        let saved = self.slack.connected;
+        let app = tokens.app == "xapp-fake" || (saved && tokens.app.is_empty());
+        let bot = tokens.bot == "xoxb-fake" || (saved && tokens.bot.is_empty());
+        let user = tokens.user.is_empty() || (!tokens.remove_user && tokens.user == "xoxp-fake");
+        if !app || !bot || !user || owner != "U1" {
+            return Err(Error::new(
+                Code::BadRequest,
+                "Check the test Slack tokens and owner.",
+            ));
+        }
+        Ok(slack::Check {
+            team: "T1".into(),
+            workspace: "Example".into(),
+            owner: "U1".into(),
+            owner_name: "Alex".into(),
+            app_id: "A1".into(),
+            bot_id: "UB".into(),
+            channels: vec![
+                slack::Channel {
+                    id: "C1".into(),
+                    name: "general".into(),
+                    private: false,
+                },
+                slack::Channel {
+                    id: "C2".into(),
+                    name: "releases".into(),
+                    private: true,
+                },
+            ],
+            more: false,
+        })
     }
 
     fn access_token(
@@ -598,6 +651,74 @@ impl Server for Memory {
     async fn delete_github(&self) -> Result<()> {
         self.shared.lock().github = None;
         Ok(())
+    }
+
+    async fn slack(&self) -> Result<slack::Status> {
+        Ok(self.shared.lock().slack.clone())
+    }
+
+    async fn check_slack(&self, probe: slack::Probe) -> Result<slack::Check> {
+        self.shared
+            .lock()
+            .check_slack(probe.version, &probe.owner, &probe.tokens)
+    }
+
+    async fn save_slack(&self, update: slack::Update) -> Result<slack::Status> {
+        let slack::Update {
+            version,
+            mut config,
+            tokens,
+        } = update;
+        let mut state = self.shared.lock();
+        let check = state.check_slack(version, &config.owner, &tokens)?;
+        if !config.team.is_empty() && config.team != check.team {
+            return Err(Error::new(
+                Code::BadRequest,
+                "Choose the test Slack workspace.",
+            ));
+        }
+        if config
+            .channels
+            .iter()
+            .any(|id| !check.channels.iter().any(|channel| &channel.id == id))
+        {
+            return Err(Error::new(
+                Code::BadRequest,
+                "Choose channels in the test Slack workspace.",
+            ));
+        }
+        config.team = check.team;
+        if config.model.is_empty() {
+            config.model = runner_core::chatgpt::DEFAULT_MODEL.into();
+        }
+        state.slack = slack::Status {
+            version: version + 1,
+            managed: false,
+            connected: true,
+            owner_name: check.owner_name,
+            channels: check
+                .channels
+                .into_iter()
+                .filter(|c| config.channels.contains(&c.id))
+                .collect(),
+            config: Some(config),
+            has_user_token: !tokens.remove_user
+                && (state.slack.has_user_token || !tokens.user.is_empty()),
+            workspace: check.workspace,
+            app_id: check.app_id,
+            bot_id: check.bot_id,
+        };
+        Ok(state.slack.clone())
+    }
+
+    async fn delete_slack(&self, version: i64) -> Result<slack::Status> {
+        let mut state = self.shared.lock();
+        state.slack_version(version)?;
+        state.slack = slack::Status {
+            version: version + 1,
+            ..slack::Status::default()
+        };
+        Ok(state.slack.clone())
     }
 
     async fn create_run(&self, new: NewRun) -> Result<Run> {

@@ -120,7 +120,7 @@ impl Slack<'_> {
             WHERE team=$1 AND bot=$2 AND owner=$3 AND channel=$4 AND (thread=$5 OR thread='') AND current_run
             AND (thread='' OR r.updated_at >= now_ms()-$6 OR r.status IN ('running','asking'))
             ORDER BY thread DESC LIMIT 1")
-            .bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(channel).bind(thread).bind(self.idle)
+            .bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(channel).bind(thread).bind(self.idle())
             .fetch_optional(&self.server.0.pool).await?)
     }
 
@@ -152,7 +152,7 @@ impl Slack<'_> {
         .bind(&self.owner)
         .bind(channel)
         .bind(thread)
-        .bind(self.idle)
+        .bind(self.idle())
         .bind(lane)
         .fetch_optional(&self.server.0.pool)
         .await?)

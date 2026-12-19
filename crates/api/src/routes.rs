@@ -16,6 +16,11 @@ pub const LOGIN_TOKEN: &str = "/v1/login/token";
 /// GET: [`crate::GitHubStatus`]. PUT [`crate::PushGitHub`]: the same, once
 /// GitHub says whose token it is. DELETE: forget the token.
 pub const GITHUB: &str = "/v1/github";
+/// GET: [`crate::slack::Status`]. PUT [`crate::slack::Update`] or DELETE
+/// `?version=N`: the status after saving or forgetting the settings.
+pub const SLACK: &str = "/v1/slack";
+/// POST [`crate::slack::Probe`]: [`crate::slack::Check`], without saving.
+pub const SLACK_CHECK: &str = "/v1/slack/check";
 /// GET: [`crate::Limits`], what is left of the ChatGPT plan the server's
 /// sign-in is on, as ChatGPT says now.
 pub const LIMITS: &str = "/v1/limits";

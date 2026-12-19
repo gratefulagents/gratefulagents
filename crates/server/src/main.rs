@@ -4,8 +4,8 @@
 //! - `DATABASE_URL`: the Postgres database, `postgres://...`.
 //! - `GRATEFUL_INSTALL_TOKEN`: what the desktop app sends, at least 32
 //!   characters.
-//! - `GRATEFUL_TOKEN_KEY`: 32 bytes in base64, which seal subscription and
-//!   GitHub tokens.
+//! - `GRATEFUL_TOKEN_KEY`: 32 bytes in base64, which seal subscription,
+//!   GitHub and Slack tokens.
 //! - `GRATEFUL_LISTEN`: where to serve, `0.0.0.0:8080` by default.
 //! - `GRATEFUL_NAMESPACE`: the runners' namespace.
 //! - `GRATEFUL_RUNNER_ACCOUNT`: their service account, `grateful-runner` by
@@ -71,16 +71,13 @@ async fn serve() -> Result<()> {
         .await
         .context("could not find the Kubernetes cluster, which vouches for pods")?;
     let pods = Pods::new(TokenReviews::new(cluster.clone()), &namespace, &account);
-    let server = PgServer::open(config, pods).await?;
+    let server = PgServer::open_with_slack(config, pods, slack).await?;
     // What starts and stops runners, and tells the server when one is gone.
     let (launcher, watching) = Operator::new(cluster, runners, server.clone());
     if let Err(problem) = launcher.check().await {
         warn!("runners may not start: {problem:#}");
     }
     server.launch(launcher);
-    if let Some(slack) = slack {
-        slack.start(server.clone());
-    }
     let watching = tokio::spawn(watching);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

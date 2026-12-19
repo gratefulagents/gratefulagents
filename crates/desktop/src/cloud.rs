@@ -76,6 +76,11 @@ pub struct State {
 }
 
 impl State {
+    /// Use the client from the same snapshot as the address shown to the user.
+    pub(crate) fn client(&self) -> Option<Client> {
+        self.client.clone()
+    }
+
     /// Only for new runs. Keep a custom default if the server has its plan.
     pub fn model_for_cloud<'a>(&self, preferred: &'a str) -> Option<&'a str> {
         if self.accounts[Provider::for_model(preferred)].on_server() {

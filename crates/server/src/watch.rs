@@ -25,6 +25,8 @@ pub(crate) enum Signal {
     Live(Uuid),
     /// It has a runner to start or stop.
     Launch(Uuid),
+    /// The desktop changed or disconnected this installation's Slack app.
+    Slack,
     /// Anything may have changed: nobody was listening for a while.
     All,
 }
@@ -96,6 +98,10 @@ pub(crate) async fn listen(server: PgServer, options: PgConnectOptions) {
 }
 
 fn pass(server: &PgServer, payload: &str) {
+    if payload == "slack" {
+        let _ = server.0.signals.send(Signal::Slack);
+        return;
+    }
     let signal = match payload.split_once(' ') {
         Some(("run", run)) => run.parse().map(Signal::Run),
         Some(("live", run)) => run.parse().map(Signal::Live),
