@@ -3,10 +3,8 @@
 //! tokens, launching in order, stopping by force and restarting.
 
 #[cfg(not(test_database))]
-#[test]
-fn skipped_set_test_database_url_to_run_these_on_postgres() {
-    eprintln!("Skipped: set TEST_DATABASE_URL to a Postgres database to run these.");
-}
+#[path = "common/without_postgres.rs"]
+mod skipped;
 
 #[cfg(test_database)]
 mod common;

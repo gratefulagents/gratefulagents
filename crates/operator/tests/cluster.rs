@@ -1,20 +1,7 @@
 //! The operator on a real cluster: one `deploy/kind.sh` makes just for this,
 //! since the test deletes every runner there is, with the stand-ins in
-//! `tests/standin` for the server and runner images. Without one, the test
-//! says so and passes. To run it, from the repository's root:
-//!
-//! ```sh
-//! cd crates/operator/tests/standin
-//! docker build -f runner.Dockerfile -t grateful-next-operator-standin-runner:1 .
-//! docker build -f server.Dockerfile -t grateful-next-operator-standin-server:1 .
-//! cd -
-//! export GRATEFUL_CLUSTER=grateful-next-test
-//! export GRATEFUL_KUBECONFIG=/some/scratch/kubeconfig
-//! SERVER_IMAGE=grateful-next-operator-standin-server:1 \
-//!   RUNNER_IMAGE=grateful-next-operator-standin-runner:1 deploy/kind.sh
-//! GRATEFUL_TEST_KUBECONFIG=$GRATEFUL_KUBECONFIG cargo test -p operator --test cluster
-//! deploy/kind.sh delete
-//! ```
+//! `tests/standin` for the server and runner images. Run `dev/cloud cluster`
+//! from the repository's root to make a fresh cluster and remove it afterward.
 //!
 //! The operator acts as the server's service account, so it has no more
 //! permission than the chart gives the server. Which stand-in runner a pod
@@ -53,14 +40,10 @@ const LEAVES: i64 = 8;
 const FINDS: i64 = 9;
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs its own Kind cluster; run dev/cloud cluster"]
 async fn on_a_cluster() {
-    let Some(path) = std::env::var_os("GRATEFUL_TEST_KUBECONFIG") else {
-        eprintln!(
-            "skipped: no cluster. Set GRATEFUL_TEST_KUBECONFIG to the kubeconfig of the Kind \
-             cluster deploy/kind.sh made, as the top of tests/cluster.rs says."
-        );
-        return;
-    };
+    let path = std::env::var_os("GRATEFUL_TEST_KUBECONFIG")
+        .expect("run dev/cloud cluster to create a disposable Kind cluster");
     let admin = client(&path, false).await;
     let settings = settings(&admin).await;
     let as_server = client(&path, true).await;

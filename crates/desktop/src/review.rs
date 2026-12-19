@@ -805,12 +805,17 @@ impl App {
 
     /// Keep the review of the shown run up to date with what it does.
     pub(crate) fn review_changed(&mut self, ended: bool, cx: &mut Context<Self>) {
-        let working = self.shown_run(cx).is_some_and(at_work);
+        let run = self.shown_run(cx);
+        let working = run.is_some_and(at_work);
         let Some(review) = self.review.clone() else {
             return;
         };
         let reviewing = self.reviewing;
         review.update(cx, |review, cx| {
+            // A new run can open its review before it first appears in the list.
+            if let Some(run) = run {
+                review.title.clone_from(&run.title);
+            }
             review.working = working;
             if ended || (reviewing && working) {
                 review.read_if_old(cx);

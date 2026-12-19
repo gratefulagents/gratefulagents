@@ -120,7 +120,8 @@ const BACKGROUND: &str = "--background";
 
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_some_and(|first| first == BACKGROUND) {
+    let first = args.next();
+    if first.as_deref() == Some(OsStr::new(BACKGROUND)) {
         let home = args
             .next()
             .map(PathBuf::from)
@@ -134,13 +135,7 @@ fn main() -> Result<()> {
     let _entered = runtime.enter();
     let runs = runtime.block_on(async {
         let home = service::default_home()?;
-        let background = home.clone();
-        let start = move || {
-            let args = [OsStr::new(BACKGROUND), background.as_os_str()];
-            service::start_background(&background, &args)
-        };
-        let http = runner_core::model::http()?;
-        let service = Service::attach(&home, http, start).await?;
+        let service = attach(&home, first.as_deref()).await?;
         let cloud = Cloud::open(&home, service.clone(), keychain(&home));
         anyhow::Ok(Runs::new(service, cloud))
     });
@@ -185,6 +180,40 @@ fn main() -> Result<()> {
         .detach();
     });
     Ok(())
+}
+
+async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
+    // The test owns the background service. Never replace it with a live one,
+    // or send even the window's usage and model-list requests to a provider.
+    if first == Some(OsStr::new("--dogfood")) {
+        #[cfg(all(feature = "driver", debug_assertions))]
+        {
+            anyhow::ensure!(
+                std::env::var("GPUI_KIT_DRIVER").as_deref() == Ok("stdin")
+                    && std::env::var_os("GRATEFUL_HOME").is_some()
+                    && home.is_absolute()
+                    && home.join("dogfood").is_file(),
+                "The desktop test needs its own data folder and the stdin driver."
+            );
+            let model = rig_core::test_utils::RecordingHttpClient::new(
+                r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"}],
+                    "rate_limit":{
+                        "primary_window":{"used_percent":36,"limit_window_seconds":18000,"reset_after_seconds":7200},
+                        "secondary_window":{"used_percent":12,"limit_window_seconds":604800,"reset_after_seconds":345600}
+                    }}"#,
+            );
+            let http = rig_core::http_client::DynHttpClient::new(model);
+            return Service::attach(home, http, || anyhow::bail!("Test service stopped")).await;
+        }
+        #[cfg(not(all(feature = "driver", debug_assertions)))]
+        anyhow::bail!("The desktop test needs a debug build with the driver feature.");
+    }
+    let background = home.to_owned();
+    let start = move || {
+        let args = [OsStr::new(BACKGROUND), background.as_os_str()];
+        service::start_background(&background, &args)
+    };
+    Service::attach(home, runner_core::model::http()?, start).await
 }
 
 /// Work on the runs in `home`, with no window, while there is anything to do.

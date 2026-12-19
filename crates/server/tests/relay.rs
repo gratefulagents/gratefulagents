@@ -90,7 +90,5 @@ mod on_postgres {
 }
 
 #[cfg(not(test_database))]
-#[test]
-fn skipped_set_test_database_url_to_run_it_on_postgres() {
-    eprintln!("Skipped: set TEST_DATABASE_URL to a Postgres database to run it.");
-}
+#[path = "common/without_postgres.rs"]
+mod skipped;

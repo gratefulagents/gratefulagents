@@ -27,17 +27,24 @@ pub fn models() -> rig_core::test_utils::MockHttpResponse {
 pub fn says(text: &str) -> rig_core::test_utils::MockHttpResponse {
     let item = json!({"type": "message", "id": "msg_1", "role": "assistant", "status": "completed",
                       "content": [{"type": "output_text", "text": text, "annotations": []}]});
-    let events = [
-        json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
-        json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0,
-               "item_id": "msg_1", "delta": text}),
-        json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-        json!({"type": "response.completed", "response": {
-            "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
-            "model": "gpt-test", "output": [item],
-            "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
-        }}),
-    ];
+    reply(item)
+}
+
+pub fn reply(item: serde_json::Value) -> rig_core::test_utils::MockHttpResponse {
+    let mut events =
+        vec![json!({"type": "response.output_item.added", "output_index": 0, "item": item})];
+    if let Some(text) = item["content"][0]["text"].as_str() {
+        events.push(
+            json!({"type": "response.output_text.delta", "output_index": 0,
+                           "content_index": 0, "item_id": item["id"], "delta": text}),
+        );
+    }
+    events.push(json!({"type": "response.output_item.done", "output_index": 0, "item": item}));
+    events.push(json!({"type": "response.completed", "response": {
+        "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
+        "model": "gpt-test", "output": [item],
+        "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
+    }}));
     let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
     rig_core::test_utils::MockHttpResponse::success_typed(body, "text/event-stream")
 }

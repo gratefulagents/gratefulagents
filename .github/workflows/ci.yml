@@ -13,11 +13,17 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install what GPUI needs on Linux
+      - name: Install GPUI dependencies and Postgres on Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev
+          sudo apt-get install -y clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev postgresql
+          pg_config --bindir >> "$GITHUB_PATH"
       - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - name: Test the workspace including Postgres
+        if: runner.os == 'Linux'
+        run: dev/postgres cargo test --locked --workspace
+      - name: Test the workspace on macOS
+        if: runner.os == 'macOS'
+        run: cargo test --locked --workspace

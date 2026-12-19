@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Run just the opt-in cloud tests, on this machine's Docker daemon.
+set -euo pipefail
+
+die() { echo "dev/cloud: $*" >&2; exit 1; }
+[[ $# == 1 && ( $1 == cluster || $1 == images ) ]] || die 'usage: dev/cloud cluster|images'
+unset CDPATH
+start=$PWD
+cd "$(dirname "$0")/.."
+
+# Resolve the context without contacting its daemon. Pin the socket for Kind,
+# the builder and the tests, even if someone switches contexts mid-run.
+CLOUD_DOCKER=$(type -P docker) || die 'Docker is required.'
+host=$(docker context inspect --format '{{.Endpoints.docker.Host}}')
+[[ $host == unix:///* && ${DOCKER_HOST:-$host} == unix:///* ]] || die 'A local Docker socket is required.'
+unset DOCKER_CONTEXT BUILDKIT_HOST BUILDX_BUILDER
+export DOCKER_HOST=$host DOCKER_BUILDKIT=1 KIND_EXPERIMENTAL_PROVIDER=docker
+docker info >/dev/null || die 'The local Docker daemon must already be running.'
+
+id=$(od -An -N12 -tx1 /dev/urandom | tr -d ' \n')
+scratch=$(mktemp -d /tmp/grateful-cloud.XXXXXXXXXX)
+export CLOUD_DOCKER CLOUD_LABEL=grateful.dev.cloud=${scratch##*/}
+
+# Never delete by cluster name or tag. A failed create might have lost a
+# race, or left just the node (and its anonymous volume) or network behind.
+cleanup() {
+  local status=$? ids item
+  trap '' INT TERM HUP
+  set +e
+  ids=$("$CLOUD_DOCKER" ps -aq --no-trunc --filter "label=$CLOUD_LABEL") || status=1
+  for item in $ids; do "$CLOUD_DOCKER" rm -fv "$item" || status=1; done
+  if [[ $mode == cluster ]]; then
+    ids=$(docker network ls -q --no-trunc --filter "label=$CLOUD_LABEL") || status=1
+    for item in $ids; do docker network rm "$item" || status=1; done
+  fi
+  ids=$(docker image ls -q --no-trunc --filter "label=$CLOUD_LABEL-image") || status=1
+  for item in $ids; do docker image rm --no-prune "$item" || status=1; done
+  rm -rf "$scratch" || status=1
+  exit "$status"
+}
+mode=$1
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Mark containers at creation, including Kind's node. The pod tests also
+# stop/remove by PID-based name; never let those hit an older container.
+cat >"$scratch/docker" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+case $1 in
+  run) shift; set -- run --label "$CLOUD_LABEL" "$@" ;;
+  stop|rm)
+    id=$("$CLOUD_DOCKER" ps -aq --no-trunc --filter "label=$CLOUD_LABEL" --filter "name=^/${!#}$")
+    [[ -n $id ]] || exit 1
+    set -- "${@:1:$#-1}" "$id" ;;
+esac
+exec "$CLOUD_DOCKER" "$@"
+EOF
+chmod +x "$scratch/docker"
+export PATH="$scratch:$PATH" BUILDX_CONFIG=$scratch/buildx
+export KUBECONFIG=$scratch/kubeconfig GRATEFUL_KUBECONFIG=$scratch/kubeconfig
+
+build() {
+  local tag=$1 file=$2 context=$3 existing
+  shift 3
+  existing=$(docker image ls -q "$tag")
+  [[ -z $existing ]] || die "Image $tag already exists."
+  # A container inherits the image's labels; give our own runs a distinct one.
+  docker build --builder default --load --label "$CLOUD_LABEL-image" -t "$tag" -f "$file" "$@" "$context"
+}
+
+if [[ $mode == images ]]; then
+  export GRATEFUL_RUNNER_IMAGE=grateful-runner:dev-$id
+  export GRATEFUL_RUNNER_RELEASE_IMAGE=grateful-runner:release-$id
+  build "$GRATEFUL_RUNNER_IMAGE" deploy/runner.Dockerfile . --build-arg PROFILE=dev
+  build "$GRATEFUL_RUNNER_RELEASE_IMAGE" deploy/runner.Dockerfile . --build-arg PROFILE=release
+  build "grateful-server:test-$id" deploy/server.Dockerfile .
+  cargo test --locked -p runner --test pod -- --ignored --exact \
+    the_image_holds_the_agent_to_its_limits a_release_image_takes_no_stand_ins
+  exit
+fi
+
+export GRATEFUL_CLUSTER=grateful-next-test-$id
+export KIND_EXPERIMENTAL_DOCKER_NETWORK=$GRATEFUL_CLUSTER
+unset HELM_KUBEAPISERVER HELM_KUBECONTEXT HELM_KUBETOKEN HELM_DRIVER KUBERNETES_MASTER
+clusters=$(kind get clusters)
+if grep -Fxq "$GRATEFUL_CLUSTER" <<<"$clusters"; then die "Cluster $GRATEFUL_CLUSTER already exists."; fi
+
+standin=crates/operator/tests/standin
+export RUNNER_IMAGE=grateful-next-operator-standin-runner:test-$id
+export SERVER_IMAGE=grateful-next-operator-standin-server:test-$id
+build "$RUNNER_IMAGE" "$standin/runner.Dockerfile" "$standin"
+build "$SERVER_IMAGE" "$standin/server.Dockerfile" "$standin"
+docker network create --label "$CLOUD_LABEL" "$KIND_EXPERIMENTAL_DOCKER_NETWORK"
+
+# kind.sh normally reuses clusters. Require its create to succeed, keep the
+# kubeconfig from that create, and disable Kind's own name-based rollback.
+(
+  created=no
+  kind() {
+    case $1 in
+      create) command kind "$@" --retain; created=yes ;;
+      export) [[ $created == yes && -s $KUBECONFIG ]] || die 'Refusing to reuse a cluster.' ;;
+      *) command kind "$@" ;;
+    esac
+  }
+  # kind.sh locates the chart relative to $0 (dev/ and deploy/ are siblings).
+  deploy=$PWD/deploy/kind.sh
+  cd "$start"
+  source "$deploy" >/dev/null
+)
+# Give only the private copy the exact context required by cluster.rs.
+kubectl --kubeconfig "$KUBECONFIG" config rename-context "kind-$GRATEFUL_CLUSTER" kind-grateful-next-test
+GRATEFUL_TEST_KUBECONFIG=$KUBECONFIG cargo test --locked -p operator --test cluster -- --ignored

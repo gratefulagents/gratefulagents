@@ -19,7 +19,11 @@ tokio = { version = "1.54.2", features = ["macros", "process", "rt-multi-thread"
 
 [features]
 # Lets a script click, type and take screenshots in debug builds.
-driver = ["gpui-kit/driver"]
+driver = ["gpui-kit/driver", "rig-core/test-utils"]
+
+[[test]]
+name = "dogfood"
+required-features = ["driver"]
 
 [dev-dependencies]
 api = { path = "../api", features = ["test-server"] }

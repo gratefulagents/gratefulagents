@@ -142,11 +142,9 @@ async fn a_mere_wait_ends_once_the_user_writes() {
     let fixture = Thinking::new(|ask| match ask.results {
         0 => leaves("deploy", "while [ ! -f go ]; do sleep 0.1; done; echo up"),
         1 => waits_on("wait", ask, "deploy"),
-        2 if ask.knows("How is it going?") => reply(&[call(
-            "look",
-            "shell",
-            json!({"command": "echo fine; touch go"}),
-        )]),
+        2 if ask.knows("How is it going?") => {
+            reply(&[call("look", "shell", json!({"command": "echo fine"}))])
+        }
         3 => waits_on("again", ask, "deploy"),
         _ => says("It is up."),
     })
@@ -157,13 +155,18 @@ async fn a_mere_wait_ends_once_the_user_writes() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     let sent = fixture.service.send_message(&run.id, "How is it going?");
     sent.await.unwrap();
+    // Otherwise the agent may report the end before it even asks to wait again.
+    fixture
+        .until(|f| f.brain.asked(&Who::Agent).len() == 4)
+        .await;
+    touch(fixture.workspace.path(), "go");
     let events = ended(&fixture, &run, 1).await;
     let events = Vec::from_iter(&events);
     let (status, told) = result(&events, "wait");
     assert_eq!(status, ToolStatus::Running, "the command goes on");
     assert!(told.contains("as the user wrote to you"), "{told}");
     let (status, told) = result(&events, "again");
-    assert_eq!(status, ToolStatus::Ok);
+    assert_eq!(status, ToolStatus::Ok, "{told}");
     assert!(told.starts_with("up\n"), "{told}");
 }
 
