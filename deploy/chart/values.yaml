@@ -14,6 +14,33 @@ server:
     # With type NodePort, the port on every node. Empty lets Kubernetes choose.
     nodePort: ""
 
+# See docs/slack.md for the app manifest and setup. Slack is off until
+# existingSecret names a Secret in the release namespace.
+# Only the server reads its bot-token and app-token keys, and user-token if
+# present. Keep the tokens out of Helm values.
+slack:
+  existingSecret: ""
+  # The Slack workspace ID and the owner's user ID. Both are required.
+  team: ""
+  owner: ""
+  # One to 100 GitHub repositories as owner/name. The first is the default.
+  repos: []
+  branch: main
+  # Empty uses Grateful's default model and the model's default effort.
+  model: ""
+  effort: ""
+  # By default only the owner's DM works. List internal channel IDs where
+  # the bot may respond, and user IDs who can propose tasks there. The
+  # owner must approve each of their requests before it runs.
+  channels: []
+  commanders: []
+  # Slack conversation timeout, not the lifetime of a runner pod.
+  idleMinutes: 720
+  # Send channel replies without first asking the owner to review a draft.
+  directReplies: false
+  # Allow the owner to start Slack Code channels, where members see the diff.
+  code: false
+
 # The runners: one pod for each run at work, and one disk for each run.
 runner:
   image:

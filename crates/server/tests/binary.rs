@@ -21,6 +21,11 @@ fn server() -> tokio::process::Command {
     for variable in VARIABLES {
         command.env_remove(variable);
     }
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GRATEFUL_SLACK_") {
+            command.env_remove(name);
+        }
+    }
     // Never the user's own cluster.
     command.env(
         "KUBECONFIG",
@@ -34,7 +39,7 @@ fn server() -> tokio::process::Command {
 async fn it_will_not_start_without_what_it_needs() {
     let token = "a-long-enough-install-token-0123456789";
     let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
-    let cases: [(&[(&str, &str)], &str); 8] = [
+    let cases: [(&[(&str, &str)], &str); 10] = [
         (&[], "GRATEFUL_INSTALL_TOKEN is not set"),
         (
             &[("GRATEFUL_INSTALL_TOKEN", "short")],
@@ -84,6 +89,29 @@ async fn it_will_not_start_without_what_it_needs() {
                 ("GRATEFUL_RUNNER_IDLE_MINUTES", "1.5"),
             ],
             "GRATEFUL_RUNNER_IDLE_MINUTES has to be a whole number",
+        ),
+        (
+            &[
+                ("GRATEFUL_INSTALL_TOKEN", token),
+                ("DATABASE_URL", "postgres://x/y"),
+                ("GRATEFUL_TOKEN_KEY", key),
+                ("GRATEFUL_SLACK_BOT_TOKEN", "xoxb-fake-secret"),
+            ],
+            "GRATEFUL_SLACK_REPOS",
+        ),
+        (
+            &[
+                ("GRATEFUL_INSTALL_TOKEN", token),
+                ("DATABASE_URL", "postgres://x/y"),
+                ("GRATEFUL_TOKEN_KEY", key),
+                ("GRATEFUL_SLACK_REPOS", "org/site,org/api"),
+                ("GRATEFUL_SLACK_TEAM", "T1"),
+                ("GRATEFUL_SLACK_OWNER", "U1"),
+                ("GRATEFUL_SLACK_APP_TOKEN", "xapp-fake-secret"),
+                ("GRATEFUL_SLACK_BOT_TOKEN", "xoxb-fake-secret"),
+                ("GRATEFUL_SLACK_USER_TOKEN", "xoxb-wrong-token-kind"),
+            ],
+            "Check the Slack app, bot and optional user token types",
         ),
     ];
     for (set, said) in cases {

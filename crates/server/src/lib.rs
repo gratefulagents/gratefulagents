@@ -21,6 +21,7 @@ mod pods;
 mod runs;
 mod seal;
 mod setup;
+pub mod slack;
 mod watch;
 mod work;
 
@@ -598,7 +599,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Log to standard error at the level `RUST_LOG` sets, `info` by default.
 pub fn init_logs() {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"))
+        // The Socket Mode handshake URL and raw frames are credentials.
+        .add_directive("tungstenite=off".parse().unwrap())
+        .add_directive("tokio_tungstenite=off".parse().unwrap());
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)

@@ -72,7 +72,7 @@ const STATUSES: [(Status, &str); 8] = [
     (Status::Moved, "moved"),
 ];
 
-fn status_name(status: Status) -> &'static str {
+pub(crate) fn status_name(status: Status) -> &'static str {
     let found = STATUSES.iter().find(|(known, _)| *known == status);
     found.expect("every status has a name").1
 }
@@ -183,9 +183,16 @@ pub(crate) async fn notify(connection: &mut PgConnection, kind: &str, run: Uuid)
 }
 
 pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
+    let mut tx = begin(&server.0.pool).await?;
+    let run = create_in(&mut tx, new, String::new()).await?;
+    commit(tx).await?;
+    Ok(run)
+}
+
+/// Slack saves the link to the thread and consumes the delivery in this same change.
+pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> Result<Run> {
     let id = run_id(&new.id)?;
     let prompt = new.message();
-    let mut tx = begin(&server.0.pool).await?;
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
          updated_at, launched_at, disk, effort) \
@@ -198,21 +205,19 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     .bind(&new.branch)
     .bind(&new.model)
     .bind(new.effort.as_deref().map(plain))
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
     let Some(made) = made else {
-        drop(tx);
-        return Ok(read(&server.0.pool, id).await?.run);
+        return Ok(read(&mut **tx, id).await?.run);
     };
     let state = read_state(&made)?;
-    insert_images(&mut tx, id, &prompt.images).await?;
-    insert_input(&mut tx, id, &prompt.event()).await?;
-    queue(&mut tx, id, state.attempt, "start").await?;
-    reset_reply(&mut tx, id).await?;
-    notify(&mut tx, "run", id).await?;
-    notify(&mut tx, "launch", id).await?;
-    commit(tx).await?;
+    insert_images(tx, id, &prompt.images).await?;
+    insert_input(tx, id, &prompt.with_background(background)).await?;
+    queue(tx, id, state.attempt, "start").await?;
+    reset_reply(tx, id).await?;
+    notify(tx, "run", id).await?;
+    notify(tx, "launch", id).await?;
     Ok(state.run)
 }
 
@@ -266,18 +271,28 @@ pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
 
 pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
-    let state = lock(&mut tx, id).await?;
-    let events = last_event(&mut tx, id).await?;
+    send_in(&mut tx, id, message, String::new()).await?;
+    commit_message(tx).await
+}
+
+pub(crate) async fn send_in(
+    tx: &mut Tx,
+    id: Uuid,
+    message: Message,
+    background: String,
+) -> Result<()> {
+    let state = lock(tx, id).await?;
+    let events = last_event(tx, id).await?;
     if api::moved_away(events.as_slice(), Place::Cloud) {
         return Err(api::gone_from(Place::Cloud));
     }
-    insert_images(&mut tx, id, &message.images).await?;
+    insert_images(tx, id, &message.images).await?;
     sqlx::query("UPDATE runs SET changes = changes + 1 WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
-    leave(tx, &state, &message.event()).await
+    leave(tx, &state, &message.with_background(background)).await
 }
 
 /// Have the run's runner cut short what its agent does, to read what the user
@@ -315,7 +330,8 @@ pub(crate) async fn message_subagent(
     }
     let left = api::message_to(&events, &message)?;
     woken(&mut tx, id, &message.call_id).await?;
-    leave(tx, &state, &left).await
+    leave(&mut tx, &state, &left).await?;
+    commit_message(tx).await
 }
 
 /// Somebody wrote to the subagent `call_id`, so it is no longer stopped.
@@ -333,14 +349,17 @@ async fn woken(tx: &mut Tx, id: Uuid, call_id: &str) -> Result<()> {
 }
 
 /// Leave `message` for the agent, setting the run going again if it is idle.
-async fn leave(mut tx: Tx, state: &State, message: &Event) -> Result<()> {
+async fn leave(tx: &mut Tx, state: &State, message: &Event) -> Result<()> {
     let id = state.id;
-    insert_input(&mut tx, id, message).await?;
-    touch(&mut tx, id).await?;
+    insert_input(tx, id, message).await?;
+    touch(tx, id).await?;
     if state.run.status != Status::Running {
-        resume(&mut tx, state, false).await?;
+        resume(tx, state, false).await?;
     }
-    notify(&mut tx, "run", id).await?;
+    notify(tx, "run", id).await
+}
+
+async fn commit_message(tx: Tx) -> Result<()> {
     // Unlike the rest, a message is not safe to send again.
     tx.commit().await.map_err(|error| match db(error) {
         error if error.code == Code::Unavailable => Error::new(
@@ -368,26 +387,32 @@ pub(crate) async fn image(pool: &PgPool, id: Uuid, image: &str) -> Result<Option
 pub(crate) async fn answer(server: &PgServer, id: Uuid, answer: AnswerTo) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     let state = lock(&mut tx, id).await?;
+    answer_in(&mut tx, &state, answer).await?;
+    commit(tx).await
+}
+
+/// Answer under the same run lock as the caller's check of the question.
+pub(crate) async fn answer_in(tx: &mut Tx, state: &State, answer: AnswerTo) -> Result<()> {
     if state.run.asks != Some(plain(&answer.call_id)) {
         return Ok(());
     }
+    let id = state.id;
     let answered = Event::Answered {
         call_id: answer.call_id,
         answer: answer.answer,
         by: Answerer::User,
         reason: None,
     };
-    insert_input(&mut tx, id, &answered).await?;
+    insert_input(tx, id, &answered).await?;
     if state.run.status != Status::Running {
-        resume(&mut tx, &state, false).await?;
+        resume(tx, state, false).await?;
     }
     sqlx::query("UPDATE runs SET changes = changes + 1, updated_at = now_ms() WHERE id = $1")
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(db)?;
-    notify(&mut tx, "run", id).await?;
-    commit(tx).await
+    notify(tx, "run", id).await
 }
 
 pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {

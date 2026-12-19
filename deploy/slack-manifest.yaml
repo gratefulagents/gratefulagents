@@ -1,0 +1,73 @@
+# Socket Mode uses an app-level token with connections:write and authorizations:read.
+# Reinstall the app after changing OAuth scopes.
+display_information:
+  name: Grateful
+  description: Start coding runs, steer them in Slack threads, and review changes from Home.
+  long_description: Grateful connects your cloud coding runs to Slack. Send a task, follow progress, review changes, and approve replies privately. Optional keyword search finds links to public channel messages for the owner only. Search results are not stored in runs.
+
+features:
+  bot_user:
+    display_name: Grateful
+    always_online: true
+  agent_view:
+    agent_description: Send a task here or mention Grateful in a connected channel. Reply in the thread to steer the run.
+    suggested_prompts:
+      - title: Tour the repository
+        message: Explain the main parts of this repository and where to start reading. Don't change any files.
+      - title: Show my runs
+        message: "!runs"
+      - title: How to use Grateful
+        message: "!help"
+  app_home:
+    home_tab_enabled: true
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+    agent_tasks_enabled: false  # Don't schedule recurring runs.
+  code_channels:
+    enabled: true  # Grateful also requires server opt-in and !code in the owner's DM.
+  shortcuts:
+    - type: message
+      name: Work on this privately
+      callback_id: from_message
+      description: Use this message to start a run in your DM with Grateful.
+    - type: global
+      name: New Grateful run
+      callback_id: new
+      description: Choose a repository and branch and describe a new task.
+
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - assistant:write  # Agent UI and entry point.
+      - channels:history
+      - groups:history
+      - im:history
+      - channels:read    # conversations.info: verify channel privacy.
+      - groups:read
+      - im:write         # conversations.open for the owner's DM.
+      - users:read       # bots.info: check that the socket belongs to this bot's app.
+      - chat:write       # Replies, agents.sessions.* and the native stop event.
+      - code_channels:manage  # agents.conversations.*; request explicitly.
+      - commands         # Both shortcuts, even without slash commands.
+      - files:read       # Attachments sent to the agent.
+      - reactions:write
+    # Optional owner user token. !search uses Slack Real-time Search and
+    # only returns message links to the owner. No user event subscriptions.
+    # user:
+    #   - search:read.public
+
+settings:
+  socket_mode_enabled: true
+  interactivity:
+    is_enabled: true
+  event_subscriptions:
+    bot_events:
+      # Channel and group events include Code channels. No extra subscription.
+      - message.channels
+      - message.groups
+      - message.im
+      - agent_session_stopped
+      - app_mention
+      - app_context_changed
+      - app_home_opened

@@ -974,7 +974,7 @@ impl Inner {
                 .await?
                 .into_iter()
                 .filter_map(|input| match input {
-                    Event::User { text, images } => Some(said(&text, images.len())),
+                    Event::User { text, images, .. } => Some(said(&text, images.len())),
                     _ => None,
                 })
                 .collect();

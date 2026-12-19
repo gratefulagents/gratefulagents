@@ -207,7 +207,7 @@ impl Runs {
         let client = self.client()?.with_patience(Duration::from_secs(2));
         let (events, waiting) = client.look(&run.id, after).await?;
         let saved = events.iter().filter_map(|event| match event {
-            Event::User { text, images } => Some(said(text, images.len())),
+            Event::User { text, images, .. } => Some(said(text, images.len())),
             _ => None,
         });
         let all = saved.chain(waiting);

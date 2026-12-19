@@ -168,7 +168,7 @@ impl Service {
             "This message was sent before the run moved here, and its files as they were then \
              stayed where it was: it cannot be undone here."
         );
-        let Event::User { text, images } = &events[at] else {
+        let Event::User { text, images, .. } = &events[at] else {
             unreachable!("found above");
         };
         let mut pictures = Vec::new();

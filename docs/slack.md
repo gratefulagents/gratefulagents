@@ -1,0 +1,106 @@
+# Work on a Grateful run in Slack
+
+Grateful connects **one Slack workspace and one owner** to an existing Grateful cloud server. The server stays connected when the Mac is asleep and when runner pods stop. Slack and the desktop operate on the same cloud runs. Local-only Mac runs aren't available here.
+
+Start with the owner's DM. Channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
+
+## Try a task
+
+1. DM Grateful: `repo=acme/api branch=main Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.` Attach a screenshot or a small log if useful.
+2. Reply **in that thread**: `It only happens after the reset link expires.` The runner picks up the correction at the next opportunity. You can stop it without losing the run.
+3. Open **Review changes**. Add a follow-up in the diff, or use **Run tests**. Grateful sends permission requests privately when the normal reviewer needs you.
+4. Choose **Draft PR**. Review the instructions, then send them. The agent uses the normal GitHub review path, not a separate Slack token. Ask for the PR URL in the final answer. Check the thread or **Home** and watch your DMs for check results. Reply in the run's thread to address a failure.
+
+**Run tests** and **Draft PR** open editable requests. They don't immediately execute a command, push, or merge. A submitted request can authorize real work with the installation's credentials.
+
+## Connect the server
+
+1. First verify a cloud run can check out the intended GitHub repository in Grateful. Configure the [cloud sign-in for the selected model](../PROVIDERS.md), GitHub token, repository environment and tools there. Use the narrowest GitHub permissions you need.
+2. In [Slack app management](https://api.slack.com/apps), create an internal app **From a manifest** using [deploy/slack-manifest.yaml](../deploy/slack-manifest.yaml). Pick the owner's workspace. The manifest enables Agent view, Home, two shortcuts, events, interactivity and Socket Mode. No public callback, signing secret or global slash command is needed. If not using Slack Code, you can remove `features.code_channels` and the `code_channels:manage` bot scope before installing.
+3. Under **Basic Information → App-Level Tokens**, generate an app token with **both** `connections:write` and `authorizations:read`. Under **OAuth & Permissions**, install the app and obtain the bot token. Reinstall after changing scopes. Use the same app for both tokens. Don't share its Socket Mode connection with another deployment.
+4. Store the tokens through your secret manager in a Kubernetes Secret **in the server's release namespace**, not the runner namespace. Use the keys below. Don't put tokens in shell arguments, Helm values, Git, chat or a run.
+5. Get the workspace ID (`T…`) and your Slack member ID (`U…` or `W…`, **Copy member ID** in your profile). Use IDs, not display names. Add the following to your existing [chart values](../deploy/chart/values.yaml), replacing the examples. Deploy the updated **server and runner** images and chart with your existing database and token key. The server applies the migrations on startup. Old runner images won't see the new background field.
+
+```yaml
+slack:
+  existingSecret: grateful-slack
+  team: T0123456789
+  owner: U0123456789
+  repos: [acme/api, acme/web]
+  branch: main
+  # Start DM-only. To add a channel, invite the app there and list its ID.
+  channels: []
+  commanders: []
+  directReplies: false
+  code: false
+  idleMinutes: 720
+```
+
+6. Look for `Slack connected` in the server log, open **Grateful → Home**, then send `!help` in your DM. Try a read-only task before enabling channels. The server needs outbound HTTPS and secure WebSocket access to Slack, including `files.slack.com` for attachments.
+
+### Credentials and settings
+
+| Secret key | Server environment | Purpose |
+| --- | --- | --- |
+| `app-token` | `GRATEFUL_SLACK_APP_TOKEN` | `xapp-` · Socket Mode and verifying ambiguous event authorizations. |
+| `bot-token` | `GRATEFUL_SLACK_BOT_TOKEN` | `xoxb-` · Messages, Home, session controls, bot-accessible history, files and reactions. |
+| `user-token` (optional) | `GRATEFUL_SLACK_USER_TOKEN` | `xoxp-` · The configured owner's token, only for identity verification and `!search`. Omit the key entirely otherwise. |
+
+The chart injects these into the **server only**. Without Helm, use the environment variables above and prefix each suffix below with `GRATEFUL_SLACK_`. Separate list entries with commas. Omit unused variables rather than setting them to empty strings. With no Slack variables the integration is off; incomplete configuration prevents startup.
+
+| Helm `slack.` field | Environment suffix | Meaning |
+| --- | --- | --- |
+| `team`, `owner` | `TEAM`, `OWNER` | Required workspace and owner IDs. Verify the owner carefully: this person can operate the installation. |
+| `repos` | `REPOS` | Required, 1–100 GitHub `owner/name` pairs. The first is the default checkout. |
+| `branch` | `BRANCH` | Default base branch, `main` unless set. Must exist in the selected repo. |
+| `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` model needs a shared Claude sign-in on the server. |
+| `channels` | `CHANNELS` | Internal channel IDs (`C…` or `G…`) where the app may work. Invite the bot as well. No Slack Connect or group DMs. |
+| `commanders` | `COMMANDERS` | Teammates who may **propose** work in those channels. Each task needs owner approval. |
+| `idleMinutes` | `IDLE_MINUTES` | Thread reuse window, 1–525600 minutes. Default 720 (12 hours). Independent of runner idle time and disk retention. |
+| `directReplies` | `DIRECT_REPLIES` | `false` by default. `true` sends progress and final answers straight to ordinary connected channels. |
+| `code` | `CODE` | `false` by default. `true` lets the owner create Slack Code channels. |
+
+## In Slack
+
+**Start or continue.** A new top-level DM or `@Grateful` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current checkout. Use a separate thread for parallel work.
+
+**Home.** The owner sees up to ten Slack runs, active ones first, with thread links, repository, branch, status, PRs and a draft count. Choose **New run** to pick the repository and base branch, **Steer** or **Resume** to send instructions, **Stop** to interrupt, or **DM me an update** to recover a pending decision. Resuming a run displaced by a newer one opens a fresh private thread. Check the destination shown on follow-up forms for channel runs.
+
+**Shortcuts.** **New Grateful run** opens the same form anywhere in Slack. **Work on this privately** on a message in an allowed channel opens a task form with the message in a separate, editable background field. Check both fields before submitting. The new run goes to your DM, not the original channel.
+
+| Send | What happens |
+| --- | --- |
+| `!help` | Show a short guide. |
+| `!status` | Get the current state. The owner also gets run details, PRs, pending approvals and drafts privately. |
+| `!changes` | Get a private **Review changes** button. The modal shows totals and previews up to 8 files and 24 lines per file. If the runner has gone away, resume and retry. |
+| `!stop` or Slack's **Stop** | Interrupt the current run. Send another message when ready to continue. |
+| `!new repo=acme/web branch=release/v2 Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. `repo=` and `branch=` work only on new runs, outside backticks. A bare repo name works when unambiguous. |
+| `!aside …` or `(aside) …` | Leave a note for people. Grateful ignores it, including on later history reads. |
+| `!runs` → `!link RUN_ID` | Owner DM only. Find recent eligible cloud runs and link an unlinked one in a new DM thread. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
+| `!read #incidents What changed just before the timeout?` | Owner DM only. Choose a Slack channel mention or paste its ID. Include excerpts from up to 15 recent messages in an allowed channel as background **in the saved run**. Omit the question for a summary. |
+| `!search timeout after:2026-12-01` | Optional, owner DM only. Return up to 15 ephemeral links to matching public messages, newest first. Does not send the results to the model or create a run. |
+| `!code repo=acme/api Fix the timeout` | Optional, owner DM only. Start a dedicated private Slack Code channel. Use `!archive` there when idle. |
+
+### What gets shared
+
+- **DMs:** Grateful edits one progress message as it works. It sends only the finished top-level answer through Slack's streaming API, not speculative tokens, reasoning or raw tool output. Long answers are split. Unsupported streaming falls back to ordinary messages. The owner can rate the result with the feedback buttons.
+- **Ordinary channels:** Replies are held by default, even in private channels. The owner gets a DM with the destination, thread link, full preview and **Post reply**, **Edit** or **Dismiss**. Editing a draft longer than 3,000 characters requires writing a replacement. Held replies don't show a public progress card. With `directReplies: true`, **everyone in the channel can see the answer**. Progress in channels shows tool categories, not command details. The server checks channel sharing again before posting.
+- **Teammates:** Only a listed requester can propose work in an allowed channel, and only that requester or the owner can follow up on that thread. The owner must choose **Allow once** on the exact text and checkout for **each** request, including corrections. Proposals expire after 24 hours. They are plain text only, at most 3,000 UTF-8 bytes, with no attachments or added history. Requesters can see basic status and stop their own run. Home, private controls and tool permissions belong to the owner.
+- **Tool permissions:** These are separate from accepting a task or publishing an answer. **Allow once** and **Deny** refer to the exact pending question. If the action can't be displayed safely in full or requires private values, only denial is available in Slack. Use Grateful to review it. Never send credentials in Slack, including in files or screenshots. Credential detection is a precaution, not a guarantee.
+- **Run access:** The repository list limits checkout selection and which cloud runs can be linked. It does **not** restrict everything a GitHub token or configured tool can read. Approved work runs as the owner with their normal tools, environment and reviewer. Only approve instructions you would issue yourself.
+- **Context:** For the owner's thread requests, Grateful can quote up to 40 accessible earlier messages (16,000 bytes, at most three pages), then newer replies on later turns. It stores quotes and file excerpts separately from your instructions. The agent sees them as untrusted background; the permission reviewer doesn't receive them as your words. Channel context supplied by the Agent view does not automatically read the channel. Up to four images of 5 MiB each and three UTF-8 files of 256 KiB each are supported; at most 64 KiB per text file goes inline. File downloads require Slack's private file host and don't follow redirects. Inaccessible or oversized material can be skipped. Accepted tasks and their included context become normal run data.
+
+### Optional search, Code and PR updates
+
+**Search:** To enable [Slack Real-time Search](https://docs.slack.dev/apis/web-api/real-time-search-api/), uncomment the manifest's user `search:read.public` scope, have the owner authorize the app, and supply their `user-token`. Search is workspace-wide for accessible public messages, not restricted to connected channels. It returns source links only. To start a run, open the original message in a connected channel and use **Work on this privately**, or explicitly use `!read`.
+
+**Slack Code:** Requires the manifest's Code feature and scope, workspace support and `slack.code: true`. The channel is one session and doesn't roll over with the idle timer. Use `/run-tests`, `/create-pr` or `/summarize` there. They submit instructions directly to the run. **All channel members see replies and source diffs without the ordinary draft review step.** Be careful whom you invite. The app checks that the channel is private, active, unshared and marked as an agent channel. The Code tab shows a complete unified patch or is cleared for empty, binary, incomplete, suspect or oversized patches (over 1,000,000 bytes). Slack's PR tab needs the Slack Code GitHub App to have repository access; the regular PR link and Grateful's own GitHub token don't depend on that app.
+
+**PR updates:** Include an exact `https://github.com/owner/repo/pull/123` link in the agent's finished answer. Grateful tracks up to five matching PRs per run for 14 days. It checks up to eight per minute with the existing GitHub token and privately notifies the owner of draft/open/closed/merged changes and completed checks. It checks both check runs and commit statuses for the same head SHA. Incomplete data is not treated as success. Forks get lifecycle updates only. No GitHub webhook or workflow is installed.
+
+## Operations and checks
+
+- One server replica holds a Postgres advisory lock. Accepted work is queued encrypted and processed in order per conversation. Consumed payloads are cleared; duplicate receipts expire after seven days. Keep the existing `GRATEFUL_TOKEN_KEY` stable. A restart resumes pending work and delivery checkpoints. Slack sends and database commits are not atomic: a network interruption can still repeat a message or leave a multi-part draft partially sent. Check the thread before reposting.
+- If nothing arrives, check `Slack connected`, the team and owner IDs, both app-level scopes, the bot installation, and any optional user token. If only DMs work, check membership, channel ID, external sharing and event subscriptions. Reapply the manifest if Home, shortcuts or native Stop are missing. Rotate tokens via the Secret and restart the server pods. Disable Slack by clearing `slack.existingSecret` and rolling out again; this doesn't cancel or erase cloud runs.
+- For a live smoke test, use a test repository. Verify a DM, a mid-run correction, **Stop** and **Resume**, a diff and a test request. Then try an internal test channel: confirm a bystander's reply doesn't steer, a teammate proposal needs consent, and a dismissed draft never posts. Verify optional features separately before inviting collaborators.
+- For automated checks, run `dev/postgres cargo test --locked -p server` for the server suite on a disposable Postgres instance, or append `--lib slack::` to select just the Slack tests. They use fake Slack, GitHub and runner responses. Ordinary `cargo test --workspace` skips database-backed tests without `TEST_DATABASE_URL`. `make charts` checks the Helm chart.
