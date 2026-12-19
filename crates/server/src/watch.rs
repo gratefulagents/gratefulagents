@@ -255,7 +255,7 @@ async fn look(pool: &PgPool, run: Uuid, after: i64) -> Result<Seen> {
         .await?
         .into_iter()
         .filter_map(|input| match input {
-            Event::User { text, images } => Some(said(&text, images.len())),
+            Event::User { text, images, .. } => Some(said(&text, images.len())),
             _ => None,
         })
         .collect();

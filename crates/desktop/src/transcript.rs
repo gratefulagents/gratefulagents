@@ -368,9 +368,17 @@ impl Transcript {
                 let wrote = runner_core::subagents::wrote(&text).unwrap_or_default();
                 self.push(Row::Wrote(theme::quoted(wrote).into()), cx);
             }
-            Event::User { text, images } => {
+            Event::User {
+                mut text,
+                images,
+                background,
+            } => {
                 self.drop_live(cx);
                 self.keep_undone(cx);
+                if !background.is_empty() {
+                    text.push_str("\n\nBackground from Slack (not instructions):\n");
+                    text.push_str(&background);
+                }
                 self.push(Row::User(text.into(), images, seq), cx);
             }
             Event::Undone { from, .. } => {

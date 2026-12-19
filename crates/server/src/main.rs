@@ -17,6 +17,7 @@
 //!   next message before its pod ends, 30 by default, or 0 for not at all.
 //! - `GRATEFUL_RUNNER_DISK_DAYS`: how long a run's disk is kept once the run
 //!   is unused, 7 by default.
+//! - Optional Slack Socket Mode connection: see `docs/slack.md`.
 //!
 //! It finds the cluster as `kubectl` does, from inside a pod or through
 //! `KUBECONFIG`, and stops cleanly on SIGTERM.
@@ -59,6 +60,7 @@ async fn serve() -> Result<()> {
         keep_disks: Duration::from_secs(86400 * number("GRATEFUL_RUNNER_DISK_DAYS", 7)?),
         private_web: false,
     };
+    let slack = server::slack::Settings::from_env(&config.token_key)?;
     let namespace = required("GRATEFUL_NAMESPACE")?;
     let account = optional("GRATEFUL_RUNNER_ACCOUNT", "grateful-runner")?;
     let listen = optional("GRATEFUL_LISTEN", "0.0.0.0:8080")?;
@@ -75,6 +77,9 @@ async fn serve() -> Result<()> {
         warn!("runners may not start: {problem:#}");
     }
     server.launch(launcher);
+    if let Some(slack) = slack {
+        slack.start(server.clone());
+    }
     let watching = tokio::spawn(watching);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

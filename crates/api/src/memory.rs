@@ -1262,7 +1262,7 @@ async fn follow(shared: Arc<Shared>, run: String, mut after: i64, sender: mpsc::
                 .inputs
                 .iter()
                 .filter_map(|input| match input {
-                    Event::User { text, images } => Some(said(text, images.len())),
+                    Event::User { text, images, .. } => Some(said(text, images.len())),
                     _ => None,
                 })
                 .collect();

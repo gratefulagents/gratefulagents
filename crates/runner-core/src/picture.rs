@@ -94,10 +94,15 @@ impl Message {
 
     /// The event that saves it, beside its images' bytes.
     pub fn event(&self) -> Event {
+        self.with_background(String::new())
+    }
+
+    pub fn with_background(&self, background: String) -> Event {
         let images = self.images.iter().map(|picture| picture.image.clone());
         Event::User {
             text: self.text.clone(),
             images: images.collect(),
+            background,
         }
     }
 
@@ -556,6 +561,7 @@ mod tests {
                 .map(|id| Event::User {
                     text: String::new(),
                     images: vec![image(id, bytes)],
+                    background: String::new(),
                 })
                 .collect()
         };

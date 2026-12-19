@@ -142,7 +142,7 @@ async fn script(store: &RunnerClient, run: &Run) -> anyhow::Result<()> {
         _ => None,
     });
     let said = inputs.iter().rev().find_map(|input| match input {
-        Event::User { text, images } => Some(said(text, images.len())),
+        Event::User { text, images, .. } => Some(said(text, images.len())),
         _ => None,
     });
     let (result, text) = match (answer, said) {

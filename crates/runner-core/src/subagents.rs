@@ -619,9 +619,14 @@ fn as_told(event: &Event, from: Sender) -> Event {
         Sender::User => USER_WROTE,
     };
     match event {
-        Event::User { text, images } => Event::User {
+        Event::User {
+            text,
+            images,
+            background,
+        } => Event::User {
             text: format!("{before}{text}"),
             images: images.clone(),
+            background: background.clone(),
         },
         event => event.clone(),
     }
@@ -866,7 +871,7 @@ fn written<'a>(said: &'a [Event], id: &'a str) -> impl Iterator<Item = Event> + 
 /// The user's messages to the agent in `said`.
 fn messages(said: &[Event]) -> impl Iterator<Item = String> {
     said.iter().filter_map(|event| match event {
-        Event::User { text, images } => Some(event::said(text, images.len())),
+        Event::User { text, images, .. } => Some(event::said(text, images.len())),
         _ => None,
     })
 }

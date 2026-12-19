@@ -1,6 +1,21 @@
 {{- if not (or .Values.postgres.enabled .Values.database.existingSecret) }}
 {{- fail "Set postgres.enabled, or database.existingSecret to a Secret with the database's URL." }}
 {{- end }}
+{{- $slack := .Values.slack }}
+{{- if $slack.existingSecret }}
+{{- if not (and $slack.team $slack.owner) }}
+{{- fail "Set slack.team to the Slack workspace ID and slack.owner to the owner's user ID." }}
+{{- end }}
+{{- if or (not (kindIs "slice" $slack.repos)) (not $slack.repos) (gt (len $slack.repos) 100) }}
+{{- fail "Set slack.repos to a list of one to 100 GitHub repositories as owner/name." }}
+{{- end }}
+{{- if not (and (kindIs "slice" $slack.channels) (kindIs "slice" $slack.commanders)) }}
+{{- fail "Use lists of Slack IDs for slack.channels and slack.commanders." }}
+{{- end }}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $slack.idleMinutes))) (lt (int $slack.idleMinutes) 1) (gt (int $slack.idleMinutes) 525600) }}
+{{- fail "Set slack.idleMinutes to a whole number between 1 and 525600." }}
+{{- end }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -97,6 +112,56 @@ spec:
             {{- with .Values.runner.runtimeClass }}
             - name: GRATEFUL_RUNTIME_CLASS
               value: {{ . | quote }}
+            {{- end }}
+            {{- if $slack.existingSecret }}
+            - name: GRATEFUL_SLACK_TEAM
+              value: {{ $slack.team | quote }}
+            - name: GRATEFUL_SLACK_OWNER
+              value: {{ $slack.owner | quote }}
+            - name: GRATEFUL_SLACK_REPOS
+              value: {{ join "," $slack.repos | quote }}
+            {{- with $slack.channels }}
+            - name: GRATEFUL_SLACK_CHANNELS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with $slack.commanders }}
+            - name: GRATEFUL_SLACK_COMMANDERS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- with $slack.branch }}
+            - name: GRATEFUL_SLACK_BRANCH
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $slack.model }}
+            - name: GRATEFUL_SLACK_MODEL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with $slack.effort }}
+            - name: GRATEFUL_SLACK_EFFORT
+              value: {{ . | quote }}
+            {{- end }}
+            - name: GRATEFUL_SLACK_IDLE_MINUTES
+              value: {{ $slack.idleMinutes | int | quote }}
+            - name: GRATEFUL_SLACK_DIRECT_REPLIES
+              value: {{ $slack.directReplies | quote }}
+            - name: GRATEFUL_SLACK_CODE
+              value: {{ $slack.code | quote }}
+            - name: GRATEFUL_SLACK_BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $slack.existingSecret | quote }}
+                  key: bot-token
+            - name: GRATEFUL_SLACK_APP_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $slack.existingSecret | quote }}
+                  key: app-token
+            - name: GRATEFUL_SLACK_USER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $slack.existingSecret | quote }}
+                  key: user-token
+                  optional: true
             {{- end }}
           readinessProbe:
             httpGet:
