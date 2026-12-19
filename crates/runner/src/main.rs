@@ -33,6 +33,9 @@ enum Command {
         /// Enter a ChatGPT code on any device
         #[arg(long)]
         device_code: bool,
+        /// Paste a Claude authorization code for a sign-in that can move to a server
+        #[arg(long, conflicts_with = "device_code")]
+        paste_code: bool,
     },
     /// Forget one sign-in and revoke it when supported
     Logout {
@@ -111,11 +114,25 @@ fn main() -> Result<ExitCode> {
 }
 
 async fn local(command: Command) -> Result<ExitCode> {
-    let service = Service::open(&service::default_home()?, model::http()?).await?;
+    let home = service::default_home()?;
+    let service = Service::open(&home, model::local_http(&home)?).await?;
     match command {
         Command::Login {
             provider: Provider::Claude,
+            device_code: false,
+            paste_code: false,
+        } => {
+            println!("Finish signing in to Claude Code in your browser.");
+            service
+                .login(Provider::Claude)
+                .sign_in_claude_code()
+                .await?;
+            println!("Signed in to Claude Code on this computer.");
+        }
+        Command::Login {
+            provider: Provider::Claude,
             device_code,
+            ..
         } => {
             ensure!(!device_code, "--device-code is only for ChatGPT");
             ensure!(
@@ -138,7 +155,9 @@ async fn local(command: Command) -> Result<ExitCode> {
         Command::Login {
             provider,
             device_code,
+            paste_code,
         } => {
+            ensure!(!paste_code, "--paste-code is only for Claude Code");
             let method = if device_code {
                 SignInMethod::DeviceCode
             } else {
@@ -590,7 +609,7 @@ mod tests {
             let login =
                 Cli::try_parse_from(["runner", "login"].into_iter().chain(args.clone())).unwrap();
             assert!(
-                matches!(login.command, Command::Login { provider, device_code: false } if provider == expected)
+                matches!(login.command, Command::Login { provider, device_code: false, paste_code: false } if provider == expected)
             );
             let logout = Cli::try_parse_from(["runner", "logout"].into_iter().chain(args)).unwrap();
             assert!(matches!(logout.command, Command::Logout { provider } if provider == expected));
@@ -600,9 +619,23 @@ mod tests {
             device.command,
             Command::Login {
                 provider: Provider::ChatGpt,
-                device_code: true
+                device_code: true,
+                paste_code: false,
             }
         ));
+        let paste = Cli::try_parse_from(["runner", "login", "claude", "--paste-code"]).unwrap();
+        assert!(matches!(
+            paste.command,
+            Command::Login {
+                provider: Provider::Claude,
+                paste_code: true,
+                ..
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["runner", "login", "claude", "--paste-code", "--device-code"])
+                .is_err()
+        );
         assert!(Cli::try_parse_from(["runner", "login", "unknown"]).is_err());
     }
 }

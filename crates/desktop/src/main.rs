@@ -1,6 +1,7 @@
 //! The desktop app. Its runs work in a process of its own, which outlasts
 //! it: this program again, started with [`BACKGROUND`].
 
+mod accounts;
 mod app;
 mod cloud;
 mod commands;
@@ -219,7 +220,7 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
 /// Work on the runs in `home`, with no window, while there is anything to do.
 fn background(home: &Path) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    let http = runner_core::model::http()?;
+    let http = runner_core::model::local_http(home)?;
     let serving = service::serve(home, http, service::LINGER, cloud::tokens_from);
     let served = runtime.block_on(serving);
     if let Err(error) = &served {
@@ -233,10 +234,19 @@ gpui_kit::actions!([Quit]);
 /// The menu bar, and the keys that work anywhere.
 fn menus(cx: &mut App) {
     app::bind_keys(cx);
-    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-,", accounts::OpenSettings, None),
+        KeyBinding::new("cmd-w", accounts::CloseSettings, Some("Settings")),
+        KeyBinding::new("escape", accounts::CloseSettings, Some("Settings")),
+    ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([
-        Menu::new("Grateful").items([MenuItem::action("Quit Grateful", Quit)]),
+        Menu::new("Grateful").items([
+            MenuItem::action("Settings…", accounts::OpenSettings),
+            MenuItem::separator(),
+            MenuItem::action("Quit Grateful", Quit),
+        ]),
         Menu::new("Run").items([
             MenuItem::action("New Run", app::NewRun),
             MenuItem::action("Find a Run…", app::FindRun),

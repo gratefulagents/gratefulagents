@@ -106,6 +106,12 @@ pub trait Store: Send + Sync {
 /// Where the agent gets its provider’s access token. Asked before every model
 /// call, so a long run outlives any one token.
 pub trait Tokens: Send + Sync {
+    /// Local Claude Code can own the sign-in without exporting a token. Pods
+    /// and other token sources never implicitly use an installed client.
+    fn claude_profile(&self) -> Option<&claude::Profile> {
+        None
+    }
+
     fn access_token(
         &self,
         provider: Provider,

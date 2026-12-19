@@ -13,7 +13,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use api::{
     Client, Code, GitHubAccount, GitHubStatus, LoginStatus, PushGitHub, PushSignIn, SetupStatus,
 };
@@ -99,6 +99,10 @@ impl Account {
     /// A sign-in kept only on this Mac cannot start a run on the server.
     pub fn on_server(&self) -> bool {
         self.login.as_ref().is_some_and(|login| login.signed_in)
+    }
+
+    fn kept_here(&self) -> bool {
+        matches!(self.sharing, Sharing::Other | Sharing::Kept(_))
     }
 
     fn local(service: &Service) -> ByProvider<Self> {
@@ -258,35 +262,77 @@ impl Cloud {
         Ok(())
     }
 
-    /// Sign out of one provider here and on the server.
-    pub async fn sign_out(&self, provider: Provider) -> Result<()> {
-        let one = self.0.sharing.lock().await;
-        let client = self.client().context("No server is set up.")?;
+    pub fn local_claude(&self) -> bool {
+        self.0
+            .service
+            .login(Provider::Claude)
+            .claude_profile()
+            .is_some()
+    }
+
+    /// Check the store as well as the last poll: a handover can outlive the app.
+    async fn settled_login(&self, provider: Provider) -> Result<&Login> {
         let login = self.0.service.login(provider);
-        if let Err(error) = client.delete_login(provider).await {
-            // An older server has no Claude route. A whole local login
-            // has never been handed to it and can still be forgotten.
-            if provider != Provider::Claude
-                || error.code != Code::NotFound
-                || login.whole().await?.is_none()
-            {
-                return Err(error.into());
-            }
+        ensure!(
+            login.handing().await?.is_none()
+                && !matches!(
+                    self.0.state.borrow().accounts[provider].sharing,
+                    Sharing::Unsure(_)
+                ),
+            "This sign-in is still being handed to the server. Check Cloud settings before signing out."
+        );
+        Ok(login)
+    }
+
+    /// Sign out only on this Mac, never of a copy kept for offline use.
+    pub async fn sign_out_local(&self, provider: Provider) -> Result<()> {
+        let one = self.0.sharing.lock().await;
+        let login = self.settled_login(provider).await?;
+        let profile = login.claude_profile().is_some();
+        if !profile {
+            let whole = login.whole().await?.is_some();
+            let account = &self.0.state.borrow().accounts[provider];
+            ensure!(
+                whole && (!account.on_server() || account.kept_here()),
+                "There is no separate sign-in on this Mac. Check the shared sign-in in Cloud settings."
+            );
         }
-        // One being handed over that never arrived is revoked here.
-        login.take_back().await?;
-        if login.whole().await?.is_some() {
+        if profile || self.0.state.borrow().server.is_none() {
             login.sign_out().await?;
         } else {
+            // Never revoke a token the server might also be using.
             login.forget().await?;
         }
         self.0.state.send_modify(|state| {
             let account = &mut state.accounts[provider];
-            account.signed_in = false;
-            account.login = None;
+            account.signed_in = account.on_server();
             if account.sharing != Sharing::Unsupported {
                 account.sharing = Sharing::Done;
             }
+        });
+        drop(one);
+        self.check_now();
+        Ok(())
+    }
+
+    /// Sign out on the server and forget its access-only copy, not a CLI profile.
+    pub async fn sign_out(&self, provider: Provider) -> Result<()> {
+        let one = self.0.sharing.lock().await;
+        let client = self.client().context("No server is set up.")?;
+        let login = self.settled_login(provider).await?;
+        ensure!(
+            login.whole().await?.is_none() && !self.0.state.borrow().accounts[provider].kept_here(),
+            "Sign out on this Mac first or choose the server’s sign-in in Cloud settings."
+        );
+        client.delete_login(provider).await?;
+        // A new local sign-in may have arrived while the server answered.
+        if login.whole().await?.is_none() && login.handing().await?.is_none() {
+            login.forget().await?;
+        }
+        self.0.state.send_modify(|state| {
+            let account = &mut state.accounts[provider];
+            account.signed_in = login.is_signed_in();
+            account.login = None;
         });
         drop(one);
         self.check_now();
@@ -602,7 +648,8 @@ async fn check_account(
     }
     match probed {
         Ok(server) => {
-            account.signed_in = server.signed_in || has_login(login).await;
+            account.signed_in =
+                server.signed_in || login.claude_profile().is_some() || has_login(login).await;
             account.login = Some(server);
             Ok(())
         }
@@ -615,7 +662,7 @@ async fn check_account(
             account.signed_in = if account.login.as_ref().is_some_and(|it| !it.signed_in)
                 || account.sharing == Sharing::Unsupported
             {
-                has_login(login).await
+                login.claude_profile().is_some() || has_login(login).await
             } else {
                 login.is_signed_in()
             };
@@ -1073,9 +1120,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn the_user_settles_a_server_with_another_accounts_sign_in() {
-        let fixture = Fixture::new([models(), says("Mine.")]).await;
+    async fn connect_another_account(fixture: &Fixture) {
         let theirs = PushLogin {
             access_token: "theirs".into(),
             refresh_token: "r".into(),
@@ -1096,6 +1141,13 @@ mod tests {
             state.accounts.chatgpt.sharing == Sharing::Other
         })
         .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_user_settles_a_server_with_another_accounts_sign_in() {
+        let fixture = Fixture::new([models(), says("Mine.")]).await;
+        connect_another_account(&fixture).await;
+        let mut state = fixture.cloud.state();
         assert!(
             fixture
                 .service
@@ -1128,20 +1180,79 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_local_account_can_be_signed_out_before_choosing() {
+        let fixture = Fixture::new([]).await;
+        connect_another_account(&fixture).await;
+        let provider = Provider::ChatGpt;
+        let login = fixture.service.login(provider);
+        assert!(fixture.cloud.sign_out(provider).await.is_err());
+        assert!(login.whole().await.unwrap().is_some());
+        fixture.cloud.sign_out_local(provider).await.unwrap();
+        assert!(login.whole().await.unwrap().is_none());
+        assert!(fixture.service.signed_in(provider));
+        let account = fixture.cloud.state().borrow().accounts.chatgpt.clone();
+        assert!(account.on_server() && account.signed_in);
+        assert_eq!(account.sharing, Sharing::Done);
+        let client = fixture.server.client();
+        let token = client.access_token(provider).await.unwrap();
+        assert_eq!(token.access_token, "theirs");
+        assert!(fixture.model.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn local_sign_out_leaves_an_unsettled_handover_alone() {
+        let fixture = Fixture::new([]).await;
+        let provider = Provider::ChatGpt;
+        let login = fixture.service.login(provider);
+        login.hand_over().await.unwrap().unwrap();
+        // Even a new whole login must not hide the pending one.
+        sign_in(fixture.home.path(), "new");
+        assert!(fixture.cloud.sign_out_local(provider).await.is_err());
+        assert!(login.handing().await.unwrap().is_some());
+        assert!(login.whole().await.unwrap().is_some());
+        login.handed().await.unwrap();
+        fixture.cloud.0.state.send_modify(|state| {
+            state.accounts.chatgpt.sharing = Sharing::Unsure("Lost reply".into());
+        });
+        assert!(fixture.cloud.sign_out_local(provider).await.is_err());
+        assert!(login.whole().await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signing_out_on_the_server_keeps_the_local_cli_profile() {
+        let fixture = Fixture::new([]).await;
+        let provider = Provider::Claude;
+        let record = serde_json::json!({
+            "access_token":"access", "refresh_token":"refresh", "expires_at":FAR_OFF
+        });
+        std::fs::write(fixture.home.path().join("claude.json"), record.to_string()).unwrap();
+        fixture.connect().await;
+        assert!(fixture.cloud.state().borrow().accounts.claude.on_server());
+        let profile = fixture.home.path().join("claude-code");
+        std::fs::create_dir(&profile).unwrap();
+        std::fs::write(profile.join("signed-in"), "fake").unwrap();
+        fixture.cloud.sign_out(provider).await.unwrap();
+        assert!(fixture.cloud.local_claude());
+        assert!(fixture.service.signed_in(provider));
+        let account = fixture.cloud.state().borrow().accounts.claude.clone();
+        assert!(account.signed_in && !account.on_server());
+        let client = fixture.server.client();
+        assert!(!client.login(provider).await.unwrap().signed_in);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn signing_out_while_connected_signs_out_everywhere() {
         let fixture = Fixture::new([]).await;
         fixture.connect().await;
-        fixture.cloud.sign_out(Provider::ChatGpt).await.unwrap();
-        assert!(
-            !fixture
-                .server
-                .client()
-                .login(Provider::ChatGpt)
-                .await
-                .unwrap()
-                .signed_in
-        );
-        assert!(!fixture.service.login(Provider::ChatGpt).is_signed_in());
+        let provider = Provider::ChatGpt;
+        let client = fixture.server.client();
+        assert!(fixture.cloud.sign_out_local(provider).await.is_err());
+        assert!(fixture.service.login(provider).is_signed_in());
+        assert!(client.login(provider).await.unwrap().signed_in);
+        fixture.cloud.sign_out(provider).await.unwrap();
+        assert!(!fixture.service.signed_in(provider));
+        assert!(!client.login(provider).await.unwrap().signed_in);
+        assert!(!fixture.service.login(provider).is_signed_in());
         until(&mut fixture.cloud.state(), |state| {
             !state.accounts.chatgpt.signed_in
         })

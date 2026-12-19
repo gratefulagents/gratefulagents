@@ -480,6 +480,13 @@ impl CloudSettings {
     fn login(&self, provider: Provider, cx: &App) -> (Hsla, SharedString) {
         let theme = cx.theme();
         let state = &self.state.accounts[provider];
+        if provider == Provider::Claude && self.cloud.local_claude() {
+            return if state.on_server() {
+                (theme.success, "Runs on this Mac use Claude Code. Cloud runs use the server’s separate sign-in.".into())
+            } else {
+                (theme.warning, "Claude Code is signed in on this Mac only. To share a sign-in, sign out in Settings and use a Claude sign-in code.".into())
+            };
+        }
         match &state.sharing {
             Sharing::Unsupported => (
                 theme.warning,
@@ -508,7 +515,7 @@ impl CloudSettings {
                 ),
                 _ => (
                     theme.warning,
-                    "Sign in from the Accounts menu to use this plan.".into(),
+                    "Sign in from Settings to use this plan.".into(),
                 ),
             },
         }

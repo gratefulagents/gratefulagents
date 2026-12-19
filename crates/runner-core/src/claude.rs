@@ -1,7 +1,10 @@
 //! Claude subscription OAuth. Only a sign-in in progress holds the PKCE
 //! verifier. It is consumed on completion and never stored with the tokens.
 
+pub(crate) mod code;
 pub(crate) mod messages;
+
+pub use code::Profile;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -343,6 +346,14 @@ async fn get(url: &Url, access: &str, http: &DynHttpClient) -> Result<Value> {
     serde_json::from_slice(&body).map_err(|_| anyhow!("Invalid Claude Code reply."))
 }
 
+fn valid_id(id: &str) -> bool {
+    id.starts_with("claude-")
+        && id.len() > 7
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
+}
+
 /// Keep the OAuth token on the API host even when following a cursor.
 pub async fn list_models(access: &str, http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
     let list = async {
@@ -356,13 +367,7 @@ pub async fn list_models(access: &str, http: &DynHttpClient) -> Result<Vec<Model
                 let Some(id) = item["id"].as_str() else {
                     continue;
                 };
-                if !id.starts_with("claude-")
-                    || id.len() <= 7
-                    || !id
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
-                    || !seen.insert(id.to_owned())
-                {
+                if !valid_id(id) || !seen.insert(id.to_owned()) {
                     continue;
                 }
                 let name = item["display_name"]
@@ -395,6 +400,10 @@ pub(crate) async fn limits(access: &str, http: &DynHttpClient) -> Result<Limits>
     let said = tokio::time::timeout(Duration::from_secs(10), get(&url, access, http))
         .await
         .context("Claude usage check timed out.")??;
+    usage(&said)
+}
+
+fn usage(said: &Value) -> Result<Limits> {
     let windows: Vec<_> = [("five_hour", 300), ("seven_day", 10080)]
         .into_iter()
         .filter_map(|(key, minutes)| {

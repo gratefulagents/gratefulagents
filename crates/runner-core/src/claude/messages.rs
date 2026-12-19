@@ -11,14 +11,14 @@ use rig_core::http_client::{
     Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response, Result,
     StreamingResponse, Uri,
 };
-use rig_core::providers::anthropic::{AnthropicConfig, wire::Auth};
+use rig_core::providers::anthropic::{AnthropicConfig, ToolInputStreaming, wire::Auth};
 use rig_core::providers::auth::AuthContext;
 use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::{Value, json};
 
 use crate::model::{ModelChoice, ModelStream};
 
-const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+pub(super) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 /// Earlier models use a token budget. Newer models use adaptive
 /// thinking and a separate effort setting. Reviews do not request either.
@@ -66,12 +66,25 @@ pub(crate) fn configure(
     request.additional_params(params)
 }
 
+/// Only inspect the error message. Other fields can echo the entire request.
+/// Neither the message nor the body is safe to put in an event.
+fn reason(error: &ProviderError) -> String {
+    match error.provider_response_json() {
+        Ok(Some(body)) => body["error"]["message"]
+            .as_str()
+            .or_else(|| body["message"].as_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+        _ => error
+            .provider_response_body()
+            .unwrap_or_default()
+            .to_ascii_lowercase(),
+    }
+}
+
 /// Some plans and models reject optional tools or a beta. Remove just
 /// the rejected option, once. Leave local tools and the review schema alone.
-pub(crate) fn without_unsupported(error: &ProviderError, request: &mut CompletionRequest) -> bool {
-    if error.provider_response_status() != Some(http::StatusCode::BAD_REQUEST) {
-        return false;
-    }
+fn without_unsupported(why: &str, request: &mut CompletionRequest) -> bool {
     let Some(params) = request
         .additional_params
         .as_mut()
@@ -79,19 +92,110 @@ pub(crate) fn without_unsupported(error: &ProviderError, request: &mut Completio
     else {
         return false;
     };
-    let why = error.to_string().to_ascii_lowercase();
-    if why.contains("compact") || why.contains("context_management") {
+    if why.contains("compact")
+        || why.contains("context_management")
+        || why.contains("context-management")
+    {
         return params.remove("context_management").is_some();
     }
     if why.contains("web_search") || why.contains("web search") {
         return params.remove("tools").is_some();
     }
+    if why.contains("display")
+        && let Some(thinking) = params.get_mut("thinking").and_then(Value::as_object_mut)
+    {
+        return thinking.remove("display").is_some();
+    }
+    if why.contains("effort") && params.contains_key("thinking") {
+        return params.remove("output_config").is_some();
+    }
     // Never remove a review's required JSON schema.
-    if (why.contains("thinking") || why.contains("effort")) && params.remove("thinking").is_some() {
+    if why.contains("thinking") && params.remove("thinking").is_some() {
         params.remove("output_config");
         return true;
     }
     false
+}
+
+/// A bad request can be a sign-in restriction, not a malformed message.
+/// Only retry a specific optional field, never a denied credential.
+pub(crate) fn rejected(
+    error: &ProviderError,
+    request: &mut CompletionRequest,
+) -> anyhow::Result<bool> {
+    use http::StatusCode;
+    let Some(status @ (StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) =
+        error.provider_response_status()
+    else {
+        return Ok(false);
+    };
+    let why = reason(error);
+    match why.as_str() {
+        "grateful_cli_missing" => anyhow::bail!(
+            "Install Claude Code in ~/.local/bin or with Homebrew, or check the permissions on the installed executable."
+        ),
+        "grateful_cli_start" => anyhow::bail!(
+            "Grateful found Claude Code but could not start it. Check the executable and its permissions."
+        ),
+        "grateful_cli_failed" => anyhow::bail!(
+            "Claude Code did not complete the request. Check that Claude Code is up to date."
+        ),
+        "grateful_cli_model" => anyhow::bail!(
+            "Claude Code did not use the selected model. Choose another model or update Claude Code."
+        ),
+        "grateful_cli_login" => {
+            anyhow::bail!("Claude Code needs a subscription sign-in. Sign in again from Settings.")
+        }
+        _ => {}
+    }
+    let detail = if why.contains("only authorized for use with claude code")
+        || why.contains("only be used with claude code")
+    {
+        "This sign-in is restricted to the Claude Code app. It cannot be used for requests from Grateful."
+    } else if why.contains("oauth") || why.contains("credential") || why.contains("user:inference")
+    {
+        "Claude did not allow this sign-in to send messages from Grateful."
+    } else if why.contains("credit balance")
+        || why.contains("billing")
+        || why.contains("extra usage")
+    {
+        "Claude reported a billing or usage restriction. Check the account's plan and usage."
+    } else if why.contains("model")
+        && (why.contains("not found")
+            || why.contains("not available")
+            || why.contains("access to")
+            || why.contains("invalid model")
+            || why.contains("retired")
+            || status == StatusCode::NOT_FOUND)
+    {
+        "This model is unavailable to this account. Choose another Claude model."
+    } else if status == StatusCode::FORBIDDEN {
+        "Claude denied access to this request. Check the account's permissions."
+    } else if status != StatusCode::BAD_REQUEST || error.report().is_context_overflow() {
+        return Ok(false);
+    } else if without_unsupported(&why, request) {
+        return Ok(true);
+    } else if why.contains("input_schema")
+        || why.contains("tools.")
+        || why.contains("tool definition")
+    {
+        "Claude rejected a tool definition."
+    } else if why.contains("image") {
+        "Claude could not read an image."
+    } else if why.contains("anthropic-beta") || why.contains("beta flag") {
+        "Claude rejected a beta feature in the request headers."
+    } else if why.contains("max_tokens") {
+        "Claude rejected the requested reply length."
+    } else if why.contains("cache_control") {
+        "Claude rejected the prompt caching settings."
+    } else if why.contains("system") {
+        "Claude rejected the system instructions."
+    } else if why.contains("messages.") || why.contains("tool_result") || why.contains("tool_use") {
+        "Claude rejected the conversation history. Try starting a new run."
+    } else {
+        return Ok(false);
+    };
+    anyhow::bail!("Claude Code request failed ({status}). {detail}")
 }
 
 pub(crate) fn browsed(item: &Value) -> Option<crate::event::Browse> {
@@ -119,25 +223,29 @@ pub(crate) fn stream(
 ) -> ModelStream {
     let mut config = AnthropicConfig::new(access.api_key.clone())
         .with_beta("oauth-2025-04-20")
-        .with_beta("claude-code-20250219")
-        .with_beta("context-management-2025-06-27")
-        .with_beta("prompt-caching-scope-2026-01-05");
-    if request
-        .additional_params
-        .as_ref()
-        .is_some_and(|params| params.get("context_management").is_some())
-    {
-        config = config.with_beta("compact-2026-01-12");
-    }
-    if !id.starts_with("claude-3-") {
-        config = config.with_beta("interleaved-thinking-2025-05-14");
+        .with_beta("claude-code-20250219");
+    // Derive optional headers from this attempt, including after a retry.
+    if let Some(params) = &request.additional_params {
+        if params.get("context_management").is_some() {
+            config = config
+                .with_beta("context-management-2025-06-27")
+                .with_beta("compact-2026-01-12");
+        }
+        if params["thinking"]["type"] == "enabled" && !id.starts_with("claude-3-") {
+            config = config.with_beta("interleaved-thinking-2025-05-14");
+        }
     }
     config.dialect.quirks.auth = Auth::OptionalBearer;
     config.dialect.quirks.session_header = Some("x-claude-code-session-id");
     // Rig uses the cache key as the session header. Keep it stable across
     // retries, tool calls, reviews and later messages in this run.
     request.options.cache_key = Some(session.to_owned());
-    let wire = config.completion(id).with_prompt_caching();
+    // We consume tool arguments only once complete. No per-tool streaming
+    // extension is needed to stream text or receive tool calls.
+    let wire = config
+        .completion(id)
+        .with_prompt_caching()
+        .with_tool_input_streaming(ToolInputStreaming::Off);
     Model::new(wire, DynHttpClient::new(MessagesHttp(http)))
         .stream(request.preamble(IDENTITY).max_tokens(16_384))
         .map_err(Box::new)

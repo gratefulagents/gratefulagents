@@ -99,13 +99,22 @@ impl App {
         let Some((place, model)) = self.selection(cx) else {
             return;
         };
-        let provider = Provider::for_model(model);
+        self.read_plan(place, Provider::for_model(model), false, cx);
+    }
+
+    pub(crate) fn read_plan(
+        &mut self,
+        place: Place,
+        provider: Provider,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.can_use(place, provider) {
             return;
         }
         let known = self.plans.known.entry((place, provider)).or_default();
         let fresh = known.asked.is_some_and(|asked| asked.elapsed() < FRESH);
-        if fresh || known.reading.is_some() {
+        if (!refresh && fresh) || known.reading.is_some() {
             return;
         }
         known.asked = Some(Instant::now());
@@ -149,14 +158,13 @@ impl App {
             return None;
         }
         let theme = cx.theme().clone();
-        let known = self.plans.known.get(&(place, provider));
-        let limits = known.and_then(|known| known.limits.clone());
+        let plan = self.plans.summary(place, provider);
         let shown = self.shown.as_ref().map(|shown| shown.read(cx));
         let (spent, context) = match shown {
             Some(shown) => (Some(shown.spent), shown.context),
             None => (None, None),
         };
-        let tight = limits.as_ref().is_some_and(|limits| {
+        let tight = plan.limits.as_ref().is_some_and(|limits| {
             limits.reached || limits.windows.iter().any(|w| w.used_percent >= NEARLY)
         });
         let compact_at = compact_at(model, self.models.choice(model));
@@ -190,9 +198,7 @@ impl App {
             provider,
             spent,
             context,
-            limits,
-            problem: known.and_then(|known| known.problem.clone()),
-            reading: known.is_some_and(|known| known.reading.is_some()),
+            plan,
         };
         let app = cx.entity().downgrade();
         let popover = Popover::new("usage-details")
@@ -215,14 +221,29 @@ struct Details {
     provider: Provider,
     spent: Option<Usage>,
     context: Option<u64>,
+    plan: Plan,
+}
+
+#[derive(Clone)]
+pub(crate) struct Plan {
     limits: Option<Limits>,
     problem: Option<SharedString>,
-    reading: bool,
+    pub reading: bool,
+}
+
+impl Plans {
+    pub(crate) fn summary(&self, place: Place, provider: Provider) -> Plan {
+        let known = self.known.get(&(place, provider));
+        Plan {
+            limits: known.and_then(|known| known.limits.clone()),
+            problem: known.and_then(|known| known.problem.clone()),
+            reading: known.is_some_and(|known| known.reading.is_some()),
+        }
+    }
 }
 
 impl Details {
     fn render(&self, cx: &gpui_kit::App) -> Div {
-        let theme = cx.theme();
         let heading = |text: &'static str| div().font_weight(FontWeight::MEDIUM).child(text);
         let mut parts = Vec::new();
         if let Some(context) = self.context {
@@ -264,10 +285,23 @@ impl Details {
                     .child(theme::note(cx).child(format!("{wrote}."))),
             );
         }
-        let mut plan = v_flex().gap_1().child(heading(match self.provider {
+        let plan = v_flex().gap_1().child(heading(match self.provider {
             Provider::ChatGpt => "ChatGPT plan",
             Provider::Claude => "Claude Code plan",
         }));
+        parts.push(self.plan.render(plan, cx));
+        v_flex()
+            .w(px(300.))
+            .p_1()
+            .gap_3()
+            .text_size(theme::SMALL)
+            .children(parts)
+    }
+}
+
+impl Plan {
+    pub(crate) fn render(&self, mut plan: Div, cx: &gpui_kit::App) -> Div {
+        let theme = cx.theme();
         match (&self.limits, &self.problem) {
             (Some(limits), _) => {
                 if limits.reached {
@@ -284,6 +318,9 @@ impl Details {
                 }
                 if limits.windows.is_empty() && !limits.reached {
                     plan = plan.child(theme::note(cx).child("No limit reported."));
+                }
+                if self.problem.is_some() {
+                    plan = plan.child(theme::note(cx).child("Could not refresh usage."));
                 }
                 let age = sidebar::now() / 1000 - limits.at;
                 if age > OLD || self.problem.is_some() {
@@ -303,13 +340,7 @@ impl Details {
                 plan = plan.child(theme::note(cx).child(said));
             }
         }
-        parts.push(plan);
-        v_flex()
-            .w(px(300.))
-            .p_1()
-            .gap_3()
-            .text_size(theme::SMALL)
-            .children(parts)
+        plan
     }
 
     fn render_window(&self, window: &Window, cx: &gpui_kit::App) -> Div {

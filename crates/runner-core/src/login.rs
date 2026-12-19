@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::{AuthContext, FileTokenStore, TokenStore};
 use rig_core::providers::chatgpt::auth::Authenticator;
@@ -16,18 +17,22 @@ use crate::{Provider, RejectedToken, chatgpt, claude};
 pub struct Login {
     provider: Provider,
     chatgpt: Option<Authenticator>,
+    profile: Option<claude::Profile>,
     store: FileTokenStore,
     http: DynHttpClient,
 }
 
 impl Login {
     pub fn open(provider: Provider, dir: impl Into<PathBuf>, http: DynHttpClient) -> Self {
+        let dir = dir.into();
+        let profile = (provider == Provider::Claude).then(|| claude::Profile::new(&dir));
         let store = FileTokenStore::new(dir);
         let chatgpt =
             (provider == Provider::ChatGpt).then(|| chatgpt::authenticator(store.clone()));
         Self {
             provider,
             chatgpt,
+            profile,
             store,
             http,
         }
@@ -60,12 +65,46 @@ impl Login {
         Ok(chatgpt::sign_in(auth, &self.http, method, prompt).await?)
     }
 
+    /// An explicitly selected local account, never the user's terminal profile.
+    pub fn claude_profile(&self) -> Option<&claude::Profile> {
+        self.profile.as_ref().filter(|p| p.active())
+    }
+
+    /// A label for the settings window, never a credential or an auth decision.
+    pub async fn account_label(&self) -> Result<Option<String>> {
+        if let Some(profile) = self.claude_profile() {
+            return profile.account_label().await;
+        }
+        let Some(record) = self.read(self.key()).await? else {
+            return Ok(None);
+        };
+        let email = record.id_token.as_deref().and_then(id_email);
+        Ok(email.or_else(|| account_label(record.account_id.as_deref()?)))
+    }
+
+    pub async fn sign_in_claude_code(&self) -> Result<()> {
+        let profile = self
+            .profile
+            .as_ref()
+            .context("Expected a Claude sign-in.")?;
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        ensure!(
+            self.whole().await?.is_none() && self.handing().await?.is_none(),
+            "Sign out of the existing Claude account before switching sign-in methods."
+        );
+        profile.sign_in().await
+    }
+
     pub async fn complete_claude(&self, pending: claude::SignIn, code: &str) -> Result<()> {
         ensure!(
             self.provider == Provider::Claude,
             "Expected a Claude sign-in."
         );
         let _held = self.store.lock(self.key()).await.map_err(store)?;
+        ensure!(
+            self.claude_profile().is_none(),
+            "Sign out of the local Claude Code profile before using a sign-in code."
+        );
         let credential = pending.complete(&self.http, code).await?;
         self.save_claude(credential).await?;
         Ok(())
@@ -147,7 +186,7 @@ impl Login {
     }
 
     pub fn is_signed_in(&self) -> bool {
-        self.store.path(self.key()).exists()
+        self.store.path(self.key()).exists() || self.claude_profile().is_some()
     }
 
     /// Claude's sign-out removes the stored credentials. Only ChatGPT has
@@ -155,6 +194,11 @@ impl Login {
     pub async fn sign_out(&self) -> Result<SignedOut> {
         if let Some(auth) = &self.chatgpt {
             return Ok(auth.sign_out(&self.http).await?);
+        }
+        if let Some(profile) = self.claude_profile() {
+            let _held = self.store.lock(self.key()).await.map_err(store)?;
+            profile.sign_out().await?;
+            return Ok(SignedOut::Forgotten { revoked: Ok(()) });
         }
         let present = self.is_signed_in();
         self.forget().await?;
@@ -257,6 +301,49 @@ fn store(error: rig_core::error::BoxError) -> anyhow::Error {
     anyhow::Error::from_boxed(error).context("could not use the stored sign-in")
 }
 
+pub(crate) fn safe_email(text: &str) -> bool {
+    let Some((name, domain)) = text.split_once('@') else {
+        return false;
+    };
+    text.len() <= 254
+        && !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+        && domain.contains('.')
+        && domain.split('.').all(|part| {
+            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+fn id_email(token: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Claims {
+        email: String,
+    }
+    let payload = token.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let Claims { email } = serde_json::from_slice(&bytes).ok()?;
+    safe_email(&email).then_some(email)
+}
+
+/// Shared logins may only report an opaque account ID. Show its suffix.
+pub fn account_label(id: &str) -> Option<String> {
+    if safe_email(id) {
+        return Some(id.to_owned());
+    }
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return None;
+    }
+    let suffix = &id[id.len().saturating_sub(6)..];
+    let prefix = if id.len() > 6 { "…" } else { "" };
+    Some(format!("Account {prefix}{suffix}"))
+}
+
 /// A whole sign-in, its refresh token included, as it is handed to
 /// the server that keeps it.
 #[derive(Clone, PartialEq, Eq, Serialize)]
@@ -332,4 +419,44 @@ pub fn refresh_refused(status: http::StatusCode, body: &str) -> bool {
         "invalid_grant" => status == http::StatusCode::BAD_REQUEST,
         _ => false,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rig_core::test_utils::SequencedHttpClient;
+
+    #[tokio::test]
+    async fn account_labels_are_local_and_never_display_a_token() {
+        let home = tempfile::tempdir().unwrap();
+        let http = SequencedHttpClient::default();
+        let login = Login::open(
+            Provider::ChatGpt,
+            home.path(),
+            DynHttpClient::new(http.clone()),
+        );
+        let record = home.path().join("chatgpt.json");
+        let save = |email| {
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::json!({"email":email}).to_string());
+            let data = serde_json::json!({
+                "id_token": format!("e30.{payload}.sig"), "access_token":"private",
+                "refresh_token":"private", "account_id":"acct_123456"
+            });
+            std::fs::write(&record, data.to_string()).unwrap();
+        };
+        assert!(login.account_label().await.unwrap().is_none());
+        save("person@example.invalid");
+        assert_eq!(
+            login.account_label().await.unwrap().as_deref(),
+            Some("person@example.invalid")
+        );
+        save("not an email\nprivate");
+        assert_eq!(
+            login.account_label().await.unwrap().as_deref(),
+            Some("Account …123456")
+        );
+        assert!(account_label("Bearer private").is_none());
+        assert!(account_label("e30.abc.sig").is_none());
+        assert!(http.requests().is_empty());
+    }
 }

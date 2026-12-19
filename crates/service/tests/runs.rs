@@ -2062,15 +2062,11 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
             "true"
         );
         let betas = request.headers["anthropic-beta"].to_str().unwrap();
-        for beta in [
-            "oauth-2025-04-20",
-            "claude-code-20250219",
-            "context-management-2025-06-27",
-            "prompt-caching-scope-2026-01-05",
-            "interleaved-thinking-2025-05-14",
-        ] {
+        for beta in ["oauth-2025-04-20", "claude-code-20250219"] {
             assert!(betas.split(',').any(|b| b.trim() == beta), "{betas}");
         }
+        assert!(!betas.contains("prompt-caching-scope"));
+        assert!(!betas.contains("interleaved-thinking"));
         let received = body(request);
         assert_eq!(received["model"], runner_core::claude::DEFAULT_MODEL);
         assert_eq!(
@@ -2090,10 +2086,19 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         });
         if received["output_config"]["format"].is_object() {
             assert!(!search);
+            assert!(!betas.contains("context-management") && !betas.contains("compact-"));
             assert!(received.get("context_management").is_none());
             assert!(received.get("thinking").is_none());
         } else {
             assert!(search);
+            assert!(
+                received["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool.get("eager_input_streaming").is_none())
+            );
+            assert!(betas.contains("context-management-2025-06-27"));
             assert!(betas.contains("compact-2026-01-12"));
             assert_eq!(
                 received["context_management"]["edits"][0]["type"],
@@ -2430,7 +2435,7 @@ async fn claude_model_discovery_can_fail_without_losing_either_subscription() {
 #[tokio::test]
 async fn a_claude_failure_never_saves_the_provider_error_body() {
     let fixture = Fixture::new([MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
-        r#"{"type":"error","error":{"type":"invalid_request_error","message":"Bearer claude-only private-error"}}"#)]).await;
+        r#"{"type":"error","error":{"type":"invalid_request_error","message":"Bearer claude-only private-error"},"request":{"tools":["web_search"],"thinking":{},"image":"private"}}"#)]).await;
     signed_in_to_claude(fixture.home.path());
     let run = fixture
         .service
@@ -2446,7 +2451,41 @@ async fn a_claude_failure_never_saves_the_provider_error_body() {
     let report = format!("{updates:?}");
     assert!(!report.contains("private-error") && !report.contains("claude-only"));
     assert!(report.contains("400"));
+    assert!(!report.contains("could not read an image"));
     assert_eq!(fixture.http.requests().len(), 1);
+}
+
+fn claude_bad_request(message: &str) -> MockHttpResponse {
+    MockHttpResponse::error(
+        http_client::StatusCode::BAD_REQUEST,
+        json!({"type":"error","error":{"type":"invalid_request_error","message":message}})
+            .to_string(),
+    )
+}
+
+#[tokio::test]
+async fn a_claude_sign_in_restriction_is_explained_without_retrying_or_sharing_it() {
+    let fixture = Fixture::with_claude([claude_bad_request(
+        "This credential is only authorized for use with Claude Code and cannot be used for other API requests. Bearer claude-only private-error web_search",
+    )], [claude_vision(true)]).await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "hello",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert!(
+        matches!(saved(&updates).last(), Some(Event::Finished { outcome: Outcome::Failed {error} }) if error.contains("400") && error.contains("restricted to the Claude Code app"))
+    );
+    let report = format!("{updates:?}");
+    assert!(!report.contains("private-error") && !report.contains("claude-only"));
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].uri.contains("/v1/messages"));
 }
 
 /// A complete Messages stream with provider-specific content.
@@ -2753,16 +2792,11 @@ async fn claude_uses_its_own_compaction_on_follow_up() {
 
 #[tokio::test]
 async fn claude_retries_without_unsupported_options_and_preserves_its_tools() {
-    let denied = |message: &str| {
-        MockHttpResponse::error(
-            http_client::StatusCode::BAD_REQUEST,
-            json!({"type":"error","error":{"type":"invalid_request_error","message":message}})
-                .to_string(),
-        )
-    };
     let fixture = Fixture::new([
-        denied("web_search unavailable"),
-        denied("compact edit unavailable"),
+        claude_bad_request("web_search unavailable"),
+        claude_bad_request(
+            "Invalid beta flag context-management-2025-06-27 for the anthropic-beta header",
+        ),
         claude_reply(Some("Done.")),
     ])
     .await;
@@ -2784,12 +2818,56 @@ async fn claude_retries_without_unsupported_options_and_preserves_its_tools() {
     assert!(!sent["tools"].to_string().contains("web_search"));
     assert!(sent["tools"].to_string().contains("shell"));
     assert!(sent.get("context_management").is_none());
-    assert!(
-        !requests[2].headers["anthropic-beta"]
-            .to_str()
-            .unwrap()
-            .contains("compact-2026")
-    );
+    let betas = requests[2].headers["anthropic-beta"].to_str().unwrap();
+    assert!(!betas.contains("compact-2026") && !betas.contains("context-management"));
+    assert!(betas.contains("oauth-2025-04-20"));
+    assert_eq!(sent["thinking"], body(&requests[0])["thinking"]);
+}
+
+#[tokio::test]
+async fn claude_keeps_adaptive_thinking_when_only_display_or_effort_is_rejected() {
+    let fixture = Fixture::with_claude(
+        [
+            claude_bad_request("thinking.display: Extra inputs are not permitted"),
+            claude_bad_request("output_config.effort: unsupported value"),
+            claude_reply(Some("Hi!")),
+        ],
+        [claude_vision(true)],
+    )
+    .await;
+    let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            effort: Some("medium".into()),
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "hello",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    let mut expected = body(&requests[0]);
+    assert_eq!(expected["thinking"]["type"], "adaptive");
+    assert_eq!(expected["output_config"]["effort"], "medium");
+    expected["thinking"]
+        .as_object_mut()
+        .unwrap()
+        .remove("display");
+    assert_eq!(body(&requests[1]), expected);
+    expected.as_object_mut().unwrap().remove("output_config");
+    assert_eq!(body(&requests[2]), expected);
+    for request in requests {
+        assert_eq!(request.headers["authorization"], "Bearer claude-only");
+        assert_eq!(request.headers["x-claude-code-session-id"], run.id);
+    }
 }
 
 #[tokio::test]

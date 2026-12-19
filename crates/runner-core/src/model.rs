@@ -255,20 +255,36 @@ impl<T: Tokens> RunModel<T> {
         let mut rejected = None;
         let mut refreshed = false;
         loop {
-            let access = self
-                .tokens
-                .access_token(provider, rejected.take())
-                .await
-                .with_context(|| format!("could not get a {} access token", provider.name()))?;
+            let profile = match provider {
+                Provider::Claude => self.tokens.claude_profile(),
+                Provider::ChatGpt => None,
+            };
+            let (access, http) = if let Some(profile) = profile {
+                // OptionalBearer omits the header entirely. Only the client
+                // using this profile may make the request.
+                (
+                    AuthContext {
+                        api_key: Default::default(),
+                        account_id: None,
+                        api_base: None,
+                    },
+                    profile.client(self.http.clone()),
+                )
+            } else {
+                let access = self
+                    .tokens
+                    .access_token(provider, rejected.take())
+                    .await
+                    .with_context(|| format!("could not get a {} access token", provider.name()))?;
+                (access, self.http.clone())
+            };
             let stream = match provider {
-                Provider::ChatGpt => {
-                    chatgpt::stream(&access, &self.model, self.http.clone(), request.clone())
-                }
+                Provider::ChatGpt => chatgpt::stream(&access, &self.model, http, request.clone()),
                 Provider::Claude => claude::messages::stream(
                     &access,
                     &self.model,
                     &self.run_id,
-                    self.http.clone(),
+                    http,
                     request.clone(),
                 ),
             };
@@ -291,6 +307,10 @@ impl<T: Tokens> RunModel<T> {
                 && error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED)
             {
                 anyhow::ensure!(
+                    profile.is_none(),
+                    "Claude Code could not refresh this sign-in. Sign in again from Settings."
+                );
+                anyhow::ensure!(
                     !refreshed,
                     "Claude rejected the refreshed sign-in. Sign in again."
                 );
@@ -311,7 +331,7 @@ impl<T: Tokens> RunModel<T> {
                     anyhow::bail!(reason);
                 }
             } else {
-                if claude::messages::without_unsupported(&error, &mut request) {
+                if claude::messages::rejected(&error, &mut request)? {
                     continue;
                 }
                 if let Some(reason) = claude::messages::limit_reached(&error) {
@@ -326,11 +346,6 @@ impl<T: Tokens> RunModel<T> {
                 // The provider error can include the entire response. A run
                 // stores this message and shares it with other clients.
                 if provider == Provider::Claude {
-                    if error.provider_response_status() == Some(http::StatusCode::BAD_REQUEST)
-                        && error.to_string().to_ascii_lowercase().contains("image")
-                    {
-                        anyhow::bail!("Claude Code could not read an image.");
-                    }
                     if error.report().is_context_overflow() {
                         anyhow::bail!(
                             "The conversation exceeds Claude's context window. Start a shorter run."
@@ -434,6 +449,12 @@ async fn attempt(
             .into_iter()
             .collect(),
     })
+}
+
+/// On this computer, run Claude Code for inference. The cloud runner has no
+/// trusted CLI installation and must not pass a token to a child in the pod.
+pub fn local_http(home: &std::path::Path) -> Result<DynHttpClient> {
+    Ok(claude::code::client(http()?, home))
 }
 
 /// The HTTP client every request shares.

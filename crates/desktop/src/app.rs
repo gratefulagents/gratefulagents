@@ -206,6 +206,7 @@ pub struct App {
     pub(crate) mentions: Mentions,
     /// What is known of each plan.
     pub(crate) plans: Plans,
+    pub(crate) settings: crate::accounts::Settings,
     sign_in: SignIn,
     /// What the user is told of runs while away.
     pub(crate) notices: Notices,
@@ -395,6 +396,7 @@ impl App {
             unsent: Drafts::default(),
             mentions: Mentions::default(),
             plans: Plans::default(),
+            settings: crate::accounts::Settings::default(),
             sign_in: SignIn::Idle,
             notices,
             error: None,
@@ -1017,11 +1019,17 @@ impl App {
         ByProvider::new(|p| self.signed_in(p))
     }
 
-    fn accounts_changed(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn accounts_changed(&mut self, cx: &mut Context<Self>) {
         self.plans = Plans::default();
         self.models = Models::default();
         self.read_limits(cx);
         self.read_models(cx);
+        self.read_accounts(false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn signing_in(&self) -> bool {
+        !matches!(self.sign_in, SignIn::Idle)
     }
 
     pub(crate) fn signed_in(&self, provider: Provider) -> bool {
@@ -1074,11 +1082,21 @@ impl App {
     ) {
         match provider {
             Provider::ChatGpt => self.start_sign_in(SignInMethod::Browser, cx),
-            Provider::Claude => self.start_claude(window, cx),
+            Provider::Claude if self.cloud.server.is_some() => {
+                self.start_claude_code_entry(window, cx)
+            }
+            Provider::Claude => self.start_claude(cx),
         }
     }
 
-    fn start_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn start_claude(&mut self, cx: &mut Context<Self>) {
+        self.page = None;
+        let login = self.runs.service().login(Provider::Claude).clone();
+        let work = tokio::spawn(async move { login.sign_in_claude_code().await });
+        self.wait_for_sign_in(Provider::Claude, work, None, cx);
+    }
+
+    pub(crate) fn start_claude_code_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
         let Some(pending) = self.done(claude::SignIn::start(), cx) else {
             return;
@@ -1172,29 +1190,6 @@ impl App {
         cx.notify();
     }
 
-    pub(crate) fn sign_out(&mut self, provider: Provider, cx: &mut Context<Self>) {
-        let (login, cloud) = (
-            self.runs.service().login(provider).clone(),
-            self.runs.cloud().clone(),
-        );
-        let connected = cloud.client().is_some();
-        let work = tokio::spawn(async move {
-            match connected {
-                true => cloud.sign_out(provider).await,
-                false => login.sign_out().await.map(drop),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = work.await.map_err(anyhow::Error::from).flatten();
-            this.update(cx, |this, cx| {
-                this.done(result, cx);
-                this.accounts_changed(cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
     fn render_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let open = |url: &str| {
@@ -1262,6 +1257,11 @@ impl App {
                         actions.child(open(url)).child(cancel),
                     )
                 }
+                None if *provider == Provider::Claude => (
+                    "Signing in to Claude Code",
+                    "Continue in your browser, then come back here.".into(),
+                    actions.child(cancel),
+                ),
                 None => (
                     "Signing in",
                     format!("Contacting {}…", provider.name()).into(),
@@ -1280,7 +1280,7 @@ impl App {
                     }
                     (None, Some(_)) => "Sign in to continue this run on this computer.",
                     (None, None) => {
-                        "Sign in with either plan. Add the other from Accounts. \
+                        "Sign in with either plan. Add the other in Settings. \
                                      Your sign-ins stay on this computer."
                     }
                 };
@@ -1301,11 +1301,20 @@ impl App {
                     actions = actions.child(browser).child(device);
                 }
                 if required != Some(Provider::ChatGpt) {
-                    let claude = Button::new("sign-in-claude")
+                    if self.cloud.server.is_none() {
+                        let claude = Button::new("sign-in-claude")
+                            .outline()
+                            .label("Sign in with Claude Code")
+                            .on_click(cx.listener(|this, _, _, cx| this.start_claude(cx)));
+                        actions = actions.child(claude);
+                    }
+                    let code = Button::new("use-claude-code")
                         .outline()
-                        .label("Sign in with Claude Code")
-                        .on_click(cx.listener(|this, _, window, cx| this.start_claude(window, cx)));
-                    actions = actions.child(claude);
+                        .label("Use a Claude sign-in code")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_claude_code_entry(window, cx)
+                        }));
+                    actions = actions.child(code);
                 }
                 // A different subscription is an explicit choice, never a
                 // silent change to an existing conversation.
@@ -1993,6 +2002,11 @@ impl Render for App {
             .relative()
             .items_stretch()
             .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &crate::accounts::OpenSettings, window, cx| {
+                    this.open_settings(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewRun, window, cx| this.show(None, window, cx)))
             .on_action(cx.listener(|this, _: &FindRun, window, cx| this.find_run(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))

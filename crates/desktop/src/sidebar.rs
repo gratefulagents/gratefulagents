@@ -6,7 +6,6 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarItem, SidebarMenu, SidebarMenuItem,
 };
@@ -17,8 +16,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::Provider;
-use runner_core::chatgpt::SignInMethod;
 use service::Status;
 
 use crate::app::{App, FindRun, NewRun, ToggleSidebar};
@@ -504,11 +501,9 @@ impl App {
             .on_click(cx.listener(|this, _, _, cx| this.switch_notices(cx)))
     }
 
-    /// The bottom of the sidebar: the server if it is away, whose plan is
-    /// used, notifications and the look.
+    /// The bottom of the sidebar: the server if it is away, settings,
+    /// notifications and the look.
     fn render_account(&self, cx: &mut Context<Self>) -> Div {
-        let app = cx.entity().downgrade();
-        let accounts = self.accounts();
         let dark = cx.theme().is_dark();
         let look = match dark {
             true => "Use the light look",
@@ -529,57 +524,14 @@ impl App {
                     .w_full()
                     .justify_between()
                     .child(
-                        Button::new("account")
+                        Button::new("settings")
                             .ghost()
                             .small()
-                            .icon(theme::icon(IconName::CircleUser, cx))
-                            .label("Accounts")
-                            .dropdown_menu_with_anchor(
-                                Anchor::BottomLeft,
-                                move |mut menu, _, _| {
-                                    for provider in Provider::ALL {
-                                        let account = app.clone();
-                                        let signed_in = accounts[provider];
-                                        let action = if signed_in {
-                                            "Sign out of"
-                                        } else {
-                                            "Sign in with"
-                                        };
-                                        menu = menu.item(
-                                            PopupMenuItem::new(format!(
-                                                "{action} {}",
-                                                provider.name()
-                                            ))
-                                            .on_click(move |_, window, cx| {
-                                                account
-                                                    .update(cx, |this, cx| {
-                                                        if signed_in {
-                                                            this.sign_out(provider, cx);
-                                                        } else {
-                                                            this.add_account(provider, window, cx);
-                                                        }
-                                                    })
-                                                    .ok();
-                                            }),
-                                        );
-                                        if provider == Provider::ChatGpt && !signed_in {
-                                            let app = app.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new("Use a ChatGPT device code")
-                                                    .on_click(move |_, _, cx| {
-                                                        app.update(cx, |this, cx| {
-                                                            this.start_sign_in(
-                                                                SignInMethod::DeviceCode,
-                                                                cx,
-                                                            );
-                                                        })
-                                                        .ok();
-                                                    }),
-                                            );
-                                        }
-                                    }
-                                    menu
-                                },
+                            .icon(theme::icon(IconName::Settings, cx))
+                            .label("Settings")
+                            .tooltip("Accounts and subscription usage  ⌘,")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
                             ),
                     )
                     .child(
