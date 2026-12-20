@@ -1,16 +1,17 @@
-//! Filter before saving anything. A bot event and a mention can describe
-//! the very same message; neither the event ID nor the envelope ID suffices.
+//! Route Slack deliveries through the server's encrypted inbox.
 
 use anyhow::{Context, Result, ensure};
 use api::{NewRun, Server, Status};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use serde_json::{Value, json};
+pub(super) use slack_kit::input::root;
+use slack_kit::input::{Admission, command, options, task};
 use sqlx::FromRow;
 use tokio::time::{Duration, sleep};
 use tracing::warn;
 use uuid::Uuid;
 
-use super::{Slack, code, context, field, read, valid_branch};
+use super::{Slack, code, context, field, read};
 use crate::runs::{self, Tx};
 
 #[derive(FromRow)]
@@ -45,64 +46,42 @@ pub(super) struct Start<'a> {
     pub message: context::Task,
 }
 
-pub(super) fn root(event: &Value) -> &str {
-    event["thread_ts"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| field(event, "ts"))
-}
-
-fn task(event: &Value, bot: &str) -> String {
-    field(event, "text")
-        .replacen(&format!("<@{bot}>"), "", 1)
-        .trim()
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
-fn command(task: &str) -> (&str, &str) {
-    let (name, rest) = task.split_once(char::is_whitespace).unwrap_or((task, ""));
-    (name, rest.trim_start())
-}
-
-#[derive(Default, Debug)]
-struct Options<'a> {
-    repo: Option<&'a str>,
-    branch: Option<&'a str>,
-    task: String,
-}
-
-// Preserve indentation and ignore option-looking words inside code.
-fn options(text: &str) -> Result<Options<'_>, &'static str> {
-    let mut parsed = Options::default();
-    let mut code = false;
-    for token in text.split_inclusive(char::is_whitespace) {
-        let word = token.trim_end();
-        if !code && !word.contains('`') {
-            if let Some(name) = word.strip_prefix("repo=") {
-                if name.is_empty() || parsed.repo.replace(name).is_some() {
-                    return Err("Give one repository, like repo=team/api.");
-                }
-                continue;
-            }
-            if let Some(branch) = word.strip_prefix("branch=") {
-                if !valid_branch(branch) || parsed.branch.replace(branch).is_some() {
-                    return Err("Give one valid base branch, like branch=main.");
-                }
-                continue;
-            }
-        }
-        if word.matches('`').count() % 2 != 0 {
-            code = !code;
-        }
-        parsed.task.push_str(token);
-    }
-    parsed.task = parsed.task.trim().into();
-    Ok(parsed)
-}
-
 impl Slack<'_> {
+    async fn slash(&self, payload: &Value, ack: &mut Value) -> Result<bool> {
+        let channel = field(payload, "channel_id");
+        let trigger = field(payload, "trigger_id");
+        if !self.code
+            || payload["team_id"] != self.team
+            || payload["user_id"] != self.owner
+            || payload["api_app_id"] != self.app_id
+            || trigger.is_empty()
+            || !super::identifier(channel, "CG")
+        {
+            return Ok(false);
+        }
+        let Some(link) = self
+            .conversation(channel, "")
+            .await?
+            .filter(|l| l.code() && self.allowed(l))
+        else {
+            return Ok(false);
+        };
+        let Some(task) = code::task(field(payload, "command")) else {
+            return Ok(false);
+        };
+        let args = field(payload, "text").trim();
+        if super::sensitive(args) || args.len() > 3000 {
+            ack["payload"] = json!({"response_type":"ephemeral","text":"Shorten the request and remove any credentials."});
+            return Ok(false);
+        }
+        // Neither response_url nor trigger_id should be saved or sent to the model.
+        let key = Uuid::from_bytes(crate::digest(trigger)[..16].try_into().unwrap());
+        self.enqueue(&format!("slash:{key}"), &format!("{channel}:"),
+            &json!({"type":"code_task","channel":channel,"value":link.run_id,"task":format!("{task}\n{args}").trim()})).await?;
+        ack["payload"] = json!({"response_type":"ephemeral","text":"Sent to Grateful."});
+        Ok(false)
+    }
+
     pub(super) async fn link(&self, id: Uuid) -> Result<Option<Link>> {
         Ok(sqlx::query_as(
             "SELECT * FROM slack_runs WHERE team=$1 AND bot=$2 AND owner=$3 AND run_id=$4",
@@ -124,19 +103,9 @@ impl Slack<'_> {
             .fetch_optional(&self.server.0.pool).await?)
     }
 
-    fn authorized(&self, payload: &Value) -> bool {
-        payload["authorizations"].as_array().is_some_and(|items| {
-            items.iter().any(|a| {
-                a["is_bot"] == true
-                    && a["user_id"] == self.bot_id
-                    && a["team_id"].as_str().is_none_or(|t| t == self.team)
-            })
-        })
-    }
-
     // A single snapshot covers both sides of the transaction that consumes
     // an initial mention and creates its run. Never collect ambient replies.
-    async fn route(&self, channel: &str, thread: &str, lane: &str) -> Result<Option<String>> {
+    async fn route(&self, channel: String, thread: String, lane: String) -> Result<Option<String>> {
         Ok(sqlx::query_scalar(
             "SELECT thread FROM (
                SELECT s.thread, 0 AS priority FROM slack_runs s JOIN runs r ON r.id=s.run_id
@@ -173,117 +142,25 @@ impl Slack<'_> {
         if envelope["type"] == "slash_commands" {
             return self.slash(payload, ack).await;
         }
-        if envelope["type"] != "events_api"
-            || payload["team_id"] != self.team
-            || payload["is_ext_shared_channel"] == true
-        {
+        if envelope["type"] != "events_api" {
             return Ok(false);
         }
-        let event = &payload["event"];
-        let user = field(event, "user");
-        let channel = field(event, "channel");
-        let kind = field(event, "type");
-        let home = kind == "app_home_opened" && event["tab"] == "home" && user == self.owner;
-        if (!home && !matches!(kind, "app_mention" | "message" | "agent_session_stopped"))
-            || user.is_empty()
-            || user == self.bot_id
-            || event["bot_id"].is_string()
-            || event["bot_profile"].is_object()
-            || event["app_id"].is_string()
-            || event["hidden"] == true
-            || event["is_bot"] == true
-            || event["user_team"].as_str().is_some_and(|t| t != self.team)
-            || !matches!(
-                field(event, "subtype"),
-                "" | "file_share" | "thread_broadcast"
-            )
-        {
-            return Ok(false);
-        }
-        let stop = kind == "agent_session_stopped";
-        let ts = field(event, if stop { "event_ts" } else { "ts" });
-        if !home
-            && (channel.is_empty()
-                || ts.is_empty()
-                || (!self.can_use(user, channel)
-                    && !(self.code && user == self.owner && super::identifier(channel, "CG"))))
-        {
-            return Ok(false);
-        }
-        let direct = channel == self.im;
-        let mentioned =
-            kind == "app_mention" || field(event, "text").contains(&format!("<@{}>", self.bot_id));
-        let mut lane = format!("{channel}:{}", root(event));
-        if !home && !direct && (!mentioned || !self.can_use(user, channel) || self.code) {
-            match self.route(channel, root(event), &lane).await?.as_deref() {
-                Some("") if self.code && user == self.owner => lane = format!("{channel}:"),
-                Some("") => return Ok(false),
-                Some(_) if self.can_use(user, channel) => (),
-                None if mentioned && self.can_use(user, channel) => (),
-                _ => return Ok(false),
-            }
-        }
-        // Slack sometimes includes only one user's installation. Resolve
-        // ambiguous deliveries only after the cheap routing checks above.
-        // An App Home event can name the person opening the tab, without
-        // event_context. It only redraws the verified owner's private Home.
-        let own_home = home && payload["api_app_id"] == self.app_id && channel == self.im;
-        if !own_home && !self.authorized(payload) {
-            let context = field(payload, "event_context");
-            if context.is_empty() {
-                return Ok(false);
-            }
-            let list = self
-                .web
-                .call(
-                    "apps.event.authorizations.list",
-                    json!({"event_context":context,"limit":100}),
-                )
-                .await?;
-            if !self.authorized(&list) {
-                return Ok(false);
-            }
-        }
-        if home {
-            self.enqueue(
-                &format!("home:{}", field(payload, "event_id")),
-                "home",
-                &json!({"type":"home"}),
-            )
-            .await?;
-            return Ok(false);
-        }
-        let key = if stop {
-            format!("stop:{channel}:{ts}")
-        } else {
-            format!("msg:{channel}:{ts}")
+        let admission = Admission {
+            web: &self.web,
+            config: &self.config,
+            im: &self.im,
+            app_id: &self.app_id,
+            bot_id: &self.bot_id,
         };
-        // Don't retain action tokens, unfurls, nested messages, or profiles
-        // while the request waits for its turn.
-        let mut body = json!({});
-        for key in [
-            "type",
-            "user",
-            "channel",
-            "text",
-            "thread_ts",
-            "ts",
-            "subtype",
-            "app_context",
-            "files",
-        ] {
-            if let Some(value) = event.get(key) {
-                body[key] = value.clone();
-            }
-        }
-        if event["attachments"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty())
-            || !event["file"].is_null()
+        if let Some(delivery) = admission
+            .event(payload, |channel, thread, lane| {
+                self.route(channel, thread, lane)
+            })
+            .await?
         {
-            body["attachments"] = json!([true]);
+            self.enqueue(&delivery.key, &delivery.lane, &delivery.body)
+                .await?;
         }
-        self.enqueue(&key, &lane, &body).await?;
         Ok(false)
     }
 
@@ -422,7 +299,17 @@ impl Slack<'_> {
             }
             "!runs" if direct => return self.list_runs().await,
             "!link" if direct => return self.attach(id, thread, rest).await,
-            "!search" if direct => return self.search(field(event, "thread_ts"), &text).await,
+            "!search" if direct => {
+                return read::search(
+                    &self.web,
+                    &self.team,
+                    &self.im,
+                    &self.owner,
+                    field(event, "thread_ts"),
+                    &text,
+                )
+                .await;
+            }
             "!code" if !direct || !self.code => {
                 return reply("Slack Code needs to be enabled. Start it in a DM with Grateful.")
                     .await;

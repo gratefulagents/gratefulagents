@@ -67,6 +67,27 @@ pub enum Start {
     Branch(String),
 }
 
+pub(crate) enum Source {
+    Desktop(Start),
+    /// A local branch or HEAD, without even the project's ignored files.
+    Committed(String),
+}
+
+/// Check the selection again when copying: the folder may have changed since
+/// it was chosen, or Git may now find a repository above it.
+pub(crate) async fn head_at_root(folder: &Path, repo: &Repo) -> Result<String> {
+    ensure!(
+        folder.is_absolute()
+            && folder.canonicalize()?.as_os_str() == folder.as_os_str()
+            && repo.root.as_os_str() == folder.as_os_str()
+            && repo.inside.as_os_str().is_empty(),
+        "Choose the top folder of a Git repository."
+    );
+    repo.commit("HEAD")
+        .await
+        .context("The repository has no commit.")
+}
+
 /// What there is to start a copy of a folder from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Starts {
@@ -204,32 +225,56 @@ impl Service {
         told: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<Run> {
         let prompt = crate::checked(folder, prompt.into())?;
+        let effort = self.effort_for(model);
+        let model = model.to_owned();
+        self.run_in_copy(
+            folder,
+            Source::Desktop(start.clone()),
+            told,
+            move |service, workspace, worktree| async move {
+                service
+                    .0
+                    .db
+                    .create_run(
+                        &workspace,
+                        &model,
+                        effort.as_deref(),
+                        &prompt,
+                        Some(&worktree),
+                    )
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Make the copy before opening the transaction, and keep it only once
+    /// `create` has committed the run and anything that goes with it.
+    pub(crate) async fn run_in_copy<F>(
+        &self,
+        folder: &Path,
+        source: Source,
+        told: impl Fn(u8) + Send + Sync + 'static,
+        create: impl FnOnce(Service, String, Worktree) -> F + Send + 'static,
+    ) -> Result<Run>
+    where
+        F: Future<Output = Result<Run>> + Send + 'static,
+    {
         let given_up = self.0.closing.child_token();
         let _given_up = given_up.clone().drop_guard();
         let (service, folder) = (self.clone(), folder.to_owned());
-        let (start, model) = (start.clone(), model.to_owned());
-        let effort = self.effort_for(&model);
         // Goes on by itself if this is dropped, to clear up.
         let work = async move {
             let (root, _making) = service.new_root(&folder).await?;
             let made = tokio::select! {
-                made = service.make(&folder, &start, &root, told) => made,
+                made = service.make(&folder, &source, &root, told) => made,
                 () = given_up.cancelled() => Err(anyhow::anyhow!("the copy was not wanted any more")),
             };
             let run = match made {
                 Ok(_) if given_up.is_cancelled() => {
                     Err(anyhow::anyhow!("the copy was not wanted any more"))
                 }
-                Ok((workspace, worktree)) => {
-                    let created = service.0.db.create_run(
-                        &workspace,
-                        &model,
-                        effort.as_deref(),
-                        &prompt,
-                        Some(&worktree),
-                    );
-                    created.await
-                }
+                Ok((workspace, worktree)) => create(service.clone(), workspace, worktree).await,
                 Err(error) => Err(error),
             };
             match run {
@@ -267,21 +312,34 @@ impl Service {
     async fn make(
         &self,
         folder: &Path,
-        start: &Start,
+        source: &Source,
         root: &Path,
         told: impl Fn(u8),
     ) -> Result<(String, Worktree)> {
         let home = &self.0.home;
         let repo = Repo::of(folder).await?;
-        let (from, name) = match start {
-            Start::Folder => (repo.current().await, "HEAD".to_owned()),
-            Start::Branch(branch) => {
+        let (from, name) = match source {
+            Source::Desktop(Start::Folder) => (repo.current().await, "HEAD".to_owned()),
+            Source::Desktop(Start::Branch(branch)) => {
                 let here = format!("refs/heads/{branch}");
                 let name = match repo.commit(&here).await {
                     Some(_) => here,
                     None => format!("refs/remotes/{branch}"),
                 };
                 (Some(branch.clone()), name)
+            }
+            Source::Committed(branch) => {
+                let head = head_at_root(folder, &repo).await?;
+                let commit = if branch == "HEAD" {
+                    head
+                } else {
+                    git::check_name(branch).await?;
+                    find(&repo, branch)
+                        .await?
+                        .context("There is no such local branch.")?
+                        .commit
+                };
+                (Some(branch.clone()), commit)
             }
         };
         let shown = visible(from.as_deref().unwrap_or(&name));
@@ -291,8 +349,8 @@ impl Service {
         let from = from.unwrap_or_else(|| commit[..8].to_owned());
 
         let scratch = Scratch::new()?;
-        let snapshot = match start {
-            Start::Folder => {
+        let snapshot = match source {
+            Source::Desktop(Start::Folder) => {
                 // What the user told Git not to show them is not theirs to miss.
                 let hidden = git(&repo.root)
                     .args(["config", "status.showUntrackedFiles"])
@@ -302,7 +360,7 @@ impl Service {
                 let snapshot = repo.snapshot(home, &scratch, all, Path::new("")).await;
                 Some(snapshot.context("Git could not read the changes in the folder")?)
             }
-            Start::Branch(_) => None,
+            Source::Desktop(Start::Branch(_)) | Source::Committed(_) => None,
         };
 
         let failed = || format!("Git could not make a copy from {shown}");
@@ -344,7 +402,9 @@ impl Service {
             "{shown} has no folder {}.",
             repo.inside.display()
         );
-        bring_ignored(&repo.root, root).await?;
+        if matches!(source, Source::Desktop(_)) {
+            bring_ignored(&repo.root, root).await?;
+        }
         let words = |path: &Path| {
             let words = path.to_str().context("the folder's name is not valid text");
             words.map(|path| path.trim_end_matches('/').to_owned())

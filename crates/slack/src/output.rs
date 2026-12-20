@@ -1,0 +1,158 @@
+//! Present saved events without sending command arguments or tool output to Slack.
+
+use api::{Run, Status};
+use runner_core::event::{Event, ToolStatus};
+use serde_json::{Value, json};
+
+use crate::{button, field, literal, sensitive};
+
+pub fn final_text(events: &[(i64, Event)]) -> Option<(i64, &str)> {
+    let mut events = events.iter();
+    if matches!(events.clone().next(), Some((_, Event::Finished { .. }))) {
+        events.next();
+    }
+    match events.next()? {
+        (
+            seq,
+            Event::Assistant {
+                text,
+                calls,
+                paused: false,
+                ..
+            },
+        ) if calls.is_empty() && !text.trim().is_empty() => Some((*seq, text)),
+        _ => None,
+    }
+}
+
+pub fn feedback(run: &Run, seq: i64, private: bool) -> Vec<Value> {
+    let mut blocks = vec![
+        json!({"type":"context_actions","elements":[{"type":"feedback_buttons","action_id":"feedback",
+        "positive_button":{"text":literal("Helpful"),"value":format!("{}:{seq}:yes",run.id)},
+        "negative_button":{"text":literal("Not helpful"),"value":format!("{}:{seq}:no",run.id)}}]}),
+    ];
+    if private {
+        blocks.push(json!({"type":"actions","elements":[button("changes","Review changes",&run.id),button("resume","Follow up",&run.id),button("test","Run tests",&run.id),button("pr","Draft PR",&run.id)]}));
+    }
+    blocks
+}
+
+// 12,000 characters is the limit across the entire stream, not per append.
+pub fn split(mut text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    while let Some((n, _)) = text.char_indices().nth(12_000) {
+        let n = text[..n]
+            .rfind('\n')
+            .filter(|i| *i > n / 2)
+            .map_or(n, |i| i + 1);
+        parts.push(&text[..n]);
+        text = &text[n..];
+    }
+    if !text.is_empty() {
+        parts.push(text);
+    }
+    parts
+}
+
+pub fn card(
+    run: &Run,
+    events: &[(i64, Event)],
+    private: bool,
+    asking: bool,
+    status: Status,
+) -> (String, Vec<Value>) {
+    let label = match status {
+        _ if asking => "Waiting for permission",
+        Status::Running => "Working",
+        Status::Done => "Finished",
+        Status::Failed => "Failed",
+        _ => "Stopped",
+    };
+    let heading = if private {
+        format!(
+            "{label}  ·  {} on {}",
+            run.repo.trim_start_matches("https://github.com/"),
+            run.branch
+        )
+    } else {
+        format!("Grateful  ·  {label}")
+    };
+    let mut steps = Vec::new();
+    for (index, (seq, event)) in events.iter().enumerate() {
+        if matches!(event, Event::Finished { .. })
+            && (index > 0 || status == Status::Running || asking)
+        {
+            break;
+        }
+        let Event::Assistant { calls, .. } = event else {
+            continue;
+        };
+        for (n, call) in calls.iter().enumerate().rev().take(6 - steps.len()) {
+            let done = events.iter().find_map(|(_, result)| match result {
+                Event::ToolResult {
+                    call_id, status, ..
+                } if call_id == &call.id => Some(status),
+                _ => None,
+            });
+            let mark = match done {
+                Some(ToolStatus::Ok) => "complete",
+                Some(ToolStatus::Error | ToolStatus::Interrupted) => "error",
+                Some(ToolStatus::Running) => "in_progress",
+                None if asking || status == Status::Running => "in_progress",
+                None => "error",
+            };
+            let label = match call.name.as_str() {
+                "shell" | "write_stdin" => "Run command",
+                "read_file" => "Read file",
+                "apply_patch" => "Edit files",
+                "subagent" => "Delegate work",
+                "update_plan" => "Update plan",
+                "view_image" => "Inspect image",
+                _ => "Use tool",
+            };
+            let desc = field(&call.arguments, "description");
+            let detail = if private && !desc.trim().is_empty() && !sensitive(desc) {
+                api::title(desc)
+            } else {
+                label.into()
+            };
+            steps.push(json!({"task_id":format!("{seq}-{n}"),"title":detail,"status":mark}));
+        }
+        if steps.len() == 6 {
+            break;
+        }
+    }
+    steps.reverse();
+    let mut blocks = vec![if steps.is_empty() {
+        json!({"type":"section","text":literal(&heading)})
+    } else {
+        json!({"type":"plan","title":heading,"tasks":steps})
+    }];
+    if private && (asking || status == Status::Running) {
+        blocks.push(json!({"type":"actions","elements":[button("stop","Stop",&run.id),button("resume","Steer",&run.id),button("changes","Review changes",&run.id)]}));
+    }
+    (heading, blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_paused_provider_turn_is_not_a_final_answer() {
+        let event = serde_json::from_value(json!({
+            "type":"assistant", "calls":[], "text":"Still searching", "paused":true
+        }))
+        .unwrap();
+        assert!(final_text(&[(1, event)]).is_none());
+    }
+
+    #[test]
+    fn slack_limits_apply_to_whole_streams_and_preserve_unicode() {
+        let long = format!("{}\n{}", "🐙".repeat(11000), "î".repeat(26000));
+        let parts = split(&long);
+        assert!(parts.iter().all(|s| s.chars().count() <= 12000));
+        assert_eq!(parts.concat(), long);
+        assert!(parts[0].ends_with('\n'));
+    }
+}

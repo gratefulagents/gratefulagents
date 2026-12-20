@@ -8,7 +8,7 @@ use reqwest::{Response, StatusCode, Url, header::CONTENT_TYPE};
 use runner_core::picture::Picture;
 use serde_json::{Value, json};
 
-use super::{Web, field, sensitive};
+use crate::{Web, field, sensitive};
 
 const THREAD_BYTES: usize = 16_000;
 const REPLY_BYTES: usize = 2_000;
@@ -24,7 +24,7 @@ const IMAGE_BYTES: usize = 5 << 20;
 
 /// Don't fold a third party's words into the user's permission to act.
 #[derive(Debug, Default, PartialEq)]
-pub(super) struct Task {
+pub struct Task {
     pub request: api::Message,
     pub background: String,
 }
@@ -38,7 +38,7 @@ impl<T: Into<String>> From<T> for Task {
     }
 }
 
-pub(super) async fn message(web: &Web, event: &Value, task: &str, since: Option<&str>) -> Task {
+pub async fn message(web: &Web, event: &Value, task: &str, since: Option<&str>) -> Task {
     let mut message = Task::from(if task.is_empty() {
         "What do these attachments show?"
     } else {
@@ -187,7 +187,7 @@ fn collect(replies: &mut BTreeMap<u64, String>, messages: &[Value], window: &Ran
 }
 
 // An aside must stay out of context even when Slack returns it on a later read.
-pub(super) fn excerpt(text: &str, limit: usize) -> Option<String> {
+pub fn excerpt(text: &str, limit: usize) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || sensitive(text) {
         return None;
@@ -286,6 +286,11 @@ async fn attachments(web: &Web, files: &[Value], message: &mut Task) {
         let name = &name[..name.floor_char_boundary(160)];
         let result = async {
             let (url, kind) = request(file, &mut texts, &mut images)?;
+            // A fake Web API must never send its token to the real file service.
+            #[cfg(any(test, feature = "testing"))]
+            if web.base != crate::web::API {
+                return Err("download failed");
+            }
             // Only the no-redirect client gets the bot token. Neither the
             // URL nor request errors should go into a saved event.
             let response = web
@@ -503,8 +508,6 @@ async fn download(mut response: Response, kind: Kind) -> Result<Vec<u8>, &'stati
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::Engine;
-    use base64::engine::general_purpose::STANDARD;
 
     #[test]
     fn only_an_existing_thread_with_a_gap_needs_a_read() {
@@ -688,12 +691,13 @@ mod tests {
         .await
         .unwrap();
         assert!(message.background.ends_with("x… (truncated)\n"));
-        let png = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==").unwrap();
+        const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+        let png: Picture = serde_json::from_value(json!(RED)).unwrap();
         attach(
             &mut message,
             "shot.png",
             Kind::Image,
-            response(200, "application/octet-stream", png),
+            response(200, "application/octet-stream", png.bytes().to_vec()),
         )
         .await
         .unwrap();

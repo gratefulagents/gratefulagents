@@ -1,0 +1,276 @@
+//! Filter before saving anything. A bot event and a mention can describe
+//! the very same message; neither the event ID nor the envelope ID suffices.
+
+use std::future::Future;
+
+use anyhow::Result;
+use api::slack::Config;
+use serde_json::{Value, json};
+
+use crate::{Web, field, identifier, valid_branch};
+
+pub fn root(event: &Value) -> &str {
+    event["thread_ts"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| field(event, "ts"))
+}
+
+pub fn task(event: &Value, bot: &str) -> String {
+    field(event, "text")
+        .replacen(&format!("<@{bot}>"), "", 1)
+        .trim()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub fn command(task: &str) -> (&str, &str) {
+    let (name, rest) = task.split_once(char::is_whitespace).unwrap_or((task, ""));
+    (name, rest.trim_start())
+}
+
+#[derive(Default, Debug)]
+pub struct Options<'a> {
+    pub repo: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub task: String,
+}
+
+// Preserve indentation and ignore option-looking words inside code.
+pub fn options(text: &str) -> Result<Options<'_>, &'static str> {
+    let mut parsed = Options::default();
+    let mut code = false;
+    for token in text.split_inclusive(char::is_whitespace) {
+        let word = token.trim_end();
+        if !code && !word.contains('`') {
+            if let Some(name) = word.strip_prefix("repo=") {
+                if name.is_empty() || parsed.repo.replace(name).is_some() {
+                    return Err("Give one repository, like repo=team/api.");
+                }
+                continue;
+            }
+            if let Some(branch) = word.strip_prefix("branch=") {
+                if !valid_branch(branch) || parsed.branch.replace(branch).is_some() {
+                    return Err("Give one valid base branch, like branch=main.");
+                }
+                continue;
+            }
+        }
+        if word.matches('`').count() % 2 != 0 {
+            code = !code;
+        }
+        parsed.task.push_str(token);
+    }
+    parsed.task = parsed.task.trim().into();
+    Ok(parsed)
+}
+
+pub fn can_use(config: &Config, im: &str, user: &str, channel: &str) -> bool {
+    if channel == im {
+        return user == config.owner;
+    }
+    config.channels.iter().any(|c| c == channel)
+        && (user == config.owner || config.commanders.iter().any(|c| c == user))
+}
+
+pub struct Admission<'a> {
+    pub web: &'a Web,
+    pub config: &'a Config,
+    pub im: &'a str,
+    pub app_id: &'a str,
+    pub bot_id: &'a str,
+}
+
+pub struct Delivery {
+    pub key: String,
+    pub lane: String,
+    pub body: Value,
+}
+
+impl Admission<'_> {
+    fn authorized(&self, payload: &Value) -> bool {
+        payload["authorizations"].as_array().is_some_and(|items| {
+            items.iter().any(|a| {
+                a["is_bot"] == true
+                    && a["user_id"] == self.bot_id
+                    && a["team_id"].as_str().is_none_or(|t| t == self.config.team)
+            })
+        })
+    }
+
+    /// Admit an `events_api` payload. `route(channel, thread, lane)` returns
+    /// the known thread, an empty string for a Code channel, or `None`.
+    pub async fn event<F, Fut>(&self, payload: &Value, route: F) -> Result<Option<Delivery>>
+    where
+        F: FnOnce(String, String, String) -> Fut,
+        Fut: Future<Output = Result<Option<String>>>,
+    {
+        let config = self.config;
+        if payload["api_app_id"]
+            .as_str()
+            .is_some_and(|id| id != self.app_id)
+            || payload["team_id"] != config.team
+            || payload["is_ext_shared_channel"] == true
+        {
+            return Ok(None);
+        }
+        let event = &payload["event"];
+        let user = field(event, "user");
+        let channel = field(event, "channel");
+        let kind = field(event, "type");
+        let owner = user == config.owner;
+        let home = kind == "app_home_opened" && event["tab"] == "home" && owner;
+        if (!home && !matches!(kind, "app_mention" | "message" | "agent_session_stopped"))
+            || user.is_empty()
+            || user == self.bot_id
+            || event["bot_id"].is_string()
+            || event["bot_profile"].is_object()
+            || event["app_id"].is_string()
+            || event["hidden"] == true
+            || event["is_bot"] == true
+            || event["user_team"]
+                .as_str()
+                .is_some_and(|t| t != config.team)
+            || !matches!(
+                field(event, "subtype"),
+                "" | "file_share" | "thread_broadcast"
+            )
+        {
+            return Ok(None);
+        }
+        let stop = kind == "agent_session_stopped";
+        let ts = field(event, if stop { "event_ts" } else { "ts" });
+        let allowed = can_use(config, self.im, user, channel);
+        if !home
+            && (channel.is_empty()
+                || ts.is_empty()
+                || !(allowed || (config.code && owner && identifier(channel, "CG"))))
+        {
+            return Ok(None);
+        }
+        let direct = channel == self.im;
+        let mentioned =
+            kind == "app_mention" || field(event, "text").contains(&format!("<@{}>", self.bot_id));
+        let thread = root(event);
+        let mut lane = format!("{channel}:{thread}");
+        if !home && !direct && (!mentioned || !allowed || config.code) {
+            match route(channel.to_owned(), thread.to_owned(), lane.clone())
+                .await?
+                .as_deref()
+            {
+                Some("") if config.code && owner => lane = format!("{channel}:"),
+                Some("") => return Ok(None),
+                Some(_) if allowed => (),
+                None if mentioned && allowed => (),
+                _ => return Ok(None),
+            }
+        }
+        // Slack sometimes includes only one user's installation. Resolve
+        // ambiguous deliveries only after the cheap routing checks above.
+        // An App Home event can name the person opening the tab, without
+        // event_context. It only redraws the verified owner's private Home.
+        let own_home = home && payload["api_app_id"] == self.app_id && direct;
+        if !own_home && !self.authorized(payload) {
+            let context = field(payload, "event_context");
+            if context.is_empty() {
+                return Ok(None);
+            }
+            let list = self
+                .web
+                .call(
+                    "apps.event.authorizations.list",
+                    json!({"event_context":context,"limit":100}),
+                )
+                .await?;
+            if !self.authorized(&list) {
+                return Ok(None);
+            }
+        }
+        if home {
+            return Ok(Some(Delivery {
+                key: format!("home:{}", field(payload, "event_id")),
+                lane: "home".into(),
+                body: json!({"type":"home"}),
+            }));
+        }
+        let key = if stop {
+            format!("stop:{channel}:{ts}")
+        } else {
+            format!("msg:{channel}:{ts}")
+        };
+        Ok(Some(Delivery {
+            key,
+            lane,
+            body: body(event),
+        }))
+    }
+}
+
+// Don't retain action tokens, unfurls, nested messages, or profiles
+// while the request waits for its turn.
+fn body(event: &Value) -> Value {
+    let mut body = json!({});
+    for key in [
+        "type",
+        "user",
+        "channel",
+        "text",
+        "thread_ts",
+        "ts",
+        "subtype",
+        "app_context",
+        "files",
+    ] {
+        if let Some(value) = event.get(key) {
+            body[key] = value.clone();
+        }
+    }
+    if event["attachments"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty())
+        || !event["file"].is_null()
+    {
+        body["attachments"] = json!([true]);
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commanders_can_only_use_configured_channels() {
+        let mut config = Config {
+            owner: "U1".into(),
+            commanders: vec!["U2".into()],
+            channels: vec!["C1".into()],
+            ..Config::default()
+        };
+        assert!(can_use(&config, "D1", "U1", "D1"));
+        assert!(!can_use(&config, "D1", "U2", "D1"));
+        assert!(can_use(&config, "D1", "U2", "C1"));
+        assert!(!can_use(&config, "D1", "U2", "C2"));
+        config.commanders.clear();
+        assert!(!can_use(&config, "D1", "U2", "C1"));
+        assert!(can_use(&config, "D1", "U1", "C1"));
+    }
+
+    #[test]
+    fn retain_files_but_only_mark_attachments() {
+        let event = json!({
+            "type": "message", "files": [{"id": "F1"}],
+            "attachments": [{"text": "unfurl"}], "message": {"text": "nested"},
+            "user_profile": {"name": "someone"}, "action_token": "unused"
+        });
+        assert_eq!(
+            body(&event),
+            json!({
+                "type": "message", "files": [{"id": "F1"}], "attachments": [true]
+            })
+        );
+        assert_eq!(body(&json!({"attachments": []})), json!({}));
+        assert_eq!(body(&json!({"file": {}})), json!({"attachments": [true]}));
+    }
+}

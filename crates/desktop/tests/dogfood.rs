@@ -201,7 +201,8 @@ impl Window {
     }
 
     async fn settings(&mut self, server: &TestServer) -> Result<()> {
-        self.wait(r#""label:Folder: calculator""#).await?;
+        // Settings is available before sign-in and the last folder are loaded.
+        self.wait("id:settings").await?;
         self.send("key secondary-,").await?;
         self.send("wait 400").await?;
         self.send("target Settings").await?;
@@ -216,8 +217,20 @@ impl Window {
         self.wait("id:disconnect").await?;
         self.capture("cloud").await?;
         self.click("label:Integrations").await?;
+        self.wait("id:slack-mac").await?;
         self.wait("id:setup-slack").await?;
         self.capture("integrations").await?;
+        // Open the default This Mac form without testing a real Slack connection.
+        self.click("id:setup-slack").await?;
+        self.wait(r#""label:Your Slack member ID""#).await?;
+        self.capture("local-setup").await?;
+        self.click(r#""label:Your Slack member ID""#).await?;
+        self.send("type U2").await?;
+        self.click("id:cancel-slack").await?;
+        ensure!(server.client().slack().await?.config.is_none());
+
+        // Only the in-memory server gets a probe. It accepts U1, not the local draft.
+        self.click("id:slack-cloud").await?;
         self.click("id:setup-slack").await?;
         self.wait("id:next-slack").await?;
         self.capture("setup").await?;

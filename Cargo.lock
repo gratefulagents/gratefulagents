@@ -7823,6 +7823,7 @@ dependencies = [
  "serde",
  "serde_json",
  "server",
+ "slack-kit",
  "sqlx",
  "tokio",
  "tokio-tungstenite",
@@ -7837,7 +7838,10 @@ name = "service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "api",
  "async-trait",
+ "aws-lc-rs",
+ "axum",
  "dirs 7.0.0",
  "futures-util",
  "nix",
@@ -7846,9 +7850,11 @@ dependencies = [
  "runner-core",
  "serde",
  "serde_json",
+ "slack-kit",
  "sqlx",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "url",
  "uuid",
@@ -8028,6 +8034,23 @@ name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
+
+[[package]]
+name = "slack-kit"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "api",
+ "axum",
+ "futures-util",
+ "reqwest 0.13.5",
+ "runner-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "uuid",
+]
 
 [[package]]
 name = "slotmap"

@@ -222,7 +222,13 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
 fn background(home: &Path) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     let http = runner_core::model::local_http(home)?;
-    let serving = service::serve(home, http, service::LINGER, cloud::tokens_from);
+    let serving = service::serve_with_slack(
+        home,
+        http,
+        service::LINGER,
+        cloud::tokens_from,
+        Arc::new(keychain::Slack(keychain(home))),
+    );
     let served = runtime.block_on(serving);
     if let Err(error) = &served {
         eprintln!("{error:#}");

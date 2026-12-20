@@ -13,10 +13,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::Provider;
 
-use super::choices::Choices;
-use super::{Integrations, Reply, channel_names};
-use crate::cloud::State;
-use crate::github::Repos;
+use super::choices::{Choices, Source};
+use super::{Integrations, SEPARATE_APPS, channel_names};
+use crate::runs::Place;
 use crate::{settings, theme};
 
 const MANIFEST: &str = include_str!("../../../../deploy/slack-manifest.yaml");
@@ -31,6 +30,7 @@ enum Step {
 }
 
 pub(super) struct Editor {
+    pub(super) place: Place,
     step: Step,
     app: Field,
     bot: Field,
@@ -40,7 +40,7 @@ pub(super) struct Editor {
     idle: Field,
     model: Field,
     effort: Field,
-    teammates: Field,
+    teammates: Option<Field>,
     remove_user: bool,
     direct: bool,
     code: bool,
@@ -55,12 +55,40 @@ fn text(field: &Field, cx: &App) -> String {
     field.read(cx).value().trim().into()
 }
 
+fn initial(status: &Status, place: Place) -> Config {
+    let mut config = status.config.clone().unwrap_or_default();
+    if place == Place::Here {
+        if status.config.is_none() {
+            config.branch = "HEAD".into();
+        }
+        config.commanders.clear();
+    }
+    config
+}
+
 impl Editor {
-    pub(super) fn new(status: &Status, state: &State, window: &mut Window, cx: &mut Cx) -> Self {
-        let mut config = status.config.clone().unwrap_or_default();
+    pub(super) fn new(
+        status: &Status,
+        page: &Integrations,
+        window: &mut Window,
+        cx: &mut Cx,
+    ) -> Self {
+        let place = page.place();
+        let mut config = initial(status, place);
         if config.model.is_empty() {
-            let default = Provider::ChatGpt.default_model();
-            config.model = state.model_for_cloud(default).unwrap_or(default).into();
+            config.model = match place {
+                Place::Here => {
+                    let defaults = page.service.defaults().unwrap_or_default();
+                    page.service.available_model(defaults.model()).to_owned()
+                }
+                Place::Cloud => {
+                    let default = Provider::ChatGpt.default_model();
+                    page.state
+                        .model_for_cloud(default)
+                        .unwrap_or(default)
+                        .into()
+                }
+            };
         }
         let mut field = |value: String, tip: &'static str, secret: bool| {
             cx.new(|cx| {
@@ -72,6 +100,7 @@ impl Editor {
         };
         let kept = status.config.is_some();
         let editor = Self {
+            place,
             step: Step::Identity,
             app: field(
                 String::new(),
@@ -101,15 +130,21 @@ impl Editor {
                 true,
             ),
             owner: field(config.owner, "U0123456789", false),
-            branch: field(config.branch, "main", false),
+            branch: field(
+                config.branch,
+                if place == Place::Here { "HEAD" } else { "main" },
+                false,
+            ),
             idle: field(config.idle_minutes.to_string(), "720", false),
             model: field(config.model, "Model ID", false),
             effort: field(config.effort.unwrap_or_default(), "Model default", false),
-            teammates: field(
-                config.commanders.join(", "),
-                "U0123456789, U0987654321",
-                false,
-            ),
+            teammates: (place == Place::Cloud).then(|| {
+                field(
+                    config.commanders.join(", "),
+                    "U0123456789, U0987654321",
+                    false,
+                )
+            }),
             remove_user: false,
             direct: config.direct,
             code: config.code,
@@ -149,14 +184,14 @@ impl Editor {
         &mut self,
         check: Check,
         config: &Config,
-        repos: Entity<Repos>,
+        source: Source,
         window: &mut Window,
         cx: &mut Cx,
     ) {
         if let Some(choices) = &self.choices {
             choices.update(cx, |choices, cx| choices.refresh(&check, cx));
         } else {
-            let choices = cx.new(|cx| Choices::new(repos, config, &check, window, cx));
+            let choices = cx.new(|cx| Choices::new(source, config, &check, window, cx));
             cx.observe(&choices, |_, _, cx| cx.notify()).detach();
             self.choices = Some(choices);
         }
@@ -164,7 +199,7 @@ impl Editor {
         self.step = Step::Access;
     }
 
-    fn update(&self, status: &Status, cx: &App) -> Result<Update, &'static str> {
+    fn update(&self, status: &Status, cx: &App) -> Result<(Update, String), &'static str> {
         let check = self.check.as_ref().ok_or("Test the connection first.")?;
         let mut config = Config {
             team: check.team.clone(),
@@ -185,26 +220,27 @@ impl Editor {
             .ok_or("Choose a repository first.")?
             .read(cx)
             .apply(&mut config, cx);
-        if config.repos.is_empty() {
-            return Err("Choose at least one repository.");
-        }
+        super::choices::validate(self.place, &config.repos)?;
         if config.branch.is_empty() {
             return Err("Enter a default branch.");
         }
         if !config.channels.is_empty() {
             config.direct = self.direct;
-            config.commanders = text(&self.teammates, cx)
-                .split([',', ' '])
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(String::from)
-                .collect();
+            if let Some(teammates) = &self.teammates {
+                config.commanders = text(teammates, cx)
+                    .split([',', ' '])
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
         }
-        Ok(Update {
+        let update = Update {
             version: status.version,
             config,
             tokens: self.probe(status, cx).tokens,
-        })
+        };
+        Ok((update, check.app_id.clone()))
     }
 
     fn identity(&self, status: &Status, busy: bool, cx: &Cx) -> Div {
@@ -239,10 +275,14 @@ impl Editor {
         let editing = status.config.is_some();
         let guide = v_flex().gap_2().rounded(px(9.)).bg(cx.theme().sidebar).border_1().border_color(cx.theme().border).p_3()
             .child(hint(if editing { "Leave tokens blank to keep them. Disconnect first to change the app, workspace or owner." } else { "In Slack, choose Create New App → From a manifest. Pick your workspace, paste the YAML and install the app." }))
+            .child(hint(SEPARATE_APPS))
             .child(start);
         let mut body = v_flex().gap(px(12.)).child(guide)
             .child(field("Your Slack member ID", &self.owner, busy || editing)
-                .when(!editing, |owner| owner.child(hint("In your Slack profile, choose More → Copy member ID. This person controls the server from Slack."))))
+                .when(!editing, |owner| owner.child(hint(match self.place {
+                    Place::Here => "Slack profile → More → Copy member ID. Only this member can run tasks on this Mac.",
+                    Place::Cloud => "In your Slack profile, choose More → Copy member ID. This person controls the server from Slack.",
+                }))))
             .child(field("App-level token", &self.app, busy)
                 .child(hint("Basic Information → App-Level Tokens. Add connections:write and authorizations:read.")))
             .child(field("Bot token", &self.bot, busy).child(hint("OAuth & Permissions → Bot User OAuth Token, after installation.")));
@@ -319,7 +359,13 @@ impl Editor {
                     "{} · {} ({})",
                     check.workspace, check.owner_name, check.owner
                 )))
-                .child(theme::note(cx).child(config.repos.join(", ")))
+                .child(
+                    theme::note(cx).child(config.repos.join(if self.place == Place::Here {
+                        "\n"
+                    } else {
+                        ", "
+                    })),
+                )
                 .child(theme::note(cx).child(where_));
             if !self.remove_user && (status.has_user_token || !text(&self.user, cx).is_empty()) {
                 summary = summary.child(theme::note(cx).child("Owner search enabled"));
@@ -365,22 +411,51 @@ impl Editor {
                 ),
         );
         let provider = Provider::for_model(&text(&self.model, cx));
-        if !page.state.accounts[provider].on_server() {
+        let (signed_in, where_) = match self.place {
+            Place::Here => {
+                body = body.child(theme::note(cx).line_height(px(18.)).child(
+                    "Each run uses a separate worktree from a local branch. HEAD uses the current committed checkout, without uncommitted changes.",
+                ));
+                (page.service.signed_in(provider), "on this Mac")
+            }
+            Place::Cloud => (page.state.accounts[provider].on_server(), "on the server"),
+        };
+        if !signed_in {
             body = body.child(
                 theme::note(cx)
                     .text_color(cx.theme().warning)
                     .child(format!(
-                        "Sign in to {} on the server before starting runs.",
+                        "Sign in to {} {where_} before starting runs.",
                         provider.name()
                     )),
             );
         }
         if !config.channels.is_empty() {
-            body = body.child(field("Teammates who can propose work", &self.teammates, busy)
-                .child(theme::note(cx).child("Optional member IDs, separated by commas. You approve each request privately.")))
-                .child(v_flex().gap_1().child(toggle("direct-slack", "Post answers directly in channels", self.direct, busy)
-                    .on_click(cx.listener(|this, on: &bool, _, cx| this.change(cx, |e| e.direct = *on))))
-                    .child(theme::note(cx).child(if self.direct { "Everyone in those channels can see responses without your review." } else { "You review channel drafts in your DMs before posting." })));
+            if let Some(teammates) = &self.teammates {
+                body = body.child(field("Teammates who can propose work", teammates, busy)
+                    .child(theme::note(cx).child("Optional member IDs, separated by commas. You approve each request privately.")));
+            }
+            body =
+                body.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            toggle(
+                                "direct-slack",
+                                "Post answers directly in channels",
+                                self.direct,
+                                busy,
+                            )
+                            .on_click(cx.listener(
+                                |this, on: &bool, _, cx| this.change(cx, |e| e.direct = *on),
+                            )),
+                        )
+                        .child(theme::note(cx).child(if self.direct {
+                            "Everyone in those channels can see responses without your review."
+                        } else {
+                            "You review channel drafts in your DMs before posting."
+                        })),
+                );
         }
         body = body.child(h_flex().child(
             disclosure("slack-advanced", "Advanced settings", self.advanced).on_click(
@@ -415,7 +490,7 @@ impl Editor {
     }
 
     pub(super) fn render(&self, page: &Integrations, cx: &Cx) -> Div {
-        let Some(status) = &page.status else {
+        let Some(status) = &page.current().status else {
             return div();
         };
         let (title, detail, next) = match self.step {
@@ -448,7 +523,12 @@ impl Editor {
             Step::Access => self.access(page.busy, cx),
             Step::Review => self.review(page, status, cx),
         };
-        let parts = settings::pane(title, detail, None, cx).child(body);
+        let destination = match self.place {
+            Place::Here => "This Mac",
+            Place::Cloud => "Cloud",
+        };
+        let parts =
+            settings::pane(title, format!("{destination}  ·  {detail}"), None, cx).child(body);
         let ready = self.step != Step::Access
             || self
                 .choices
@@ -473,7 +553,10 @@ impl Editor {
                 row.child(theme::note(cx).child("Testing won’t save tokens."))
             })
             .when(self.step == Step::Review, |row| {
-                row.child(theme::note(cx).child("Encrypted on your server."))
+                row.child(theme::note(cx).child(match self.place {
+                    Place::Here => "Tokens in Keychain.",
+                    Place::Cloud => "Encrypted on your server.",
+                }))
             })
             .when(self.step != Step::Identity, |buttons| {
                 buttons.child(
@@ -537,7 +620,7 @@ impl Integrations {
     }
 
     fn next(&mut self, window: &mut Window, cx: &mut Cx) {
-        let (Some(editor), Some(status)) = (&self.editor, &self.status) else {
+        let (Some(editor), Some(status)) = (&self.editor, &self.current().status) else {
             return;
         };
         match editor.step {
@@ -559,9 +642,7 @@ impl Integrations {
                 self.change(cx, |e| e.step = Step::Review);
             }
             Step::Review => match editor.update(status, cx) {
-                Ok(update) => self.work(window, cx, move |client| async move {
-                    client.save_slack(&update).await.map(Reply::Changed)
-                }),
+                Ok((update, app_id)) => self.save(update, app_id, window, cx),
                 Err(why) => {
                     self.problem = Some(why.into());
                     cx.notify();
@@ -593,4 +674,28 @@ fn toggle(id: &'static str, label: &'static str, on: bool, disabled: bool) -> Sw
         .accessibility_label(label)
         .checked(on)
         .disabled(disabled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Config, Place, Status, initial};
+
+    #[test]
+    fn head_is_only_the_default_for_new_local_connections() {
+        let mut status = Status::default();
+        assert_eq!(initial(&status, Place::Here).branch, "HEAD");
+        assert_eq!(initial(&status, Place::Cloud).branch, "main");
+        let saved = Config {
+            branch: "stable".into(),
+            commanders: vec!["U2".into()],
+            code: true,
+            ..Config::default()
+        };
+        status.config = Some(saved.clone());
+        let local = initial(&status, Place::Here);
+        assert_eq!(local.branch, "stable");
+        assert!(local.commanders.is_empty());
+        assert!(local.code);
+        assert_eq!(initial(&status, Place::Cloud), saved);
+    }
 }

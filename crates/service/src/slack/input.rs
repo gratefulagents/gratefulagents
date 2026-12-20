@@ -1,0 +1,382 @@
+//! Socket Mode acknowledges only after the encrypted request is durable.
+//! A thread has one FIFO, including clicks and submissions from other views.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use aws_lc_rs::aead::{Aad, NONCE_LEN, Nonce};
+use aws_lc_rs::digest::{SHA256, digest};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use serde_json::{Value, json};
+use slack_kit::input::{Admission, command, options, root, task};
+use slack_kit::web::{Failure, receive};
+use slack_kit::{code, context, field, read, sensitive};
+use tokio::time::{sleep, timeout};
+use tokio_tungstenite::tungstenite::Message;
+use uuid::Uuid;
+
+use super::{Link, Local, Start, alias};
+use crate::db::now;
+
+const HELP: &str = "Send a task to work in a separate Git worktree on your Mac. Reply here to steer it. Use `repo=folder` or `branch=main` when starting a run.\n`!new TASK` starts over · `!status` · `!changes` · `!stop` · `!aside` keeps a note out of the run.\nIn a DM: `!runs` · `!link RUN_ID` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals.";
+
+impl Local {
+    pub(super) async fn listen(&self, connected: &AtomicBool) -> Result<()> {
+        let mut delay = 1;
+        loop {
+            let start = Instant::now();
+            let _ = self.socket(connected).await;
+            connected.store(false, Ordering::Release);
+            if start.elapsed().as_secs() > 60 {
+                delay = 1;
+            }
+            sleep(Duration::from_secs(delay)).await;
+            delay = (delay * 2).min(60);
+        }
+    }
+
+    async fn socket(&self, connected: &AtomicBool) -> Result<()> {
+        let mut socket = self.web.open_socket(&self.app_id).await?;
+        connected.store(true, Ordering::Release);
+        let mut openings = FuturesUnordered::new();
+        loop {
+            let next = tokio::select! {
+                _ = openings.next(), if !openings.is_empty() => continue,
+                result = receive(&mut socket) => result?,
+            };
+            let Some(envelope) = next else { return Ok(()) };
+            if envelope["type"] == "disconnect" {
+                return Ok(());
+            }
+            let Some(id) = envelope["envelope_id"].as_str() else {
+                continue;
+            };
+            let mut ack = json!({"envelope_id":id});
+            let open = timeout(Duration::from_secs(2), self.accept(&envelope, &mut ack)).await??;
+            timeout(
+                Duration::from_secs(2),
+                socket.send(Message::text(ack.to_string())),
+            )
+            .await?
+            .ok()
+            .context("Could not acknowledge Slack")?;
+            if open && openings.len() < 12 {
+                openings.push(self.open(envelope["payload"].clone()));
+            }
+        }
+    }
+
+    async fn accept(&self, envelope: &Value, ack: &mut Value) -> Result<bool> {
+        let p = &envelope["payload"];
+        if p["api_app_id"].as_str().is_some_and(|id| id != self.app_id) {
+            return Ok(false);
+        }
+        match field(envelope, "type") {
+            "interactive" => return self.interactive(p, ack).await,
+            "slash_commands" => self.slash(p, ack).await?,
+            "events_api" if p["event"]["user"] == self.owner => {
+                let admission = Admission {
+                    web: &self.web,
+                    config: &self.config,
+                    im: &self.im,
+                    app_id: &self.app_id,
+                    bot_id: &self.bot_id,
+                };
+                if let Some(job) = admission
+                    .event(p, |c, t, lane| self.route(c, t, lane))
+                    .await?
+                {
+                    self.enqueue(&job.key, &job.lane, &job.body).await?;
+                }
+            }
+            _ => (),
+        }
+        Ok(false)
+    }
+
+    // An accepted mention can still be creating its checkout. Read both
+    // sides of that transition in the same SQLite snapshot.
+    async fn route(&self, channel: String, thread: String, lane: String) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT thread FROM (
+               SELECT s.thread, 0 AS priority FROM slack_runs s JOIN runs r ON r.id=s.run_id
+               WHERE installation=?1 AND channel=?2 AND (thread=?3 OR thread='') AND current_run
+                 AND (thread='' OR r.updated_at>=?4 OR r.status IN ('running','asking'))
+               UNION ALL SELECT ?3, 1 FROM slack_inbox WHERE installation=?1
+                 AND lane=?5 AND body IS NOT NULL AND ?3<>''
+             ) ORDER BY priority,thread DESC LIMIT 1",
+        )
+        .bind(&self.key)
+        .bind(channel)
+        .bind(thread)
+        .bind(now() - self.idle_minutes * 60_000)
+        .bind(lane)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    pub(super) async fn conversation(&self, channel: &str, thread: &str) -> Result<Option<Link>> {
+        Ok(sqlx::query_as(
+            "SELECT s.* FROM slack_runs s JOIN runs r ON r.id=s.run_id
+             WHERE installation=? AND channel=? AND (thread=? OR thread='') AND current_run
+               AND (thread='' OR r.updated_at>=? OR r.status IN ('running','asking'))
+             ORDER BY thread DESC LIMIT 1",
+        )
+        .bind(&self.key)
+        .bind(channel)
+        .bind(thread)
+        .bind(now() - self.idle_minutes * 60_000)
+        .fetch_optional(self.pool())
+        .await?)
+    }
+
+    // Code's create method accepts a stable session ID for retries.
+    pub(super) fn job_id(&self, value: &str) -> Uuid {
+        let hash = digest(&SHA256, format!("{}:{value}", self.key).as_bytes());
+        Uuid::from_bytes(hash.as_ref()[..16].try_into().unwrap())
+    }
+
+    pub(super) async fn enqueue(&self, key: &str, lane: &str, body: &Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(body)?;
+        let nonce = self
+            .seal
+            .seal_in_place_append_tag(Aad::from(key), &mut bytes)
+            .ok()
+            .context("Could not seal delivery")?;
+        let sealed = [nonce.as_ref().as_slice(), &bytes].concat();
+        sqlx::query("INSERT INTO slack_inbox(installation,delivery,lane,body,received) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
+            .bind(&self.key).bind(key).bind(lane).bind(sealed).bind(now()).execute(self.pool()).await?;
+        self.arrived.notify_one();
+        Ok(())
+    }
+
+    pub(super) async fn requests(&self) -> Result<()> {
+        let mut busy = Vec::<String>::new();
+        let mut tasks = FuturesUnordered::new();
+        loop {
+            if tasks.len() < 6 {
+                let next: Option<(i64,String,String,Vec<u8>)> = sqlx::query_as(
+                    "SELECT id,lane,delivery,body FROM slack_inbox i
+                     WHERE installation=? AND body IS NOT NULL AND retry_at<=?
+                       AND lane NOT IN (SELECT value FROM json_each(?))
+                       AND NOT EXISTS (SELECT 1 FROM slack_inbox earlier WHERE earlier.installation=i.installation
+                           AND earlier.lane=i.lane AND earlier.id<i.id AND earlier.body IS NOT NULL)
+                     ORDER BY id LIMIT 1")
+                    .bind(&self.key).bind(now()).bind(serde_json::to_string(&busy)?).fetch_optional(self.pool()).await?;
+                if let Some((id, lane, key, body)) = next {
+                    busy.push(lane.clone());
+                    tasks.push(async move { (lane, self.process(id, &key, body).await) });
+                    continue;
+                }
+            }
+            tokio::select! {
+                Some((lane,result)) = tasks.next(), if !tasks.is_empty() => {busy.retain(|l| *l!=lane); result?;}
+                () = self.arrived.notified() => (),
+                () = sleep(Duration::from_secs(5)) => (),
+            }
+        }
+    }
+
+    fn unseal(&self, key: &str, bytes: &mut [u8]) -> Option<Value> {
+        let (nonce, data) = bytes.split_at_mut_checked(NONCE_LEN)?;
+        let nonce = Nonce::try_assume_unique_for_key(nonce).ok()?;
+        let plain = self.seal.open_in_place(nonce, Aad::from(key), data).ok()?;
+        serde_json::from_slice(plain).ok()
+    }
+
+    async fn process(&self, id: i64, key: &str, mut bytes: Vec<u8>) -> Result<()> {
+        let result = if let Some(job) = self.unseal(key, &mut bytes) {
+            match field(&job, "type") {
+                "message" | "app_mention" | "agent_session_stopped" => {
+                    self.incoming(id, &job).await
+                }
+                "home" => self.home().await,
+                _ => self.action(id, &job).await,
+            }
+        } else {
+            Err(anyhow::anyhow!("Invalid receipt"))
+        };
+        if let Err(e) = result {
+            if e.downcast_ref::<Failure>() == Some(&Failure::Retry) || e.is::<sqlx::Error>() {
+                sqlx::query("UPDATE slack_inbox SET retry_at=? WHERE id=? AND body IS NOT NULL")
+                    .bind(now() + 15_000)
+                    .bind(id)
+                    .execute(self.pool())
+                    .await?;
+                return Ok(());
+            }
+            let _ = self.dm("I couldn’t complete that request on your Mac. Check the selected repository, local branch and run in Home before trying again.").await;
+        }
+        sqlx::query("UPDATE slack_inbox SET body=NULL WHERE id=? AND body IS NOT NULL")
+            .bind(id)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn maintenance(&self) -> Result<()> {
+        loop {
+            sqlx::query("DELETE FROM slack_inbox WHERE installation=? AND received<?")
+                .bind(&self.key)
+                .bind(now() - 7 * 86_400_000)
+                .execute(self.pool())
+                .await?;
+            let _ = self.poll_pulls().await;
+            sleep(Duration::from_secs(60)).await;
+        }
+    }
+
+    async fn incoming(&self, id: i64, event: &Value) -> Result<()> {
+        ensure!(event["user"] == self.owner);
+        let channel = field(event, "channel");
+        let thread = root(event);
+        let ts = field(event, "ts");
+        let link = self.conversation(channel, thread).await?;
+        let code = link.as_ref().is_some_and(Link::code);
+        let direct = channel == self.im;
+        if !direct
+            && link.is_none()
+            && event["type"] != "app_mention"
+            && !field(event, "text").contains(&format!("<@{}>", self.bot_id))
+        {
+            return Ok(());
+        }
+        self.channel(channel, code).await?;
+        let text = task(event, &self.bot_id);
+        let (mut cmd, rest) = command(&text);
+        if event["type"] == "agent_session_stopped" {
+            cmd = "!stop";
+        }
+        let dest = if direct {
+            thread
+        } else {
+            field(event, "thread_ts")
+        };
+        let reply = |text| self.private(channel, dest, text);
+        match cmd {
+            "!aside" | "(aside)" => return Ok(()),
+            "!help" => return reply(HELP).await,
+            "!status" | "!stop" | "!changes" | "!archive" => {
+                let Some(link) = link else {
+                    return reply("There’s no run in this thread. Send a task to start one.").await;
+                };
+                return self.control(&link, cmd).await;
+            }
+            "!runs" if direct => return self.list_runs().await,
+            "!link" if direct => return self.attach(id, thread, rest).await,
+            "!search" if direct => {
+                return read::search(
+                    &self.web,
+                    &self.team,
+                    &self.im,
+                    &self.owner,
+                    field(event, "thread_ts"),
+                    &text,
+                )
+                .await;
+            }
+            "!code" if !direct || !self.code => {
+                return reply("Enable Slack Code on this Mac, then start with !code in a DM.")
+                    .await;
+            }
+            "!new" if code => return reply("Start another Code channel with !code in a DM.").await,
+            "!runs" | "!link" | "!read" | "!search" if !direct => {
+                return reply("Use that command in a private DM.").await;
+            }
+            _ => (),
+        }
+        if sensitive(&text) {
+            return reply("That message may contain credentials. Remove them and try again.").await;
+        }
+        let fresh = matches!(cmd, "!new" | "!code");
+        let params = match options(if fresh { rest } else { &text }) {
+            Ok(p) => p,
+            Err(why) => return reply(why).await,
+        };
+        if params.task.is_empty() && !event["files"].as_array().is_some_and(|f| !f.is_empty()) {
+            return reply(HELP).await;
+        }
+        let current = link.as_ref().filter(|_| !fresh);
+        if current.is_some() && (params.repo.is_some() || params.branch.is_some()) {
+            return reply("Use !new to change repository or branch.").await;
+        }
+        let repo = params
+            .repo
+            .or_else(|| self.repos.first().and_then(|p| alias(p)))
+            .context("No repository")?;
+        if self.folder(repo).is_none() {
+            return reply("Choose a repository from Home. Use the folder name, not the full path.")
+                .await;
+        }
+        if let Some(link) = &link {
+            let Some(run) = self.service.0.db.run(&link.run_id).await? else {
+                return Ok(());
+            };
+            if fresh
+                && (matches!(run.status, crate::Status::Running | crate::Status::Asking)
+                    || run.asks.is_some())
+            {
+                return reply("Stop this run first or start a different thread.").await;
+            }
+            if !fresh && self.project(run).is_err() {
+                return reply("That local checkout is unavailable. Use !new for another run.")
+                    .await;
+            }
+        }
+        let _ = self
+            .web
+            .call(
+                "reactions.add",
+                json!({"channel":channel,"timestamp":ts,"name":"eyes"}),
+            )
+            .await;
+        let message = if cmd == "!read" {
+            match read::request(&self.web, &self.channels, &params.task).await {
+                Ok(m) => m,
+                Err(why) => return reply(why).await,
+            }
+        } else {
+            let since = if fresh {
+                Some(ts)
+            } else {
+                current.and_then(|l| l.last_message.as_deref())
+            };
+            context::message(&self.web, event, &params.task, since).await
+        };
+        if let Some(link) = current {
+            self.send(id, link, message, Some(ts)).await?;
+        } else {
+            let run = self.job_id(&format!("run:{id}"));
+            let created;
+            let (channel, thread) = if cmd == "!code" {
+                created = code::create(&self.web, channel, ts, run, &params.task).await?;
+                (created.as_str(), "")
+            } else {
+                (channel, thread)
+            };
+            self.start(
+                id,
+                Start {
+                    run_id: run.to_string(),
+                    channel,
+                    thread,
+                    ts: Some(ts),
+                    repo,
+                    branch: params.branch.unwrap_or(&self.branch),
+                    message,
+                },
+            )
+            .await?;
+            if cmd == "!code" {
+                self.private(
+                    &self.im,
+                    dest,
+                    &format!("I’m working in <#{channel}> on your Mac."),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}

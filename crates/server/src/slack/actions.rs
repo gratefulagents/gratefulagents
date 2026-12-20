@@ -1,35 +1,18 @@
-//! Home, shortcuts and buttons are private controls, not a second way around
-//! the message policy. A view may have been open since before a redeploy.
+//! Open Slack views and process actions through the server inbox.
 
 use anyhow::{Context, Result, ensure};
 use api::work::{Work, Worked};
 use api::{Run, Server, Status};
 use runner_core::changes::Changes;
 use serde_json::{Value, json};
+use slack_kit::actions::{self, Interaction};
 use uuid::Uuid;
 
 use super::input::{Link, Start};
 use super::{Slack, code, context, field, pulls, valid_branch, views};
 use crate::runs;
 
-pub(super) fn literal(text: &str) -> Value {
-    json!({"type":"plain_text","text":text,"emoji":false})
-}
-
-pub(super) fn button(action: &str, label: &str, value: &str) -> Value {
-    json!({"type":"button","text":literal(label),"action_id":action,"value":value})
-}
-
-pub(super) fn escaped(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn invalid(ack: &mut Value, block: &str, why: &str) -> Result<bool> {
-    ack["payload"] = json!({"response_action":"errors","errors":{(block):why}});
-    Ok(false)
-}
+pub(super) use slack_kit::{button, escaped, literal};
 
 impl Slack<'_> {
     // Put a button or form in the same FIFO as text sent to its thread.
@@ -58,103 +41,16 @@ impl Slack<'_> {
     }
 
     pub(super) async fn interactive(&self, p: &Value, ack: &mut Value) -> Result<bool> {
-        if p["team"]["id"] != self.team
-            || p["user"]["id"] != self.owner
-            || p["user"]["team_id"]
-                .as_str()
-                .is_some_and(|t| t != self.team)
-        {
-            return Ok(false);
-        }
-        match field(p, "type") {
-            "shortcut" => Ok(p["callback_id"] == "new"),
-            "message_action" => Ok(p["callback_id"] == "from_message"
-                && self.can_use(&self.owner, field(&p["channel"], "id"))),
-            "view_submission" => {
-                let view = &p["view"];
-                let values = &view["state"]["values"];
-                let task = field(&values["task"]["value"], "value").trim();
-                let callback = field(view, "callback_id");
-                let meta = field(view, "private_metadata");
-                if super::sensitive(task) {
-                    return invalid(ack, "task", "Remove any credentials before sending.");
-                }
-                if task.is_empty() {
-                    if callback == "resume" {
-                        return Ok(false);
-                    }
-                    return invalid(ack, "task", "Write a message first.");
-                }
-                let mut job = json!({"type":callback,"value":meta,"task":task});
-                match callback {
-                    "new" => {
-                        let repo = field(&values["repo"]["value"]["selected_option"], "value");
-                        let branch = field(&values["branch"]["value"], "value").trim();
-                        if !self.repos.iter().any(|r| r == repo) {
-                            return invalid(ack, "repo", "Choose an available repository.");
-                        }
-                        if !valid_branch(branch) || super::sensitive(branch) {
-                            return invalid(
-                                ack,
-                                "branch",
-                                "Enter a base branch like main or release/v2.",
-                            );
-                        }
-                        job["repo"] = json!(repo);
-                        job["branch"] = json!(branch);
-                        let source = field(&values["source"]["value"], "value").trim();
-                        if !source.is_empty() {
-                            if !self.can_use(&self.owner, meta) {
-                                return invalid(
-                                    ack,
-                                    "source",
-                                    "This channel is no longer connected.",
-                                );
-                            }
-                            if super::sensitive(source) {
-                                return invalid(ack, "source", "Remove any credentials first.");
-                            }
-                            job["source"] = json!(source);
-                        }
-                    }
-                    "resume" if Uuid::parse_str(meta).is_ok() => (),
-                    "edit" if meta.parse::<i64>().is_ok() => (),
-                    _ => return Ok(false),
-                }
-                let id = field(view, "id");
-                if !id.is_empty() {
-                    let lane = self.lane(callback, meta).await?;
-                    self.enqueue(&format!("view:{id}"), &lane, &job).await?;
-                }
+        match actions::interactive(&self.config, &self.repos, &self.im, p, ack) {
+            Interaction::Ignore => Ok(false),
+            Interaction::Open => Ok(true),
+            Interaction::Job { key, body } => {
+                let lane = self
+                    .lane(field(&body, "type"), field(&body, "value"))
+                    .await?;
+                self.enqueue(&key, &lane, &body).await?;
                 Ok(false)
             }
-            "block_actions" => {
-                let a = &p["actions"][0];
-                let action = field(a, "action_id");
-                let value = field(a, "value");
-                let in_dm = p["channel"]["id"] == self.im;
-                let home = p["view"]["type"] == "home";
-                if !home && !in_dm && action != "feedback" {
-                    return Ok(false);
-                }
-                match action {
-                    "new" | "changes" | "resume" | "test" | "pr" => return Ok(true),
-                    "edit" => return Ok(in_dm),
-                    "allow" | "deny" | "publish" | "dismiss" | "accept_task" | "reject_task"
-                        if in_dm => {}
-                    "stop" | "status" | "refresh" | "feedback" => (),
-                    _ => return Ok(false),
-                }
-                let ts = field(a, "action_ts");
-                if !ts.is_empty() {
-                    let job = json!({"type":action,"value":value,"message_ts":p["container"]["message_ts"],"channel":p["channel"]["id"]});
-                    let lane = self.lane(action, value).await?;
-                    self.enqueue(&format!("action:{action}:{ts}"), &lane, &job)
-                        .await?;
-                }
-                Ok(false)
-            }
-            _ => Ok(false),
         }
     }
 
@@ -221,16 +117,8 @@ impl Slack<'_> {
     }
 
     fn audience(&self, view: &mut Value, link: &Link) {
-        if link.channel != self.im
-            && link.current_run
-            && let Some(blocks) = view["blocks"].as_array_mut()
-        {
-            let policy = if self.direct || link.code() {
-                "Replies go directly to the channel."
-            } else {
-                "You review replies before posting."
-            };
-            blocks.insert(0,json!({"type":"section","text":{"type":"mrkdwn","text":format!("This run is in <#{}>. {policy}",link.channel)}}));
+        if link.channel != self.im && link.current_run {
+            actions::audience(view, &link.channel, self.direct || link.code());
         }
     }
 

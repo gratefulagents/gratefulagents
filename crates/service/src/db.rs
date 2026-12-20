@@ -104,7 +104,21 @@ impl From<&Outcome> for Status {
 
 pub struct Db(SqlitePool);
 
+pub(crate) struct NewRun<'a> {
+    pub id: String,
+    pub workspace: &'a str,
+    pub worktree: Option<&'a Worktree>,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub prompt: &'a Message,
+    pub background: String,
+}
+
 impl Db {
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.0
+    }
+
     pub async fn open(path: &Path) -> Result<Self> {
         let options = SqliteConnectOptions::new()
             .filename(path)
@@ -167,20 +181,38 @@ impl Db {
         prompt: &Message,
         worktree: Option<&Worktree>,
     ) -> Result<Run> {
-        let run = Run {
+        let new = NewRun {
             id: Uuid::now_v7().to_string(),
-            title: title(&prompt.title()),
-            workspace: workspace.to_owned(),
-            worktree: worktree.cloned(),
-            model: model.to_owned(),
-            effort: effort.map(Into::into),
+            workspace,
+            worktree,
+            model,
+            effort,
+            prompt,
+            background: String::new(),
+        };
+        let mut tx = self.0.begin().await?;
+        let run = Self::create_in(&mut tx, new).await?;
+        tx.commit().await?;
+        Ok(run)
+    }
+
+    pub(crate) async fn create_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        new: NewRun<'_>,
+    ) -> Result<Run> {
+        let run = Run {
+            id: new.id,
+            title: title(&new.prompt.title()),
+            workspace: new.workspace.to_owned(),
+            worktree: new.worktree.cloned(),
+            model: new.model.to_owned(),
+            effort: new.effort.map(Into::into),
             status: Status::Running,
             asks: None,
             commands: Vec::new(),
             subagent_names: BTreeMap::new(),
             updated_at: now(),
         };
-        let mut tx = self.0.begin().await?;
         sqlx::query(
             "INSERT INTO runs
                 (id, title, workspace, model, status, created_at, updated_at, worktree, effort)
@@ -192,13 +224,12 @@ impl Db {
         .bind(&run.model)
         .bind(run.status.as_str())
         .bind(run.updated_at)
-        .bind(worktree.map(serde_json::to_string).transpose()?)
+        .bind(new.worktree.map(serde_json::to_string).transpose()?)
         .bind(&run.effort)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        insert_images(&mut tx, &run.id, &prompt.images).await?;
-        insert_input(&mut tx, &run.id, &prompt.event()).await?;
-        tx.commit().await?;
+        insert_images(tx, &run.id, &new.prompt.images).await?;
+        insert_input(tx, &run.id, &new.prompt.with_background(new.background)).await?;
         Ok(run)
     }
 
@@ -383,11 +414,19 @@ impl Db {
 
     /// The run's last event, if it has any.
     pub async fn last_event(&self, run: &str) -> Result<Option<Event>> {
+        let mut connection = self.0.acquire().await?;
+        Self::last_event_in(&mut connection, run).await
+    }
+
+    pub(crate) async fn last_event_in(
+        connection: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<Option<Event>> {
         let body: Option<String> = sqlx::query_scalar(
             "SELECT body FROM events WHERE run_id = $1 ORDER BY seq DESC LIMIT 1",
         )
         .bind(run)
-        .fetch_optional(&self.0)
+        .fetch_optional(connection)
         .await?;
         body.map(|body| serde_json::from_str(&body).map_err(Into::into))
             .transpose()
@@ -421,13 +460,23 @@ impl Db {
         images: &[Picture],
     ) -> Result<Option<Run>> {
         let mut tx = self.0.begin().await?;
-        let started = start_idle(&mut tx, run).await?;
-        if started.is_none() {
-            touch(&mut tx, run).await?;
-        }
-        insert_images(&mut tx, run, images).await?;
-        insert_input(&mut tx, run, message).await?;
+        let started = Self::add_input_in(&mut tx, run, message, images).await?;
         tx.commit().await?;
+        Ok(started)
+    }
+
+    pub(crate) async fn add_input_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+        message: &Event,
+        images: &[Picture],
+    ) -> Result<Option<Run>> {
+        let started = start_idle(tx, run).await?;
+        if started.is_none() {
+            touch(tx, run).await?;
+        }
+        insert_images(tx, run, images).await?;
+        insert_input(tx, run, message).await?;
         Ok(started)
     }
 
@@ -436,25 +485,35 @@ impl Db {
     /// it is returned.
     pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<Option<Run>> {
         let mut tx = self.0.begin().await?;
+        let started = Self::answer_in(&mut tx, run, call_id, answer).await?;
+        tx.commit().await?;
+        Ok(started)
+    }
+
+    pub(crate) async fn answer_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+        call_id: &str,
+        answer: Answer,
+    ) -> Result<Option<Run>> {
         let open =
             sqlx::query("UPDATE runs SET updated_at = $3 WHERE id = $1 AND asks = $2 RETURNING id")
                 .bind(run)
                 .bind(call_id)
                 .bind(now())
-                .fetch_optional(&mut *tx)
+                .fetch_optional(&mut **tx)
                 .await?;
         if open.is_none() {
             return Ok(None);
         }
-        let started = start_idle(&mut tx, run).await?;
+        let started = start_idle(tx, run).await?;
         let answered = Event::Answered {
             call_id: call_id.to_owned(),
             answer,
             by: Answerer::User,
             reason: None,
         };
-        insert_input(&mut tx, run, &answered).await?;
-        tx.commit().await?;
+        insert_input(tx, run, &answered).await?;
         Ok(started)
     }
 
@@ -793,7 +852,7 @@ pub fn title(prompt: &str) -> String {
     format!("{}…", short.trim_end())
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)

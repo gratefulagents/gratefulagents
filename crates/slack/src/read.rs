@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::context::{Task, excerpt};
-use super::{Slack, Web, actions::literal, field, identifier, sensitive};
+use super::{Web, field, identifier, literal, sensitive};
 
 const LIMIT: usize = 15;
 const USAGE: &str = "Use `!search words to find` or `!read #channel` followed by an optional task.";
@@ -57,32 +57,36 @@ fn parse<'a>(allowed: &[String], text: &'a str, user: bool) -> Result<Command<'a
     }
 }
 
-impl Slack<'_> {
-    // Real-time Search results are ephemeral: don't copy them into an event,
-    // the inbox, or a model transcript. Link back to Slack's originals.
-    pub(super) async fn search(&self, thread: &str, text: &str) -> anyhow::Result<()> {
-        let say = |text| self.private(&self.im, thread, &self.owner, text);
-        let query = match parse(&[], text, self.web.user.is_some()) {
-            Ok(Command::Search(query)) => query,
-            Ok(_) => return say(USAGE).await,
-            Err(why) => return say(why).await,
-        };
-        let args = json!({"query":query,"limit":LIMIT,"content_types":["messages"],"channel_types":["public_channel"],
+// Search results stay ephemeral. Link back to Slack's originals.
+pub async fn search(
+    web: &Web,
+    team: &str,
+    im: &str,
+    owner: &str,
+    thread: &str,
+    text: &str,
+) -> anyhow::Result<()> {
+    let say = |text| async move { web.post(im, thread, text, vec![]).await.map(drop) };
+    let query = match parse(&[], text, web.user.is_some()) {
+        Ok(Command::Search(query)) => query,
+        Ok(_) => return say(USAGE).await,
+        Err(why) => return say(why).await,
+    };
+    let args = json!({"query":query,"limit":LIMIT,"content_types":["messages"],"channel_types":["public_channel"],
             "sort":"timestamp","sort_dir":"desc","include_bots":false,"include_context_messages":false});
-        let Ok(page) = self.web.as_owner("assistant.search.context", args).await else {
-            return say("I couldn’t search public Slack messages. Check Real-time Search access and the owner’s search:read.public scope.").await;
-        };
-        let Some(blocks) = hits(&page, &self.team) else {
-            return say("No public messages found. Try fewer keywords or a channel filter.").await;
-        };
-        let mut body = json!({"channel":self.im,"user":self.owner,
+    let Ok(page) = web.as_owner("assistant.search.context", args).await else {
+        return say("I couldn’t search public Slack messages. Check Real-time Search access and the owner’s search:read.public scope.").await;
+    };
+    let Some(blocks) = hits(&page, team) else {
+        return say("No public messages found. Try fewer keywords or a channel filter.").await;
+    };
+    let mut body = json!({"channel":im,"user":owner,
             "text":"Public Slack search results","blocks":blocks});
-        if !thread.is_empty() {
-            body["thread_ts"] = json!(thread);
-        }
-        self.web.call("chat.postEphemeral", body).await?;
-        Ok(())
+    if !thread.is_empty() {
+        body["thread_ts"] = json!(thread);
     }
+    web.call("chat.postEphemeral", body).await?;
+    Ok(())
 }
 
 fn hits(page: &Value, team: &str) -> Option<Vec<Value>> {
@@ -115,11 +119,7 @@ fn hits(page: &Value, team: &str) -> Option<Vec<Value>> {
     Some(blocks)
 }
 
-pub(super) async fn request(
-    web: &Web,
-    allowed: &[String],
-    text: &str,
-) -> Result<Task, &'static str> {
+pub async fn request(web: &Web, allowed: &[String], text: &str) -> Result<Task, &'static str> {
     match parse(allowed, text, false)? {
         Command::Search(_) => Err(USAGE),
         Command::Read(channel, task) => {

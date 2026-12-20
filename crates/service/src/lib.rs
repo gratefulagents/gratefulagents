@@ -14,6 +14,7 @@ mod moving;
 mod rules;
 mod setup;
 mod ship;
+mod slack;
 mod undo;
 mod worktree;
 
@@ -47,13 +48,14 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use background::Background;
-pub use background::{LINGER, Server, serve, start_background};
+pub use background::{LINGER, Server, serve, serve_with_slack, start_background};
 use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use moving::{Arriving, Leaving, https_of};
 pub use setup::Opener;
 pub use ship::{Remote, Shipping, committed};
+pub use slack::SlackStore;
 pub use undo::Undoing;
 pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 

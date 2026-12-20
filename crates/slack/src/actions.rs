@@ -1,0 +1,230 @@
+//! Home, shortcuts and buttons are private controls, not a second way around
+//! the message policy. A view may have been open since before a redeploy.
+
+use api::slack::Config;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::{field, input::can_use, sensitive, valid_branch};
+
+#[derive(Debug, PartialEq)]
+pub enum Interaction {
+    Ignore,
+    Open,
+    Job { key: String, body: Value },
+}
+
+fn invalid(ack: &mut Value, block: &str, why: &str) -> Interaction {
+    ack["payload"] = json!({"response_action":"errors","errors":{(block):why}});
+    Interaction::Ignore
+}
+
+/// Validate selections against the names shown in the modal, which may be
+/// aliases rather than the paths in the configuration.
+pub fn interactive(
+    config: &Config,
+    repos: &[String],
+    im: &str,
+    p: &Value,
+    ack: &mut Value,
+) -> Interaction {
+    if p["team"]["id"] != config.team
+        || p["user"]["id"] != config.owner
+        || p["user"]["team_id"]
+            .as_str()
+            .is_some_and(|t| t != config.team)
+    {
+        return Interaction::Ignore;
+    }
+    match field(p, "type") {
+        "shortcut" if p["callback_id"] == "new" => Interaction::Open,
+        "message_action"
+            if p["callback_id"] == "from_message"
+                && can_use(config, im, &config.owner, field(&p["channel"], "id")) =>
+        {
+            Interaction::Open
+        }
+        "view_submission" => {
+            let view = &p["view"];
+            let values = &view["state"]["values"];
+            let task = field(&values["task"]["value"], "value").trim();
+            let callback = field(view, "callback_id");
+            let meta = field(view, "private_metadata");
+            if sensitive(task) {
+                return invalid(ack, "task", "Remove any credentials before sending.");
+            }
+            if task.is_empty() {
+                if callback == "resume" {
+                    return Interaction::Ignore;
+                }
+                return invalid(ack, "task", "Write a message first.");
+            }
+            let mut body = json!({"type":callback,"value":meta,"task":task});
+            match callback {
+                "new" => {
+                    let repo = field(&values["repo"]["value"]["selected_option"], "value");
+                    let branch = field(&values["branch"]["value"], "value").trim();
+                    if !repos.iter().any(|r| r == repo) {
+                        return invalid(ack, "repo", "Choose an available repository.");
+                    }
+                    if !valid_branch(branch) || sensitive(branch) {
+                        return invalid(
+                            ack,
+                            "branch",
+                            "Enter a base branch like main or release/v2.",
+                        );
+                    }
+                    body["repo"] = json!(repo);
+                    body["branch"] = json!(branch);
+                    let source = field(&values["source"]["value"], "value").trim();
+                    if !source.is_empty() {
+                        if !can_use(config, im, &config.owner, meta) {
+                            return invalid(ack, "source", "This channel is no longer connected.");
+                        }
+                        if sensitive(source) {
+                            return invalid(ack, "source", "Remove any credentials first.");
+                        }
+                        body["source"] = json!(source);
+                    }
+                }
+                "resume" if Uuid::parse_str(meta).is_ok() => (),
+                "edit" if meta.parse::<i64>().is_ok() => (),
+                _ => return Interaction::Ignore,
+            }
+            let id = field(view, "id");
+            if id.is_empty() {
+                return Interaction::Ignore;
+            }
+            Interaction::Job {
+                key: format!("view:{id}"),
+                body,
+            }
+        }
+        "block_actions" => {
+            let a = &p["actions"][0];
+            let action = field(a, "action_id");
+            let value = field(a, "value");
+            let in_dm = p["channel"]["id"] == im;
+            let home = p["view"]["type"] == "home";
+            if !home && !in_dm && action != "feedback" {
+                return Interaction::Ignore;
+            }
+            match action {
+                "new" | "changes" | "resume" | "test" | "pr" => return Interaction::Open,
+                "edit" if in_dm => return Interaction::Open,
+                "allow" | "deny" | "publish" | "dismiss" | "accept_task" | "reject_task"
+                    if in_dm => {}
+                "stop" | "status" | "refresh" | "feedback" => (),
+                _ => return Interaction::Ignore,
+            }
+            let ts = field(a, "action_ts");
+            if ts.is_empty() {
+                return Interaction::Ignore;
+            }
+            Interaction::Job {
+                key: format!("action:{action}:{ts}"),
+                body: json!({
+                    "type":action, "value":value,
+                    "message_ts":p["container"]["message_ts"], "channel":p["channel"]["id"]
+                }),
+            }
+        }
+        _ => Interaction::Ignore,
+    }
+}
+
+pub fn audience(view: &mut Value, channel: &str, direct: bool) {
+    if let Some(blocks) = view["blocks"].as_array_mut() {
+        let policy = if direct {
+            "Replies go directly to the channel."
+        } else {
+            "You review replies before posting."
+        };
+        blocks.insert(
+            0,
+            json!({
+                "type":"section",
+                "text":{"type":"mrkdwn","text":format!("This run is in <#{channel}>. {policy}")}
+            }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            team: "T1".into(),
+            owner: "U1".into(),
+            ..Config::default()
+        }
+    }
+
+    #[test]
+    fn new_run_uses_displayed_repos_and_rechecks_the_source_channel() {
+        let mut config = config();
+        config.repos.push("/work/api".into());
+        let repos = ["api".into()];
+        let p = json!({
+            "type":"view_submission", "team":{"id":"T1"}, "user":{"id":"U1"},
+            "view":{"id":"V1", "callback_id":"new", "private_metadata":"C1",
+                "state":{"values":{
+                    "task":{"value":{"value":" Fix it "}},
+                    "repo":{"value":{"selected_option":{"value":"api"}}},
+                    "branch":{"value":{"value":" main "}},
+                    "source":{"value":{"value":" Report "}}
+                }}
+            }
+        });
+        let mut ack = json!({});
+        assert_eq!(
+            interactive(&config, &repos, "D1", &p, &mut ack),
+            Interaction::Ignore
+        );
+        assert_eq!(
+            ack["payload"],
+            json!({
+                "response_action":"errors", "errors":{"source":"This channel is no longer connected."}
+            })
+        );
+        config.channels.push("C1".into());
+        assert_eq!(
+            interactive(&config, &repos, "D1", &p, &mut json!({})),
+            Interaction::Job {
+                key: "view:V1".into(),
+                body: json!({"type":"new", "value":"C1", "repo":"api", "branch":"main",
+                         "task":"Fix it", "source":"Report"}),
+            }
+        );
+    }
+
+    #[test]
+    fn task_decisions_require_the_owners_dm() {
+        let config = config();
+        let mut p = json!({
+            "type":"block_actions", "team":{"id":"T1"}, "user":{"id":"U1"},
+            "channel":{"id":"C1"}, "container":{"message_ts":"1.0"},
+            "actions":[{"action_id":"accept_task", "value":"42", "action_ts":"2.0"}]
+        });
+        let mut ack = json!({});
+        assert_eq!(
+            interactive(&config, &[], "D1", &p, &mut ack),
+            Interaction::Ignore
+        );
+        p["channel"]["id"] = json!("D1");
+        assert_eq!(
+            interactive(&config, &[], "D1", &p, &mut ack),
+            Interaction::Job {
+                key: "action:accept_task:2.0".into(),
+                body: json!({"type":"accept_task", "value":"42", "message_ts":"1.0", "channel":"D1"}),
+            }
+        );
+        p["user"]["id"] = json!("U2");
+        assert_eq!(
+            interactive(&config, &[], "D1", &p, &mut ack),
+            Interaction::Ignore
+        );
+    }
+}

@@ -9,8 +9,8 @@ use futures_util::future::try_join_all;
 use serde_json::json;
 use tokio::time::timeout;
 
-use super::web::{Failure, Web, internal_channel};
-use super::{field, identifier};
+use crate::web::{Failure, internal_channel};
+use crate::{Web, field, identifier};
 
 fn invalid(message: &'static str) -> Error {
     Error::new(Code::BadRequest, message)
@@ -39,12 +39,7 @@ async fn bounded<T>(task: impl Future<Output = api::Result<T>>) -> api::Result<T
     })?
 }
 
-pub(super) async fn check(
-    web: &Web,
-    owner: &str,
-    socket: bool,
-    discover: bool,
-) -> api::Result<Check> {
+pub async fn check(web: &Web, owner: &str, socket: bool, discover: bool) -> api::Result<Check> {
     bounded(async {
         let mut check = identity(web, owner).await?;
         if socket {
@@ -212,7 +207,7 @@ async fn joined(web: &Web, check: &mut Check) -> api::Result<()> {
 }
 
 // Recheck every selection, including IDs beyond the discovery page limit.
-pub(super) async fn channels(web: &Web, ids: &[String]) -> api::Result<Vec<Channel>> {
+pub async fn channels(web: &Web, ids: &[String]) -> api::Result<Vec<Channel>> {
     const CHANNEL: &str = "Choose active internal Slack channels and invite the bot to each one.";
     bounded(async {
         let mut channels = Vec::new();
@@ -281,6 +276,23 @@ mod tests {
         });
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         web
+    }
+
+    #[tokio::test]
+    async fn runtime_identity_checks_the_configured_team_and_optional_owner_token() {
+        let mut web = fake(|method, _, _| {
+            assert_ne!(method, "users.info");
+        })
+        .await;
+        let identity = web.identity("U1", "T1").await.unwrap();
+        assert_eq!(identity.im, "D1");
+        assert_eq!(identity.app_id, "A1");
+        assert_eq!(identity.bot_id, "UB");
+        assert_eq!(identity.workspace, "Workshop");
+        assert!(web.identity("U1", "T2").await.is_err());
+
+        web.user = Some("xoxp-fake".into());
+        web.identity("U1", "T1").await.unwrap();
     }
 
     #[tokio::test]
@@ -366,6 +378,7 @@ mod tests {
             .await;
             web.user = Some("xoxp-fake".into());
             assert!(check(&web, "U1", false, false).await.is_err());
+            assert!(web.identity("U1", "T1").await.is_err());
         }
         let web = fake(|method, _, reply| {
             if method == "conversations.open" {

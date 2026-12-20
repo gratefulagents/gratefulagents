@@ -132,7 +132,7 @@ fn controls(run: &Run) -> Value {
 
 const NO_REPOS: &str = "Add a repository to Grateful to start a run from Slack.";
 
-pub(super) struct Entry {
+pub struct Entry {
     pub run: Run,
     pub channel: String,
     pub thread: String,
@@ -140,7 +140,7 @@ pub(super) struct Entry {
     pub prs: String,
 }
 
-pub(super) fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Value {
+pub fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Value {
     let mut blocks = vec![json!({"type": "header", "text": plain("Your Slack runs")})];
     let mut buttons = Vec::new();
     if let Some(repo) = repos.first() {
@@ -202,7 +202,7 @@ fn task(label: &str, example: &str, optional: bool) -> Value {
     })
 }
 
-pub(super) fn new_run(repos: &[String], branch: &str) -> Value {
+pub fn new_run(repos: &[String], branch: &str) -> Value {
     let mut view = json!({
         "type": "modal", "callback_id": "new", "title": plain("New run"), "close": plain("Cancel")
     });
@@ -240,7 +240,7 @@ pub(super) fn new_run(repos: &[String], branch: &str) -> Value {
 }
 
 // An editable quote is not permission. Put it in its own input, not the task.
-pub(super) fn source(view: &mut Value, channel: &str, text: &str) {
+pub fn source(view: &mut Value, channel: &str, text: &str) {
     view["private_metadata"] = json!(channel);
     let blocks = view["blocks"].as_array_mut().expect("new run form");
     if text.trim().is_empty() || super::sensitive(text) {
@@ -263,7 +263,7 @@ pub(super) fn source(view: &mut Value, channel: &str, text: &str) {
     blocks.push(quote);
 }
 
-pub(super) fn resume(run: &Run) -> Value {
+pub fn resume(run: &Run) -> Value {
     let (title, submit) = if active(run) {
         ("Steer run", "Send")
     } else {
@@ -353,7 +353,7 @@ fn file_block(file: &Changed) -> Value {
     json!({"type": "rich_text", "elements": elements})
 }
 
-pub(super) fn changes(run: &Run, changes: &Changes) -> Value {
+pub fn changes(run: &Run, changes: &Changes) -> Value {
     const FILES: usize = 8;
     let mut blocks = Vec::from(summary(run));
     if changes.is_empty() {

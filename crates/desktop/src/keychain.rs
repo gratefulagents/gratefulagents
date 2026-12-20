@@ -19,11 +19,33 @@ const GITHUB_ITEM: &str = "Grateful GitHub token";
 /// What stands for GitHub in place of a server's address.
 pub const GITHUB: &str = "github.com";
 
+pub struct Slack(pub std::sync::Arc<dyn Keychain>);
+
+impl service::SlackStore for Slack {
+    fn get(&self, key: &str) -> Result<Option<String>> {
+        self.0.get(key)
+    }
+
+    fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.0.set(key, value)
+    }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.0.delete(key)
+    }
+}
+
 /// Keychain Services on macOS, and the system's own store elsewhere.
 pub struct System;
 
 fn entry(server: &str) -> Result<keyring::Entry> {
-    let item = if server == GITHUB { GITHUB_ITEM } else { ITEM };
+    let item = if server == GITHUB {
+        GITHUB_ITEM
+    } else if server.starts_with("slack:") {
+        "Grateful Slack connection"
+    } else {
+        ITEM
+    };
     keyring::Entry::new(item, server).context("could not use the keychain")
 }
 

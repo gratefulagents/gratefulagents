@@ -135,6 +135,9 @@ enum Request {
     Server {
         server: Option<Server>,
     },
+    Slack {
+        request: crate::slack::Request,
+    },
     WatchRuns,
     WatchRun {
         run: String,
@@ -208,6 +211,28 @@ pub async fn serve(
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
 ) -> Result<()> {
+    serve_inner(home, http, linger, Box::new(tokens), None).await
+}
+
+/// As `serve`, with access to the desktop's Keychain. Only the process that
+/// holds the service lock may run the Slack listener.
+pub async fn serve_with_slack(
+    home: &Path,
+    http: DynHttpClient,
+    linger: Duration,
+    tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
+    store: Arc<dyn crate::SlackStore>,
+) -> Result<()> {
+    serve_inner(home, http, linger, Box::new(tokens), Some(store)).await
+}
+
+async fn serve_inner(
+    home: &Path,
+    http: DynHttpClient,
+    linger: Duration,
+    tokens: Box<ServerTokens>,
+    store: Option<Arc<dyn crate::SlackStore>>,
+) -> Result<()> {
     // From the start, so that it never ends without clearing up.
     let mut ended = signal(SignalKind::terminate())?;
     let mut interrupted = signal(SignalKind::interrupt())?;
@@ -229,9 +254,14 @@ pub async fn serve(
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("could not listen at {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let slack = match store {
+        Some(store) => Some(crate::slack::Manager::open(service.clone(), store).await?),
+        None => None,
+    };
     let host = Arc::new(Host {
         service: service.clone(),
-        tokens: Box::new(tokens),
+        tokens,
+        slack,
         built: built(),
         retire: AtomicBool::new(false),
         apps: AtomicUsize::new(0),
@@ -253,7 +283,8 @@ pub async fn serve(
             _ = tick.tick() => {
                 while connections.try_join_next().is_some() {}
                 let busy = service.busy();
-                if busy || host.apps.load(Ordering::Relaxed) > 0 {
+                if busy || host.apps.load(Ordering::Relaxed) > 0
+                    || host.slack.as_ref().is_some_and(|s| s.enabled()) {
                     alone = Instant::now();
                 }
                 if !busy && (host.retire.load(Ordering::Relaxed) || alone.elapsed() >= linger) {
@@ -265,6 +296,9 @@ pub async fn serve(
     drop(listener);
     let _ = std::fs::remove_file(&socket);
     connections.shutdown().await;
+    if let Some(slack) = &host.slack {
+        slack.stop().await;
+    }
     service.shutdown().await;
     Ok(())
 }
@@ -316,6 +350,7 @@ fn sandboxed(_pid: i32) -> bool {
 struct Host {
     service: Service,
     tokens: Box<ServerTokens>,
+    slack: Option<crate::slack::Manager>,
     built: u64,
     /// A newer build is there to take over once nothing works.
     retire: AtomicBool,
@@ -403,6 +438,16 @@ impl Host {
                         .and_then(|server| (self.tokens)(server, service.login(provider)));
                     service.set_tokens(provider, tokens);
                 }
+            }
+            Request::Slack { request } => {
+                let reply = match &self.slack {
+                    Some(manager) => manager.handle(request).await,
+                    None if matches!(request, crate::slack::Request::Status) => {
+                        Ok(serde_json::to_value(api::slack::Status::default())?)
+                    }
+                    None => Err(crate::slack::unavailable()),
+                };
+                return Ok(serde_json::to_value(reply)?);
             }
             Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
         }
@@ -551,6 +596,10 @@ impl Background {
     /// turn.
     async fn ask(&self, request: Request) -> Result<Value> {
         exchange(self.0.connect().await?, &request).await
+    }
+
+    pub(crate) async fn slack(&self, request: crate::slack::Request) -> Result<Value> {
+        self.ask(Request::Slack { request }).await
     }
 
     pub(crate) fn changed(&self, run: &str) {

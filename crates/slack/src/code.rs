@@ -8,53 +8,22 @@ use runner_core::changes::Changes;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Slack, Web, field, identifier, repository, sensitive};
+use super::{Web, identifier, repository};
 
 // Slack limits `content` in bytes, not the JSON that carries it.
 const DIFF_BYTES: usize = 1_000_000;
 
-pub(super) const TESTS: &str = "Run the checks relevant to these changes and report which passed and which failed. Don't push anything.";
-pub(super) const PR: &str = "Review the diff, run the relevant checks, and open or update a draft pull request for these changes. Use a feature branch, never push to the base branch, and return the PR URL.";
+pub const TESTS: &str = "Run the checks relevant to these changes and report which passed and which failed. Don't push anything.";
+pub const PR: &str = "Review the diff, run the relevant checks, and open or update a draft pull request for these changes. Use a feature branch, never push to the base branch, and return the PR URL.";
 
-impl Slack<'_> {
-    pub(super) async fn slash(&self, payload: &Value, ack: &mut Value) -> Result<bool> {
-        let channel = field(payload, "channel_id");
-        let trigger = field(payload, "trigger_id");
-        if !self.code
-            || payload["team_id"] != self.team
-            || payload["user_id"] != self.owner
-            || payload["api_app_id"] != self.app_id
-            || trigger.is_empty()
-            || !identifier(channel, "CG")
-        {
-            return Ok(false);
-        }
-        let Some(link) = self
-            .conversation(channel, "")
-            .await?
-            .filter(|l| l.code() && self.allowed(l))
-        else {
-            return Ok(false);
-        };
-        let task = match field(payload, "command") {
-            "/run-tests" => TESTS,
-            "/create-pr" => PR,
-            "/summarize" => {
-                "Summarize the changes, outstanding decisions and checks so far. Don't make changes."
-            }
-            _ => return Ok(false),
-        };
-        let args = field(payload, "text").trim();
-        if sensitive(args) || args.len() > 3000 {
-            ack["payload"] = json!({"response_type":"ephemeral","text":"Shorten the request and remove any credentials."});
-            return Ok(false);
-        }
-        // Neither response_url nor trigger_id should be saved or sent to the model.
-        let key = Uuid::from_bytes(crate::digest(trigger)[..16].try_into().unwrap());
-        self.enqueue(&format!("slash:{key}"), &format!("{channel}:"),
-            &json!({"type":"code_task","channel":channel,"value":link.run_id,"task":format!("{task}\n{args}").trim()})).await?;
-        ack["payload"] = json!({"response_type":"ephemeral","text":"Sent to Grateful."});
-        Ok(false)
+pub fn task(command: &str) -> Option<&'static str> {
+    match command {
+        "/run-tests" => Some(TESTS),
+        "/create-pr" => Some(PR),
+        "/summarize" => Some(
+            "Summarize the changes, outstanding decisions and checks so far. Don't make changes.",
+        ),
+        _ => None,
     }
 }
 
@@ -73,13 +42,7 @@ fn request(origin: &str, ts: &str, id: Uuid, title: &str) -> Result<Value> {
     }))
 }
 
-pub(super) async fn create(
-    web: &Web,
-    origin: &str,
-    ts: &str,
-    id: Uuid,
-    title: &str,
-) -> Result<String> {
+pub async fn create(web: &Web, origin: &str, ts: &str, id: Uuid, title: &str) -> Result<String> {
     let body = request(origin, ts, id, title)?;
     let created = web.call("agents.conversations.create", body).await?;
     let channel = created["channel_id"]
@@ -97,7 +60,7 @@ pub(super) async fn create(
     Ok(channel.to_owned())
 }
 
-pub(super) async fn check(web: &Web, channel: &str) -> Result<()> {
+pub async fn check(web: &Web, channel: &str) -> Result<()> {
     ensure!(identifier(channel, "CG"), "Expected a Slack Code channel.");
     let info = web
         .bot_read("conversations.info", json!({"channel": channel}))
@@ -143,7 +106,7 @@ fn items(repo: &str, branch: &str) -> Result<Value> {
     ]))
 }
 
-pub(super) async fn properties(web: &Web, channel: &str, run: &Run) -> Result<()> {
+pub async fn properties(web: &Web, channel: &str, run: &Run) -> Result<()> {
     let items = items(&run.repo, &run.branch)?;
     web.call(
         "agents.conversations.setProperties",
@@ -177,7 +140,7 @@ fn unified(changes: &Changes) -> Result<String> {
     Ok(content)
 }
 
-pub(super) async fn diff(web: &Web, channel: &str, run: &Run, changes: &Changes) -> Result<()> {
+pub async fn diff(web: &Web, channel: &str, run: &Run, changes: &Changes) -> Result<()> {
     let patch = unified(changes);
     if let Ok(content) = &patch
         && !content.is_empty()
@@ -227,7 +190,7 @@ fn pull_key(url: &str) -> Option<String> {
     Some(format!("{}#{number}", repo.to_ascii_lowercase()))
 }
 
-pub(super) async fn pull(web: &Web, channel: &str, url: &str) -> Result<()> {
+pub async fn pull(web: &Web, channel: &str, url: &str) -> Result<()> {
     let key = pull_key(url).context("Expected a GitHub pull request address.")?;
     let reply = web
         .call(
@@ -248,7 +211,7 @@ pub(super) async fn pull(web: &Web, channel: &str, url: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn archive(web: &Web, channel: &str) -> Result<()> {
+pub async fn archive(web: &Web, channel: &str) -> Result<()> {
     let result = web
         .call(
             "agents.conversations.archive",

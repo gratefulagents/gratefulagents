@@ -599,8 +599,9 @@ impl SettingsWindow {
             }
             Pane::Integrations if self.integrations.is_none() => {
                 let cloud = app.runs.cloud().clone();
+                let service = app.runs.service().clone();
                 let repos = app.repos.clone();
-                let view = cx.new(|cx| Integrations::new(cloud, repos, window, cx));
+                let view = cx.new(|cx| Integrations::new(service, cloud, repos, window, cx));
                 cx.subscribe_in(&view, window, |this, _, _: &OpenCloud, window, cx| {
                     this.show(Pane::Cloud, window, cx);
                 })

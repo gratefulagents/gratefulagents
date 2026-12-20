@@ -3,17 +3,12 @@
 
 mod actions;
 mod approval;
-mod code;
 mod connection;
-mod context;
 mod delegation;
 mod drafts;
 mod input;
 mod output;
-mod probe;
 mod pulls;
-mod read;
-mod views;
 mod web;
 
 use std::env;
@@ -22,7 +17,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use api::slack::Config;
-use serde_json::{Value, json};
+use slack_kit::{
+    code, context, field, identifier, probe, read, repository, sensitive, valid_branch, views,
+};
 use tokio::time::interval;
 use tracing::warn;
 
@@ -139,39 +136,14 @@ impl Settings {
     }
 
     async fn connect<'a>(&'a self, server: &PgServer) -> Result<Slack<'a>> {
-        let bot = self.web.call("auth.test", json!({})).await?;
-        ensure!(
-            bot["team_id"] == self.team
-                && identifier(field(&bot, "user_id"), "UW")
-                && !field(&bot, "bot_id").is_empty(),
-            "Wrong Slack bot or team"
-        );
-        let info = self
-            .web
-            .bot_read("bots.info", json!({"bot":bot["bot_id"]}))
-            .await?;
-        let app_id = field(&info["bot"], "app_id");
-        ensure!(identifier(app_id, "A"), "Could not identify the Slack app");
-        if self.web.user.is_some() {
-            let user = self.web.as_owner("auth.test", json!({})).await?;
-            ensure!(
-                user["team_id"] == self.team && user["user_id"] == self.owner,
-                "Wrong Slack owner or team"
-            );
-        }
-        let im = self
-            .web
-            .call("conversations.open", json!({"users":self.owner}))
-            .await?;
-        let im = field(&im["channel"], "id");
-        ensure!(identifier(im, "D"), "Could not open the owner's Slack DM");
+        let identity = self.web.identity(&self.owner, &self.team).await?;
         Ok(Slack {
             server: server.clone(),
             settings: self,
-            bot_id: field(&bot, "user_id").into(),
-            app_id: app_id.into(),
-            workspace: field(&bot, "team").into(),
-            im: im.into(),
+            bot_id: identity.bot_id,
+            app_id: identity.app_id,
+            workspace: identity.workspace,
+            im: identity.im,
             arrived: tokio::sync::Notify::new(),
         })
     }
@@ -239,68 +211,6 @@ impl Slack<'_> {
         let name = matches.next()?;
         matches.next().is_none().then_some(name)
     }
-}
-
-fn field<'a>(v: &'a Value, name: &str) -> &'a str {
-    v[name].as_str().unwrap_or_default()
-}
-
-// Also catch Slack webhook URLs, short token fragments and common log formats
-// that aren't among the runner's known key formats. Not a general DLP filter.
-fn sensitive(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    runner_core::setup::looks_secret(text)
-        || [
-            "xoxb-",
-            "xoxp-",
-            "xapp-",
-            "hooks.slack.com/",
-            "bearer ",
-            "private key-----",
-            "password=",
-            "token=",
-            "secret=",
-            "api_key=",
-            "\"password\":",
-            "\"token\":",
-            "\"secret\":",
-            "\"api_key\":",
-        ]
-        .iter()
-        .any(|&key| lower.contains(key))
-}
-
-fn identifier(s: &str, prefixes: &str) -> bool {
-    (2..=32).contains(&s.len())
-        && s.starts_with(|c| prefixes.contains(c))
-        && s.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-fn repository(name: &str) -> bool {
-    let Some((owner, repo)) = name.split_once('/') else {
-        return false;
-    };
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-    (1..=39).contains(&owner.len())
-        && owner.bytes().all(plain)
-        && (1..=100).contains(&repo.len())
-        && !matches!(repo, "." | "..")
-        && repo.bytes().all(|b| plain(b) || matches!(b, b'.' | b'_'))
-}
-
-fn valid_branch(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && s != "@"
-        && !s.starts_with('-')
-        && !s.ends_with('.')
-        && !s.contains("..")
-        && !s.contains("@{")
-        && !s.contains(['~', '^', ':', '?', '*', '[', '\\'])
-        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
-        && s.split('/')
-            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
 }
 
 #[cfg(test)]

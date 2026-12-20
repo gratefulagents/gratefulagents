@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::path::Path;
 
 use api::slack::{Check, Config};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -12,26 +13,34 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
 use gpui_kit::*;
+use service::Service;
 
 use crate::github::Repos;
+use crate::runs::Place;
 use crate::{picker, theme};
 
 const LIMIT: usize = 100;
 const ROW: Pixels = px(30.);
 
+pub(super) enum Source {
+    Folders(Service),
+    GitHub(Entity<Repos>),
+}
+
 pub(super) struct Choices {
-    github: Entity<Repos>,
+    github: Option<(Entity<Repos>, Subscription)>,
     repos: Field,
     channels: Field,
     team: String,
     more: bool,
     reset_channel_search: bool,
-    _watching: Subscription,
+    folder_error: Option<&'static str>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Repo,
+    Folder,
     Channel,
 }
 
@@ -81,6 +90,38 @@ fn repository(text: &str) -> bool {
         && repo.bytes().all(|b| plain(b) || matches!(b, b'.' | b'_'))
 }
 
+fn folder(text: &str) -> bool {
+    let path = Path::new(text);
+    path.is_absolute() && path.file_name().is_some() && !text.chars().any(char::is_control)
+}
+
+/// Check again when building the update. A saved or discovered selection
+/// hasn't necessarily gone through the manual entry field.
+pub(super) fn validate(place: Place, repos: &[String]) -> Result<(), &'static str> {
+    if repos.is_empty() {
+        return Err("Choose at least one repository.");
+    }
+    match place {
+        Place::Cloud if !repos.iter().all(|id| repository(id)) => {
+            Err("Enter each GitHub repository as owner/repo.")
+        }
+        Place::Here if !repos.iter().all(|id| folder(id)) => {
+            Err("Enter the full path to each local Git repository.")
+        }
+        Place::Here => {
+            let mut names = HashSet::new();
+            if repos
+                .iter()
+                .any(|id| !names.insert(Path::new(id).file_name()))
+            {
+                return Err("Choose folders with different names so Slack can tell them apart.");
+            }
+            Ok(())
+        }
+        Place::Cloud => Ok(()),
+    }
+}
+
 fn channel_id(text: &str) -> bool {
     (2..=32).contains(&text.len())
         && text.starts_with(['C', 'G'])
@@ -89,8 +130,12 @@ fn channel_id(text: &str) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+fn same(a: &str, b: &str) -> bool {
+    a == b || (!a.starts_with('/') && a.eq_ignore_ascii_case(b))
+}
+
 fn contains(ids: &[String], id: &str) -> bool {
-    ids.iter().any(|it| it.eq_ignore_ascii_case(id))
+    ids.iter().any(|it| same(it, id))
 }
 
 fn add(ids: &mut Vec<String>, id: &str) {
@@ -100,7 +145,7 @@ fn add(ids: &mut Vec<String>, id: &str) {
 }
 
 fn make_default(ids: &mut [String], id: &str) {
-    if let Some(at) = ids.iter().position(|it| it.eq_ignore_ascii_case(id)) {
+    if let Some(at) = ids.iter().position(|it| same(it, id)) {
         ids[..=at].rotate_right(1);
     }
 }
@@ -110,6 +155,7 @@ fn candidate<'a>(kind: Kind, selected: &[String], input: &'a str) -> Option<&'a 
     let text = input.trim();
     let valid = match kind {
         Kind::Repo => repository(text),
+        Kind::Folder => folder(text),
         Kind::Channel => channel_id(text),
     };
     (valid && selected.len() < LIMIT && !contains(selected, text)).then_some(text)
@@ -120,11 +166,20 @@ fn rows(selected: &[String], offered: &[Item], query: &str) -> Vec<Item> {
     let query = query.trim().to_lowercase();
     let mut rows = Vec::new();
     let mut seen = HashSet::new();
+    // Never substitute the spelling of a different local path on a
+    // case-sensitive volume, even though search is case-insensitive.
+    let key = |id: &str| {
+        if id.starts_with('/') {
+            id.to_owned()
+        } else {
+            id.to_ascii_lowercase()
+        }
+    };
     for id in selected {
-        seen.insert(id.to_ascii_lowercase());
+        seen.insert(key(id));
         let item = offered
             .iter()
-            .find(|it| it.id.eq_ignore_ascii_case(id))
+            .find(|it| same(&it.id, id))
             .cloned()
             .unwrap_or_else(|| Item::plain(id));
         if item.matches(&query) {
@@ -132,7 +187,7 @@ fn rows(selected: &[String], offered: &[Item], query: &str) -> Vec<Item> {
         }
     }
     for item in offered {
-        if item.matches(&query) && seen.insert(item.id.to_ascii_lowercase()) {
+        if item.matches(&query) && seen.insert(key(&item.id)) {
             rows.push(item.clone());
         }
     }
@@ -143,6 +198,7 @@ impl Field {
     fn new(kind: Kind, ids: &[String], window: &mut Window, cx: &mut Context<Choices>) -> Self {
         let placeholder = match kind {
             Kind::Repo => "Search or enter owner/repo",
+            Kind::Folder => "Search or enter /path/to/repo",
             Kind::Channel => "Search or enter a channel ID",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -196,28 +252,52 @@ impl Field {
 
 impl Choices {
     pub(super) fn new(
-        repos: Entity<Repos>,
+        source: Source,
         config: &Config,
         check: &Check,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let watching = cx.observe(&repos, |this, repos, cx| {
-            this.repos.repositories(repos.read(cx));
-            cx.notify();
-        });
-        repos.update(cx, |repos, cx| repos.refresh(cx));
-        let mut repositories = Field::new(Kind::Repo, &config.repos, window, cx);
-        repositories.repositories(repos.read(cx));
+        let (repos, github) = match source {
+            Source::GitHub(repos) => {
+                let watching = cx.observe(&repos, |this, repos, cx| {
+                    this.repos.repositories(repos.read(cx));
+                    cx.notify();
+                });
+                repos.update(cx, |repos, cx| repos.refresh(cx));
+                let mut field = Field::new(Kind::Repo, &config.repos, window, cx);
+                field.repositories(repos.read(cx));
+                (field, Some((repos, watching)))
+            }
+            Source::Folders(service) => {
+                let recent = tokio::spawn(async move { service.slack_folders().await });
+                cx.spawn(async move |this, cx| {
+                    let Ok(Ok(folders)) = recent.await else {
+                        return;
+                    };
+                    this.update(cx, |this, cx| {
+                        this.repos.offered = folders
+                            .iter()
+                            .filter(|p| folder(p))
+                            .map(|p| Item::plain(p))
+                            .collect();
+                        cx.notify();
+                    })
+                    .ok();
+                })
+                .detach();
+                (Field::new(Kind::Folder, &config.repos, window, cx), None)
+            }
+        };
         let channels = Field::new(Kind::Channel, &config.channels, window, cx);
         let mut this = Self {
-            github: repos,
-            repos: repositories,
+            github,
+            repos,
             channels,
             team: config.team.clone(),
             more: false,
             reset_channel_search: false,
-            _watching: watching,
+            folder_error: None,
         };
         this.refresh(check, cx);
         this
@@ -249,19 +329,68 @@ impl Choices {
     }
 
     pub(super) fn ready(&self) -> bool {
-        !self.repos.selected.is_empty()
+        validate(self.place(), &self.repos.selected).is_ok()
+    }
+
+    fn place(&self) -> Place {
+        if self.github.is_some() {
+            Place::Cloud
+        } else {
+            Place::Here
+        }
+    }
+
+    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add Git Repositories".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = chosen.await;
+            this.update_in(cx, |this, window, cx| {
+                this.folder_error = None;
+                match result {
+                    Ok(Ok(Some(paths))) => {
+                        for path in paths {
+                            if let Some(id) = path.to_str().filter(|id| folder(id)) {
+                                add(&mut this.repos.selected, id);
+                            } else {
+                                this.folder_error = Some("Choose a folder with a valid path.");
+                            }
+                        }
+                        this.repos
+                            .input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.repos.scroll.scroll_to_item(
+                            this.repos.selected.len().saturating_sub(1),
+                            ScrollStrategy::Nearest,
+                        );
+                    }
+                    Ok(Ok(None)) => return,
+                    _ => {
+                        this.folder_error =
+                            Some("Couldn’t open the folder picker. Enter the full path instead.")
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn field(&mut self, kind: Kind) -> &mut Field {
         match kind {
-            Kind::Repo => &mut self.repos,
+            Kind::Repo | Kind::Folder => &mut self.repos,
             Kind::Channel => &mut self.channels,
         }
     }
 
     fn row(&self, kind: Kind, item: &Item, cx: &Context<Self>) -> Div {
         let selected = match kind {
-            Kind::Repo => &self.repos.selected,
+            Kind::Repo | Kind::Folder => &self.repos.selected,
             Kind::Channel => &self.channels.selected,
         };
         let id = item.id.clone();
@@ -271,8 +400,14 @@ impl Choices {
         let mut label = h_flex().w_full().gap_2();
         if kind == Kind::Repo {
             label = label.child(theme::icon(picker::repo_icon(item.private), cx));
+        } else if kind == Kind::Folder {
+            label = label.child(theme::icon(IconName::Folder, cx));
         }
-        label = label.child(div().flex_1().min_w_0().truncate().child(name.clone()));
+        let mut text = div().flex_1().min_w_0().truncate();
+        if kind == Kind::Folder {
+            text = text.text_ellipsis_start();
+        }
+        label = label.child(text.child(name.clone()));
         if item.private {
             label = label.child(theme::note(cx).child("Private"));
         }
@@ -295,7 +430,7 @@ impl Choices {
                     if *checked {
                         add(&mut field.selected, &id);
                     } else {
-                        field.selected.retain(|it| !it.eq_ignore_ascii_case(&id));
+                        field.selected.retain(|it| !same(it, &id));
                     }
                     cx.notify();
                 }
@@ -307,8 +442,8 @@ impl Choices {
             .gap_2()
             .hover(|row| row.bg(cx.theme().list_hover))
             .child(toggle);
-        if checked && kind == Kind::Repo {
-            if selected[0].eq_ignore_ascii_case(&id) {
+        if checked && kind != Kind::Channel {
+            if same(&selected[0], &id) {
                 row = row.child(
                     theme::note(cx)
                         .px_2()
@@ -341,6 +476,13 @@ impl Choices {
                 "Repositories",
                 "Find a repository",
                 "Add repository",
+                "Choose at least one",
+            ),
+            Kind::Folder => (
+                &self.repos,
+                "Local Git repositories",
+                "Local repository path",
+                "Add folder",
                 "Choose at least one",
             ),
             Kind::Channel => (
@@ -380,6 +522,18 @@ impl Choices {
                                 .cleanable(true),
                         ),
                     )
+                    .children((kind == Kind::Folder).then(|| {
+                        Button::new("choose-slack-folder")
+                            .small()
+                            .outline()
+                            .icon(IconName::FolderOpen)
+                            .label("Choose…")
+                            .accessibility_label("Choose local Git folders")
+                            .disabled(field.selected.len() >= LIMIT)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                            )
+                    }))
                     .child(
                         Button::new(action)
                             .small()
@@ -420,8 +574,15 @@ impl Choices {
         } else if !query.trim().is_empty() && !can_add && field.selected.len() < LIMIT {
             section = section.child(theme::note(cx).child(match kind {
                 Kind::Repo => "No matches. Enter a repository as owner/repo.",
+                Kind::Folder => "No matches. Enter an absolute path starting with /.",
                 Kind::Channel => "No matches. Enter a Slack channel ID starting with C or G.",
             }));
+        }
+        if kind != Kind::Channel
+            && !field.selected.is_empty()
+            && let Err(why) = validate(self.place(), &field.selected)
+        {
+            section = section.child(theme::note(cx).text_color(cx.theme().danger).child(why));
         }
         section
     }
@@ -435,40 +596,77 @@ impl Render for Choices {
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.reset_channel_search = false;
         }
-        let github = self.github.read(cx);
-        let hint = if github.is_reading() && github.list.is_empty() {
-            Some("Reading your repositories…")
-        } else if github.problem.is_some() {
-            Some("Couldn’t list GitHub repositories. Enter owner/repo instead.")
-        } else if github.token == Some(false) {
-            Some("Without a GitHub token, enter a public repository as owner/repo.")
-        } else if github.cut {
-            Some("Only recent repositories are listed. Enter owner/repo for another.")
+        let repos = if let Some((github, _)) = &self.github {
+            let github = github.read(cx);
+            let hint = if github.is_reading() && github.list.is_empty() {
+                Some("Reading your repositories…")
+            } else if github.problem.is_some() {
+                Some("Couldn’t list GitHub repositories. Enter owner/repo instead.")
+            } else if github.token == Some(false) {
+                Some("Without a GitHub token, enter a public repository as owner/repo.")
+            } else if github.cut {
+                Some("Only recent repositories are listed. Enter owner/repo for another.")
+            } else {
+                None
+            };
+            self.selector(Kind::Repo, cx)
+                .children(hint.map(|text| theme::note(cx).child(text)))
         } else {
-            None
+            self.selector(Kind::Folder, cx)
+                .child(theme::note(cx).child("Choose a recent Git folder or add one. Slack uses the folder name, not the full path."))
+                .children(self.folder_error.map(|text| theme::note(cx).text_color(cx.theme().danger).child(text)))
         };
         let invite = if self.more {
             "Invite the bot to each channel. For unlisted channels, enter the ID."
         } else {
             "Invite the bot to each channel you add."
         };
-        v_flex()
-            .w_full()
-            .gap(px(18.))
-            .child(
-                self.selector(Kind::Repo, cx)
-                    .children(hint.map(|text| theme::note(cx).child(text))),
-            )
-            .child(
-                self.selector(Kind::Channel, cx)
-                    .child(theme::note(cx).child(invite)),
-            )
+        v_flex().w_full().gap(px(18.)).child(repos).child(
+            self.selector(Kind::Channel, cx)
+                .child(theme::note(cx).child(invite)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Item, Kind, LIMIT, add, candidate, make_default, rows};
+    use super::{Item, Kind, LIMIT, Place, add, candidate, make_default, rows, validate};
+
+    #[test]
+    fn paths_and_github_names_never_cross_destinations() {
+        let path = "/Users/me/My Projects/api";
+        assert_eq!(candidate(Kind::Folder, &[], path), Some(path));
+        assert_eq!(candidate(Kind::Repo, &[], path), None);
+        for invalid in [
+            "",
+            "/",
+            "~/api",
+            "org/api",
+            "../api",
+            "https://github.com/org/api",
+        ] {
+            assert_eq!(candidate(Kind::Folder, &[], invalid), None);
+        }
+        let mixed = ["org/api".into(), path.into()];
+        assert!(validate(Place::Here, &mixed).is_err());
+        assert!(validate(Place::Cloud, &mixed).is_err());
+        assert!(validate(Place::Here, &mixed[1..]).is_ok());
+        assert!(validate(Place::Cloud, &mixed[..1]).is_ok());
+    }
+
+    #[test]
+    fn local_selections_preserve_paths_and_default_but_require_distinct_names() {
+        let mut selected = vec!["/Projects/api".into(), "/Projects/web".into()];
+        make_default(&mut selected, "/Projects/web");
+        assert_eq!(selected, ["/Projects/web", "/Projects/api"]);
+        assert!(validate(Place::Here, &selected).is_ok());
+        let offered = [Item::plain("/projects/api"), Item::plain("/Projects/web")];
+        let matches = rows(&selected, &offered, "api");
+        assert_eq!(matches[0].id, "/Projects/api");
+        assert_eq!(matches[1].id, "/projects/api");
+        add(&mut selected, "/projects/api");
+        assert!(validate(Place::Here, &selected).is_err());
+    }
 
     #[test]
     fn a_search_is_not_a_manual_add() {

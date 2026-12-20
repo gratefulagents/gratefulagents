@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/api","crates/desktop","crates/operator","crates/runner","crates/runner-core", "crates/server", "crates/service"]
+members = ["crates/api","crates/desktop","crates/operator","crates/runner","crates/runner-core", "crates/server", "crates/service", "crates/slack"]
 
 # GPUI's debug info alone is several gigabytes. Keep it for our own code only.
 [profile.dev]
