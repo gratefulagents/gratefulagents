@@ -292,31 +292,16 @@ impl Turn {
             command.arg(format!("--autocompact={at}"));
         }
         let schema = &body["output_config"]["format"]["schema"];
-        let web = body["tools"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|t| t["name"] == "web_search");
+        command.arg("--tools=");
         if schema.is_object() {
             command
-                .args([
-                    "--tools=",
-                    "--allowedTools=StructuredOutput",
-                    "--json-schema",
-                ])
+                .args(["--allowedTools=StructuredOutput", "--json-schema"])
                 .arg(schema.to_string());
-        } else {
-            if web {
-                command.args(["--tools=WebSearch", "--allowedTools=WebSearch"]);
-            } else {
-                command.arg("--tools=");
-            }
-            if !input::tools(&body).is_empty() {
-                command.args([
-                    "--mcp-config",
-                    r#"{"mcpServers":{"grateful":{"type":"sdk","name":"grateful"}}}"#,
-                ]);
-            }
+        } else if !input::tools(&body).is_empty() {
+            command.args([
+                "--mcp-config",
+                r#"{"mcpServers":{"grateful":{"type":"sdk","name":"grateful"}}}"#,
+            ]);
         }
 
         let mut child = if config.is_some() {
@@ -343,7 +328,7 @@ impl Turn {
             _group: group,
             _child: child,
             _home: dir,
-            output: output::Output::new(schema.is_object(), web),
+            output: output::Output::new(schema.is_object()),
             profile: config.is_some(),
             body,
         })

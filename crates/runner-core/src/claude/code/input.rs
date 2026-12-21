@@ -131,7 +131,7 @@ fn offered(body: &Value) -> impl Iterator<Item = (&Value, &str, String)> {
             continue;
         };
         if tool["input_schema"].is_object()
-            && !matches!(name, "" | "web_search" | "tool_input_streaming")
+            && !matches!(name, "" | "tool_input_streaming")
             && used.insert(name.to_owned())
         {
             local.push((tool, name));
