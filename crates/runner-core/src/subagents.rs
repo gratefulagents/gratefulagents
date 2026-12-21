@@ -68,7 +68,7 @@ const USER_WROTE: &str = "The user wrote this to you themselves, not to the othe
 const AGENT_WROTE: &str = "The agent you work for wrote this:\n\n";
 
 /// Comes before what the agent is told that nobody wrote.
-pub const FROM_GRATEFUL: &str = "[From Grateful, not the user]";
+pub const FROM_APP: &str = "[From gratefulagents, not the user]";
 
 /// What the user wrote to the run, if `text` passes it on to a subagent.
 pub fn wrote(text: &str) -> Option<&str> {
@@ -521,7 +521,7 @@ pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]
     };
     Event::Reported {
         call_id: id.clone(),
-        text: format!("{FROM_GRATEFUL} {how}{wrote}{left}"),
+        text: format!("{FROM_APP} {how}{wrote}{left}"),
     }
 }
 
@@ -548,7 +548,7 @@ pub(crate) fn note(
         Some(format!("\n- {id} (to {what}){}: {state}", name.unwrap_or_default()))
     });
     let each: String = each.collect();
-    (!each.is_empty()).then(|| format!("{FROM_GRATEFUL} Your subagents:{each}"))
+    (!each.is_empty()).then(|| format!("{FROM_APP} Your subagents:{each}"))
 }
 
 /// What the subagent that the call `id` started was told and did, as it

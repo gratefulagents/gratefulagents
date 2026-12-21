@@ -224,7 +224,7 @@ impl Local {
         .await
         .unwrap_or(false);
         if idle {
-            self.session(&link, "active", "Grateful").await;
+            self.session(&link, "active", "gratefulagents").await;
         }
         Ok(())
     }

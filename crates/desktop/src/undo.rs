@@ -160,8 +160,8 @@ fn what_undoing_does(undoing: &Undoing) -> String {
         .to_owned(),
     ];
     words.push(match (undoing.files_kept, &undoing.files[..]) {
-        (false, _) => "Grateful did not keep the files as they were before it, so they stay as \
-                       they are now."
+        (false, _) => "gratefulagents did not keep the files as they were before it, so they stay \
+                       as they are now."
             .into(),
         (true, []) => "No file needs to go back.".into(),
         (true, files) => format!(

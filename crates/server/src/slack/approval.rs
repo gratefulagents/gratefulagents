@@ -31,7 +31,7 @@ impl Slack<'_> {
             .post(
                 &self.im,
                 &card.thread,
-                "Grateful needs your permission.",
+                "gratefulagents needs your permission.",
                 card.blocks,
             )
             .await?;
@@ -171,7 +171,7 @@ impl Card {
         let title = if safe(&run.title, 320) && !run.title.contains('\n') {
             &run.title
         } else {
-            "See Grateful for the task"
+            "See gratefulagents for the task"
         };
         let repo = api::repository(&run.repo);
         let repo = repo
@@ -198,9 +198,9 @@ impl Card {
                 {"type":"rich_text_preformatted", "elements":[{"type":"text", "text":scope}]}
             ]}));
         } else if !secrets.is_empty() {
-            blocks.push(section("This request needs private values. Review it in Grateful. Never send secrets in Slack."));
+            blocks.push(section("This request needs private values. Review it in gratefulagents. Never send secrets in Slack."));
         } else {
-            blocks.push(section("This request can't be shown safely in full here. Review it in Grateful before allowing it."));
+            blocks.push(section("This request can't be shown safely in full here. Review it in gratefulagents before allowing it."));
         }
         Some(Self {
             thread: if direct {

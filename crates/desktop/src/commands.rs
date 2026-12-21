@@ -345,7 +345,7 @@ fn over(status: ToolStatus, how: &str) -> State {
 }
 
 /// What a command printed, of what its agent was told: all before the last
-/// `mark`, with which Grateful's own words begin.
+/// `mark`, with which gratefulagents' own words begin.
 fn printed<'a>(told: &'a str, mark: &str) -> &'a str {
     told.rfind(mark).map_or(told, |at| &told[..at])
 }
@@ -597,7 +597,7 @@ mod tests {
             status,
             how: how.into(),
             text: format!(
-                "[From Grateful] It ended: npm test\n2 failed\n[session_id {session} is over: {how}]\nGo on."
+                "[From gratefulagents] It ended: npm test\n2 failed\n[session_id {session} is over: {how}]\nGo on."
             ),
         }
     }

@@ -1,4 +1,4 @@
-//! One fresh Claude Code turn. Grateful owns the history and runs the tools.
+//! One fresh Claude Code turn. gratefulagents owns the history and runs the tools.
 
 use std::collections::HashSet;
 
@@ -119,7 +119,7 @@ pub(super) fn prompt(body: &Value) -> Value {
     envelope
 }
 
-const PREFIX: &str = "mcp__grateful__";
+const PREFIX: &str = "mcp__gratefulagents__";
 const LIMIT: usize = 64 - PREFIX.len();
 
 fn offered(body: &Value) -> impl Iterator<Item = (&Value, &str, String)> {
@@ -269,13 +269,16 @@ mod tests {
             [json!({"name":"shell", "description":"Run",
             "inputSchema":{"type":"object"}})]
         );
-        assert_eq!(tool_name(&body, "mcp__grateful__shell"), Some("shell"));
+        assert_eq!(
+            tool_name(&body, "mcp__gratefulagents__shell"),
+            Some("shell")
+        );
         for name in [
             "shell",
             "mcp__other__shell",
-            "mcp__grateful__missing",
-            "mcp__grateful__web_search",
-            "mcp__grateful__tool_input_streaming",
+            "mcp__gratefulagents__missing",
+            "mcp__gratefulagents__web_search",
+            "mcp__gratefulagents__tool_input_streaming",
         ] {
             assert_eq!(tool_name(&body, name), None);
         }

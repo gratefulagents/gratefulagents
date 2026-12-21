@@ -65,12 +65,12 @@ impl HttpClientExt for Local {
         let program = self
             .program
             .path()
-            .map_err(|_| problem("grateful_cli_missing"))?;
+            .map_err(|_| problem("gratefulagents_cli_missing"))?;
         let config = if let Some(profile) = &self.profile {
             let (config, _) = profile
                 .check()
                 .await
-                .map_err(|_| problem("grateful_cli_login"))?;
+                .map_err(|_| problem("gratefulagents_cli_login"))?;
             Some(config)
         } else {
             None
@@ -100,7 +100,7 @@ impl Program {
 
 fn installed() -> anyhow::Result<PathBuf> {
     // A GUI launcher can give the app a private HOME. The native installer
-    // puts its symlink in the login account's home, not Grateful's profile.
+    // puts its symlink in the login account's home, not the gratefulagents profile.
     let home = User::from_uid(Uid::current())
         .ok()
         .flatten()
@@ -148,7 +148,7 @@ fn problem(reason: &'static str) -> http::Error {
 }
 
 fn failed() -> http::Error {
-    problem("grateful_cli_failed")
+    problem("gratefulagents_cli_failed")
 }
 
 async fn run(
@@ -310,7 +310,7 @@ impl Turn {
         } else if !input::tools(&body).is_empty() {
             command.args([
                 "--mcp-config",
-                r#"{"mcpServers":{"grateful":{"type":"sdk","name":"grateful"}}}"#,
+                r#"{"mcpServers":{"gratefulagents":{"type":"sdk","name":"gratefulagents"}}}"#,
             ]);
         }
 
@@ -320,7 +320,9 @@ impl Turn {
             {
                 return Err(failed());
             }
-            command.spawn().map_err(|_| problem("grateful_cli_start"))?
+            command
+                .spawn()
+                .map_err(|_| problem("gratefulagents_cli_start"))?
         } else {
             let token = request
                 .headers()
@@ -368,7 +370,7 @@ impl Turn {
                         return Err(failed());
                     }
                     if self.profile && !profile::subscription(&message["response"]["response"]) {
-                        return Err(problem("grateful_cli_login"));
+                        return Err(problem("gratefulagents_cli_login"));
                     }
                     self.output.sent = true;
                     self.send(input::prompt(&self.body)).await?;
@@ -383,7 +385,7 @@ impl Turn {
     }
 }
 
-// A sign-in managed by Grateful lends only its short-lived access token.
+// A sign-in managed by gratefulagents lends only its short-lived access token.
 // No credential goes in argv, the environment, a file or the prompt.
 fn with_token(mut command: Command, token: &str) -> Result<Child> {
     let (read, mut write) = std::io::pipe().map_err(|_| failed())?;
@@ -399,7 +401,9 @@ fn with_token(mut command: Command, token: &str) -> Result<Child> {
             Ok(())
         });
     }
-    let child = command.spawn().map_err(|_| problem("grateful_cli_start"))?;
+    let child = command
+        .spawn()
+        .map_err(|_| problem("gratefulagents_cli_start"))?;
     drop(read);
     write.write_all(token.as_bytes()).map_err(|_| failed())?;
     Ok(child)
@@ -415,16 +419,16 @@ fn control(body: &Value, message: &Value) -> Value {
         json!({"type":"control_response","response":{
         "subtype":"error", "request_id":id, "error":"Not allowed"}})
     };
-    if request["subtype"] != "mcp_message" || request["server_name"] != "grateful" {
+    if request["subtype"] != "mcp_message" || request["server_name"] != "gratefulagents" {
         return reject();
     }
     let result = match rpc["method"].as_str() {
         Some("initialize") => json!({"protocolVersion":rpc["params"]["protocolVersion"],
-            "capabilities":{"tools":{}},"serverInfo":{"name":"grateful","version":"1.0.0"}}),
+            "capabilities":{"tools":{}},"serverInfo":{"name":"gratefulagents","version":"1.0.0"}}),
         Some("notifications/initialized" | "ping") => json!({}),
         Some("tools/list") => json!({"tools":input::tools(body)}),
         Some("tools/call") => {
-            json!({"isError":true,"content":[{"type":"text","text":"Grateful runs this tool."}]})
+            json!({"isError":true,"content":[{"type":"text","text":"gratefulagents runs this tool."}]})
         }
         _ => return reject(),
     };

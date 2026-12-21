@@ -392,7 +392,7 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
     assert!(started.contains("Its id is h1."), "{started}");
     assert_eq!(
         report(&events, "h1"),
-        "[From Grateful, not the user] The subagent h1 (to look into it) is done. Its report:\n\n\
+        "[From gratefulagents, not the user] The subagent h1 (to look into it) is done. Its report:\n\n\
          I wrote notes.txt."
     );
     let Some(Event::Assistant { text, .. }) = events.iter().rev().nth(1) else {

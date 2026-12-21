@@ -129,7 +129,7 @@ async fn done(work: &Work, clone: &Path, folder: &Path, beside: &Beside) -> Resu
     }
     let start = std::fs::read_to_string(folder.join(STARTED));
     let start = start.context(
-        "This run’s machine has no note of where the run started, so Grateful cannot tell what \
+        "This run’s machine has no note of where the run started, so gratefulagents cannot tell what \
          it changed.",
     )?;
     let start = format!("{}^{{tree}}", start.trim());

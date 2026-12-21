@@ -124,19 +124,19 @@ pub(crate) fn rejected(
     };
     let why = reason(error);
     match why.as_str() {
-        "grateful_cli_missing" => anyhow::bail!(
+        "gratefulagents_cli_missing" => anyhow::bail!(
             "Install Claude Code in ~/.local/bin or with Homebrew, or check the permissions on the installed executable."
         ),
-        "grateful_cli_start" => anyhow::bail!(
-            "Grateful found Claude Code but could not start it. Check the executable and its permissions."
+        "gratefulagents_cli_start" => anyhow::bail!(
+            "gratefulagents found Claude Code but could not start it. Check the executable and its permissions."
         ),
-        "grateful_cli_failed" => anyhow::bail!(
+        "gratefulagents_cli_failed" => anyhow::bail!(
             "Claude Code did not complete the request. Check that Claude Code is up to date."
         ),
-        "grateful_cli_model" => anyhow::bail!(
+        "gratefulagents_cli_model" => anyhow::bail!(
             "Claude Code did not use the selected model. Choose another model or update Claude Code."
         ),
-        "grateful_cli_login" => {
+        "gratefulagents_cli_login" => {
             anyhow::bail!("Claude Code needs a subscription sign-in. Sign in again from Settings.")
         }
         _ => {}
@@ -144,10 +144,10 @@ pub(crate) fn rejected(
     let detail = if why.contains("only authorized for use with claude code")
         || why.contains("only be used with claude code")
     {
-        "This sign-in is restricted to the Claude Code app. It cannot be used for requests from Grateful."
+        "This sign-in is restricted to the Claude Code app. It cannot be used for requests from gratefulagents."
     } else if why.contains("oauth") || why.contains("credential") || why.contains("user:inference")
     {
-        "Claude did not allow this sign-in to send messages from Grateful."
+        "Claude did not allow this sign-in to send messages from gratefulagents."
     } else if why.contains("credit balance")
         || why.contains("billing")
         || why.contains("extra usage")

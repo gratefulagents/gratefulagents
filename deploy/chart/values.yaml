@@ -26,7 +26,7 @@ slack:
   # One to 100 GitHub repositories as owner/name. The first is the default.
   repos: []
   branch: main
-  # Empty uses Grateful's default model and the model's default effort.
+  # Empty uses the gratefulagents default model and the model's default effort.
   model: ""
   effort: ""
   # By default only the owner's DM works. List internal channel IDs where

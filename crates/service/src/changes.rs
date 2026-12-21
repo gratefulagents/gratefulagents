@@ -113,7 +113,7 @@ impl Service {
         let start = match (snapshots.first(), &run.worktree) {
             (Some(first), _) => first.tree.clone(),
             (None, Some(worktree)) if !worktree.changes => format!("{}^{{tree}}", worktree.start),
-            _ => bail!("This run started before Grateful kept track of what runs change."),
+            _ => bail!("This run started before gratefulagents kept track of what runs change."),
         };
         let mut there = git(&repo.root);
         there.args(["cat-file", "-e", &start]);
@@ -228,7 +228,7 @@ pub(crate) async fn kept_by_git(folder: &Path) -> Result<Repo> {
     match repo.filter(|_| !ignored) {
         Some(repo) => Ok(repo),
         None => bail!(
-            "Git does not keep the files of {}, so Grateful cannot tell what the run changed.",
+            "Git does not keep the files of {}, so gratefulagents cannot tell what the run changed.",
             folder.display()
         ),
     }

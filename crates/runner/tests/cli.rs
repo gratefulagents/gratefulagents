@@ -63,7 +63,7 @@ fn prompt_inspection_is_offline_redacted_and_role_specific() {
         body["instructions"]
             .as_str()
             .unwrap()
-            .contains("You are Grateful")
+            .contains("You are gratefulagents")
     );
     assert_eq!(body["input"][0]["role"], "user");
     assert!(

@@ -1,20 +1,20 @@
-# Work on a Grateful run in Slack
+# Work on a gratefulagents run in Slack
 
-Use Slack with **This Mac** or **Cloud**. Each connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A Grateful server isn’t required for local work.
+Use Slack with **This Mac** or **Cloud**. Each connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A gratefulagents server isn’t required for local work.
 
 Start with the owner's DM. Channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
 
 ## Connect from the Mac
 
-Open **Grateful → Settings…** (⌘,) **→ Integrations**. Under **Run on**, choose a destination, then **Connect Slack**. Check **Accounts** and try a run at that destination first.
+Open **gratefulagents → Settings…** (⌘,) **→ Integrations**. Under **Run on**, choose a destination, then **Connect Slack**. Check **Accounts** and try a run at that destination first.
 
-- **This Mac** is the default for new setups. It uses your local model sign-in, tools, sandbox and permission reviewer. Only the selected Slack member can direct work. Closing Grateful’s window or quitting the app leaves `grateful-background` listening while the Mac is awake and online. After a reboot or logout, open Grateful to start it again. Messages sent while the Mac is offline are not guaranteed to arrive.
+- **This Mac** is the default for new setups. It uses your local model sign-in, tools, sandbox and permission reviewer. Only the selected Slack member can direct work. Closing the gratefulagents window or quitting the app leaves `gratefulagents-background` listening while the Mac is awake and online. After a reboot or logout, open gratefulagents to start it again. Messages sent while the Mac is offline are not guaranteed to arrive.
 - **Cloud** keeps working while the Mac sleeps. Connect the server in **Cloud** settings, sign in on the server and give it a narrowly scoped GitHub token for private repositories. An existing Cloud-only setup opens on this tab. Cloud also supports teammate proposals.
 
 **Use a separate Slack app for each destination.** Socket Mode can distribute messages across listeners, so sharing the same app can send tasks to the wrong machine. To move an app, disconnect it at the old destination first. Switching tabs does not transfer runs or credentials.
 
 1. **Verify the app.** Choose **Copy manifest** and **Open Slack apps**. In Slack, create an app **From a manifest**, choose the workspace, paste the copied YAML and install the app. In your Slack profile, copy your member ID. Under **Basic Information → App-Level Tokens**, generate an app token with `connections:write` and `authorizations:read`. Under **OAuth & Permissions**, copy the bot token. Enter these in Settings, not in a chat. **Test connection** checks the credentials, owner, DM access and Socket Mode before saving anything. Confirm the workspace and person shown: this person can operate the installation.
-2. **Choose access.** On **This Mac**, select the top folder of a Git repository with at least one commit. Choose folders with distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or enter `owner/name`. The first repository is the default. Leave channels empty for private DMs only. To enable a channel, invite the bot, then **Refresh channels** and select it, or add its ID. Grateful verifies membership and rejects externally shared channels on save.
+2. **Choose access.** On **This Mac**, select the top folder of a Git repository with at least one commit. Choose folders with distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or enter `owner/name`. The first repository is the default. Leave channels empty for private DMs only. To enable a channel, invite the bot, then **Refresh channels** and select it, or add its ID. gratefulagents verifies membership and rejects externally shared channels on save.
 3. **Review and connect.** Check the branch, model and permissions. Channel replies are drafts for your private review by default. **Advanced settings** includes Slack Code, reasoning effort and the thread timeout. Choose **Connect Slack**, wait for **Connected**, then **Open in Slack** and DM `!help`.
 
 **Edit settings** lets you rotate tokens and change access without restarting. Blank token fields keep their saved values. Use **Optional search access** to add or remove the owner's user token. This Mac stores Slack credentials and the inbox encryption key in Keychain. Cloud encrypts its settings with `GRATEFUL_TOKEN_KEY`. Neither returns saved tokens to the form. **Disconnect Slack** forgets the credentials and drops pending Slack requests at that destination. It doesn't uninstall the app, revoke tokens in Slack, or stop or erase existing runs. Disconnect before changing the owner, app or workspace. Disconnecting the Mac from its cloud server is separate and does not stop Slack.
@@ -23,16 +23,16 @@ If Settings says **Managed by your server deployment**, the deployment controls 
 
 ## Try a task
 
-1. DM Grateful: `Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.` This uses the default repository. To choose another, add `repo=api branch=main` for a local folder named `api`, or `repo=acme/api branch=main` for Cloud. Use **New run** in Home for folder names with spaces. Attach a screenshot or a small log if useful.
+1. DM gratefulagents: `Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.` This uses the default repository. To choose another, add `repo=api branch=main` for a local folder named `api`, or `repo=acme/api branch=main` for Cloud. Use **New run** in Home for folder names with spaces. Attach a screenshot or a small log if useful.
 2. Reply **in that thread**: `It only happens after the reset link expires.` The runner picks up the correction at the next opportunity. You can stop it without losing the run.
-3. Open **Review changes**. Add a follow-up in the diff, or use **Run tests**. Grateful sends permission requests privately when the normal reviewer needs you.
+3. Open **Review changes**. Add a follow-up in the diff, or use **Run tests**. gratefulagents sends permission requests privately when the normal reviewer needs you.
 4. Choose **Draft PR**. Review the instructions, then send them. The agent uses the normal GitHub review path, not a separate Slack token. Ask for the PR URL in the final answer. Check the thread or **Home** and watch your DMs for check results. Reply in the run's thread to address a failure.
 
 **Run tests** and **Draft PR** open editable requests. They don't immediately execute a command, push, or merge. A submitted request can authorize real work with the installation's credentials.
 
 ## Alternative: manage Slack in the deployment
 
-1. First verify a cloud run can check out the intended GitHub repository in Grateful. Configure the [cloud sign-in for the selected model](../PROVIDERS.md), GitHub token, repository environment and tools there. Use the narrowest GitHub permissions you need.
+1. First verify a cloud run can check out the intended GitHub repository in gratefulagents. Configure the [cloud sign-in for the selected model](../PROVIDERS.md), GitHub token, repository environment and tools there. Use the narrowest GitHub permissions you need.
 2. In [Slack app management](https://api.slack.com/apps), create an internal app **From a manifest** using [deploy/slack-manifest.yaml](../deploy/slack-manifest.yaml). Pick the owner's workspace. The manifest enables Agent view, Home, two shortcuts, events, interactivity and Socket Mode. No public callback, signing secret or global slash command is needed. If not using Slack Code, you can remove `features.code_channels` and the `code_channels:manage` bot scope before installing.
 3. Under **Basic Information → App-Level Tokens**, generate an app token with **both** `connections:write` and `authorizations:read`. Under **OAuth & Permissions**, install the app and obtain the bot token. Reinstall after changing scopes. Use the same app for both tokens. Don't share its Socket Mode connection with another deployment.
 4. Store the tokens through your secret manager in a Kubernetes Secret **in the server's release namespace**, not the runner namespace. Use the keys below. Don't put tokens in shell arguments, Helm values, Git, chat or a run.
@@ -40,7 +40,7 @@ If Settings says **Managed by your server deployment**, the deployment controls 
 
 ```yaml
 slack:
-  existingSecret: grateful-slack
+  existingSecret: gratefulagents-slack
   team: T0123456789
   owner: U0123456789
   repos: [acme/api, acme/web]
@@ -53,7 +53,7 @@ slack:
   idleMinutes: 720
 ```
 
-6. Look for `Slack connected` in the server log, open **Grateful → Home**, then send `!help` in your DM. Try a read-only task before enabling channels. The server needs outbound HTTPS and secure WebSocket access to Slack, including `files.slack.com` for attachments.
+6. Look for `Slack connected` in the server log, open **gratefulagents → Home**, then send `!help` in your DM. Try a read-only task before enabling channels. The server needs outbound HTTPS and secure WebSocket access to Slack, including `files.slack.com` for attachments.
 
 ### Credentials and settings
 
@@ -79,11 +79,11 @@ The chart injects these into the **server only**. Without Helm, use the environm
 
 ## In Slack
 
-**Start or continue.** A new top-level DM or `@Grateful` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current checkout. Use a separate thread for parallel work.
+**Start or continue.** A new top-level DM or `@gratefulagents` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current checkout. Use a separate thread for parallel work.
 
 **Home.** The owner sees up to ten Slack runs, active ones first, with thread links, repository, branch, status, PRs and a draft count. Choose **New run** to pick the repository and base branch, **Steer** or **Resume** to send instructions, **Stop** to interrupt, or **DM me an update** to recover a pending decision. Resuming a run displaced by a newer one opens a fresh private thread. Check the destination shown on follow-up forms for channel runs.
 
-**Shortcuts.** **New Grateful run** opens the same form anywhere in Slack. **Work on this privately** on a message in an allowed channel opens a task form with the message in a separate, editable background field. Check both fields before submitting. The new run goes to your DM, not the original channel.
+**Shortcuts.** **New gratefulagents run** opens the same form anywhere in Slack. **Work on this privately** on a message in an allowed channel opens a task form with the message in a separate, editable background field. Check both fields before submitting. The new run goes to your DM, not the original channel.
 
 | Send | What happens |
 | --- | --- |
@@ -92,7 +92,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `!changes` | Get a private **Review changes** button. The modal shows totals and previews up to 8 files and 24 lines per file. If the runner has gone away, resume and retry. |
 | `!stop` or Slack's **Stop** | Interrupt the current run. Send another message when ready to continue. |
 | `!new repo=acme/web branch=release/v2 Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. `repo=` and `branch=` work only on new runs, outside backticks. A bare repo name works when unambiguous. |
-| `!aside …` or `(aside) …` | Leave a note for people. Grateful ignores it, including on later history reads. |
+| `!aside …` or `(aside) …` | Leave a note for people. gratefulagents ignores it, including on later history reads. |
 | `!runs` → `!link RUN_ID` | Owner DM only. Find eligible runs at this destination and link an unlinked one in a new DM thread. On Mac, only separate worktrees of selected folders qualify, never runs in your original checkout. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
 | `!read #incidents What changed just before the timeout?` | Owner DM only. Choose a Slack channel mention or paste its ID. Include excerpts from up to 15 recent messages in an allowed channel as background **in the saved run**. Omit the question for a summary. |
 | `!search timeout after:2026-12-01` | Optional, owner DM only. Return up to 15 ephemeral links to matching public messages, newest first. Does not send the results to the model or create a run. |
@@ -100,20 +100,20 @@ The chart injects these into the **server only**. Without Helm, use the environm
 
 ### What gets shared
 
-- **DMs:** Grateful edits one progress message as it works. It sends only the finished top-level answer through Slack's streaming API, not speculative tokens, reasoning or raw tool output. Long answers are split. Unsupported streaming falls back to ordinary messages. The owner can rate the result with the feedback buttons.
+- **DMs:** gratefulagents edits one progress message as it works. It sends only the finished top-level answer through Slack's streaming API, not speculative tokens, reasoning or raw tool output. Long answers are split. Unsupported streaming falls back to ordinary messages. The owner can rate the result with the feedback buttons.
 - **Ordinary channels:** Replies are held by default, even in private channels. The owner gets a DM with the destination, thread link, full preview and **Post reply**, **Edit** or **Dismiss**. Editing a draft longer than 3,000 characters requires writing a replacement. Held replies don't show a public progress card. With `directReplies: true`, **everyone in the channel can see the answer**. Progress in channels shows tool categories, not command details. The server checks channel sharing again before posting.
 - **Teammates (Cloud only):** Only a listed requester can propose work in an allowed channel, and only that requester or the owner can follow up on that thread. The owner must choose **Allow once** on the exact text and checkout for **each** request, including corrections. Proposals expire after 24 hours. They are plain text only, at most 3,000 UTF-8 bytes, with no attachments or added history. Requesters can see basic status and stop their own run. Home, private controls and tool permissions belong to the owner.
-- **Tool permissions:** These are separate from accepting a task or publishing an answer. **Allow once** and **Deny** refer to the exact pending question. If the action can't be displayed safely in full or requires private values, only denial is available in Slack. Use Grateful to review it. Never send credentials in Slack, including in files or screenshots. Credential detection is a precaution, not a guarantee.
+- **Tool permissions:** These are separate from accepting a task or publishing an answer. **Allow once** and **Deny** refer to the exact pending question. If the action can't be displayed safely in full or requires private values, only denial is available in Slack. Use gratefulagents to review it. Never send credentials in Slack, including in files or screenshots. Credential detection is a precaution, not a guarantee.
 - **Run access:** The repository list limits checkout selection and which runs can be linked. It does **not** restrict everything a GitHub token or configured tool can read. Approved work runs as the owner with their normal tools, environment and reviewer. Only approve instructions you would issue yourself.
-- **Context:** For the owner's thread requests, Grateful can quote up to 40 accessible earlier messages (16,000 bytes, at most three pages), then newer replies on later turns. It stores quotes and file excerpts separately from your instructions. The agent sees them as untrusted background; the permission reviewer doesn't receive them as your words. Channel context supplied by the Agent view does not automatically read the channel. Up to four images of 5 MiB each and three UTF-8 files of 256 KiB each are supported; at most 64 KiB per text file goes inline. File downloads require Slack's private file host and don't follow redirects. Inaccessible or oversized material can be skipped. Accepted tasks and their included context become normal run data.
+- **Context:** For the owner's thread requests, gratefulagents can quote up to 40 accessible earlier messages (16,000 bytes, at most three pages), then newer replies on later turns. It stores quotes and file excerpts separately from your instructions. The agent sees them as untrusted background; the permission reviewer doesn't receive them as your words. Channel context supplied by the Agent view does not automatically read the channel. Up to four images of 5 MiB each and three UTF-8 files of 256 KiB each are supported; at most 64 KiB per text file goes inline. File downloads require Slack's private file host and don't follow redirects. Inaccessible or oversized material can be skipped. Accepted tasks and their included context become normal run data.
 
 ### Optional search, Code and PR updates
 
 **Search:** To enable [Slack Real-time Search](https://docs.slack.dev/apis/web-api/real-time-search-api/), uncomment the manifest's user `search:read.public` scope, have the owner authorize the app, and supply their `user-token`. Search is workspace-wide for accessible public messages, not restricted to connected channels. It returns source links only. To start a run, open the original message in a connected channel and use **Work on this privately**, or explicitly use `!read`.
 
-**Slack Code:** Requires the manifest's Code feature and scope, workspace support and `slack.code: true`. The channel is one session and doesn't roll over with the idle timer. Use `/run-tests`, `/create-pr` or `/summarize` there. They submit instructions directly to the run. **All channel members see replies and source diffs without the ordinary draft review step.** Be careful whom you invite. The app checks that the channel is private, active, unshared and marked as an agent channel. The Code tab shows a complete unified patch or is cleared for empty, binary, incomplete, suspect or oversized patches (over 1,000,000 bytes). Slack's PR tab needs the Slack Code GitHub App to have repository access; the regular PR link and Grateful's own GitHub token don't depend on that app.
+**Slack Code:** Requires the manifest's Code feature and scope, workspace support and `slack.code: true`. The channel is one session and doesn't roll over with the idle timer. Use `/run-tests`, `/create-pr` or `/summarize` there. They submit instructions directly to the run. **All channel members see replies and source diffs without the ordinary draft review step.** Be careful whom you invite. The app checks that the channel is private, active, unshared and marked as an agent channel. The Code tab shows a complete unified patch or is cleared for empty, binary, incomplete, suspect or oversized patches (over 1,000,000 bytes). Slack's PR tab needs the Slack Code GitHub App to have repository access; the regular PR link and the gratefulagents GitHub token don't depend on that app.
 
-**PR updates:** Include an exact `https://github.com/owner/repo/pull/123` link in the agent's finished answer. On Mac the selected folder must have a single matching GitHub `origin` and notifications need a GitHub token in the local Keychain. Grateful tracks up to five matching PRs per run for 14 days. It checks up to eight per minute with the existing GitHub token and privately notifies the owner of draft/open/closed/merged changes and completed checks. It checks both check runs and commit statuses for the same head SHA. Incomplete data is not treated as success. Forks get lifecycle updates only. No GitHub webhook or workflow is installed.
+**PR updates:** Include an exact `https://github.com/owner/repo/pull/123` link in the agent's finished answer. On Mac the selected folder must have a single matching GitHub `origin` and notifications need a GitHub token in the local Keychain. gratefulagents tracks up to five matching PRs per run for 14 days. It checks up to eight per minute with the existing GitHub token and privately notifies the owner of draft/open/closed/merged changes and completed checks. It checks both check runs and commit statuses for the same head SHA. Incomplete data is not treated as success. Forks get lifecycle updates only. No GitHub webhook or workflow is installed.
 
 ## Operations and checks
 

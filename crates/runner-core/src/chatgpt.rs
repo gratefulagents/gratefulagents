@@ -40,7 +40,7 @@ pub(crate) fn authenticator(store: FileTokenStore) -> Authenticator {
         DeviceCodeHandler::default(),
         false,
     )
-    .with_app_name("Grateful")
+    .with_app_name("gratefulagents")
 }
 
 /// Sign in again, replacing any stored sign-in. `prompt` is told what the

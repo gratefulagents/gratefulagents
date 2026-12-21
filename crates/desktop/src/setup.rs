@@ -1,4 +1,4 @@
-//! A question about a change to Grateful's setup: our words for what it does,
+//! A question about a change to gratefulagents' setup: our words for what it does,
 //! exactly what would be saved, and a hidden field for each value it needs.
 //! What is typed there goes to the service with the answer, never to the run.
 

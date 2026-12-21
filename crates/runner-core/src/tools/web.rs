@@ -67,7 +67,7 @@ async fn search(duckduckgo: &str, mwmbl: &str, query: &str) -> Result<String> {
         .no_proxy()
         .redirect(redirect::Policy::none())
         .timeout(Duration::from_secs(15))
-        .user_agent("Grateful/0.1")
+        .user_agent("gratefulagents/0.1")
         .build()?;
     let url = Url::parse_with_params(duckduckgo, [("q", query)])?;
     if let Some(bytes) = fetch(&client, "DuckDuckGo", url).await?

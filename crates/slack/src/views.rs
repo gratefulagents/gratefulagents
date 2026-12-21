@@ -119,7 +119,7 @@ fn controls(run: &Run) -> Value {
         stop["style"] = json!("danger");
         stop["confirm"] = json!({
             "title": plain("Stop this run?"),
-            "text": plain(&format!("Grateful will stop working on “{title}”. You can resume it later.")),
+            "text": plain(&format!("gratefulagents will stop working on “{title}”. You can resume it later.")),
             "confirm": plain("Stop run"), "deny": plain("Cancel"), "style": "danger"
         });
         buttons.push(stop);
@@ -130,7 +130,7 @@ fn controls(run: &Run) -> Value {
     json!({"type": "actions", "elements": buttons})
 }
 
-const NO_REPOS: &str = "Add a repository to Grateful to start a run from Slack.";
+const NO_REPOS: &str = "Add a repository to gratefulagents to start a run from Slack.";
 
 pub struct Entry {
     pub run: Run,
@@ -160,13 +160,13 @@ pub fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Valu
     if drafts > 0 {
         let noun = if drafts == 1 { "reply" } else { "replies" };
         blocks.push(section(&format!(
-            "Review {drafts} draft {noun} in your DMs with Grateful."
+            "Review {drafts} draft {noun} in your DMs with gratefulagents."
         )));
     }
     if runs.is_empty() && !repos.is_empty() {
         blocks.push(json!({"type": "divider"}));
         blocks.push(section(
-            "No runs yet. Choose New run to describe a task. Grateful will send updates by DM.",
+            "No runs yet. Choose New run to describe a task. gratefulagents will send updates by DM.",
         ));
     }
     for entry in runs.iter().take(10) {
@@ -272,9 +272,9 @@ pub fn resume(run: &Run) -> Value {
     let mut blocks = Vec::from(summary(run));
     blocks.push(task(
         if asking(run) {
-            "What should Grateful do instead?"
+            "What should gratefulagents do instead?"
         } else {
-            "What should Grateful do next?"
+            "What should gratefulagents do next?"
         },
         "Cover the expired link case and run the sign-in tests.",
         false,
@@ -374,14 +374,14 @@ pub fn changes(run: &Run, changes: &Changes) -> Value {
         blocks.push(json!({"type": "header", "text": plain(&stats)}));
         if total > FILES {
             blocks.push(context(&format!(
-                "Showing the first {FILES} of {total} files. See all changes in Grateful."
+                "Showing the first {FILES} of {total} files. See all changes in gratefulagents."
             )));
         }
         blocks.extend(changes.files.iter().take(FILES).map(file_block));
     }
     blocks.push(json!({"type": "divider"}));
     blocks.push(task(
-        "Follow-up for Grateful",
+        "Follow-up for gratefulagents",
         "Add a test for this case, then open a pull request.",
         true,
     ));

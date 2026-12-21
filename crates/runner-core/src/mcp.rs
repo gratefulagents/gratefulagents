@@ -184,7 +184,7 @@ impl Server {
     pub fn check(&self) -> Result<()> {
         match (&self.command, &self.url, self.kind.as_deref()) {
             (_, _, Some("sse")) => bail!(
-                "Grateful does not support the old SSE transport; use the server's streamable HTTP address"
+                "gratefulagents does not support the old SSE transport; use the server's streamable HTTP address"
             ),
             (Some(_), Some(_), _) => bail!("give a command or a url, not both"),
             (None, None, _) => bail!("give a command to run or a url"),
@@ -309,7 +309,7 @@ pub struct Start {
     /// For its `${NAME}`s, before the environment.
     pub values: Values,
     /// For a web server, what signs each request instead of a sign-in: in a
-    /// pod, for the Grateful server, which passes the calls on.
+    /// pod, for the gratefulagents server, which passes the calls on.
     pub bearer: Option<Bearer>,
 }
 
@@ -406,7 +406,7 @@ impl Servers {
             server.map(|server| Arc::new(Running::start(name.into(), server, &self.home)));
         let mut running = lock(&self.running);
         if let Some(at) = running.iter().position(|running| running.name == name) {
-            running.remove(at).stop("Grateful stopped it");
+            running.remove(at).stop("gratefulagents stopped it");
         }
         running.extend(started);
     }
@@ -418,7 +418,7 @@ impl Servers {
     /// Stop them all now, even while something still holds them.
     pub fn stop(&self) {
         for running in self.all() {
-            running.stop("Grateful stopped it");
+            running.stop("gratefulagents stopped it");
         }
     }
 
@@ -506,7 +506,7 @@ impl Servers {
                 Status::Ready(_) => None,
                 Status::Starting => Some(format!("- {name}: still starting")),
                 Status::SignIn => Some(format!(
-                    "- {name}: the user has to sign in to it first, on Grateful's Plugins page"
+                    "- {name}: the user has to sign in to it first, under Plugins in gratefulagents"
                 )),
                 Status::Failed(why) => Some(format!("- {name}: {why}")),
             })
@@ -826,7 +826,7 @@ fn short(text: &str, max: usize) -> String {
 
 /// The client we are, to servers.
 fn client() -> ClientConfig {
-    let us = Implementation::new("grateful", env!("CARGO_PKG_VERSION"));
+    let us = Implementation::new("gratefulagents", env!("CARGO_PKG_VERSION"));
     ClientConfig::new(ClientCapabilities::default(), us)
 }
 
@@ -1152,12 +1152,12 @@ async fn read(result: &CallToolResult) -> (String, Vec<Picture>) {
                 ResourceContents::BlobResourceContents { uri, .. } => {
                     parts.push(format!("[{uri}: binary data, not shown]"));
                 }
-                _ => parts.push("[a resource Grateful cannot show]".into()),
+                _ => parts.push("[a resource gratefulagents cannot show]".into()),
             },
             ContentBlock::ResourceLink(link) => {
                 parts.push(format!("[{}: {}]", link.name, link.uri))
             }
-            _ => parts.push("[content of a kind Grateful cannot show]".into()),
+            _ => parts.push("[content of a kind gratefulagents cannot show]".into()),
         }
     }
     if parts.is_empty()
@@ -1351,11 +1351,11 @@ async fn sign_in_to(
     manager.set_metadata(found.metadata);
     manager.set_credential_store(store);
     let request =
-        AuthorizationRequest::new(format!("{back}/callback")).with_client_name("Grateful");
+        AuthorizationRequest::new(format!("{back}/callback")).with_client_name("gratefulagents");
     let session = AuthorizationSession::new(manager, request)
         .await
         .map_err(|(_, error)| error)
-        .context("the server did not let Grateful sign in")?;
+        .context("the server did not let gratefulagents sign in")?;
     open(session.get_authorization_url().to_owned());
     let answer = loop {
         let (mut stream, _) = listener.accept().await?;
@@ -1373,7 +1373,7 @@ async fn sign_in_to(
         let (status, page) = match target {
             Some(_) => (
                 "200 OK",
-                "Signed in. You can close this page and go back to Grateful.",
+                "Signed in. You can close this page and go back to gratefulagents.",
             ),
             None => ("404 Not Found", "Not found."),
         };

@@ -91,7 +91,7 @@ impl Output {
             }
             "message_delta" if event["delta"]["stop_reason"].is_string() => {
                 if self.local_call {
-                    // A complete tool turn transfers control back to Grateful.
+                    // A complete tool turn transfers control back to gratefulagents.
                     // Never let the CLI run another model turn for these calls.
                     if event["delta"]["stop_reason"] != "tool_use" {
                         return Err(failed());
@@ -128,7 +128,7 @@ fn check_model(body: &Value, message: &Value) -> Result<()> {
     {
         return Ok(());
     }
-    Err(problem("grateful_cli_model"))
+    Err(problem("gratefulagents_cli_model"))
 }
 
 fn rejection(message: &Value) -> http::Error {

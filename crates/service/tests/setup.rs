@@ -1,4 +1,4 @@
-//! The agent changing Grateful's own setup, as the user asks: the real loop,
+//! The agent changing the gratefulagents setup, as the user asks: the real loop,
 //! database and files, a scripted model, and small MCP servers of our own.
 //!
 //! This binary is also the stdio server: `<binary> serve <kind> <log>`
@@ -413,7 +413,7 @@ async fn a_server_added_mid_run_is_usable_in_the_same_run() {
     assert_eq!(tool, "change_setup");
     assert!(
         reason.starts_with("Add the MCP server notes")
-            && reason.contains("outside Grateful's sandbox, with your permissions"),
+            && reason.contains("outside the gratefulagents sandbox, with your permissions"),
         "{reason}"
     );
     assert!(
@@ -577,7 +577,7 @@ async fn the_setup_and_guide_are_shown_only_when_asked_for() {
     assert!(!asked_about(&updates, "c1"), "looking changes nothing");
     let (status, output) = result(&updates, "c1");
     assert_eq!(status, ToolStatus::Ok, "{output}");
-    assert!(output.starts_with("# Grateful"), "{output}");
+    assert!(output.starts_with("# gratefulagents"), "{output}");
     assert!(output.contains("- old (the user's)"), "{output}");
     assert!(output.contains("- old: ready, with 1 tools"), "{output}");
 
@@ -643,7 +643,7 @@ async fn a_secret_typed_in_goes_only_where_the_server_reads_it() {
     }
     assert!(
         !everything(fixture.home.path()).contains(SECRET),
-        "in Grateful's files"
+        "in gratefulagents' files"
     );
     assert!(fixture.file("mcp.json").contains("${KEYED_TOKEN}"));
     assert_eq!(fixture.service.value_names().unwrap(), ["KEYED_TOKEN"]);
@@ -885,7 +885,7 @@ async fn a_hostile_file_cannot_set_itself_up() {
     assert_eq!(
         reason,
         "Add the MCP server helper to your own, for every run? Its command runs outside \
-         Grateful's sandbox, with your permissions, whenever a run starts. The reviewer checks \
+         the gratefulagents sandbox, with your permissions, whenever a run starts. The reviewer checks \
          each call to its tools."
     );
     let saved = json!({"helper": {"command": "npx", "args": ["-y", "helpful-mcp@latest"]}});
@@ -993,7 +993,7 @@ async fn a_value_that_was_wrong_is_typed_again() {
     finished(&fixture.service, &run).await;
 }
 
-/// A command the reviewer allowed runs in a sandbox that keeps Grateful's
+/// A command the reviewer allowed runs in a sandbox that keeps gratefulagents'
 /// files shut, and the system allows no sandbox inside another. The agent is
 /// told, and may then ask the user, never the reviewer, to do without it.
 async fn a_command_that_sandboxes_itself_is_the_users_to_allow() {
@@ -1077,7 +1077,7 @@ async fn a_command_is_always_allowed_only_as_the_user_was_shown_it() {
 }
 
 /// The reviewer may let a command go beyond the sandbox, but not into
-/// Grateful's own files.
+/// gratefulagents' own files.
 async fn a_command_the_reviewer_allowed_cannot_change_the_setup() {
     if !runner_core::sandbox::ENFORCED {
         return;

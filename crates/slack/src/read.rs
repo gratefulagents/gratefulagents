@@ -49,7 +49,7 @@ fn parse<'a>(allowed: &[String], text: &'a str, user: bool) -> Result<Command<'a
                 return Err(USAGE);
             }
             if !allowed.iter().any(|id| id == channel) {
-                return Err("That channel isn't on Grateful's allowed list.");
+                return Err("That channel isn't on the gratefulagents allowed list.");
             }
             Ok(Command::Read(channel, task))
         }
@@ -128,7 +128,7 @@ pub async fn request(web: &Web, allowed: &[String], text: &str) -> Result<Task, 
                 .map_err(|_| "I couldn't verify that channel is internal and accessible.")?;
             let args = json!({"channel": channel, "limit": LIMIT});
             let page = web.bot_read("conversations.history", args).await.map_err(
-                |_| "Couldn't read that channel. Check Grateful's membership and history access.",
+                |_| "Couldn't read that channel. Check that gratefulagents is a member and can read its history.",
             )?;
             let ask = if task.is_empty() {
                 format!(

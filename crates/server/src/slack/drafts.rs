@@ -205,7 +205,7 @@ impl Slack<'_> {
         .await
         .unwrap_or(false);
         if link.current_run && idle {
-            self.session(link, "active", "Grateful").await;
+            self.session(link, "active", "gratefulagents").await;
         }
         Ok(())
     }

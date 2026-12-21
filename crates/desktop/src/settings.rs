@@ -78,7 +78,7 @@ pub(crate) fn scroll(id: &'static str, handle: &ScrollHandle, parts: Div) -> Div
 /// only the user can choose. It may read what a pull request needs read, and
 /// not change workflows, which could then reach a repository's secrets.
 const NEW_TOKEN: &str = "https://github.com/settings/personal-access-tokens/new\
-    ?name=Grateful&description=For+my+Grateful+runs+in+the+cloud&expires_in=90\
+    ?name=gratefulagents&description=For+my+gratefulagents+runs+in+the+cloud&expires_in=90\
     &contents=write&pull_requests=write&issues=read&actions=read";
 
 /// From how many days before a token expires the app says so in colour.
@@ -108,8 +108,9 @@ pub struct CloudSettings {
 
 impl CloudSettings {
     pub fn new(cloud: Cloud, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://grateful.example.com"));
+        let address = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("https://gratefulagents.example.com")
+        });
         let token = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -487,7 +488,7 @@ impl CloudSettings {
             .child(theme::note(cx).child(match self.state.server {
                 Some(_) => {
                     "Make a token on GitHub: choose who owns the repositories, then “Only select \
-                     repositories”, and paste it here. Runs in the cloud use it through Grateful, \
+                     repositories”, and paste it here. Runs in the cloud use it through gratefulagents, \
                      which lets a push or another change on GitHub through only once it is \
                      checked against what you asked. Their commands can still read all it \
                      reaches, and a run can reach the whole internet, so let it reach no more \
@@ -674,7 +675,7 @@ impl Render for CloudSettings {
         if let Some(handle) = &self.embedded {
             let parts = pane(
                 "Cloud",
-                "Run tasks on your own Grateful server. It keeps your sign-ins and shares access \
+                "Run tasks on your own gratefulagents server. It keeps your sign-ins and shares access \
                  with this Mac.",
                 None,
                 cx,
@@ -690,7 +691,7 @@ impl Render for CloudSettings {
             parts
                 .child(theme::heading(
                     "Cloud",
-                    "Run tasks on your own Grateful server as well as on this Mac. A run in the \
+                    "Run tasks on your own gratefulagents server as well as on this Mac. A run in the \
                      cloud works on a public Git repository, or on a private one your GitHub \
                      token reaches. The server keeps your sign-ins, and this Mac gets its \
                      access from there.",

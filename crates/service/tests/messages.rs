@@ -233,7 +233,7 @@ async fn a_command_that_ends_after_the_turn_has_the_agent_go_on() {
     };
     assert_eq!((&**command, &**how), (build, "exit status: 3"));
     assert!(
-        text.starts_with("[From Grateful, not the user]") && text.contains("\nbroken\n"),
+        text.starts_with("[From gratefulagents, not the user]") && text.contains("\nbroken\n"),
         "{text}"
     );
     assert_eq!(said, "The build broke.");

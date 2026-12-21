@@ -331,7 +331,7 @@ mod postgres {
             while cuts.len() < 2 {
                 cuts = sqlx::query_scalar(
                     "WITH listening AS (SELECT pid FROM pg_stat_activity \
-                     WHERE application_name = 'grateful-listen' AND state = 'idle' \
+                     WHERE application_name = 'gratefulagents-listen' AND state = 'idle' \
                      AND query LIKE 'LISTEN%' AND datname = current_database()) \
                      SELECT pg_terminate_backend(pid) FROM listening \
                      WHERE (SELECT count(*) FROM listening) = 2",

@@ -90,7 +90,7 @@ fn scratch() -> Result<Gone, String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
     let made = MADE.fetch_add(1, Ordering::Relaxed);
-    let name = format!("grateful-pack-{}-{made}-{nanos}", std::process::id());
+    let name = format!("gratefulagents-pack-{}-{made}-{nanos}", std::process::id());
     let folder = std::env::temp_dir().join(name);
     // Never one that is there already, which may be another's.
     std::fs::create_dir(&folder).map_err(|error| error.to_string())?;
@@ -200,10 +200,10 @@ pub async fn pack(
         .args(["commit-tree", &tree, "-p", &head, "-m"])
         .arg("What was not committed when the run moved")
         .envs([
-            ("GIT_AUTHOR_NAME", "Grateful"),
-            ("GIT_AUTHOR_EMAIL", "grateful@localhost"),
-            ("GIT_COMMITTER_NAME", "Grateful"),
-            ("GIT_COMMITTER_EMAIL", "grateful@localhost"),
+            ("GIT_AUTHOR_NAME", "gratefulagents"),
+            ("GIT_AUTHOR_EMAIL", "gratefulagents@localhost"),
+            ("GIT_COMMITTER_NAME", "gratefulagents"),
+            ("GIT_COMMITTER_EMAIL", "gratefulagents@localhost"),
         ]);
     let files = text(&mut commit).await?;
     let mut objects = git();
@@ -484,7 +484,7 @@ mod tests {
         .await;
         // Where packs of this commit were made before, which is another's.
         let old = std::env::temp_dir().join(format!(
-            "grateful-pack-{}-{}",
+            "gratefulagents-pack-{}-{}",
             std::process::id(),
             &base[..12]
         ));

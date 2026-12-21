@@ -140,7 +140,7 @@ impl PgServer {
     ) -> anyhow::Result<Self> {
         let options = PgConnectOptions::from_str(&config.database_url)
             .context("DATABASE_URL is not a Postgres URL")?
-            .application_name("grateful-server")
+            .application_name("gratefulagents-server")
             // A copy that vanishes mid-change, with no word to Postgres,
             // does not keep its locks for long. No transaction of ours is
             // idle for more than a minute, waiting for a provider or a launcher.
@@ -182,7 +182,7 @@ impl PgServer {
             launching: Mutex::default(),
             unfinished: TaskTracker::new(),
         }));
-        let listening = options.application_name("grateful-listen");
+        let listening = options.application_name("gratefulagents-listen");
         tokio::spawn(watch::listen(server.clone(), listening));
         tokio::spawn(watch::ping(server.clone()));
         tokio::spawn(slack::watch(server.clone()));

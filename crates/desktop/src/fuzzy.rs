@@ -81,10 +81,10 @@ mod tests {
             "acme/billing-service",
             "acme/website",
             "octocat/web",
-            "acme/grateful-next",
+            "acme/gratefulagents",
         ];
-        assert_eq!(found("grnxt", &names), ["acme/grateful-next"]);
-        assert_eq!(found("GRATEFUL", &names), ["acme/grateful-next"]);
+        assert_eq!(found("gragts", &names), ["acme/gratefulagents"]);
+        assert_eq!(found("GRATEFULAGENTS", &names), ["acme/gratefulagents"]);
         assert_eq!(found("billsvc", &names), ["acme/billing-service"]);
         assert_eq!(found("acme web", &names), ["acme/website"]);
         assert_eq!(found("web acme", &names), ["acme/website"]);
@@ -103,8 +103,8 @@ mod tests {
 
     #[test]
     fn the_letters_typed_are_told() {
-        let hits = search("gnext", ["grateful-next"], 1);
-        assert_eq!(hits[0].letters, [0..1, 9..13]);
+        let hits = search("gagents", ["gratefulagents"], 1);
+        assert_eq!(hits[0].letters, [0..1, 8..14]);
         // Not where letters are longer than a byte, but it is still found.
         let hits = search("cafe", ["café-menu"], 1);
         assert_eq!(hits[0].letters, Vec::<Range<usize>>::new());

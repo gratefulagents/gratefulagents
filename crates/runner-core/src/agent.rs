@@ -710,7 +710,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         halt: &Halt,
         reviewer: &RunModel<T>,
     ) -> Result<Allowed> {
-        // A change to Grateful's own setup is the user's alone: the reviewer
+        // A change to the gratefulagents setup is the user's alone: the reviewer
         // never answers it, and only the user's answer to this very call
         // counts, so "always" covers no later change.
         // A subagent is also allowed what the user always allows in its run.

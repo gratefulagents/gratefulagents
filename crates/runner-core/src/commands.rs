@@ -255,14 +255,14 @@ impl Commands {
                         self.told(id);
                         format!("{}; write_stdin returns its last output", ending.how)
                     }
-                    None => "gone, with the Grateful that ran it or by the user's Stop".into(),
+                    None => "gone because gratefulagents exited or the user stopped it".into(),
                 };
                 Some(format!("\n- session_id {id}, {}: {what}", line(&command)))
             })
             .collect();
         (!over.is_empty()).then(|| {
             format!(
-                "[From Grateful, not the user] These commands are no longer running:{}",
+                "[From gratefulagents, not the user] These commands are no longer running:{}",
                 over.concat()
             )
         })
@@ -366,7 +366,7 @@ pub(crate) fn stopped(session: Option<u32>, command: String) -> Event {
         status: ToolStatus::Interrupted,
         how: STOPPED_BY_USER.into(),
         text: format!(
-            "[From Grateful, not the user] The user stopped a command that was left running: \
+            "[From gratefulagents, not the user] The user stopped a command that was left running: \
              {command}\n[{over}]\nStart it again only if what they ask for needs it."
         ),
         command,
@@ -381,7 +381,7 @@ pub(crate) fn stopped_along(session: u32, command: String) -> Event {
         status: ToolStatus::Interrupted,
         how: how.into(),
         text: format!(
-            "[From Grateful, not the user] A command you left running was stopped as you were: \
+            "[From gratefulagents, not the user] A command you left running was stopped as you were: \
              {command}\n[{}]\nStart it again only if you still need it.",
             over(session, how)
         ),

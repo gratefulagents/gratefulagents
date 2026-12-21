@@ -559,7 +559,7 @@ fn explain(server: &str, error: &api::Error) -> String {
         }
         Code::Unavailable => format!("{server} is not ready. {}", error.message),
         _ => format!(
-            "{server} does not answer as a Grateful server. {}",
+            "{server} does not answer as a gratefulagents server. {}",
             error.message
         ),
     }
@@ -978,7 +978,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(why, "The server does not accept this install token.");
         let why = cloud
-            .connect("http://grateful.example", token)
+            .connect("http://gratefulagents.example", token)
             .await
             .unwrap_err();
         assert!(why.contains("https://"), "{why}");

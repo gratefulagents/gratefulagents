@@ -26,7 +26,7 @@ spec:
   selector:
     matchLabels:
       {{- include "grateful.postgresSelector" . | nindent 6 }}
-  # It is for trying Grateful out: its data goes with the chart.
+  # It is for trying gratefulagents out: its data goes with the chart.
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Delete
   template:

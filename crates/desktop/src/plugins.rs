@@ -732,7 +732,7 @@ impl PluginsPage {
             let what = match server.command {
                 Some(_) => {
                     "This runs the command below whenever a run in this folder starts. \
-                     It runs outside Grateful's sandbox, with your permissions, so it can \
+                     It runs outside the gratefulagents sandbox, with your permissions, so it can \
                             do anything you can. Trust it only if you trust this project."
                 }
                 None => {
@@ -947,7 +947,7 @@ impl Render for PluginsPage {
                         )),
                 )
                 .child(theme::note(cx).line_height(px(17.)).child(format!(
-                    "A command runs outside Grateful's sandbox, with your permissions, whenever \
+                    "A command runs outside the gratefulagents sandbox, with your permissions, whenever \
                      a run starts. If it needs a key, ask the agent to set it up instead: you \
                      type the key into a hidden field. Or edit {}, where a value can name a \
                      variable as ${{NAME}}.",

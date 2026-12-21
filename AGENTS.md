@@ -1,4 +1,4 @@
-# Grateful
+# gratefulagents
 
 A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a server that starts one Kubernetes pod for each.
 
@@ -30,13 +30,13 @@ Run these before you say that something is done, and report what they said:
 
 - Automated tests use a made-up model and servers, never a real sign-in, token or repository.
 - For manual debugging, use a real sign-in only when the user explicitly asks for it for that task. Let the user sign in through the app.
-- The tests start sandboxes of their own, which no sandbox allows inside it. In Grateful, run `cargo test` with `sandbox_permissions` set to `require_user`: what the reviewer allows still runs in a sandbox. The user can allow it for good.
+- The tests start sandboxes of their own, which no sandbox allows inside it. In gratefulagents, run `cargo test` with `sandbox_permissions` set to `require_user`: what the reviewer allows still runs in a sandbox. The user can allow it for good.
 - Without `TEST_DATABASE_URL` the database suites are ignored. `dev/postgres cargo test --locked -p server` runs them on a fresh, private Postgres and removes it afterward.
 - In tests import only what is needed from `gpui_kit`, as its `test` macro hides Rust's.
 - GitHub workflows are started by hand only, so never add a trigger for pushes or pull requests.
 
-## Working on Grateful from Grateful
+## Working on gratefulagents from gratefulagents
 `make help` lists the local checks. `make dogfood` runs them together on a graphical Mac. For the exact commands to run separately in the harness, debugging, and how to inspect the app without touching the user's data, see [the dogfood skill](.agents/skills/dogfood/SKILL.md).
 
 ## The app
-`cargo run -p desktop` uses the user's own data. To try something, set `GRATEFUL_HOME` to a folder of your own. Runs on this Mac work in a process apart from the window, `grateful-background`, which the app starts and which goes on after it quits; it ends by itself a minute after nothing works and no app is open, or stop it by its process id. With `--features driver`, `GPUI_KIT_DRIVER=stdin` takes commands such as `click "label:New run"`, `type "text"` and `screenshot /path.png`.
+`cargo run -p desktop` starts `gratefulagents` with the user's own data. To try something, set `GRATEFUL_HOME` to a folder of your own. Runs on this Mac work in a process apart from the window, `gratefulagents-background`, which the app starts and which goes on after it quits; it ends by itself a minute after nothing works and no app is open, or stop it by its process id. With `--features driver`, `GPUI_KIT_DRIVER=stdin` takes commands such as `click "label:New run"`, `type "text"` and `screenshot /path.png`.

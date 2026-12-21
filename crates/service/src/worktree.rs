@@ -573,7 +573,7 @@ impl Service {
                     "update-ref",
                     "--no-deref",
                     "-m",
-                    "grateful: put on a branch",
+                    "gratefulagents: put on a branch",
                 ]);
                 output(to.args(["HEAD", commit, &head])).await
             };
@@ -750,7 +750,7 @@ fn read_branches(listed: &str, current: Option<&str>) -> Vec<String> {
 }
 
 /// Copy the files Git ignores that a project cannot do without from `root` to
-/// `copy`: those it lists itself, or else any `.env`, and what Grateful reads.
+/// `copy`: those it lists itself, or else any `.env`, and what gratefulagents reads.
 /// None replaces a file that is there.
 pub(crate) async fn bring_ignored(root: &Path, copy: &Path) -> Result<()> {
     let names = |more: &[&str]| {
@@ -901,8 +901,8 @@ async fn signed(mut git: tokio::process::Command) -> tokio::process::Command {
     let known = text(crate::git::git(folder).args(["var", "GIT_COMMITTER_IDENT"])).await;
     if known.is_err() {
         for who in ["AUTHOR", "COMMITTER"] {
-            git.env(format!("GIT_{who}_NAME"), "Grateful");
-            git.env(format!("GIT_{who}_EMAIL"), "grateful@localhost");
+            git.env(format!("GIT_{who}_NAME"), "gratefulagents");
+            git.env(format!("GIT_{who}_EMAIL"), "gratefulagents@localhost");
         }
     }
     git

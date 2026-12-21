@@ -1259,7 +1259,10 @@ struct Busy(PathBuf);
 impl std::fmt::Display for Busy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let home = self.0.display();
-        write!(f, "Grateful is already running with the data in {home}")
+        write!(
+            f,
+            "gratefulagents is already running with the data in {home}"
+        )
     }
 }
 

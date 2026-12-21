@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Grateful on a local Kind cluster named grateful-next.
+# gratefulagents on a local Kind cluster named grateful-next.
 #
 #   deploy/kind.sh          make the cluster if there is none, build both
 #                           images and load them, and install or upgrade the
@@ -103,7 +103,7 @@ kc -n "$namespace" rollout status deployment/$release-server --timeout=5m >/dev/
 port=$(docker port "$cluster-control-plane" "$node_port/tcp" | head -n 1)
 cat <<EOF
 
-Grateful is running on Kind.
+gratefulagents is running on Kind.
 
   Server:         http://${port/0.0.0.0/127.0.0.1}
   Install token:  kubectl --kubeconfig '$KUBECONFIG' --context $context -n $namespace \\

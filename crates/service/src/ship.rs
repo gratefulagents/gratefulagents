@@ -273,7 +273,7 @@ impl Service {
             }
             git::finish(with(&copy).args(info), &entries, |_| {}).await?;
             let mut to = git(&repo.root);
-            to.args(["update-ref", "-m", "grateful: commit"]);
+            to.args(["update-ref", "-m", "gratefulagents: commit"]);
             match repo.current().await {
                 Some(branch) => to.arg(format!("refs/heads/{branch}")),
                 None => to.args(["--no-deref", "HEAD"]),

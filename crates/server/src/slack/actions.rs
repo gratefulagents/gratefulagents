@@ -273,7 +273,7 @@ impl Slack<'_> {
             .post(
                 &self.im,
                 "",
-                "Grateful run",
+                "gratefulagents run",
                 vec![json!({"type":"section","text":literal(&text)})],
             )
             .await

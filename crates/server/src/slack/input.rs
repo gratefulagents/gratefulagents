@@ -78,7 +78,7 @@ impl Slack<'_> {
         let key = Uuid::from_bytes(crate::digest(trigger)[..16].try_into().unwrap());
         self.enqueue(&format!("slash:{key}"), &format!("{channel}:"),
             &json!({"type":"code_task","channel":channel,"value":link.run_id,"task":format!("{task}\n{args}").trim()})).await?;
-        ack["payload"] = json!({"response_type":"ephemeral","text":"Sent to Grateful."});
+        ack["payload"] = json!({"response_type":"ephemeral","text":"Sent to gratefulagents."});
         Ok(false)
     }
 
@@ -311,14 +311,16 @@ impl Slack<'_> {
                 .await;
             }
             "!code" if !direct || !self.code => {
-                return reply("Slack Code needs to be enabled. Start it in a DM with Grateful.")
-                    .await;
+                return reply(
+                    "Slack Code needs to be enabled. Start it in a DM with gratefulagents.",
+                )
+                .await;
             }
             "!new" if code => {
                 return reply("One run per Code channel. Start another with !code in a DM.").await;
             }
             "!link" | "!runs" | "!read" | "!search" if !direct => {
-                return reply("Use that command in a private DM with Grateful.").await;
+                return reply("Use that command in a private DM with gratefulagents.").await;
             }
             _ => (),
         }

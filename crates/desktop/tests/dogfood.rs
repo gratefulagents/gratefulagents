@@ -46,7 +46,7 @@ fn git(folder: &Path, args: &[&str]) -> Result<String> {
 fn project(folder: &Path) -> Result<()> {
     std::fs::create_dir(folder)?;
     git(folder, &["init", "--template=", "-b", "main"])?;
-    git(folder, &["config", "user.name", "Grateful Test"])?;
+    git(folder, &["config", "user.name", "gratefulagents Test"])?;
     git(folder, &["config", "user.email", "test@example.invalid"])?;
     std::fs::write(folder.join(".gitignore"), "/test-add\n")?;
     std::fs::write(
@@ -404,8 +404,8 @@ async fn drive(exercise: Exercise) -> Result<()> {
     };
     // A newer window retires an older background process. Cargo can link
     // these two binaries in either order, so mark them as the same build.
-    let desktop = root_path.join("desktop");
-    std::fs::copy(env!("CARGO_BIN_EXE_desktop"), &desktop)?;
+    let desktop = root_path.join("gratefulagents");
+    std::fs::copy(env!("CARGO_BIN_EXE_gratefulagents"), &desktop)?;
     std::fs::File::options()
         .write(true)
         .open(&desktop)?
@@ -431,7 +431,9 @@ async fn drive(exercise: Exercise) -> Result<()> {
     }
     let mut child = app.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let replies = BufReader::new(child.stdout.take().unwrap()).lines();
-    let target = Path::new(env!("CARGO_BIN_EXE_desktop")).parent().unwrap();
+    let target = Path::new(env!("CARGO_BIN_EXE_gratefulagents"))
+        .parent()
+        .unwrap();
     let pictures = tempfile::Builder::new()
         .prefix("dogfood-")
         .tempdir_in(target)?

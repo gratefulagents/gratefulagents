@@ -163,8 +163,8 @@ pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
     let built = std::fs::metadata(&own)?.modified()?;
     let bin = home.join("bin");
     crate::create_private(&bin)?;
-    let program = bin.join("grateful-background");
-    let copy = bin.join(format!(".grateful-background-{}", std::process::id()));
+    let program = bin.join("gratefulagents-background");
+    let copy = bin.join(format!(".gratefulagents-background-{}", std::process::id()));
     std::fs::copy(&own, &copy).with_context(|| format!("could not copy {}", own.display()))?;
     // It is the same build.
     std::fs::File::options()
@@ -380,7 +380,7 @@ impl Host {
             Ok(request) => request,
             Err(_) => {
                 let refused: Result<Value, _> =
-                    Err("Grateful's background process does not know that request.");
+                    Err("The gratefulagents background process does not know that request.");
                 let _ = write_line(&mut write, &refused).await;
                 return;
             }
@@ -546,7 +546,7 @@ impl Service {
         // The system's limit, with the zero at the end.
         ensure!(
             socket.as_os_str().len() < 104,
-            "The path {} is too long to talk to Grateful's background process through. Set \
+            "The path {} is too long to talk to the gratefulagents background process through. Set \
              GRATEFUL_HOME to a shorter one.",
             home.display()
         );
@@ -778,8 +778,8 @@ async fn exchange(stream: UnixStream, request: &Request) -> Result<Value> {
     let mut lines = BufReader::new(read).lines();
     let line = tokio::time::timeout(PATIENCE, lines.next_line())
         .await
-        .context("Grateful's background process did not answer")??
-        .context("Grateful's background process ended before it answered")?;
+        .context("The gratefulagents background process did not answer")??
+        .context("The gratefulagents background process ended before it answered")?;
     serde_json::from_str::<Result<Value, String>>(&line)?.map_err(|error| anyhow!(error))
 }
 
@@ -801,13 +801,13 @@ impl Link {
             }
             if since.elapsed() > STARTING {
                 bail!(
-                    "Grateful's background process did not start. {}",
+                    "The gratefulagents background process did not start. {}",
                     self.last_words()
                 );
             }
             // Again if the last one ended without starting.
             if started.is_none_or(|at| at.elapsed() > START_AGAIN) {
-                (self.start)().context("could not start Grateful's background process")?;
+                (self.start)().context("could not start the gratefulagents background process")?;
                 started = Some(Instant::now());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;

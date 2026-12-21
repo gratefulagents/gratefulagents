@@ -558,7 +558,7 @@ mod tests {
         assert!(wrong("", "FRESH").contains("Give the secret FRESH a value"));
         assert!(wrong("A=1\nA=2", "").contains("given twice"));
         assert!(wrong("A=1", "A=2").contains("both a variable and a secret"));
-        assert!(wrong("GH_TOKEN=x", "").contains("Grateful's own"));
+        assert!(wrong("GH_TOKEN=x", "").contains("gratefulagents' own"));
         assert!(lines("a b=1", "variable").is_ok());
         assert!(wrong("a b=1", "").contains("cannot name a variable"));
     }

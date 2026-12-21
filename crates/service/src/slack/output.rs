@@ -160,7 +160,7 @@ impl Local {
                     self.draft(link, seq).await?;
                 } else if secret {
                     self.dm(
-                        "I withheld a reply that may contain credentials. Review it in Grateful.",
+                        "I withheld a reply that may contain credentials. Review it in gratefulagents.",
                     )
                     .await?;
                 } else {
@@ -242,7 +242,7 @@ impl Local {
             body["title"] = json!(if link.channel == self.im && !sensitive(title) {
                 api::title(title)
             } else {
-                "Grateful run".into()
+                "gratefulagents run".into()
             });
         }
         let _ = self.web.call("agents.sessions.setStatus", body).await;
@@ -423,7 +423,7 @@ fn finish_note(status: Status) -> &'static str {
         Status::Interrupted => "The run was interrupted. Reply to restart it.",
         Status::Stopped => "Stopped. Reply when you want me to continue.",
         Status::Failed => {
-            "The run failed. Check the sign-in and checkout in Grateful, then reply to retry."
+            "The run failed. Check the sign-in and checkout in gratefulagents, then reply to retry."
         }
         _ => "Finished without a written answer. Reply to continue.",
     }

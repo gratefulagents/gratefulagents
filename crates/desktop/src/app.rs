@@ -104,20 +104,20 @@ const PANE: &str = "pane";
 
 /// What the agent may do, shown under the message box.
 const ALLOWS: &str = if sandbox::ENFORCED {
-    "Grateful can read your files and change the ones in this folder. A reviewer model decides when it wants to go further."
+    "gratefulagents can read your files and change the ones in this folder. A reviewer model decides when it wants to go further."
 } else {
-    "Grateful can read your files and change the ones in this folder. A reviewer model decides before it runs any command."
+    "gratefulagents can read your files and change the ones in this folder. A reviewer model decides before it runs any command."
 };
 
 /// What it may do in a separate copy of the folder.
 const IN_A_COPY: &str = if sandbox::ENFORCED {
-    "Grateful works in its own copy and leaves your folder as it is. A reviewer model decides when it wants to go further."
+    "gratefulagents works in its own copy and leaves your folder as it is. A reviewer model decides when it wants to go further."
 } else {
-    "Grateful works in its own copy of this folder. A reviewer model decides before it runs any command."
+    "gratefulagents works in its own copy of this folder. A reviewer model decides before it runs any command."
 };
 
 /// What the agent does in the cloud, shown under the message box.
-const IN_CLOUD: &str = "Grateful works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.";
+const IN_CLOUD: &str = "gratefulagents works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.";
 
 pub struct App {
     pub(crate) runs: Runs,

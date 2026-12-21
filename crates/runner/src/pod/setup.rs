@@ -115,7 +115,7 @@ impl Setup for PodSetup {
         let status = self.now();
         let mut text = String::from(
             "MCP servers, the user's own. In the cloud, web servers are reached through \
-             Grateful's server, signed in there; commands run only on the user's Mac.\n",
+             the gratefulagents server, signed in there; commands run only on the user's Mac.\n",
         );
         if status.servers.is_empty() {
             text.push_str("- none\n");

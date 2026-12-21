@@ -1,9 +1,9 @@
 {
-  "name": "Grateful",
+  "name": "gratefulagents",
   "themes": [
     {
       "is_default": true,
-      "name": "Grateful Dark",
+      "name": "gratefulagents Dark",
       "mode": "dark",
       "font.size": 15,
       "mono_font.size": 12.8,
@@ -145,7 +145,7 @@
     },
     {
       "is_default": true,
-      "name": "Grateful Light",
+      "name": "gratefulagents Light",
       "mode": "light",
       "font.size": 15,
       "mono_font.size": 12.8,

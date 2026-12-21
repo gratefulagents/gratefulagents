@@ -49,7 +49,7 @@ impl std::fmt::Debug for Request {
 pub(crate) fn unavailable() -> Error {
     Error::new(
         Code::Unavailable,
-        "Can't reach Slack settings on this Mac. Reopen Grateful and try again.",
+        "Can't reach Slack settings on this Mac. Reopen gratefulagents and try again.",
     )
 }
 

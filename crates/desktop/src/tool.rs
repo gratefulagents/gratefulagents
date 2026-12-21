@@ -1047,7 +1047,7 @@ mod tests {
         assert_eq!(stopped.result.unwrap().0, ToolStatus::Ok, "no warning");
         assert_eq!(ended("killed").doing(), "Ended: npm run dev");
         // What the agent was told, without what is for it alone.
-        let told = "[From Grateful] It ended: npm test\n2 failed\n[session_id 7 is over: exit status: 3]\nGo on.";
+        let told = "[From gratefulagents] It ended: npm test\n2 failed\n[session_id 7 is over: exit status: 3]\nGo on.";
         let failed = Tool::ended(9, "npm test", ToolStatus::Error, "exit status: 3", told);
         assert_eq!(&*failed.result.unwrap().1, "2 failed\n\nExit code 3");
     }
@@ -1133,7 +1133,7 @@ mod tests {
             "Ran 1 command, read 2 files, looked at 1 image, made 1 tool call"
         );
         assert_eq!(failed, 1);
-        let told = "[From Grateful] The user stopped it: ls\n[over]\nGo on.";
+        let told = "[From gratefulagents] The user stopped it: ls\n[over]\nGo on.";
         let stopped = Tool::ended(1, "ls", ToolStatus::Ok, super::STOPPED_BY_USER, told);
         let (text, failed) = summary([&tools[0], &stopped].into_iter());
         assert_eq!((&*text, failed), ("A command ended, read 1 file", 0));

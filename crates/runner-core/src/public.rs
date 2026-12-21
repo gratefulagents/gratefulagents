@@ -1,6 +1,6 @@
 //! Whether an address is on the public internet. What a run has the cloud
 //! reach for it must be: a clone, one of the user's web servers through the
-//! Grateful server, or a sign-in refreshed there, would otherwise reach the
+//! gratefulagents server, or a sign-in refreshed there, would otherwise reach the
 //! cluster, the cloud's own services, or the machine itself.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};

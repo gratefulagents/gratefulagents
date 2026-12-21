@@ -441,7 +441,7 @@ impl World {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap())
             .env("HOME", self.path("home"))
-            .env("GRATEFUL_HOME", self.path("grateful-home"))
+            .env("GRATEFUL_HOME", self.path("gratefulagents-home"))
             .env("SHELL", "/bin/bash")
             .env(api::pod::SERVER, self.server.url())
             .env(api::pod::RUN, &runner.run)
@@ -848,7 +848,7 @@ async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     };
     assert_eq!(*pushed, ToolStatus::Ok, "{output}");
     assert!(
-        output.contains("remote: Grateful's reviewer allowed this push: It is the change"),
+        output.contains("remote: The gratefulagents reviewer allowed this push: It is the change"),
         "{output}"
     );
     // Git knows the branch as pushed, which `gh pr create` goes by.
@@ -860,7 +860,7 @@ async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     // The commands never had the token.
     assert_eq!(
         printed.lines().take(2).collect::<Vec<_>>(),
-        ["token: added-by-grateful", "0"]
+        ["token: added-by-gratefulagents", "0"]
     );
     let bare = world.path("repos/private.git");
     let shown = std::process::Command::new("git")
@@ -951,8 +951,8 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
     let (_, output) = output_of(&events[2]);
     assert_eq!(refs(), before, "{output}");
     for said in [
-        "! [remote rejected] leak -> leak (refused by Grateful)",
-        "remote: Grateful did not let this push through. The reviewer that answers for the user refused it: The user said not to push.",
+        "! [remote rejected] leak -> leak (refused by gratefulagents)",
+        "remote: gratefulagents did not let this push through. The reviewer that answers for the user refused it: The user said not to push.",
         "It could not be checked against what the user said",
         "Ask the user whether to go ahead",
         "This is the user's to decide. Ask them whether to go ahead",
@@ -1045,7 +1045,7 @@ async fn a_subagent_reaches_github_through_the_same_gate() {
     let events = world.finished(&run).await;
     assert_eq!(refs(), before, "{events:#?}");
     assert!(
-        format!("{events:?}").contains("refused by Grateful"),
+        format!("{events:?}").contains("refused by gratefulagents"),
         "{events:#?}"
     );
     let requests = world.model.requests();
@@ -1100,7 +1100,7 @@ async fn gh_reaches_github_through_the_runner() {
     let events = world.finished(&run).await;
     let (_, output) = output_of(&events[2]);
     assert!(
-        output.contains("Grateful did not let this through. The reviewer that answers for the user refused it: Nobody asked for a star."),
+        output.contains("gratefulagents did not let this through. The reviewer that answers for the user refused it: Nobody asked for a star."),
         "{output}"
     );
     let signed = format!("Bearer {GITHUB}");
@@ -1640,7 +1640,11 @@ async fn a_command_cut_off_by_a_crash_is_never_run_again() {
     let requests = world.model.requests();
     assert_eq!(requests.len(), 2);
     // Its files were still there, so nothing to tell.
-    assert!(!requests[1].contains("From Grateful"), "{}", requests[1]);
+    assert!(
+        !requests[1].contains("From gratefulagents"),
+        "{}",
+        requests[1]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1698,7 +1702,9 @@ async fn a_pod_told_to_end_leaves_the_run_for_a_new_one() {
     assert_eq!(file, "hi\n", "a fresh clone");
     // The agent is told, before the user's new message, but nothing is saved.
     let request = &world.model.requests()[1];
-    let note = request.find("From Grateful, not the user").expect(request);
+    let note = request
+        .find("From gratefulagents, not the user")
+        .expect(request);
     assert!(note < request.find("Carry on").unwrap(), "{request}");
 }
 
@@ -2010,7 +2016,7 @@ async fn a_pod_waits_for_the_next_message() {
         .collect();
     assert!(efforts[..2].iter().all(|effort| effort.is_null()));
     assert!(efforts[2..].iter().all(|effort| **effort == "high"));
-    assert!(!requests.iter().any(|r| r.contains("From Grateful")));
+    assert!(!requests.iter().any(|r| r.contains("From gratefulagents")));
 }
 
 /// What a run in the cloud changed reaches the app through its pod, which
@@ -2335,7 +2341,11 @@ async fn a_new_pod_finds_the_files_of_the_last_one() {
     assert!(output.starts_with("changed\nmine\ntool\n"), "{output}");
     assert!(!world.git_asked.load(Ordering::Relaxed), "it cloned again");
     let requests = world.model.requests();
-    assert!(!requests[2].contains("From Grateful"), "{}", requests[2]);
+    assert!(
+        !requests[2].contains("From gratefulagents"),
+        "{}",
+        requests[2]
+    );
 }
 
 /// A pod's container, removed when this is dropped.
@@ -2376,7 +2386,7 @@ impl World {
         std::fs::create_dir_all(&secrets).unwrap();
         std::fs::write(secrets.join("token"), self.server.runner_token(runner)).unwrap();
         let outside = |url: &str| url.replace("127.0.0.1", "host.docker.internal");
-        let name = format!("grateful-next-pod-runner-{name}-{}", std::process::id());
+        let name = format!("gratefulagents-pod-runner-{name}-{}", std::process::id());
         let env = [
             (api::pod::SERVER, outside(self.server.url())),
             (api::pod::RUN, runner.run.clone()),

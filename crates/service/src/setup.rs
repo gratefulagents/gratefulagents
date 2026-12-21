@@ -1,5 +1,5 @@
-//! Grateful's setup, as one run's agent sees and changes it: the files in
-//! Grateful's home. The agent's own tools cannot reach them; it changes them
+//! The gratefulagents setup, as one run's agent sees and changes it: the files in
+//! the app's home. The agent's own tools cannot reach them; it changes them
 //! only through here, once the user has allowed each change.
 
 use std::path::{Path, PathBuf};

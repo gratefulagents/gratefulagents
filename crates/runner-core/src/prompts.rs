@@ -134,7 +134,7 @@ impl Prompt {
                 setup.skills().await.unwrap_or_default(),
             ),
             None => {
-                system.push(Section::template("Setup", "This run does not use the user's own Grateful setup (their MCP servers, \
+                system.push(Section::template("Setup", "This run does not use the user's own gratefulagents setup (their MCP servers, \
                     standing instructions and skills), and cannot change it. If they ask you to, say so plainly: \
                     they can do it in a run on their own computer."));
                 (None, Vec::new())
@@ -179,7 +179,7 @@ impl Prompt {
         let last = history.pop().expect("a step that asks follows a message");
         let context = (!self.context.is_empty()).then(|| {
             Message::user(format!(
-                "[From Grateful: standing and project context, not a new request]\n\n{}",
+                "[From gratefulagents: standing and project context, not a new request]\n\n{}",
                 join(&self.context)
             ))
         });

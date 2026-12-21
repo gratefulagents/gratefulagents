@@ -188,7 +188,7 @@ pub struct Scratch(PathBuf);
 impl Scratch {
     pub fn new() -> Result<Self> {
         let dir = std::env::temp_dir().canonicalize()?;
-        let dir = dir.join(format!("grateful-{}", Uuid::now_v7()));
+        let dir = dir.join(format!("gratefulagents-{}", Uuid::now_v7()));
         create_private(&dir.join("objects"))?;
         Ok(Self(dir))
     }

@@ -688,7 +688,7 @@ async fn servers_that_never_start_do_not_hold_up_the_run() {
     let fixture = Fixture::new(
         [says("I could not use them.")],
         json!({
-            "missing": {"command": "/nonexistent/grateful-test-server"},
+            "missing": {"command": "/nonexistent/gratefulagents-test-server"},
             "silent": ours("silent", &dir.path().join("silent"), json!({"startup_timeout_seconds": 1})),
             "t": ours("plain", &dir.path().join("log"), json!({})),
         }),
@@ -1169,7 +1169,7 @@ async fn authority() -> (String, Arc<Mutex<Authority>>) {
     (address, authority)
 }
 
-/// The user's browser: it follows the sign-in page back to Grateful, with
+/// The user's browser: it follows the sign-in page back to gratefulagents, with
 /// `error` in place of the code if the user refuses there.
 fn browse(page: String, error: Option<&'static str>) {
     tokio::spawn(async move {

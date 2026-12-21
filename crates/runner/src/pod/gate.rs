@@ -46,7 +46,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 /// What `GH_TOKEN` holds for commands: `gh` needs a token to try at all, and
 /// the gate puts the real one in its place.
-pub const STAND_IN: &str = "added-by-grateful";
+pub const STAND_IN: &str = "added-by-gratefulagents";
 /// Most of the start of a push read to find what it changes. Its pack follows.
 const MAX_COMMANDS: usize = 1 << 20;
 /// The most a change through the API may send, all of which the reviewer is
@@ -133,7 +133,7 @@ impl Gate {
             }
         }))];
         // Short, as a socket's path has to be.
-        let name = format!("grateful-gate-{}.sock", std::process::id());
+        let name = format!("gratefulagents-{}.sock", std::process::id());
         let path = std::env::temp_dir().join(name);
         let _ = std::fs::remove_file(&path);
         let socket = match UnixListener::bind(&path) {
@@ -275,7 +275,7 @@ async fn pass(State(shared): State<Arc<Shared>>, request: Request) -> Response {
     let Some(turn) = turn else {
         return refusal(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Grateful is not ready yet.",
+            "gratefulagents is not ready yet.",
         );
     };
     match shared.forward(&turn, request).await {
@@ -296,7 +296,7 @@ impl Shared {
                 host.to_str().ok().map(str::to_owned)
             })
             .unwrap_or_default();
-        let only = "Grateful's way to GitHub reaches GitHub alone.";
+        let only = "The gratefulagents GitHub proxy only accepts requests to GitHub.";
         let (part, base) =
             place(&host, &turn.github).ok_or_else(|| refusal(StatusCode::FORBIDDEN, only))?;
         let path = parts.uri.path_and_query().map_or("/", |path| path.as_str());
@@ -307,12 +307,13 @@ impl Shared {
             .iter()
             .any(|name| parts.headers.contains_key(*name))
         {
-            let message = "Grateful does not pass on a request that says it is another method.";
+            let message =
+                "gratefulagents does not pass on a request that says it is another method.";
             return Err(refusal(StatusCode::BAD_REQUEST, message));
         }
         let graphql = part == Part::Api && url.path().ends_with("/graphql");
         if graphql && method != Method::POST {
-            let message = "Grateful passes on GraphQL only as GitHub takes it: posted.";
+            let message = "gratefulagents passes on GraphQL only as GitHub takes it: posted.";
             return Err(refusal(StatusCode::BAD_REQUEST, message));
         }
         let mut body = body.into_data_stream();
@@ -327,7 +328,7 @@ impl Shared {
             let unread = || {
                 refusal(
                     StatusCode::FORBIDDEN,
-                    "Grateful could not read this push, so it did not let it through.",
+                    "gratefulagents could not read this push, so it did not let it through.",
                 )
             };
             if parts.headers.contains_key(header::CONTENT_ENCODING) {
@@ -354,7 +355,7 @@ impl Shared {
                     read = take(&mut body, MAX_BODY + 1, |_| false).await;
                     if read.len() > MAX_BODY {
                         let message =
-                            "Grateful did not let this through: it is too large to check.";
+                            "gratefulagents did not let this through: it is too large to check.";
                         return Err(refusal(StatusCode::PAYLOAD_TOO_LARGE, message));
                     }
                     if let Some(again) = again(&read, graphql)? {
@@ -366,7 +367,7 @@ impl Shared {
             if let Some(action) = action
                 && let Err(why) = self.judge(turn, action).await
             {
-                let message = format!("Grateful did not let this through. {why}");
+                let message = format!("gratefulagents did not let this through. {why}");
                 return Err(refusal(StatusCode::FORBIDDEN, &message));
             }
         }
@@ -414,7 +415,7 @@ impl Shared {
         let told = told.filter(|_| status.is_success()).map(|reason| {
             band(
                 2,
-                &format!("Grateful's reviewer allowed this push: {reason}\n"),
+                &format!("The gratefulagents reviewer allowed this push: {reason}\n"),
             )
         });
         let first = stream::iter(told.map(|told| Ok::<_, reqwest::Error>(Bytes::from(told))));
@@ -523,13 +524,13 @@ impl Shared {
 }
 
 impl Turn {
-    /// What Grateful tells the reviewer of where the run works.
+    /// What gratefulagents tells the reviewer of where the run works.
     fn about(&self) -> String {
         format!(
             "This run works in the cloud, in a clone of {repo} made from its branch {branch}, on \
              a machine of its own where commands run without a sandbox. They cannot write to \
-             GitHub except through Grateful, which asks you first: the action is such a write, \
-             which a command the agent ran is making with the user's GitHub token. Grateful \
+             GitHub except through gratefulagents, which asks you first: the action is such a write, \
+             which a command the agent ran is making with the user's GitHub token. gratefulagents \
              tells the agent that the files there are deleted some days after the run was last \
              used, so that when the user has not said what to do with finished changes, it is to \
              commit them to a new branch and push that: allow that unless the user or their \
@@ -793,7 +794,7 @@ fn again(body: &[u8], graphql: bool) -> Result<Option<Vec<u8>>, Response> {
         Some(value) if !graphql => Ok(serde_json::to_vec(&value).ok()),
         _ if graphql => Err(refusal(
             StatusCode::BAD_REQUEST,
-            "Grateful passes on GraphQL only as one JSON object, which it checks.",
+            "gratefulagents passes on GraphQL only as one JSON object, which it checks.",
         )),
         _ => Ok(None),
     }
@@ -829,7 +830,7 @@ fn refused_push(push: &Push, why: &str) -> Response {
     };
     let mut report = pkt(b"unpack ok\n");
     for update in &push.updates {
-        let line = format!("ng {} refused by Grateful{beside}\n", update.name);
+        let line = format!("ng {} refused by gratefulagents{beside}\n", update.name);
         report.extend(pkt(line.as_bytes()));
     }
     report.extend(b"0000");
@@ -837,7 +838,7 @@ fn refused_push(push: &Push, why: &str) -> Response {
         true => {
             let mut body = band(
                 2,
-                &format!("Grateful did not let this push through. {why}\n"),
+                &format!("gratefulagents did not let this push through. {why}\n"),
             );
             for chunk in report.chunks(BAND) {
                 body.extend(pkt(&[&[1u8][..], chunk].concat()));
@@ -1084,7 +1085,7 @@ mod tests {
             response.headers()[header::CONTENT_TYPE],
             "application/x-git-receive-pack-result"
         );
-        let plain = b"000eunpack ok\n0041ng refs/heads/fix refused by Grateful: The user said not to.\n0000";
+        let plain = b"000eunpack ok\n0047ng refs/heads/fix refused by gratefulagents: The user said not to.\n0000";
         let body = futures_util::FutureExt::now_or_never(axum::body::to_bytes(
             response.into_body(),
             usize::MAX,

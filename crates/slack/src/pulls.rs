@@ -121,7 +121,7 @@ impl<'a> Poll<'a> {
     fn new(token: &'a str, base: &'a str) -> Result<Self> {
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("grateful")
+            .user_agent("gratefulagents")
             .timeout(Duration::from_secs(5))
             .build()?;
         Ok(Self {

@@ -38,7 +38,7 @@ impl Local {
         self.enqueue(&format!("slash:{}",self.job_id(trigger)),&format!("{channel}:"),
             &json!({"type":"code_task","channel":channel,"value":link.run_id,"task":format!("{task}\n{args}").trim()})).await?;
         ack["payload"] =
-            json!({"response_type":"ephemeral","text":"Sent to Grateful on your Mac."});
+            json!({"response_type":"ephemeral","text":"Sent to gratefulagents on your Mac."});
         Ok(())
     }
 
@@ -156,7 +156,7 @@ impl Local {
             .post(
                 &self.im,
                 "",
-                "Grateful run",
+                "gratefulagents run",
                 vec![json!({"type":"section","text":literal(&text)})],
             )
             .await

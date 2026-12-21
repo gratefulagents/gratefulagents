@@ -366,7 +366,7 @@ mod tests {
             default_branch: "main".into(),
             pushed_at: None,
         };
-        let repos = [repo("acme/web"), repo("acme/grateful-next")];
+        let repos = [repo("acme/web"), repo("acme/gratefulagents")];
         let folders: Vec<PathBuf> = (0..9)
             .map(|at| format!("/code/folder-{at}").into())
             .chain(["/code/almanac".into()])
@@ -384,8 +384,8 @@ mod tests {
 
         let address = |name: &str| Goal::Repo(format!("https://github.com/{name}"));
         assert_eq!(
-            goals(&find("gratnext")),
-            [address("acme/grateful-next"), Goal::Other]
+            goals(&find("gratagents")),
+            [address("acme/gratefulagents"), Goal::Other]
         );
         // One not listed while nothing was typed.
         let almanac = Goal::Folder(folders[9].clone());

@@ -1,7 +1,7 @@
 //! Skills: folders with a SKILL.md of instructions for one kind of task, in
 //! the Agent Skills form (agentskills.io). The agent is told each one's name
 //! and description, and reads the rest when a task matches. The user's are in
-//! Grateful's home, a project's in `.agents/skills`, where other harnesses
+//! the gratefulagents home, a project's in `.agents/skills`, where other harnesses
 //! look too. A skill is only text and files: it grants nothing, whatever it
 //! says, and `allowed-tools` is not read.
 

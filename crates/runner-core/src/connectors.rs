@@ -1,5 +1,5 @@
 //! The directory: services the user connects with one click. Each is an MCP
-//! server its own company runs, which lets Grateful sign the user in through
+//! server its own company runs, which lets gratefulagents sign the user in through
 //! their browser with nothing to register or type first. A service that wants
 //! a key or an app of ours is not here; the user can still add it as a server.
 

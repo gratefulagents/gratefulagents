@@ -1,4 +1,4 @@
-//! One personal Slack app per Grateful installation. The connection belongs
+//! One personal Slack app per gratefulagents installation. The connection belongs
 //! here, not in a runner: it outlives pods and never lends them its tokens.
 
 mod actions;

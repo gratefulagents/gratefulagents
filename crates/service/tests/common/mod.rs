@@ -148,7 +148,7 @@ impl Ask {
         let first = input
             .iter()
             .filter_map(|item| item["content"][0]["text"].as_str())
-            .find(|text| !text.starts_with("[From Grateful: standing and project context,"));
+            .find(|text| !text.starts_with("[From gratefulagents: standing and project context,"));
         let who = if told.contains("You are a subagent") {
             Who::Subagent(first.unwrap_or_default().to_owned())
         } else if told.contains("You review one action") {

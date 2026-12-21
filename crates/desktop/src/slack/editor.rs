@@ -505,7 +505,7 @@ impl Editor {
             ),
             Step::Access => (
                 "Choose access",
-                "2 of 3  ·  Choose where Grateful can work",
+                "2 of 3  ·  Choose where gratefulagents can work",
                 "Continue",
             ),
             Step::Review => (

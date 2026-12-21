@@ -647,7 +647,7 @@ fn note(loaded: &Loaded, workspace: &repo::Workspace) -> Option<(usize, Event)> 
         .iter()
         .any(|event| matches!(event, Event::Assistant { calls, .. } if !calls.is_empty()));
     let text = format!(
-        "[From Grateful, not the user] The work goes on in a new place: {} is a fresh clone \
+        "[From gratefulagents, not the user] The work goes on in a new place: {} is a fresh clone \
          of {} at branch {}. Files changed before this point were changed in a copy that no \
          longer exists, so unless that work was pushed, it is not here. Check the files \
          before relying on anything done earlier, and redo what is missing if it is still \

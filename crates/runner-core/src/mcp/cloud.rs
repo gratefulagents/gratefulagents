@@ -1,5 +1,5 @@
 //! The user's web servers in the cloud. A pod reaches each through the
-//! Grateful server, which adds the headers and the sign-in the user gave, so
+//! gratefulagents server, which adds the headers and the sign-in the user gave, so
 //! no command in the pod can read them. Commands on the Mac stay there.
 //!
 //! The cloud keeps a sign-in of its own, made in the app, apart from the

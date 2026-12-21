@@ -75,7 +75,7 @@ pub fn card(
             run.branch
         )
     } else {
-        format!("Grateful  ·  {label}")
+        format!("gratefulagents  ·  {label}")
     };
     let mut steps = Vec::new();
     for (index, (seq, event)) in events.iter().enumerate() {

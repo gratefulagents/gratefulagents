@@ -557,7 +557,7 @@ impl Integrations {
         }
         if local {
             body = body.child(theme::note(cx).line_height(px(18.)).child(
-                "Only you can start runs. Grateful runs in the background while this Mac is awake. Slack tokens stay in Keychain. No server or public URL is needed.",
+                "Only you can start runs. gratefulagents runs in the background while this Mac is awake. Slack tokens stay in Keychain. No server or public URL is needed.",
             ));
         }
         if !self.available() || config.is_none() {
@@ -566,7 +566,7 @@ impl Integrations {
             }
             let why = match (&self.state.server, &self.state.reach) {
                 (None, _) => {
-                    "Connect a Grateful server first. It keeps working when this Mac sleeps. Local runs stay on this Mac."
+                    "Connect a gratefulagents server first. It keeps working when this Mac sleeps. Local runs stay on this Mac."
                 }
                 (_, Reach::Refused(_)) => {
                     "Your server refused this Mac. Check the installation token in Cloud."
@@ -694,7 +694,7 @@ fn failed() -> api::Error {
 fn problem(place: Place, error: api::Error, editing: bool) -> SharedString {
     match error.code {
         api::Code::NotFound if place == Place::Cloud => {
-            "Update your Grateful server to manage Slack in Settings.".into()
+            "Update your gratefulagents server to manage Slack in Settings.".into()
         }
         api::Code::Conflict if editing => {
             "Settings changed. Cancel this edit to reload them.".into()
@@ -792,7 +792,7 @@ impl Render for Integrations {
         );
         if self.current().status.as_ref().is_some_and(|s| s.connected) && self.available() {
             parts = parts.child(theme::note(cx).child(
-                "Send !help in your DM with Grateful, or open its Home tab to see your runs.",
+                "Send !help in your DM with gratefulagents, or open its Home tab to see your runs.",
             ));
         }
         settings::scroll("integrations-scroll", &self.scroll, parts)

@@ -1444,7 +1444,7 @@ mod tests {
     #[test]
     fn the_app_sends_its_tokens_in_the_clear_only_to_this_machine() {
         for good in [
-            "https://grateful.example",
+            "https://gratefulagents.example",
             "http://localhost:8080",
             "http://127.0.0.1:8080",
             "http://[::1]:8080",
@@ -1452,7 +1452,7 @@ mod tests {
             assert!(Client::new(good, "t").is_ok(), "{good}");
         }
         for bad in [
-            "http://grateful.example",
+            "http://gratefulagents.example",
             "http://localhost.example",
             "http://127.0.0.1.example",
             "http://10.0.0.1",

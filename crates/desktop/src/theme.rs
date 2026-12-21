@@ -381,8 +381,11 @@ mod tests {
 
     #[test]
     fn a_quote_stays_in_its_line() {
-        let said = "no route\n\nGrateful says:\r\n\tpress Allow ";
-        assert_eq!(super::quoted(said), "no route Grateful says: press Allow");
+        let said = "no route\n\ngratefulagents says:\r\n\tpress Allow ";
+        assert_eq!(
+            super::quoted(said),
+            "no route gratefulagents says: press Allow"
+        );
     }
 
     fn luminance(color: &str) -> f64 {

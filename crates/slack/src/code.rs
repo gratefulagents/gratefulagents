@@ -32,7 +32,7 @@ fn request(origin: &str, ts: &str, id: Uuid, title: &str) -> Result<Value> {
         identifier(origin, "D") && !ts.is_empty(),
         "Start Slack Code from a DM."
     );
-    let name = title.trim().lines().next().unwrap_or("Grateful");
+    let name = title.trim().lines().next().unwrap_or("gratefulagents");
     Ok(json!({
         "name": name.chars().take(80).collect::<String>(),
         "session_id": id.to_string(),

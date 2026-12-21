@@ -313,7 +313,7 @@ async fn an_allowed_command_runs_with_the_users_permissions() {
     assert!(fixture.path("other/new.txt").exists());
 }
 
-/// Only the user can let anything change Grateful's setup, so a command the
+/// Only the user can let anything change the gratefulagents setup, so a command the
 /// reviewer allowed goes beyond the sandbox, but not into our data.
 #[cfg(target_os = "macos")]
 #[tokio::test]
@@ -533,7 +533,7 @@ async fn edits_outside_the_project_ask_first() {
         .await;
     assert_eq!(status, ToolStatus::Ok, "{output}");
 
-    // Grateful's own data changes only through change_setup, which shows the
+    // gratefulagents' own data changes only through change_setup, which shows the
     // user what it saves, so a patch to it is not even asked about.
     let ours = add(Path::new("../home/mcp.json"));
     let question = fixture.tools.question(&call("apply_patch", ours.clone()));

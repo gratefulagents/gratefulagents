@@ -24,7 +24,7 @@ December 17, 2026 · Based on the vendors’ documentation and release notes, no
 | [Amp](https://ampcode.com/docs/integrations/slack) | The thread starter can approve one tool call or grant thread-scoped access. A collaborator without access can ask the starter for control rather than silently taking over. |
 | [OpenCode](https://opencode.ai/console/integrations/slack) | A mention, DM or message shortcut starts work. A web session can also post to Slack; **Link session to thread** makes that thread a two-way continuation. |
 
-## What Grateful takes from engg-operator
+## What gratefulagents takes from engg-operator
 
 Reviewed the sibling project's `user-docs/docs/integrations/slack.md`, `platform-app/frontend/src/lib/slackManifest.ts`, `cmd/agent/slack_*` and `internal/slack/`. The [implementation guide](slack.md) describes the behavior here, not a second copy of the operator's installation model.
 
@@ -32,7 +32,7 @@ Reviewed the sibling project's `user-docs/docs/integrations/slack.md`, `platform
 | --- | --- |
 | Keep one run per thread. Mention once in a channel, then reply normally. Use `!aside` for people-only replies, `!new` for a clean start. | Matches engg-operator's steering and 12-hour default. A correction during a long test should reach the agent, not launch another checkout. |
 | Keep explicit checkout selection, bounded thread quotes, screenshots, small text files, a single edited progress card and native Stop. | A report, its evidence, and the resulting work stay together. Code and tool details do not belong in a shared progress message. |
-| Separate permission to **start work**, permission to **run a tool**, and permission to **publish a reply**. | Grateful uses one person's cloud installation, not separate project credentials. A teammate can propose a task but cannot spend the owner's access without a private, single-use decision. A reply draft alone would be too late. |
+| Separate permission to **start work**, permission to **run a tool**, and permission to **publish a reply**. | gratefulagents uses one person's cloud installation, not separate project credentials. A teammate can propose a task but cannot spend the owner's access without a private, single-use decision. A reply draft alone would be too late. |
 | Use Home as the owner's dashboard. Add message shortcuts, private diff review and editable test and PR requests. | Borrow the context-menu entry from OpenHands, the in-place checklist from Claude and Factory, and the review loop from Copilot. No need to set up a public callback or a second web console. |
 | Let the owner link a cloud run to a new DM, and monitor PRs and checks privately. | Like OpenCode's two-way handoff, the thread and desktop drive the same run. Linking doesn't replay old output into Slack. |
 | Use an internal app on the server, not one connector per project or pod. | The server already owns the run state and can deliver approvals and GitHub notifications after the runner exits. One Socket Mode reader per database prevents replicas competing for events. |

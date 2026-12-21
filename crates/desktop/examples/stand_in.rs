@@ -1,4 +1,4 @@
-//! A stand-in for a Grateful server, to try the app against: the in-memory
+//! A stand-in for a gratefulagents server, to try the app against: the in-memory
 //! server on a local port, with a scripted runner for each run in place of
 //! pods and a model. Nothing leaves this machine.
 //!

@@ -1,6 +1,6 @@
 //! What the agent can do: run a command, read a file, look at an image, edit
 //! files, search the web, use the tools of MCP servers, and see and change
-//! Grateful's own setup.
+//! the gratefulagents setup.
 
 mod web;
 
@@ -106,7 +106,7 @@ pub struct Tools {
     pub rules: Vec<Rule>,
     /// The run's MCP servers.
     pub mcp: Arc<Servers>,
-    /// Grateful's own setup, where the agent may change it.
+    /// The gratefulagents setup, where the agent may change it.
     pub setup: Option<setup::Shared>,
     /// The user's access to GitHub, where nothing of theirs signs commands
     /// in: in a pod. No output shows its token.
@@ -126,7 +126,7 @@ pub enum Reach {
     Sandbox,
     /// As far as the user's own permissions, because it was allowed.
     Full,
-    /// As `Full`, because the reviewer allowed it, except that Grateful's own
+    /// As `Full`, because the reviewer allowed it, except that gratefulagents' own
     /// data stays shut: only the user may let anything change that.
     Reviewed,
 }
@@ -167,7 +167,7 @@ impl Question {
 
 impl Tools {
     /// What has to be allowed before running `call`, if anything, including
-    /// a change to Grateful's setup, which only the user may allow.
+    /// a change to the gratefulagents setup, which only the user may allow.
     pub async fn asks(&self, call: &Call) -> Option<Question> {
         match (&self.setup, call.name.as_str()) {
             (Some(setup), setup::CHANGE) => {
@@ -183,7 +183,7 @@ impl Tools {
     }
 
     /// What has to be allowed before running `call`, if anything, except a
-    /// change to Grateful's setup.
+    /// change to the gratefulagents setup.
     pub fn question(&self, call: &Call) -> Option<Question> {
         let question = self.limits(call)?;
         Some(Question {
@@ -233,7 +233,7 @@ impl Tools {
                 if free {
                     reason.push_str(
                         " It would run with no sandbox at all, so nothing would keep it from \
-                         your Grateful sign-ins and setup.",
+                         your gratefulagents sign-ins and setup.",
                     );
                 }
                 Some(Question {
@@ -295,7 +295,7 @@ impl Tools {
 
     /// The files `patch` changes that need the user's permission, by where
     /// they really are: a link must not pass for a file in the project.
-    /// Grateful's own files need more than that, so they are not among them.
+    /// gratefulagents' own files need more than that, so they are not among them.
     fn outside(&self, sandbox: &Sandbox, patch: &str) -> Result<Vec<String>> {
         Ok(patch::files(patch)?
             .into_iter()
@@ -557,9 +557,9 @@ const NESTED: [&str; 2] = [
     "sandbox initialization failed: Operation not permitted",
 ];
 const SANDBOXES_ITSELF: &str = "[This command makes a sandbox of its own, which it cannot do \
-    inside Grateful's. If it has an option to leave its own out, as swift build has \
+    inside the gratefulagents sandbox. If it has an option to leave its own out, as swift build has \
     --disable-sandbox, use that. Otherwise run it again with sandbox_permissions set to \
-    require_user: the user decides, and it runs without Grateful's sandbox.]";
+    require_user: the user decides, and it runs without the gratefulagents sandbox.]";
 
 /// The program that `printed` says did not start, if it is one that macOS
 /// starts in no sandbox, whatever that allows: those that run with the rights
@@ -779,7 +779,7 @@ impl Tools {
         let command = self.hide(line(&session.command));
         let over = over(session.id, &how);
         let text = format!(
-            "[From Grateful, not the user] A command that was left running ended: {command}\n\
+            "[From gratefulagents, not the user] A command that was left running ended: {command}\n\
              {printed}{}\n[{over}]\n{}",
             if cut { LEFT_BEHIND } else { "" },
             match alone {
@@ -831,7 +831,7 @@ impl Tools {
             output.push_str(&format!(
                 "\n[macOS never starts {program} in a sandbox, as it runs with the system's own rights. \
                  Do without it if you can. Otherwise run this again with sandbox_permissions set \
-                 to {ASK_USER}: the user decides, and it runs without Grateful's sandbox.]"
+                 to {ASK_USER}: the user decides, and it runs without the gratefulagents sandbox.]"
             ));
         }
         Ok((status, output))
@@ -965,7 +965,7 @@ impl Tools {
         if let Some(sandbox) = &self.sandbox {
             ensure!(
                 sandbox.may_read(&path),
-                "{} is Grateful's own data, which the agent may not read",
+                "{} is gratefulagents' own data, which the agent may not read",
                 path.display()
             );
         }
@@ -1055,14 +1055,14 @@ impl Tools {
         sandbox: Option<&Sandbox>,
     ) -> Result<(ToolStatus, String)> {
         let ApplyPatch { patch } = arguments(call)?;
-        // Not even with the user's permission: Grateful's setup changes only
+        // Not even with the user's permission: the gratefulagents setup changes only
         // through change_setup, which shows them what it saves.
         if let Some(own) = &self.sandbox {
             for file in patch::files(&patch)? {
                 let path = self.workspace.join(file);
                 ensure!(
                     !own.is_ours(&path),
-                    "{} is Grateful's own data, which the agent may not change; use change_setup",
+                    "{} is gratefulagents' own data, which the agent may not change; use change_setup",
                     path.display()
                 );
             }

@@ -1,4 +1,4 @@
-//! Grateful's own setup, as the agent sees and changes it when the user asks:
+//! The gratefulagents setup, as the agent sees and changes it when the user asks:
 //! their MCP servers, their standing instructions, their skills and the model
 //! new runs use, through the tools `setup` and `change_setup`.
 //!
@@ -39,8 +39,8 @@ const SIGN_IN: Duration = Duration::from_secs(300);
 const MAX_INSTRUCTION: usize = 2 * 1024;
 const MAX_INSTRUCTIONS: usize = 16 * 1024;
 
-/// Where the agent finds and changes Grateful's setup. On a laptop it is the
-/// files in Grateful's home; in a pod it will be the server.
+/// Where the agent finds and changes the gratefulagents setup. On a laptop it is the
+/// files in the app's home; in a pod it will be the server.
 #[async_trait::async_trait]
 pub trait Setup: Send + Sync {
     /// What is set up now, as the agent is told it.
@@ -188,17 +188,17 @@ pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             SHOW,
-            "Show Grateful's setup (MCP servers, standing instructions, skills, defaults) and a \
-             guide to what Grateful can do and how to set it up. Call it before answering \
-             questions about Grateful or changing its setup.",
+            "Show the current setup (MCP servers, standing instructions, skills, defaults) and \
+             a guide to using and configuring gratefulagents. Call it before answering questions \
+             about gratefulagents or changing its setup.",
             json!({"type": "object", "properties": {}}),
         ),
         tool(
             CHANGE,
             &format!(
-                "Ask the user to make one change to Grateful's setup. They see exactly what would \
-                 be saved, and decide. When what the user asked for needs one of these services \
-                 and you have no tools for it, offer it with connect: {directory}."
+                "Ask the user to approve one change to the gratefulagents setup. They see exactly \
+                 what would be saved. If their request needs one of these services and you have \
+                 no tools for it, offer it with connect: {directory}."
             ),
             json!({
                 "type": "object",
@@ -261,7 +261,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             );
             let Connector { title, .. } = connector;
             let reason = format!(
-                "Connect {title}, for every run? Grateful opens {title}'s sign-in page in your \
+                "Connect {title}, for every run? gratefulagents opens {title}'s sign-in page in your \
                  browser. Once you sign in there, the agent can use {title} with your account, \
                  and the reviewer checks each call."
             );
@@ -292,7 +292,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             };
             let risk = match server.command {
                 Some(_) => {
-                    "Its command runs outside Grateful's sandbox, with your permissions, \
+                    "Its command runs outside the gratefulagents sandbox, with your permissions, \
                      whenever a run starts."
                 }
                 None => "Runs will connect to this address and send it what the agent asks.",
@@ -313,7 +313,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             if !secrets.is_empty() {
                 reason.push_str(
                     " Type each value it needs below: it is kept for you alone, apart from the \
-                     settings, on this computer and on your Grateful server if you have one, \
+                     settings, on this computer and on your gratefulagents server if you have one, \
                      and the agent never sees it.",
                 );
             }
@@ -342,7 +342,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
                 "{name} is a command, which has no sign-in"
             );
             let reason = format!(
-                "Sign in to your MCP server {name}? Grateful opens its sign-in page in your \
+                "Sign in to your MCP server {name}? gratefulagents opens its sign-in page in your \
                  browser. Once you sign in there, the agent can use {name} with your account, \
                  and the reviewer checks each call."
             );
@@ -422,7 +422,7 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             if *no_sandbox {
                 reason.push_str(
                     " It would run with no sandbox at all, so nothing would keep it from your \
-                     Grateful sign-ins and setup.",
+                     gratefulagents sign-ins and setup.",
                 );
             }
             let shown: Vec<String> = rules.iter().map(Rule::shown).collect();
@@ -802,7 +802,7 @@ pub fn looks_secret(text: &str) -> bool {
     })
 }
 
-/// What the agent is told of Grateful, when it asks.
+/// What the agent is told of gratefulagents, when it asks.
 pub const GUIDE: &str = include_str!("prompts/setup.md");
 
 /// A [`Setup`] shared by the run's tools.

@@ -100,7 +100,7 @@ if review:
     assert json.loads(args[args.index('--json-schema') + 1])['type'] == 'object'
 else:
     assert '--effort=high' in args and '--tools=' in args and 'WebSearch' not in repr(args)
-    send(type='control_request',request_id='list',request={'subtype':'mcp_message','server_name':'grateful','message':{'id':2,'method':'tools/list'}})
+    send(type='control_request',request_id='list',request={'subtype':'mcp_message','server_name':'gratefulagents','message':{'id':2,'method':'tools/list'}})
     rpc = read()['response']['response']['mcp_response']
     tools = {t['name']: t['inputSchema'] for t in rpc['result']['tools']}
     assert rpc['id'] == 2 and 'shell' in tools and tools['web_search']['required'] == ['query']
@@ -124,7 +124,7 @@ def stop(reason):
     event('message_stop')
 start()
 if prompt in ['tool','unknown','search','hosted','cut off']:
-    tool = {'tool':'mcp__grateful__shell','unknown':'Bash','search':'mcp__grateful__web_search','hosted':'WebSearch','cut off':'mcp__grateful__shell'}[prompt]
+    tool = {'tool':'mcp__gratefulagents__shell','unknown':'Bash','search':'mcp__gratefulagents__web_search','hosted':'WebSearch','cut off':'mcp__gratefulagents__shell'}[prompt]
     event('content_block_start',index=0,content_block={'type':'tool_use','id':'tool-1','name':tool,'input':{}})
     args = {'query':'test'} if prompt == 'search' else {'command':'pwd'}
     event('content_block_delta',index=0,delta={'type':'input_json_delta','partial_json':json.dumps(args)})
@@ -649,7 +649,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
         names = [t['name'] for t in body.get('tools',[])]
         if mode == 'review': assert 'StructuredOutput' in names
         else:
-            assert 'mcp__grateful__shell' in names and 'Bash' not in names
+            assert 'mcp__gratefulagents__shell' in names and 'Bash' not in names
             assert body['output_config']['effort'] == 'high'
         if mode == 'error':
             self.send_response(400)
@@ -665,7 +665,7 @@ class Fake(http.server.BaseHTTPRequestHandler):
             self.wfile.write(('event: '+kind+'\ndata: '+row+'\n\n').encode())
         emit('message_start',message={'id':'msg_test','type':'message','role':'assistant','model':body['model'],'content':[],'usage':{'input_tokens':42,'output_tokens':0},'stop_reason':None,'stop_sequence':None})
         if mode in ('tool','review') and 'tool_result' not in str(body['messages']):
-            name = 'StructuredOutput' if mode == 'review' else 'mcp__grateful__shell'
+            name = 'StructuredOutput' if mode == 'review' else 'mcp__gratefulagents__shell'
             value = {'decision':'ask','reason':'check'} if mode == 'review' else {'command':'pwd'}
             emit('content_block_start',index=0,content_block={'type':'tool_use','id':'toolu_test','name':name,'input':{}})
             emit('content_block_delta',index=0,delta={'type':'input_json_delta','partial_json':json.dumps(value)})

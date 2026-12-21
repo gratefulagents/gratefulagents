@@ -134,7 +134,7 @@ impl Sandbox {
         })
     }
 
-    /// Whether `path` is in Grateful's own data.
+    /// Whether `path` is in gratefulagents' own data.
     pub fn is_ours(&self, path: &Path) -> bool {
         real(path).is_some_and(|path| path.starts_with(&self.private))
     }

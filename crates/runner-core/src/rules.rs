@@ -21,7 +21,7 @@ pub struct Rule {
     /// Whether it covers the command with any more words after these.
     pub more: bool,
     /// Whether the command runs with no sandbox at all, as the user allowed,
-    /// rather than one that keeps Grateful's own data shut.
+    /// rather than one that keeps gratefulagents' own data shut.
     pub free: bool,
 }
 

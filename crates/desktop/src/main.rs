@@ -54,6 +54,8 @@ use service::Service;
 use crate::cloud::Cloud;
 use crate::runs::Runs;
 
+const APP_NAME: &str = env!("CARGO_BIN_NAME");
+
 // The app's own icons, beside the components'.
 gpui_kit::assets::icon_assets!(
     Icons,
@@ -153,6 +155,7 @@ fn main() -> Result<()> {
             ..TitleBar::window_options()
         };
         if let Some(titlebar) = &mut options.titlebar {
+            titlebar.title = Some(APP_NAME.into());
             titlebar.traffic_light_position = Some(point(px(15.), px(15.)));
         }
         match runs {
@@ -249,10 +252,10 @@ fn menus(cx: &mut App) {
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.set_menus([
-        Menu::new("Grateful").items([
+        Menu::new(APP_NAME).items([
             MenuItem::action("Settings…", accounts::OpenSettings),
             MenuItem::separator(),
-            MenuItem::action("Quit Grateful", Quit),
+            MenuItem::action("Quit gratefulagents", Quit),
         ]),
         Menu::new("Run").items([
             MenuItem::action("New Run", app::NewRun),
@@ -316,7 +319,7 @@ impl Render for Failed {
                         div()
                             .text_size(px(20.))
                             .font_semibold()
-                            .child("Grateful could not start"),
+                            .child("gratefulagents could not start"),
                     )
                     .child(why),
             )

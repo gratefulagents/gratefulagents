@@ -198,7 +198,7 @@ impl Api {
             // What is sent holds the token, so it goes nowhere else.
             .redirect(reqwest::redirect::Policy::none())
             // GitHub answers nobody who does not say what they are.
-            .user_agent("grateful")
+            .user_agent("gratefulagents")
             .timeout(TIME)
             .build()?;
         Ok(Self {

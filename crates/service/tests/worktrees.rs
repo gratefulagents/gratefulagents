@@ -487,7 +487,7 @@ async fn ignored_files_a_project_needs_come_along() {
     assert_eq!(read(copy.join(".grateful/mcp.json")), "{}\n");
     assert!(!copy.join("target").exists() && !copy.join("keys").exists());
 
-    // The project's own list says it all, except for what Grateful reads.
+    // The project's own list says it all, except for what gratefulagents reads.
     write(
         web.join(".worktreeinclude"),
         "*.pem\n/README.md\nnotes.txt\n",

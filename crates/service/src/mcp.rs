@@ -1,6 +1,6 @@
 //! The MCP servers the user added, and the project ones they trust.
 //!
-//! The user's own servers are in `mcp.json` in Grateful's home. A project
+//! The user's own servers are in `mcp.json` in the gratefulagents home. A project
 //! can list servers in `.grateful/mcp.json`, but starting one runs a command
 //! the project chose, so one starts only once the user trusts it exactly as
 //! it is written: a changed command has to be trusted again.
@@ -320,7 +320,7 @@ impl Service {
 }
 
 const UNTRUSTED: &str =
-    "it is this project's, and has to be trusted as it is now, under Plugins in Grateful";
+    "it is this project's, and has to be trusted as it is now, under Plugins in gratefulagents";
 
 fn key(workspace: &Path) -> String {
     workspace.display().to_string()

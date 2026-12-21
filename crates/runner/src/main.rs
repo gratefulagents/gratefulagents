@@ -17,7 +17,7 @@ use runner_core::{Provider, claude, model};
 use service::{McpServer, Service, Update};
 
 #[derive(Parser)]
-#[command(about = "Runs the Grateful agent")]
+#[command(about = "Run gratefulagents from the command line")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -338,7 +338,7 @@ async fn mcp(service: &Service, command: Mcp) -> Result<()> {
             service.add_mcp_server(&name, server.clone())?;
             if server.command.is_some() {
                 println!(
-                    "Added {name}. Its command runs outside Grateful's sandbox, with your permissions, \
+                    "Added {name}. Its command runs outside the gratefulagents sandbox, with your permissions, \
                      while a run works. Each call to one of its tools asks you first."
                 );
             } else {
@@ -369,7 +369,7 @@ async fn mcp(service: &Service, command: Mcp) -> Result<()> {
                 "{name} is one of yours, which needs no trust"
             );
             println!(
-                "{name} is set up as:\n{}\n\nIt runs outside Grateful's sandbox, with your permissions.",
+                "{name} is set up as:\n{}\n\nIt runs outside the gratefulagents sandbox, with your permissions.",
                 found.server.settings()
             );
             ensure!(
@@ -560,7 +560,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 Event::Reported { text, .. } => {
                     let first = text.lines().next().unwrap_or_default();
                     let what = first
-                        .trim_start_matches(runner_core::subagents::FROM_GRATEFUL)
+                        .trim_start_matches(runner_core::subagents::FROM_APP)
+                        .trim_start_matches("[From Grateful, not the user]") // Saved reports.
                         .trim();
                     writeln!(out, "[{what}]")?;
                 }

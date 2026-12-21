@@ -38,7 +38,7 @@ impl Slack<'_> {
             body["title"] = json!(if link.channel == self.im || link.code() {
                 api::title(title)
             } else {
-                "Grateful run".into()
+                "gratefulagents run".into()
             });
         }
         let _ = self.web.call("agents.sessions.setStatus", body).await;
@@ -177,7 +177,7 @@ impl Slack<'_> {
                     suspended = true;
                 } else if sensitive(text) {
                     self.dm(
-                        "I withheld a reply that may contain credentials. Review it in Grateful.",
+                        "I withheld a reply that may contain credentials. Review it in gratefulagents.",
                     )
                     .await?;
                 } else {
@@ -191,7 +191,7 @@ impl Slack<'_> {
                     Status::Interrupted => "The runner disconnected. Reply to restart it.",
                     Status::Stopped => "Stopped. Reply when you want me to continue.",
                     Status::Failed => {
-                        "The run failed. Check the sign-in and checkout in Grateful, then reply to retry."
+                        "The run failed. Check the sign-in and checkout in gratefulagents, then reply to retry."
                     }
                     _ => "Finished without a written answer. Reply to continue.",
                 };

@@ -1,6 +1,6 @@
 apiVersion: v2
-name: grateful
-description: The Grateful server, which runs each agent in a pod of its own.
+name: gratefulagents
+description: The gratefulagents server, which runs each agent in a pod of its own.
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

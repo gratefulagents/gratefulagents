@@ -1,6 +1,6 @@
 ---
 name: dogfood
-description: Build, debug, test, visually inspect or prepare a release of Grateful from inside Grateful itself.
+description: Build, debug, test, visually inspect or prepare a release of gratefulagents from inside gratefulagents itself.
 ---
 
 Start with `git status -sb` and `make doctor`. Check space before a cold build, especially before Docker builds. Keep concurrent work separate. Use temporary repositories, made-up model responses and local servers by default. Leave the user's running app alone.
@@ -9,7 +9,7 @@ For manual debugging, use a real sign-in only when the user explicitly asks for 
 
 ## Build and test
 
-`make dogfood` runs the full local loop in a terminal on a graphical Mac. Inside Grateful, run the commands separately so each gets only its own permissions. Tests on macOS start sandboxes of their own: use the permission in AGENTS.md unless the command is already allowed. No setup changes are needed.
+`make dogfood` runs the full local loop in a terminal on a graphical Mac. Inside gratefulagents, run the commands separately so each gets only its own permissions. Tests on macOS start sandboxes of their own: use the permission in AGENTS.md unless the command is already allowed. No setup changes are needed.
 
 1. `cargo build --locked --workspace`. For a quick iteration, `cargo check --locked -p <crate>` and `cargo test --locked -p <crate> <filter> -- --nocapture`. For a failure, reduce to one test and use `-- --exact --nocapture --test-threads=1` with its full name. For a debugger, `cargo test --locked -p <crate> --no-run` prints the binaries for `lldb -- <test-binary> <full-name> --exact`. Use a test binary, not the user's desktop process.
 2. Run the three checks in AGENTS.md. Do not supply a live `TEST_DATABASE_URL`. `make check` clears it and the test kubeconfig. The workspace includes CLI, local service, provider, sandbox, simulated pod, Git and API contract tests; it does **not** count as a Postgres or Kind run.

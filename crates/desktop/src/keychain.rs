@@ -12,10 +12,8 @@ pub trait Keychain: Send + Sync + 'static {
     fn delete(&self, server: &str) -> Result<()>;
 }
 
-/// The keychain item's name. Its account is the server's address.
-const ITEM: &str = "Grateful server install token";
-/// Its name for GitHub, whose account is [`GITHUB`].
-const GITHUB_ITEM: &str = "Grateful GitHub token";
+/// Older installs saved tokens under this service prefix.
+const OLD_NAME: &str = "Grateful";
 /// What stands for GitHub in place of a server's address.
 pub const GITHUB: &str = "github.com";
 
@@ -38,38 +36,49 @@ impl service::SlackStore for Slack {
 /// Keychain Services on macOS, and the system's own store elsewhere.
 pub struct System;
 
-fn entry(server: &str) -> Result<keyring::Entry> {
+fn entry(app: &str, server: &str) -> Result<keyring::Entry> {
     let item = if server == GITHUB {
-        GITHUB_ITEM
+        "GitHub token"
     } else if server.starts_with("slack:") {
-        "Grateful Slack connection"
+        "Slack connection"
     } else {
-        ITEM
+        "server install token"
     };
-    keyring::Entry::new(item, server).context("could not use the keychain")
+    keyring::Entry::new(&format!("{app} {item}"), server).context("could not use the keychain")
+}
+
+fn remove(app: &str, server: &str) -> Result<()> {
+    match entry(app, server)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(error).context("could not remove the token from the keychain"),
+    }
 }
 
 impl Keychain for System {
     fn get(&self, server: &str) -> Result<Option<String>> {
-        match entry(server)?.get_password() {
-            Ok(token) => Ok(Some(token)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(error) => Err(error).context("could not read the token from the keychain"),
+        for app in [crate::APP_NAME, OLD_NAME] {
+            match entry(app, server)?.get_password() {
+                Ok(token) => return Ok(Some(token)),
+                Err(keyring::Error::NoEntry) => continue,
+                Err(error) => {
+                    return Err(error).context("could not read the token from the keychain");
+                }
+            }
         }
+        Ok(None)
     }
 
     fn set(&self, server: &str, token: &str) -> Result<()> {
-        let entry = entry(server)?;
-        entry
+        entry(crate::APP_NAME, server)?
             .set_password(token)
-            .context("could not keep the token in the keychain")
+            .context("could not keep the token in the keychain")?;
+        remove(OLD_NAME, server)
     }
 
     fn delete(&self, server: &str) -> Result<()> {
-        match entry(server)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(error) => Err(error).context("could not remove the token from the keychain"),
-        }
+        // Don't let a failed sign-out bring an old token back into use.
+        remove(OLD_NAME, server)?;
+        remove(crate::APP_NAME, server)
     }
 }
 

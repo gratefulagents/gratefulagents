@@ -138,7 +138,7 @@ impl PushEnvironment {
             }
             if reserved(name) {
                 return Err(bad(format!(
-                    "{name} is Grateful's own, so it cannot be set."
+                    "{name} is gratefulagents' own, so it cannot be set."
                 )));
             }
             if self.variables.contains_key(name) && self.secrets.contains_key(name) {
@@ -222,7 +222,7 @@ mod tests {
             with("1X"),
             with("A-B"),
             with("GH_TOKEN"),
-            with("Grateful_Server"),
+            with("grateful_Server"),
             with("PATH"),
             with("NPM_TOKEN"),
             PushEnvironment {
