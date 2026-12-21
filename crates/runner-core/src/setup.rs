@@ -803,7 +803,7 @@ pub fn looks_secret(text: &str) -> bool {
 }
 
 /// What the agent is told of Grateful, when it asks.
-pub const GUIDE: &str = include_str!("setup.md");
+pub const GUIDE: &str = include_str!("prompts/setup.md");
 
 /// A [`Setup`] shared by the run's tools.
 pub type Shared = Arc<dyn Setup>;

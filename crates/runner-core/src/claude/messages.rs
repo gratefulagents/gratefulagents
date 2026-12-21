@@ -207,6 +207,10 @@ pub(crate) fn review(request: CompletionRequest, schema: Value) -> CompletionReq
     }}}))
 }
 
+pub(crate) fn stream_request(request: CompletionRequest) -> CompletionRequest {
+    request.preamble(IDENTITY).max_tokens(16_384)
+}
+
 pub(crate) fn stream(
     access: &AuthContext,
     id: &str,
@@ -240,7 +244,7 @@ pub(crate) fn stream(
         .with_prompt_caching()
         .with_tool_input_streaming(ToolInputStreaming::Off);
     Model::new(wire, DynHttpClient::new(MessagesHttp(http)))
-        .stream(request.preamble(IDENTITY).max_tokens(16_384))
+        .stream(stream_request(request))
         .map_err(Box::new)
 }
 

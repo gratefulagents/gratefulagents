@@ -189,6 +189,84 @@ async fn now(service: &Service, run: &Run) -> Run {
 }
 
 #[tokio::test]
+async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // A nonblocking writer can open a FIFO only once its reader has started.
+    // Keep the first reader blocked until we can prove the second is reading.
+    async fn writer(path: &Path) -> std::fs::File {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(path)
+            {
+                Ok(file) => return file,
+                Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    let read = |id, path: &str| calls(id, "read_file", json!({"path":path}));
+    let patch = "*** Begin Patch\n*** Add File: created\n+after\n*** End Patch";
+    let fixture = Fixture::new([
+        reply(&[
+            read("a", "first"),
+            read("b", "second"),
+            read("before", "created"),
+            calls("edit", "apply_patch", json!({"patch":patch})),
+            read("after", "created"),
+        ]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let first = fixture.workspace.path().join("first");
+    let second = fixture.workspace.path().join("second");
+    for pipe in [&first, &second] {
+        nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    }
+    let run = fixture.start("Read and edit").await;
+    let mut a = writer(&first).await;
+    let b = tokio::time::timeout(Duration::from_secs(5), writer(&second)).await;
+    let overlapped = b.is_ok();
+    // Release both readers even if the implementation was serial.
+    if let Ok(mut b) = b {
+        b.write_all(b"second").unwrap();
+    }
+    assert!(!fixture.workspace.path().join("created").exists());
+    a.write_all(b"first").unwrap();
+    drop(a);
+    if !overlapped {
+        drop(writer(&second).await);
+    }
+    let updates = until(&fixture.service, &run, finished).await;
+    assert!(overlapped);
+    let results: Vec<_> = saved(&updates)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } => Some((call_id.as_str(), *status, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results.iter().map(|r| r.0).collect::<Vec<_>>(),
+        ["a", "b", "before", "edit", "after"]
+    );
+    assert!(results[0].2.contains("first") && results[1].2.contains("second"));
+    assert_eq!(results[2].1, ToolStatus::Error);
+    assert_eq!(results[3].1, ToolStatus::Ok);
+    assert!(results[4].2.contains("after"));
+}
+
+#[tokio::test]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_run_edits_a_file_checks_it_and_answers() {
     let patch = "*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch";

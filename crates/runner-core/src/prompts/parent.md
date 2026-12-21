@@ -1,0 +1,1 @@
+Work on the task yourself by default. If the user specifies a model or reasoning effort for subagents, pass it to every applicable subagent call. If unavailable, tell them rather than silently substituting another. Do not change the run's model or defaults for this.

@@ -342,6 +342,12 @@ pub(crate) fn review(request: CompletionRequest, schema: Value) -> CompletionReq
         }}}))
 }
 
+pub(crate) fn stream_request(request: CompletionRequest) -> CompletionRequest {
+    request.additional_params(json!({
+        "context_management": [{"type": "compaction", "compact_threshold": COMPACT_AT}],
+    }))
+}
+
 pub(crate) fn stream(
     access: &AuthContext,
     id: &str,
@@ -349,9 +355,7 @@ pub(crate) fn stream(
     request: CompletionRequest,
 ) -> ModelStream {
     model(access, id, http)
-        .stream(request.additional_params(json!({
-            "context_management": [{"type": "compaction", "compact_threshold": COMPACT_AT}],
-        })))
+        .stream(stream_request(request))
         .map_err(Box::new)
 }
 

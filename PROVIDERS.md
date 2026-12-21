@@ -8,6 +8,18 @@ In the CLI, use `runner login chatgpt` and `runner login claude` separately. Cho
 
 The saved model selects the provider: `claude-` IDs use Claude Code; existing ChatGPT model IDs keep working. If only one account is available, a **new** run with no explicit model can use it. A saved run or explicit model never silently switches subscriptions. Changing the model explicitly sends the next turn, including the portable conversation history, to the selected provider.
 
+## Inspect the prompt
+
+```sh
+runner debug prompt --dir .
+runner debug prompt --model claude-sonnet-4-6 --json
+runner debug prompt --subagent --json
+```
+
+This previews the first request in a local folder. It reads the saved defaults, command rules, standing instructions, project `AGENTS.md` and skill listings. It doesn't open the run database, sign in, start MCP servers, execute a command in the project or call a model. The summary measures sections before redaction. The token count is a rough estimate (four bytes per token), not provider usage. `--json` includes the redacted Responses body or Claude Code system file text, input and SDK tool definitions. Paths, rules, skill listings and editable instructions are replaced with labels. Model IDs and effort settings are visible. No live model catalogue, MCP tools or conversation are included.
+
+[Prompt assembly](crates/runner-core/src/prompts.rs) combines [built-in templates](crates/runner-core/src/prompts) and environment policy into the system prompt. Editable instructions and skill metadata come before the conversation as labeled user context, rebuilt on each request and not saved as a user's message. The reviewer receives its own policy and structured input. Only the main agent can delegate; it works alone by default and gets the management tools once a child exists. Consecutive built-in file and image reads can overlap in groups of four. Results stay in call order and no group crosses a different tool or permission request.
+
 ## Provider requests
 
 The table describes **local** runs. The [Rust bridge](crates/runner-core/src/claude/code.rs) uses Claude Code's SDK protocol over standard input and output. Each turn gets an isolated working folder and a clean environment. With a [Claude Code profile](crates/runner-core/src/claude/code/profile.rs), the client owns the credentials. Grateful passes the chosen model ID, checks the model in the reply and stops on a mismatch. It does not translate an unknown model to Sonnet or retry through a separately billed API.

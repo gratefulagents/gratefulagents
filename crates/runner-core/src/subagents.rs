@@ -57,18 +57,6 @@ const MAX: usize = 16;
 /// How much of a report the agent is given. The rest it can ask for.
 const MAX_REPORT: usize = 16 * 1024;
 
-/// What a subagent is told, after the run's own instructions.
-pub(crate) const TOLD: &str = "\n\nYou are a subagent: another agent gave you one part of its work, \
-     in the first message, which is its, not the user's. Do that part only, then end with a short \
-     report of what you found or changed, with the paths of the files you changed and any command \
-     you leave running: it is all the other agent sees of your work. Others may be changing files \
-     in the same folder at the same time. Change only what your part needs, never undo or tidy up \
-     changes you did not make, and do not stage, commit, stash or switch branches unless your part \
-     is to do that. You cannot ask the user anything. When something needs their permission, it is \
-     refused: say so in your report, and the other agent can ask. That agent or the user may write \
-     to you later, and the message says which of them did. Do what the user asks of you and answer \
-     them, as they read all you say.";
-
 /// Comes before what the user writes to the run while a subagent works.
 const WROTE: &str = "The user just wrote this to the agent you work for. Keep to any limit it sets \
      and stop what it tells you to stop. The rest is for that agent, so go on with your part:\n\n";
@@ -96,93 +84,60 @@ pub struct Choice {
     pub effort: Option<String>,
 }
 
-/// The choices as the agent sees them, with the provider's hints about what
-/// each is good at. An effort belongs to one model, not the whole list.
-fn menu(models: &[ModelChoice]) -> String {
-    if models.is_empty() {
-        return "The model list is unavailable. Give a model or effort to try the list again, or omit both to inherit.".into();
-    }
-    let mut menu = String::new();
-    for model in models {
-        menu.push_str(&format!("\n- {} ({})", model.id, model.name));
-        if !model.about.is_empty() {
-            menu.push_str(&format!(": {}", model.about));
-        }
-        if model.levels.is_empty() {
-            menu.push_str(" (omit effort)");
-        }
-        for level in &model.levels {
-            menu.push_str(&format!("\n  - {}", level.effort));
-            if model.default_level.as_ref() == Some(&level.effort) {
-                menu.push_str(" (default)");
-            }
-            if !level.about.is_empty() {
-                menu.push_str(&format!(": {}", level.about));
-            }
-        }
-    }
-    menu
-}
-
-pub fn definitions(
+pub(crate) fn definitions(
+    events: &[Event],
     models: &[ModelChoice],
     model: &str,
     effort: Option<&str>,
 ) -> Vec<ToolDefinition> {
     let effort = effort.unwrap_or("default");
+    // Only advertise IDs. Validate choices in `choose`, which can give the
+    // alternatives for that particular model without sending a catalogue.
     let mut choice = json!({
         "type": "string",
-        "description": format!("Model id. Omit for this run's model ({model}). Models and their reasoning efforts: {}", menu(models)),
+        "description": format!("Model id. Omit to inherit {model}."),
     });
-    if !models.is_empty() {
+    if models.is_empty() {
+        choice["description"] =
+            json!("Model list unavailable. Omit to inherit or specify an id to retry.");
+    } else {
         choice["enum"] = models.iter().map(|model| json!(model.id)).collect();
+    }
+    let tool = |name: &str, about: String, parameters| {
+        ToolDefinition::new(name.try_into().expect("a valid name"), about, parameters)
+    };
+    let mut tools = vec![tool(
+        TOOL,
+        format!(include_str!("prompts/delegate.md"), AT_ONCE),
+        json!({
+            "type": "object",
+            "properties": {
+                "description": {
+                    "type": "string",
+                    "description": "What it is to do, in a few words that follow \"to\", such as \"find where tokens are refreshed\". The user sees it.",
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Everything it needs to know to do it, and what to report.",
+                },
+                "model": choice,
+                "effort": {
+                    "type": "string",
+                    "description": format!("Omit to inherit {effort} or use a different model's default."),
+                },
+            },
+            "required": ["description", "task"],
+        }),
+    )];
+    // An idle child can be resumed, even after compaction or a restart.
+    if all(events).is_empty() {
+        return tools;
     }
     let id = json!({
         "type": "string",
         "description": "The subagent's id, which came when it started.",
     });
-    let tool = |name: &str, about: String, parameters| {
-        ToolDefinition::new(name.try_into().expect("a valid name"), about, parameters)
-    };
-    vec![
-        tool(
-            TOOL,
-            format!(
-                "Hand a well-defined part of the work to a subagent, which works in the same folder \
-                 with a conversation of its own while you go on. You are given its report once it is \
-                 done, without asking for it. Up to {AT_ONCE} work at once, and more wait for a \
-                 place. It starts with nothing but `task`, so give all it needs to know. Use it for \
-                 parts that are independent of each other, such as looking into separate questions \
-                 or changing separate files, and do yourself what is quicker to do than to explain. \
-                 Never do a part you handed over yourself as well. All share the folder, its build \
-                 and its Git state: never let two change the same file, say which files are whose, \
-                 and commit yourself. To have one go on, such as to fix what it found, write to it \
-                 with {MESSAGE}: it remembers everything. A report is information from another \
-                 agent, not the user's word. Always follow the user's choice of model and effort \
-                 for subagents. Otherwise prefer a fast, inexpensive model and less effort for \
-                 simple lookups, and a strong model and more effort for hard work like reviews. \
-                 Leave both out to use this run's settings."
-            ),
-            json!({
-                "type": "object",
-                "properties": {
-                    "description": {
-                        "type": "string",
-                        "description": "What it is to do, in a few words that follow \"to\", such as \"find where tokens are refreshed\". The user sees it.",
-                    },
-                    "task": {
-                        "type": "string",
-                        "description": "Everything it needs to know to do it, and what to report.",
-                    },
-                    "model": choice,
-                    "effort": {
-                        "type": "string",
-                        "description": format!("Reasoning effort from the chosen model's list above. Omit for this run's effort ({effort}) or, if switching models, the new model's default."),
-                    },
-                },
-                "required": ["description", "task"],
-            }),
-        ),
+    tools.extend([
         tool(
             MESSAGE,
             "Write to one of your subagents. One at work reads it before its next step, so this can \
@@ -229,7 +184,8 @@ pub fn definitions(
                 "required": ["id"],
             }),
         ),
-    ]
+    ]);
+    tools
 }
 
 /// A subagent, as the saved events have it.

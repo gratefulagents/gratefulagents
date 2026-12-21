@@ -245,6 +245,23 @@ fn sdk(program: &Path, cwd: &Path, config: &Path) -> Command {
     command
 }
 
+fn system_text(body: &Value) -> String {
+    body["system"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .filter(|text| *text != super::messages::IDENTITY)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// What the local SDK will receive, without running the client.
+pub(crate) fn preview(body: &Value) -> Value {
+    json!({"system_prompt_file": system_text(body), "prompt": input::prompt(body),
+           "mcp_tools": input::tools(body), "builtins": []})
+}
+
 impl Turn {
     fn start(
         home: &Path,
@@ -268,14 +285,7 @@ impl Turn {
             .map_err(|_| failed())?;
         let cwd = dir.path().canonicalize().map_err(|_| failed())?;
         let system = cwd.join("instructions");
-        let instructions = body["system"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|part| part["text"].as_str())
-            .filter(|text| *text != super::messages::IDENTITY)
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let instructions = system_text(&body);
         crate::mcp::write_private(&system, &instructions).map_err(|_| failed())?;
         let mut command = sdk(program, &cwd, config.unwrap_or(&cwd));
         command

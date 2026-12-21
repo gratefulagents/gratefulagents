@@ -1199,9 +1199,16 @@ async fn a_cloud_run_has_the_users_own_setup() {
     let requests = world.model.requests();
     let first: Value = serde_json::from_str(&requests[0]).unwrap();
     let told = first["instructions"].as_str().unwrap();
+    for part in ["Answer in French.", "- tidy (yours): Tidy the imports."] {
+        assert!(!told.contains(part));
+        assert!(
+            first["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(part)
+        );
+    }
     for part in [
-        "Answer in French.",
-        "- tidy (yours): Tidy the imports.",
         "files: it is a command on the user's Mac",
         "This run works in the cloud",
     ] {
