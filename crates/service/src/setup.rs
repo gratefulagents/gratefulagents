@@ -105,6 +105,10 @@ impl Service {
         static WRITING: Mutex<()> = Mutex::new(());
         let _writing = crate::lock(&WRITING);
         let dir = self.skills_dir();
+        anyhow::ensure!(
+            !dir.join(name).join(skills::DISABLED).try_exists()?,
+            "The skill {name} is off. Turn it on in Plugins before changing it."
+        );
         let new = dir.join(format!(".new-{name}"));
         let _ = std::fs::remove_dir_all(&new);
         mcp::write_private(

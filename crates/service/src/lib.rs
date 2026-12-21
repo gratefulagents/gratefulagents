@@ -6,6 +6,7 @@
 //! and a pod for each run, so they deal only in plain data.
 
 mod background;
+pub mod catalog;
 mod changes;
 mod db;
 mod git;

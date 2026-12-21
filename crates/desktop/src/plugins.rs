@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -19,13 +19,19 @@ use gpui_kit::*;
 use runner_core::connectors::{self, Connector};
 use runner_core::mcp::{Server, Servers, Status};
 use runner_core::rules::Rule;
-use runner_core::skills::{self, Skill};
+use runner_core::skills;
 use runner_core::tools::visible;
+use service::catalog::{self, Installed};
 use service::{McpServer, Service};
 
 use crate::app::{Abort, short};
 use crate::cloud::Cloud;
 use crate::theme::{self, Spinner, dot};
+
+mod discover;
+
+pub struct UseSkill(pub String);
+impl EventEmitter<UseSkill> for PluginsPage {}
 
 /// What the page shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +61,8 @@ pub struct PluginsPage {
     addresses: std::collections::HashMap<String, String>,
     /// The project whose servers are shown with the user's own.
     folder: Option<PathBuf>,
+    /// The active worktree can differ from the project's main folder.
+    skill_folder: Option<PathBuf>,
     servers: Vec<McpServer>,
     /// The names of the values the user typed in for `${NAME}`s.
     values: Vec<String>,
@@ -69,10 +77,11 @@ pub struct PluginsPage {
     /// The server or service being signed in to, and the page to do it on.
     signing_in: Option<(String, Option<String>, Task<()>)>,
     /// The user's skills, and the project's.
-    skills: Vec<Skill>,
-    project_skills: Vec<Skill>,
+    skills: Vec<Installed>,
+    project_skills: Vec<Installed>,
+    discover: discover::Discover,
     /// The skill the user is about to delete.
-    removing: Option<String>,
+    removing: Option<PathBuf>,
     search: Entity<InputState>,
     shown: Shown,
     /// Whether the form for a server of the user's own is open.
@@ -89,6 +98,7 @@ impl PluginsPage {
         service: Service,
         cloud: Cloud,
         folder: Option<PathBuf>,
+        skill_folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -113,13 +123,23 @@ impl PluginsPage {
             InputState::new(window, cx).placeholder("Command to run, or https:// address")
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
-        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        cx.subscribe(&search, |this, _, event, cx| match event {
+            InputEvent::Change => this.search_skills(cx),
+            InputEvent::PressEnter { .. }
+                if this.shown == Shown::Skills && this.search.read(cx).value().contains("://") =>
+            {
+                this.open_link(cx)
+            }
+            _ => {}
+        })
+        .detach();
         let mut page = Self {
             service,
             cloud,
             in_cloud: None,
             addresses: Default::default(),
             folder,
+            skill_folder,
             servers: Vec::new(),
             values: Vec::new(),
             rules: Vec::new(),
@@ -129,6 +149,7 @@ impl PluginsPage {
             signing_in: None,
             skills: Vec::new(),
             project_skills: Vec::new(),
+            discover: discover::Discover::default(),
             removing: None,
             search,
             shown: Shown::All,
@@ -172,11 +193,7 @@ impl PluginsPage {
             Some(Err(error)) => self.error = Some(format!("{error:#}").into()),
             None => self.rules = Vec::new(),
         }
-        self.skills = self.service.skills();
-        self.project_skills = match &self.folder {
-            Some(folder) => skills::find(&skills::project_dir(folder)),
-            None => Vec::new(),
-        };
+        self.reload_skills();
         // The old ones stop as these start.
         self.checked = self.service.check_mcp_servers(self.folder.as_deref());
         let checked = self.checked.clone();
@@ -427,27 +444,44 @@ impl PluginsPage {
         .into_any_element()
     }
 
-    fn render_skill(&self, skill: &Skill, project: bool, cx: &mut Context<Self>) -> AnyElement {
-        let Skill {
+    fn render_skill(&self, entry: &Installed, project: bool, cx: &mut Context<Self>) -> AnyElement {
+        let skills::Skill {
             name,
             description,
             path,
-        } = skill;
+        } = &entry.skill;
         let id = |what: &str| SharedString::from(format!("{what}-skill-{}-{name}", project as u8));
         let page = cx.entity().downgrade();
-        let (asked, shown) = (name.clone(), path.clone());
+        let shown = path.clone();
+        let item = entry.clone();
         let menu = Button::new(id("more"))
             .small()
             .ghost()
             .icon(IconName::Ellipsis)
             .accessibility_label(format!("More for {name}"))
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let (page, asked, shown) = (page.clone(), asked.clone(), shown.clone());
+                let (page, asked, shown) = (page.clone(), shown.clone(), shown.clone());
+                let update = page.clone();
+                let item = item.clone();
                 menu.item(
                     PopupMenuItem::new("Show in Finder")
                         .on_click(move |_, _, cx| cx.reveal_path(&shown)),
                 )
-                .when(!project, |menu| {
+                .when(item.source.is_some(), |menu| {
+                    let item = item.clone();
+                    menu.item(
+                        PopupMenuItem::new("Check for updates…").on_click(move |_, _, cx| {
+                            update
+                                .update(cx, |this, cx| {
+                                    if let Some(source) = item.source.clone() {
+                                        this.review(source, Some((item.clone(), project)), cx);
+                                    }
+                                })
+                                .ok();
+                        }),
+                    )
+                })
+                .when(!project || item.source.is_some(), |menu| {
                     menu.item(PopupMenuItem::new("Delete…").on_click(move |_, _, cx| {
                         let asked = asked.clone();
                         page.update(cx, |this, cx| {
@@ -458,8 +492,9 @@ impl PluginsPage {
                     }))
                 })
             });
-        let removing = (!project && self.removing.as_ref() == Some(name)).then(|| {
+        let removing = (self.removing.as_ref() == Some(path)).then(|| {
             let name = name.clone();
+            let item = entry.clone();
             h_flex()
                 .gap_2()
                 .pt_2()
@@ -476,8 +511,15 @@ impl PluginsPage {
                         .danger()
                         .label("Delete")
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let result = this.service.remove_skill(&name);
-                            this.change(result, cx);
+                            let result = if project {
+                                let Some(folder) = &this.skill_folder else {
+                                    return;
+                                };
+                                this.service.remove_download(folder, &item)
+                            } else {
+                                this.service.remove_skill(&name)
+                            };
+                            this.skill_changed(result, cx);
                         })),
                 )
                 .child(
@@ -490,22 +532,59 @@ impl PluginsPage {
                         })),
                 )
         });
+        let scope = if project { "This project’s" } else { "Yours" };
+        let source = entry.source.as_ref().map_or("Skill", |s| s.repo());
         let words = words(
             visible(name).into(),
             div()
                 .truncate()
                 .child(description.clone())
                 .into_any_element(),
-            match project {
-                true => "Skill · This project’s".into(),
-                false => "Skill · Yours".into(),
-            },
+            format!(
+                "{source} · {scope}{}",
+                if entry.enabled { "" } else { " · Off" }
+            ),
             cx,
         );
+        let item = entry.clone();
+        let toggle = Switch::new(id("switch"))
+            .checked(entry.enabled)
+            .accessibility_label(format!("Enable {name}"))
+            .tooltip(match (project, entry.enabled) {
+                (true, true) => "Turn off in this project. Adds a .grateful-disabled file.",
+                (true, false) => "Turn on in this project. Removes the .grateful-disabled file.",
+                (_, true) => "Turn off",
+                (_, false) => "Turn on",
+            })
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                let folder = if project {
+                    this.skill_folder.as_deref()
+                } else {
+                    None
+                };
+                let result = this.service.switch_skill(folder, &item, *on);
+                this.skill_changed(result, cx);
+            }));
+        let use_it = entry.enabled.then(|| {
+            let name = name.clone();
+            Button::new(id("use"))
+                .small()
+                .ghost()
+                .label("Use in chat")
+                .accessibility_label(format!("Use {name} in chat"))
+                .on_click(cx.listener(move |_, _, _, cx| cx.emit(UseSkill(name.clone()))))
+        });
         theme::row(
             icon_tile(gpui_kit::assets::IconName::BookOpen, cx),
             v_flex()
-                .child(h_flex().gap_3().child(words).child(menu))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(words)
+                        .children(use_it)
+                        .child(toggle)
+                        .child(menu),
+                )
                 .children(removing),
             cx,
         )
@@ -818,6 +897,9 @@ fn words(title: SharedString, about: AnyElement, kind: String, cx: &App) -> Div 
 
 impl Render for PluginsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(details) = self.render_review(cx) {
+            return details;
+        }
         let search = self.search.read(cx).value().trim().to_lowercase();
         let found = |texts: &[&str]| {
             search.is_empty()
@@ -841,7 +923,11 @@ impl Render for PluginsPage {
         }
         for (all, theirs) in [(&self.skills, false), (&self.project_skills, true)] {
             for skill in all.iter().filter(|_| skills) {
-                if found(&[&skill.name, &skill.description]) {
+                if found(&[
+                    &skill.skill.name,
+                    &skill.skill.description,
+                    skill.source.as_ref().map_or("", |s| s.repo()),
+                ]) {
                     let row = self.render_skill(skill, theirs, cx);
                     match theirs {
                         true => project.push(row),
@@ -872,15 +958,14 @@ impl Render for PluginsPage {
         };
         let nothing = own.is_empty() && project.is_empty() && directory.is_empty();
         let empty: Option<SharedString> = match self.shown {
+            Shown::Skills if !search.is_empty() || !project.is_empty() => None,
             _ if !nothing && !(own.is_empty() && search.is_empty()) => None,
             _ if !search.is_empty() => {
                 Some("Nothing matches. Any other MCP server can be added with Add server.".into())
             }
-            Shown::Skills => Some(
-                "No skills yet. Ask the agent to make one, such as “save how we do releases as a \
-                 skill”."
-                    .into(),
-            ),
+            Shown::Skills => {
+                Some("No skills yet. Choose one below or ask the agent to make one.".into())
+            }
             _ => Some("Nothing yet. Connect a service below, or ask the agent to.".into()),
         };
         let tabs = TabBar::new("shown")
@@ -892,9 +977,26 @@ impl Render for PluginsPage {
                     .unwrap_or_default(),
             )
             .children(Shown::EACH.map(|(_, label)| Tab::new().label(label)))
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                this.shown = Shown::EACH[*index].0;
-                cx.notify();
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                let next = Shown::EACH[*index].0;
+                if (next == Shown::Skills) != (this.shown == Shown::Skills) {
+                    // Don't send an existing local plugin query to an external service.
+                    this.search.update(cx, |field, cx| {
+                        field.set_value("", window, cx);
+                        field.set_placeholder(
+                            if next == Shown::Skills {
+                                "Search skills.sh or paste a skill link"
+                            } else {
+                                "Search"
+                            },
+                            window,
+                            cx,
+                        );
+                    });
+                    this.adding = false;
+                }
+                this.shown = next;
+                this.search_skills(cx);
             }));
         let toolbar = h_flex()
             .w_full()
@@ -907,18 +1009,31 @@ impl Render for PluginsPage {
                 ),
             )
             .child(tabs)
-            .child(
-                Button::new("add-server")
-                    .primary()
-                    .label("Add server")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.adding = !this.adding;
-                        if this.adding {
-                            this.name.update(cx, |name, cx| name.focus(window, cx));
-                        }
-                        cx.notify();
-                    })),
-            );
+            .when(self.shown == Shown::Skills, |row| {
+                row.child(
+                    Button::new("skill-link")
+                        .outline()
+                        .label("Add from URL")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search.update(cx, |field, cx| field.focus(window, cx));
+                            this.open_link(cx);
+                        })),
+                )
+            })
+            .when(connectors, |row| {
+                row.child(
+                    Button::new("add-server")
+                        .primary()
+                        .label("Add server")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.adding = !this.adding;
+                            if this.adding {
+                                this.name.update(cx, |name, cx| name.focus(window, cx));
+                            }
+                            cx.notify();
+                        })),
+                )
+            });
         let form =
             self.adding.then(|| {
                 v_flex()
@@ -1047,6 +1162,7 @@ impl Render for PluginsPage {
                 .child(theme::heading(
                     "Plugins",
                     match self.in_cloud {
+                        _ if self.shown == Shown::Skills => "Skills give the agent instructions for specific tasks. It uses them when they match, or you can type $ in chat to choose one.",
                         Some(_) => {
                             "What the agent can use besides its own tools, in every run on this \
                              Mac and in the cloud. The reviewer checks each call it makes."
@@ -1078,7 +1194,8 @@ impl Render for PluginsPage {
                     )
                 })
                 .when(!project.is_empty(), |this| {
-                    let folder = self.folder.as_deref().map(short).unwrap_or_default();
+                    let folder = if self.shown == Shown::Skills { &self.skill_folder } else { &self.folder };
+                    let folder = folder.as_deref().map(short).unwrap_or_default();
                     this.child(
                         v_flex()
                             .child(section(
@@ -1088,6 +1205,7 @@ impl Render for PluginsPage {
                             .children(project),
                     )
                 })
+                .when(self.shown == Shown::Skills, |page| page.child(self.render_discover(cx)))
                 .when(!directory.is_empty(), |this| {
                     this.child(
                         v_flex()
@@ -1106,7 +1224,7 @@ impl Render for PluginsPage {
                 })
                 .children(rules)
                 .children(values),
-        )
+        ).into_any_element()
     }
 }
 

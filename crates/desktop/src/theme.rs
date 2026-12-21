@@ -170,7 +170,7 @@ fn measured(
 /// slash, and then `rm -rf /` at the end of a row could go on in the next.
 /// What the agent wrote has none of the joiners this adds, as
 /// [`visible`](runner_core::tools::visible) spells them out.
-fn unbroken(text: &str) -> SharedString {
+pub(crate) fn unbroken(text: &str) -> SharedString {
     const JOINER: char = '\u{2060}';
     let mut joined = String::with_capacity(text.len() + text.len() / 4);
     let mut rest = text.chars().peekable();

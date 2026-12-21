@@ -285,6 +285,52 @@ impl Window {
         Ok(())
     }
 
+    async fn skills(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        for (dir, name) in [
+            (service.skills_dir(), "tidy"),
+            (runner_core::skills::project_dir(folder), "review-tests"),
+        ] {
+            let skill = dir.join(name);
+            std::fs::create_dir_all(&skill)?;
+            std::fs::write(
+                skill.join("SKILL.md"),
+                runner_core::skills::skill_md(name, "Check the calculator tests.", "Read add.rs."),
+            )?;
+        }
+        self.send("type Please").await?;
+        self.click("label:Plugins").await?;
+        self.click("label:Skills").await?;
+        self.wait("id:skill-link").await?;
+        self.send("wait 200").await?;
+        self.capture("skills").await?;
+        self.click(r#""label:Enable tidy""#).await?;
+        ensure!(
+            service.skills().is_empty(),
+            "The switched-off skill is still active"
+        );
+        self.click(r#""label:Use review-tests in chat""#).await?;
+        self.wait("role:multilinetextinput").await?;
+        let draft = self.send("find role:multilinetextinput").await?;
+        ensure!(
+            draft["elements"][0]["value"] == "Please $review-tests ",
+            "{draft}"
+        );
+        self.send("type $rev").await?;
+        // The deferred list is drawn outside the driver's accessibility tree.
+        self.send("wait 300").await?;
+        self.capture("mentions").await?;
+        self.send("key tab").await?;
+        self.send("wait 150").await?;
+        let draft = self.send("find role:multilinetextinput").await?;
+        ensure!(
+            draft["elements"][0]["value"] == "Please $review-tests $review-tests ",
+            "{draft}"
+        );
+        self.capture("draft").await?;
+        Ok(())
+    }
+
     async fn exercise(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.capture("new").await?;
@@ -342,6 +388,12 @@ async fn desktop() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; offline skill discovery and chat"]
+async fn skills() -> Result<()> {
+    drive(Exercise::Skills).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; uses the in-memory cloud server"]
 async fn settings() -> Result<()> {
     drive(Exercise::Settings).await
@@ -359,6 +411,7 @@ async fn explore() -> Result<()> {
 
 enum Exercise {
     Run,
+    Skills,
     Settings,
     Explore,
 }
@@ -447,6 +500,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let result = timeout(WAIT, async {
         match &cloud {
             Some(server) => window.settings(server).await,
+            None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
             None => window.exercise(&service, &folder).await,
         }
     })

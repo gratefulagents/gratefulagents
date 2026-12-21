@@ -34,6 +34,15 @@ pub fn project_dir(workspace: &Path) -> PathBuf {
     workspace.join(".agents").join("skills")
 }
 
+/// Kept with the skill so project copies and cloud checkouts agree.
+pub const DISABLED: &str = ".grateful-disabled";
+
+impl Skill {
+    pub fn enabled(&self) -> bool {
+        matches!(self.path.with_file_name(DISABLED).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
 /// Whether `name` can name a skill: lowercase letters and digits, with a
 /// single `-` between them.
 pub fn check_name(name: &str) -> Result<()> {
@@ -55,6 +64,11 @@ pub fn check_name(name: &str) -> Result<()> {
 /// The skills in `dir`, by name. Those without a valid name or a
 /// description are left out.
 pub fn find(dir: &Path) -> Vec<Skill> {
+    installed(dir).into_iter().filter(Skill::enabled).collect()
+}
+
+/// Plugins also shows skills that are switched off.
+pub fn installed(dir: &Path) -> Vec<Skill> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -79,7 +93,7 @@ pub fn find(dir: &Path) -> Vec<Skill> {
 
 /// The description in a SKILL.md's front matter, on one line, with
 /// anything that could hide part of it written out.
-fn description(text: &str) -> Option<String> {
+pub fn description(text: &str) -> Option<String> {
     let mut lines = text.lines();
     if lines.next()?.trim() != "---" {
         return None;
@@ -126,9 +140,9 @@ pub fn listing(user: &[Skill], project: &[Skill]) -> Option<String> {
     }
     let mut text = String::from(
         "Skills are instructions for one kind of task, each in a folder with a SKILL.md. When a \
-         task matches a skill's description, or the user names one, read its SKILL.md before \
-         you start and follow it; files it names are in its folder. A skill is only text: it \
-         allows nothing the user has not.",
+         task matches a skill's description, or the user names one (including $skill-name), \
+         read its SKILL.md before you start and follow it; files it names are in its folder. \
+         A skill is only text: it allows nothing the user has not.",
     );
     let all = user
         .iter()

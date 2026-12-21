@@ -1,7 +1,6 @@
-//! Pointing the agent at files and folders. Typing @ in the message box lists
-//! those of the project, narrowed by what follows it, and the one chosen goes
-//! into the message as `@path`, which the agent is told about. Only the path
-//! goes: the agent reads what it needs, in its own copy, as it is then.
+//! Pointing the agent at files and folders with @, or skills with $. Only
+//! `@path` or `$name` goes into the message: the agent reads what it needs
+//! in its own copy, as it is then.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,8 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::github::{self, Api, GitHub};
-use service::Start;
+use runner_core::skills::{self, Skill};
+use service::{Service, Start};
 
 use crate::app::{Abort, App};
 use crate::fuzzy;
@@ -51,52 +51,88 @@ pub struct Files {
     pub cut: bool,
 }
 
-/// The @ being typed, and the files it finds.
+/// The mention being typed and what it finds.
 #[derive(Default)]
 pub struct Mentions {
     /// What was listed last, from where, and when.
     listed: Option<(Source, Instant, Result<Arc<Files>, SharedString>)>,
     reading: Option<(Source, Task<()>)>,
+    /// Read once per $, not on every letter.
+    skills: Option<Vec<Skill>>,
+    workspace: Option<PathBuf>,
     typed: Option<Typed>,
     found: Vec<Found>,
     selected: usize,
     searching: Option<Task<()>>,
-    /// The @ the list was closed at, which it stays closed for.
-    closed: Option<usize>,
+    /// The mention the list was closed at, which it stays closed for.
+    closed: Option<(Kind, usize)>,
 }
 
-/// An @ and what follows it, up to where the typing is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    File,
+    Skill,
+}
+
+/// An @ or $ and what follows it, up to where the typing is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Typed {
+    kind: Kind,
     at: usize,
     end: usize,
     query: String,
 }
 
-#[derive(Clone)]
-struct Found {
-    path: SharedString,
-    letters: Vec<Range<usize>>,
+impl Typed {
+    fn start(&self) -> (Kind, usize) {
+        (self.kind, self.at)
+    }
 }
 
-/// The @ being typed in `text` up to `cursor`: where it is, and what follows
-/// it, without the quote that a path with spaces starts with. None for an @
-/// inside a word, as in an email address.
-pub fn typed(text: &str, cursor: usize) -> Option<(usize, String)> {
+#[derive(Clone)]
+struct Found {
+    name: SharedString,
+    letters: Vec<Range<usize>>,
+    description: Option<SharedString>,
+}
+
+/// Only at the start of a word, not in an email address or a larger word.
+fn typed(text: &str, cursor: usize) -> Option<Typed> {
     let before = text.get(..cursor)?;
-    let at = before.rfind('@')?;
-    let starts = before[..at].chars().next_back();
-    if starts.is_some_and(|c| !c.is_whitespace() && !"([{\"'".contains(c)) {
+    let start = |marker: char| {
+        let at = before.rfind(marker)?;
+        let previous = before[..at].chars().next_back();
+        previous
+            .is_none_or(|c| c.is_whitespace() || "([{\"'".contains(c))
+            .then_some(at)
+    };
+    // A dollar can itself be part of a path, even after a space in a quote.
+    if let Some(at) = start('@') {
+        let after = &before[at + 1..];
+        let query = match after.strip_prefix('"') {
+            Some(quoted) => (!quoted.contains(['"', '\n'])).then_some(quoted),
+            None => (!after.contains(char::is_whitespace)).then_some(after),
+        };
+        if let Some(query) = query {
+            return Some(Typed {
+                kind: Kind::File,
+                at,
+                end: cursor,
+                query: query.into(),
+            });
+        }
+    }
+    let at = start('$')?;
+    let query = &before[at + 1..];
+    if !query.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return None;
     }
-    let after = &before[at + 1..];
-    let query = match after.strip_prefix('"') {
-        Some(quoted) if !quoted.contains(['"', '\n']) => quoted,
-        Some(_) => return None,
-        None if after.contains(char::is_whitespace) => return None,
-        None => after,
-    };
-    Some((at, query.to_owned()))
+    Some(Typed {
+        kind: Kind::Skill,
+        at,
+        end: cursor,
+        query: query.into(),
+    })
 }
 
 /// How `path` is written in a message.
@@ -104,6 +140,57 @@ pub fn mention(path: &str) -> String {
     match path.contains(char::is_whitespace) {
         true => format!("@\"{path}\""),
         false => format!("@{path}"),
+    }
+}
+
+fn chat_skills(service: &Service, workspace: Option<&Path>) -> Vec<Skill> {
+    let mut all = service.skills();
+    if let Some(workspace) = workspace {
+        all.extend(skills::find(&skills::project_dir(workspace)));
+        // Both would insert the same $name.
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        all.dedup_by(|a, b| a.name == b.name);
+    }
+    all
+}
+
+fn skill_token(name: &str) -> InlineToken {
+    let text = SharedString::from(format!("${name}"));
+    InlineToken::new(text.clone(), text)
+}
+
+impl Mentions {
+    pub(crate) fn clear(&mut self) {
+        self.typed = None;
+        self.closed = None;
+        self.searching = None;
+        self.skills = None;
+        self.workspace = None;
+        self.selected = 0;
+        self.found.clear();
+    }
+
+    fn find_skills(&mut self) {
+        let (Some(typed), Some(skills)) = (&self.typed, &self.skills) else {
+            return;
+        };
+        if typed.kind != Kind::Skill {
+            return;
+        }
+        let names = skills.iter().map(|skill| skill.name.as_str());
+        let hits = fuzzy::search(&typed.query, names, SHOWN);
+        self.selected = self.selected.min(hits.len().saturating_sub(1));
+        self.found = hits
+            .into_iter()
+            .map(|hit| {
+                let skill = &skills[hit.at];
+                Found {
+                    name: skill.name.clone().into(),
+                    letters: hit.letters,
+                    description: Some(skill.description.clone().into()),
+                }
+            })
+            .collect();
     }
 }
 
@@ -233,39 +320,70 @@ impl App {
         }
     }
 
-    /// See whether an @ is being typed, now that the message has changed.
+    /// A cloud repository or a branch not yet checked out has no local
+    /// skills directory. Never substitute the folder of a different chat.
+    pub(crate) fn skill_workspace(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
+        match self.file_source(cx) {
+            Some(Source::Folder(folder)) => Some(folder),
+            _ => None,
+        }
+    }
+
+    /// See whether a mention is being typed, now that the message has changed.
     pub(crate) fn mention_typed(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.read(cx);
-        let cursor = composer.cursor();
-        let mentioned: Vec<Range<usize>> = composer.tokens().iter().map(|t| t.range()).collect();
-        let typed = typed(&composer.value(), cursor);
-        // Not one already chosen.
-        let typed = typed.filter(|(at, _)| !mentioned.iter().any(|range| range.contains(at)));
+        let typed = typed(&composer.value(), composer.cursor());
+        let Some(typed) = typed.filter(|typed| {
+            !composer
+                .tokens()
+                .iter()
+                .any(|token| token.range().contains(&typed.at))
+        }) else {
+            self.mentions.clear();
+            return;
+        };
+        let workspace = match typed.kind {
+            Kind::File => None,
+            Kind::Skill => self.skill_workspace(cx),
+        };
         let mentions = &mut self.mentions;
-        let Some((at, query)) = typed else {
-            mentions.typed = None;
-            mentions.closed = None;
-            return;
-        };
-        if mentions.closed == Some(at) {
+        if mentions.closed == Some(typed.start()) {
             return;
         }
-        mentions.closed = None;
-        let typed = Typed {
-            at,
-            end: cursor,
-            query,
-        };
-        if mentions.typed.as_ref() == Some(&typed) {
+        let new = mentions.typed.as_ref().map(Typed::start) != Some(typed.start())
+            || mentions.workspace != workspace;
+        if new {
+            mentions.clear();
+            mentions.workspace = workspace;
+        } else if mentions.typed.as_ref() == Some(&typed) {
             return;
         }
-        if mentions.typed.as_ref().is_none_or(|before| before.at != at) {
-            mentions.selected = 0;
-            mentions.found.clear();
-        }
+        let kind = typed.kind;
         mentions.typed = Some(typed);
-        self.read_files(cx);
-        self.find_files(cx);
+        match kind {
+            Kind::File => {
+                self.read_files(cx);
+                self.find_files(cx);
+            }
+            Kind::Skill if new => self.read_skills(cx),
+            Kind::Skill => mentions.find_skills(),
+        }
+    }
+
+    fn read_skills(&mut self, cx: &mut Context<Self>) {
+        let service = self.runs.service().clone();
+        let workspace = self.mentions.workspace.clone();
+        let skills =
+            cx.background_spawn(async move { chat_skills(&service, workspace.as_deref()) });
+        self.mentions.searching = Some(cx.spawn(async move |this, cx| {
+            let skills = skills.await;
+            this.update(cx, |this, cx| {
+                this.mentions.skills = Some(skills);
+                this.mentions.find_skills();
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// List the files to point at, unless that was just done.
@@ -316,13 +434,18 @@ impl App {
         let (Some(typed), Some((_, _, Ok(files)))) = (&mentions.typed, &mentions.listed) else {
             return;
         };
+        // A file listing can finish after the user has started a $ instead.
+        if typed.kind != Kind::File {
+            return;
+        }
         let (query, files) = (typed.query.clone(), files.clone());
         let found = cx.background_spawn(async move {
             let paths = files.paths.iter().map(String::as_str);
             let hits = fuzzy::search(&query, paths, SHOWN);
             let found = hits.into_iter().map(|hit| Found {
-                path: files.paths[hit.at].clone().into(),
+                name: files.paths[hit.at].clone().into(),
                 letters: hit.letters,
+                description: None,
             });
             (query, found.collect::<Vec<_>>())
         });
@@ -333,7 +456,7 @@ impl App {
                 if mentions
                     .typed
                     .as_ref()
-                    .is_some_and(|typed| typed.query == query)
+                    .is_some_and(|typed| typed.kind == Kind::File && typed.query == query)
                 {
                     mentions.selected = mentions.selected.min(found.len().saturating_sub(1));
                     mentions.found = found;
@@ -344,37 +467,32 @@ impl App {
         }));
     }
 
-    /// Whether the list is open, where the typing is.
-    fn mentioning(&self, cx: &gpui_kit::App) -> bool {
-        let cursor = self.composer.read(cx).cursor();
-        self.mentions
-            .typed
-            .as_ref()
-            .is_some_and(|typed| typed.end == cursor)
+    /// The mention at the caret, if its list is open.
+    fn active_mention(&self, cx: &gpui_kit::App) -> Option<&Typed> {
+        let typed = self.mentions.typed.as_ref()?;
+        if typed.kind == Kind::Skill && self.mentions.workspace != self.skill_workspace(cx) {
+            return None;
+        }
+        (typed.end == self.composer.read(cx).cursor()).then_some(typed)
     }
 
-    /// Put the file or folder found `at` into the message in place of what
-    /// was typed, as one piece that is deleted whole.
-    fn choose_file(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let mentions = &mut self.mentions;
-        let (Some(typed), Some(found)) = (mentions.typed.take(), mentions.found.get(at)) else {
+    /// Replace just what was typed with one token, deleted whole.
+    fn choose_mention(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(typed), Some(found)) = (self.active_mention(cx), self.mentions.found.get(at))
+        else {
             return;
         };
-        let token = InlineToken::new(found.path.clone(), mention(&found.path));
-        mentions.found.clear();
-        self.composer.update(cx, |composer, cx| {
-            if composer
-                .replace_range_with_token(typed.at..typed.end, token, window, cx)
-                .is_err()
-            {
-                return;
-            }
-            let after = composer.value()[composer.cursor()..].chars().next();
-            if after.is_none_or(|c| !c.is_whitespace()) {
-                composer.insert(" ", window, cx);
-            }
-        });
-        cx.notify();
+        let token = match typed.kind {
+            Kind::File => InlineToken::new(found.name.clone(), mention(&found.name)),
+            Kind::Skill => skill_token(&found.name),
+        };
+        self.insert_mention(typed.at..typed.end, token, window, cx);
+    }
+
+    /// From Plugins there's no query to replace. Keep the rest of the draft.
+    pub(crate) fn insert_skill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.composer.read(cx).cursor();
+        self.insert_mention(at..at, skill_token(name), window, cx);
     }
 
     /// The keys that work in the list while it is open, before the message
@@ -396,9 +514,10 @@ impl App {
                 this.choose_selected(window, cx);
             }))
             .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.mentioning(cx) {
-                    let typed = this.mentions.typed.take();
-                    this.mentions.closed = typed.map(|typed| typed.at);
+                if let Some(typed) = this.active_mention(cx) {
+                    let start = typed.start();
+                    this.mentions.clear();
+                    this.mentions.closed = Some(start);
                     cx.stop_propagation();
                     cx.notify();
                 } else if this.read_now(cx) {
@@ -408,15 +527,21 @@ impl App {
     }
 
     fn choose_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mentioning(cx) && !self.mentions.found.is_empty() {
+        let Some(typed) = self.active_mention(cx) else {
+            return;
+        };
+        if !self.mentions.found.is_empty() {
             cx.stop_propagation();
-            self.choose_file(self.mentions.selected, window, cx);
+            self.choose_mention(self.mentions.selected, window, cx);
+        } else if typed.kind == Kind::Skill && self.mentions.skills.is_none() {
+            // Return while the list loads must not send a half-written name.
+            cx.stop_propagation();
         }
     }
 
     fn move_in_list(&mut self, by: isize, cx: &mut Context<Self>) {
         let count = self.mentions.found.len();
-        if !self.mentioning(cx) || count == 0 {
+        if self.active_mention(cx).is_none() || count == 0 {
             return;
         }
         cx.stop_propagation();
@@ -425,15 +550,23 @@ impl App {
         cx.notify();
     }
 
-    /// The list, above the message box, while an @ is typed.
+    /// The list, above the message box, while a mention is typed.
     pub(crate) fn render_mentions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.mentioning(cx) {
-            return None;
-        }
+        let typed = self.active_mention(cx)?;
+        let skill = typed.kind == Kind::Skill;
+        let query = &typed.query;
         let theme = cx.theme().clone();
         let mentions = &self.mentions;
         let listed = mentions.listed.as_ref().map(|(_, _, files)| files);
         let note: Option<SharedString> = match listed {
+            _ if skill => match &mentions.skills {
+                None => Some("Looking for skills…".into()),
+                Some(skills) if skills.is_empty() => Some("No skills are available.".into()),
+                Some(_) if mentions.found.is_empty() => {
+                    Some(format!("No skill matches “{query}”.").into())
+                }
+                Some(_) => None,
+            },
             _ if self.file_source(cx).is_none() => Some(match self.shown {
                 Some(_) => "The files of this run are not known yet.".into(),
                 None => "Choose where the run works to point at its files.".into(),
@@ -441,16 +574,20 @@ impl App {
             None => Some("Listing the files…".into()),
             Some(Err(problem)) => Some(problem.clone()),
             Some(Ok(_)) if mentions.found.is_empty() => {
-                let query = mentions.typed.as_ref().map_or("", |typed| &typed.query);
                 Some(format!("No file or folder matches “{query}”.").into())
             }
             Some(Ok(_)) => None,
         };
-        let cut = matches!(listed, Some(Ok(files)) if files.cut);
+        let cut = !skill && matches!(listed, Some(Ok(files)) if files.cut);
         let rows = mentions.found.iter().enumerate().map(|(at, found)| {
             let selected = at == mentions.selected;
-            let folder = found.path.ends_with('/');
-            let icon = if folder { Extra::Folder } else { Extra::File };
+            let icon = if skill {
+                Extra::BookOpen
+            } else if found.name.ends_with('/') {
+                Extra::Folder
+            } else {
+                Extra::File
+            };
             let typed = HighlightStyle {
                 color: Some(theme.foreground),
                 font_weight: Some(FontWeight::BOLD),
@@ -464,7 +601,11 @@ impl App {
             h_flex()
                 .id(("mention", at))
                 .role(Role::ListBoxOption)
-                .aria_label(found.path.clone())
+                .aria_label(if skill {
+                    SharedString::from(format!("${}", found.name))
+                } else {
+                    found.name.clone()
+                })
                 .aria_selected(selected)
                 .h(px(28.))
                 .px_2()
@@ -484,23 +625,31 @@ impl App {
                     }
                 }))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.choose_file(at, window, cx);
-                    this.composer
-                        .update(cx, |composer, cx| composer.focus(window, cx));
+                    this.choose_mention(at, window, cx);
                 }))
                 .child(theme::icon(icon, cx).flex_none())
                 .child(
-                    div()
+                    h_flex()
                         .min_w_0()
                         .truncate()
-                        .child(StyledText::new(found.path.clone()).with_highlights(marked)),
+                        .when(skill, |name| name.child("$"))
+                        .child(StyledText::new(found.name.clone()).with_highlights(marked)),
                 )
+                .when_some(found.description.clone(), |row, description| {
+                    row.child(
+                        theme::note(cx)
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(description),
+                    )
+                })
         });
         let bounds = self.composer.read(cx).input_bounds();
         let list = v_flex()
             .id("mentions")
             .role(Role::ListBox)
-            .aria_label("Files and folders")
+            .aria_label(if skill { "Skills" } else { "Files and folders" })
             .occlude()
             .w(bounds.size.width.min(px(560.)).max(px(280.)))
             .p_1()
@@ -530,11 +679,24 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
 
-    use super::{Source, list, mention, on_github, typed};
+    use rig_core::http_client::DynHttpClient;
+    use rig_core::test_utils::SequencedHttpClient;
+    use runner_core::skills;
+    use service::Service;
+
+    use super::{
+        Kind, Mentions, Source, Typed, chat_skills, list, mention, on_github, skill_token, typed,
+    };
+
+    fn file(text: &str, cursor: usize) -> Option<(usize, String)> {
+        let typed = typed(text, cursor)?;
+        assert_eq!(typed.kind, Kind::File);
+        Some((typed.at, typed.query))
+    }
 
     #[test]
     fn an_at_starts_a_mention_only_where_a_word_starts() {
-        let at = |text: &str| typed(text, text.len());
+        let at = |text: &str| file(text, text.len());
         assert_eq!(at("look at @src/ma"), Some((8, "src/ma".into())));
         assert_eq!(at("@"), Some((0, String::new())));
         assert_eq!(at("(@lib"), Some((1, "lib".into())));
@@ -543,9 +705,82 @@ mod tests {
         assert_eq!(at("@\"my no"), Some((0, "my no".into())), "unless quoted");
         assert_eq!(at("@\"my notes.md\" and"), None);
         // Only up to where the typing is.
-        assert_eq!(typed("@src and more", 4), Some((0, "src".into())));
-        assert_eq!(typed("ünï @a", 8), Some((6, "a".into())));
-        assert_eq!(typed("@a", 9), None);
+        assert_eq!(file("@src and more", 4), Some((0, "src".into())));
+        assert_eq!(file("ünï @a", 8), Some((6, "a".into())));
+        assert_eq!(file("@a", 9), None);
+        assert_eq!(at("$run @src/$lib"), Some((5, "src/$lib".into())));
+        assert_eq!(at("@\"my $notes"), Some((0, "my $notes".into())));
+    }
+
+    #[test]
+    fn a_dollar_starts_a_skill_only_at_a_word_boundary() {
+        assert_eq!(typed("$", 1).unwrap().start(), (Kind::Skill, 0));
+        let text = "@lib é ($test-v2 later";
+        let end = text.find(" later").unwrap();
+        assert_eq!(
+            typed(text, end),
+            Some(Typed {
+                kind: Kind::Skill,
+                at: 9,
+                end,
+                query: "test-v2".into(),
+            })
+        );
+        for text in [
+            "word$run",
+            "$$",
+            "$run ",
+            "$run.",
+            "$a/b",
+            "$\"two words",
+            "$a_b",
+            "${name}",
+        ] {
+            assert_eq!(typed(text, text.len()), None, "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn suggestions_include_only_enabled_skills_for_this_workspace() {
+        let home = tempfile::tempdir().unwrap();
+        let http = DynHttpClient::new(SequencedHttpClient::new([]));
+        let service = Service::open(home.path(), http).await.unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let project = skills::project_dir(workspace.path());
+        let write = |dir: &Path, name: &str, enabled: bool| {
+            let folder = dir.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let text = skills::skill_md(name, "Try it.", "Body");
+            std::fs::write(folder.join("SKILL.md"), text).unwrap();
+            if !enabled {
+                std::fs::write(folder.join(skills::DISABLED), "").unwrap();
+            }
+        };
+        write(&service.skills_dir(), "review", true);
+        write(&service.skills_dir(), "off", false);
+        write(&project, "review", true);
+        write(&project, "release-notes", true);
+        write(&project, "old", false);
+        let personal = chat_skills(&service, None);
+        assert_eq!(personal.len(), 1);
+        assert_eq!(personal[0].name, "review");
+
+        let mut mentions = Mentions {
+            skills: Some(chat_skills(&service, Some(workspace.path()))),
+            typed: typed("$", 1),
+            ..Mentions::default()
+        };
+        mentions.find_skills();
+        let names: Vec<_> = mentions.found.iter().map(|found| &*found.name).collect();
+        assert_eq!(names, ["release-notes", "review"]);
+        mentions.selected = 1;
+        mentions.typed = typed("$rln", 4);
+        mentions.find_skills();
+        assert_eq!(mentions.selected, 0);
+        assert_eq!(mentions.found.len(), 1);
+        let hit = &mentions.found[0];
+        assert_eq!(hit.description.as_deref(), Some("Try it."));
+        assert_eq!(skill_token(&hit.name).text().as_ref(), "$release-notes");
     }
 
     #[test]

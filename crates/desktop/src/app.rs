@@ -1,6 +1,7 @@
 //! The main window: runs on the left, the chosen one on the right.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -8,7 +9,9 @@ use api::NewRun as CloudRun;
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    InlineToken, Input, InputEvent, InputState, Textarea, TextareaState,
+};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -37,7 +40,7 @@ use crate::mention::Mentions;
 use crate::notify::Notices;
 use crate::panel::{Fit, Panel};
 use crate::panel::{Opened, PanelView};
-use crate::plugins::PluginsPage;
+use crate::plugins::{PluginsPage, UseSkill};
 use crate::repository::{self, Repository};
 use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
@@ -202,7 +205,7 @@ pub struct App {
     pub(crate) attached: Vec<Attached>,
     /// What is half written to the other runs.
     pub(crate) unsent: Drafts,
-    /// The files and folders the message points at, as it is written.
+    /// The files, folders and skills the message points at, as it is written.
     pub(crate) mentions: Mentions,
     /// What is known of each plan.
     pub(crate) plans: Plans,
@@ -579,6 +582,7 @@ impl App {
 
     /// Show `run`, or the start of a new one, where no page is in front.
     fn turn_to(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
+        self.mentions = Mentions::default();
         let comments = self.turn_drafts(run.clone(), window, cx);
         self.keep_view(cx);
         let view = run.as_ref().and_then(|run| self.views.remove(run));
@@ -890,8 +894,54 @@ impl App {
         let service = self.runs.service().clone();
         let cloud = self.runs.cloud().clone();
         let folder = self.folder.clone();
-        let page = cx.new(|cx| PluginsPage::new(service, cloud, folder, window, cx));
+        let skill_folder = self.skill_workspace(cx);
+        let page = cx.new(|cx| PluginsPage::new(service, cloud, folder, skill_folder, window, cx));
+        cx.subscribe_in(
+            &page,
+            window,
+            |this, _, UseSkill(name): &UseSkill, window, cx| {
+                this.page = None;
+                if this.panel_fit(window, cx) == Some(Fit::Instead) {
+                    this.toggle_panel(window, cx);
+                }
+                this.insert_skill(name, window, cx);
+            },
+        )
+        .detach();
         self.show_page("Plugins", page.into(), cx);
+    }
+
+    pub(crate) fn insert_mention(
+        &mut self,
+        range: Range<usize>,
+        token: InlineToken,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.mentions.clear();
+        self.composer.update(cx, |composer, cx| {
+            let (before, after) = spacing(&composer.value(), &range);
+            let range = if before {
+                composer.insert(" ", window, cx);
+                let at = composer.cursor();
+                at..at
+            } else {
+                range
+            };
+            if composer
+                .replace_range_with_token(range, token, window, cx)
+                .is_ok()
+            {
+                if after {
+                    composer.insert(" ", window, cx);
+                } else if composer.value()[composer.cursor()..].starts_with(' ') {
+                    let at = composer.cursor() + 1;
+                    composer.set_selected_range(at..at, cx);
+                }
+            }
+            composer.focus(window, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn show_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2056,6 +2106,17 @@ pub(crate) fn at_work(run: &Listed) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
 }
 
+/// Plugins inserts at the caret. A typed @ or $ already starts a word.
+fn spacing(text: &str, range: &Range<usize>) -> (bool, bool) {
+    let before = range.is_empty()
+        && text[..range.start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace());
+    let after = !text[range.end..].starts_with(char::is_whitespace);
+    (before, after)
+}
+
 /// Reuse a lost request's id only if nothing else changed, including effort.
 fn retry(before: Option<CloudRun>, mut new: CloudRun) -> CloudRun {
     if let Some(before) = before {
@@ -2120,7 +2181,17 @@ impl Drop for Abort {
 mod tests {
     use gpui_kit::Action;
 
-    use super::{Back, CloudRun, ReadNow, end_of, keys, lasted, retry};
+    use super::{Back, CloudRun, ReadNow, end_of, keys, lasted, retry, spacing};
+
+    #[test]
+    fn a_skill_fits_between_the_words_of_a_draft() {
+        assert_eq!(spacing("", &(0..0)), (false, true));
+        assert_eq!(spacing("Do", &(2..2)), (true, true));
+        assert_eq!(spacing("Do this", &(2..2)), (true, false));
+        assert_eq!(spacing("Do this", &(3..3)), (false, true));
+        assert_eq!(spacing("é\n now", &(3..3)), (false, false));
+        assert_eq!(spacing("($re now", &(1..4)), (false, false));
+    }
 
     #[test]
     fn changing_the_plan_or_effort_is_not_a_retry() {
