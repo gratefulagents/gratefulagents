@@ -1,11 +1,7 @@
 //! ChatGPT sign-in and model configuration.
 
-use crate::event::Browse;
-use rig_core::completion::ProviderToolDefinition;
-use rig_core::error::ProviderError;
-use std::collections::HashSet;
 use std::hash::{BuildHasher as _, RandomState};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -13,6 +9,7 @@ use serde::Deserialize;
 
 use rig_core::Model;
 use rig_core::completion::CompletionRequest;
+use rig_core::error::ProviderError;
 use rig_core::http_client::{self, Bytes, DynHttpClient, HttpClientExt as _};
 use rig_core::providers::auth::{AuthContext, AuthError, DeviceCodeHandler, FileTokenStore};
 use rig_core::providers::chatgpt;
@@ -21,6 +18,7 @@ use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::OpenAiWire;
 use serde_json::{Value, json};
 
+use crate::event::Browse;
 use crate::model::{Level, Limits, ModelChoice, ModelStream, Window, when};
 
 pub use rig_core::providers::chatgpt::DEFAULT_MODEL;
@@ -185,22 +183,8 @@ pub(crate) fn configure(request: CompletionRequest, effort: Option<&str>) -> Com
     if let Some(effort) = effort {
         reasoning["effort"] = json!(effort);
     }
-    request
-        .provider_tool(web_search())
-        .additional_params(json!({"reasoning": reasoning}))
+    request.additional_params(json!({"reasoning": reasoning}))
 }
-
-/// OpenAI's own web search, as Codex asks for it. Only pages OpenAI already
-/// has: opening any other would send its address, and what a page may have
-/// talked the model into putting there, past the sandbox and the reviewer.
-pub fn web_search() -> ProviderToolDefinition {
-    ProviderToolDefinition::new(WEB_SEARCH).with_config("external_web_access", json!(false))
-}
-
-const WEB_SEARCH: &str = "web_search";
-
-/// The models that turned out not to take [`web_search`].
-static NO_SEARCH: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 
 /// The tokens of conversation at which OpenAI condenses it. Every model we can
 /// use has a window of at least 272,000, and above that each token costs more.
@@ -322,23 +306,6 @@ fn read_limits(said: &Value, now: i64) -> Limits {
     }
 }
 
-pub(crate) fn no_search() -> std::sync::MutexGuard<'static, HashSet<String>> {
-    NO_SEARCH.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Whether `error` says that the request was wrong, and may mean its tools.
-pub(crate) fn refuses_tools(error: &ProviderError) -> bool {
-    let why = error.to_string();
-    !error.is_retryable() && (why.contains("tool") || why.contains(WEB_SEARCH))
-}
-
-/// Take the provider's own tools out of `request`. False if it had none.
-pub(crate) fn without_search(request: &mut CompletionRequest) -> bool {
-    let params = request.additional_params.as_mut();
-    let params = params.and_then(Value::as_object_mut);
-    params.is_some_and(|params| params.remove("tools").is_some())
-}
-
 /// What the model did on the web, if `item` is about that and it worked.
 pub(crate) fn browsed(item: &Value) -> Option<Browse> {
     if item["type"] != "web_search_call" || item["status"] == "failed" {
@@ -375,6 +342,12 @@ pub(crate) fn review(request: CompletionRequest, schema: Value) -> CompletionReq
         }}}))
 }
 
+pub(crate) fn stream_request(request: CompletionRequest) -> CompletionRequest {
+    request.additional_params(json!({
+        "context_management": [{"type": "compaction", "compact_threshold": COMPACT_AT}],
+    }))
+}
+
 pub(crate) fn stream(
     access: &AuthContext,
     id: &str,
@@ -382,9 +355,7 @@ pub(crate) fn stream(
     request: CompletionRequest,
 ) -> ModelStream {
     model(access, id, http)
-        .stream(request.additional_params(json!({
-            "context_management": [{"type": "compaction", "compact_threshold": COMPACT_AT}],
-        })))
+        .stream(stream_request(request))
         .map_err(Box::new)
 }
 

@@ -558,16 +558,20 @@ impl Tool {
                                     .on_click(move |_, _, cx| cx.open_url(&page)),
                             )
                         }))
-                        // That it changed the files is said by showing how,
-                        // and a look at the web has nothing more to show.
+                        // A diff already shows what changed. Older hosted
+                        // searches have no output, just the detail above.
                         .when(
-                            !matches!(kind, Kind::Web | Kind::Page)
-                                && !(self.files.is_some() && status == Some(ToolStatus::Ok)),
+                            !(self.files.is_some() && status == Some(ToolStatus::Ok)),
                             |this| {
-                                this.children(self.result.as_ref().map(|(_, output)| {
-                                    let from_end = *kind != Kind::Read;
-                                    output_box(&self.call.id, output, from_end, whole, cx)
-                                }))
+                                this.children(
+                                    self.result
+                                        .as_ref()
+                                        .filter(|(_, output)| !output.is_empty())
+                                        .map(|(_, output)| {
+                                            let from_end = !matches!(kind, Kind::Read | Kind::Web);
+                                            output_box(&self.call.id, output, from_end, whole, cx)
+                                        }),
+                                )
                             },
                         ),
                 )
@@ -909,6 +913,10 @@ fn describe(call: &Call) -> Line {
                 .collect();
             line(Kind::Edit, files.join(", "), Some(patch.clone()))
         }
+        "web_search" => {
+            let query = argument(call, "query");
+            line(Kind::Web, theme::quoted(&query), Some(query))
+        }
         "find_tools" => line(Kind::Find, argument(call, "query"), None),
         plan::TOOL => {
             let steps = plan::of(call).unwrap_or_default();
@@ -1046,6 +1054,10 @@ mod tests {
 
     #[test]
     fn a_look_at_the_web_says_what_was_looked_at() {
+        let search = Tool::new(call("web_search", json!({"query":"gpui list"})));
+        assert_eq!(search.doing(), "Searching the web for gpui list");
+        assert_eq!(search.detail().unwrap(), "gpui list");
+        assert_eq!(summary([&search].into_iter()).0, "Searched the web");
         let looked = |step| Tool::browsed(7, &step);
         let url = || "https://example.com/a\u{202e}b".to_owned();
         let queries = vec!["gpui list".into(), "gpui\nscroll".into()];

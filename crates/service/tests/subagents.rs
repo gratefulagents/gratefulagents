@@ -132,16 +132,11 @@ async fn each_subagent_can_think_differently() {
         json!(["gpt-test", "swift", "fixed"])
     );
     assert_eq!(fields["effort"]["type"], "string");
-    let menu = fields["model"]["description"].as_str().unwrap();
-    for text in [
-        "Swift Bird",
-        "Fast and cheap",
-        "skim (default)",
-        "Find facts",
-        "thorough",
-    ] {
-        assert!(menu.contains(text), "{menu}");
-    }
+    let description = tool["description"].as_str().unwrap();
+    assert!(description.contains("yourself by default"));
+    assert!(description.contains("substantial independent work"));
+    assert!(!tool.to_string().contains("Fast and cheap"));
+    assert!(!tool.to_string().contains("Find facts"));
     assert_eq!(fixture.brain.models.lock().unwrap().requests().len(), 1);
 }
 
@@ -221,7 +216,7 @@ async fn a_choice_retries_a_missing_list_in_the_same_turn() {
         assert_eq!(uses(&asks[0]), expected);
         let agent = fixture.brain.asked(&Who::Agent);
         assert!(agent[0].body["tools"].to_string().contains("unavailable"));
-        assert!(agent[1].body["tools"].to_string().contains("Swift Bird"));
+        assert!(agent[1].body["tools"].to_string().contains("swift"));
         assert_eq!(fixture.brain.models.lock().unwrap().requests().len(), 2);
     }
 }
@@ -364,6 +359,11 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
         _ => says("I wrote notes.txt."),
     })
     .await;
+    std::fs::write(
+        fixture.workspace.path().join("AGENTS.md"),
+        "Use short notes.",
+    )
+    .unwrap();
     let run = fixture.start("Find out, with a subagent").await;
     let updates = finished(&fixture.service, &run).await;
     let events = saved(&updates);
@@ -407,10 +407,21 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
         "wait_for_subagents",
         "stop_subagent",
     ];
-    for tool in directs.iter().chain(&["update_plan"]) {
-        assert!(agent[0].tools().contains(tool), "{tool}");
+    for tool in ["subagent", "update_plan"] {
+        assert!(agent[0].tools().contains(&tool), "{tool}");
+    }
+    for tool in &directs[1..] {
+        assert!(!agent[0].tools().contains(tool), "{tool}");
+        assert!(agent.last().unwrap().tools().contains(tool), "{tool}");
     }
     let child = &fixture.brain.asked(&Who::Subagent(TASK.into()))[0];
+    assert!(child.knows("Use short notes."));
+    assert!(
+        !child.body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Use short notes.")
+    );
     for tool in directs.iter().chain(&["update_plan"]) {
         assert!(!child.tools().contains(tool), "{tool} is the run's");
     }

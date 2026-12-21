@@ -189,6 +189,84 @@ async fn now(service: &Service, run: &Run) -> Run {
 }
 
 #[tokio::test]
+async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // A nonblocking writer can open a FIFO only once its reader has started.
+    // Keep the first reader blocked until we can prove the second is reading.
+    async fn writer(path: &Path) -> std::fs::File {
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(nix::libc::O_NONBLOCK)
+                .open(path)
+            {
+                Ok(file) => return file,
+                Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+    let read = |id, path: &str| calls(id, "read_file", json!({"path":path}));
+    let patch = "*** Begin Patch\n*** Add File: created\n+after\n*** End Patch";
+    let fixture = Fixture::new([
+        reply(&[
+            read("a", "first"),
+            read("b", "second"),
+            read("before", "created"),
+            calls("edit", "apply_patch", json!({"patch":patch})),
+            read("after", "created"),
+        ]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let first = fixture.workspace.path().join("first");
+    let second = fixture.workspace.path().join("second");
+    for pipe in [&first, &second] {
+        nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    }
+    let run = fixture.start("Read and edit").await;
+    let mut a = writer(&first).await;
+    let b = tokio::time::timeout(Duration::from_secs(5), writer(&second)).await;
+    let overlapped = b.is_ok();
+    // Release both readers even if the implementation was serial.
+    if let Ok(mut b) = b {
+        b.write_all(b"second").unwrap();
+    }
+    assert!(!fixture.workspace.path().join("created").exists());
+    a.write_all(b"first").unwrap();
+    drop(a);
+    if !overlapped {
+        drop(writer(&second).await);
+    }
+    let updates = until(&fixture.service, &run, finished).await;
+    assert!(overlapped);
+    let results: Vec<_> = saved(&updates)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::ToolResult {
+                call_id,
+                status,
+                output,
+                ..
+            } => Some((call_id.as_str(), *status, output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        results.iter().map(|r| r.0).collect::<Vec<_>>(),
+        ["a", "b", "before", "edit", "after"]
+    );
+    assert!(results[0].2.contains("first") && results[1].2.contains("second"));
+    assert_eq!(results[2].1, ToolStatus::Error);
+    assert_eq!(results[3].1, ToolStatus::Ok);
+    assert!(results[4].2.contains("after"));
+}
+
+#[tokio::test]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_run_edits_a_file_checks_it_and_answers() {
     let patch = "*** Begin Patch\n*** Add File: hello.txt\n+hi\n*** End Patch";
@@ -1848,14 +1926,19 @@ async fn a_look_at_the_web_shows_as_it_happens_and_is_sent_again() {
     );
 
     let requests = fixture.http.requests();
-    let searches = |request: &CapturedHttpRequest| {
-        let tools = body(request)["tools"].as_array().cloned();
-        let tools = tools.unwrap_or_default();
-        let hosted = json!({"type": "web_search", "external_web_access": false});
-        (tools.len(), tools.contains(&hosted))
-    };
-    assert!(searches(&requests[0]).1);
-    assert_eq!(searches(&requests[1]), (0, false), "the reviewer has none");
+    // We can still read hosted activity, but no longer request it.
+    let agent = body(&requests[0]);
+    assert!(
+        agent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|tool| tool["type"] == "function")
+    );
+    assert!(
+        body(&requests[1]).get("tools").is_none(),
+        "the reviewer has none"
+    );
     assert!(!body(&requests[1]).to_string().contains("a.example"));
     // As it came, between what it was thinking.
     let again = body(&requests[2])["input"].as_array().unwrap().clone();
@@ -1921,34 +2004,42 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
 }
 
 #[tokio::test]
-async fn a_model_that_may_not_search_works_without() {
-    let refused = || {
-        let why = json!({"error": {"type": "invalid_request_error", "param": "tools",
-            "message": "Hosted tool 'web_search' is not supported with gpt-plain."}});
-        MockHttpResponse::error(reqwest::StatusCode::BAD_REQUEST, why.to_string())
-    };
+async fn web_search_is_reviewed_and_the_result_goes_back_as_a_function_output() {
+    let query = "a private project name";
     let fixture = Fixture::new([
-        refused(),
-        reply(&[says("Hello.")]),
-        reply(&[says("Hello again.")]),
+        reply(&[calls("c1", "web_search", json!({"query":query}))]),
+        reviewed("deny", "Do not share the project name."),
+        reply(&[says("I did not search.")]),
     ])
     .await;
-    let service = &fixture.service;
-    let workspace = fixture.workspace.path();
-    let run = service.create_run(workspace, "gpt-plain", "Hi");
-    let run = run.await.unwrap();
-    until(service, &run, finished).await;
-    let again = service.create_run(workspace, "gpt-plain", "Hi");
-    let again = again.await.unwrap();
-    until(service, &again, finished).await;
-    let searches: Vec<bool> = fixture
-        .http
-        .requests()
+    let run = fixture.start("Keep this project private.").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(result(&updates, "c1").0, ToolStatus::Error);
+    assert!(
+        !saved(&updates)
+            .iter()
+            .any(|event| matches!(event, Event::Browsed { .. }))
+    );
+    let requests = fixture.http.requests();
+    let first = body(&requests[0]);
+    let mut tools = first["tools"]
+        .as_array()
+        .unwrap()
         .iter()
-        .map(|request| body(request)["tools"].to_string().contains("web_search"))
-        .collect();
-    assert_eq!(searches, [true, false, false]);
-    assert_eq!(status(service, &again).await, Status::Done);
+        .filter(|tool| tool["name"] == "web_search");
+    let search = tools.next().unwrap();
+    assert_eq!(search["type"], "function");
+    assert_eq!(search["parameters"]["required"], json!(["query"]));
+    assert!(tools.next().is_none());
+    assert!(is_review(&requests[1]));
+    assert_eq!(shown(&requests[1])["action"]["needs_permission_for"], query);
+    let results = sent(&requests[2], "function_call_output");
+    assert_eq!(results[0]["call_id"], "c1");
+    assert!(
+        results[0]["output"]
+            .to_string()
+            .contains("Do not share the project name.")
+    );
 }
 
 /// A run that waits for an answer does not move: its question would be lost.
@@ -2080,18 +2171,20 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         assert_eq!(received["stream"], true);
         assert!(received.get("input").is_none());
         assert!(received.get("text").is_none());
-        let search = received["tools"].as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .any(|tool| tool["type"] == "web_search_20250305")
-        });
+        let search = received["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|tool| tool["name"] == "web_search")
+            .collect::<Vec<_>>();
         if received["output_config"]["format"].is_object() {
-            assert!(!search);
+            assert!(search.is_empty());
             assert!(!betas.contains("context-management") && !betas.contains("compact-"));
             assert!(received.get("context_management").is_none());
             assert!(received.get("thinking").is_none());
         } else {
-            assert!(search);
+            assert_eq!(search.len(), 1);
+            assert_eq!(search[0]["input_schema"]["required"], json!(["query"]));
             assert!(
                 received["tools"]
                     .as_array()
@@ -2133,8 +2226,7 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
     );
     assert!(!requests[3].headers.contains_key("anthropic-beta"));
 
-    // Hosted search has a different wire format. All our own tools must
-    // be offered on both wires, including ones newly added to the agent.
+    // All our tools must be offered on both wires.
     let tools = |request: &CapturedHttpRequest| {
         body(request)["tools"]
             .as_array()
@@ -2150,6 +2242,7 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         "shell",
         "apply_patch",
         "view_image",
+        "web_search",
         "subagent",
         "update_plan",
     ] {
@@ -2794,7 +2887,6 @@ async fn claude_uses_its_own_compaction_on_follow_up() {
 #[tokio::test]
 async fn claude_retries_without_unsupported_options_and_preserves_its_tools() {
     let fixture = Fixture::new([
-        claude_bad_request("web_search unavailable"),
         claude_bad_request(
             "Invalid beta flag context-management-2025-06-27 for the anthropic-beta header",
         ),
@@ -2814,12 +2906,12 @@ async fn claude_retries_without_unsupported_options_and_preserves_its_tools() {
     let updates = until(service, &run, finished).await;
     assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 3);
-    let sent = body(&requests[2]);
-    assert!(!sent["tools"].to_string().contains("web_search"));
+    assert_eq!(requests.len(), 2);
+    let sent = body(&requests[1]);
+    assert!(sent["tools"].to_string().contains("web_search"));
     assert!(sent["tools"].to_string().contains("shell"));
     assert!(sent.get("context_management").is_none());
-    let betas = requests[2].headers["anthropic-beta"].to_str().unwrap();
+    let betas = requests[1].headers["anthropic-beta"].to_str().unwrap();
     assert!(!betas.contains("compact-2026") && !betas.contains("context-management"));
     assert!(betas.contains("oauth-2025-04-20"));
     assert_eq!(sent["thinking"], body(&requests[0])["thinking"]);

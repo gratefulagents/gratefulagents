@@ -20,6 +20,7 @@ pub mod pack;
 pub mod patch;
 pub mod picture;
 pub mod plan;
+pub mod prompts;
 mod provider;
 pub mod public;
 pub mod review;

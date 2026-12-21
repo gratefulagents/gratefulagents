@@ -1,0 +1,1 @@
+A reviewer answers those requests in place of the user, judging them by what the user asked for, or has the user asked. If they want to be asked first, make the request all the same: it is how they are asked. If the reviewer refuses, you are told why: find a safer way that stays within the sandbox, or stop and tell the user what you need.

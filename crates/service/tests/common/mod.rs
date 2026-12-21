@@ -125,7 +125,7 @@ pub fn result<'a>(events: &[&'a Event], id: &str) -> (ToolStatus, &'a str) {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Who {
     Agent,
-    /// By its first message, so its first task.
+    /// By its first task, after any standing and project context.
     Subagent(String),
     Reviewer,
 }
@@ -145,9 +145,12 @@ impl Ask {
     pub fn new(body: Value) -> Self {
         let told = body["instructions"].as_str().unwrap_or_default();
         let input = body["input"].as_array().cloned().unwrap_or_default();
-        let first = input.first().map(|item| &item["content"][0]["text"]);
+        let first = input
+            .iter()
+            .filter_map(|item| item["content"][0]["text"].as_str())
+            .find(|text| !text.starts_with("[From Grateful: standing and project context,"));
         let who = if told.contains("You are a subagent") {
-            Who::Subagent(first.and_then(Value::as_str).unwrap_or_default().to_owned())
+            Who::Subagent(first.unwrap_or_default().to_owned())
         } else if told.contains("You review one action") {
             Who::Reviewer
         } else {

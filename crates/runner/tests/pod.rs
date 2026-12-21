@@ -25,7 +25,7 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use runner_core::Provider::{ChatGpt, Claude};
 use runner_core::claude;
-use runner_core::event::{Browse, Event, Outcome, ToolStatus};
+use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::github::GitHub;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1199,9 +1199,16 @@ async fn a_cloud_run_has_the_users_own_setup() {
     let requests = world.model.requests();
     let first: Value = serde_json::from_str(&requests[0]).unwrap();
     let told = first["instructions"].as_str().unwrap();
+    for part in ["Answer in French.", "- tidy (yours): Tidy the imports."] {
+        assert!(!told.contains(part));
+        assert!(
+            first["input"][0]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(part)
+        );
+    }
     for part in [
-        "Answer in French.",
-        "- tidy (yours): Tidy the imports.",
         "files: it is a command on the user's Mac",
         "This run works in the cloud",
     ] {
@@ -2200,26 +2207,32 @@ async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_look_at_the_web_reaches_the_app() {
+async fn a_pod_reviews_the_search_before_sending_it() {
     let world = World::new().await;
-    let search = json!({"type": "web_search_call", "id": "ws_1", "status": "completed",
-                        "action": {"type": "search", "query": "leap years"}});
-    world
-        .model
-        .script([reply(&[search, says("Every fourth, mostly.")])]);
-    let (run, runner) = world.start("demo", "Look it up").await;
+    world.model.script([
+        reply(&[call("c1", "web_search", json!({"query":"leap years"}))]),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"The user asked for no searches."}"#,
+        )]),
+        reply(&[says("Every fourth, mostly.")]),
+    ]);
+    let (run, runner) = world
+        .start("demo", "Explain leap years without searching.")
+        .await;
     let mut pod = world.pod(&runner, "work");
     assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
     let events = world.finished(&run).await;
-    let [_, Event::Browsed { step }, Event::Assistant { text, .. }, _] = &events[..] else {
-        panic!("{events:#?}");
-    };
-    let queries = vec!["leap years".into()];
-    assert_eq!(*step, Browse::Search { queries });
-    assert_eq!(text, "Every fourth, mostly.");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::ToolResult {
+        call_id, status: ToolStatus::Error, output, ..
+    } if call_id == "c1" && output.contains("The user asked for no searches.")))
+    );
     let request: Value = serde_json::from_str(&world.model.requests()[0]).unwrap();
-    let hosted = json!({"type": "web_search", "external_web_access": false});
-    assert!(request["tools"].as_array().unwrap().contains(&hosted));
+    let tools = request["tools"].as_array().unwrap();
+    assert!(tools.iter().all(|tool| tool["type"] == "function"));
+    assert!(tools.iter().any(|tool| tool["name"] == "web_search"));
 }
 
 /// Stop ends the processes themselves, children and all, not only the run: at

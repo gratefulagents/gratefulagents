@@ -1151,17 +1151,25 @@ async fn standing_instructions_come_first_and_are_saved_as_shown() {
     );
 
     let requests = fixture.http.requests();
-    let first = body(&requests[0])["instructions"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sent = body(&requests[0]);
+    assert!(
+        !sent["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Project rule.")
+    );
+    assert!(!sent["instructions"].as_str().unwrap().contains("Use tabs."));
+    assert_eq!(sent["input"][0]["role"], "user");
+    let first = sent["input"][0]["content"][0]["text"].as_str().unwrap();
     let user = first.find("standing instructions, for every project:\n\nUse tabs.");
     let project = first.find("Project rule.");
     assert!(user.is_some() && user < project, "{first}");
-    let next = body(&requests[1])["instructions"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sent = body(&requests[1]);
+    let next = sent["input"][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        sent["input"].to_string().matches("Project rule.").count(),
+        1
+    );
     assert!(next.contains(shown) && !next.contains(hidden), "{next}");
 }
 
@@ -1253,19 +1261,16 @@ async fn a_skill_is_written_listed_and_read_but_not_changed() {
 
     // Listed, by name and description, from the next request on.
     let requests = fixture.http.requests();
-    let first = body(&requests[0])["instructions"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sent = body(&requests[0]);
+    assert!(!sent["instructions"].as_str().unwrap().contains("Lint it."));
+    let first = sent["input"][0]["content"][0]["text"].as_str().unwrap();
     assert!(
         first.contains("- lint (this project's): Lint it."),
         "{first}"
     );
     assert!(!first.contains("release-notes"));
-    let next = body(&requests[1])["instructions"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    let sent = body(&requests[1]);
+    let next = sent["input"][0]["content"][0]["text"].as_str().unwrap();
     let listed = "- release-notes (yours): Write release notes\\u{202e} from";
     assert!(
         next.contains(listed) && next.contains("/skills/release-notes/SKILL.md]"),

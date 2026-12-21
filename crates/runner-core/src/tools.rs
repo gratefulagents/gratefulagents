@@ -1,6 +1,8 @@
 //! What the agent can do: run a command, read a file, look at an image, edit
-//! files, use the tools of MCP servers, and see and change Grateful's own
-//! setup.
+//! files, search the web, use the tools of MCP servers, and see and change
+//! Grateful's own setup.
+
+mod web;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -168,7 +170,6 @@ impl Tools {
     /// a change to Grateful's setup, which only the user may allow.
     pub async fn asks(&self, call: &Call) -> Option<Question> {
         match (&self.setup, call.name.as_str()) {
-            // Even in a pod, where nothing else asks.
             (Some(setup), setup::CHANGE) => {
                 let question = setup::question(setup.as_ref(), call).await.ok()?;
                 Some(Question {
@@ -197,6 +198,16 @@ impl Tools {
         // in a pod as well.
         if mcp::is_tool(&call.name) {
             return Some(self.mcp.question(call));
+        }
+        // Even in a pod, check what would leave the project first.
+        if call.name == web::TOOL {
+            return Some(Question {
+                scope: web::query(self, call).ok()?.to_owned(),
+                reason: "Send this search to DuckDuckGo?".into(),
+                whole_tool: false,
+                decider: Decider::Reviewer,
+                secrets: Vec::new(),
+            });
         }
         let sandbox = self.sandbox.as_ref()?;
         // A call with bad arguments only gets as far as saying so.
@@ -342,6 +353,7 @@ impl Tools {
             "read_file" => self.read_file(call).await,
             VIEW_IMAGE => self.view_image(call, &mut pictures).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
+            web::TOOL => web::run(self, call, reach, &halt.now).await,
             plan::TOOL => plan::update(call).map(|said| (ToolStatus::Ok, said)),
             other => match self.mcp.call(call, &self.outputs, &halt.now).await {
                 Some((status, output, shown)) => {
@@ -371,6 +383,15 @@ impl Tools {
 
     /// The tools to offer the model after `events`.
     pub fn definitions(&self, events: &[Event]) -> Vec<ToolDefinition> {
+        let mut tools = Self::builtins(self.sandbox.is_some());
+        tools.extend(self.mcp.definitions(events));
+        if self.setup.is_some() {
+            tools.extend(setup::definitions());
+        }
+        tools
+    }
+
+    pub(crate) fn builtins(sandbox: bool) -> Vec<ToolDefinition> {
         let tool = |name: &str, description: &str, parameters| {
             let name = name.try_into().expect("our tool names are valid");
             ToolDefinition::new(name, description, parameters)
@@ -394,7 +415,7 @@ impl Tools {
             },
             "required": ["command"],
         });
-        if self.sandbox.is_some() {
+        if sandbox {
             // The names OpenAI's models know from Codex.
             shell["properties"]["sandbox_permissions"] = json!({
                 "type": "string",
@@ -406,7 +427,7 @@ impl Tools {
                 "description": "With either: a short question asking to allow this, saying what it is for and how it serves what the user asked.",
             });
         }
-        let mut tools = vec![
+        vec![
             tool(
                 "shell",
                 "Run a command with the user's shell in the workspace and return its output and exit \
@@ -480,12 +501,18 @@ impl Tools {
                     "required": ["patch"],
                 }),
             ),
-        ];
-        tools.extend(self.mcp.definitions(events));
-        if self.setup.is_some() {
-            tools.extend(setup::definitions());
-        }
-        tools
+            tool(
+                web::TOOL,
+                "Search the public web with DuckDuckGo. Returns titles, links and snippets, not \
+                 the pages themselves. Use site: to narrow a search. Never send private information.",
+                json!({
+                    "type": "object",
+                    "properties": {"query": {"type": "string", "minLength": 1, "maxLength": web::MAX_QUERY}},
+                    "required": ["query"],
+                    "additionalProperties": false,
+                }),
+            ),
+        ]
     }
 }
 
@@ -1102,6 +1129,40 @@ mod tests {
                 ("DEPLOY_KEY".into(), "deploy-6c1d0e83".into()),
                 ("SSH_KEY".into(), SSH_KEY.into()),
             ],
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_needs_review_even_in_a_pod_and_never_sends_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = tools(dir.path());
+        let call = |args| Call {
+            id: "search".into(),
+            name: web::TOOL.into(),
+            arguments: args,
+        };
+        let search = call(json!({"query": " std::vec examples "}));
+        let question = tools.asks(&search).await.unwrap();
+        assert_eq!(question.decider, Decider::Reviewer);
+        assert_eq!(question.always(), Some("std::vec examples"));
+        let halt = Halt::on(&CancellationToken::new());
+        let (status, why, _) = tools.run(&search, Reach::Sandbox, &halt).await;
+        assert_eq!(status, ToolStatus::Error);
+        assert!(why.contains("permission"));
+        for args in [
+            json!({"query":" "}),
+            json!({"query":"abc\nmore"}),
+            json!({"query":"abc\u{202e}more"}),
+            json!({"query":"a".repeat(web::MAX_QUERY + 1)}),
+            json!({"query":"abc", "url":"http://localhost"}),
+            json!({"query":"look for github_pat_secret"}),
+            json!({"query":"look for deploy-6c1d0e83"}),
+        ] {
+            let search = call(args);
+            assert!(tools.asks(&search).await.is_none());
+            let (status, why, _) = tools.run(&search, Reach::Full, &halt).await;
+            assert_eq!(status, ToolStatus::Error);
+            assert!(!why.contains("github_pat_secret") && !why.contains("deploy-6c1d0e83"));
         }
     }
 

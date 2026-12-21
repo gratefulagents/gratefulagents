@@ -3,6 +3,113 @@
 use std::process::Command;
 
 #[test]
+fn prompt_inspection_is_offline_redacted_and_role_specific() {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let home = root.join("private-home");
+    let skill = root.join(".agents/skills/test");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(home.join("AGENTS.md"), "private-standing").unwrap();
+    std::fs::write(root.join("AGENTS.md"), "private-project").unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\ndescription: private-skill\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("commands.json"),
+        serde_json::json!({
+            (root.display().to_string()): [{"words":["private-command"],"more":false,"free":false}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(home.join("settings.json"), r#"{"model":"gpt-test"}"#).unwrap();
+    let inspect = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_runner"))
+            .current_dir(&root)
+            .env_clear()
+            .env("GRATEFUL_HOME", &home)
+            .args(["debug", "prompt"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(!text.contains("private-") && !text.contains(root.to_str().unwrap()));
+        text
+    };
+    let summary = inspect(&[]);
+    for section in [
+        "Standing instructions",
+        "Project instructions",
+        "Skills",
+        "Allowed commands",
+        "Delegation tools",
+        "Estimated input tokens",
+    ] {
+        assert!(summary.contains(section), "{summary}");
+    }
+    let parent: serde_json::Value = serde_json::from_str(&inspect(&["--json"])).unwrap();
+    assert_eq!(parent["model"], "gpt-test");
+    let body = &parent["request"];
+    assert_eq!(body["context_management"][0]["type"], "compaction");
+    assert!(
+        body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("You are Grateful")
+    );
+    assert_eq!(body["input"][0]["role"], "user");
+    assert!(
+        body["input"]
+            .to_string()
+            .contains("Project instructions redacted")
+    );
+    assert!(
+        parent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "subagent")
+    );
+    assert!(!body["tools"].to_string().contains("wait_for_subagents"));
+    let child: serde_json::Value = serde_json::from_str(&inspect(&[
+        "--json",
+        "--model",
+        "claude-sonnet-4-6",
+        "--subagent",
+    ]))
+    .unwrap();
+    let body = &child["request"];
+    assert!(
+        body["system_prompt_file"]
+            .as_str()
+            .unwrap()
+            .contains("You are a subagent")
+    );
+    assert!(
+        body["prompt"]
+            .to_string()
+            .contains("Standing instructions redacted")
+    );
+    let tools = &child["tools"];
+    assert!(tools.as_array().unwrap().iter().any(|t| t == "read_file"));
+    assert!(tools.as_array().unwrap().iter().any(|t| t == "web_search"));
+    assert_eq!(body["builtins"], serde_json::json!([]));
+    for name in ["change_setup", "subagent", "update_plan"] {
+        assert!(!tools.as_array().unwrap().iter().any(|t| t == name));
+    }
+    assert!(!home.join("grateful.db").exists());
+    assert!(!home.join("lock").exists());
+}
+
+#[test]
 fn the_cli_keeps_tools_in_its_own_home_and_asks_for_a_sign_in() {
     let folder = tempfile::tempdir().unwrap();
     let run = |args: &[&str], success| {

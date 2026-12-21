@@ -6,6 +6,7 @@
 //! and a pod for each run, so they deal only in plain data.
 
 mod background;
+pub mod catalog;
 mod changes;
 mod db;
 mod git;
@@ -54,6 +55,7 @@ pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
 pub use moving::{Arriving, Leaving, https_of};
 pub use setup::Opener;
+pub use setup::inspect_prompt;
 pub use ship::{Remote, Shipping, committed};
 pub use slack::SlackStore;
 pub use undo::Undoing;

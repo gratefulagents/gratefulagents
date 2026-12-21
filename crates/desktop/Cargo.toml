@@ -15,6 +15,7 @@ runner-core = { version = "0.1.0", path = "../runner-core" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 service = { version = "0.1.0", path = "../service" }
+similar = "2.7.0"
 tokio = { version = "1.54.2", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 
 [features]

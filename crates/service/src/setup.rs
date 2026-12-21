@@ -2,7 +2,7 @@
 //! Grateful's home. The agent's own tools cannot reach them; it changes them
 //! only through here, once the user has allowed each change.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -18,6 +18,44 @@ use crate::{McpServer, Service, project_file};
 
 /// How a page the user has to see opens, such as where to sign in.
 pub type Opener = Arc<dyn Fn(String) + Send + Sync>;
+
+/// Unlike opening a Service, inspection must neither take the lock nor
+/// interrupt an existing run. Only read the files used by a new local task.
+pub async fn inspect_prompt(
+    home: &Path,
+    workspace: &Path,
+    model: Option<String>,
+    child: bool,
+) -> Result<runner_core::prompts::Inspection> {
+    let mut defaults = read_defaults(&home.join("settings.json"))?;
+    if model.is_some() {
+        defaults.model = model;
+    }
+    let rules = crate::rules::load(&home.join("commands.json"))?
+        .remove(workspace)
+        .unwrap_or_default();
+    let user = skills::find(&home.join("skills"));
+    let standing = read_instructions(&home.join("AGENTS.md"))?;
+    runner_core::prompts::inspect(workspace, &defaults, &rules, standing, &user, child).await
+}
+
+fn read_defaults(file: &Path) -> Result<Defaults> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("could not read {}", file.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Defaults::default()),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+    }
+}
+
+fn read_instructions(file: &Path) -> Result<Option<String>> {
+    match std::fs::read_to_string(file) {
+        Ok(text) if text.trim().is_empty() => Ok(None),
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+    }
+}
 
 pub(crate) struct RunSetup {
     pub(crate) service: Service,
@@ -41,13 +79,7 @@ impl Service {
 
     /// What new runs start with.
     pub fn defaults(&self) -> Result<Defaults> {
-        let file = self.settings_file();
-        match std::fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("could not read {}", file.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Defaults::default()),
-            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
-        }
+        read_defaults(&self.settings_file())
     }
 
     /// Change what new runs start with.
@@ -73,6 +105,10 @@ impl Service {
         static WRITING: Mutex<()> = Mutex::new(());
         let _writing = crate::lock(&WRITING);
         let dir = self.skills_dir();
+        anyhow::ensure!(
+            !dir.join(name).join(skills::DISABLED).try_exists()?,
+            "The skill {name} is off. Turn it on in Plugins before changing it."
+        );
         let new = dir.join(format!(".new-{name}"));
         let _ = std::fs::remove_dir_all(&new);
         mcp::write_private(
@@ -91,13 +127,7 @@ impl Service {
     }
 
     pub fn instructions(&self) -> Result<Option<String>> {
-        let file = self.instructions_file();
-        match std::fs::read_to_string(&file) {
-            Ok(text) if text.trim().is_empty() => Ok(None),
-            Ok(text) => Ok(Some(text)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
-        }
+        read_instructions(&self.instructions_file())
     }
 
     /// Change the standing instructions, one change at a time.

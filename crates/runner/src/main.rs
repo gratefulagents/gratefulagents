@@ -53,6 +53,11 @@ enum Command {
         #[arg(long)]
         model: Option<String>,
     },
+    /// Inspect the harness without starting a run
+    Debug {
+        #[command(subcommand)]
+        command: Debug,
+    },
     /// Manage MCP servers, which give the agent more tools
     Mcp {
         #[command(subcommand)]
@@ -60,6 +65,25 @@ enum Command {
     },
     /// Work on one run in a Kubernetes pod, as the pod's variables say
     Pod,
+}
+
+#[derive(Subcommand)]
+enum Debug {
+    /// Preview a new local prompt offline, without using a sign-in or starting MCP servers
+    Prompt {
+        /// Workspace whose instructions and skills to measure
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Override the saved model, e.g. claude-sonnet-4-6 for Claude Code
+        #[arg(long)]
+        model: Option<String>,
+        /// Inspect a child instead of the main agent
+        #[arg(long)]
+        subagent: bool,
+        /// Include the redacted request as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -115,6 +139,36 @@ fn main() -> Result<ExitCode> {
 
 async fn local(command: Command) -> Result<ExitCode> {
     let home = service::default_home()?;
+    if let Command::Debug {
+        command:
+            Debug::Prompt {
+                dir,
+                model,
+                subagent,
+                json,
+            },
+    } = command
+    {
+        let workspace = dir
+            .canonicalize()
+            .with_context(|| format!("could not open {}", dir.display()))?;
+        ensure!(workspace.is_dir(), "Choose a folder to inspect.");
+        let view = service::inspect_prompt(&home, &workspace, model, subagent).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&view)?);
+        } else {
+            println!("{} · {} · {}", view.provider, view.model, view.role);
+            println!("{}\n", view.scope);
+            for part in &view.sections {
+                let note = if part.redacted { " (redacted)" } else { "" };
+                println!("{:<26} {:>7} bytes{note}", part.name, part.bytes);
+            }
+            println!("Estimated input tokens: {}", view.estimated_tokens);
+            println!("Tools: {}", view.tools.join(", "));
+            println!("Use --json to inspect the redacted request.");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let service = Service::open(&home, model::local_http(&home)?).await?;
     match command {
         Command::Login {
@@ -193,7 +247,7 @@ async fn local(command: Command) -> Result<ExitCode> {
             });
         }
         Command::Mcp { command } => mcp(&service, command).await?,
-        Command::Pod => unreachable!("handled before"),
+        Command::Pod | Command::Debug { .. } => unreachable!("handled before"),
     }
     Ok(ExitCode::SUCCESS)
 }

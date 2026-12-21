@@ -11,21 +11,15 @@ pub(super) struct Output {
     pub sent: bool,
     pub done: bool,
     review: bool,
-    web: bool,
     started: bool,
     local_call: bool,
-    search: bool,
-    searches: usize,
-    offset: u64,
-    next_index: u64,
     terminal: Option<Value>,
 }
 
 impl Output {
-    pub fn new(review: bool, web: bool) -> Self {
+    pub fn new(review: bool) -> Self {
         Self {
             review,
-            web,
             ..Self::default()
         }
     }
@@ -79,38 +73,20 @@ impl Output {
         match kind {
             "message_start" => {
                 if self.started {
-                    // A hosted search starts another Messages reply. Rig must
-                    // see one turn, with a distinct index for every block.
-                    if !self.search {
-                        return Err(failed());
-                    }
-                    self.search = false;
-                    self.offset = self.next_index;
-                    return Ok(None);
+                    return Err(failed());
                 }
                 self.started = true;
             }
             "content_block_start" | "content_block_delta" | "content_block_stop" => {
-                let index = event["index"]
-                    .as_u64()
-                    .filter(|i| *i < 100_000)
-                    .ok_or_else(failed)?;
-                let index = self.offset + index;
-                self.next_index = self.next_index.max(index + 1);
-                event["index"] = index.into();
+                if event["index"].as_u64().is_none_or(|i| i >= 100_000) {
+                    return Err(failed());
+                }
                 if event["content_block"]["type"] == "tool_use" {
                     let block = &mut event["content_block"];
                     let name = block["name"].as_str().ok_or_else(failed)?;
-                    if name == "WebSearch" && self.web && self.searches < 5 {
-                        self.search = true;
-                        self.searches += 1;
-                        block["type"] = "server_tool_use".into();
-                        block["name"] = "web_search".into();
-                    } else {
-                        let local = input::tool_name(body, name).ok_or_else(failed)?;
-                        block["name"] = local.into();
-                        self.local_call = true;
-                    }
+                    let local = input::tool_name(body, name).ok_or_else(failed)?;
+                    block["name"] = local.into();
+                    self.local_call = true;
                 }
             }
             "message_delta" if event["delta"]["stop_reason"].is_string() => {
@@ -121,8 +97,6 @@ impl Output {
                         return Err(failed());
                     }
                     self.done = true;
-                } else if self.search && event["delta"]["stop_reason"] == "tool_use" {
-                    return Ok(None);
                 } else {
                     // Rig finishes at this event, so wait for CLI success first.
                     self.terminal = Some(event);

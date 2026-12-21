@@ -247,10 +247,6 @@ impl<T: Tokens> RunModel<T> {
         heard: impl Fn(Heard) + Send + Sync,
     ) -> Result<Reply> {
         let provider = Provider::for_model(&self.model);
-        if provider == Provider::ChatGpt && chatgpt::no_search().contains(&self.model) {
-            chatgpt::without_search(&mut request);
-        }
-        let mut searchless = false;
         let mut retries = 0;
         let mut rejected = None;
         let mut refreshed = false;
@@ -294,12 +290,7 @@ impl<T: Tokens> RunModel<T> {
                 biased;
                 () = cancel.cancelled() => return Ok(Reply::Stopped(text)),
                 reply = attempt => match reply {
-                    Ok(reply) => {
-                        if searchless {
-                            chatgpt::no_search().insert(self.model.clone());
-                        }
-                        return Ok(reply);
-                    },
+                    Ok(reply) => return Ok(reply),
                     Err(error) => error,
                 },
             };
@@ -320,13 +311,6 @@ impl<T: Tokens> RunModel<T> {
                 continue;
             }
             if provider == Provider::ChatGpt {
-                if !searchless
-                    && chatgpt::refuses_tools(&error)
-                    && chatgpt::without_search(&mut request)
-                {
-                    searchless = true;
-                    continue;
-                }
                 if let Some(reason) = chatgpt::limit_reached(&error) {
                     anyhow::bail!(reason);
                 }

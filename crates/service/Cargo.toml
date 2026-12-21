@@ -10,12 +10,15 @@ async-trait = "0.1.92"
 aws-lc-rs = "1.20.0"
 dirs = "7.0.0"
 futures-util = "0.3.34"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "query", "stream"] }
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }
+rustix = { version = "1.1.6", features = ["fs"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 slack-kit = { version = "0.1.0", path = "../slack" }
 sqlx = { version = "0.9", default-features = false, features = ["macros", "migrate", "runtime-tokio", "sqlite"] }
+tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "process", "rt", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
@@ -25,10 +28,8 @@ uuid = { version = "1.29.3", features = ["v7"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 futures-util = "0.3.34"
 nix = { version = "0.32.0", features = ["signal"] }
-reqwest = { version = "0.13.5", default-features = false }
 rig-core = { version = "0.47.2", features = ["test-utils"] }
 slack-kit = { path = "../slack", features = ["testing"] }
-tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["io-util", "net", "rt-multi-thread"] }
 url = "2.5.9"
 

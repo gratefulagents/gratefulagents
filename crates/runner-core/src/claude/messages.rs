@@ -49,15 +49,12 @@ pub(crate) fn thinking(model: &ModelChoice, effort: Option<&str>) -> Value {
     params
 }
 
-/// Only the model's own search tool. Never offer the page-fetch tool.
-/// Limit each turn independently, including turns run by subagents.
 pub(crate) fn configure(
     model: &ModelChoice,
     effort: Option<&str>,
     request: CompletionRequest,
 ) -> CompletionRequest {
     let mut params = thinking(model, effort);
-    params["tools"] = json!([{"type":"web_search_20250305","name":"web_search","max_uses":5}]);
     if let Some(at) = model.compact_at {
         params["context_management"] = json!({"edits":[{
             "type":"compact_20260112","trigger":{"type":"input_tokens","value":at}
@@ -82,8 +79,7 @@ fn reason(error: &ProviderError) -> String {
     }
 }
 
-/// Some plans and models reject optional tools or a beta. Remove just
-/// the rejected option, once. Leave local tools and the review schema alone.
+/// Remove just the rejected option, once. Leave tools and the review schema alone.
 fn without_unsupported(why: &str, request: &mut CompletionRequest) -> bool {
     let Some(params) = request
         .additional_params
@@ -97,9 +93,6 @@ fn without_unsupported(why: &str, request: &mut CompletionRequest) -> bool {
         || why.contains("context-management")
     {
         return params.remove("context_management").is_some();
-    }
-    if why.contains("web_search") || why.contains("web search") {
-        return params.remove("tools").is_some();
     }
     if why.contains("display")
         && let Some(thinking) = params.get_mut("thinking").and_then(Value::as_object_mut)
@@ -214,6 +207,10 @@ pub(crate) fn review(request: CompletionRequest, schema: Value) -> CompletionReq
     }}}))
 }
 
+pub(crate) fn stream_request(request: CompletionRequest) -> CompletionRequest {
+    request.preamble(IDENTITY).max_tokens(16_384)
+}
+
 pub(crate) fn stream(
     access: &AuthContext,
     id: &str,
@@ -247,7 +244,7 @@ pub(crate) fn stream(
         .with_prompt_caching()
         .with_tool_input_streaming(ToolInputStreaming::Off);
     Model::new(wire, DynHttpClient::new(MessagesHttp(http)))
-        .stream(request.preamble(IDENTITY).max_tokens(16_384))
+        .stream(stream_request(request))
         .map_err(Box::new)
 }
 

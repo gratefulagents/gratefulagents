@@ -14,19 +14,22 @@ use crate::{Service, lock};
 
 type Projects = BTreeMap<PathBuf, Vec<Rule>>;
 
+pub(crate) fn load(file: &Path) -> Result<Projects> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text)
+            .with_context(|| format!("could not read {}", file.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Projects::new()),
+        Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
+    }
+}
+
 impl Service {
     fn rules_file(&self) -> PathBuf {
         self.0.home.join("commands.json")
     }
 
     fn all_rules(&self) -> Result<Projects> {
-        let file = self.rules_file();
-        match std::fs::read_to_string(&file) {
-            Ok(text) => serde_json::from_str(&text)
-                .with_context(|| format!("could not read {}", file.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Projects::new()),
-            Err(error) => Err(error).with_context(|| format!("could not read {}", file.display())),
-        }
+        load(&self.rules_file())
     }
 
     /// The commands always let run in the project in `folder`, and in every

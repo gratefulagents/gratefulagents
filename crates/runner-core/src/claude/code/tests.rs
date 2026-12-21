@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;
 
-use rig_core::completion::{CompletionRequest, ToolDefinition};
+use rig_core::completion::CompletionRequest;
 use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use tokio_util::sync::CancellationToken;
@@ -99,10 +99,11 @@ if review:
     assert '--tools=' in args and '--mcp-config' not in args and '--allowedTools=StructuredOutput' in args
     assert json.loads(args[args.index('--json-schema') + 1])['type'] == 'object'
 else:
-    assert '--effort=high' in args and '--tools=WebSearch' in args
+    assert '--effort=high' in args and '--tools=' in args and 'WebSearch' not in repr(args)
     send(type='control_request',request_id='list',request={'subtype':'mcp_message','server_name':'grateful','message':{'id':2,'method':'tools/list'}})
     rpc = read()['response']['response']['mcp_response']
-    assert rpc['id'] == 2 and [t['name'] for t in rpc['result']['tools']] == ['shell']
+    tools = {t['name']: t['inputSchema'] for t in rpc['result']['tools']}
+    assert rpc['id'] == 2 and 'shell' in tools and tools['web_search']['required'] == ['query']
 send(type='control_response', response={'request_id':'init','subtype':'success'})
 prompt = read()['message']['content'][-1]['text']
 model = 'claude-sonnet-4-6' if prompt == 'wrong' else 'claude-fable-5-2'
@@ -122,14 +123,13 @@ def stop(reason):
     event('message_delta',delta={'stop_reason':reason},usage={'output_tokens':5})
     event('message_stop')
 start()
-if prompt in ['tool','unknown','search','cut off']:
-    tool = {'tool':'mcp__grateful__shell','unknown':'Bash','search':'WebSearch','cut off':'mcp__grateful__shell'}[prompt]
+if prompt in ['tool','unknown','search','hosted','cut off']:
+    tool = {'tool':'mcp__grateful__shell','unknown':'Bash','search':'mcp__grateful__web_search','hosted':'WebSearch','cut off':'mcp__grateful__shell'}[prompt]
     event('content_block_start',index=0,content_block={'type':'tool_use','id':'tool-1','name':tool,'input':{}})
     args = {'query':'test'} if prompt == 'search' else {'command':'pwd'}
     event('content_block_delta',index=0,delta={'type':'input_json_delta','partial_json':json.dumps(args)})
     stop('tool_use' if prompt != 'cut off' else 'max_tokens')
-    if prompt != 'search': sys.exit()
-    start()
+    sys.exit()
 event('content_block_start',index=0,content_block={'type':'text','text':''})
 event('content_block_delta',index=0,delta={'type':'text_delta','text':'Hello!'})
 if prompt == 'wait': time.sleep(30)
@@ -142,11 +142,7 @@ fn request<T>(model: &RunModel<T>, prompt: &str) -> CompletionRequest {
     model.configure(
         CompletionRequest::new(prompt.to_owned())
             .preamble("private instructions")
-            .tools(vec![ToolDefinition::new(
-                "shell".try_into().unwrap(),
-                "Run a command",
-                json!({"type":"object"}),
-            )]),
+            .tools(crate::tools::Tools::builtins(true)),
         &[],
     )
 }
@@ -497,11 +493,12 @@ async fn fable_uses_the_subscription_and_hands_off_complete_calls_only() {
         };
         assert!(cut_off.is_empty());
         assert_eq!((usage.input_tokens, usage.output_tokens), (42, 5));
-        assert_eq!(
-            searches.into_inner().unwrap(),
-            i32::from(prompt == "search")
-        );
-        if prompt == "tool" {
+        assert_eq!(searches.into_inner().unwrap(), 0);
+        if prompt == "search" {
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].name, "web_search");
+            assert_eq!(calls[0].arguments, json!({"query":"test"}));
+        } else if prompt == "tool" {
             assert_eq!(calls.len(), 1);
             assert_eq!(calls[0].name, "shell");
             assert_eq!(calls[0].arguments, json!({"command":"pwd"}));
@@ -556,7 +553,14 @@ async fn no_model_or_direct_api_fallback_and_no_private_error_text() {
         .unwrap();
     assert!(error.to_string().contains("Install Claude Code"), "{error}");
     let model = model(home.path(), Some(script(home.path(), SCRIPT)));
-    for prompt in ["wrong", "unknown", "failed", "cut off", "restricted"] {
+    for prompt in [
+        "wrong",
+        "unknown",
+        "hosted",
+        "failed",
+        "cut off",
+        "restricted",
+    ] {
         let err = model
             .ask(request(&model, prompt), &cancel, |_| {})
             .await
