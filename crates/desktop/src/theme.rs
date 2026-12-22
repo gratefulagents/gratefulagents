@@ -5,7 +5,8 @@
 //! The look is near black, with hairlines rather than boxes and grey text
 //! with white for what matters. There is one accent, amber, and it means one
 //! thing: this needs you. A soft blue says only that subagents work, on the
-//! chip over the message box: `base.blue` and `base.blue.light`.
+//! chip over the message box and in the light round the window while nothing
+//! else does: `base.blue` and `base.blue.light`.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
