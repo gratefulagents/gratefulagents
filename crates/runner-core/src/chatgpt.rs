@@ -4,7 +4,8 @@ use std::hash::{BuildHasher as _, RandomState};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
+use futures_util::StreamExt;
 use serde::Deserialize;
 
 use rig_core::Model;
@@ -89,6 +90,51 @@ const CODEX_VERSION: &str = "0.178.0";
 /// How long ChatGPT may take to list its models.
 const LIST_TIME: Duration = Duration::from_secs(15);
 
+fn authorized(request: http::request::Builder, access: &AuthContext) -> http::request::Builder {
+    let mut request = request
+        .header(
+            "authorization",
+            format!("Bearer {}", access.api_key.expose()),
+        )
+        .header("originator", "rig");
+    if let Some(account) = &access.account_id {
+        request = request.header("chatgpt-account-id", account);
+    }
+    request
+}
+
+/// Codex's standalone search (codex-rs/codex-api/src/search.rs). Its `input`
+/// is optional: don't send recent messages along with the approved command.
+pub(crate) async fn search(
+    access: &AuthContext,
+    http: &DynHttpClient,
+    session: &str,
+    model: &str,
+    commands: Value,
+) -> Result<Value> {
+    let body = json!({
+        "id":session, "model":model, "commands":commands,
+        "settings":{"external_web_access":true}, "max_output_tokens":4096,
+    });
+    let url = format!("{}/alpha/search", chatgpt::DIALECT.base_url);
+    let request = authorized(http::Request::post(url), access)
+        .header("content-type", "application/json")
+        .body(Bytes::from(serde_json::to_vec(&body)?))?;
+    let response = http.send_streaming(request).await?;
+    ensure!(response.status().is_success(), "ChatGPT search failed.");
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk?;
+        ensure!(
+            bytes.len() + chunk.len() <= 512 * 1024,
+            "Search response too large."
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 /// The models the user's plan offers, best first, as Codex offers them.
 pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
     #[derive(Deserialize)]
@@ -118,15 +164,7 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
         "{}/models?client_version={CODEX_VERSION}",
         chatgpt::DIALECT.base_url
     );
-    let mut request = http::Request::get(url)
-        .header(
-            "authorization",
-            format!("Bearer {}", access.api_key.expose()),
-        )
-        .header("originator", "rig");
-    if let Some(account) = &access.account_id {
-        request = request.header("chatgpt-account-id", account);
-    }
+    let request = authorized(http::Request::get(url), access);
     let list = async {
         let reply = http.send(request.body(Bytes::new())?).await;
         // Without what came with it, which can be a whole web page.

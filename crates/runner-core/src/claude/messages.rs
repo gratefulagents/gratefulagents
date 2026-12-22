@@ -190,7 +190,8 @@ pub(crate) fn review(request: CompletionRequest, schema: Value) -> CompletionReq
 }
 
 pub(crate) fn stream_request(request: CompletionRequest) -> CompletionRequest {
-    request.preamble(IDENTITY).max_tokens(16_384)
+    let max = request.max_tokens.unwrap_or(16_384);
+    request.preamble(IDENTITY).max_tokens(max)
 }
 
 pub(crate) fn stream(

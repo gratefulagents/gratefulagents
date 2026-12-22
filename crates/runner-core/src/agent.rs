@@ -435,20 +435,29 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 self.save(run, new, &[]).await?;
                 continue;
             }
-            let question = match halt.now.is_cancelled() {
-                true => None,
-                false => self.tools.asks(&call).await,
+            // Review the exact request we'll send, even in a pod. Only the
+            // active agent's model can supply the subscription for it.
+            let web = self.tools.web(&call);
+            let question = match &web {
+                _ if halt.now.is_cancelled() => None,
+                Some(Ok(action)) => Some(action.question(self.model.provider())),
+                Some(Err(_)) => None,
+                None => self.tools.asks(&call).await,
+            };
+            let perform = async |reach| match web {
+                Some(action) => self.tools.run_web(action, &self.model, reach, halt).await,
+                None => self.tools.run(&call, reach, halt).await,
             };
             let result = match question {
-                None => self.tools.run(&call, Reach::Sandbox, halt).await,
+                None => perform(Reach::Sandbox).await,
                 Some(question) => match self
                     .allowed(run, &call, question, wrote, halt, reviewer)
                     .await?
                 {
                     Allowed::Yes if run.read(|events| reviewed(events, &call)) => {
-                        self.tools.run(&call, Reach::Reviewed, halt).await
+                        perform(Reach::Reviewed).await
                     }
-                    Allowed::Yes => self.tools.run(&call, Reach::Full, halt).await,
+                    Allowed::Yes => perform(Reach::Full).await,
                     Allowed::No(status, why) => (status, why, Vec::new()),
                     Allowed::Waiting(answered) => return Ok(answered),
                 },
