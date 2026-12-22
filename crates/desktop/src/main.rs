@@ -15,6 +15,7 @@ mod git;
 mod github;
 mod images;
 mod keychain;
+mod light;
 mod manage;
 mod mention;
 mod notify;
@@ -104,6 +105,9 @@ impl AssetSource for Assets {
         }
         if path == "mark.svg" {
             return Ok(Some(include_bytes!("../mark.svg").into()));
+        }
+        if path == "light.svg" {
+            return Ok(Some(include_bytes!("../light.svg").into()));
         }
         match Icons.load(path)? {
             Some(icon) => Ok(Some(icon)),

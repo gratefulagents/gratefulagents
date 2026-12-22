@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="192" height="16" viewBox="0 0 192 16">
+  <defs>
+    <linearGradient id="along" gradientUnits="userSpaceOnUse" x1="32" y1="0" x2="96" y2="0" spreadMethod="repeat">
+      <stop offset="0" stop-color="#fff" stop-opacity="1"/>
+      <stop offset=".03" stop-color="#fff" stop-opacity=".9"/>
+      <stop offset=".1" stop-color="#fff" stop-opacity=".4"/>
+      <stop offset=".17" stop-color="#fff" stop-opacity=".2"/>
+      <stop offset=".3" stop-color="#fff" stop-opacity=".16"/>
+      <stop offset=".5" stop-color="#fff" stop-opacity=".2"/>
+      <stop offset=".7" stop-color="#fff" stop-opacity=".38"/>
+      <stop offset=".85" stop-color="#fff" stop-opacity=".68"/>
+      <stop offset=".95" stop-color="#fff" stop-opacity=".95"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="1"/>
+    </linearGradient>
+    <linearGradient id="inward" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#fff" stop-opacity="1"/>
+      <stop offset=".08" stop-color="#fff" stop-opacity=".78"/>
+      <stop offset=".2" stop-color="#fff" stop-opacity=".5"/>
+      <stop offset=".36" stop-color="#fff" stop-opacity=".27"/>
+      <stop offset=".55" stop-color="#fff" stop-opacity=".12"/>
+      <stop offset=".78" stop-color="#fff" stop-opacity=".03"/>
+      <stop offset="1" stop-color="#fff" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="edge" maskUnits="userSpaceOnUse" x="0" y="0" width="192" height="16">
+      <rect width="192" height="16" fill="url(#inward)"/>
+    </mask>
+  </defs>
+  <rect width="192" height="16" fill="url(#along)" mask="url(#edge)"/>
+</svg>
