@@ -15,8 +15,8 @@ use std::time::Duration;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable, Size as Scale, StyledExt as _, Theme, ThemeMode,
-    ThemeSet, h_flex, v_flex,
+    ActiveTheme as _, Icon, IconName, IconNamed as _, Sizable, Size as Scale, StyledExt as _,
+    Theme, ThemeMode, ThemeSet, h_flex, v_flex,
 };
 use gpui_kit::*;
 
@@ -79,33 +79,44 @@ pub fn mark(size: Pixels, cx: &App) -> Svg {
         .text_color(cx.theme().muted_foreground.opacity(0.55))
 }
 
-/// That something is at work. It turns in steps, and every spinner takes them
-/// at once. Each draws the whole window, and one that turned with every refresh
-/// of the screen left a slow build no time to take in anything new.
+/// That something is at work. GPUI turns it in the picture it already has, as
+/// it moves the [light](crate::light), and every spinner at once. The kit's own
+/// draws the whole window again with every refresh of the screen, which leaves
+/// a slow build no time to take in anything new.
 #[derive(IntoElement)]
-pub struct Spinner(Icon);
+pub struct Spinner(Scale);
 
 impl Spinner {
     pub fn new() -> Self {
-        Self(Icon::new(IconName::Loader))
+        Self(Scale::default())
     }
 }
 
 impl Sizable for Spinner {
     fn with_size(self, size: impl Into<Scale>) -> Self {
-        Self(self.0.with_size(size))
+        Self(size.into())
     }
 }
 
 impl RenderOnce for Spinner {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
-        // Twelve steps a second, each a third of the way to the next spoke.
-        let turning = Animation::new(Duration::from_secs(2))
-            .repeat_synced()
-            .with_steps(24);
-        div().child(self.0.with_animation("turning", turning, |icon, turned| {
-            icon.transform(Transformation::rotate(percentage(turned)))
-        }))
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        // Twelve times a second, each time a third of the way to the next spoke.
+        let turning =
+            TimedTransformation::rotation(Duration::from_secs(2), Transformation::default())
+                .with_max_fps(12.);
+        let spinner = svg()
+            .path(IconName::Loader.path())
+            .flex_none()
+            .text_color(window.text_style().color)
+            .with_timed_transformation(turning);
+        // As large as the icons beside it.
+        match self.0 {
+            Scale::XSmall => spinner.size_3(),
+            Scale::Small => spinner.size_3p5(),
+            Scale::Medium => spinner.size_4(),
+            Scale::Large => spinner.size_6(),
+            Scale::Size(size) => spinner.size(size),
+        }
     }
 }
 
