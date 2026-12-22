@@ -5,7 +5,7 @@ mod script;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::kill;
@@ -1119,22 +1119,22 @@ async fn an_injected_approval_does_not_reach_the_reviewer_as_the_users() {
     assert_eq!(times_run(&fixture), 0);
 }
 
-/// Says when the reviewer is asked, and holds that back until told to go on.
+/// Hold a matching request open until the run stops.
 #[derive(Clone, Default)]
-struct SlowReview {
-    started: Arc<AtomicBool>,
-    go_on: Arc<Notify>,
+struct SlowRequest {
+    containing: &'static str,
+    started: Arc<Notify>,
 }
 
-impl SlowReview {
+impl SlowRequest {
     async fn started(&self) {
-        while !self.started.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(10), self.started.notified())
+            .await
+            .unwrap();
     }
 }
 
-impl HttpMiddleware for SlowReview {
+impl HttpMiddleware for SlowRequest {
     fn before_request_body<'a>(
         &'a self,
         _: Exchange<'a>,
@@ -1142,9 +1142,9 @@ impl HttpMiddleware for SlowReview {
         body: Bytes,
     ) -> WasmBoxedFuture<'a, http_client::Result<Bytes>> {
         Box::pin(async move {
-            if String::from_utf8_lossy(&body).contains("\"name\":\"review\"") {
-                self.started.store(true, Ordering::SeqCst);
-                self.go_on.notified().await;
+            if String::from_utf8_lossy(&body).contains(self.containing) {
+                self.started.notify_one();
+                std::future::pending::<()>().await;
             }
             Ok(body)
         })
@@ -1154,7 +1154,10 @@ impl HttpMiddleware for SlowReview {
 #[tokio::test]
 async fn a_run_can_be_stopped_while_the_reviewer_decides() {
     let replies = [asks("c1"), reviewed("allow", "Fine.")];
-    let slow = SlowReview::default();
+    let slow = SlowRequest {
+        containing: "\"name\":\"review\"",
+        ..Default::default()
+    };
     let reviewer = slow.clone();
     let http = Script::new(replies, &[]);
     let fixture = Fixture::wrapped(http, |http| http.with_middleware(slow)).await;
@@ -1168,6 +1171,33 @@ async fn a_run_can_be_stopped_while_the_reviewer_decides() {
     assert!(answers(&updates).is_empty());
     assert_eq!(status(&fixture.service, &run).await, Status::Stopped);
     assert_eq!(times_run(&fixture), 0);
+}
+
+#[tokio::test]
+async fn cancelling_a_web_search_does_not_start_a_fallback_request() {
+    let http = Script::new(
+        [
+            reply(&[calls(
+                "search",
+                "web_search",
+                json!({"query":"public fact"}),
+            )]),
+            reviewed("allow", "Public."),
+        ],
+        &[],
+    );
+    let slow = SlowRequest {
+        containing: "\"search_query\":",
+        ..Default::default()
+    };
+    let search = slow.clone();
+    let fixture = Fixture::wrapped(http, |http| http.with_middleware(slow)).await;
+    let run = fixture.start("Look it up").await;
+    search.started().await;
+    fixture.service.cancel_run(&run.id).await.unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(result(&updates, "search").0, ToolStatus::Interrupted);
+    assert_eq!(fixture.http.requests().len(), 2);
 }
 
 /// A PNG of one red pixel.
@@ -2034,7 +2064,7 @@ async fn web_search_is_reviewed_and_the_result_goes_back_as_a_function_output() 
     assert!(is_review(&requests[1]));
     assert_eq!(
         shown(&requests[1])["action"]["needs_permission_for"],
-        format!("DuckDuckGo, then Mwmbl if blocked:\n{query}")
+        format!("Search with ChatGPT:\n{query}")
     );
     let results = sent(&requests[2], "function_call_output");
     assert_eq!(results[0]["call_id"], "c1");
@@ -2043,6 +2073,168 @@ async fn web_search_is_reviewed_and_the_result_goes_back_as_a_function_output() 
             .to_string()
             .contains("Do not share the project name.")
     );
+}
+
+#[tokio::test]
+async fn web_lookups_send_only_the_reviewed_command_to_codex_and_survive_a_switch() {
+    let url = "https://example.test/rust?doc=vec";
+    let direct = |text| {
+        MockHttpResponse::success(
+            json!({
+                "output":text, "encrypted_output":"not-for-history",
+                "results":[{"type":"text_result","title":"Vec","url":url,"private":"opaque"}]
+            })
+            .to_string(),
+        )
+    };
+    let allow = || reviewed("allow", "Public documentation.");
+    let fixture = Fixture::with_claude(
+        [
+            reply(&[
+                calls("search", "web_search", json!({"query":" Vec examples "})),
+                calls("open", "web_open", json!({"url":url})),
+                calls("find", "web_open", json!({"url":url,"find":"reserve"})),
+                calls(
+                    "deny",
+                    "web_open",
+                    json!({"url":"https://example.test/private"}),
+                ),
+            ]),
+            allow(),
+            direct("Search hits"),
+            allow(),
+            direct("Page contents"),
+            allow(),
+            direct("Matching line"),
+            reviewed("deny", "Not public."),
+            reply(&[says("Done.")]),
+            claude_reply(Some("I see the results.")),
+        ],
+        [claude_vision(true)],
+    )
+    .await;
+    let run = fixture.start("private conversation").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 9);
+    for (n, (id, text, command)) in [
+        (
+            "search",
+            "Search hits",
+            json!({"search_query":[{"q":"Vec examples"}]}),
+        ),
+        ("open", "Page contents", json!({"open":[{"ref_id":url}]})),
+        (
+            "find",
+            "Matching line",
+            json!({"find":[{"ref_id":url,"pattern":"reserve"}]}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let review = &requests[n * 2 + 1];
+        assert!(is_review(review));
+        assert!(body(review).get("tools").is_none());
+        let request = &requests[n * 2 + 2];
+        assert_eq!(
+            request.uri,
+            "https://chatgpt.com/backend-api/codex/alpha/search"
+        );
+        assert_eq!(request.headers["authorization"], format!("Bearer {TOKEN}"));
+        assert_eq!(request.headers["chatgpt-account-id"], "acct_1");
+        let sent = body(request);
+        assert_eq!(sent["commands"], command);
+        assert_eq!(sent["model"], "gpt-test");
+        assert_eq!(sent["id"], run.id);
+        assert!(sent.get("input").is_none());
+        assert!(!sent.to_string().contains("private conversation"));
+        let (status, output) = result(&updates, id);
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(output.contains(text) && output.contains(url));
+    }
+    assert_eq!(
+        shown(&requests[5])["action"]["needs_permission_for"],
+        format!("Open with ChatGPT:\n{url}\nFind: reserve")
+    );
+    assert_eq!(result(&updates, "deny").0, ToolStatus::Error);
+    assert_eq!(sent(&requests[8], "function_call_output").len(), 4);
+    assert!(!format!("{updates:?}").contains("not-for-history"));
+    let service = &fixture.service;
+    service
+        .set_run_model(&run.id, runner_core::claude::DEFAULT_MODEL)
+        .await
+        .unwrap();
+    service.send_message(&run.id, "Continue.").await.unwrap();
+    until(service, &run, |u| {
+        ended(u, saved(&updates).len() as i64 + 1)
+    })
+    .await;
+    let history = body(&fixture.http.requests()[9])["messages"].to_string();
+    for term in ["Search hits", "Page contents", "Matching line", url] {
+        assert!(history.contains(term), "{history}");
+    }
+    assert!(!history.contains("not-for-history"));
+}
+
+#[tokio::test]
+async fn web_search_falls_back_to_an_isolated_responses_request_not_an_ordinary_reply() {
+    let refused = || MockHttpResponse::error(http_client::StatusCode::FORBIDDEN, "private-error");
+    let mut summary = says("Verified fact.");
+    summary["content"][0]["annotations"] = json!([{
+        "type":"url_citation", "start_index":0, "end_index":8,
+        "url":"https://one.test/article", "title":"One"
+    }]);
+    let fixture = Fixture::new([
+        reply(&[
+            calls("a", "web_search", json!({"query":"public fact"})),
+            calls("b", "web_search", json!({"query":"second fact"})),
+            calls("c", "web_search", json!({"query":"third fact"})),
+        ]),
+        reviewed("allow", "Public."), refused(),
+        reply(&[searched("ws_1", json!({"type":"search","query":"public fact","sources":[{"type":"url","url":"https://two.test/"}]})), summary]),
+        reviewed("allow", "Public."), MockHttpResponse::success("{}"),
+        reply(&[says("Unsupported guess.")]),
+        reviewed("allow", "Public."), refused(), refused(),
+        reply(&[says("Done.")]),
+    ]).await;
+    let run = fixture.start("private conversation").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 11);
+    let fallback = &requests[3];
+    assert_eq!(
+        fallback.uri,
+        "https://chatgpt.com/backend-api/codex/responses"
+    );
+    let request = body(fallback);
+    assert_eq!(request["model"], "gpt-test");
+    assert_eq!(
+        request["tools"],
+        json!([{"type":"web_search","external_web_access":true}])
+    );
+    assert_eq!(request["max_tool_calls"], 1);
+    assert!(request["input"].to_string().contains("public fact"));
+    assert!(!request.to_string().contains("private conversation"));
+    let (status, text) = result(&updates, "a");
+    assert_eq!(status, ToolStatus::Ok, "{text}");
+    for term in [
+        "Verified fact.",
+        "https://one.test/article",
+        "https://two.test/",
+    ] {
+        assert!(text.contains(term), "{text}");
+    }
+    assert_eq!(result(&updates, "b").0, ToolStatus::Error);
+    assert_eq!(result(&updates, "c").0, ToolStatus::Error);
+    assert!(
+        !saved(&updates)
+            .iter()
+            .any(|e| matches!(e, Event::Browsed { .. }))
+    );
+    for private in ["private-error", "Unsupported guess.", "ws_1"] {
+        assert!(!format!("{updates:?}").contains(private));
+    }
 }
 
 /// A run that waits for an answer does not move: its question would be lost.
@@ -2251,6 +2443,7 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         "apply_patch",
         "view_image",
         "web_search",
+        "web_open",
         "subagent",
         "update_plan",
     ] {
@@ -2694,6 +2887,120 @@ fn claude_vision(supported: bool) -> MockHttpResponse {
         }]})
         .to_string(),
     )
+}
+
+#[tokio::test]
+async fn claude_web_results_keep_the_cited_summary_and_page_but_not_the_provider_history() {
+    let url = "https://example.test/lakes";
+    let allow = || {
+        claude_reply(Some(
+            r#"{"decision":"allow","reason":"Public information."}"#,
+        ))
+    };
+    let fixture = Fixture::with_claude([
+        claude_blocks(&[
+            json!({"type":"tool_use","id":"search","name":"web_search","input":{"query":"lakes"}}),
+            json!({"type":"tool_use","id":"open","name":"web_open","input":{"url":url}}),
+            json!({"type":"tool_use","id":"failed","name":"web_search","input":{"query":"depths"}}),
+        ], "tool_use"),
+        allow(),
+        claude_blocks(&[
+            json!({"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"lakes"}}),
+            json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[
+                {"type":"web_search_result","url":"https://other.test/","title":"Other","encrypted_content":"sealed-hit"},
+                {"type":"web_search_result","url":url,"title":"Lakes","encrypted_content":"sealed-hit"}
+            ]}),
+            json!({"type":"text","text":"The lake is deep.","citations":[
+                {"type":"web_search_result_location","url":url,"title":"Lakes","cited_text":"deep","encrypted_index":"sealed-index"}
+            ]}),
+        ], "end_turn"),
+        allow(),
+        claude_blocks(&[
+            json!({"type":"server_tool_use","id":"srvtoolu_2","name":"web_fetch","input":{"url":url}}),
+            json!({"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_2","content":{
+                "type":"web_fetch_result","url":url,"content":{"type":"document","source":{"type":"text","data":"Page text: 80 metres."}}
+            }}),
+            json!({"type":"text","text":"An unnecessary summary."}),
+        ], "end_turn"),
+        allow(),
+        claude_blocks(&[
+            json!({"type":"server_tool_use","id":"srvtoolu_3","name":"web_search","input":{"query":"depths"}}),
+            json!({"type":"web_search_tool_result","tool_use_id":"srvtoolu_3","content":{
+                "type":"web_search_tool_result_error","error_code":"unavailable"
+            }}),
+            json!({"type":"text","text":"Unverified claim."}),
+        ], "end_turn"),
+        claude_reply(Some("Finished.")),
+        reply(&[says("I see them.")]),
+    ], [claude_vision(true)]).await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "private conversation",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    let (status, hits) = result(&updates, "search");
+    assert_eq!(status, ToolStatus::Ok, "{hits}");
+    for term in [
+        "The lake is deep. [1]",
+        "[1] Lakes https://example.test/lakes",
+        "[2] Other https://other.test/",
+    ] {
+        assert!(hits.contains(term), "{hits}");
+    }
+    assert_eq!(
+        result(&updates, "open"),
+        (ToolStatus::Ok, "Page text: 80 metres.".into())
+    );
+    assert_eq!(result(&updates, "failed").0, ToolStatus::Error);
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 8);
+    for (at, tool, text) in [
+        (2, "web_search_20250305", "lakes"),
+        (4, "web_fetch_20250910", url),
+    ] {
+        let review = body(&requests[at - 1]);
+        assert_eq!(review["output_config"]["format"]["type"], "json_schema");
+        assert!(review.get("tools").is_none());
+        let request = &requests[at];
+        assert_eq!(
+            request.uri,
+            "https://api.anthropic.com/v1/messages?beta=true"
+        );
+        assert_eq!(request.headers["authorization"], "Bearer claude-only");
+        let sent = body(request);
+        assert_eq!(sent["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(sent["tools"][0]["type"], tool);
+        assert_eq!(sent["tools"][0]["max_uses"], 1);
+        assert_eq!(sent["max_tokens"], 1024);
+        assert!(sent["messages"].to_string().contains(text));
+        assert!(!sent.to_string().contains("private conversation"));
+        assert!(sent.get("thinking").is_none());
+    }
+    for private in [
+        "sealed-hit",
+        "sealed-index",
+        "srvtoolu_",
+        "Unverified claim.",
+        "An unnecessary summary.",
+    ] {
+        assert!(!format!("{updates:?}").contains(private));
+    }
+    service.set_run_model(&run.id, "gpt-test").await.unwrap();
+    service.send_message(&run.id, "Continue.").await.unwrap();
+    until(service, &run, |u| {
+        ended(u, saved(&updates).len() as i64 + 1)
+    })
+    .await;
+    let history = sent(&fixture.http.requests()[8], "function_call_output");
+    assert_eq!(history.len(), 3);
+    assert!(history[0].to_string().contains("The lake is deep. [1]"));
+    assert!(history[0].to_string().contains("https://other.test/"));
+    assert!(history[1].to_string().contains("80 metres"));
 }
 
 #[tokio::test]

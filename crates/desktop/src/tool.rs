@@ -568,7 +568,10 @@ impl Tool {
                                         .as_ref()
                                         .filter(|(_, output)| !output.is_empty())
                                         .map(|(_, output)| {
-                                            let from_end = !matches!(kind, Kind::Read | Kind::Web);
+                                            let from_end = !matches!(
+                                                kind,
+                                                Kind::Read | Kind::Web | Kind::Page
+                                            );
                                             output_box(&self.call.id, output, from_end, whole, cx)
                                         }),
                                 )
@@ -917,6 +920,19 @@ fn describe(call: &Call) -> Line {
             let query = argument(call, "query");
             line(Kind::Web, theme::quoted(&query), Some(query))
         }
+        "web_open" => {
+            let url = argument(call, "url");
+            let find = argument(call, "find");
+            if find.is_empty() {
+                line(Kind::Page, theme::quoted(&url), Some(url))
+            } else {
+                let subject = theme::quoted(&format!("“{find}” in {url}"));
+                Line {
+                    verbs: ("Looking for", "Looked for", "look for"),
+                    ..line(Kind::Page, subject, Some(url))
+                }
+            }
+        }
         "find_tools" => line(Kind::Find, argument(call, "query"), None),
         plan::TOOL => {
             let steps = plan::of(call).unwrap_or_default();
@@ -1058,6 +1074,18 @@ mod tests {
         assert_eq!(search.doing(), "Searching the web for gpui list");
         assert_eq!(search.detail().unwrap(), "gpui list");
         assert_eq!(summary([&search].into_iter()).0, "Searched the web");
+        let page = Tool::new(call("web_open", json!({"url":"https://example.test/docs"})));
+        let find = Tool::new(call(
+            "web_open",
+            json!({"url":"https://example.test/docs","find":"list"}),
+        ));
+        assert_eq!(page.doing(), "Opening https://example.test/docs");
+        assert_eq!(
+            find.doing(),
+            "Looking for “list” in https://example.test/docs"
+        );
+        assert_eq!(find.page().unwrap(), "https://example.test/docs");
+        assert_eq!(summary([&page, &find].into_iter()).0, "Opened 1 web page");
         let looked = |step| Tool::browsed(7, &step);
         let url = || "https://example.com/a\u{202e}b".to_owned();
         let queries = vec!["gpui list".into(), "gpui\nscroll".into()];

@@ -2216,14 +2216,24 @@ async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
 async fn a_pod_reviews_the_search_before_sending_it() {
     let world = World::new().await;
     world.model.script([
-        reply(&[call("c1", "web_search", json!({"query":"leap years"}))]),
+        reply(&[
+            call("c1", "web_search", json!({"query":"leap years"})),
+            call(
+                "c2",
+                "web_open",
+                json!({"url":"https://example.test/leap","find":"century"}),
+            ),
+        ]),
         reply(&[says(
             r#"{"decision":"deny","reason":"The user asked for no searches."}"#,
+        )]),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"The user asked for no web pages."}"#,
         )]),
         reply(&[says("Every fourth, mostly.")]),
     ]);
     let (run, runner) = world
-        .start("demo", "Explain leap years without searching.")
+        .start("demo", "Explain leap years without using the web.")
         .await;
     let mut pod = world.pod(&runner, "work");
     assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
@@ -2235,10 +2245,20 @@ async fn a_pod_reviews_the_search_before_sending_it() {
         call_id, status: ToolStatus::Error, output, ..
     } if call_id == "c1" && output.contains("The user asked for no searches.")))
     );
-    let request: Value = serde_json::from_str(&world.model.requests()[0]).unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::ToolResult {
+        call_id, status: ToolStatus::Error, output, ..
+    } if call_id == "c2" && output.contains("The user asked for no web pages.")))
+    );
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 4);
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
     let tools = request["tools"].as_array().unwrap();
     assert!(tools.iter().all(|tool| tool["type"] == "function"));
     assert!(tools.iter().any(|tool| tool["name"] == "web_search"));
+    assert!(tools.iter().any(|tool| tool["name"] == "web_open"));
 }
 
 /// Stop ends the processes themselves, children and all, not only the run: at

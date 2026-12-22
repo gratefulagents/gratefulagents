@@ -99,6 +99,7 @@ fn prompt_inspection_is_offline_redacted_and_role_specific() {
     let tools = &child["tools"];
     assert!(tools.as_array().unwrap().iter().any(|t| t == "read_file"));
     assert!(tools.as_array().unwrap().iter().any(|t| t == "web_search"));
+    assert!(tools.as_array().unwrap().iter().any(|t| t == "web_open"));
     let shell = body["tools"]
         .as_array()
         .unwrap()

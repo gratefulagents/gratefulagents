@@ -199,18 +199,6 @@ impl Tools {
         if mcp::is_tool(&call.name) {
             return Some(self.mcp.question(call));
         }
-        // Even in a pod, check what would leave the project first.
-        if call.name == web::TOOL {
-            let query = web::query(self, call).ok()?;
-            return Some(Question {
-                // An earlier approval for DuckDuckGo alone doesn't cover Mwmbl.
-                scope: format!("DuckDuckGo, then Mwmbl if blocked:\n{query}"),
-                reason: "Send this search to the web?".into(),
-                whole_tool: false,
-                decider: Decider::Reviewer,
-                secrets: Vec::new(),
-            });
-        }
         let sandbox = self.sandbox.as_ref()?;
         // A call with bad arguments only gets as far as saying so.
         match call.name.as_str() {
@@ -355,7 +343,6 @@ impl Tools {
             "read_file" => self.read_file(call).await,
             VIEW_IMAGE => self.view_image(call, &mut pictures).await,
             "apply_patch" => self.apply_patch(call, sandbox).await,
-            web::TOOL => web::run(self, call, reach, &halt.now).await,
             plan::TOOL => plan::update(call).map(|said| (ToolStatus::Ok, said)),
             other => match self.mcp.call(call, &self.outputs, &halt.now).await {
                 Some((status, output, shown)) => {
@@ -504,14 +491,27 @@ impl Tools {
                 }),
             ),
             tool(
-                web::TOOL,
-                "Search the public web with DuckDuckGo, or Mwmbl if blocked. Returns titles, links \
-                 and snippets, not the pages themselves. Use site: to narrow a search. Never send \
-                 private information.",
+                web::SEARCH,
+                "Search the public web through this run's provider. Returns links and excerpts or \
+                 a cited summary. Use web_open to read a page. Never send private information.",
                 json!({
                     "type": "object",
                     "properties": {"query": {"type": "string", "minLength": 1, "maxLength": web::MAX_QUERY}},
                     "required": ["query"],
+                    "additionalProperties": false,
+                }),
+            ),
+            tool(
+                web::OPEN,
+                "Open one public web page through this run's provider. Optionally find text on it. \
+                 Never send private information, including in the address.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "url": {"type": "string", "format": "uri", "maxLength": web::MAX_URL},
+                        "find": {"type": "string", "minLength": 1, "maxLength": web::MAX_QUERY},
+                    },
+                    "required": ["url"],
                     "additionalProperties": false,
                 }),
             ),
@@ -1135,26 +1135,37 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn web_search_needs_review_even_in_a_pod_and_never_sends_a_secret() {
+    #[test]
+    fn web_requests_need_review_even_in_a_pod_and_never_send_a_secret() {
+        use crate::Provider::{ChatGpt, Claude};
         let dir = tempfile::tempdir().unwrap();
         let tools = tools(dir.path());
-        let call = |args| Call {
+        let call = |name: &str, args| Call {
             id: "search".into(),
-            name: web::TOOL.into(),
+            name: name.into(),
             arguments: args,
         };
-        let search = call(json!({"query": " std::vec examples "}));
-        let question = tools.asks(&search).await.unwrap();
+        let search = call(web::SEARCH, json!({"query": " std::vec examples "}));
+        let action = tools.web(&search).unwrap().unwrap();
+        let question = action.question(ChatGpt);
         assert_eq!(question.decider, Decider::Reviewer);
         assert_eq!(
             question.always(),
-            Some("DuckDuckGo, then Mwmbl if blocked:\nstd::vec examples")
+            Some("Search with ChatGPT:\nstd::vec examples")
         );
-        let halt = Halt::on(&CancellationToken::new());
-        let (status, why, _) = tools.run(&search, Reach::Sandbox, &halt).await;
-        assert_eq!(status, ToolStatus::Error);
-        assert!(why.contains("permission"));
+        assert_ne!(action.question(Claude).always(), question.always());
+        let url = "https://example.test/std?a=1&b=2";
+        let page = call(web::OPEN, json!({"url":url,"find":"vec"}));
+        let question = tools.web(&page).unwrap().unwrap().question(Claude);
+        assert_eq!(question.decider, Decider::Reviewer);
+        assert_eq!(
+            question.always(),
+            Some("Open with Claude Code:\nhttps://example.test/std?a=1&b=2\nFind: vec")
+        );
+        let refused = |call: Call| {
+            let error = tools.web(&call).unwrap().err().unwrap().to_string();
+            assert!(!error.contains("github_pat_secret") && !error.contains("deploy-6c1d0e83"));
+        };
         for args in [
             json!({"query":" "}),
             json!({"query":"abc\nmore"}),
@@ -1164,11 +1175,25 @@ mod tests {
             json!({"query":"look for github_pat_secret"}),
             json!({"query":"look for deploy-6c1d0e83"}),
         ] {
-            let search = call(args);
-            assert!(tools.asks(&search).await.is_none());
-            let (status, why, _) = tools.run(&search, Reach::Full, &halt).await;
-            assert_eq!(status, ToolStatus::Error);
-            assert!(!why.contains("github_pat_secret") && !why.contains("deploy-6c1d0e83"));
+            refused(call(web::SEARCH, args));
+        }
+        for args in [
+            json!({"url":url, "other":"more"}),
+            json!({"url":url, "find":" "}),
+            json!({"url":url, "find":"github_pat_secret"}),
+            json!({"url":url, "find":"abc\nmore"}),
+            json!({"url":"https://example.test/a?x=deploy-6c1d0e83"}),
+            json!({"url":"https://example.test/github%5fpat%5fsecret"}),
+            json!({"url":"https://example.test/?x=deploy%2D6c1d0e83"}),
+            json!({"url":"https://user:pw@example.test"}),
+            json!({"url":"https://example.test/abc\u{202e}more"}),
+            json!({"url":"file:///etc/passwd"}),
+            json!({"url":"http://localhost:1234"}),
+            json!({"url":"http://0x7f000001"}),
+            json!({"url":"http://[::ffff:169.254.169.254]"}),
+            json!({"url":format!("https://example.test/{}", "a".repeat(web::MAX_URL))}),
+        ] {
+            refused(call(web::OPEN, args));
         }
     }
 
