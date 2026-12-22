@@ -64,6 +64,9 @@ pub struct Status {
     pub version: i64,
     pub managed: bool,
     pub connected: bool,
+    /// This Mac has settings but cannot open the corresponding credentials.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub needs_tokens: bool,
     pub config: Option<Config>,
     pub has_user_token: bool,
     pub workspace: String,

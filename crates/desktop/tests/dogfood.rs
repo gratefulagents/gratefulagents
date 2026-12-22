@@ -481,10 +481,12 @@ async fn drive(exercise: Exercise) -> Result<()> {
             home.join("cloud.json"),
             json!({"server":server.url()}).to_string(),
         )?;
-        std::fs::write(
-            home.join("keychain-for-tests.json"),
-            json!({(server.url()):server.install_token()}).to_string(),
-        )?;
+        service::Credentials::new(&home)
+            .save_server(Some(&service::Server {
+                address: server.url().into(),
+                install_token: server.install_token().into(),
+            }))
+            .await?;
         Some(server)
     } else {
         None

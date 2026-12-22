@@ -895,7 +895,7 @@ impl Editor {
     fn steps(&self, at: Step, page: &Integrations, status: &Status, cx: &Cx) -> Div {
         let about = match self.place {
             Place::Here => {
-                "Runs you start in Slack work on this Mac while it is awake. Nothing is saved until the last step. Tokens stay in your Keychain."
+                "Runs you start in Slack work on this Mac while it is awake. The last step saves your tokens in a file only your user account can read."
             }
             Place::Cloud => {
                 "Runs you start in Slack work on your server. Nothing is saved until the last step. Tokens are encrypted there."

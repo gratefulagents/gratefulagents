@@ -14,7 +14,6 @@ mod tests;
 
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use api::slack::Config;
@@ -22,13 +21,12 @@ use aws_lc_rs::aead::RandomizedNonceKey;
 use slack_kit::{Web, code, context, sensitive};
 use tokio::sync::Notify;
 
-use crate::{Service, Status};
-pub use connection::SlackStore;
+use crate::{Credentials, Service, Status};
 pub(crate) use connection::{Manager, Request, unavailable};
 
 struct Local {
     service: Service,
-    store: Arc<dyn SlackStore>,
+    store: Credentials,
     config: Config,
     web: Web,
     im: String,
@@ -116,12 +114,7 @@ impl Local {
     }
 
     async fn github(&self) -> Option<runner_core::github::GitHub> {
-        let store = self.store.clone();
-        let kept = tokio::task::spawn_blocking(move || store.get("github.com"))
-            .await
-            .ok()?
-            .ok()??;
-        serde_json::from_str(&kept).ok()
+        self.store.github().await.ok()?
     }
 
     async fn link(&self, id: &str) -> Result<Option<Link>> {

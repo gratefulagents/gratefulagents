@@ -721,6 +721,7 @@ impl Server for Memory {
             version: version + 1,
             managed: false,
             connected: true,
+            needs_tokens: false,
             owner_name: check.owner_name,
             channels: check
                 .channels

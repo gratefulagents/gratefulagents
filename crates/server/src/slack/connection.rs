@@ -213,6 +213,7 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
         version,
         managed: false,
         connected: row.live == Some(version),
+        needs_tokens: false,
         config: Some(saved.config),
         has_user_token: !saved.tokens.user.is_empty(),
         workspace: saved.workspace,
