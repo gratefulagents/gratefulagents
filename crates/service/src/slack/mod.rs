@@ -74,11 +74,21 @@ struct Start<'a> {
     ts: Option<&'a str>,
     repo: &'a str,
     branch: &'a str,
+    /// Another than the one in the settings.
+    model: Option<String>,
     message: context::Task,
 }
 
 fn alias(path: &str) -> Option<&str> {
     Path::new(path).file_name()?.to_str()
+}
+
+fn here(run: &api::Run) -> Result<()> {
+    ensure!(
+        run.status != api::Status::Moved,
+        "This run moved to the cloud"
+    );
+    Ok(())
 }
 
 impl Local {
@@ -140,6 +150,13 @@ impl Local {
     }
 
     async fn checked(&self, link: &Link) -> Result<api::Run> {
+        let run = self.linked(link).await?;
+        here(&run)?;
+        Ok(run)
+    }
+
+    /// Also one that moved to the cloud, only to say so in its thread.
+    async fn linked(&self, link: &Link) -> Result<api::Run> {
         ensure!(link.requester == self.owner);
         let run = self
             .service
@@ -148,14 +165,20 @@ impl Local {
             .run(&link.run_id)
             .await?
             .context("No such run")?;
-        let run = self.project(run)?;
+        let run = self.describe(run)?;
         self.channel(&link.channel, link.code()).await?;
+        Ok(run)
+    }
+
+    fn project(&self, run: crate::Run) -> Result<api::Run> {
+        let run = self.describe(run)?;
+        here(&run)?;
         Ok(run)
     }
 
     // Both the original folder and the isolated copy matter. Selecting a
     // new location with the same name must not give it the old one's runs.
-    fn project(&self, run: crate::Run) -> Result<api::Run> {
+    fn describe(&self, run: crate::Run) -> Result<api::Run> {
         let copy = run.worktree.context("Slack requires a separate worktree")?;
         ensure!(self.repos.contains(&copy.folder));
         ensure!(
@@ -174,7 +197,7 @@ impl Local {
             Status::Limit => api::Status::Limit,
             Status::Failed => api::Status::Failed,
             Status::Interrupted => api::Status::Interrupted,
-            Status::Moved => anyhow::bail!("This run moved to the cloud"),
+            Status::Moved => api::Status::Moved,
         };
         Ok(api::Run {
             id: run.id,

@@ -99,7 +99,8 @@ impl Slack<'_> {
                 view
             }
             _ => {
-                let mut view = views::new_run(&self.repos, &self.branch);
+                let repo = self.repo_for(field(&p["channel"], "id"));
+                let mut view = views::new_run(&self.repos, repo, &self.branch);
                 if p["type"] == "message_action" {
                     let channel = field(&p["channel"], "id");
                     if channel != self.im {
@@ -203,6 +204,7 @@ impl Slack<'_> {
                         ts: None,
                         repo,
                         branch,
+                        model: None,
                         message,
                     },
                 )

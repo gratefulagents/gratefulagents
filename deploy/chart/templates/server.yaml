@@ -124,6 +124,14 @@ spec:
             - name: GRATEFUL_SLACK_CHANNELS
               value: {{ join "," . | quote }}
             {{- end }}
+            {{- with $slack.channelRepos }}
+            {{- $pairs := list }}
+            {{- range $channel, $repo := . }}
+            {{- $pairs = append $pairs (printf "%s=%s" $channel $repo) }}
+            {{- end }}
+            - name: GRATEFUL_SLACK_CHANNEL_REPOS
+              value: {{ join "," $pairs | quote }}
+            {{- end }}
             {{- with $slack.commanders }}
             - name: GRATEFUL_SLACK_COMMANDERS
               value: {{ join "," . | quote }}

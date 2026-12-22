@@ -39,7 +39,7 @@ fn server() -> tokio::process::Command {
 async fn it_will_not_start_without_what_it_needs() {
     let token = "a-long-enough-install-token-0123456789";
     let key = "KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=";
-    let cases: [(&[(&str, &str)], &str); 10] = [
+    let cases: [(&[(&str, &str)], &str); 11] = [
         (&[], "GRATEFUL_INSTALL_TOKEN is not set"),
         (
             &[("GRATEFUL_INSTALL_TOKEN", "short")],
@@ -112,6 +112,21 @@ async fn it_will_not_start_without_what_it_needs() {
                 ("GRATEFUL_SLACK_USER_TOKEN", "xoxb-wrong-token-kind"),
             ],
             "Check the Slack app, bot and optional user token types",
+        ),
+        (
+            &[
+                ("GRATEFUL_INSTALL_TOKEN", token),
+                ("DATABASE_URL", "postgres://x/y"),
+                ("GRATEFUL_TOKEN_KEY", key),
+                ("GRATEFUL_SLACK_REPOS", "org/site,org/api"),
+                ("GRATEFUL_SLACK_TEAM", "T1"),
+                ("GRATEFUL_SLACK_OWNER", "U1"),
+                ("GRATEFUL_SLACK_CHANNELS", "C1"),
+                ("GRATEFUL_SLACK_CHANNEL_REPOS", "C1=org/other"),
+                ("GRATEFUL_SLACK_APP_TOKEN", "xapp-fake-secret"),
+                ("GRATEFUL_SLACK_BOT_TOKEN", "xoxb-fake-secret"),
+            ],
+            "must only name listed channels and repositories",
         ),
     ];
     for (set, said) in cases {

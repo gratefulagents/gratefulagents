@@ -87,7 +87,7 @@ impl Local {
             return Ok(());
         };
         let link = &update.link;
-        let run = self.checked(link).await?;
+        let run = self.linked(link).await?;
         if update.finished.is_none()
             && (update.asks != run.asks || update.status != status_name(run.status))
         {

@@ -8,8 +8,9 @@ use anyhow::{Context, Result, ensure};
 use aws_lc_rs::aead::{Aad, NONCE_LEN, Nonce};
 use aws_lc_rs::digest::{SHA256, digest};
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use runner_core::Provider;
 use serde_json::{Value, json};
-use slack_kit::input::{Admission, command, options, root, task};
+use slack_kit::input::{self, Admission, command, options, root, task};
 use slack_kit::web::{Failure, receive};
 use slack_kit::{code, context, field, read, sensitive};
 use tokio::time::{sleep, timeout};
@@ -19,7 +20,7 @@ use uuid::Uuid;
 use super::{Link, Local, Start, alias};
 use crate::db::now;
 
-const HELP: &str = "Send a task to work in a separate Git worktree on your Mac. Reply here to steer it. Use `repo=folder` or `branch=main` when starting a run.\n`!new TASK` starts over · `!status` · `!changes` · `!stop` · `!aside` keeps a note out of the run.\nIn a DM: `!runs` · `!link RUN_ID` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals.";
+const HELP: &str = "Send a task to work in a separate Git worktree on your Mac. Reply here to steer it. Use `repo=folder`, `branch=main` or `model=opus` when starting a run.\n`!new TASK` starts over · `!status` · `!changes` · `!stop` · `!aside` keeps a note out of the run.\nIn a DM: `!runs` · `!link RUN_ID` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals.";
 
 impl Local {
     pub(super) async fn listen(&self, connected: &AtomicBool) -> Result<()> {
@@ -198,7 +199,7 @@ impl Local {
             Err(anyhow::anyhow!("Invalid receipt"))
         };
         if let Err(e) = result {
-            if e.downcast_ref::<Failure>() == Some(&Failure::Retry) || e.is::<sqlx::Error>() {
+            if Failure::passes(&e) || e.is::<sqlx::Error>() {
                 sqlx::query("UPDATE slack_inbox SET retry_at=? WHERE id=? AND body IS NOT NULL")
                     .bind(now() + 15_000)
                     .bind(id)
@@ -225,6 +226,27 @@ impl Local {
             let _ = self.poll_pulls().await;
             sleep(Duration::from_secs(60)).await;
         }
+    }
+
+    /// The model a message asks for, if a run here could use it.
+    async fn chosen_model(&self, given: &str) -> Result<String, String> {
+        // Without the lists a whole name still works.
+        let listed = self.service.models().await.unwrap_or_default();
+        let known: Vec<String> = listed.into_iter().map(|model| model.id).collect();
+        let Some(model) = input::model(given, &known) else {
+            return Err(match known.is_empty() {
+                true => "Give the model’s whole name.".into(),
+                false => format!("I don’t know that model. Choose from: {}", known.join(", ")),
+            });
+        };
+        let provider = Provider::for_model(&model);
+        if !self.service.signed_in(provider) {
+            return Err(format!(
+                "Sign in to {} on your Mac to use {model}.",
+                provider.name()
+            ));
+        }
+        Ok(model)
     }
 
     async fn incoming(&self, id: i64, event: &Value) -> Result<()> {
@@ -298,12 +320,14 @@ impl Local {
             return reply(HELP).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
-        if current.is_some() && (params.repo.is_some() || params.branch.is_some()) {
-            return reply("Use !new to change repository or branch.").await;
+        if current.is_some()
+            && (params.repo.is_some() || params.branch.is_some() || params.model.is_some())
+        {
+            return reply("Use !new to change repository, branch or model.").await;
         }
         let repo = params
             .repo
-            .or_else(|| self.repos.first().and_then(|p| alias(p)))
+            .or_else(|| self.repo_for(channel).and_then(alias))
             .context("No repository")?;
         if self.folder(repo).is_none() {
             return reply("Choose a repository from Home. Use the folder name, not the full path.")
@@ -324,6 +348,13 @@ impl Local {
                     .await;
             }
         }
+        let model = match params.model {
+            None => None,
+            Some(given) => match self.chosen_model(given).await {
+                Ok(model) => Some(model),
+                Err(why) => return reply(&why).await,
+            },
+        };
         let _ = self
             .web
             .call(
@@ -364,6 +395,7 @@ impl Local {
                     ts: Some(ts),
                     repo,
                     branch: params.branch.unwrap_or(&self.branch),
+                    model,
                     message,
                 },
             )

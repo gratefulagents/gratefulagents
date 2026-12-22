@@ -6,18 +6,26 @@ Start with the owner's DM. Channel access, other requesters, direct channel repl
 
 ## Connect from the Mac
 
-Open **gratefulagents → Settings…** (⌘,) **→ Integrations**. Under **Run on**, choose a destination, then **Connect Slack**. Check **Accounts** and try a run at that destination first.
+Open **gratefulagents → Settings…** (⌘,) **→ Integrations**. Choose **This Mac** or **Cloud**, then **Connect Slack**. Each shows how its own connection is doing. Check **Accounts** and try a run at that destination first.
 
 - **This Mac** is the default for new setups. It uses your local model sign-in, tools, sandbox and permission reviewer. Only the selected Slack member can direct work. Closing the gratefulagents window or quitting the app leaves `gratefulagents-background` listening while the Mac is awake and online. After a reboot or logout, open gratefulagents to start it again. Messages sent while the Mac is offline are not guaranteed to arrive.
-- **Cloud** keeps working while the Mac sleeps. Connect the server in **Cloud** settings, sign in on the server and give it a narrowly scoped GitHub token for private repositories. An existing Cloud-only setup opens on this tab. Cloud also supports teammate proposals.
+- **Cloud** keeps working while the Mac sleeps. Connect the server in **Cloud** settings, sign in on the server and give it a narrowly scoped GitHub token for private repositories. An existing Cloud-only setup is chosen when you open the page. Cloud also supports teammate proposals.
 
-**Use a separate Slack app for each destination.** Socket Mode can distribute messages across listeners, so sharing the same app can send tasks to the wrong machine. To move an app, disconnect it at the old destination first. Switching tabs does not transfer runs or credentials.
+**Use a separate Slack app for each destination.** Socket Mode can distribute messages across listeners, so sharing the same app can send tasks to the wrong machine. To move an app, disconnect it at the old destination first. When the other destination already has an app, the new one is named `gratefulagents-mac` or `gratefulagents-cloud`, so you can tell them apart in Slack. Choosing the other destination does not transfer runs or credentials.
 
-1. **Verify the app.** Choose **Copy manifest** and **Open Slack apps**. In Slack, create an app **From a manifest**, choose the workspace, paste the copied YAML and install the app. In your Slack profile, copy your member ID. Under **Basic Information → App-Level Tokens**, generate an app token with `connections:write` and `authorizations:read`. Under **OAuth & Permissions**, copy the bot token. Enter these in Settings, not in a chat. **Test connection** checks the credentials, owner, DM access and Socket Mode before saving anything. Confirm the workspace and person shown: this person can operate the installation.
-2. **Choose access.** On **This Mac**, select the top folder of a Git repository with at least one commit. Choose folders with distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or enter `owner/name`. The first repository is the default. Leave channels empty for private DMs only. To enable a channel, invite the bot, then **Refresh channels** and select it, or add its ID. gratefulagents verifies membership and rejects externally shared channels on save.
-3. **Review and connect.** Check the branch, model and permissions. Channel replies are drafts for your private review by default. **Advanced settings** includes Slack Code, reasoning effort and the thread timeout. Choose **Connect Slack**, wait for **Connected**, then **Open in Slack** and DM `!help`.
+Setup is a checklist with one step open at a time. **Change** reopens a finished one. Nothing is saved until the last step.
 
-**Edit settings** lets you rotate tokens and change access without restarting. Blank token fields keep their saved values. Use **Optional search access** to add or remove the owner's user token. This Mac stores Slack credentials and the inbox encryption key in Keychain. Cloud encrypts its settings with `GRATEFUL_TOKEN_KEY`. Neither returns saved tokens to the form. **Disconnect Slack** forgets the credentials and drops pending Slack requests at that destination. It doesn't uninstall the app, revoke tokens in Slack, or stop or erase existing runs. Disconnect before changing the owner, app or workspace. Disconnecting the Mac from its cloud server is separate and does not stop Slack.
+1. **Create a Slack app.** **Create app in Slack** opens Slack with the name and permissions already filled in from [the manifest](../deploy/slack-manifest.yaml). Pick your workspace, then **Next** and **Create**. If your browser or workspace refuses the link, use **Copy the manifest instead**. With an app from before, choose **I already have an app**.
+2. **Copy its app token.** On the app’s **Basic Information** page, under **App-Level Tokens**, generate a token with `connections:write` and `authorizations:read`. It starts with `xapp-`. Paste tokens in Settings, never in a chat.
+3. **Install it and copy the bot token.** **Open OAuth & Permissions** goes to the app’s page. Choose **Install to Workspace**, allow it and copy the **Bot User OAuth Token**, which starts with `xoxb-`. **Check tokens** tries both with Slack, including Socket Mode, and shows the workspace.
+4. **Choose yourself.** Pick your name from the workspace’s members. This person can operate the installation. In a large workspace the list isn’t complete: paste your member ID instead, from your Slack profile under **More → Copy member ID**. A server from before this version asks for the ID too.
+5. **Choose what it can work on.** On **This Mac**, tick a recent folder or choose the top folder of a Git repository with at least one commit. Give folders distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or type `owner/name`. With several, one is used by default.
+   - **Also use it in channels** is optional. Without it the app answers in your DMs only. Invite the bot to a channel first, then **Refresh channels** and tick it, or type its ID. With more than one repository, each ticked channel shows the one its runs work in: choose another there. gratefulagents verifies membership and rejects externally shared channels on save. Answers in channels are drafts for your private review unless you choose otherwise. On Cloud, choose here which teammates can ask for work.
+   - **More options** has the branch, model, reasoning effort, thread timeout, Slack Code and the user token for `!search`. The line beside it says what new runs start with.
+
+Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try and answers there from then on.
+
+**Edit settings** lets you rotate tokens and change access without restarting. It opens on what you are most likely to change. Tokens are under **Replace tokens**, where an empty field keeps the saved one. The owner’s user token for `!search` is under **New runs**. This Mac stores Slack credentials and the inbox encryption key in Keychain. Cloud encrypts its settings with `GRATEFUL_TOKEN_KEY`. Neither returns saved tokens to the form. **Disconnect Slack** forgets the credentials and drops pending Slack requests at that destination. It doesn't uninstall the app, revoke tokens in Slack, or stop or erase existing runs. Disconnect before changing the owner, app or workspace. Disconnecting the Mac from its cloud server is separate and does not stop Slack.
 
 If Settings says **Managed by your server deployment**, the deployment controls Slack. You can still check its status and test the connection. The deployment override does not erase a setup saved from the app; removing the override can reactivate it. Disconnect the desktop-managed setup before switching to deployment management if you don't want to keep it.
 
@@ -47,6 +55,8 @@ slack:
   branch: main
   # Start DM-only. To add a channel, invite the app there and list its ID.
   channels: []
+  # Optional, by channel: {C0123456789: acme/web}
+  channelRepos: {}
   commanders: []
   directReplies: false
   code: false
@@ -72,6 +82,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `branch` | `BRANCH` | Default base branch, `main` unless set. Must exist in the selected repo. |
 | `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` model needs a shared Claude sign-in on the server. |
 | `channels` | `CHANNELS` | Internal channel IDs (`C…` or `G…`) where the app may work. Invite the bot as well. No Slack Connect or group DMs. |
+| `channelRepos` | `CHANNEL_REPOS` | By channel, the repository to use there instead of the first, such as `C0123: acme/web`. As a variable, `C0123=acme/web,C0456=acme/api`. Both must be listed above. |
 | `commanders` | `COMMANDERS` | Teammates who may **propose** work in those channels. Each task needs owner approval. |
 | `idleMinutes` | `IDLE_MINUTES` | Thread reuse window, 1–525600 minutes. Default 720 (12 hours). Independent of runner idle time and disk retention. |
 | `directReplies` | `DIRECT_REPLIES` | `false` by default. `true` sends progress and final answers straight to ordinary connected channels. |
@@ -91,12 +102,22 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `!status` | Get the current state. The owner also gets run details, PRs, pending approvals and drafts privately. |
 | `!changes` | Get a private **Review changes** button. The modal shows totals and previews up to 8 files and 24 lines per file. If the runner has gone away, resume and retry. |
 | `!stop` or Slack's **Stop** | Interrupt the current run. Send another message when ready to continue. |
-| `!new repo=acme/web branch=release/v2 Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. `repo=` and `branch=` work only on new runs, outside backticks. A bare repo name works when unambiguous. |
+| `!new repo=acme/web branch=release/v2 model=opus Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. The [options](#options-in-a-message) work only on new runs. |
 | `!aside …` or `(aside) …` | Leave a note for people. gratefulagents ignores it, including on later history reads. |
 | `!runs` → `!link RUN_ID` | Owner DM only. Find eligible runs at this destination and link an unlinked one in a new DM thread. On Mac, only separate worktrees of selected folders qualify, never runs in your original checkout. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
 | `!read #incidents What changed just before the timeout?` | Owner DM only. Choose a Slack channel mention or paste its ID. Include excerpts from up to 15 recent messages in an allowed channel as background **in the saved run**. Omit the question for a summary. |
 | `!search timeout after:2026-12-01` | Optional, owner DM only. Return up to 15 ephemeral links to matching public messages, newest first. Does not send the results to the model or create a run. |
 | `!code repo=acme/api Fix the timeout` | Optional, owner DM only. Start a dedicated private Slack Code channel. Use `!archive` there when idle. |
+
+### Options in a message
+
+Add these to the message that starts a run, in any order. Inside backticks they are part of your task.
+
+| Option | What it does |
+| --- | --- |
+| `repo=acme/web` | Work there instead of the channel's repository or the default. A bare name works when only one repository has it. |
+| `branch=release/v2` | Start from this branch. |
+| `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-` or `claude-` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
 
 ### What gets shared
 
@@ -117,8 +138,10 @@ The chart injects these into the **server only**. Without Helm, use the environm
 
 ## Operations and checks
 
+- An accepted request outlasts a network failure or a rate limit: it is tried again every 15 seconds until Slack answers.
+- When a run on the Mac moves to the cloud, its thread says so once. To go on in Slack, send `!runs` to the cloud's app and link it.
 - On Mac the background process holds the local service lock and uses SQLite. In Cloud one server replica holds a Postgres advisory lock; keep its `GRATEFUL_TOKEN_KEY` stable. Accepted work is queued encrypted and processed in order per conversation. Consumed payloads are cleared; duplicate receipts expire after seven days. A restart resumes pending work and delivery checkpoints. Slack sends and database commits are not atomic: a network interruption can still repeat a message or leave a multi-part draft partially sent. Check the thread before reposting.
-- If nothing arrives, try **Test connection**. Check `Slack connected`, the team and owner IDs, both app-level scopes, the bot installation, and any optional user token. If only DMs work, check membership, channel ID, external sharing and event subscriptions. Reapply the manifest if Home, shortcuts or native Stop are missing. For deployment-managed apps, rotate tokens via the Secret and restart the server pods. Clear `slack.existingSecret` and roll out again to return control to the desktop.
+- If nothing arrives, choose **Check connection**, which says what Slack refused. Check `Slack connected`, the team and owner IDs, both app-level scopes, the bot installation, and any optional user token. If only DMs work, check membership, channel ID, external sharing and event subscriptions. Reapply the manifest if Home, shortcuts or native Stop are missing. For deployment-managed apps, rotate tokens via the Secret and restart the server pods. Clear `slack.existingSecret` and roll out again to return control to the desktop.
 - For a live smoke test, use a test repository. Verify a DM, a mid-run correction, **Stop** and **Resume**, a diff and a test request. Then try an internal test channel: confirm a bystander's reply doesn't steer, a teammate proposal needs consent, and a dismissed draft never posts. Verify optional features separately before inviting collaborators.
 - For automated checks, `cargo test --locked -p service --lib slack::` exercises the Mac listener and `cargo test --locked -p slack-kit` checks the shared protocol. Run `dev/postgres cargo test --locked -p server` for the server suite on a disposable Postgres instance, or append `--lib slack::` to select just the Slack tests. They use fake Slack, GitHub and runner responses. Ordinary `cargo test --workspace` skips Postgres tests without `TEST_DATABASE_URL`. `make charts` checks the Helm chart.
 - On a graphical Mac, `cargo test --locked -p desktop --features driver --test dogfood settings -- --ignored --exact --nocapture` exercises the Settings window against a temporary cloud server with fake credentials. It prints the screenshot directory.

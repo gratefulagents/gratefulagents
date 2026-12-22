@@ -46,19 +46,26 @@ impl Local {
             .folder(start.repo)
             .context("No such selected repository.")?;
         let prompt = crate::checked(folder, start.message.request)?;
-        let model = match self.config.model.as_str() {
-            "" => self
+        let model = match (&start.model, self.config.model.as_str()) {
+            (Some(model), _) => model.clone(),
+            (None, "") => self
                 .service
                 .available_model(self.service.defaults()?.model())
                 .to_owned(),
-            model => model.trim().to_owned(),
+            (None, model) => model.trim().to_owned(),
         };
         ensure!(!model.is_empty(), "choose a model");
-        let effort = self.config.effort.as_deref().map(str::trim);
-        ensure!(effort != Some(""), "choose how hard the model thinks");
+        // The level in the settings is for the model in the settings.
+        let effort = match start.model {
+            Some(_) => self.service.effort_for(&model),
+            None => self.config.effort.as_deref().map(|e| e.trim().to_owned()),
+        };
+        ensure!(
+            effort.as_deref() != Some(""),
+            "choose how hard the model thinks"
+        );
 
         // The task making the copy owns its cleanup even if the listener stops.
-        let effort = effort.map(str::to_owned);
         let key = self.key.clone();
         let owner = self.config.owner.clone();
         let channel = start.channel.to_owned();
