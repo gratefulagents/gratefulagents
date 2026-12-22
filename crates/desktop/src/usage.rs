@@ -85,10 +85,7 @@ fn compact_at(model: &str, listed: Option<&ModelChoice>) -> Option<u32> {
     }
     match Provider::for_model(model) {
         Provider::ChatGpt => Some(COMPACT_AT),
-        Provider::Claude if runner_core::claude::compacts(model) => {
-            Some(runner_core::claude::COMPACT_AT)
-        }
-        Provider::Claude => None,
+        Provider::Claude => runner_core::claude::default_compact_at(model),
     }
 }
 
@@ -391,7 +388,7 @@ mod tests {
 
         assert_eq!(compact_at("gpt-test", None), Some(chatgpt::COMPACT_AT));
         let default = claude::DEFAULT_MODEL;
-        assert_eq!(compact_at(default, None), Some(claude::COMPACT_AT));
+        assert_eq!(compact_at(default, None), Some(400_000));
         assert_eq!(compact_at("claude-unknown", None), None);
 
         let mut listed = super::ModelChoice {

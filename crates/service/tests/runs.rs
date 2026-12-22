@@ -2769,7 +2769,10 @@ async fn a_paused_claude_search_resumes_from_its_native_blocks() {
 #[tokio::test]
 async fn claude_subagents_use_the_same_plan_and_their_own_session() {
     let child_model = "claude-opus-4-7";
-    let models = json!({"data":[{"id":runner_core::claude::DEFAULT_MODEL},{"id":child_model}]});
+    let models = json!({"data":[
+        {"id":runner_core::claude::DEFAULT_MODEL,"max_input_tokens":200_000},
+        {"id":child_model,"max_input_tokens":1_000_000}
+    ]});
     let fixture=Fixture::with_claude([
         claude_blocks(&[json!({"type":"tool_use","id":"toolu_child","name":"subagent","input":{
             "description":"look into it","task":"Check it.","model":child_model,"effort":"xhigh"
@@ -2796,6 +2799,10 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
     );
     assert!(fixture.http.models.requests().is_empty());
     let parent = body(&requests[0]);
+    assert_eq!(
+        parent["context_management"]["edits"][0]["trigger"]["value"],
+        150_000
+    );
     let menu = parent["tools"]
         .as_array()
         .unwrap()
@@ -2813,6 +2820,10 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
     let child = body(child);
     assert!(child["messages"].to_string().contains("Check it."));
     assert_eq!(child["model"], child_model);
+    assert_eq!(
+        child["context_management"]["edits"][0]["trigger"]["value"],
+        400_000
+    );
     assert_eq!(child["output_config"]["effort"], "xhigh");
     assert!(
         saved(&updates)

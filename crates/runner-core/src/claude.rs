@@ -20,16 +20,38 @@ use crate::model::{Level, Limits, ModelChoice, Window};
 
 pub use rig_core::providers::anthropic::CLAUDE_SONNET_4_6 as DEFAULT_MODEL;
 
-/// The input-token trigger for the Messages compact edit.
+/// The default trigger for smaller or unknown input windows.
 pub const COMPACT_AT: u32 = 150_000;
 
-pub fn compacts(model: &str) -> bool {
+/// The same fallback as an unlisted run, while the picker loads.
+pub fn default_compact_at(id: &str) -> Option<u32> {
+    compact_at(id, &Value::Null)
+}
+
+fn compact_at(id: &str, model: &Value) -> Option<u32> {
     use rig_core::providers::anthropic::{CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8};
+    let known = spec(id);
+    let context = &model["capabilities"]["context_management"];
     // A model that thinks adaptively need not also support the compact edit.
-    matches!(
-        spec(model).map_or(model, |s| s.id.as_str()),
-        DEFAULT_MODEL | CLAUDE_OPUS_4_6 | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_8
-    )
+    let supported = context["compact_20260112"]["supported"]
+        .as_bool()
+        .unwrap_or_else(|| {
+            matches!(
+                known.map_or(id, |s| s.id.as_str()),
+                DEFAULT_MODEL | CLAUDE_OPUS_4_6 | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_8
+            )
+        });
+    if context["supported"] == false || !supported {
+        return None;
+    }
+    let window = model["max_input_tokens"]
+        .as_u64()
+        .or_else(|| known.and_then(ModelSpec::input_limit).map(u64::from));
+    Some(if window.is_some_and(|n| n >= 1_000_000) {
+        400_000
+    } else {
+        COMPACT_AT
+    })
 }
 
 fn spec(id: &str) -> Option<&'static ModelSpec> {
@@ -65,8 +87,9 @@ pub(crate) fn unlisted(id: &str) -> ModelChoice {
     choice(id, id, &Value::Null)
 }
 
-fn choice(id: &str, name: &str, capabilities: &Value) -> ModelChoice {
+fn choice(id: &str, name: &str, model: &Value) -> ModelChoice {
     let known = spec(id);
+    let capabilities = &model["capabilities"];
     let thinking = &capabilities["thinking"];
     let reasons = thinking["supported"]
         .as_bool()
@@ -107,11 +130,6 @@ fn choice(id: &str, name: &str, capabilities: &Value) -> ModelChoice {
     let default = known
         .and_then(|s| s.reasoning.default_effort())
         .map_or("high", |level| level.as_str());
-    let context = &capabilities["context_management"];
-    let compact = context["supported"] != false
-        && context["compact_20260112"]["supported"]
-            .as_bool()
-            .unwrap_or_else(|| compacts(id));
     ModelChoice {
         id: id.into(),
         name: name.into(),
@@ -119,7 +137,7 @@ fn choice(id: &str, name: &str, capabilities: &Value) -> ModelChoice {
         images: capabilities["image_input"]["supported"]
             .as_bool()
             .unwrap_or_else(|| known.is_none_or(|s| s.input.image)),
-        compact_at: compact.then_some(COMPACT_AT),
+        compact_at: compact_at(id, model),
         thinking_budget: budget,
         default_level: levels
             .iter()
@@ -392,7 +410,7 @@ pub async fn list_models(access: &str, http: &DynHttpClient) -> Result<Vec<Model
                     .as_str()
                     .filter(|n| !n.trim().is_empty())
                     .unwrap_or(id);
-                models.push(choice(id, name, &item["capabilities"]));
+                models.push(choice(id, name, item));
             }
             if page["has_more"] != true {
                 break;
@@ -461,6 +479,7 @@ mod tests {
         );
         assert_eq!(old.compact_at, None);
         let opus = unlisted("claude-opus-4-7");
+        assert_eq!(opus.compact_at, Some(400_000));
         for level in ["xhigh", "max"] {
             let params = messages::thinking(&opus, Some(level));
             assert_eq!(params["thinking"]["type"], "adaptive");
@@ -469,9 +488,9 @@ mod tests {
         let listed = choice(
             DEFAULT_MODEL,
             "Sonnet",
-            &json!({
+            &json!({"capabilities": {
                 "thinking":{"supported":false}, "context_management":{"supported":false}
-            }),
+            }}),
         );
         assert!(listed.levels.is_empty());
         assert_eq!(messages::thinking(&listed, Some("high")), json!({}));
@@ -479,13 +498,24 @@ mod tests {
         let new = choice(
             "claude-new",
             "New",
-            &json!({
+            &json!({"capabilities": {
                 "context_management":{"compact_20260112":{"supported":true}},
                 "effort":{"max":{"supported":true}, "low":{"supported":false}}
-            }),
+            }}),
         );
         assert_eq!(new.compact_at, Some(COMPACT_AT));
         assert!(new.has_effort("max") && !new.has_effort("low"));
+    }
+
+    #[test]
+    fn a_large_window_only_raises_the_trigger_if_compaction_is_supported() {
+        let mut model = json!({"max_input_tokens": 1_000_000});
+        assert_eq!(compact_at("claude-new", &model), None);
+        model["capabilities"] =
+            json!({"context_management":{"compact_20260112":{"supported":true}}});
+        assert_eq!(compact_at("claude-new", &model), Some(400_000));
+        model["max_input_tokens"] = json!(999_999);
+        assert_eq!(compact_at("claude-new", &model), Some(150_000));
     }
 
     #[tokio::test]
