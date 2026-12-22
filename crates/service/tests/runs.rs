@@ -2086,6 +2086,10 @@ fn claude_reply(text: Option<&str>) -> MockHttpResponse {
         json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":{"output_tokens":1}}),
         json!({"type":"message_stop"}),
     ];
+    claude_stream(&events)
+}
+
+fn claude_stream(events: &[Value]) -> MockHttpResponse {
     let body: String = events
         .iter()
         .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
@@ -2170,7 +2174,6 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         );
         assert!(received["system"][1]["text"].is_string());
         assert_eq!(received["system"][1]["cache_control"]["type"], "ephemeral");
-        assert_eq!(received["max_tokens"], 16_384);
         assert_eq!(received["stream"], true);
         assert!(received.get("input").is_none());
         assert!(received.get("text").is_none());
@@ -2181,11 +2184,13 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
             .filter(|tool| tool["name"] == "web_search")
             .collect::<Vec<_>>();
         if received["output_config"]["format"].is_object() {
+            assert_eq!(received["max_tokens"], 16_384);
             assert!(search.is_empty());
             assert!(!betas.contains("context-management") && !betas.contains("compact-"));
             assert!(received.get("context_management").is_none());
             assert!(received.get("thinking").is_none());
         } else {
+            assert_eq!(received["max_tokens"], 128_000);
             assert_eq!(search.len(), 1);
             assert_eq!(search[0]["input_schema"]["required"], json!(["query"]));
             assert!(
@@ -2326,6 +2331,88 @@ async fn claude_edits_a_file_and_checks_it_with_the_same_tools() {
             "{expected} is missing from {messages}"
         );
     }
+}
+
+#[tokio::test]
+async fn claude_can_retry_a_cut_off_edit_in_smaller_patches() {
+    // Even with valid arguments, the delete is incomplete without content_block_stop.
+    let model = runner_core::claude::DEFAULT_MODEL;
+    let delete = json!({"patch":"*** Begin Patch\n*** Delete File: hello.txt\n*** End Patch"});
+    let cut = claude_stream(&[
+        json!({"type":"message_start","message":{"id":"msg_cut","type":"message","role":"assistant",
+            "model":model,"content":[],"usage":{"input_tokens":5,"output_tokens":0}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{
+            "type":"tool_use","id":"toolu_read","name":"read_file","input":{"path":"hello.txt"}}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"content_block_start","index":1,"content_block":{
+            "type":"tool_use","id":"toolu_cut","name":"apply_patch","input":{}}}),
+        json!({"type":"content_block_delta","index":1,"delta":{
+            "type":"input_json_delta","partial_json":delete.to_string()}}),
+        json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":48_000}}),
+        json!({"type":"message_stop"}),
+    ]);
+    let patch = "*** Begin Patch\n*** Update File: hello.txt\n@@\n-old\n+new\n*** End Patch";
+    let edit =
+        json!({"type":"tool_use","id":"toolu_retry","name":"apply_patch","input":{"patch":patch}});
+    let retry = claude_blocks(&[edit], "tool_use");
+    let list = json!({"data":[{"id":model,"max_tokens":48_000}]});
+    let fixture = Fixture::with_claude(
+        [cut, retry, claude_reply(Some("Done."))],
+        [MockHttpResponse::success(list.to_string())],
+    )
+    .await;
+    let file = fixture.workspace.path().join("hello.txt");
+    std::fs::write(&file, "old\n").unwrap();
+    let service = &fixture.service;
+    let run = service
+        .create_run(fixture.workspace.path(), model, "Edit hello.txt")
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
+    assert_eq!(result(&updates, "toolu_read").0, ToolStatus::Ok);
+    let (status, why) = result(&updates, "toolu_cut");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(
+        why.contains("output limit") && why.contains("smaller patches"),
+        "{why}"
+    );
+    let next = body(&fixture.http.requests()[1]);
+    assert_eq!(next["max_tokens"], 48_000);
+    let results = next["messages"][2]["content"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    let error = results
+        .iter()
+        .find(|r| r["tool_use_id"] == "toolu_cut")
+        .unwrap();
+    assert_eq!(error["is_error"], true);
+    assert!(error["content"].to_string().contains(&why));
+    assert_eq!(result(&updates, "toolu_retry").0, ToolStatus::Ok);
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "new\n");
+}
+
+#[tokio::test]
+async fn malformed_claude_arguments_are_not_reported_as_a_length_limit() {
+    let edit = json!({"type":"tool_use","id":"toolu_bad","name":"apply_patch","input":[1]});
+    let bad = claude_blocks(&[edit], "tool_use");
+    let fixture =
+        Fixture::with_claude([bad, claude_reply(Some("Done."))], [claude_vision(true)]).await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Edit",
+        )
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    let (status, why) = result(&updates, "toolu_bad");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(
+        why.contains("JSON") && !why.contains("output limit"),
+        "{why}"
+    );
 }
 
 #[tokio::test]
@@ -2597,11 +2684,7 @@ fn claude_blocks(blocks: &[Value], reason: &str) -> MockHttpResponse {
     }
     events.push(json!({"type":"message_delta","delta":{"stop_reason":reason,"stop_sequence":null},"usage":{"output_tokens":8}}));
     events.push(json!({"type":"message_stop"}));
-    let data: String = events
-        .into_iter()
-        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
-        .collect();
-    MockHttpResponse::success_typed(data, "text/event-stream")
+    claude_stream(&events)
 }
 
 fn claude_vision(supported: bool) -> MockHttpResponse {
@@ -2770,8 +2853,8 @@ async fn a_paused_claude_search_resumes_from_its_native_blocks() {
 async fn claude_subagents_use_the_same_plan_and_their_own_session() {
     let child_model = "claude-opus-4-7";
     let models = json!({"data":[
-        {"id":runner_core::claude::DEFAULT_MODEL,"max_input_tokens":200_000},
-        {"id":child_model,"max_input_tokens":1_000_000}
+        {"id":runner_core::claude::DEFAULT_MODEL,"max_input_tokens":200_000,"max_tokens":32_000},
+        {"id":child_model,"max_input_tokens":1_000_000,"max_tokens":96_000}
     ]});
     let fixture=Fixture::with_claude([
         claude_blocks(&[json!({"type":"tool_use","id":"toolu_child","name":"subagent","input":{
@@ -2799,6 +2882,7 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
     );
     assert!(fixture.http.models.requests().is_empty());
     let parent = body(&requests[0]);
+    assert_eq!(parent["max_tokens"], 32_000);
     assert_eq!(
         parent["context_management"]["edits"][0]["trigger"]["value"],
         150_000
@@ -2820,6 +2904,7 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
     let child = body(child);
     assert!(child["messages"].to_string().contains("Check it."));
     assert_eq!(child["model"], child_model);
+    assert_eq!(child["max_tokens"], 96_000);
     assert_eq!(
         child["context_management"]["edits"][0]["trigger"]["value"],
         400_000

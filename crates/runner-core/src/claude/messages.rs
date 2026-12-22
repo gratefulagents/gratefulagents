@@ -40,6 +40,13 @@ pub(crate) fn thinking(model: &ModelChoice, effort: Option<&str>) -> Value {
             Some("high") => 8192,
             _ => return json!({}),
         };
+        // Leave room for the answer. Claude needs at least 1,024 tokens to think.
+        let budget = model
+            .max_output_tokens
+            .map_or(budget, |max| budget.min(max / 2));
+        if budget < 1024 {
+            return json!({});
+        }
         return json!({"thinking":{"type":"enabled","budget_tokens":budget}});
     }
     let mut params = json!({"thinking":{"type":"adaptive","display":"summarized"}});
@@ -60,7 +67,9 @@ pub(crate) fn configure(
             "type":"compact_20260112","trigger":{"type":"input_tokens","value":at}
         }]});
     }
-    request.additional_params(params)
+    request
+        .max_tokens(model.max_output_tokens.map(u64::from))
+        .additional_params(params)
 }
 
 /// Only inspect the error message. Other fields can echo the entire request.
@@ -189,8 +198,10 @@ pub(crate) fn review(request: CompletionRequest, schema: Value) -> CompletionReq
     }}}))
 }
 
-pub(crate) fn stream_request(request: CompletionRequest) -> CompletionRequest {
-    request.preamble(IDENTITY).max_tokens(16_384)
+pub(crate) fn stream_request(mut request: CompletionRequest) -> CompletionRequest {
+    // Reviews and models missing from both lists still need an explicit limit.
+    request.max_tokens.get_or_insert(16_384);
+    request.preamble(IDENTITY)
 }
 
 pub(crate) fn stream(

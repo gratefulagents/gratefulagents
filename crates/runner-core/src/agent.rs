@@ -956,19 +956,19 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 paused: false,
                 native: Default::default(),
             }],
-            Reply::Whole { turn, cut_off } => {
+            Reply::Whole { turn, rejected } => {
                 let mut new = vec![turn];
-                new.extend(cut_off.into_iter().map(|call_id| {
-                    Event::ToolResult {
-                        call_id,
-                        status: ToolStatus::Error,
-                        output:
-                            "The call was cut off or its arguments were invalid, so it did not run."
-                                .into(),
-                        images: Vec::new(),
-                        subagent: None,
-                    }
-                }));
+                new.extend(
+                    rejected
+                        .into_iter()
+                        .map(|(call_id, why)| Event::ToolResult {
+                            call_id,
+                            status: ToolStatus::Error,
+                            output: why.into(),
+                            images: Vec::new(),
+                            subagent: None,
+                        }),
+                );
                 new
             }
         };

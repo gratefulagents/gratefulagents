@@ -43,6 +43,8 @@ Local runs and cloud pods use the same provider clients. [Claude OAuth](crates/r
 | Long conversations | `context_management` requests compaction at 240,000 input tokens. | On supported models, `compact_20260112` starts at 400,000 input tokens for windows of 1M or more, or 150,000 for smaller or unknown windows. |
 | Plan usage and retries | `GET /backend-api/wham/usage` reads primary and secondary windows. Plan-limit errors stop the turn. | `GET /api/oauth/usage` reads the five-hour and seven-day windows. A rejected subscription stops the turn; temporary throttles follow the provider’s retry advice. |
 
+Claude agent replies use the `max_tokens` limit from `/v1/models`, then Rig’s built-in model catalog if the limit is missing. Reviews and models with no known limit use 16,384 tokens. This is separate from the conversation gauge. If a reply ends mid-edit, the incomplete call does not run and the agent is asked to use smaller patches.
+
 The [shared model loop](crates/runner-core/src/model.rs) handles streaming, cancellation, retry and display links. [ChatGPT](crates/runner-core/src/chatgpt.rs) and [Messages](crates/runner-core/src/claude/messages.rs) supply the wire formats. [History replay](crates/runner-core/src/event.rs) uses a compacted turn only if its API, provider and model match. Otherwise it reconstructs the conversation from saved text, images and tool calls/results, not private reasoning, opaque search data or display-only source footers.
 
 ## gratefulagents APIs used by both

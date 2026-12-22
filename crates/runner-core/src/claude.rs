@@ -138,6 +138,11 @@ fn choice(id: &str, name: &str, model: &Value) -> ModelChoice {
             .as_bool()
             .unwrap_or_else(|| known.is_none_or(|s| s.input.image)),
         compact_at: compact_at(id, model),
+        max_output_tokens: model["max_tokens"]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .or_else(|| known.and_then(|s| s.max_output_tokens)),
         thinking_budget: budget,
         default_level: levels
             .iter()
@@ -469,6 +474,37 @@ fn usage(said: &Value) -> Result<Limits> {
 mod tests {
     use super::*;
     use rig_core::test_utils::SequencedHttpClient;
+
+    #[test]
+    fn reply_limits_come_from_the_model_list_then_the_catalog() {
+        let limit = |id, metadata| {
+            let model = choice(id, "Test", &metadata);
+            let request = rig_core::completion::CompletionRequest::new("Hello");
+            let request = messages::configure(&model, None, request);
+            messages::stream_request(request).max_tokens.unwrap()
+        };
+        assert_eq!(limit("claude-new", json!({"max_tokens":96_000})), 96_000);
+        assert_eq!(
+            limit("claude-new", json!({"max_input_tokens":1_000_000})),
+            16_384
+        );
+        for invalid in [Value::Null, json!(0), json!(-1), json!(u64::MAX)] {
+            assert_eq!(
+                limit("claude-opus-4-1", json!({"max_tokens":invalid})),
+                32_000
+            );
+        }
+    }
+
+    #[test]
+    fn a_small_output_limit_leaves_room_for_more_than_thinking() {
+        let thinking = |max| {
+            let model = choice("claude-opus-4-1", "Opus", &json!({"max_tokens":max}));
+            messages::thinking(&model, Some("high"))
+        };
+        assert_eq!(thinking(8192)["thinking"]["budget_tokens"], 4096);
+        assert_eq!(thinking(1024), json!({}));
+    }
 
     #[test]
     fn thinking_and_compaction_follow_the_chosen_model() {

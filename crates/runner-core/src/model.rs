@@ -1,11 +1,13 @@
 //! The shared streaming, retry and cancellation loop for both providers.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use rig_core::completion::CompletionRequest;
-use rig_core::completion::message::{AssistantContent, SourceLocation};
+use rig_core::completion::message::{AssistantContent, SourceLocation, StopReason};
 use rig_core::error::ProviderError;
 use rig_core::http_client::DynHttpClient;
 use rig_core::operation::Completion;
@@ -115,6 +117,8 @@ pub struct ModelChoice {
     pub images: bool,
     /// The input-token threshold for automatic compaction, if supported.
     pub compact_at: Option<u32>,
+    /// The most tokens the model can write in one reply, if known.
+    pub max_output_tokens: Option<u32>,
     /// Some Messages models take a token budget rather than adaptive thinking.
     pub thinking_budget: bool,
     /// How hard it can think, least first.
@@ -189,8 +193,11 @@ pub struct RunModel<T> {
 
 /// What came of asking the model.
 pub enum Reply {
-    /// The finished turn, with the ids of calls cut off partway.
-    Whole { turn: Event, cut_off: Vec<String> },
+    /// The finished turn and the reason each rejected call must not run.
+    Whole {
+        turn: Event,
+        rejected: BTreeMap<String, &'static str>,
+    },
     /// The user stopped it, having read this much.
     Stopped(String),
 }
@@ -366,7 +373,8 @@ async fn attempt(
     let response = stream.finish().await.map_err(Box::new)?;
     // A stream can end cleanly with a refusal or a failed turn. In particular
     // neither its tool calls nor a partial reviewer verdict may take effect.
-    if response.stop().is_failure() {
+    let stop = response.stop();
+    if stop.is_failure() {
         return Err(Box::new(ProviderError::Response(
             "The model did not complete the turn.".into(),
         )));
@@ -377,6 +385,27 @@ async fn attempt(
         return Err(Box::new(ProviderError::Response(
             "Invalid paused turn.".into(),
         )));
+    }
+    // A cut-off call can also have invalid JSON. Answer it only once, and
+    // leave any completed calls in the same reply for the agent to run.
+    let invalid = response
+        .tool_calls()
+        .filter(|call| call.function.invalid_arguments.is_some());
+    let mut rejected = BTreeMap::new();
+    for call in response.cut_off_calls().chain(invalid) {
+        let why = match (&stop, call.function.name.as_str()) {
+            (StopReason::Length, "apply_patch" | "shell") => {
+                "The reply reached its output limit, so this call did not run. Split the work into \
+                 smaller calls, one per reply. For file edits, use smaller patches and update the \
+                 file in place instead of deleting it first."
+            }
+            (StopReason::Length, _) => {
+                "The reply reached its output limit, so this call did not run. Split the work into \
+                 smaller calls, one per reply."
+            }
+            _ => "This call did not run because its arguments were not a valid JSON object.",
+        };
+        rejected.insert(call.id.to_string(), why);
     }
     Ok(Reply::Whole {
         turn: Event::Assistant {
@@ -404,13 +433,7 @@ async fn attempt(
                 .and_then(|message| serde_json::to_value(message).ok())
                 .unwrap_or_default(),
         },
-        cut_off: response
-            .cut_off_calls()
-            .chain(response.tool_calls().filter(|call| call.function.invalid_arguments.is_some()))
-            .map(|call| call.id.to_string())
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect(),
+        rejected,
     })
 }
 

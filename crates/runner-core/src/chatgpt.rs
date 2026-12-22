@@ -159,6 +159,7 @@ pub async fn models(access: &AuthContext, http: &DynHttpClient) -> Result<Vec<Mo
     let choice = |model: Listed| ModelChoice {
         id: model.slug,
         compact_at: Some(COMPACT_AT),
+        max_output_tokens: None,
         thinking_budget: false,
         name: model.display_name,
         about: model.description.unwrap_or_default(),
