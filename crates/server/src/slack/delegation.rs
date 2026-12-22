@@ -201,9 +201,9 @@ impl Slack<'_> {
             .post(&self.im, "", "Review a task before it runs.", p.card(task))
             .await;
         if let Err(error) = &sent
-            && error.downcast_ref::<Failure>() == Some(&Failure::Retry)
+            && Failure::passes(error)
         {
-            // Slack explicitly refused this post. The inbox can try again.
+            // Slack did not take this post. The inbox can try again.
             sqlx::query("DELETE FROM slack_proposals WHERE id=$1 AND card_ts IS NULL")
                 .bind(p.id)
                 .execute(pool)
@@ -325,6 +325,7 @@ impl Slack<'_> {
                 ts: Some(&p.ts),
                 repo: &p.repo,
                 branch: &p.branch,
+                model: None,
                 message: task.into(),
             },
         )

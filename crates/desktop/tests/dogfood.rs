@@ -220,64 +220,98 @@ impl Window {
         self.wait("id:slack-mac").await?;
         self.wait("id:setup-slack").await?;
         self.capture("integrations").await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 200").await?;
+        self.capture("compact-integrations").await?;
+        self.send("resize 840 610").await?;
         // Open the default This Mac form without testing a real Slack connection.
         self.click("id:setup-slack").await?;
-        self.wait(r#""label:Your Slack member ID""#).await?;
+        self.wait("id:create-slack-app").await?;
         self.capture("local-setup").await?;
-        self.click(r#""label:Your Slack member ID""#).await?;
-        self.send("type U2").await?;
+        self.click("id:next-slack").await?;
+        // The wrong token is caught here, before anything is sent.
+        self.click(r#""label:App token""#).await?;
+        self.send("type xoxb-fake").await?;
+        self.click("id:next-slack").await?;
+        self.send("wait 150").await?;
+        self.capture("wrong-token").await?;
         self.click("id:cancel-slack").await?;
         ensure!(server.client().slack().await?.config.is_none());
 
-        // Only the in-memory server gets a probe. It accepts U1, not the local draft.
+        // Only the in-memory server gets a probe.
         self.click("id:slack-cloud").await?;
         self.click("id:setup-slack").await?;
-        self.wait("id:next-slack").await?;
-        self.capture("setup").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:App token""#).await?;
+        self.send("type xapp-fake").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Bot token""#).await?;
+        self.send("type xoxb-fake").await?;
+        self.capture("bot-token").await?;
         self.send("resize 675 455").await?;
         self.send("wait 150").await?;
-        self.capture("compact-setup").await?;
+        self.capture("compact-bot-token").await?;
         self.send("resize 840 610").await?;
-        for (name, value) in [
-            ("Your Slack member ID", "U1"),
-            ("App-level token", "xapp-fake"),
-            ("Bot token", "xoxb-fake"),
-        ] {
-            self.click(&format!(r#""label:{name}""#)).await?;
-            self.send(&format!("type {value:?}")).await?;
-        }
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Choose Alex Kim""#).await?;
+        self.capture("yourself").await?;
         self.click("id:next-slack").await?;
         self.click(r#""label:Find a repository""#).await?;
         self.send("type acme/api").await?;
-        self.click(r#""label:Add repository""#).await?;
+        self.click("id:add-typed").await?;
+        self.wait(r#""label:Remove acme/api""#).await?;
+        self.send("wait 200").await?;
+        self.capture("work").await?;
+        self.click("id:slack-channels").await?;
         self.click(r#""label:Add #general""#).await?;
         self.wait(r#""label:Remove #general""#).await?;
         self.send("wait 200").await?;
-        self.capture("access").await?;
+        self.capture("channels").await?;
         ensure!(server.client().slack().await?.config.is_none());
-        self.click("id:next-slack").await?;
+        self.click("id:slack-channels").await?;
+        self.click("id:slack-options").await?;
         self.wait(r#""label:Default branch""#).await?;
-        self.capture("defaults").await?;
+        self.capture("options").await?;
         self.click("id:slack-model").await?;
         self.send("wait 200").await?;
         self.capture("models").await?;
         self.send("key escape").await?;
-        self.click("id:back-slack").await?;
-        self.wait(r#""label:Remove #general""#).await?;
+        // Going back keeps what was chosen.
+        self.click(r#""label:Go back to: Choose yourself""#).await?;
+        self.wait(r#""label:Choose Alex Kim""#).await?;
         self.click("id:next-slack").await?;
+        self.wait(r#""label:Remove acme/api""#).await?;
         self.click("id:next-slack").await?;
         self.wait("id:test-slack").await?;
         self.capture("connected").await?;
         let saved = server.client().slack().await?;
         ensure!(saved.connected);
         let config = saved.config.context("No Slack settings saved")?;
+        ensure!(config.owner == "U1");
         ensure!(config.repos == ["acme/api"] && config.channels == ["C1"] && !config.direct);
         self.click("id:setup-slack").await?;
-        self.capture("edit").await?;
-        self.click("id:next-slack").await?;
         self.wait(r#""label:Remove #general""#).await?;
-        self.click("id:cancel-slack").await?;
+        self.send("wait 200").await?;
+        self.capture("edit").await?;
+        // With a second repository a channel can have its own.
+        self.click(r#""label:Find a repository""#).await?;
+        self.send("type acme/web").await?;
+        self.click("id:add-typed").await?;
+        self.click(r#""label:#general uses acme/api""#).await?;
+        self.send("wait 200").await?;
+        self.capture("channel-repo-menu").await?;
+        self.click("label:acme/web").await?;
+        self.wait(r#""label:#general uses acme/web""#).await?;
+        self.capture("channel-repo").await?;
+        self.click("id:next-slack").await?;
+        self.wait("id:test-slack").await?;
+        self.capture("connected-channel-repo").await?;
+        let saved = server.client().slack().await?.config;
+        let saved = saved.context("No Slack settings saved")?;
+        ensure!(saved.repo_for("C1") == Some("acme/web") && saved.repos[0] == "acme/api");
         self.click("id:ask-disconnect-slack").await?;
+        self.send("wait 150").await?;
+        self.capture("disconnect").await?;
         self.click("id:disconnect-slack").await?;
         self.wait("id:setup-slack").await?;
         ensure!(server.client().slack().await?.config.is_none());

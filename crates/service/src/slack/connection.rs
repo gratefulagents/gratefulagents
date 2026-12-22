@@ -14,7 +14,7 @@ use aws_lc_rs::aead::{AES_256_GCM, RandomizedNonceKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use slack_kit::{Web, identifier, probe, sensitive, valid_branch};
+use slack_kit::{Web, identifier, output, probe, sensitive, valid_branch};
 use tokio::sync::Mutex;
 use tokio::task::{JoinHandle, spawn_blocking};
 use uuid::Uuid;
@@ -280,7 +280,9 @@ impl Manager {
         let mut worker = self.worker.lock().await;
         let mut old = Saved::read(&self.service).await?;
         old.status.connected = self.connected.load(Ordering::Acquire);
+        old.status.lists_people = true;
         let next = old.status.version + 1;
+        let mut greet = None;
         let saved = match request {
             Request::Status => return serde_json::to_value(old.status).map_err(|_| unavailable()),
             Request::Check(probe) => {
@@ -297,6 +299,7 @@ impl Manager {
                     credential: String::new(),
                     status: Status {
                         version: next,
+                        lists_people: true,
                         ..Default::default()
                     },
                 }
@@ -326,6 +329,7 @@ impl Manager {
                     bot_id: check.bot_id,
                     has_user_token: !secret.tokens.user.is_empty(),
                     channels,
+                    lists_people: true,
                 };
                 let installation = if old.installation.is_empty() {
                     Uuid::now_v7().to_string()
@@ -339,6 +343,9 @@ impl Manager {
                     .await
                     .map_err(|_| keychain())?
                     .map_err(|_| keychain())?;
+                if old.status.config.is_none() {
+                    greet = Some(web);
+                }
                 Saved {
                     installation,
                     credential,
@@ -357,6 +364,13 @@ impl Manager {
         let status = saved.status.clone();
         *worker = self.listen(saved);
         self.forget(old.credential).await?;
+        if let (Some(web), Some(config)) = (greet, status.config.clone()) {
+            // The connection is saved whether or not this arrives.
+            tokio::spawn(async move {
+                let repo = config.repos.first().and_then(|p| alias(p));
+                let _ = output::welcome(&web, &config.owner, "Mac", repo.unwrap_or_default()).await;
+            });
+        }
         serde_json::to_value(status).map_err(|_| unavailable())
     }
 
@@ -472,6 +486,9 @@ async fn validate(config: &mut Config) -> Result<()> {
     if !(1..=100).contains(&config.repos.len()) {
         return Err(invalid("Choose 1–100 local Git repositories."));
     }
+    if !config.channel_repos_chosen() {
+        return Err(invalid(probe::CHANNEL_REPOS));
+    }
     let mut names = HashSet::new();
     for folder in &mut config.repos {
         let error =
@@ -485,7 +502,11 @@ async fn validate(config: &mut Config) -> Result<()> {
         if !run::validate_folder(&path).await {
             return Err(error());
         }
-        *folder = path.to_str().ok_or_else(error)?.into();
+        let real = path.to_str().ok_or_else(error)?;
+        for own in config.channel_repos.values_mut().filter(|r| *r == folder) {
+            *own = real.into();
+        }
+        *folder = real.into();
         let name = alias(folder).ok_or_else(error)?;
         if name.len() > 100
             || name.trim().is_empty()

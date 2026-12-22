@@ -3,29 +3,32 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use api::slack::{Channel, Check};
+use api::slack::{Channel, Check, Person};
 use api::{Code, Error};
 use futures_util::future::try_join_all;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::time::timeout;
 
 use crate::web::{Failure, internal_channel};
 use crate::{Web, field, identifier};
+
+pub const CHANNEL_REPOS: &str = "Choose each channel’s repository from those it can work on.";
 
 fn invalid(message: &'static str) -> Error {
     Error::new(Code::BadRequest, message)
 }
 
 fn failed(message: &'static str) -> impl FnOnce(anyhow::Error) -> Error {
-    move |error| {
-        if error.downcast_ref::<Failure>() == Some(&Failure::Retry) {
-            Error::new(
-                Code::Unavailable,
-                "Slack is limiting requests. Try again in a minute.",
-            )
-        } else {
-            invalid(message)
-        }
+    move |error| match error.downcast_ref() {
+        Some(Failure::Retry) => Error::new(
+            Code::Unavailable,
+            "Slack is limiting requests. Try again in a minute.",
+        ),
+        Some(Failure::Unreachable) => Error::new(
+            Code::Unavailable,
+            "Couldn’t reach Slack. Check the network and try again.",
+        ),
+        _ => invalid(message),
     }
 }
 
@@ -39,9 +42,13 @@ async fn bounded<T>(task: impl Future<Output = api::Result<T>>) -> api::Result<T
     })?
 }
 
+/// With no owner yet, check the app alone. A save always names one.
 pub async fn check(web: &Web, owner: &str, socket: bool, discover: bool) -> api::Result<Check> {
     bounded(async {
-        let mut check = identity(web, owner).await?;
+        let mut check = app(web).await?;
+        if !owner.is_empty() || !discover {
+            identify(web, owner, &mut check).await?;
+        }
         if socket {
             let mut socket = web.open_socket(&check.app_id).await.map_err(failed(
                 "Enable Socket Mode and use an app token with connections:write from the same app as the bot token.",
@@ -49,19 +56,18 @@ pub async fn check(web: &Web, owner: &str, socket: bool, discover: bool) -> api:
             let _ = socket.close(None).await;
         }
         if discover {
-            joined(web, &mut check).await?;
+            let team = check.team.clone();
+            let (people, joined) = tokio::join!(people(web, &team), joined(web, &mut check));
+            joined?;
+            check.people = people;
         }
         Ok(check)
     })
     .await
 }
 
-async fn identity(web: &Web, owner: &str) -> api::Result<Check> {
+async fn app(web: &Web) -> api::Result<Check> {
     const BOT: &str = "Check the Slack bot token and install the app in your workspace.";
-    const OWNER: &str =
-        "Use the member ID of an active person in this workspace, not a guest or bot.";
-    const USER: &str = "The Slack user token must belong to the owner in this workspace.";
-    const DM: &str = "The bot couldn't open a DM with the owner. Check its im:write permission.";
 
     let auth = web
         .call("auth.test", json!({}))
@@ -90,22 +96,30 @@ async fn identity(web: &Web, owner: &str) -> api::Result<Check> {
     {
         return Err(invalid(BOT));
     }
+    let workspace = if workspace.is_empty() {
+        team
+    } else {
+        workspace
+    };
+    Ok(Check {
+        team: team.into(),
+        workspace: workspace.into(),
+        app_id: app_id.into(),
+        bot_id: bot_id.into(),
+        ..Check::default()
+    })
+}
 
-    if !identifier(owner, "UW") || owner == bot_id || owner == "USLACKBOT" {
-        return Err(invalid(OWNER));
-    }
-    let member = web
-        .bot_read("users.info", json!({"user":owner}))
-        .await
-        .map_err(failed(OWNER))?;
-    let user = &member["user"];
+// Not a guest, a bot or someone from another workspace.
+fn member(user: &Value, team: &str) -> bool {
     let profile = &user["profile"];
     // is_app_user means the person authorized this app. It isn't a bot flag.
-    if user["id"] != owner
-        || user["team_id"] != team
-        || user["is_bot"] != false
-        || !field(profile, "bot_id").is_empty()
-        || [
+    identifier(field(user, "id"), "UW")
+        && user["id"] != "USLACKBOT"
+        && user["team_id"] == team
+        && user["is_bot"] == false
+        && field(profile, "bot_id").is_empty()
+        && ![
             "deleted",
             "suspended",
             "is_forgotten",
@@ -121,7 +135,30 @@ async fn identity(web: &Web, owner: &str) -> api::Result<Check> {
         ]
         .into_iter()
         .any(|flag| user[flag] == true || profile[flag] == true)
-    {
+}
+
+fn first<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    names
+        .into_iter()
+        .map(str::trim)
+        .find(|name| !name.is_empty())
+}
+
+async fn identify(web: &Web, owner: &str, check: &mut Check) -> api::Result<()> {
+    const OWNER: &str =
+        "Use the member ID of an active person in this workspace, not a guest or bot.";
+    const USER: &str = "The Slack user token must belong to the owner in this workspace.";
+    const DM: &str = "The bot couldn't open a DM with the owner. Check its im:write permission.";
+
+    if !identifier(owner, "UW") || owner == check.bot_id {
+        return Err(invalid(OWNER));
+    }
+    let found = web
+        .bot_read("users.info", json!({"user":owner}))
+        .await
+        .map_err(failed(OWNER))?;
+    let user = &found["user"];
+    if user["id"] != owner || !member(user, &check.team) {
         return Err(invalid(OWNER));
     }
     if web.user.is_some() {
@@ -129,7 +166,7 @@ async fn identity(web: &Web, owner: &str) -> api::Result<Check> {
             .as_owner("auth.test", json!({}))
             .await
             .map_err(failed(USER))?;
-        if auth["team_id"] != team || auth["user_id"] != owner {
+        if auth["team_id"] != check.team || auth["user_id"] != owner {
             return Err(invalid(USER));
         }
     }
@@ -140,29 +177,61 @@ async fn identity(web: &Web, owner: &str) -> api::Result<Check> {
     if !identifier(field(&dm["channel"], "id"), "D") {
         return Err(invalid(DM));
     }
-    let name = [
+    let profile = &user["profile"];
+    let name = first([
         field(profile, "display_name"),
         field(profile, "real_name"),
         field(user, "real_name"),
-    ]
-    .into_iter()
-    .map(str::trim)
-    .find(|name| !name.is_empty())
-    .unwrap_or(owner);
-    let workspace = if workspace.is_empty() {
-        team
-    } else {
-        workspace
+    ]);
+    check.owner = owner.into();
+    check.owner_name = name.unwrap_or(owner).into();
+    Ok(())
+}
+
+// Someone missing from the list can still give their member ID, so neither a
+// large workspace nor a refusal gets in the way of the rest of the check.
+async fn people(web: &Web, team: &str) -> Vec<Person> {
+    let mut people = Vec::new();
+    let mut seen = HashSet::new();
+    let read = async {
+        let mut args = json!({"limit":200});
+        for _ in 0..10 {
+            let Ok(page) = web.bot_read("users.list", args.clone()).await else {
+                break;
+            };
+            for user in page["members"].as_array().into_iter().flatten() {
+                let id = field(user, "id");
+                if !member(user, team) || !seen.insert(id.to_owned()) {
+                    continue;
+                }
+                let profile = &user["profile"];
+                let shown = field(profile, "display_name");
+                let name = first([
+                    field(profile, "real_name"),
+                    field(user, "real_name"),
+                    shown,
+                    field(user, "name"),
+                ])
+                .unwrap_or(id);
+                let handle = first([shown, field(user, "name")])
+                    .filter(|handle| *handle != name)
+                    .unwrap_or_default();
+                people.push(Person {
+                    id: id.into(),
+                    name: name.into(),
+                    handle: handle.into(),
+                });
+            }
+            let next = field(&page["response_metadata"], "next_cursor");
+            if next.is_empty() || args["cursor"] == next {
+                break;
+            }
+            args["cursor"] = json!(next);
+        }
     };
-    Ok(Check {
-        team: team.into(),
-        workspace: workspace.into(),
-        owner: owner.into(),
-        owner_name: name.into(),
-        app_id: app_id.into(),
-        bot_id: bot_id.into(),
-        ..Check::default()
-    })
+    let _ = timeout(Duration::from_secs(5), read).await;
+    people.sort_by_cached_key(|p| p.name.to_lowercase());
+    people
 }
 
 // With no `user` argument Slack lists the bot's memberships, omitting is_member.
@@ -262,6 +331,7 @@ mod tests {
                     "id":"U1", "team_id":"T1", "is_bot":false, "is_app_user":true,
                     "profile":{"display_name":"Ada"}
                 }}),
+                ("users.list", "Bearer xoxb-fake") => json!({"ok":true, "members":[]}),
                 ("conversations.open", "Bearer xoxb-fake") if body["users"] == "U1" => json!({"ok":true, "channel":{"id":"D1"}}),
                 ("apps.connections.open", "Bearer xapp-fake") => json!({"ok":true}),
                 ("users.conversations", "Bearer xoxb-fake") if query.contains("exclude_archived=true")
@@ -350,6 +420,76 @@ mod tests {
         })
         .await;
         assert!(check(&web, "U1", false, true).await.unwrap().more);
+    }
+
+    #[tokio::test]
+    async fn without_an_owner_it_lists_the_people_who_could_be_one() {
+        let person = |id: &str, name: &str, shown: &str| {
+            json!({"id":id, "team_id":"T1", "is_bot":false, "name":"username",
+                   "profile":{"real_name":name, "display_name":shown}})
+        };
+        let with = |flag: &str, value: Value| {
+            let mut other = person("U9", "Nobody", "");
+            other[flag] = value;
+            other
+        };
+        let others = [
+            with("deleted", json!(true)),
+            with("is_bot", json!(true)),
+            with("is_restricted", json!(true)),
+            with("team_id", json!("T2")),
+            with("id", json!("USLACKBOT")),
+        ];
+        let web = fake(move |method, query, reply| match method {
+            "users.info" | "conversations.open" => panic!("nobody was chosen"),
+            "users.list" if query.contains("cursor=next") => {
+                reply["members"] = json!([person("U2", "ada Lovelace", "Ada Lovelace")]);
+            }
+            "users.list" => {
+                let mut members = vec![person("U3", "Grace Hopper", "grace")];
+                members.extend(others.clone());
+                reply["members"] = json!(members);
+                reply["response_metadata"] = json!({"next_cursor":"next"});
+            }
+            "users.conversations" => {
+                reply["channels"] = json!([
+                    {"id":"C1", "name":"general", "is_private":false, "is_ext_shared":false}
+                ]);
+            }
+            _ => {}
+        })
+        .await;
+        let found = check(&web, "", false, true).await.unwrap();
+        assert_eq!((&*found.team, &*found.owner), ("T1", ""));
+        assert_eq!(found.channels.len(), 1);
+        let people: Vec<_> = found
+            .people
+            .iter()
+            .map(|p| (&*p.id, &*p.name, &*p.handle))
+            .collect();
+        assert_eq!(
+            people,
+            [
+                ("U2", "ada Lovelace", "Ada Lovelace"),
+                ("U3", "Grace Hopper", "grace")
+            ]
+        );
+        // Saving checks without discovering anything, and needs the owner.
+        assert!(check(&web, "", false, false).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_refused_list_of_people_does_not_fail_the_check() {
+        let web = fake(|method, _, reply| {
+            if method == "users.list" {
+                *reply = json!({"ok":false, "error":"limit_required"});
+            } else if method == "users.conversations" {
+                reply["channels"] = json!([]);
+            }
+        })
+        .await;
+        let found = check(&web, "", false, true).await.unwrap();
+        assert!(found.people.is_empty() && found.workspace == "Workshop");
     }
 
     #[tokio::test]

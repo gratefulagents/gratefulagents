@@ -4,7 +4,23 @@ use api::{Run, Status};
 use runner_core::event::{Event, ToolStatus};
 use serde_json::{Value, json};
 
-use crate::{button, field, literal, sensitive};
+use crate::{Web, button, escaped, field, identifier, literal, sensitive};
+
+/// Open the owner's DM with a new connection, so that there is something to
+/// answer. A user ID instead of the DM's own can reach Slackbot's.
+pub async fn welcome(web: &Web, owner: &str, place: &str, repo: &str) -> anyhow::Result<()> {
+    let dm = web
+        .call("conversations.open", json!({"users":owner}))
+        .await?;
+    let dm = field(&dm["channel"], "id");
+    anyhow::ensure!(identifier(dm, "D"), "Could not open the owner's Slack DM");
+    let text = format!(
+        "gratefulagents is connected to your {place}. Send me a task here and I’ll work on *{}*. Reply in its thread to steer it.\nTo look around first, try: `Explain the main parts of this repository. Don't change any files.`\nSend `!help` to see what else I can do.",
+        escaped(repo)
+    );
+    web.post(dm, "", &text, vec![]).await?;
+    Ok(())
+}
 
 pub fn final_text(events: &[(i64, Event)]) -> Option<(i64, &str)> {
     let mut events = events.iter();

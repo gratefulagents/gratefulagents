@@ -3,29 +3,20 @@
 
 mod choices;
 mod editor;
+mod page;
 
 use std::time::Duration;
 
 use api::slack::{Check, Probe, Status, Update};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, v_flex,
-};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use service::Service;
 
 use crate::cloud::{Cloud, Reach, State};
 use crate::github::Repos;
 use crate::runs::Place;
-use crate::{settings, theme};
 use editor::Editor;
 
 pub(crate) struct OpenCloud;
-
-const SEPARATE_APPS: &str =
-    "Don’t use the same Slack app on this Mac and in Cloud. Messages can go to either.";
 
 enum Target {
     Mac(Service),
@@ -39,12 +30,24 @@ impl Target {
             Self::Cloud(client) => client.slack().await,
         }
     }
+
+    async fn check(self, other: Other, app_id: String, request: Probe) -> api::Result<Check> {
+        let used = other.app_id().await;
+        separate(&used, &app_id, &request.tokens.app)?;
+        let check = match self {
+            Self::Mac(service) => service.check_slack(&request).await?,
+            Self::Cloud(client) => client.check_slack(&request).await?,
+        };
+        separate(&used, &check.app_id, "")?;
+        Ok(check)
+    }
 }
 
 #[derive(Default)]
 struct Snapshot {
     status: Option<Status>,
-    reading: bool,
+    /// Dropped when something newer is known.
+    reading: Option<Task<()>>,
     error: Option<SharedString>,
 }
 
@@ -187,10 +190,10 @@ impl Integrations {
     }
 
     fn choose_first(&mut self) {
-        if self.selected.is_some() || self.mac.reading {
+        if self.selected.is_some() || self.mac.reading.is_some() {
             return;
         }
-        let waiting = self.cloud.reading
+        let waiting = self.cloud.reading.is_some()
             || (self.state.server.is_some() && self.state.reach == Reach::Checking);
         if !waiting || self.mac.status.as_ref().is_some_and(|s| s.config.is_some()) {
             self.selected = Some(first_place(
@@ -258,7 +261,8 @@ impl Integrations {
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy && self.editor.is_none() && !self.confirming {
             self.problem = None;
-            self.read(self.place(), window, cx);
+            self.read(Place::Here, window, cx);
+            self.read(Place::Cloud, window, cx);
         }
     }
 
@@ -266,22 +270,15 @@ impl Integrations {
         let Some(target) = self.target(place) else {
             return;
         };
-        let snapshot = self.snapshot(place);
-        if snapshot.reading {
+        if self.snapshot(place).reading.is_some() {
             return;
         }
-        snapshot.reading = true;
-        snapshot.error = None;
-        let generation = self.generation;
         let work = tokio::spawn(async move { target.status().await });
-        cx.spawn_in(window, async move |this, cx| {
+        let reading = cx.spawn_in(window, async move |this, cx| {
             let result = work.await.unwrap_or_else(|_| Err(failed()));
             this.update(cx, |this, cx| {
-                if place == Place::Cloud && generation != this.generation {
-                    return;
-                }
                 let snapshot = this.snapshot(place);
-                snapshot.reading = false;
+                snapshot.reading = None;
                 match result {
                     Ok(status) => {
                         let changed = snapshot
@@ -289,6 +286,7 @@ impl Integrations {
                             .as_ref()
                             .is_some_and(|s| s.version != status.version);
                         snapshot.status = Some(status);
+                        snapshot.error = None;
                         if changed && this.place() == place {
                             this.note = None;
                         }
@@ -299,8 +297,8 @@ impl Integrations {
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
+        self.snapshot(place).reading = Some(reading);
         cx.notify();
     }
 
@@ -309,7 +307,7 @@ impl Integrations {
         F: FnOnce(Target) -> Fut,
         Fut: Future<Output = api::Result<Reply>> + Send + 'static,
     {
-        if self.busy || self.current().reading {
+        if self.busy {
             return;
         }
         let place = self.place();
@@ -337,26 +335,28 @@ impl Integrations {
                 this.busy = false;
                 match result {
                     Ok(Reply::Changed(status)) => {
+                        let new = this
+                            .current()
+                            .status
+                            .as_ref()
+                            .is_some_and(|s| s.config.is_none());
                         this.reset();
                         if status.config.is_none() {
                             this.note =
                                 Some("Disconnected. Your existing runs are unchanged.".into());
+                        } else if new {
+                            this.note = Some(
+                                "Slack is set up. Open it and send gratefulagents a message to start your first run.".into(),
+                            );
                         }
-                        this.snapshot(place).status = Some(status);
+                        *this.snapshot(place) = Snapshot {
+                            status: Some(status),
+                            ..Snapshot::default()
+                        };
                     }
                     Ok(Reply::Tested(check)) => {
-                        let config = this
-                            .current()
-                            .status
-                            .as_ref()
-                            .and_then(|s| s.config.clone())
-                            .unwrap_or_default();
                         if let Some(editor) = &mut this.editor {
-                            let source = match place {
-                                Place::Here => choices::Source::Folders(this.service.clone()),
-                                Place::Cloud => choices::Source::GitHub(this.repos.clone()),
-                            };
-                            editor.verified(check, &config, source, window, cx);
+                            editor.checked(check, window, cx);
                             this.scroll.set_offset(Point::default());
                         } else {
                             if let Some(status) = &mut this.snapshot(place).status {
@@ -407,15 +407,45 @@ impl Integrations {
         let other = self.other();
         self.note = None;
         self.work(window, cx, move |target| async move {
-            let used = other.app_id().await;
-            separate(&used, &app_id, &request.tokens.app)?;
-            let check = match target {
-                Target::Mac(service) => service.check_slack(&request).await?,
-                Target::Cloud(client) => client.check_slack(&request).await?,
-            };
-            separate(&used, &check.app_id, "")?;
-            Ok(Reply::Tested(check))
+            target
+                .check(other, app_id, request)
+                .await
+                .map(Reply::Tested)
         });
+    }
+
+    /// List channels and people for the open form, which stays usable.
+    fn list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.place();
+        let (Some(editor), Some(status), Some(target)) =
+            (&self.editor, &self.current().status, self.target(place))
+        else {
+            return;
+        };
+        let request = editor.probe(status, cx);
+        let app_id = configured_app(status).to_owned();
+        let work = tokio::spawn(target.check(self.other(), app_id, request));
+        // Closing the form drops this with it.
+        let reading = cx.spawn_in(window, async move |this, cx| {
+            let result = work.await.unwrap_or_else(|_| Err(failed()));
+            this.update_in(cx, |this, window, cx| {
+                let Some(editor) = &mut this.editor else {
+                    return;
+                };
+                match result {
+                    Ok(check) => editor.checked(check, window, cx),
+                    Err(error) => editor.unlisted = Some(problem(place, error, true)),
+                }
+                editor.reading = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        if let Some(editor) = &mut self.editor {
+            editor.unlisted = None;
+            editor.reading = Some(reading);
+        }
+        cx.notify();
     }
 
     fn save(
@@ -438,252 +468,19 @@ impl Integrations {
     }
 
     fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy || self.current().reading || !self.available() {
+        if self.busy || !self.available() {
             return;
         }
         self.reset();
-        if let Some(status) = &self.current().status
-            && !status.managed
-        {
-            self.editor = Some(Editor::new(status, self, window, cx));
+        let Some(status) = self.current().status.as_ref().filter(|s| !s.managed) else {
+            return;
+        };
+        let saved = status.config.is_some();
+        self.editor = Some(Editor::new(status, self, window, cx));
+        if saved {
+            self.list(window, cx);
         }
         cx.notify();
-    }
-
-    fn destinations(&self, cx: &Context<Self>) -> Div {
-        let button = |place, id: &'static str, label: &'static str, icon| {
-            Button::new(id)
-                .small()
-                .ghost()
-                .icon(icon)
-                .label(label)
-                .selected(self.selected == Some(place))
-                .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if this.busy || this.selected == Some(place) {
-                        return;
-                    }
-                    this.reset();
-                    this.selected = Some(place);
-                    this.load(window, cx);
-                    cx.notify();
-                }))
-        };
-        h_flex()
-            .gap_1()
-            .child(div().mr_2().text_sm().font_medium().child("Run on"))
-            .child(button(
-                Place::Here,
-                "slack-mac",
-                "This Mac",
-                settings::here_icon(),
-            ))
-            .child(button(
-                Place::Cloud,
-                "slack-cloud",
-                "Cloud",
-                settings::cloud_icon(),
-            ))
-    }
-
-    fn cloud_button(&self, cx: &Context<Self>) -> Button {
-        Button::new("open-cloud")
-            .small()
-            .primary()
-            .label("Open Cloud settings")
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenCloud)))
-    }
-
-    fn summary(&self, cx: &Context<Self>) -> Div {
-        let snapshot = self.current();
-        let status = self.selected.and(snapshot.status.as_ref());
-        let local = self.place() == Place::Here;
-        let busy = self.busy || snapshot.reading || snapshot.error.is_some();
-        let config = status.and_then(|s| s.config.as_ref());
-        let managed = status.is_some_and(|s| s.managed);
-        let (color, label) = if !self.available() {
-            (cx.theme().muted_foreground, "Requires a cloud server")
-        } else if snapshot.error.is_some() {
-            (cx.theme().muted_foreground, "Status unavailable")
-        } else if status.is_none() {
-            (
-                cx.theme().muted_foreground,
-                if busy || self.selected.is_none() {
-                    "Checking…"
-                } else {
-                    "Status unavailable"
-                },
-            )
-        } else if config.is_none() {
-            (cx.theme().muted_foreground, "Not connected")
-        } else if status.is_some_and(|s| s.connected) {
-            (cx.theme().success, "Connected")
-        } else {
-            (cx.theme().warning, "Waiting for Slack…")
-        };
-        let mut header = h_flex().gap_3().child(slack_mark(cx)).child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(2.))
-                .child(div().text_size(px(15.)).font_semibold().child("Slack"))
-                .child(
-                    h_flex()
-                        .gap(px(7.))
-                        .child(theme::dot(color))
-                        .child(theme::note(cx).child(label)),
-                ),
-        );
-        if !self.available() {
-            header = header.child(self.cloud_button(cx));
-        } else if !managed && status.is_some() {
-            header = header.child(
-                Button::new("setup-slack")
-                    .small()
-                    .disabled(busy)
-                    .when(config.is_none(), |b| b.primary())
-                    .when(config.is_some(), |b| b.outline())
-                    .label(if config.is_some() {
-                        "Edit settings"
-                    } else {
-                        "Connect Slack"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx))),
-            );
-        }
-        let mut body = v_flex().gap(px(16.)).child(header);
-        if self.selected.is_none() {
-            return body;
-        }
-        if local {
-            body = body.child(theme::note(cx).line_height(px(18.)).child(
-                "Only you can start runs. gratefulagents runs in the background while this Mac is awake. Slack tokens stay in Keychain. No server or public URL is needed.",
-            ));
-        }
-        if !self.available() || config.is_none() {
-            if local {
-                return body;
-            }
-            let why = match (&self.state.server, &self.state.reach) {
-                (None, _) => {
-                    "Connect a gratefulagents server first. It keeps working when this Mac sleeps. Local runs stay on this Mac."
-                }
-                (_, Reach::Refused(_)) => {
-                    "Your server refused this Mac. Check the installation token in Cloud."
-                }
-                (_, Reach::Away(_) | Reach::Checking) => {
-                    "Waiting for the cloud server. Your settings are unchanged."
-                }
-                _ => {
-                    "Start with your private DMs. You choose which repositories and channels the app can use."
-                }
-            };
-            return body.child(theme::note(cx).line_height(px(18.)).child(why));
-        }
-        let (Some(status), Some(config)) = (status, config) else {
-            return body;
-        };
-        let line = |title: &'static str, text: String| {
-            h_flex()
-                .items_start()
-                .gap_2()
-                .child(theme::note(cx).w(px(100.)).flex_none().child(title))
-                .child(div().min_w_0().flex_1().text_size(px(13.)).child(text))
-        };
-        let owner = if status.owner_name.is_empty() || status.owner_name == config.owner {
-            config.owner.clone()
-        } else {
-            format!("{} · {}", status.owner_name, config.owner)
-        };
-        let channels = if config.channels.is_empty() {
-            "Private DMs only".to_owned()
-        } else {
-            format!(
-                "{} · {}",
-                channel_names(config, &status.channels),
-                if config.direct {
-                    "Direct replies"
-                } else {
-                    "Review drafts first"
-                }
-            )
-        };
-        body =
-            body.child(div().h_px().bg(cx.theme().border))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(line(
-                            "Workspace",
-                            format!("{} · {}", status.workspace, config.team),
-                        ))
-                        .child(line("Owner", owner))
-                        .child(line(
-                            "Repositories",
-                            config.repos.join(if local { "\n" } else { ", " }),
-                        ))
-                        .child(line("Channels", channels))
-                        .when(!local && !config.commanders.is_empty(), |list| {
-                            list.child(line("Can propose", config.commanders.join(", ")))
-                        })
-                        .child(line(
-                            "Defaults",
-                            format!("{} · {}", config.branch, config.model),
-                        )),
-                )
-                .when(managed, |body| {
-                    body.child(theme::note(cx).child(
-                        "Managed by your server deployment. Change the configuration there.",
-                    ))
-                });
-        if self.confirming && !managed {
-            let version = status.version;
-            return body.child(div().text_sm().child("Disconnect Slack and forget its tokens and pending requests? Existing runs will continue. This won’t uninstall the Slack app."))
-                .child(h_flex().gap_2().child(Button::new("keep-slack").small().outline().label("Cancel").disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| { this.confirming = false; cx.notify(); })))
-                    .child(Button::new("disconnect-slack").small().danger().label("Disconnect Slack").disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, window, cx| this.work(window, cx, move |target| async move {
-                            match target {
-                                Target::Mac(service) => service.delete_slack(version).await,
-                                Target::Cloud(client) => client.delete_slack(version).await,
-                            }.map(Reply::Changed)
-                        })))));
-        }
-        let mut controls = h_flex().gap_2().flex_wrap().child(
-            Button::new("test-slack")
-                .small()
-                .outline()
-                .label("Test connection")
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, window, cx| this.test(window, cx))),
-        );
-        if !status.app_id.is_empty() {
-            let url = format!(
-                "https://slack.com/app_redirect?app={}&team={}",
-                status.app_id, config.team
-            );
-            controls = controls.child(
-                Button::new("open-slack")
-                    .small()
-                    .outline()
-                    .label("Open in Slack")
-                    .on_click(move |_, _, cx| cx.open_url(&url)),
-            );
-        }
-        body.child(controls.when(!managed, |row| {
-            row.child(
-                Button::new("ask-disconnect-slack")
-                    .small()
-                    .ghost()
-                    .label("Disconnect…")
-                    .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirming = true;
-                        this.note = None;
-                        cx.notify();
-                    })),
-            )
-        }))
     }
 }
 
@@ -704,98 +501,6 @@ fn problem(place: Place, error: api::Error, editing: bool) -> SharedString {
             "No reply from the server. Refresh to check what was saved before trying again.".into()
         }
         _ => error.message.into(),
-    }
-}
-
-fn channel_names(config: &api::slack::Config, channels: &[api::slack::Channel]) -> String {
-    config
-        .channels
-        .iter()
-        .map(|id| {
-            channels
-                .iter()
-                .find(|c| &c.id == id)
-                .map(|c| format!("#{}", c.name))
-                .unwrap_or_else(|| id.clone())
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
-
-fn slack_mark(cx: &App) -> Div {
-    let mark: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="black">
-        <rect x="7" width="4.5" height="11.5" rx="2.25"/><path d="M4.5 11.5H2.25A2.25 2.25 0 1 1 4.5 9.25Z"/>
-        <rect x="12.5" y="7" width="11.5" height="4.5" rx="2.25"/><path d="M12.5 4.5V2.25A2.25 2.25 0 1 1 14.75 4.5Z"/>
-        <rect x="12.5" y="12.5" width="4.5" height="11.5" rx="2.25"/><path d="M19.5 12.5H21.75A2.25 2.25 0 1 1 19.5 14.75Z"/>
-        <rect y="12.5" width="11.5" height="4.5" rx="2.25"/><path d="M11.5 19.5V21.75A2.25 2.25 0 1 1 9.25 19.5Z"/>
-    </svg>"#;
-    theme::tile(cx)
-        .size(px(40.))
-        .rounded(px(9.))
-        .bg(cx.theme().background)
-        .child(
-            svg()
-                .data(mark)
-                .size(px(22.))
-                .text_color(cx.theme().foreground),
-        )
-}
-
-impl Render for Integrations {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(editor) = &self.editor {
-            return editor.render(self, cx);
-        }
-        let refresh = self.available().then(|| {
-            Button::new("refresh-slack")
-                .small()
-                .ghost()
-                .icon(theme::icon(IconName::RefreshCw, cx))
-                .label("Refresh")
-                .disabled(
-                    self.busy
-                        || self.current().reading
-                        || self.confirming
-                        || self.selected.is_none(),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)))
-        });
-        let card = v_flex()
-            .w_full()
-            .p(px(18.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .gap_3()
-            .child(self.summary(cx))
-            .children(
-                self.problem
-                    .as_ref()
-                    .or(self.current().error.as_ref())
-                    .cloned()
-                    .map(|s| theme::note(cx).text_color(cx.theme().danger).child(s)),
-            )
-            .children(self.note.clone().map(|s| theme::note(cx).child(s)));
-        let mut parts = settings::pane(
-            "Integrations",
-            "Start runs, review changes and answer approval requests from Slack.",
-            refresh,
-            cx,
-        )
-        .child(
-            v_flex()
-                .gap_3()
-                .child(self.destinations(cx))
-                .child(card)
-                .child(theme::note(cx).line_height(px(18.)).child(SEPARATE_APPS)),
-        );
-        if self.current().status.as_ref().is_some_and(|s| s.connected) && self.available() {
-            parts = parts.child(theme::note(cx).child(
-                "Send !help in your DM with gratefulagents, or open its Home tab to see your runs.",
-            ));
-        }
-        settings::scroll("integrations-scroll", &self.scroll, parts)
     }
 }
 

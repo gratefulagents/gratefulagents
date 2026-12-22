@@ -46,7 +46,7 @@ oauth_config:
       - channels:read    # conversations.info: verify channel privacy.
       - groups:read
       - im:write         # conversations.open for the owner's DM.
-      - users:read       # bots.info: check that the socket belongs to this bot's app.
+      - users:read       # bots.info: check the socket's app. users.list: choose the owner by name.
       - chat:write       # Replies, agents.sessions.* and the native stop event.
       - code_channels:manage  # agents.conversations.*; request explicitly.
       - commands         # Both shortcuts, even without slash commands.

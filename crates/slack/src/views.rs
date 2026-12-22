@@ -202,7 +202,8 @@ fn task(label: &str, example: &str, optional: bool) -> Value {
     })
 }
 
-pub fn new_run(repos: &[String], branch: &str) -> Value {
+/// Starts on `repo`, or else on the first one.
+pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
     let mut view = json!({
         "type": "modal", "callback_id": "new", "title": plain("New run"), "close": plain("Cancel")
     });
@@ -211,7 +212,10 @@ pub fn new_run(repos: &[String], branch: &str) -> Value {
         .take(100)
         .map(|repo| json!({"text": plain(&name(repo, 75)), "value": repo}))
         .collect();
-    let Some(first) = options.first() else {
+    let own = options
+        .iter()
+        .find(|option| option["value"].as_str() == repo);
+    let Some(first) = own.or(options.first()) else {
         view["blocks"] = json!([section(NO_REPOS)]);
         return view;
     };
@@ -468,7 +472,7 @@ mod tests {
         let empty = home(&[], "", &[], 0);
         assert!(!empty.to_string().contains("New run"));
         assert_eq!(blocks(&empty)[2]["elements"][0]["action_id"], "refresh");
-        assert!(new_run(&[], "").get("submit").is_none());
+        assert!(new_run(&[], None, "").get("submit").is_none());
     }
 
     #[test]
@@ -537,7 +541,7 @@ mod tests {
         let repos: Vec<_> = (0..101)
             .map(|i| format!("org/{}-{i:03}", "界".repeat(132)))
             .collect();
-        let view = new_run(&repos, "release/next");
+        let view = new_run(&repos, None, "release/next");
         check_task(&view, false);
         assert_eq!(view["callback_id"], "new");
         let fields = blocks(&view);
@@ -558,6 +562,13 @@ mod tests {
         assert_eq!(branch["type"], "plain_text_input");
         assert_eq!(branch["action_id"], "value");
         assert_eq!(branch["initial_value"], "release/next");
+
+        let repos = ["api".into(), "web".into()];
+        let view = new_run(&repos, Some("web"), "main");
+        assert_eq!(
+            view["blocks"][0]["element"]["initial_option"]["value"],
+            "web"
+        );
     }
 
     #[test]

@@ -131,6 +131,9 @@ fn validate(config: &Config) -> Result<()> {
     {
         return Err(invalid("Choose up to 100 different Slack channels."));
     }
+    if !config.channel_repos_chosen() {
+        return Err(invalid(probe::CHANNEL_REPOS));
+    }
     if config.commanders.len() > 100
         || !unique(&config.commanders)
         || !config
@@ -193,6 +196,7 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
             workspace: row.workspace.unwrap_or_else(|| settings.team.clone()),
             app_id: row.app_id.unwrap_or_default(),
             bot_id: row.bot_id.unwrap_or_default(),
+            lists_people: true,
             ..Status::default()
         });
     }
@@ -200,6 +204,7 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
     let Some(sealed) = row.sealed else {
         return Ok(Status {
             version,
+            lists_people: true,
             ..Status::default()
         });
     };
@@ -215,6 +220,7 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
         channels: saved.channels,
         app_id: saved.app_id,
         bot_id: saved.bot_id,
+        lists_people: true,
     })
 }
 
@@ -337,7 +343,19 @@ pub(crate) async fn save(server: &PgServer, update: Update) -> Result<Status> {
     let sealed = connection
         .seal
         .seal(&format!("slack.settings:{}", version + 1), &plain);
-    replace(server, version, Some(sealed)).await
+    // The version is checked again when it is replaced, so this cannot greet
+    // the owner of a connection that someone else just made.
+    let new = read(server).await?.sealed.is_none();
+    let status = replace(server, version, Some(sealed)).await?;
+    if new {
+        // The connection is saved whether or not this arrives.
+        tokio::spawn(async move {
+            let Config { owner, repos, .. } = saved.config;
+            let repo = repos.first().map_or("", String::as_str);
+            let _ = slack_kit::output::welcome(&web, &owner, "server", repo).await;
+        });
+    }
+    Ok(status)
 }
 
 pub(crate) async fn disconnect(server: &PgServer, version: i64) -> Result<Status> {
@@ -545,6 +563,15 @@ mod tests {
             },
             Config {
                 channels: vec!["D1".into()],
+                ..start.clone()
+            },
+            Config {
+                channel_repos: [("C1".into(), "team/api".into())].into(),
+                ..start.clone()
+            },
+            Config {
+                channels: vec!["C1".into()],
+                channel_repos: [("C1".into(), "team/web".into())].into(),
                 ..start.clone()
             },
             Config {

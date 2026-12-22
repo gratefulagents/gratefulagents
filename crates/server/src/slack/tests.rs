@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use api::slack::{Probe, Status, Tokens, Update};
-use api::{Change, Client, Code, NewRun, Runner, Save, Server};
+use api::{Change, Client, Code, NewRun, PushLogin, Runner, Save, Server};
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Uri};
 use axum::response::Response;
 use futures_util::{SinkExt, TryStreamExt};
+use runner_core::Provider;
 use runner_core::event::{Event, Outcome};
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
@@ -117,6 +118,7 @@ impl Fixture {
                     ]}),
                     "auth.test" => json!({"ok":true,"team_id":"T1","team":"Example","user_id":"UB","bot_id":"B1"}),
                     "users.info" => json!({"ok":true,"user":{"id":"U1","team_id":"T1","deleted":false,"is_bot":false,"real_name":"Alex"}}),
+                    "users.list" => json!({"ok":true,"members":[{"id":"U1","team_id":"T1","is_bot":false,"real_name":"Alex"}]}),
                     "users.conversations" => json!({"ok":true,"channels":[{"id":"C1","name":"general","is_private":false,"is_ext_shared":false}]}),
                     "bots.info" => json!({"ok":true,"bot":{"app_id":"A1"}}),
                     "conversations.open" if body["users"] == "U1" => {
@@ -156,6 +158,7 @@ impl Fixture {
             model: "gpt-test".into(),
             effort: None,
             channels: vec!["C1".into()],
+            channel_repos: Default::default(),
             commanders: vec!["U2".into(), "U3".into()],
             direct: false,
             code: false,
@@ -683,14 +686,23 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
     let test = Fixture::new().await?;
     timeout(Duration::from_secs(30), async {
         let client = test.client().await?;
-        assert_eq!(client.slack().await?, Status::default());
+        let none = Status {
+            lists_people: true,
+            ..Status::default()
+        };
+        assert_eq!(client.slack().await?, none);
         let mut update = test.update();
         update.tokens.user = "xoxp-fake".into();
-        let probe = Probe {
+        let mut probe = Probe {
             version: update.version,
-            owner: update.config.owner.clone(),
+            owner: String::new(),
             tokens: update.tokens.clone(),
         };
+        let checked = test.probed(client.check_slack(&probe)).await?;
+        assert_eq!(checked.people[0].id, "U1");
+        assert!(checked.owner.is_empty());
+        assert!(test.calls("conversations.open").is_empty());
+        probe.owner.clone_from(&update.config.owner);
         let checked = test.probed(client.check_slack(&probe)).await?;
         assert_eq!(checked.team, "T1");
         assert_eq!(checked.workspace, "Example");
@@ -701,7 +713,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         assert_eq!(checked.channels.len(), 1);
         assert_eq!(checked.channels[0].id, "C1");
         assert_eq!(checked.channels[0].name, "general");
-        assert_eq!(client.slack().await?, Status::default());
+        assert_eq!(client.slack().await?, none);
         assert!(!test.stored().await?);
 
         let mut expected = Status {
@@ -717,11 +729,14 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
             }],
             app_id: checked.app_id,
             bot_id: checked.bot_id,
-            ..Status::default()
+            ..none.clone()
         };
         assert_eq!(test.probed(client.save_slack(&update)).await?, expected);
         let first = test.live(&client).await?;
         assert!(test.stored().await?);
+        while test.calls("chat.postMessage").is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
 
         update.version = expected.version;
         update.config.branch = "release".into();
@@ -742,17 +757,17 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         let last = test.live(&client).await?;
         expected.connected = true;
         assert_eq!(client.slack().await?, expected);
+        // Only a new connection says hello, not each change to it.
+        let [hello] = &test.calls("chat.postMessage")[..] else {
+            anyhow::bail!("expected one welcome");
+        };
+        assert_eq!(hello["channel"], "D1");
+        assert!(hello["text"].as_str().unwrap().contains("*team/api*"));
 
         let off = client.delete_slack(expected.version).await?;
         closed(last).await?;
         let version = expected.version + 1;
-        assert_eq!(
-            off,
-            Status {
-                version,
-                ..Status::default()
-            }
-        );
+        assert_eq!(off, Status { version, ..none });
         assert_eq!(client.slack().await?, off);
         assert!(!test.stored().await?);
         assert_eq!(
@@ -1126,6 +1141,88 @@ async fn stream_retries_resume_at_the_unfinished_part_without_reposting() -> Res
     assert_eq!(starts.len(), 4);
     assert_eq!(starts[2]["markdown_text"], "tail");
     assert_eq!(starts[3]["markdown_text"], "tail");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_accepted_request_outlasts_a_network_failure() -> Result<()> {
+    let test = Fixture::new().await?;
+    let slack = test.connect().await?;
+    accept(
+        &slack,
+        json!({"type":"app_mention","user":"U1","channel":"C1","ts":"10.1","text":"<@UB> Fix login"}),
+    )
+    .await?;
+    *lock(&test.fail_once) = Some(("conversations.info", 503));
+    let pool = &test.server.0.pool;
+    let kept = common::eventually("kept for later", || async {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM slack_inbox WHERE sealed IS NOT NULL AND retry_at>now_ms())",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    });
+    tokio::select! {
+        result = slack.requests() => result?,
+        () = kept => (),
+    }
+    assert!(test.server.runs().await?.is_empty());
+    assert!(test.calls("chat.postMessage").is_empty());
+    sqlx::query("UPDATE slack_inbox SET retry_at=0")
+        .execute(pool)
+        .await?;
+    drain(&slack).await?;
+    assert_eq!(test.server.runs().await?.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_channel_has_its_own_repository_and_the_owner_can_choose_a_model() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    let config = &mut test.settings.config;
+    config.channel_repos.insert("C1".into(), "team/web".into());
+    config.effort = Some("high".into());
+    let slack = test.connect().await?;
+    let mention = |user: &str, ts: &str, text: &str| json!({"type":"app_mention","user":user,"channel":"C1","ts":ts,"text":format!("<@UB> {text}")});
+    for (user, ts, text, said) in [
+        ("U1", "10.1", "model=opus Fix login", "Sign in to Claude"),
+        ("U1", "10.2", "model=banana Fix login", "claude-opus-4-6"),
+        ("U2", "10.3", "model=opus Fix login", "Only the owner"),
+    ] {
+        accept(&slack, mention(user, ts, text)).await?;
+        drain(&slack).await?;
+        let told = test.calls("chat.postEphemeral");
+        assert!(
+            told.last()
+                .is_some_and(|p| p["user"] == user && p["text"].as_str().unwrap().contains(said)),
+            "{said}: {told:?}"
+        );
+    }
+    assert!(test.server.runs().await?.is_empty());
+    let login = PushLogin {
+        access_token: "fake-access".into(),
+        refresh_token: "fake-refresh".into(),
+        id_token: None,
+        expires_at: 4_102_444_800,
+        account_id: None,
+    };
+    test.server.push_login(Provider::Claude, login).await?;
+    accept(&slack, mention("U1", "10.4", "model=opus Fix login")).await?;
+    accept(&slack, mention("U1", "10.5", "repo=api Fix logout")).await?;
+    accept(&slack, dm("10.6", "Fix signup")).await?;
+    drain(&slack).await?;
+    let runs = test.server.runs().await?;
+    assert_eq!(runs.len(), 3);
+    for (title, repo, model, effort) in [
+        ("Fix login", "team/web", "claude-opus-4-6", None),
+        ("Fix logout", "team/api", "gpt-test", Some("high")),
+        ("Fix signup", "team/api", "gpt-test", Some("high")),
+    ] {
+        let run = runs.iter().find(|run| run.title == title).unwrap();
+        assert!(run.repo.ends_with(repo), "{title}: {}", run.repo);
+        assert_eq!((&*run.model, run.effort.as_deref()), (model, effort));
+    }
     Ok(())
 }
 

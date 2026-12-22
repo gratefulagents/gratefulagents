@@ -3,9 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use api::{NewRun, Server, Status};
 use futures_util::{StreamExt, stream::FuturesUnordered};
+use runner_core::Provider;
 use serde_json::{Value, json};
 pub(super) use slack_kit::input::root;
-use slack_kit::input::{Admission, command, options, task};
+use slack_kit::input::{self, Admission, command, options, task};
 use sqlx::FromRow;
 use tokio::time::{Duration, sleep};
 use tracing::warn;
@@ -43,6 +44,8 @@ pub(super) struct Start<'a> {
     pub ts: Option<&'a str>,
     pub repo: &'a str,
     pub branch: &'a str,
+    /// Another than the one in the settings.
+    pub model: Option<String>,
     pub message: context::Task,
 }
 
@@ -224,7 +227,7 @@ impl Slack<'_> {
             _ => self.action(id, &body).await,
         };
         if let Err(error) = result {
-            if error.downcast_ref::<super::web::Failure>() == Some(&super::web::Failure::Retry) {
+            if super::web::Failure::passes(&error) {
                 sqlx::query("UPDATE slack_inbox SET retry_at=now_ms()+15000 WHERE id=$1 AND sealed IS NOT NULL")
                     .bind(id).execute(&self.server.0.pool).await?;
                 return Ok(());
@@ -339,10 +342,13 @@ impl Slack<'_> {
             return reply(HELP).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
-        if current.is_some() && (params.repo.is_some() || params.branch.is_some()) {
-            return reply("That run already has a checkout. Use !new with the repository or branch and your task.").await;
+        if current.is_some()
+            && (params.repo.is_some() || params.branch.is_some() || params.model.is_some())
+        {
+            return reply("That run already has a checkout and a model. Use !new with the repository, branch or model and your task.").await;
         }
-        let Some(repo) = self.repo(params.repo.unwrap_or_default()) else {
+        let own = self.repo_for(channel).unwrap_or_default();
+        let Some(repo) = self.repo(params.repo.unwrap_or(own)) else {
             return reply("I don’t recognize that repository. Use its full owner/name from Home.")
                 .await;
         };
@@ -362,6 +368,9 @@ impl Slack<'_> {
             }
         }
         if user != self.owner {
+            if params.model.is_some() {
+                return reply("Only the owner can choose a model. Send the task without it.").await;
+            }
             return self
                 .propose(
                     id,
@@ -374,6 +383,13 @@ impl Slack<'_> {
                 )
                 .await;
         }
+        let model = match params.model {
+            None => None,
+            Some(given) => match self.chosen_model(given).await? {
+                Ok(model) => Some(model),
+                Err(why) => return reply(&why).await,
+            },
+        };
         let _ = self
             .web
             .call(
@@ -425,6 +441,7 @@ impl Slack<'_> {
                     ts: Some(ts),
                     repo,
                     branch: params.branch.unwrap_or(&self.branch),
+                    model,
                     message,
                 },
             )
@@ -437,6 +454,28 @@ impl Slack<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The model a message asks for, if a run on this server could use it.
+    async fn chosen_model(&self, given: &str) -> Result<Result<String, String>> {
+        let known: Vec<String> = [Provider::ChatGpt.default_model().to_owned()]
+            .into_iter()
+            .chain(runner_core::claude::models().into_iter().map(|m| m.id))
+            .collect();
+        let Some(model) = input::model(given, &known) else {
+            return Ok(Err(format!(
+                "I don’t know that model. Give its whole name, or choose from: {}",
+                known.join(", ")
+            )));
+        };
+        let provider = Provider::for_model(&model);
+        if !self.server.login(provider).await?.signed_in {
+            return Ok(Err(format!(
+                "Sign in to {} on the server to use {model}.",
+                provider.name()
+            )));
+        }
+        Ok(Ok(model))
     }
 
     pub(super) fn permitted(&self, run: &api::Run) -> bool {
@@ -470,16 +509,18 @@ impl Slack<'_> {
             ts,
             repo,
             branch,
+            model,
             message,
         } = start;
         let mut new = NewRun::new(
             &format!("https://github.com/{repo}"),
             branch,
             &message.request.text,
-            &self.model,
+            model.as_ref().unwrap_or(&self.model),
         );
         new.id = run.to_string();
-        new.effort = self.effort.clone();
+        // The level in the settings is for the model in the settings.
+        new.effort = self.effort.clone().filter(|_| model.is_none());
         new.images = message.request.images;
         let mut tx = self.claim(id).await?;
         let previous: Option<Uuid> = sqlx::query_scalar(
@@ -536,7 +577,7 @@ impl Slack<'_> {
     }
 }
 
-const HELP: &str = "Send a task, then reply in its thread to steer the run. Start a message with `!aside` to leave me out.\n• `!status` · `!changes` · `!stop`\n• `!new repo=team/api branch=main Fix the flaky test` starts fresh.\n• In a DM: `!runs`, `!link RUN_ID`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n• In Home, review changes, steer a run, or start another. Permission requests go privately to the owner.";
+const HELP: &str = "Send a task, then reply in its thread to steer the run. Start a message with `!aside` to leave me out.\n• `!status` · `!changes` · `!stop`\n• `!new repo=team/api branch=main model=opus Fix the flaky test` starts fresh.\n• In a DM: `!runs`, `!link RUN_ID`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n• In Home, review changes, steer a run, or start another. Permission requests go privately to the owner.";
 
 #[cfg(test)]
 mod tests {
