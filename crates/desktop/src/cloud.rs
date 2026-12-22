@@ -1,11 +1,11 @@
-//! A server to run tasks on as well as this Mac. Its address is kept in the
-//! app's data folder and its install token in the keychain. While one is set
+//! A server to run tasks on as well as this Mac. The app keeps its address
+//! separate from its private install token file. While one is set
 //! up it keeps the sign-ins ([`crate::share`]), and runs here ask it
 //! for access tokens. Nothing here waits for it: a server that is away, slow
 //! or wrong only shows as such.
 //!
 //! It keeps the user's GitHub token too, and lends it to this app to list and
-//! clone repositories with. Without a server the keychain keeps it, until one
+//! clone repositories with. Without a server this Mac keeps it, until one
 //! is set up that has none.
 
 use std::path::{Path, PathBuf};
@@ -23,11 +23,10 @@ use runner_core::login::Login;
 use runner_core::mcp::{self, Server};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use serde::{Deserialize, Serialize};
-use service::{Service, TokenSource};
+use service::{Credentials, Service, TokenSource};
 use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
-use crate::keychain::{self, Keychain};
 use crate::share::{self, Sharing};
 
 /// How often the server is asked how it is while it answers.
@@ -46,7 +45,7 @@ pub struct Cloud(Arc<Inner>);
 struct Inner {
     home: PathBuf,
     service: Service,
-    keychain: Arc<dyn Keychain>,
+    credentials: Credentials,
     state: watch::Sender<State>,
     runs: watch::Sender<Vec<api::Run>>,
     /// Checking on the server and following its runs.
@@ -129,7 +128,7 @@ pub enum Reach {
     Refused(String),
 }
 
-/// What is kept in the data folder. Never the token.
+/// What is kept in cloud.json. Never the token.
 #[derive(Serialize, Deserialize)]
 struct Settings {
     server: String,
@@ -141,17 +140,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Cloud {
     /// The server set up in `home`, if any, checked from now on.
-    pub fn open(home: &Path, service: Service, keychain: Arc<dyn Keychain>) -> Self {
-        Self::open_with(home, service, keychain, github::API)
+    pub async fn open(home: &Path, service: Service) -> Self {
+        Self::open_with(home, service, github::API).await
     }
 
     /// As [`Cloud::open`], with GitHub's API at `github`.
-    fn open_with(home: &Path, service: Service, keychain: Arc<dyn Keychain>, github: &str) -> Self {
+    async fn open_with(home: &Path, service: Service, github: &str) -> Self {
+        let credentials = Credentials::new(home);
         let cloud = Self(Arc::new(Inner {
             home: home.to_owned(),
             service,
-            keychain,
-            state: watch::Sender::new(alone(home)),
+            state: watch::Sender::new(alone(home, &credentials).await),
+            credentials,
             runs: watch::Sender::new(Vec::new()),
             work: Mutex::default(),
             poke: Arc::default(),
@@ -165,7 +165,7 @@ impl Cloud {
         else {
             return cloud;
         };
-        let why = match cloud.0.keychain.get(&server) {
+        let why = match cloud.0.credentials.install_token(&server).await {
             Ok(Some(token)) => match Client::new(&server, &token) {
                 Ok(client) => {
                     cloud.start(server, token, client);
@@ -173,9 +173,7 @@ impl Cloud {
                 }
                 Err(error) => error.message,
             },
-            Ok(None) => {
-                "Its install token is not in the keychain. Disconnect, then connect again.".into()
-            }
+            Ok(None) => "Enter the install token again to reconnect this Mac to the server.".into(),
             Err(error) => format!("{error:#}"),
         };
         cloud.0.state.send_replace(State {
@@ -221,17 +219,21 @@ impl Cloud {
         if let Err(error) = probe.login(Provider::ChatGpt).await {
             return Err(explain(&server, &error));
         }
-        let (keychain, at, kept) = (self.0.keychain.clone(), server.clone(), token.clone());
-        let kept = tokio::task::spawn_blocking(move || keychain.set(&at, &kept)).await;
-        kept.map_err(anyhow::Error::from)
-            .flatten()
-            .map_err(|error| format!("{error:#}"))?;
+        // Don't leave a usable token behind if the settings can't be saved.
         let saved = serde_json::to_vec(&Settings {
             server: server.clone(),
         })
         .map_err(anyhow::Error::from)
         .and_then(|bytes| Ok(std::fs::write(settings(&self.0.home), bytes)?));
         saved.map_err(|error| format!("Could not keep the server’s address: {error:#}"))?;
+        self.0
+            .credentials
+            .save_server(Some(&service::Server {
+                address: server.clone(),
+                install_token: token.clone(),
+            }))
+            .await
+            .map_err(|error| format!("{error:#}"))?;
         self.hand_github_over(&client).await;
         self.start(server, token, client);
         Ok(())
@@ -253,16 +255,14 @@ impl Cloud {
             self.0.service.set_tokens(provider, None);
         }
         self.0.service.share_server(None);
-        let server = self.0.state.borrow().server.clone();
-        if let Some(server) = server {
-            let keychain = self.0.keychain.clone();
-            tokio::task::spawn_blocking(move || keychain.delete(&server)).await??;
-        }
+        self.0.credentials.save_server(None).await?;
         match std::fs::remove_file(settings(&self.0.home)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error)?,
             _ => {}
         }
-        self.0.state.send_replace(alone(&self.0.home));
+        self.0
+            .state
+            .send_replace(alone(&self.0.home, &self.0.credentials).await);
         self.0.runs.send_replace(Vec::new());
         Ok(())
     }
@@ -366,11 +366,8 @@ impl Cloud {
                 let api = github::Api::new(&self.0.github)?;
                 let (github, expires_at) = api.whose(push.checked()?).await?;
                 let account = GitHubAccount::of(&github, expires_at);
-                let kept = serde_json::to_string(&github)?;
-                let keychain = self.0.keychain.clone();
-                tokio::task::spawn_blocking(move || keychain.set(keychain::GITHUB, &kept))
-                    .await??;
                 std::fs::write(github_file(&self.0.home), serde_json::to_vec(&account)?)?;
+                self.0.credentials.save_github(Some(&github)).await?;
                 GitHubStatus {
                     account: Some(account),
                 }
@@ -403,33 +400,20 @@ impl Cloud {
         };
         match lent {
             Ok(Some(github)) => Ok(Some(github)),
-            Ok(None) => self.kept_github().await,
-            Err(error) => match self.kept_github().await {
+            Ok(None) => self.0.credentials.github().await,
+            Err(error) => match self.0.credentials.github().await {
                 Ok(Some(github)) => Ok(Some(github)),
                 _ => Err(error.into()),
             },
         }
     }
 
-    /// The access kept here. The keychain is asked only if there is one,
-    /// because it may ask the user.
-    async fn kept_github(&self) -> Result<Option<GitHub>> {
-        if !github_file(&self.0.home).exists() {
-            return Ok(None);
-        }
-        let keychain = self.0.keychain.clone();
-        let kept = tokio::task::spawn_blocking(move || keychain.get(keychain::GITHUB)).await??;
-        Ok(kept.and_then(|kept| serde_json::from_str(&kept).ok()))
-    }
-
     async fn drop_github(&self) -> Result<()> {
-        let file = github_file(&self.0.home);
-        if !file.exists() {
-            return Ok(());
+        self.0.credentials.save_github(None).await?;
+        match std::fs::remove_file(github_file(&self.0.home)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
         }
-        let keychain = self.0.keychain.clone();
-        tokio::task::spawn_blocking(move || keychain.delete(keychain::GITHUB)).await??;
-        Ok(std::fs::remove_file(file)?)
     }
 
     /// Give the server the setup here now, as before a run there goes on
@@ -470,7 +454,7 @@ impl Cloud {
     /// Have a server just set up keep the token kept here, if it has none.
     /// If that fails it stays here, and works here.
     async fn hand_github_over(&self, client: &Client) {
-        let Ok(Some(GitHub { token, .. })) = self.kept_github().await else {
+        let Ok(Some(GitHub { token, .. })) = self.0.credentials.github().await else {
             return;
         };
         let has_none = client.github().await.is_ok_and(|it| it.account.is_none());
@@ -520,16 +504,22 @@ fn settings(home: &Path) -> PathBuf {
     home.join("cloud.json")
 }
 
-/// Whose GitHub token the keychain holds. Never the token.
+/// Whose GitHub token this Mac holds. Never the token.
 fn github_file(home: &Path) -> PathBuf {
     home.join("github.json")
 }
 
 /// What there is without a server.
-fn alone(home: &Path) -> State {
-    let account = std::fs::read(github_file(home))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+async fn alone(home: &Path, credentials: &Credentials) -> State {
+    // An older installation can have account details but no token file.
+    let account = credentials.github().await.ok().flatten().map(|github| {
+        let expires_at = std::fs::read(github_file(home))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<GitHubAccount>(&bytes).ok())
+            .filter(|account| account.login == github.login)
+            .and_then(|account| account.expires_at);
+        GitHubAccount::of(&github, expires_at)
+    });
     State {
         github: Some(GitHubStatus { account }),
         ..State::default()
@@ -798,7 +788,6 @@ mod tests {
     use api::testing::TestServer;
 
     use super::*;
-    use crate::keychain::Fake;
     use crate::testing::{FAR_OFF, TOKEN, models, says, sign_in, until};
 
     #[test]
@@ -834,7 +823,6 @@ mod tests {
         workspace: TempDir,
         model: SequencedHttpClient,
         service: Service,
-        keychain: Arc<Fake>,
         cloud: Cloud,
         server: TestServer,
     }
@@ -848,14 +836,12 @@ mod tests {
             let model = SequencedHttpClient::new(replies);
             let http = DynHttpClient::new(model.clone());
             let service = Service::open(home.path(), http).await.unwrap();
-            let keychain = Arc::new(Fake::default());
-            let cloud = Cloud::open(home.path(), service.clone(), keychain.clone());
+            let cloud = Cloud::open(home.path(), service.clone()).await;
             Self {
                 home,
                 workspace: tempfile::tempdir().unwrap(),
                 model,
                 service,
-                keychain,
                 cloud,
                 server: TestServer::start().await,
             }
@@ -974,7 +960,7 @@ mod tests {
         assert!(why.contains("https://"), "{why}");
         assert!(cloud.connect(fixture.server.url(), " ").await.is_err());
 
-        assert_eq!(fixture.keychain.get(fixture.server.url()).unwrap(), None);
+        assert!(!fixture.home.path().join("cloud-token.json").exists());
         assert!(!fixture.home.path().join("cloud.json").exists());
         assert!(cloud.state().borrow().server.is_none());
         assert!(
@@ -989,11 +975,33 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_settings_write_does_not_leave_a_usable_token() {
+        let fixture = Fixture::new([]).await;
+        let home = fixture.home.path();
+        std::fs::create_dir(settings(home)).unwrap();
+        let url = fixture.server.url();
+        let token = fixture.server.install_token();
+        assert!(fixture.cloud.connect(url, token).await.is_err());
+        assert!(
+            Credentials::new(home)
+                .install_token(url)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(fixture.cloud.client().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn once_connected_runs_here_use_the_servers_sign_in_even_while_it_is_away() {
         let fixture = Fixture::new([models(), says("One."), says("Two."), says("Three.")]).await;
         fixture.connect().await;
         let (url, token) = (fixture.server.url(), fixture.server.install_token());
-        assert_eq!(fixture.keychain.get(url).unwrap().as_deref(), Some(token));
+        let files = Credentials::new(fixture.home.path());
+        assert_eq!(
+            files.install_token(url).await.unwrap().as_deref(),
+            Some(token)
+        );
         let kept = std::fs::read_to_string(fixture.home.path().join("cloud.json")).unwrap();
         assert!(kept.contains(url) && !kept.contains(token), "{kept}");
         let state = fixture.settled().await;
@@ -1067,7 +1075,7 @@ mod tests {
         let fixture = Fixture::new([]).await;
         fixture.connect().await;
         fixture.cloud.disconnect().await.unwrap();
-        assert_eq!(fixture.keychain.get(fixture.server.url()).unwrap(), None);
+        assert!(!fixture.home.path().join("cloud-token.json").exists());
         assert!(!fixture.home.path().join("cloud.json").exists());
         assert!(!fixture.service.login(Provider::ChatGpt).is_signed_in());
         assert!(fixture.cloud.client().is_none());
@@ -1285,16 +1293,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn without_a_server_the_keychain_keeps_the_github_token_until_there_is_one() {
+    async fn old_github_account_details_alone_do_not_mean_this_mac_has_access() {
+        let fixture = Fixture::new([]).await;
+        let home = fixture.home.path();
+        std::fs::write(github_file(home), r#"{"login":"octocat","limited":true}"#).unwrap();
+        let cloud = Cloud::open(home, fixture.service.clone()).await;
+        assert_eq!(cloud.state().borrow().github, Some(GitHubStatus::default()));
+        assert!(cloud.borrow_github().await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_server_this_mac_keeps_the_github_token_until_there_is_one() {
         let fixture = Fixture::new([]).await;
         let github = "HTTP/1.1 200 OK\r\ncontent-length: 31\r\nconnection: close\r\n\r\n\
                       {\"login\": \"octocat\", \"id\": 583}";
         let cloud = Cloud::open_with(
             fixture.home.path(),
             fixture.service.clone(),
-            fixture.keychain.clone(),
             &odd_server(Some(github)).await,
-        );
+        )
+        .await;
         assert_eq!(cloud.borrow_github().await.unwrap(), None);
         assert!(cloud.give_github("not a token".into()).await.is_err());
         let token = "github_pat_0123456789";
@@ -1303,11 +1321,7 @@ mod tests {
         assert!(kept.contains("octocat") && !kept.contains(token), "{kept}");
 
         // It is there again after a restart.
-        let cloud = &Cloud::open(
-            fixture.home.path(),
-            fixture.service.clone(),
-            fixture.keychain.clone(),
-        );
+        let cloud = &Cloud::open(fixture.home.path(), fixture.service.clone()).await;
         let account = |cloud: &Cloud| cloud.state().borrow().github.clone().unwrap().account;
         assert_eq!(account(cloud).unwrap().login, "octocat");
         assert_eq!(cloud.borrow_github().await.unwrap().unwrap().token, token);
@@ -1315,7 +1329,7 @@ mod tests {
         // A server takes it over, and lends it.
         let (url, install) = (fixture.server.url(), fixture.server.install_token());
         cloud.connect(url, install).await.unwrap();
-        assert_eq!(fixture.keychain.get(keychain::GITHUB).unwrap(), None);
+        assert!(!fixture.home.path().join("github-token.json").exists());
         assert_eq!(cloud.borrow_github().await.unwrap().unwrap().token, token);
         until(&mut cloud.state(), |state| {
             state.github.as_ref().is_some_and(|it| it.account.is_some())
@@ -1456,23 +1470,20 @@ mod tests {
     async fn the_server_is_found_again_after_a_restart() {
         let fixture = Fixture::new([]).await;
         fixture.connect().await;
-        let again = Cloud::open(
-            fixture.home.path(),
-            fixture.service.clone(),
-            fixture.keychain.clone(),
-        );
+        let again = Cloud::open(fixture.home.path(), fixture.service.clone()).await;
         let mut state = again.state();
         let state = until(&mut state, |state| state.reach == Reach::Answering).await;
         assert_eq!(state.server.as_deref(), Some(fixture.server.url()));
 
-        // Without its token in the keychain, it says so.
-        fixture.keychain.delete(fixture.server.url()).unwrap();
-        let lost = Cloud::open(
-            fixture.home.path(),
-            fixture.service.clone(),
-            fixture.keychain.clone(),
-        );
+        // A server address saved by an older app has no token file.
+        std::fs::remove_file(fixture.home.path().join("cloud-token.json")).unwrap();
+        let lost = Cloud::open(fixture.home.path(), fixture.service.clone()).await;
         assert!(matches!(lost.state().borrow().reach, Reach::Refused(_)));
+        assert!(lost.client().is_none());
+        lost.connect(fixture.server.url(), fixture.server.install_token())
+            .await
+            .unwrap();
+        assert!(lost.client().is_some());
     }
 
     /// The setup here goes to the server, its values where only the server

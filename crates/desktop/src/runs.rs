@@ -693,8 +693,6 @@ fn follow(client: Client, run: String) -> mpsc::Receiver<Update> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use api::testing::TestServer;
     use api::{Change, Save};
     use rig_core::http_client::DynHttpClient;
@@ -706,7 +704,6 @@ mod tests {
 
     use super::*;
     use crate::cloud::{Reach, State};
-    use crate::keychain::Fake;
     use crate::testing::{models, says, sign_in, until};
 
     async fn add_claude(runs: &Runs, server: &TestServer) {
@@ -758,7 +755,7 @@ mod tests {
         sign_in(home.path(), "refresh-here");
         let http = DynHttpClient::new(SequencedHttpClient::new([models(), says("Done here.")]));
         let service = Service::open(home.path(), http).await.unwrap();
-        let cloud = Cloud::open(home.path(), service.clone(), Arc::new(Fake::default()));
+        let cloud = Cloud::open(home.path(), service.clone()).await;
         let server = TestServer::start().await;
         cloud
             .connect(server.url(), server.install_token())

@@ -108,8 +108,12 @@ pub struct CloudSettings {
 
 impl CloudSettings {
     pub fn new(cloud: Cloud, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut states = cloud.state();
+        let state = states.borrow_and_update().clone();
         let address = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("https://gratefulagents.example.com")
+            InputState::new(window, cx)
+                .default_value(state.server.clone().unwrap_or_default())
+                .placeholder("https://gratefulagents.example.com")
         });
         let token = cx.new(|cx| {
             InputState::new(window, cx)
@@ -121,8 +125,6 @@ impl CloudSettings {
                 .masked(true)
                 .placeholder("github_pat_…")
         });
-        let mut states = cloud.state();
-        let state = states.borrow_and_update().clone();
         let watching = cx.spawn(async move |this, cx| {
             while states.changed().await.is_ok() {
                 let state = states.borrow_and_update().clone();
@@ -268,8 +270,8 @@ impl CloudSettings {
                             .aria_label("Install token"),
                     )
                     .child(theme::note(cx).child(
-                        "The server shows it once, when it is installed. It is kept in your \
-                         keychain.",
+                        "The server shows it once, when it is installed. This Mac saves it in a \
+                         file only your user account can read.",
                     )),
             )
             .child(
@@ -497,9 +499,9 @@ impl CloudSettings {
                 }
                 None => {
                     "Make a token on GitHub: choose who owns the repositories, then “Only select \
-                     repositories”, and paste it here. It is kept in your keychain, and used to \
-                     list and clone your repositories. Once you connect a server, that keeps it \
-                     instead, and runs there can use it."
+                     repositories”, and paste it here. This Mac saves it in a file only your user \
+                     account can read. The app uses it to list and clone your repositories. Once \
+                     you connect a server, that keeps it instead, and runs there can use it."
                 }
             }))
             .child(
@@ -639,9 +641,20 @@ impl CloudSettings {
 
 impl Render for CloudSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.state.server.clone() {
-            Some(server) => self.render_server(&server, cx),
-            None => v_flex()
+        let body = match (&self.state.server, &self.state.reach) {
+            (Some(server), Reach::Refused(why)) if self.state.client().is_none() => v_flex()
+                .gap_4()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().warning)
+                        .child(why.clone()),
+                )
+                .child(self.render_connect(cx))
+                .child(self.render_disconnect(server, cx))
+                .into_any_element(),
+            (Some(server), _) => self.render_server(server, cx),
+            (None, _) => v_flex()
                 .gap(px(28.))
                 .child(self.render_connect(cx))
                 .child(
@@ -741,6 +754,9 @@ pub fn reach_line(state: &State, cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
     let (color, text) = match &state.reach {
         Reach::Away(_) => (theme.muted_foreground, "Reconnecting to the server…"),
+        Reach::Refused(_) if state.client().is_none() => {
+            (theme.warning, "Reconnect in Cloud settings")
+        }
         Reach::Refused(_) => (theme.warning, "The server refuses this Mac"),
         Reach::Checking | Reach::Answering => return None,
     };

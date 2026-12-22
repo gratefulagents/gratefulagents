@@ -1,14 +1,12 @@
-//! Only Slack, the Keychain and the provider are stand-ins. The app talks to
+//! Only Slack and the provider are stand-ins. The app talks to
 //! the background service over its private socket, including after a restart.
 
 #[path = "../../tests/script/mod.rs"]
 mod script;
 
-use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -32,7 +30,7 @@ use uuid::Uuid;
 
 use super::run::validate_folder;
 use crate::git::{git, text};
-use crate::{Service, SlackStore, Status, lock, serve_with_slack};
+use crate::{Credentials, Service, Status, serve_with_slack};
 
 const LINGER: Duration = Duration::from_millis(500);
 // An unsigned test token for acct_1, expiring in 2100.
@@ -97,35 +95,23 @@ async fn only_the_canonical_repository_root_can_be_selected() -> Result<()> {
     Ok(())
 }
 
-struct Store {
-    base: String,
-    keys: Mutex<HashMap<String, String>>,
-}
-
-impl SlackStore for Store {
-    fn get(&self, key: &str) -> Result<Option<String>> {
-        Ok(lock(&self.keys).get(key).cloned())
-    }
-
-    fn set(&self, key: &str, value: &str) -> Result<()> {
-        lock(&self.keys).insert(key.into(), value.into());
-        Ok(())
-    }
-
-    fn delete(&self, key: &str) -> Result<()> {
-        lock(&self.keys).remove(key);
-        Ok(())
-    }
-
-    fn base(&self) -> Option<String> {
-        Some(self.base.clone())
-    }
+fn saved_files(app: &Service) -> Vec<PathBuf> {
+    fs::read_dir(&app.0.home)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("slack-")
+        })
+        .collect()
 }
 
 type Socket = WebSocketStream<TcpStream>;
 
 struct Slack {
-    store: Arc<Store>,
+    base: String,
     socket: TcpListener,
     replies: mpsc::UnboundedReceiver<Value>,
     posts: mpsc::UnboundedReceiver<Value>,
@@ -143,10 +129,7 @@ impl Slack {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}/socket", socket.local_addr()?);
         let web = TcpListener::bind("127.0.0.1:0").await?;
-        let store = Arc::new(Store {
-            base: format!("http://{}", web.local_addr()?),
-            keys: Mutex::default(),
-        });
+        let base = format!("http://{}", web.local_addr()?);
         let (sent, replies) = mpsc::unbounded_channel();
         let (posted, posts) = mpsc::unbounded_channel();
         let api = Router::new().fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
@@ -184,7 +167,7 @@ impl Slack {
         });
         let web = tokio::spawn(async move { axum::serve(web, api).await.unwrap() });
         Ok(Self {
-            store,
+            base,
             socket,
             replies,
             posts,
@@ -231,7 +214,7 @@ impl Slack {
         assert_eq!(checked.people[0].name, "Ada");
         assert_eq!(checked.channels[0].id, "C1");
         assert_eq!(app.slack().await?, empty);
-        assert!(lock(&self.store.keys).is_empty());
+        assert!(saved_files(app).is_empty());
 
         let config = Config {
             team: checked.team,
@@ -260,7 +243,9 @@ impl Slack {
                 .fetch_one(app.0.db.pool())
                 .await?;
         assert!(!row.contains("xapp-") && !row.contains("xoxb-"));
-        assert!(!lock(&self.store.keys).is_empty());
+        let files = saved_files(app);
+        assert_eq!(files.len(), 1);
+        assert_eq!(fs::metadata(&files[0])?.permissions().mode() & 0o777, 0o600);
         let stale = app.delete_slack(empty.version).await.unwrap_err();
         assert_eq!(stale.code, api::Code::Conflict);
         Ok(saved)
@@ -322,10 +307,12 @@ fn unused() -> DynHttpClient {
 
 async fn start(
     home: &Path,
-    store: Arc<Store>,
+    slack: &Slack,
     model: Script,
 ) -> Result<(Service, JoinHandle<Result<()>>)> {
     let dir = home.to_owned();
+    let mut store = Credentials::new(home);
+    store.slack_base.clone_from(&slack.base);
     let (started, mut host) = mpsc::unbounded_channel();
     let app = Service::attach(home, unused(), move || {
         let (dir, store, http) = (
@@ -342,6 +329,28 @@ async fn start(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn saved_settings_without_a_token_file_wait_for_the_user_not_slack() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path(), unused()).await?;
+    let status = json!({"version": 3, "config": {"owner": "U1"}});
+    sqlx::query("UPDATE slack_settings SET credential=?,status=?")
+        .bind(format!("slack:{}", Uuid::now_v7()))
+        .bind(status.to_string())
+        .execute(app.0.db.pool())
+        .await?;
+    let manager = super::Manager::open(app, Credentials::new(tmp.path())).await?;
+    assert!(!manager.enabled());
+    let status: SlackStatus =
+        serde_json::from_value(manager.handle(super::Request::Status).await?)?;
+    assert!(status.needs_tokens && !status.connected);
+    assert_eq!(status.config.unwrap().owner, "U1");
+    let off: SlackStatus =
+        serde_json::from_value(manager.handle(super::Request::Disconnect(3)).await?)?;
+    assert!(!off.needs_tokens && off.config.is_none());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
     timeout(Duration::from_secs(35), async {
         // Keep the private socket's path under the system limit.
@@ -355,7 +364,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         fs::write(home.join("chatgpt.json"), login.to_string())?;
         let model = Script::new([says("Fixed."), says("Checked.")], &[]);
         let mut slack = Slack::new().await?;
-        let (app, host) = start(&home, slack.store.clone(), model.clone()).await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
         let private = home.join("background.sock");
         assert_eq!(fs::metadata(&private)?.permissions().mode() & 0o777, 0o600);
         let mut watching = app.watch_runs();
@@ -371,7 +380,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         next.write_all(format!("{hello}\n").as_bytes()).await?;
         host.await??;
         closed(first).await?;
-        let (app, host) = start(&home, slack.store.clone(), model.clone()).await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
         let mut socket = slack.live(&app).await?;
         let restored = app.slack().await?;
         assert_eq!(restored.config, saved.config);
@@ -466,7 +475,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         let off = app.delete_slack(saved.version).await?;
         assert!(!off.connected && off.config.is_none());
         assert_eq!(app.slack().await?, off);
-        assert!(lock(&slack.store.keys).is_empty());
+        assert!(saved_files(&app).is_empty());
         closed(socket).await?;
         drop(app);
         host.await??;
@@ -490,8 +499,9 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
         fs::write(home.join("chatgpt.json"), login.to_string())?;
         let model = Script::new([says("Ready for review.")], &[]);
         let mut slack = Slack::new().await?;
-        let (app, host) = start(&home, slack.store.clone(), model.clone()).await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
         let saved = slack.configure(&app, &repo).await?;
+        let before = saved_files(&app);
         let first = slack.live(&app).await?;
         let mut update = Update {
             config: saved.config.unwrap(),
@@ -507,7 +517,8 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
         closed(first).await?;
         let mut socket = slack.live(&app).await?;
         assert_eq!(changed.channels[0].name, "general");
-        assert_eq!(lock(&slack.store.keys).len(), 1);
+        assert_eq!(saved_files(&app).len(), 1);
+        assert!(!before[0].exists());
         exchange(&mut socket, json!({"type":"events_api","envelope_id":"mention","payload":{
             "team_id":"T1","api_app_id":"A1","authorizations":[{"is_bot":true,"user_id":"UB"}],
             "event":{"type":"app_mention","user":"U1","channel":"C1","ts":"20.1","text":"<@UB> Check the fix"}
@@ -565,7 +576,7 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
             .map(|id| json!({"slug":id,"display_name":id,"visibility":"list"}));
         let model = Script::new([says("Fixed.")], &listed);
         let mut slack = Slack::new().await?;
-        let (app, host) = start(&home, slack.store.clone(), model.clone()).await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
         let saved = slack.configure(&app, &web).await?;
         let first = slack.live(&app).await?;
 

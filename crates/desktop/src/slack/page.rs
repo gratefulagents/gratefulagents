@@ -40,6 +40,7 @@ impl Integrations {
             _ if snapshot.error.is_some() => (quiet, "Status unavailable"),
             None => (quiet, "Checking…"),
             Some(status) if status.config.is_none() => (quiet, "Not connected"),
+            Some(status) if status.needs_tokens => (cx.theme().warning, "Needs tokens"),
             Some(status) if status.connected => (cx.theme().success, "Connected"),
             Some(_) => (cx.theme().warning, "Waiting for Slack…"),
         }
@@ -165,7 +166,11 @@ impl Integrations {
 
     fn connected(&self, status: &Status, config: &Config, cx: &Cx) -> Div {
         let mut parts = v_flex().gap_4();
-        if !status.connected {
+        if status.needs_tokens {
+            parts = parts.child(words(
+                "This Mac can’t read the saved Slack tokens. Disconnect Slack, then connect it again. Disconnecting drops waiting requests but keeps your runs.",
+            ));
+        } else if !status.connected {
             parts = parts.child(words(
                 "This takes a few seconds. If it goes on, check the connection to see why.",
             ));
@@ -197,7 +202,7 @@ impl Integrations {
                 .label("Open in Slack")
                 .on_click(move |_, _, cx| cx.open_url(&url))
         });
-        let edit = (!status.managed).then(|| {
+        let edit = (!status.managed && !status.needs_tokens).then(|| {
             Button::new("setup-slack")
                 .small()
                 .outline()
@@ -213,7 +218,7 @@ impl Integrations {
             } else {
                 "Check connection"
             })
-            .disabled(self.busy)
+            .disabled(self.busy || status.needs_tokens)
             .on_click(cx.listener(|this, _, window, cx| this.test(window, cx)));
         let disconnect = (!status.managed).then(|| {
             Button::new("ask-disconnect-slack")

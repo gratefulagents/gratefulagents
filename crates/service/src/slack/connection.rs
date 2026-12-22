@@ -1,5 +1,5 @@
 //! Only the private background socket accepts tokens. SQLite holds the
-//! non-secret settings and a reference to a versioned Keychain item.
+//! non-secret settings and a reference to a versioned credential file.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -16,21 +16,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use slack_kit::{Web, identifier, output, probe, sensitive, valid_branch};
 use tokio::sync::Mutex;
-use tokio::task::{JoinHandle, spawn_blocking};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use super::{Local, alias, run};
-use crate::Service;
-
-pub trait SlackStore: Send + Sync + 'static {
-    fn get(&self, key: &str) -> anyhow::Result<Option<String>>;
-    fn set(&self, key: &str, value: &str) -> anyhow::Result<()>;
-    fn delete(&self, key: &str) -> anyhow::Result<()>;
-    #[cfg(test)]
-    fn base(&self) -> Option<String> {
-        None
-    }
-}
+use crate::{Credentials, Service};
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Request {
@@ -56,11 +46,17 @@ pub(crate) fn unavailable() -> Error {
 fn invalid(message: &'static str) -> Error {
     Error::new(Code::BadRequest, message)
 }
-fn keychain() -> Error {
+fn credentials() -> Error {
     Error::new(
         Code::Internal,
-        "Can't access the Slack credentials in Keychain. Unlock it and try again.",
+        "Can't access the Slack credentials in the app’s data folder on this Mac.",
     )
+}
+
+// A database reference must never become an arbitrary path.
+fn file(credential: &str) -> Option<String> {
+    let id = Uuid::try_parse(credential.strip_prefix("slack:")?).ok()?;
+    Some(format!("slack-{id}-token"))
 }
 
 impl Service {
@@ -139,17 +135,12 @@ impl Saved {
         Ok(())
     }
 
-    async fn secret(&self, store: Arc<dyn SlackStore>) -> Result<Secret> {
-        let name = self.credential.clone();
-        if !name.starts_with("slack:") {
-            return Err(keychain());
-        }
-        let s = spawn_blocking(move || store.get(&name))
+    async fn secret(&self, store: &Credentials) -> Result<Secret> {
+        let name = file(&self.credential).ok_or_else(credentials)?;
+        store.read(&name)
             .await
-            .map_err(|_| keychain())?
-            .map_err(|_| keychain())?
-            .ok_or_else(keychain)?;
-        serde_json::from_str(&s).map_err(|_| keychain())
+            .map_err(|_| credentials())?
+            .ok_or_else(|| invalid("The Slack tokens are missing on this Mac. Disconnect Slack, then connect it again."))
     }
 
     async fn write(&self, service: &Service) -> anyhow::Result<()> {
@@ -177,32 +168,36 @@ impl Saved {
 
 pub(crate) struct Manager {
     service: Service,
-    store: Arc<dyn SlackStore>,
-    enabled: AtomicBool,
+    store: Credentials,
     connected: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Manager {
-    pub(crate) async fn open(service: Service, store: Arc<dyn SlackStore>) -> anyhow::Result<Self> {
+    pub(crate) async fn open(service: Service, store: Credentials) -> anyhow::Result<Self> {
         let saved = Saved::read(&service).await?;
         let manager = Self {
             service,
             store,
-            enabled: AtomicBool::new(saved.status.config.is_some()),
             connected: Arc::default(),
             worker: Mutex::default(),
         };
-        *manager.worker.lock().await = manager.listen(saved);
+        *manager.worker.lock().await = manager.listen(saved).await;
         Ok(manager)
     }
 
     pub(crate) fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
+        // Stay alive while a listener is running or being changed.
+        match self.worker.try_lock() {
+            Ok(worker) => worker.is_some(),
+            Err(_) => true,
+        }
     }
 
-    fn listen(&self, saved: Saved) -> Option<JoinHandle<()>> {
+    async fn listen(&self, saved: Saved) -> Option<JoinHandle<()>> {
         let config = saved.status.config.as_ref()?.clone();
+        // Retrying a connection can't recover a missing token or inbox key.
+        let secret = saved.secret(&self.store).await.ok()?;
         let service = self.service.clone();
         let store = self.store.clone();
         let connected = self.connected.clone();
@@ -211,8 +206,7 @@ impl Manager {
             loop {
                 let started = tokio::time::Instant::now();
                 let attempt = async {
-                    let secret = saved.secret(store.clone()).await?;
-                    let web = web(&*store, &secret.tokens)?;
+                    let web = web(&store, &secret.tokens)?;
                     let identity = web.identity(&config.owner, &config.team).await?;
                     ensure!(
                         identity.app_id == saved.status.app_id
@@ -263,13 +257,12 @@ impl Manager {
         self.halt(&mut *self.worker.lock().await).await;
     }
 
-    async fn forget(&self, name: String) -> Result<()> {
-        if name.starts_with("slack:") {
-            let store = self.store.clone();
-            spawn_blocking(move || store.delete(&name))
+    async fn forget(&self, credential: &str) -> Result<()> {
+        if let Some(name) = file(credential) {
+            self.store
+                .write::<Secret>(&name, None)
                 .await
-                .map_err(|_| keychain())?
-                .map_err(|_| keychain())?;
+                .map_err(|_| credentials())?;
         }
         Ok(())
     }
@@ -280,6 +273,7 @@ impl Manager {
         let mut worker = self.worker.lock().await;
         let mut old = Saved::read(&self.service).await?;
         old.status.connected = self.connected.load(Ordering::Acquire);
+        old.status.needs_tokens = old.status.config.is_some() && worker.is_none();
         old.status.lists_people = true;
         let next = old.status.version + 1;
         let mut greet = None;
@@ -322,6 +316,7 @@ impl Manager {
                     version: next,
                     managed: false,
                     connected: false,
+                    needs_tokens: false,
                     config: Some(config),
                     workspace: check.workspace,
                     owner_name: check.owner_name,
@@ -337,12 +332,11 @@ impl Manager {
                     old.installation.clone()
                 };
                 let credential = format!("slack:{}", Uuid::now_v7());
-                let (name, store) = (credential.clone(), self.store.clone());
-                let value = serde_json::to_string(&secret).map_err(|_| keychain())?;
-                spawn_blocking(move || store.set(&name, &value))
+                let name = file(&credential).ok_or_else(credentials)?;
+                self.store
+                    .write(&name, Some(&secret))
                     .await
-                    .map_err(|_| keychain())?
-                    .map_err(|_| keychain())?;
+                    .map_err(|_| credentials())?;
                 if old.status.config.is_none() {
                     greet = Some(web);
                 }
@@ -355,15 +349,13 @@ impl Manager {
         };
         self.halt(&mut worker).await;
         if saved.write(&self.service).await.is_err() {
-            *worker = self.listen(old);
-            self.forget(saved.credential).await?;
+            *worker = self.listen(old).await;
+            self.forget(&saved.credential).await?;
             return Err(unavailable());
         }
-        self.enabled
-            .store(saved.status.config.is_some(), Ordering::Release);
         let status = saved.status.clone();
-        *worker = self.listen(saved);
-        self.forget(old.credential).await?;
+        *worker = self.listen(saved).await;
+        self.forget(&old.credential).await?;
         if let (Some(web), Some(config)) = (greet, status.config.clone()) {
             // The connection is saved whether or not this arrives.
             tokio::spawn(async move {
@@ -393,7 +385,7 @@ impl Manager {
             if owner != config.owner {
                 return Err(invalid(SWITCH));
             }
-            let saved = old.secret(self.store.clone()).await?;
+            let saved = old.secret(&self.store).await?;
             inbox = saved.inbox;
             let previous = saved.tokens;
             if tokens.app.is_empty() {
@@ -408,10 +400,10 @@ impl Manager {
             socket =
                 !old.status.connected || tokens.app != previous.app || tokens.bot != previous.bot;
         } else {
-            aws_lc_rs::rand::fill(&mut inbox).map_err(|_| keychain())?;
+            aws_lc_rs::rand::fill(&mut inbox).map_err(|_| credentials())?;
         }
         tokens.remove_user = false;
-        let web = web(&*self.store, &tokens)?;
+        let web = web(&self.store, &tokens)?;
         let check = probe::check(&web, owner, socket, discover).await?;
         if old.status.config.as_ref().is_some_and(|c| {
             c.team != check.team
@@ -424,7 +416,7 @@ impl Manager {
     }
 }
 
-fn web(_store: &dyn SlackStore, tokens: &Tokens) -> Result<Web> {
+fn web(_store: &Credentials, tokens: &Tokens) -> Result<Web> {
     if [&tokens.app, &tokens.bot, &tokens.user]
         .iter()
         .any(|s| s.len() > 4096 || s.chars().any(|c| c.is_control() || c.is_whitespace()))
@@ -442,7 +434,7 @@ fn web(_store: &dyn SlackStore, tokens: &Tokens) -> Result<Web> {
     #[cfg(test)]
     let web = {
         let mut web = web;
-        web.base = _store.base().unwrap_or_default();
+        web.base.clone_from(&_store.slack_base);
         web
     };
     Ok(web)

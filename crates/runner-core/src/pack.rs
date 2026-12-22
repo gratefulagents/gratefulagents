@@ -106,6 +106,10 @@ pub fn secret_like(path: &str) -> bool {
     {
         return true;
     }
+    // Keep token files and in-progress replacements on this machine.
+    if name.ends_with("-token.json") || name.contains("-token.json.tmp-") {
+        return true;
+    }
     let named = [
         ".npmrc",
         ".pypirc",
@@ -378,6 +382,9 @@ mod tests {
         for name in [
             ".env",
             "app/.env.local",
+            "data/cloud-token.json",
+            "github-token.json.tmp-123-4",
+            "slack-123-token.json",
             "id_ed25519",
             "deploy/key.pem",
             "prod.tfvars",
