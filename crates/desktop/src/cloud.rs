@@ -267,14 +267,6 @@ impl Cloud {
         Ok(())
     }
 
-    pub fn local_claude(&self) -> bool {
-        self.0
-            .service
-            .login(Provider::Claude)
-            .claude_profile()
-            .is_some()
-    }
-
     /// Check the store as well as the last poll: a handover can outlive the app.
     async fn settled_login(&self, provider: Provider) -> Result<&Login> {
         let login = self.0.service.login(provider);
@@ -293,8 +285,7 @@ impl Cloud {
     pub async fn sign_out_local(&self, provider: Provider) -> Result<()> {
         let one = self.0.sharing.lock().await;
         let login = self.settled_login(provider).await?;
-        let profile = login.claude_profile().is_some();
-        if !profile {
+        {
             let whole = login.whole().await?.is_some();
             let account = &self.0.state.borrow().accounts[provider];
             ensure!(
@@ -302,7 +293,7 @@ impl Cloud {
                 "There is no separate sign-in on this Mac. Check the shared sign-in in Cloud settings."
             );
         }
-        if profile || self.0.state.borrow().server.is_none() {
+        if self.0.state.borrow().server.is_none() {
             login.sign_out().await?;
         } else {
             // Never revoke a token the server might also be using.
@@ -320,7 +311,7 @@ impl Cloud {
         Ok(())
     }
 
-    /// Sign out on the server and forget its access-only copy, not a CLI profile.
+    /// Sign out on the server and forget its access-only copy.
     pub async fn sign_out(&self, provider: Provider) -> Result<()> {
         let one = self.0.sharing.lock().await;
         let client = self.client().context("No server is set up.")?;
@@ -653,8 +644,7 @@ async fn check_account(
     }
     match probed {
         Ok(server) => {
-            account.signed_in =
-                server.signed_in || login.claude_profile().is_some() || has_login(login).await;
+            account.signed_in = server.signed_in || has_login(login).await;
             account.login = Some(server);
             Ok(())
         }
@@ -667,7 +657,7 @@ async fn check_account(
             account.signed_in = if account.login.as_ref().is_some_and(|it| !it.signed_in)
                 || account.sharing == Sharing::Unsupported
             {
-                login.claude_profile().is_some() || has_login(login).await
+                has_login(login).await
             } else {
                 login.is_signed_in()
             };
@@ -1224,7 +1214,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn signing_out_on_the_server_keeps_the_local_cli_profile() {
+    async fn an_old_profile_marker_is_not_a_sign_in() {
         let fixture = Fixture::new([]).await;
         let provider = Provider::Claude;
         let record = serde_json::json!({
@@ -1237,10 +1227,9 @@ mod tests {
         std::fs::create_dir(&profile).unwrap();
         std::fs::write(profile.join("signed-in"), "fake").unwrap();
         fixture.cloud.sign_out(provider).await.unwrap();
-        assert!(fixture.cloud.local_claude());
-        assert!(fixture.service.signed_in(provider));
+        assert!(!fixture.service.signed_in(provider));
         let account = fixture.cloud.state().borrow().accounts.claude.clone();
-        assert!(account.signed_in && !account.on_server());
+        assert!(!account.signed_in && !account.on_server());
         let client = fixture.server.client();
         assert!(!client.login(provider).await.unwrap().signed_in);
     }

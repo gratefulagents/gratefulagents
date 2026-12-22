@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::model::{ModelChoice, ModelStream};
 
-pub(super) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+pub(crate) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 
 /// Earlier models use a token budget. Newer models use adaptive
 /// thinking and a separate effort setting. Reviews do not request either.
@@ -123,24 +123,6 @@ pub(crate) fn rejected(
         return Ok(false);
     };
     let why = reason(error);
-    match why.as_str() {
-        "gratefulagents_cli_missing" => anyhow::bail!(
-            "Install Claude Code in ~/.local/bin or with Homebrew, or check the permissions on the installed executable."
-        ),
-        "gratefulagents_cli_start" => anyhow::bail!(
-            "gratefulagents found Claude Code but could not start it. Check the executable and its permissions."
-        ),
-        "gratefulagents_cli_failed" => anyhow::bail!(
-            "Claude Code did not complete the request. Check that Claude Code is up to date."
-        ),
-        "gratefulagents_cli_model" => anyhow::bail!(
-            "Claude Code did not use the selected model. Choose another model or update Claude Code."
-        ),
-        "gratefulagents_cli_login" => {
-            anyhow::bail!("Claude Code needs a subscription sign-in. Sign in again from Settings.")
-        }
-        _ => {}
-    }
     let detail = if why.contains("only authorized for use with claude code")
         || why.contains("only be used with claude code")
     {

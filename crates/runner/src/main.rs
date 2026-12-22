@@ -25,7 +25,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with ChatGPT or Claude Code
+    /// Sign in with ChatGPT or paste a sign-in code from Claude
     Login {
         /// Choose chatgpt or claude
         #[arg(default_value = "chatgpt", value_parser = provider)]
@@ -33,8 +33,8 @@ enum Command {
         /// Enter a ChatGPT code on any device
         #[arg(long)]
         device_code: bool,
-        /// Paste a Claude authorization code for a sign-in that can move to a server
-        #[arg(long, conflicts_with = "device_code")]
+        // Older clients used this flag for what is now the only Claude flow.
+        #[arg(long, hide = true, conflicts_with = "device_code")]
         paste_code: bool,
     },
     /// Forget one sign-in and revoke it when supported
@@ -169,20 +169,8 @@ async fn local(command: Command) -> Result<ExitCode> {
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let service = Service::open(&home, model::local_http(&home)?).await?;
+    let service = Service::open(&home, model::http()?).await?;
     match command {
-        Command::Login {
-            provider: Provider::Claude,
-            device_code: false,
-            paste_code: false,
-        } => {
-            println!("Finish signing in to Claude Code in your browser.");
-            service
-                .login(Provider::Claude)
-                .sign_in_claude_code()
-                .await?;
-            println!("Signed in to Claude Code on this computer.");
-        }
         Command::Login {
             provider: Provider::Claude,
             device_code,
@@ -191,14 +179,14 @@ async fn local(command: Command) -> Result<ExitCode> {
             ensure!(!device_code, "--device-code is only for ChatGPT");
             ensure!(
                 std::io::stdin().is_terminal(),
-                "Open a terminal to paste the Claude Code sign-in code."
+                "Open a terminal to paste the sign-in code from Claude."
             );
             let pending = claude::SignIn::start()?;
             println!(
                 "Open this page and approve access to Claude Code.\n{}",
                 pending.url()
             );
-            eprint!("Paste the full code#state from Claude (hidden): ");
+            eprint!("Paste the full code#state or callback URL from Claude (hidden): ");
             let code = read_hidden()?;
             service
                 .login(Provider::Claude)

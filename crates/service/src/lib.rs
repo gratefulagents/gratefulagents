@@ -229,9 +229,6 @@ impl Service {
     }
 
     pub fn signed_in(&self, provider: Provider) -> bool {
-        if self.login(provider).claude_profile().is_some() {
-            return true;
-        }
         let source = lock(&self.0.tokens[provider]).clone();
         source.map_or_else(
             || self.login(provider).is_signed_in(),
@@ -263,16 +260,9 @@ impl Service {
 
     async fn provider_models(&self, provider: Provider) -> Result<Vec<ModelChoice>> {
         let mut listed = self.0.models[provider].lock().await;
-        let profile = self.login(provider).claude_profile();
-        let (access, fingerprint) = if let Some(profile) = profile {
-            (None, profile.fingerprint()?)
-        } else {
-            let access =
-                runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None)
-                    .await?;
-            let key = RejectedToken::of(access.api_key.expose());
-            (Some(access), key)
-        };
+        let access =
+            runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None).await?;
+        let fingerprint = RejectedToken::of(access.api_key.expose());
         if let Some((at, key, models)) = &*listed
             && *key == fingerprint
             && !models.is_empty()
@@ -280,17 +270,7 @@ impl Service {
         {
             return Ok(models.clone());
         }
-        let models = match profile {
-            Some(profile) => profile.models().await.unwrap_or_else(|_| claude::models()),
-            None => {
-                model::models(
-                    provider,
-                    &access.expect("a token-backed account"),
-                    &self.0.http,
-                )
-                .await?
-            }
-        };
+        let models = model::models(provider, &access, &self.0.http).await?;
         *listed = Some((Instant::now(), fingerprint, models.clone()));
         Ok(models)
     }
@@ -308,9 +288,6 @@ impl Service {
 
     /// What is left of the selected subscription.
     pub async fn limits(&self, provider: Provider) -> Result<Limits> {
-        if let Some(profile) = self.login(provider).claude_profile() {
-            return profile.limits().await;
-        }
         let access =
             runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None).await?;
         let (token, account) = (access.api_key.expose(), access.account_id.as_deref());
@@ -1020,10 +997,6 @@ impl Inner {
 struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
-    fn claude_profile(&self) -> Option<&claude::Profile> {
-        self.0.login[Provider::Claude].claude_profile()
-    }
-
     async fn models(&self, provider: Provider, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
         Service(self.0.clone()).provider_models(provider).await
     }

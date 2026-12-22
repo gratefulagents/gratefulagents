@@ -87,21 +87,31 @@ fn prompt_inspection_is_offline_redacted_and_role_specific() {
     ]))
     .unwrap();
     let body = &child["request"];
+    assert_eq!(child["provider"], "Claude Messages");
+    assert_eq!(body["model"], "claude-sonnet-4-6");
+    assert_eq!(body["stream"], true);
+    assert!(body["system"].to_string().contains("You are a subagent"));
     assert!(
-        body["system_prompt_file"]
-            .as_str()
-            .unwrap()
-            .contains("You are a subagent")
-    );
-    assert!(
-        body["prompt"]
+        body["messages"]
             .to_string()
             .contains("Standing instructions redacted")
     );
     let tools = &child["tools"];
     assert!(tools.as_array().unwrap().iter().any(|t| t == "read_file"));
     assert!(tools.as_array().unwrap().iter().any(|t| t == "web_search"));
-    assert_eq!(body["builtins"], serde_json::json!([]));
+    let shell = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "shell")
+        .unwrap();
+    let fields = &shell["input_schema"]["properties"];
+    assert_eq!(fields["command"]["type"], "string");
+    assert_eq!(fields["justification"]["type"], "string");
+    assert_eq!(
+        fields["sandbox_permissions"]["enum"],
+        serde_json::json!(["use_default", "require_escalated", "require_user"])
+    );
     for name in ["change_setup", "subagent", "update_plan"] {
         assert!(!tools.as_array().unwrap().iter().any(|t| t == name));
     }
@@ -138,4 +148,11 @@ fn the_cli_keeps_tools_in_its_own_home_and_asks_for_a_sign_in() {
     run(&["mcp", "remove", "fixture"], true);
     assert_eq!(run(&["mcp", "list"], true), empty);
     assert!(run(&["run", "Hello"], false).contains("runner login"));
+    for args in [
+        vec!["login", "claude"],
+        vec!["login", "claude", "--paste-code"],
+    ] {
+        assert!(run(&args, false).contains("terminal to paste the sign-in code from Claude"));
+    }
+    assert!(run(&["login", "claude", "--device-code"], false).contains("only for ChatGPT"));
 }

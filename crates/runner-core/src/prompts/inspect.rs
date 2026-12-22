@@ -66,7 +66,7 @@ pub async fn inspect(
     let effort = defaults.effort.as_deref();
     let tools = for_role(tools, child, true, &[], &[], model, effort);
     let request = prompt.request(vec![Message::user("[task]")], tools);
-    let (label, request, field, extra) = match provider {
+    let (label, request, extra) = match provider {
         Provider::ChatGpt => {
             let dialect = &rig_core::providers::chatgpt::DIALECT;
             let wire = OpenAiWire::new(OpenAIConfig::with_key(dialect, "offline"), model);
@@ -75,7 +75,6 @@ pub async fn inspect(
             (
                 "ChatGPT Responses",
                 body,
-                "tools",
                 dialect
                     .quirks
                     .default_instructions
@@ -90,12 +89,13 @@ pub async fn inspect(
                 .with_tool_input_streaming(ToolInputStreaming::Off);
             let request = claude::messages::configure(&claude::unlisted(model), effort, request);
             let body = encode(wire, claude::messages::stream_request(request))?;
-            ("Claude Code", claude::code::preview(&body), "mcp_tools", 0)
+            ("Claude Messages", body, claude::messages::IDENTITY.len())
         }
     };
+    let definitions = &request["tools"];
     let mut names = Vec::new();
     let mut delegation = 0;
-    for tool in request[field].as_array().into_iter().flatten() {
+    for tool in definitions.as_array().into_iter().flatten() {
         if let Some(name) = tool["name"].as_str().or_else(|| tool["type"].as_str()) {
             names.push(name.to_owned());
             if subagents::is_tool(name) {
@@ -105,7 +105,7 @@ pub async fn inspect(
     }
     sections.push(Size {
         name: "Tool definitions",
-        bytes: request[field].to_string().len() - delegation,
+        bytes: definitions.to_string().len() - delegation,
         redacted: false,
     });
     if delegation > 0 {

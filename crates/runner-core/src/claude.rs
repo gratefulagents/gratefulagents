@@ -1,10 +1,7 @@
 //! Claude subscription OAuth. Only a sign-in in progress holds the PKCE
 //! verifier. It is consumed on completion and never stored with the tokens.
 
-pub(crate) mod code;
 pub(crate) mod messages;
-
-pub use code::Profile;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -178,14 +175,8 @@ impl SignIn {
             self.started.elapsed() < TTL,
             "Claude sign-in expired. Start again."
         );
-        let pasted = pasted.trim().trim_matches('"').trim();
-        let (code, state) = pasted
-            .split_once('#')
-            .context("Paste the full code#state from Claude.")?;
-        ensure!(
-            !code.is_empty() && !pasted.contains(char::is_whitespace) && state == self.state,
-            "The code does not match this Claude sign-in. Start again."
-        );
+        let code = pasted_code(pasted, &self.state)
+            .context("The code or callback URL does not match this Claude sign-in. Start again.")?;
         request(
             http,
             json!({
@@ -194,12 +185,39 @@ impl SignIn {
                 "code": code,
                 "code_verifier": self.verifier,
                 "redirect_uri": REDIRECT_URI,
-                "state": state,
+                "state": self.state,
             }),
         )
         .await?
         .credential(None)
     }
+}
+
+/// A pasted URL is data, never a destination. Both forms must carry our state.
+fn pasted_code(pasted: &str, expected: &str) -> Option<String> {
+    let text = pasted.trim().trim_matches('"').trim();
+    let (code, state) = if text.contains("://") {
+        let query = text.strip_prefix(REDIRECT_URI)?.strip_prefix('?')?;
+        if query.contains('#') {
+            return None;
+        }
+        let mut code = None;
+        let mut state = None;
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            match key.as_ref() {
+                "code" if code.is_none() => code = Some(value),
+                "state" if state.is_none() => state = Some(value),
+                "code" | "state" | "error" => return None,
+                _ => {}
+            }
+        }
+        (code?, state?)
+    } else {
+        let (code, state) = text.split_once('#')?;
+        (code.into(), state.into())
+    };
+    (state == expected && !code.is_empty() && !code.contains(char::is_whitespace))
+        .then(|| code.into_owned())
 }
 
 /// Shared with the cloud server, which owns refresh after handover.

@@ -1132,29 +1132,20 @@ impl App {
     ) {
         match provider {
             Provider::ChatGpt => self.start_sign_in(SignInMethod::Browser, cx),
-            Provider::Claude if self.cloud.server.is_some() => {
-                self.start_claude_code_entry(window, cx)
-            }
-            Provider::Claude => self.start_claude(cx),
+            Provider::Claude => self.start_claude(window, cx),
         }
     }
 
-    pub(crate) fn start_claude(&mut self, cx: &mut Context<Self>) {
+    fn start_claude(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page = None;
-        let login = self.runs.service().login(Provider::Claude).clone();
-        let work = tokio::spawn(async move { login.sign_in_claude_code().await });
-        self.wait_for_sign_in(Provider::Claude, work, None, cx);
-    }
-
-    pub(crate) fn start_claude_code_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = None;
+        self.error = None;
         let Some(pending) = self.done(claude::SignIn::start(), cx) else {
             return;
         };
         let code = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("Paste code#state")
+                .placeholder("Paste code#state or the callback URL")
         });
         let input = cx.subscribe_in(&code, window, |this, _, event, _, cx| match event {
             InputEvent::PressEnter { .. } => this.complete_claude(cx),
@@ -1264,12 +1255,9 @@ impl App {
         let mut code_shown = None;
         let (title, description, actions): (_, SharedString, _) = match &self.sign_in {
             SignIn::Claude { pending, code, .. } => {
-                paste = Some(
-                    div()
-                        .w_full()
-                        .max_w(px(340.))
-                        .child(Input::new(code).aria_label("Claude authorization code")),
-                );
+                paste = Some(div().w_full().max_w(px(340.)).child(
+                    Input::new(code).aria_label("Claude authorization code or callback URL"),
+                ));
                 let complete = Button::new("complete-claude")
                     .primary()
                     .label("Complete sign-in")
@@ -1280,7 +1268,7 @@ impl App {
                     .value(pending.url().to_owned());
                 (
                     "Finish signing in to Claude Code",
-                    "Approve access in your browser, then paste the full code#state here.".into(),
+                    "Approve access in your browser. Paste the full code (including # and everything after it) or the callback URL.".into(),
                     actions
                         .child(complete)
                         .child(open(pending.url()).outline())
@@ -1307,11 +1295,6 @@ impl App {
                         actions.child(open(url)).child(cancel),
                     )
                 }
-                None if *provider == Provider::Claude => (
-                    "Signing in to Claude Code",
-                    "Continue in your browser, then come back here.".into(),
-                    actions.child(cancel),
-                ),
                 None => (
                     "Signing in",
                     format!("Contacting {}…", provider.name()).into(),
@@ -1351,20 +1334,11 @@ impl App {
                     actions = actions.child(browser).child(device);
                 }
                 if required != Some(Provider::ChatGpt) {
-                    if self.cloud.server.is_none() {
-                        let claude = Button::new("sign-in-claude")
-                            .outline()
-                            .label("Sign in with Claude Code")
-                            .on_click(cx.listener(|this, _, _, cx| this.start_claude(cx)));
-                        actions = actions.child(claude);
-                    }
-                    let code = Button::new("use-claude-code")
+                    let claude = Button::new("sign-in-claude")
                         .outline()
-                        .label("Use a Claude sign-in code")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.start_claude_code_entry(window, cx)
-                        }));
-                    actions = actions.child(code);
+                        .label("Sign in with Claude Code")
+                        .on_click(cx.listener(|this, _, window, cx| this.start_claude(window, cx)));
+                    actions = actions.child(claude);
                 }
                 // A different subscription is an explicit choice, never a
                 // silent change to an existing conversation.

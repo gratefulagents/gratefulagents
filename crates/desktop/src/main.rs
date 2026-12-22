@@ -224,7 +224,7 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
 /// Work on the runs in `home`, with no window, while there is anything to do.
 fn background(home: &Path) -> Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
-    let http = runner_core::model::local_http(home)?;
+    let http = runner_core::model::http()?;
     let serving = service::serve_with_slack(
         home,
         http,

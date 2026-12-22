@@ -60,14 +60,14 @@ impl Scope {
 }
 
 /// A local access-only copy of a server login is not a second account.
-fn scopes(here: bool, profile: bool, account: &Account) -> Vec<Scope> {
+fn scopes(here: bool, account: &Account) -> Vec<Scope> {
     if !account.on_server() {
         return here.then_some(Scope::Mac).into_iter().collect();
     }
     if !here {
         return vec![Scope::Server];
     }
-    if profile || matches!(account.sharing, Sharing::Other | Sharing::Kept(_)) {
+    if matches!(account.sharing, Sharing::Other | Sharing::Kept(_)) {
         return vec![Scope::Mac, Scope::Server];
     }
     vec![Scope::Shared]
@@ -179,15 +179,7 @@ impl Main {
     }
 
     fn scopes(&self, provider: Provider) -> Vec<Scope> {
-        scopes(
-            self.signed_in(provider),
-            self.runs
-                .service()
-                .login(provider)
-                .claude_profile()
-                .is_some(),
-            &self.cloud.accounts[provider],
-        )
+        scopes(self.signed_in(provider), &self.cloud.accounts[provider])
     }
 
     pub(crate) fn read_accounts(&mut self, refresh: bool, cx: &mut Context<Self>) {
@@ -267,9 +259,9 @@ impl Main {
     ) -> Div {
         // Keep browser callbacks, secret fields and cancellation in the main
         // window. Closing Settings must not cancel a sign-in in progress.
-        let button = |code: bool, label: &'static str| {
+        let button = |device: bool, label: &'static str| {
             let main = cx.entity().downgrade();
-            let id = if code { "code" } else { "sign-in" };
+            let id = if device { "code" } else { "sign-in" };
             Button::new(SharedString::from(format!("{id}-{}", provider.key())))
                 .small()
                 .h(px(26.))
@@ -285,12 +277,10 @@ impl Main {
                             if app.signing_in() || app.signed_in(provider) {
                                 return;
                             }
-                            match (provider, code) {
-                                (Provider::ChatGpt, true) => {
-                                    app.start_sign_in(SignInMethod::DeviceCode, cx)
-                                }
-                                (Provider::Claude, true) => app.start_claude_code_entry(window, cx),
-                                _ => app.add_account(provider, window, cx),
+                            if device {
+                                app.start_sign_in(SignInMethod::DeviceCode, cx);
+                            } else {
+                                app.add_account(provider, window, cx);
                             }
                         })
                         .ok();
@@ -298,20 +288,16 @@ impl Main {
                     .ok();
                 })
         };
-        let buttons = h_flex().gap(px(6.)).flex_none();
-        if provider == Provider::Claude && self.cloud.server.is_some() {
-            return buttons.child(button(true, "Use a sign-in code").primary());
-        }
-        let method = match provider {
-            Provider::ChatGpt => "Use a device code",
-            Provider::Claude => "Use a sign-in code",
-        };
-        buttons
-            .child(
-                button(true, method)
-                    .ghost()
-                    .text_color(cx.theme().sidebar_foreground),
-            )
+        h_flex()
+            .gap(px(6.))
+            .flex_none()
+            .when(provider == Provider::ChatGpt, |buttons| {
+                buttons.child(
+                    button(true, "Use a device code")
+                        .ghost()
+                        .text_color(cx.theme().sidebar_foreground),
+                )
+            })
             .child(button(false, "Sign in").primary())
     }
 
@@ -369,15 +355,7 @@ impl Main {
                 .child(usage)
                 .child(theme::note(cx).child("Waiting for the server to confirm this sign-in."));
         }
-        if scope == Scope::Server
-            && self.signed_in(provider)
-            && self
-                .runs
-                .service()
-                .login(provider)
-                .claude_profile()
-                .is_none()
-        {
+        if scope == Scope::Server && self.signed_in(provider) {
             return row.child(header).child(usage).child(
                 theme::note(cx)
                     .child("Sign out on this Mac first or choose an account in Cloud settings."),
@@ -458,7 +436,7 @@ impl Main {
         if scopes.is_empty() {
             let about = match (provider, self.cloud.server.is_some()) {
                 (Provider::Claude, false) => {
-                    "Sign in through Claude Code to run tasks on this Mac and track usage."
+                    "Approve access in your browser, then paste the code from Claude."
                 }
                 (_, true) => "Sign in once for runs on this Mac and your server.",
                 _ => "Sign in with ChatGPT to run tasks on this Mac and track usage.",
@@ -733,19 +711,17 @@ mod tests {
         use Scope::{Mac, Server, Shared};
 
         let mut account = Account::default();
-        assert!(scopes(false, false, &account).is_empty());
-        assert_eq!(scopes(true, true, &account), [Mac]);
-        assert_eq!(scopes(true, false, &account), [Mac]);
+        assert!(scopes(false, &account).is_empty());
+        assert_eq!(scopes(true, &account), [Mac]);
         account.login = Some(LoginStatus {
             signed_in: true,
             account_id: None,
         });
-        assert_eq!(scopes(false, false, &account), [Server]);
-        assert_eq!(scopes(true, false, &account), [Shared]);
-        assert_eq!(scopes(true, true, &account), [Mac, Server]);
+        assert_eq!(scopes(false, &account), [Server]);
+        assert_eq!(scopes(true, &account), [Shared]);
         account.sharing = Sharing::Other;
-        assert_eq!(scopes(true, false, &account), [Mac, Server]);
+        assert_eq!(scopes(true, &account), [Mac, Server]);
         account.sharing = Sharing::Kept("different account".into());
-        assert_eq!(scopes(true, false, &account), [Mac, Server]);
+        assert_eq!(scopes(true, &account), [Mac, Server]);
     }
 }

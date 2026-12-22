@@ -24,6 +24,10 @@ fn start() -> (SignIn, HashMap<String, String>) {
 #[tokio::test]
 async fn sign_in_checks_pkce_and_keeps_the_two_accounts_separate() {
     let home = tempfile::tempdir().unwrap();
+    // A previous version's profile must not claim or block the OAuth login.
+    let old = home.path().join("claude-code");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("signed-in"), "old").unwrap();
     let chatgpt = home.path().join("chatgpt.json");
     std::fs::write(&chatgpt, "original").unwrap();
     let mock = SequencedHttpClient::new([MockHttpResponse::success(
@@ -35,6 +39,7 @@ async fn sign_in_checks_pkce_and_keeps_the_two_accounts_separate() {
     )]);
     let http = DynHttpClient::new(mock.clone());
     let login = Login::open(Provider::Claude, home.path(), http.clone());
+    assert!(!login.is_signed_in());
     let (pending, query) = start();
     assert_eq!(query["code"], "true");
     assert_eq!(query["code_challenge_method"], "S256");
@@ -70,6 +75,11 @@ async fn sign_in_checks_pkce_and_keeps_the_two_accounts_separate() {
         query["code_challenge"]
     );
     let again = Login::open(Provider::Claude, home.path(), http);
+    assert!(again.is_signed_in());
+    assert_eq!(
+        again.account_label().await.unwrap().as_deref(),
+        Some("Account uuid-1")
+    );
     let whole = again.whole().await.unwrap().unwrap();
     assert_eq!(whole.account_id.as_deref(), Some("uuid-1"));
     assert!((now + 3600..now + 3610).contains(&whole.expires_at));
@@ -90,7 +100,58 @@ async fn sign_in_checks_pkce_and_keeps_the_two_accounts_separate() {
     login.sign_out().await.unwrap();
     assert!(!login.is_signed_in());
     assert_eq!(std::fs::read_to_string(chatgpt).unwrap(), "original");
+    assert_eq!(
+        std::fs::read_to_string(old.join("signed-in")).unwrap(),
+        "old"
+    );
     assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_pasted_callback_must_match_the_sign_in_and_is_never_opened() {
+    let home = tempfile::tempdir().unwrap();
+    let mock = SequencedHttpClient::new([MockHttpResponse::success(
+        r#"{"access_token":"access","refresh_token":"refresh"}"#,
+    )]);
+    let login = Login::open(
+        Provider::Claude,
+        home.path(),
+        DynHttpClient::new(mock.clone()),
+    );
+    for input in [
+        "https://example.com/?code=secret&state=STATE",
+        "CALLBACK/other?code=secret&state=STATE",
+        "CALLBACK?code=secret",
+        "CALLBACK?code=secret&state=wrong",
+        "CALLBACK?code=secret&state=STATE&state=wrong",
+        "CALLBACK?code=secret&code=other&state=STATE",
+        "CALLBACK?code=secret&state=STATE&error=denied",
+        "CALLBACK?code=secret&state=STATE#fragment",
+    ] {
+        let (pending, query) = start();
+        let pasted = input
+            .replace("CALLBACK", &query["redirect_uri"])
+            .replace("STATE", &query["state"]);
+        let error = login.complete_claude(pending, &pasted).await.unwrap_err();
+        assert!(!format!("{error:#}").contains("secret"));
+    }
+    assert!(!login.is_signed_in());
+    assert!(mock.requests().is_empty());
+
+    let (pending, query) = start();
+    let pasted = format!(
+        "{}?state={}&code=secret%2Bcode&extra=ignored",
+        query["redirect_uri"], query["state"]
+    );
+    login.complete_claude(pending, &pasted).await.unwrap();
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].uri, claude::TOKEN_URL);
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["code"], "secret+code");
+    assert_eq!(body["state"], query["state"]);
+    assert_eq!(body["redirect_uri"], query["redirect_uri"]);
+    assert!(body.get("extra").is_none());
 }
 
 #[tokio::test]

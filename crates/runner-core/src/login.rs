@@ -17,22 +17,18 @@ use crate::{Provider, RejectedToken, chatgpt, claude};
 pub struct Login {
     provider: Provider,
     chatgpt: Option<Authenticator>,
-    profile: Option<claude::Profile>,
     store: FileTokenStore,
     http: DynHttpClient,
 }
 
 impl Login {
     pub fn open(provider: Provider, dir: impl Into<PathBuf>, http: DynHttpClient) -> Self {
-        let dir = dir.into();
-        let profile = (provider == Provider::Claude).then(|| claude::Profile::new(&dir));
         let store = FileTokenStore::new(dir);
         let chatgpt =
             (provider == Provider::ChatGpt).then(|| chatgpt::authenticator(store.clone()));
         Self {
             provider,
             chatgpt,
-            profile,
             store,
             http,
         }
@@ -61,38 +57,17 @@ impl Login {
         let auth = self
             .chatgpt
             .as_ref()
-            .context("Use Claude sign-in for this account.")?;
+            .context("Use a Claude sign-in code for this account.")?;
         Ok(chatgpt::sign_in(auth, &self.http, method, prompt).await?)
-    }
-
-    /// An explicitly selected local account, never the user's terminal profile.
-    pub fn claude_profile(&self) -> Option<&claude::Profile> {
-        self.profile.as_ref().filter(|p| p.active())
     }
 
     /// A label for the settings window, never a credential or an auth decision.
     pub async fn account_label(&self) -> Result<Option<String>> {
-        if let Some(profile) = self.claude_profile() {
-            return profile.account_label().await;
-        }
         let Some(record) = self.read(self.key()).await? else {
             return Ok(None);
         };
         let email = record.id_token.as_deref().and_then(id_email);
         Ok(email.or_else(|| account_label(record.account_id.as_deref()?)))
-    }
-
-    pub async fn sign_in_claude_code(&self) -> Result<()> {
-        let profile = self
-            .profile
-            .as_ref()
-            .context("Expected a Claude sign-in.")?;
-        let _held = self.store.lock(self.key()).await.map_err(store)?;
-        ensure!(
-            self.whole().await?.is_none() && self.handing().await?.is_none(),
-            "Sign out of the existing Claude account before switching sign-in methods."
-        );
-        profile.sign_in().await
     }
 
     pub async fn complete_claude(&self, pending: claude::SignIn, code: &str) -> Result<()> {
@@ -101,10 +76,6 @@ impl Login {
             "Expected a Claude sign-in."
         );
         let _held = self.store.lock(self.key()).await.map_err(store)?;
-        ensure!(
-            self.claude_profile().is_none(),
-            "Sign out of the local Claude Code profile before using a sign-in code."
-        );
         let credential = pending.complete(&self.http, code).await?;
         self.save_claude(credential).await?;
         Ok(())
@@ -186,19 +157,13 @@ impl Login {
     }
 
     pub fn is_signed_in(&self) -> bool {
-        self.store.path(self.key()).exists() || self.claude_profile().is_some()
+        self.store.path(self.key()).exists()
     }
 
-    /// Claude's sign-out removes the stored credentials. Only ChatGPT has
-    /// a revocation endpoint in the sign-in flow.
+    /// Only ChatGPT also attempts revocation.
     pub async fn sign_out(&self) -> Result<SignedOut> {
         if let Some(auth) = &self.chatgpt {
             return Ok(auth.sign_out(&self.http).await?);
-        }
-        if let Some(profile) = self.claude_profile() {
-            let _held = self.store.lock(self.key()).await.map_err(store)?;
-            profile.sign_out().await?;
-            return Ok(SignedOut::Forgotten { revoked: Ok(()) });
         }
         let present = self.is_signed_in();
         self.forget().await?;
@@ -301,7 +266,7 @@ fn store(error: rig_core::error::BoxError) -> anyhow::Error {
     anyhow::Error::from_boxed(error).context("could not use the stored sign-in")
 }
 
-pub(crate) fn safe_email(text: &str) -> bool {
+fn safe_email(text: &str) -> bool {
     let Some((name, domain)) = text.split_once('@') else {
         return false;
     };
