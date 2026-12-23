@@ -487,6 +487,8 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     };
     let refused = client.change_run("r", &change).await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
+    let refused = client.unsend("r", 0, "look").await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
 
     // An unsupported route is not a disconnected workspace or a successful change.
     let probe = slack::Probe::default();

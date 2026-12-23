@@ -757,7 +757,7 @@ impl App {
                 let wanted = said(message.text.trim(), message.images.len());
                 let (after, already) = shown.read(cx).seen(&wanted);
                 lookout = Some((run.clone(), wanted, after, already));
-                shown.update(cx, |shown, cx| shown.scroll_to_end(cx));
+                shown.update(cx, |shown, cx| shown.sent(cx));
                 let message = message.clone();
                 tokio::spawn(async move {
                     runs.send_message(&run, message).await?;
@@ -800,6 +800,7 @@ impl App {
         };
         // Cleared now so typing can go on, and given back if sending fails.
         let written_to = self.unsent.here();
+        self.note = None;
         let attached = std::mem::take(&mut self.attached);
         let comments = review
             .map(|review| review.update(cx, |review, _| std::mem::take(&mut review.comments)));
@@ -1618,6 +1619,7 @@ impl App {
             .children(self.render_notes(cx))
             .children(plan)
             .children(chip)
+            .children(self.render_queue(cx))
             .child(
                 div()
                     .id("composer")
@@ -1634,7 +1636,7 @@ impl App {
                     .group_drag_over::<ExternalPaths>(PANE, |this| this.bg(theme.ring))
                     .children(self.light.round(1., px(36.)).map(|light| {
                         // GPUI cuts it off in a square. This covers what is
-                        // left outside the round corners.
+                        // left outside the round corners, and only that.
                         let over = px(7.);
                         let corners = div()
                             .absolute()
@@ -1642,7 +1644,8 @@ impl App {
                             .rounded(ROUND + over)
                             .border(over)
                             .border_color(theme.background);
-                        div().absolute().inset_0().child(light).child(corners)
+                        let cut = div().absolute().inset_0().overflow_hidden();
+                        cut.child(light).child(corners)
                     }))
                     .child(
                         v_flex()

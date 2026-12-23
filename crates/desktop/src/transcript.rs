@@ -22,7 +22,6 @@ use runner_core::picture::Picture;
 use runner_core::plan;
 use service::Update;
 
-use crate::app::ReadNow;
 use crate::commands::{Commands, Ran};
 use crate::images::{self, Small};
 use crate::question::{self, Question};
@@ -64,9 +63,17 @@ pub struct Transcript {
     pub spent: Usage,
     /// How many tokens the conversation was at its last model call.
     pub context: Option<u64>,
+    /// The messages the agent has not read.
     waiting: Vec<SharedString>,
-    /// Whether the user wants those read now.
+    /// Whether the user wants those read now, and where their list is
+    /// scrolled to.
     hurried: bool,
+    pub queue: ScrollHandle,
+    /// Whether the agent is in the middle of its turn, and reads them after
+    /// its step. Else it is about to, and they are the last rows already:
+    /// this many.
+    in_turn: bool,
+    sent: usize,
     /// The rows that are summed up in one line, unless it is opened.
     folds: Vec<Range<usize>>,
     /// What the user opened, by the ids of the calls.
@@ -129,7 +136,7 @@ impl Of {
 }
 
 enum Row {
-    /// What the user said, with the number of its event.
+    /// What the user said, with the number of its event, or 0 until it has one.
     User(SharedString, Vec<Image>, i64),
     /// In a subagent's conversation, what the agent it works for asked of it.
     Task(SharedString),
@@ -263,6 +270,9 @@ impl Transcript {
             context: None,
             waiting: Vec::new(),
             hurried: false,
+            queue: ScrollHandle::new(),
+            in_turn: false,
+            sent: 0,
             folds: Vec::new(),
             open: HashSet::new(),
             images: HashMap::new(),
@@ -289,6 +299,12 @@ impl Transcript {
     }
 
     fn update(&mut self, update: Update, cx: &mut Context<Self>) {
+        self.hide_sent(cx);
+        self.take_in(update, cx);
+        self.show_sent(cx);
+    }
+
+    fn take_in(&mut self, update: Update, cx: &mut Context<Self>) {
         match update {
             // A subagent's conversation shows only what it saved.
             Update::Saved { seq, event, .. } if self.of.is_some() => {
@@ -302,7 +318,7 @@ impl Transcript {
                     }
                     Some((event, from)) => {
                         if let (Event::User { text, .. }, Sender::User) = (&event, from) {
-                            self.waiting.retain(|waiting| waiting != text);
+                            self.was_read(text);
                         }
                         self.saved(seq, event, cx);
                     }
@@ -312,6 +328,9 @@ impl Transcript {
             }
             Update::Live(_) | Update::Waiting(_) if self.of.is_some() => return,
             Update::Waiting(texts) => {
+                if texts.len() > self.waiting.len() {
+                    self.queue.scroll_to_bottom();
+                }
                 self.waiting = texts.into_iter().map(Into::into).collect();
                 self.hurried &= !self.waiting.is_empty();
             }
@@ -342,6 +361,10 @@ impl Transcript {
                 };
                 if !rests {
                     self.rested = false;
+                }
+                self.in_turn = event::goes_on(&event).unwrap_or(self.in_turn);
+                if let Event::User { text, images, .. } = &event {
+                    self.was_read(&event::said(text, images.len()));
                 }
                 let planned = self.events.saved(&event);
                 if let Event::Assistant { calls, .. } = &event
@@ -697,20 +720,17 @@ impl Transcript {
         });
     }
 
-    /// Show `text`, which the user sent to this subagent, as not read yet,
-    /// until it comes back as theirs; or no longer, if it did not go.
-    pub fn expect(&mut self, text: &str, sent: bool, cx: &mut Context<Self>) {
-        match sent {
-            true => self.waiting.push(text.to_owned().into()),
-            false => self.waiting.retain(|waiting| waiting != text),
-        }
-        cx.notify();
-    }
-
     /// The last event shown, and how many of the messages waiting read `text`.
     pub fn seen(&self, text: &str) -> (i64, usize) {
         let waiting = self.waiting.iter().filter(|said| said.trim() == text);
         (self.after, waiting.count())
+    }
+
+    /// The user sends a message, so show where it comes. An agent that stopped
+    /// unexpectedly goes on with it at once.
+    pub fn sent(&mut self, cx: &mut Context<Self>) {
+        self.in_turn &= self.at_work;
+        self.scroll_to_end(cx);
     }
 
     pub fn scroll_to_end(&self, cx: &mut Context<Self>) {
@@ -741,21 +761,6 @@ impl Transcript {
             None if self.live => "Writing".into(),
             None => thinking.unwrap_or_else(|| "Thinking".into()).into(),
         }
-    }
-
-    /// Whether the agent has messages to read that the user could have it read
-    /// now. If so, they do from now on.
-    pub fn hurry(&mut self, cx: &mut Context<Self>) -> bool {
-        let can = self.of.is_none() && self.at_work && !self.waiting.is_empty();
-        self.hurried |= can;
-        cx.notify();
-        can
-    }
-
-    /// That failed.
-    pub fn not_hurried(&mut self, cx: &mut Context<Self>) {
-        self.hurried = false;
-        cx.notify();
     }
 
     /// Whether the run's own agent only waits for its subagents.
@@ -1492,7 +1497,7 @@ impl Transcript {
         let last = !self.rows[at + 1..]
             .iter()
             .any(|row| matches!(row, Row::User(..) | Row::Undone | Row::Moved(..)));
-        let undo = (last && !self.working && self.of.is_none()).then(|| {
+        let undo = (last && seq > 0 && !self.working && self.of.is_none()).then(|| {
             Button::new(("undo", at))
                 .ghost()
                 .xsmall()
@@ -1691,26 +1696,6 @@ fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-impl Transcript {
-    /// What has the agent read the messages that wait now, not after its step.
-    fn render_now(&self, cx: &App) -> AnyElement {
-        if self.hurried {
-            return div().flex_none().child("Interrupting…").into_any_element();
-        }
-        // The key's sign looks like one for undoing.
-        let key = div().text_color(cx.theme().muted_foreground).child("esc");
-        Button::new("read-now")
-            .ghost()
-            .xsmall()
-            .flex_none()
-            .label("Send now")
-            .child(key)
-            .tooltip("Interrupt the agent, so that it reads this now")
-            .on_click(|_, window, cx| window.dispatch_action(Box::new(ReadNow), cx))
-            .into_any_element()
-    }
-}
-
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
@@ -1773,35 +1758,98 @@ impl Render for Transcript {
                 )
             })
             .child(div().flex_1().min_h_0().child(scroller))
-            .when(!missing.is_empty() || !self.waiting.is_empty(), |this| {
+            .when(!missing.is_empty(), |this| {
                 let warning = cx.theme().warning;
-                let muted = cx.theme().muted_foreground;
                 this.child(
-                    column(false)
-                        .pt_1()
-                        .gap_1()
-                        .children(
-                            missing.into_iter().map(|text| {
-                                theme::notice(Icon::new(Extra::Plug), warning, text, cx)
-                            }),
-                        )
-                        .children(self.waiting.iter().enumerate().map(|(at, text)| {
-                            // Once for all of them, as they are read together.
-                            let now = (at == 0 && self.of.is_none() && self.at_work)
-                                .then(|| self.render_now(cx));
-                            theme::notice(Icon::new(Extra::Clock), muted, "", cx)
-                                .items_center()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .child(format!("Up next: {text}")),
-                                )
-                                .children(now)
-                        })),
+                    column(false).pt_1().gap_1().children(
+                        missing
+                            .into_iter()
+                            .map(|text| theme::notice(Icon::new(Extra::Plug), warning, text, cx)),
+                    ),
                 )
             })
+    }
+}
+
+/// What the user wrote that the agent has not read.
+impl Transcript {
+    /// The messages that the agent reads only after its step.
+    pub fn queued(&self) -> &[SharedString] {
+        match self.sent {
+            0 => &self.waiting,
+            _ => &[],
+        }
+    }
+
+    /// Have those the agent is about to read be the last rows.
+    fn show_sent(&mut self, cx: &mut Context<Self>) {
+        // A subagent has what is written to it in its conversation at once.
+        if self.in_turn && self.of.is_none() {
+            return;
+        }
+        for text in self.waiting.clone() {
+            self.push(Row::User(text, Vec::new(), 0), cx);
+            self.sent += 1;
+        }
+    }
+
+    /// Take them out again: what comes now may go before them.
+    fn hide_sent(&mut self, cx: &mut Context<Self>) {
+        if self.sent > 0 {
+            let at = self.rows.len() - std::mem::take(&mut self.sent);
+            self.cut(at, cx);
+        }
+    }
+
+    fn was_read(&mut self, text: &str) {
+        if let Some(at) = self.waiting.iter().position(|waiting| waiting == text) {
+            self.waiting.remove(at);
+        }
+    }
+
+    /// Take out the message at `at` of those queued, as the user takes it back.
+    pub fn take_out(&mut self, at: usize, cx: &mut Context<Self>) -> Option<SharedString> {
+        cx.notify();
+        (at < self.queued().len()).then(|| self.waiting.remove(at))
+    }
+
+    /// It could not be taken back.
+    pub fn put_back(&mut self, at: usize, text: SharedString, cx: &mut Context<Self>) {
+        if !self.waiting.contains(&text) {
+            self.waiting.insert(at.min(self.waiting.len()), text);
+        }
+        cx.notify();
+    }
+
+    /// Show `text`, which the user sent to this subagent, as not read yet,
+    /// until it comes back as theirs; or no longer, if it did not go.
+    pub fn expect(&mut self, text: &str, sent: bool, cx: &mut Context<Self>) {
+        self.hide_sent(cx);
+        match sent {
+            true => self.waiting.push(text.to_owned().into()),
+            false => self.was_read(text),
+        }
+        self.show_sent(cx);
+        cx.notify();
+    }
+
+    /// Whether the agent has messages to read that the user could have it read
+    /// now. If so, they do from now on.
+    pub fn hurry(&mut self, cx: &mut Context<Self>) -> bool {
+        let can = self.at_work && !self.queued().is_empty();
+        self.hurried |= can;
+        cx.notify();
+        can
+    }
+
+    pub fn hurried(&self) -> bool {
+        self.hurried
+    }
+
+    /// That failed.
+    pub fn not_hurried(&mut self, cx: &mut Context<Self>) {
+        self.hurried = false;
+        cx.notify();
     }
 }
 

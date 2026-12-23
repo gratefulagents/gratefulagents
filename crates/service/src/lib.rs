@@ -363,6 +363,18 @@ impl Service {
         Ok(())
     }
 
+    /// Give the user back a message to the agent that it has not read yet: the
+    /// one that [`Update::Waiting`] had as `text`, at `at`. None if the agent
+    /// has it by now, or is about to as it has nothing else to do.
+    pub async fn unsend(&self, run: &str, at: usize, text: &str) -> Result<Option<Message>> {
+        let message = self.0.db.unsend(run, at, text).await?;
+        if message.is_some() {
+            // The reviewer and the subagents may know of it.
+            self.0.wrote(run);
+        }
+        Ok(message)
+    }
+
     /// Say something to the subagent that the call `call_id` of the run
     /// started. At work, it reads it before its next model call. One that
     /// ended wakes up, and goes on with all it knows.

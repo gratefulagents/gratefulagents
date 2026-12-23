@@ -22,7 +22,7 @@ use crate::{
     LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut,
     MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
     Result, Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, StopSubagent,
-    SubagentName, Update, routes, slack,
+    SubagentName, Unsend, Update, routes, slack,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -343,6 +343,22 @@ impl Client {
             .http
             .send(Method::POST, url, Some(&message), Repeat::IfUnsent);
         sent.await.map(|Empty {}| ())
+    }
+
+    /// Take back a message the agent has not read, as
+    /// `service::Service::unsend` does. If the reply is lost, the message may
+    /// be gone with it.
+    pub async fn unsend(&self, run: &str, at: usize, text: &str) -> Result<Option<Message>> {
+        let url = self.http.url(routes::UNSEND, Some(run));
+        let body = Unsend {
+            at,
+            text: text.to_owned(),
+        };
+        // Its images come with it, which take a while on a slow line.
+        let wait = Duration::from_secs(120);
+        self.http
+            .call(Method::POST, url, Some(body), Repeat::IfUnsent, wait)
+            .await
     }
 
     /// The image `id` of the run's, if the server has it.

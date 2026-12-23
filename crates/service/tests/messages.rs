@@ -10,6 +10,7 @@ use common::*;
 use rig_core::test_utils::MockHttpResponse;
 use runner_core::commands::{ended_in, session_of};
 use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::picture::{Message, Picture};
 use serde_json::json;
 use service::{Run, Status};
 
@@ -134,6 +135,60 @@ async fn a_reply_is_cut_short_for_a_message_to_be_read_now() {
             outcome: Outcome::Done
         })
     ));
+}
+
+/// A PNG of one red pixel.
+const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn the_agent_never_reads_what_the_user_took_back() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => runs("build", &format!("touch began; {}", waits_for("go"))),
+        _ => says("Built."),
+    })
+    .await;
+    let service = &fixture.service;
+    let run = fixture.start("Build it").await;
+    fixture.until(|fixture| there(fixture, "began")).await;
+    let red: Picture = serde_json::from_value(json!(RED)).unwrap();
+    let wrong = Message {
+        text: "Then delte it".into(),
+        images: vec![red.clone()],
+    };
+    service.send_message(&run.id, wrong.clone()).await.unwrap();
+    service.send_message(&run.id, "And test it").await.unwrap();
+    let mut updates = service.watch_run(&run.id, 0);
+    let mut waits = async |messages: &[&str]| {
+        let same = |update| matches!(update, service::Update::Waiting(now) if now == messages);
+        let wait = async { while !same(updates.recv().await.unwrap()) {} };
+        tokio::time::timeout(Duration::from_secs(5), wait)
+            .await
+            .unwrap_or_else(|_| panic!("{messages:?} never waited"));
+    };
+    waits(&["Then delte it [1 image]", "And test it"]).await;
+    let back = service.unsend(&run.id, 0, "Then delte it [1 image]").await;
+    assert_eq!(back.unwrap(), Some(wrong));
+    waits(&["And test it"]).await;
+    let kept = service.image(&run.id, &red.image.id).await.unwrap();
+    assert_eq!(kept, None);
+    // Put right, it waits like any other.
+    let right = service.send_message(&run.id, "Then deploy it");
+    right.await.unwrap();
+
+    touch(fixture.workspace.path(), "go");
+    let events = ended(&fixture, &run, 1).await;
+    let said = events.iter().filter_map(|event| match event {
+        Event::User { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    let said: Vec<&str> = said.collect();
+    assert_eq!(said, ["Build it", "And test it", "Then deploy it"]);
+    let last = fixture.brain.asked(&Who::Agent).pop().unwrap();
+    assert!(last.knows("Then deploy it") && !last.knows("delte"));
+    // What it has read stays.
+    let late = service.unsend(&run.id, 0, "And test it").await;
+    assert_eq!(late.unwrap(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -499,8 +499,9 @@ impl App {
     /// box has them, which it has otherwise.
     pub(crate) fn mention_keys(&self, element: Div, cx: &mut Context<Self>) -> Div {
         element
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 this.move_in_list(-1, cx);
+                this.edit_last(window, cx);
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
                 this.move_in_list(1, cx);

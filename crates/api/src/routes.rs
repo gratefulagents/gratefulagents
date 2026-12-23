@@ -39,6 +39,9 @@ pub const WATCH_RUN: &str = "/v1/runs/{run}/watch";
 /// POST [`crate::Message`]: leave it for the agent, setting the run going
 /// again if it is idle.
 pub const MESSAGES: &str = "/v1/runs/{run}/messages";
+/// POST [`crate::Unsend`]: the [`crate::Message`], which the agent does not
+/// get any more, or null if it has it already or is about to.
+pub const UNSEND: &str = "/v1/runs/{run}/messages/unsend";
 /// GET: the image `{image}` of the run's as a
 /// [`runner_core::picture::Picture`], or null if there is no such run or
 /// image. An app that is to send images asks this first, since a server from

@@ -94,6 +94,7 @@ macro_rules! contract_tests {
             one_command_is_stopped_alone,
             a_run_goes_on_as_a_command_left_running_ends,
             a_message_is_read_now,
+            a_message_is_taken_back_until_it_is_read,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
@@ -1149,6 +1150,88 @@ pub async fn a_message_is_read_now(subject: &impl Subject) {
     app.read_now(&run.id).await.unwrap();
     assert_eq!(status(subject, &run).await, Status::Done);
     no_launch(subject).await;
+}
+
+pub async fn a_message_is_taken_back_until_it_is_read(subject: &impl Subject) {
+    let app = app(subject);
+    let [red, clear] = [RED, CLEAR].map(picture);
+    let with = |text: &str, pictures: &[&Picture]| Message {
+        text: text.into(),
+        images: pictures.iter().copied().cloned().collect(),
+    };
+    let (run, first) = start(subject, "go").await;
+    let one = runner(subject, &first);
+    let unsend = async |at, text: &str| app.unsend(&run.id, at, text).await.unwrap();
+    let waiting = async || app.look(&run.id, 0).await.unwrap().1;
+    // It alone set the run going, whose agent is about to read it.
+    assert_eq!(unsend(0, "go").await, None);
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(unsend(0, "go").await, None, "it was read");
+
+    // They come back as they were sent, whichever is meant, and the runner
+    // looks again each time.
+    let told = tokio::spawn({
+        let one = one.clone();
+        async move { one.stopped().await }
+    });
+    let shown = with("look", &[&red, &clear, &red]);
+    for message in [
+        shown.clone(),
+        with("b", &[]),
+        with("", &[&red]),
+        with("b", &[]),
+    ] {
+        app.send_message(&run.id, message).await.unwrap();
+    }
+    let wrote = async || timeout(Duration::from_secs(1), one.wrote()).await;
+    while timeout(Duration::from_millis(300), one.wrote())
+        .await
+        .is_ok()
+    {}
+    assert_eq!(unsend(3, "b").await, Some(with("b", &[])));
+    wrote().await.unwrap();
+    assert_eq!(waiting().await, ["look [3 images]", "b", "[1 image]"]);
+    // Never another than the user saw, and wherever it is by now.
+    assert_eq!(unsend(1, "c").await, None);
+    assert_eq!(unsend(9, "look [3 images]").await, Some(shown));
+    assert_eq!(waiting().await, ["b", "[1 image]"]);
+    // An image goes once nothing names it.
+    let kept = async |picture: &Picture| app.image(&run.id, &picture.image.id).await.unwrap();
+    assert_eq!(kept(&clear).await, None);
+    assert_eq!(kept(&red).await.as_ref(), Some(&red));
+
+    // The agent is not given it, and has what it was given.
+    assert_eq!(unsend(0, "b").await, Some(with("b", &[])));
+    let taken = save(&one, 1, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(taken, saved(2, [with("", &[&red]).event()]));
+    assert_eq!(unsend(0, "[1 image]").await, None);
+    assert_eq!(kept(&red).await.as_ref(), Some(&red));
+
+    // As the turn goes on without it, so it ends.
+    app.send_message(&run.id, "wait").await.unwrap();
+    assert_eq!(unsend(0, "wait").await, Some(with("wait", &[])));
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    assert_eq!(save(&one, 2, done).await.unwrap(), saved(3, []));
+    assert_eq!(status(subject, &run).await, Status::Done);
+    // What sets it going again stays, unless there is more.
+    app.send_message(&run.id, "again").await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    assert_eq!(unsend(0, "again").await, None);
+    app.send_message(&run.id, "and this").await.unwrap();
+    assert_eq!(unsend(0, "again").await, Some(with("again", &[])));
+    assert_eq!(unsend(0, "and this").await, None);
+    assert_eq!(waiting().await, ["and this"]);
+
+    // Nobody is about to read what a runner that is gone has left.
+    subject.ended(&second, "It is gone.").await;
+    assert_eq!(status(subject, &run).await, Status::Interrupted);
+    assert_eq!(unsend(0, "and this").await, Some(with("and this", &[])));
+    assert_eq!(status(subject, &run).await, Status::Interrupted);
+    no_launch(subject).await;
+    assert_eq!(code(app.unsend("none", 0, "go").await), Code::NotFound);
+    drop(told);
 }
 
 pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {

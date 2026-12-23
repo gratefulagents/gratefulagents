@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::Provider;
+use crate::commands::STOPPED_BY_USER;
 use crate::picture::Pictures;
 use crate::subagents::Choice;
 
@@ -368,6 +369,58 @@ pub fn asks(events: &[Event]) -> Option<&str> {
         Event::Asked { call_id, .. } => Some(call_id),
         _ => None,
     }
+}
+
+/// Whether the agent has more to do once `event` is saved, without a word from
+/// the user: it is in the middle of a turn. None if that is as before, since
+/// `event` asks nothing of it.
+pub fn goes_on(event: &Event) -> Option<bool> {
+    match event {
+        Event::Subagent { .. } => None,
+        Event::CommandEnded { how, .. } if how == STOPPED_BY_USER => None,
+        Event::User { .. }
+        | Event::Assistant { .. }
+        | Event::ToolResult { .. }
+        | Event::Browsed { .. }
+        | Event::Answered { .. }
+        | Event::Reported { .. }
+        | Event::CommandEnded { .. } => Some(true),
+        Event::Asked { .. }
+        | Event::Finished { .. }
+        | Event::Undone { .. }
+        | Event::Redone
+        | Event::Moved { .. } => Some(false),
+    }
+}
+
+/// Which of `inputs` is the user's message to the agent that reads `text`, as
+/// [`said`] has it: the one at `at` of theirs, or else the first, as the agent
+/// may have read some since the user saw it there.
+pub fn unread<'a>(
+    inputs: impl IntoIterator<Item = &'a Event>,
+    at: usize,
+    text: &str,
+) -> Option<usize> {
+    let mut theirs = 0;
+    let mut first = None;
+    for (index, input) in inputs.into_iter().enumerate() {
+        let Event::User {
+            text: words,
+            images,
+            ..
+        } = input
+        else {
+            continue;
+        };
+        if said(words, images.len()) == text {
+            if theirs == at {
+                return Some(index);
+            }
+            first = first.or(Some(index));
+        }
+        theirs += 1;
+    }
+    first
 }
 
 /// Whether `event` is for a subagent to read: what its agent or the user
@@ -948,6 +1001,72 @@ mod tests {
         assert_eq!(event, expected);
         let saved = serde_json::to_string(&expected).unwrap();
         assert_eq!(serde_json::from_str::<Event>(&saved).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_message_that_waits_is_found_by_its_place_or_else_its_words() {
+        let to_subagent = Event::Subagent {
+            call_id: "s1".into(),
+            event: Box::new(user("one")),
+            from: Sender::User,
+        };
+        let image = Image {
+            id: "a".into(),
+            width: 1,
+            height: 1,
+            bytes: 1,
+        };
+        let shown = Event::User {
+            text: "two".into(),
+            images: vec![image],
+            background: "quoted".into(),
+        };
+        let inputs = [to_subagent, user("one"), shown, user("one")];
+        assert_eq!(
+            unread(&inputs, 0, "one"),
+            Some(1),
+            "only those to the agent"
+        );
+        assert_eq!(unread(&inputs, 2, "one"), Some(3));
+        assert_eq!(unread(&inputs, 1, "two [1 image]"), Some(2));
+        // The ones before it were read since.
+        assert_eq!(unread(&inputs[2..], 2, "one"), Some(1));
+        assert_eq!(unread(&inputs, 1, "one"), Some(1));
+        assert_eq!(unread(&inputs, 1, "two"), None, "it reads otherwise");
+        assert_eq!(unread(&[], 0, "one"), None);
+    }
+
+    #[test]
+    fn an_agent_goes_on_until_its_turn_ends_or_it_asks() {
+        let ended = |how: &str| Event::CommandEnded {
+            command: "make".into(),
+            status: ToolStatus::Ok,
+            how: how.into(),
+            text: String::new(),
+        };
+        let asks = Event::Asked {
+            call_id: "a".into(),
+            tool: "shell".into(),
+            scope: "push".into(),
+            reason: String::new(),
+            secrets: Vec::new(),
+        };
+        let theirs = Event::Subagent {
+            call_id: "s1".into(),
+            event: Box::new(user("look")),
+            from: Sender::Itself,
+        };
+        let last = |events: &[Event]| events.iter().rev().find_map(goes_on);
+        assert_eq!(last(&[]), None);
+        assert_eq!(last(&[user("hi")]), Some(true));
+        assert_eq!(last(&[user("hi"), asks]), Some(false));
+        assert_eq!(last(&[user("hi"), finished()]), Some(false));
+        // Neither changes that, but one that ended by itself wakes the agent.
+        assert_eq!(
+            last(&[finished(), theirs, ended(STOPPED_BY_USER)]),
+            Some(false)
+        );
+        assert_eq!(last(&[finished(), ended("exit status: 0")]), Some(true));
     }
 
     #[test]
