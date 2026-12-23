@@ -471,6 +471,7 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
         http: DynHttpClient::new(mock.clone()),
         model: "gpt-test".into(),
         effort: Some("xhigh".into()),
+        log: None,
     };
     let heard = std::sync::Mutex::new(Vec::new());
     let cancel = CancellationToken::new();
@@ -563,6 +564,7 @@ async fn a_reached_limit_is_not_asked_again() {
         http: DynHttpClient::new(mock.clone()),
         model: "gpt-test".into(),
         effort: None,
+        log: None,
     };
     let cancel = CancellationToken::new();
     let asked = model.ask(CompletionRequest::new("hi"), &cancel, |_| {});

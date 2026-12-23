@@ -1,6 +1,9 @@
 //! The shared streaming, retry and cancellation loop for both providers.
 
+mod failure;
+
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{Browse, Call, Event, Live, Usage};
 use crate::{Provider, RejectedToken, Tokens, chatgpt, claude};
+pub(crate) use failure::Failure;
 
 /// `at`, in seconds since 1970, as the user reads a time.
 pub fn when(at: i64) -> Option<String> {
@@ -189,6 +193,8 @@ pub struct RunModel<T> {
     pub model: String,
     pub run_id: String,
     pub effort: Option<String>,
+    /// Private to this machine, never part of a run's history.
+    pub log: Option<PathBuf>,
 }
 
 /// What came of asking the model.
@@ -284,6 +290,8 @@ impl<T: Tokens> RunModel<T> {
                     Err(error) => error,
                 },
             };
+            let failure = Failure::new(&error);
+            failure.log(self, "model").await;
             if provider == Provider::Claude
                 && error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED)
             {
@@ -301,7 +309,7 @@ impl<T: Tokens> RunModel<T> {
                     anyhow::bail!(reason);
                 }
             } else {
-                if claude::messages::rejected(&error, &mut request)? {
+                if claude::messages::rejected(&failure, &mut request)? {
                     continue;
                 }
                 if let Some(reason) = claude::messages::limit_reached(&error) {

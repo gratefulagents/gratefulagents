@@ -830,6 +830,7 @@ impl Service {
             model: run.model.clone(),
             effort: run.effort.clone(),
             run_id: run.id.clone(),
+            log: Some(self.0.home.join("providers.log")),
         };
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);

@@ -18,6 +18,12 @@ The app keeps local sign-ins, the cloud install token, any local GitHub token an
 
 **Upgrading from Keychain:** The app doesn't read or delete old Keychain entries. In **Settings → Cloud**, enter the install token again to reconnect a server, or add your local GitHub token again if you use one without a server. Server-side credentials and the ChatGPT and Claude sign-ins already saved in files are unchanged.
 
+## Check a failed request
+
+For a run on this Mac, look in `~/Library/Application Support/grateful-next/providers.log` (or `$GRATEFUL_HOME/providers.log`). The first failed model request creates the file for your account only. Each line is one failed attempt, including retries, reviews and web tool calls. Match the time and run ID to the run. You can delete the file without affecting your runs.
+
+The log includes the provider, HTTP status when available, and recognized model, request ID, error codes and fields. For a Claude Code version error, it also records the client version sent and the version required when given. It doesn't copy prompts, credentials, raw response bodies or arbitrary error messages. The log stays on this Mac and isn't part of the conversation.
+
 ## Inspect the prompt
 
 ```sh

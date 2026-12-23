@@ -121,6 +121,15 @@ impl Fixture {
         let run = self.service.create_run(workspace, "gpt-test", prompt);
         run.await.unwrap()
     }
+
+    fn failures(&self) -> Vec<Value> {
+        let path = self.home.path().join("providers.log");
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
 }
 
 fn sign_in(home: &Path) {
@@ -582,6 +591,16 @@ async fn a_failed_model_call_is_retried_then_reported() {
         unreachable!()
     };
     assert!(error.contains("no such model"), "{error}");
+    let log = fixture.failures();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["status"], 503);
+    assert_eq!(log[1]["status"], 400);
+    assert_eq!(log[1]["problem"], "no such model");
+    for entry in log {
+        assert_eq!(entry["provider"], "chatgpt");
+        assert_eq!(entry["run_id"], run.id);
+        assert!(entry.get("user_agent").is_none());
+    }
 }
 
 #[tokio::test]
@@ -2346,7 +2365,7 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         assert!(!request.headers.contains_key("chatgpt-account-id"));
         assert_eq!(
             request.headers["user-agent"],
-            "claude-cli/2.1.280 (external, cli)"
+            "claude-cli/2.1.356 (external, cli)"
         );
         assert_eq!(
             request.headers["anthropic-dangerous-direct-browser-access"],
@@ -2811,8 +2830,17 @@ async fn claude_model_discovery_can_fail_without_losing_either_subscription() {
 
 #[tokio::test]
 async fn a_claude_failure_never_saves_the_provider_error_body() {
-    let fixture = Fixture::new([MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
-        r#"{"type":"error","error":{"type":"invalid_request_error","message":"Bearer claude-only private-error"},"request":{"tools":["web_search"],"thinking":{},"image":"private"}}"#)]).await;
+    use std::os::unix::fs::PermissionsExt;
+    let refusal = json!({
+        "type":"error", "request_id":"Bearer private-id",
+        "error":{"type":"invalid_request_error","message":"Bearer claude-only private-error","code":"private-code"},
+        "request":{"tools":["web_search"],"thinking":{},"image":"private"}
+    });
+    let fixture = Fixture::new([MockHttpResponse::error(
+        http_client::StatusCode::BAD_REQUEST,
+        refusal.to_string(),
+    )])
+    .await;
     signed_in_to_claude(fixture.home.path());
     let run = fixture
         .service
@@ -2830,6 +2858,21 @@ async fn a_claude_failure_never_saves_the_provider_error_body() {
     assert!(report.contains("400"));
     assert!(!report.contains("could not read an image"));
     assert_eq!(fixture.http.requests().len(), 1);
+    let path = fixture.home.path().join("providers.log");
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let log = std::fs::read_to_string(path).unwrap();
+    assert!(log.contains("invalid_request_error"));
+    for hidden in [
+        "private",
+        "Bearer",
+        "claude-only",
+        "web_search",
+        "thinking",
+        "image",
+        "Hello",
+    ] {
+        assert!(!log.contains(hidden), "leaked {hidden}");
+    }
 }
 
 fn claude_bad_request(message: &str) -> MockHttpResponse {
@@ -2838,6 +2881,91 @@ fn claude_bad_request(message: &str) -> MockHttpResponse {
         json!({"type":"error","error":{"type":"invalid_request_error","message":message}})
             .to_string(),
     )
+}
+
+#[tokio::test]
+async fn a_linked_provider_log_is_skipped_without_losing_the_error() {
+    let fixture = Fixture::new([claude_bad_request("Invalid input_schema")]).await;
+    signed_in_to_claude(fixture.home.path());
+    let target = tempfile::NamedTempFile::new().unwrap();
+    std::os::unix::fs::symlink(target.path(), fixture.home.path().join("providers.log")).unwrap();
+    let service = &fixture.service;
+    let run = service
+        .create_run(fixture.workspace.path(), "claude-test", "hi")
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert!(matches!(saved(&updates).last(), Some(Event::Finished {
+        outcome: Outcome::Failed { error }
+    }) if error.contains("tool definition")));
+    assert_eq!(target.as_file().metadata().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn claude_explains_a_client_too_old_for_fable_without_retrying() {
+    let model = "claude-fable-5-2";
+    let message =
+        "Claude Code 2.1.280 does not support this model; version 2.1.290 or newer is required.";
+    for (refusal, from_message) in [
+        (
+            claude_bad_request(&format!("{message} Bearer claude-only")),
+            true,
+        ),
+        (
+            MockHttpResponse::error(
+                http_client::StatusCode::BAD_REQUEST,
+                json!({"request_id":"req_0123456789abcdef", "error":{
+                    "type":"invalid_request_error", "message":"private-error",
+                    "details":{"error_code":"claude_code_version_too_old"}
+                }})
+                .to_string(),
+            ),
+            false,
+        ),
+    ] {
+        let fixture = Fixture::new([refusal]).await;
+        signed_in_to_claude(fixture.home.path());
+        let service = &fixture.service;
+        let run = service
+            .create_run(fixture.workspace.path(), model, "hi")
+            .await
+            .unwrap();
+        let updates = until(service, &run, finished).await;
+        let Some(Event::Finished {
+            outcome: Outcome::Failed { error },
+        }) = saved(&updates).last().copied()
+        else {
+            panic!("expected a failed run");
+        };
+        assert!(error.contains("newer version of Claude Code"), "{error}");
+        assert!(!error.contains("claude-only") && !error.contains("private-error"));
+        let requests = fixture.http.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(body(&requests[0])["model"], model);
+        assert_eq!(
+            requests[0].headers["user-agent"],
+            "claude-cli/2.1.356 (external, cli)"
+        );
+        let log = fixture.failures();
+        assert_eq!(log.len(), 1);
+        let entry = &log[0];
+        assert_eq!(entry["run_id"], run.id);
+        assert_eq!(entry["model"], model);
+        assert_eq!(entry["status"], 400);
+        assert_eq!(entry["error_code"], "claude_code_version_too_old");
+        assert_eq!(
+            entry["user_agent"],
+            requests[0].headers["user-agent"].to_str().unwrap()
+        );
+        if from_message {
+            assert_eq!(entry["message"], message);
+        } else {
+            assert_eq!(entry["request_id"], "req_0123456789abcdef");
+            assert!(!error.contains("req_"));
+        }
+        assert!(!entry.to_string().contains("private-error"));
+        assert!(!entry.to_string().contains("claude-only"));
+    }
 }
 
 #[tokio::test]
@@ -3353,6 +3481,11 @@ async fn claude_keeps_adaptive_thinking_when_only_display_or_effort_is_rejected(
     assert_eq!(status(service, &run).await, Status::Done, "{updates:?}");
     let requests = fixture.http.requests();
     assert_eq!(requests.len(), 3);
+    let log = fixture.failures();
+    assert_eq!(log.len(), 2);
+    assert_eq!(log[0]["fields"], json!(["thinking", "display"]));
+    assert_eq!(log[0]["problem"], "extra inputs are not permitted");
+    assert_eq!(log[1]["fields"], json!(["output_config", "effort"]));
     let mut expected = body(&requests[0]);
     assert_eq!(expected["thinking"]["type"], "adaptive");
     assert_eq!(expected["output_config"]["effort"], "medium");

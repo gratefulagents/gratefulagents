@@ -134,6 +134,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, ru
             model: run.model,
             effort: run.effort,
             run_id: run.id,
+            log: None,
         },
         tools: Tools {
             outputs: workspace.join(".outputs"),
