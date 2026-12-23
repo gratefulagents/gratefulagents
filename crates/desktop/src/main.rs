@@ -23,6 +23,7 @@ mod patch;
 mod picker;
 mod plugins;
 mod question;
+mod queue;
 mod repository;
 mod review;
 mod runs;

@@ -937,9 +937,9 @@ pub(crate) struct Kept {
 #[derive(Default)]
 struct State {
     last: Last,
-    /// How many of the user's messages to the run it knows of, and how many
-    /// of the messages to itself.
-    heard: usize,
+    /// The user's messages to the run it knows of, some of which they may take
+    /// back, and how many of the messages to itself.
+    heard: Vec<String>,
     read: usize,
     /// How many of those it was told are there, to look at once it can.
     noticed: usize,
@@ -960,7 +960,7 @@ impl Kept {
         let said = run.said();
         let state = State {
             last: Last::default(),
-            heard: messages(&said).count(),
+            heard: messages(&said).collect(),
             read: written(&said, &call.id).count(),
             noticed: 0,
         };
@@ -1031,11 +1031,14 @@ impl Store for Kept {
             }
             state.last.ended = false;
             state.read += wrote.len();
-            let new = messages(&said).skip(state.heard);
+            let now: Vec<String> = messages(&said).collect();
+            // Both are in order, and what is new comes last.
+            let mut heard = state.heard.iter();
+            let new = now.iter().filter(|text| !heard.any(|known| known == *text));
             let notes: Vec<Event> = new
                 .map(|text| Event::user(format!("{WROTE}{text}")))
                 .collect();
-            state.heard += notes.len();
+            state.heard = now;
             (notes, wrote)
         };
         if !new.is_empty() {

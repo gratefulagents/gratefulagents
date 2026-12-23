@@ -147,9 +147,9 @@ fn repeats(events: &[Event]) -> usize {
     times
 }
 
-/// How many messages of the user's there are in `said`.
-fn messages_in(said: &[Event]) -> usize {
-    let theirs = said.iter().filter(|event| {
+/// The user's messages in `said`.
+fn messages_in(said: &[Event]) -> impl Iterator<Item = &Event> {
+    said.iter().filter(|event| {
         matches!(
             event,
             Event::User { .. }
@@ -158,8 +158,7 @@ fn messages_in(said: &[Event]) -> usize {
                     ..
                 }
         )
-    });
-    theirs.count()
+    })
 }
 
 /// Why a wait for subagents ended.
@@ -768,9 +767,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     let _saving = run.saving.lock().await;
                     self.take_for_subagents(run).await?;
                 }
-                // What the user wrote meanwhile may change the answer. The
-                // agent itself reads it at its next step.
-                if messages_in(&of_run()) == messages_in(&said) {
+                // What the user wrote or took back meanwhile may change the
+                // answer. The agent itself reads it at its next step.
+                if messages_in(&of_run()).eq(messages_in(&said)) {
                     break review;
                 }
             };

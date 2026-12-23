@@ -28,8 +28,8 @@ use crate::{
     LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut, MovedOut,
     NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
     Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus,
-    Status, Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
-    slack,
+    Status, Stop, StopSubagent, Unsend, Update, WAKE_TIME, checked, gone_from, moved_away, routes,
+    setup, slack,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -186,6 +186,15 @@ pub trait Server: Send + Sync + 'static {
     /// running, it is now, with the runner that waits for it, or else a new
     /// one.
     fn send_message(&self, run: &str, message: Message) -> impl Future<Output = Result<()>> + Send;
+    /// Take back a message the agent has not read, with its images, and have
+    /// a running run's runner look again. None if there is no such message
+    /// ([`runner_core::event::unread`]), or if it alone set the run going, so
+    /// that its agent has nothing else to do ([`runner_core::event::goes_on`]).
+    fn unsend(
+        &self,
+        run: &str,
+        unsend: Unsend,
+    ) -> impl Future<Output = Result<Option<Message>>> + Send;
     /// The image `id` of the run's, if there are such a run and image.
     fn image(&self, run: &str, id: &str) -> impl Future<Output = Result<Option<Picture>>> + Send;
     /// If the run [`Run::asks`] that question, leave the answer for the agent,
@@ -386,6 +395,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         )
         .route(routes::WATCH_RUN, get(watch_run::<S>))
         .route(routes::MESSAGES, post(send_message::<S>))
+        .route(routes::UNSEND, post(unsend::<S>))
         .route(routes::IMAGE, get(image::<S>))
         .route(routes::ANSWER, post(answer::<S>))
         .route(routes::CANCEL, post(cancel_run::<S>))
@@ -606,6 +616,15 @@ async fn send_message<S: Server>(
 ) -> Result<Response> {
     server.send_message(&run, checked(message)?).await?;
     Ok(ok(&Empty {}))
+}
+
+async fn unsend<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(unsend): Json<Unsend>,
+) -> Result<Response> {
+    Ok(ok(&server.unsend(&run, unsend).await?))
 }
 
 async fn image<S: Server>(

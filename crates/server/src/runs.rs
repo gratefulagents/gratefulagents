@@ -4,11 +4,13 @@
 use api::{
     AnswerTo, Change, ChangeRun, Code, Error, LeftRunning, LiveItem, LiveText, Loaded, Message,
     MessageSubagent, MoveIn, MovedOut, NewRun, Pack, Result, Run, Runner, Save, Saved, Status,
-    SubagentName, title,
+    SubagentName, Unsend, title,
 };
 use runner_core::Provider;
 use runner_core::commands::{stopped_by_user, stopped_one};
-use runner_core::event::{Answerer, Event, Live, Outcome, Place, asks, last_own, to_subagent};
+use runner_core::event::{
+    Answerer, Event, Live, Outcome, Place, asks, goes_on, last_own, to_subagent, unread,
+};
 use runner_core::picture::Picture;
 use runner_core::subagents;
 use serde::Serialize;
@@ -272,7 +274,7 @@ pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
 pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     send_in(&mut tx, id, message, String::new()).await?;
-    commit_message(tx).await
+    commit_once(tx).await
 }
 
 pub(crate) async fn send_in(
@@ -293,6 +295,60 @@ pub(crate) async fn send_in(
         .await
         .map_err(db)?;
     leave(tx, &state, &message.with_background(background)).await
+}
+
+pub(crate) async fn unsend(
+    server: &PgServer,
+    id: Uuid,
+    Unsend { at, text }: Unsend,
+) -> Result<Option<Message>> {
+    let mut tx = begin(&server.0.pool).await?;
+    let state = lock(&mut tx, id).await?;
+    let mut waiting = numbered_inputs(&mut tx, id).await?;
+    let Some(found) = unread(waiting.iter().map(|(_, input)| input), at, &text) else {
+        return Ok(None);
+    };
+    let running = state.run.status == Status::Running;
+    if running && waiting.len() == 1 && !has_more(&mut tx, id).await? {
+        return Ok(None);
+    }
+    let (order, input) = waiting.swap_remove(found);
+    let Event::User { text, images, .. } = input else {
+        return Ok(None);
+    };
+    sqlx::query("DELETE FROM inputs WHERE id = $1")
+        .bind(order)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    let mut pictures = Vec::new();
+    for picture in &images {
+        pictures.extend(image(&mut *tx, id, &picture.id).await?);
+    }
+    for picture in &images {
+        sqlx::query(
+            "DELETE FROM images WHERE run_id = $1 AND id = $2 \
+             AND NOT EXISTS (SELECT 1 FROM events WHERE run_id = $1 AND strpos(body, $2) > 0) \
+             AND NOT EXISTS (SELECT 1 FROM inputs WHERE run_id = $1 AND strpos(body, $2) > 0)",
+        )
+        .bind(id)
+        .bind(&picture.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    }
+    // The runner may have told the reviewer and the subagents of it.
+    sqlx::query("UPDATE runs SET changes = changes + 1, updated_at = now_ms() WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+    notify(&mut tx, "run", id).await?;
+    commit_once(tx).await?;
+    Ok(Some(Message {
+        text,
+        images: pictures,
+    }))
 }
 
 /// Have the run's runner cut short what its agent does, to read what the user
@@ -331,7 +387,7 @@ pub(crate) async fn message_subagent(
     let left = api::message_to(&events, &message)?;
     woken(&mut tx, id, &message.call_id).await?;
     leave(&mut tx, &state, &left).await?;
-    commit_message(tx).await
+    commit_once(tx).await
 }
 
 /// Somebody wrote to the subagent `call_id`, so it is no longer stopped.
@@ -359,25 +415,29 @@ async fn leave(tx: &mut Tx, state: &State, message: &Event) -> Result<()> {
     notify(tx, "run", id).await
 }
 
-async fn commit_message(tx: Tx) -> Result<()> {
-    // Unlike the rest, a message is not safe to send again.
+/// As [`commit`], for a change that is not safe to make again: a message, or
+/// the taking back of one.
+async fn commit_once(tx: Tx) -> Result<()> {
     tx.commit().await.map_err(|error| match db(error) {
         error if error.code == Code::Unavailable => Error::new(
             Code::Internal,
-            "The database stopped answering as the message was saved, so it may or may not \
-             have been.",
+            "The database stopped answering as this was saved, so it may or may not have been.",
         ),
         error => error,
     })
 }
 
 /// The image `image` of the run's, if there are such a run and image.
-pub(crate) async fn image(pool: &PgPool, id: Uuid, image: &str) -> Result<Option<Picture>> {
+pub(crate) async fn image(
+    executor: impl PgExecutor<'_>,
+    id: Uuid,
+    image: &str,
+) -> Result<Option<Picture>> {
     let bytes: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT bytes FROM images WHERE run_id = $1 AND id = $2")
             .bind(id)
             .bind(plain(image))
-            .fetch_optional(pool)
+            .fetch_optional(executor)
             .await
             .map_err(db)?;
     // A damaged one is as good as none: the run can go on without it.
@@ -1022,13 +1082,46 @@ pub(crate) async fn timed_events_after(
 
 /// What waits for the agent, oldest first.
 pub(crate) async fn inputs(connection: &mut PgConnection, id: Uuid) -> Result<Vec<Event>> {
-    let bodies: Vec<String> =
-        sqlx::query_scalar("SELECT body FROM inputs WHERE run_id = $1 ORDER BY id")
+    let inputs = numbered_inputs(connection, id).await?;
+    Ok(inputs.into_iter().map(|(_, input)| input).collect())
+}
+
+/// As [`inputs`], each with its number.
+async fn numbered_inputs(connection: &mut PgConnection, id: Uuid) -> Result<Vec<(i64, Event)>> {
+    let inputs: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, body FROM inputs WHERE run_id = $1 ORDER BY id")
             .bind(id)
             .fetch_all(connection)
             .await
             .map_err(db)?;
-    bodies.iter().map(|body| event(id, body)).collect()
+    let inputs = inputs.into_iter();
+    inputs
+        .map(|(order, body)| Ok((order, event(id, &body)?)))
+        .collect()
+}
+
+/// Whether the run's agent has more to do than what waits for it: see
+/// [`goes_on`].
+async fn has_more(connection: &mut PgConnection, id: Uuid) -> Result<bool> {
+    let mut before = i64::MAX;
+    loop {
+        let own: Option<(i64, String)> = sqlx::query_as(
+            "SELECT seq, body FROM events WHERE run_id = $1 AND seq < $2 \
+             AND NOT starts_with(body, '{\"type\":\"subagent\",') ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(id)
+        .bind(before)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(db)?;
+        let Some((seq, body)) = own else {
+            return Ok(false);
+        };
+        if let Some(goes_on) = goes_on(&event(id, &body)?) {
+            return Ok(goes_on);
+        }
+        before = seq;
+    }
 }
 
 fn event(id: Uuid, body: &str) -> Result<Event> {
@@ -1088,15 +1181,8 @@ async fn move_inputs(
     last: i64,
     only_for_subagents: bool,
 ) -> Result<(Vec<Event>, i64)> {
-    let waiting: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id, body FROM inputs WHERE run_id = $1 ORDER BY id")
-            .bind(id)
-            .fetch_all(&mut **tx)
-            .await
-            .map_err(db)?;
     let (mut taken, mut inputs) = (Vec::new(), Vec::new());
-    for (order, body) in waiting {
-        let input = event(id, &body)?;
+    for (order, input) in numbered_inputs(tx, id).await? {
         if !only_for_subagents || to_subagent(&input).is_some() {
             taken.push(order);
             inputs.push(input);

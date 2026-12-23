@@ -29,7 +29,8 @@
 //!   while its runner is at work counts from the next one.
 //! - **Events** are numbered from 1 without gaps, and only ever added. Only a
 //!   runner adds them. What the user says waits as an input until the runner
-//!   takes it. Changes to one run happen one at a time.
+//!   takes it, or the user takes a message back. Changes to one run happen one
+//!   at a time.
 //! - **Saving** is safe to repeat. Each [`Save`] names `after`, the last event
 //!   the runner knows is saved. If that is the run's last event, the change is
 //!   made. If there are more, they can only be from this same save, sent
@@ -55,8 +56,9 @@
 //!   text, then each change. Live text only ever follows the last event sent.
 //! - **Errors.** [`Code::Unavailable`] means nothing was done, so anything may
 //!   be sent again. With no complete reply, send again only what is safe to
-//!   repeat. In particular, do not resend a message, live text, or a Slack
-//!   check or change. Any other code answers the same every time.
+//!   repeat. In particular, do not resend a message, the taking back of one,
+//!   live text, or a Slack check or change. Any other code answers the same
+//!   every time.
 //! - The desktop hands off refresh tokens through `PUT /v1/login` for
 //!   ChatGPT and `PUT /v1/claude/login` for Claude Code. After that, only
 //!   the server refreshes. A runner can only get an access token for the
@@ -343,6 +345,15 @@ pub(crate) fn checked(message: Message) -> Result<Message> {
 pub struct AnswerTo {
     pub call_id: String,
     pub answer: Answer,
+}
+
+/// Which of the messages the agent has not read the user takes back, as
+/// [`Update::Waiting`] had it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsend {
+    /// Where it was among them, from 0. It may be further up by now.
+    pub at: usize,
+    pub text: String,
 }
 
 /// What watching a run reports, in order, as `service::Update` does locally.

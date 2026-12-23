@@ -37,7 +37,7 @@ use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
     Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn,
     MovedOut, NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run,
-    Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Update,
+    Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Unsend, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -399,6 +399,10 @@ impl api::Server for PgServer {
 
     async fn send_message(&self, run: &str, message: Message) -> Result<()> {
         runs::send_message(self, run_id(run)?, message).await
+    }
+
+    async fn unsend(&self, run: &str, unsend: Unsend) -> Result<Option<Message>> {
+        runs::unsend(self, run_id(run)?, unsend).await
     }
 
     async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {

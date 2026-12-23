@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use service::{Service, Update};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
+use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
 const TASK: &str = "Fix addition and run the test";
@@ -64,17 +65,11 @@ fn call(id: &str, name: &str, args: Value) -> MockHttpResponse {
                           "status": "completed"}))
 }
 
-async fn fixture(home: &Path, folder: &Path) -> Result<Service> {
-    project(folder)?;
-    std::fs::create_dir(home)?;
-    std::fs::write(home.join("dogfood"), b"")?;
-    testing::sign_in(home, "fake");
-    std::fs::write(home.join("notifications"), "off")?;
+/// What the model says to [`TASK`].
+fn fixes() -> Vec<MockHttpResponse> {
     let patch =
         "*** Begin Patch\n*** Update File: add.rs\n@@\n-    a - b\n+    a + b\n*** End Patch";
-    let model = DynHttpClient::new(SequencedHttpClient::new([
-        testing::models(),
-        testing::says("Ready."),
+    vec![
         call("read", "read_file", json!({"path": "add.rs"})),
         call(
             "reproduce",
@@ -89,7 +84,30 @@ async fn fixture(home: &Path, folder: &Path) -> Result<Service> {
         ),
         testing::says("Fixed `add` in `add.rs`. The addition test passed."),
         testing::says("This is an offline test run."),
-    ]));
+    ]
+}
+
+/// What it says to be at work until there is a file `go`, twice if it is cut
+/// short, and then to one more message.
+fn holds() -> Vec<MockHttpResponse> {
+    let command = "while [ ! -f go ]; do sleep 0.1; done; rm go";
+    let args = json!({"command": command, "description": "Wait", "yield_time_ms": 60_000});
+    vec![
+        call("first", "shell", args.clone()),
+        call("second", "shell", args),
+        testing::says("Done."),
+        testing::says("You are welcome."),
+    ]
+}
+
+async fn fixture(home: &Path, folder: &Path, says: Vec<MockHttpResponse>) -> Result<Service> {
+    project(folder)?;
+    std::fs::create_dir(home)?;
+    std::fs::write(home.join("dogfood"), b"")?;
+    testing::sign_in(home, "fake");
+    std::fs::write(home.join("notifications"), "off")?;
+    let seed = [testing::models(), testing::says("Ready.")];
+    let model = DynHttpClient::new(SequencedHttpClient::new(seed.into_iter().chain(says)));
     let data = home.to_owned();
     let service = Service::attach(home, model.clone(), move || {
         let (data, model) = (data.clone(), model.clone());
@@ -147,6 +165,30 @@ async fn finished(service: &Service, id: &str) -> Result<Vec<(String, String)>> 
         }
     }
     bail!("The service stopped before the run finished")
+}
+
+/// Wait for `wanted`, which is what `why` says.
+async fn until(
+    updates: &mut Receiver<Update>,
+    why: &str,
+    wanted: impl Fn(&Update) -> bool,
+) -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        while !wanted(&updates.recv().await.context("The service stopped")?) {}
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("Waiting for: {why}"))?
+}
+
+/// That just these messages wait for the agent.
+fn waiting(texts: &'static [&'static str]) -> impl Fn(&Update) -> bool {
+    move |update| matches!(update, Update::Waiting(now) if now == texts)
+}
+
+/// That such an event was saved.
+fn saved(wanted: fn(&Event) -> bool) -> impl Fn(&Update) -> bool {
+    move |update| matches!(update, Update::Saved { event, .. } if wanted(event))
 }
 
 struct Window {
@@ -365,6 +407,75 @@ impl Window {
         Ok(())
     }
 
+    /// What the user writes while the agent works waits over the message box,
+    /// where they can change it, take it back or have it read at once.
+    async fn queue(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        let mut runs = service.watch_runs();
+        self.write("Build it").await?;
+        let run = loop {
+            let list = runs.recv().await.context("Lost the run list")?;
+            if let Some(run) = list.into_iter().find(|run| run.title == "Build it") {
+                break run;
+            }
+        };
+        let mut updates = service.watch_run(&run.id, 0);
+        let updates = &mut updates;
+        let calls =
+            |event: &Event| matches!(event, Event::Assistant { calls, .. } if !calls.is_empty());
+        until(updates, "the agent to work", saved(calls)).await?;
+
+        self.write("Then adda test").await?;
+        until(updates, "the message to wait", waiting(&["Then adda test"])).await?;
+        self.wait("id:edit-0").await?;
+        self.send("wait 300").await?;
+        self.capture("waiting").await?;
+        self.send("key up").await?;
+        until(updates, "it to come back", waiting(&[])).await?;
+        ensure!(self.written().await? == "Then adda test");
+        self.capture("changing").await?;
+        self.send("key secondary-a").await?;
+        self.write("Then add a test").await?;
+        self.write("And bump the version").await?;
+        let both = waiting(&["Then add a test", "And bump the version"]);
+        until(updates, "both to wait", both).await?;
+        self.click("id:remove-1").await?;
+        until(updates, "one to go", waiting(&["Then add a test"])).await?;
+        ensure!(self.written().await?.is_empty(), "It is not in the box");
+        self.capture("removed").await?;
+
+        self.send("key escape").await?;
+        let read = |event: &Event| *event == Event::user("Then add a test");
+        until(updates, "the agent to read it now", saved(read)).await?;
+        until(updates, "the agent to go on", saved(calls)).await?;
+        std::fs::write(folder.join("go"), "")?;
+        let over = |event: &Event| matches!(event, Event::Finished { .. });
+        until(updates, "the agent to rest", saved(over)).await?;
+        // It reads this at once, so that is never shown as waiting.
+        self.write("Thanks").await?;
+        let queued = self.send("find id:edit-0").await?;
+        ensure!(queued["count"] == 0, "{queued}");
+        until(updates, "its answer", saved(over)).await?;
+        self.send("wait 200").await?;
+        self.capture("read").await?;
+        Ok(())
+    }
+
+    /// Send `text` from the message box.
+    async fn write(&mut self, text: &str) -> Result<()> {
+        self.send(&format!("type {text:?}")).await?;
+        self.send("key enter").await?;
+        Ok(())
+    }
+
+    /// What is in the message box.
+    async fn written(&mut self) -> Result<String> {
+        self.send("wait 100").await?;
+        let found = self.send("find role:multilinetextinput").await?;
+        let text = found["elements"][0]["value"].as_str();
+        Ok(text.context("No message box")?.into())
+    }
+
     async fn exercise(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.capture("new").await?;
@@ -434,6 +545,12 @@ async fn settings() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; messages that wait while the agent works"]
+async fn queue() -> Result<()> {
+    drive(Exercise::Queue).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "interactive GPUI driver; make explore"]
 async fn explore() -> Result<()> {
     // Never hold up an unattended run of all ignored tests.
@@ -447,6 +564,7 @@ enum Exercise {
     Run,
     Skills,
     Settings,
+    Queue,
     Explore,
 }
 
@@ -454,7 +572,11 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let root = tempfile::tempdir_in("/tmp")?;
     let root_path = root.path().canonicalize()?;
     let (home, folder) = (root_path.join("home"), root_path.join("calculator"));
-    let service = timeout(WAIT, fixture(&home, &folder))
+    let says = match exercise {
+        Exercise::Queue => holds(),
+        _ => fixes(),
+    };
+    let service = timeout(WAIT, fixture(&home, &folder, says))
         .await
         .context("Starting the fixture")??;
     let cloud = if matches!(exercise, Exercise::Settings) {
@@ -537,6 +659,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         match &cloud {
             Some(server) => window.settings(server).await,
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
+            None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
             None => window.exercise(&service, &folder).await,
         }
     })

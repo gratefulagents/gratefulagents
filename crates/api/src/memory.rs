@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{
-    Answerer, Event, Live, Outcome, Place, asks, last_own, said, to_subagent,
+    Answerer, Event, Live, Outcome, Place, asks, goes_on, image_ids, last_own, said, to_subagent,
+    unread,
 };
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
@@ -23,9 +24,9 @@ use crate::{
     EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem,
     LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun, Pack,
     PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup,
-    Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Update,
-    allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed, reachable,
-    repository, slack, title,
+    Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Unsend,
+    Update, allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed,
+    reachable, repository, slack, title,
 };
 
 pub(crate) struct Memory {
@@ -984,6 +985,30 @@ impl Server for Memory {
             entry.touch();
             let idle = entry.run.status != Status::Running;
             Ok(((), if idle { entry.resume(false) } else { None }))
+        })
+    }
+
+    async fn unsend(&self, run: &str, Unsend { at, text }: Unsend) -> Result<Option<Message>> {
+        self.change(run, |entry| {
+            let alone = entry.run.status == Status::Running && entry.inputs.len() == 1;
+            let more = entry.events.iter().rev().find_map(goes_on);
+            let found = unread(&entry.inputs, at, &text);
+            let Some(found) = found.filter(|_| !alone || more == Some(true)) else {
+                return Ok((None, None));
+            };
+            let Event::User { text, images, .. } = entry.inputs.remove(found) else {
+                return Ok((None, None));
+            };
+            let its = images
+                .iter()
+                .filter_map(|image| entry.images.get(&image.id));
+            let images = its.cloned().collect();
+            let mut named = image_ids(&entry.events);
+            named.extend(image_ids(&entry.inputs));
+            entry.images.retain(|id, _| named.contains(id));
+            entry.changes += 1;
+            entry.touch();
+            Ok((Some(Message { text, images }), None))
         })
     }
 
