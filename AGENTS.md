@@ -31,7 +31,7 @@ Run these before you say that something is done, and report what they said:
 
 - Automated tests use a made-up model and servers, never a real sign-in, token or repository.
 - For manual debugging, use a real sign-in only when the user explicitly asks for it for that task. Let the user sign in through the app.
-- The tests start sandboxes of their own, which no sandbox allows inside it. In gratefulagents, run `cargo test` with `sandbox_permissions` set to `require_user`: what the reviewer allows still runs in a sandbox. The user can allow it for good.
+- The tests start sandboxes of their own, which no sandbox allows inside it. In gratefulagents, run `cargo test` with `sandbox_permissions` set to `no_sandbox`. The reviewer decides, and the user can allow it for good.
 - Without `TEST_DATABASE_URL` the database suites are ignored. `dev/postgres cargo test --locked -p server` runs them on a fresh, private Postgres and removes it afterward.
 - In tests import only what is needed from `gpui_kit`, as its `test` macro hides Rust's.
 - GitHub workflows are started by hand only, so never add a trigger for pushes or pull requests.

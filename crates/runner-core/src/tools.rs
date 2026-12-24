@@ -127,7 +127,7 @@ pub enum Reach {
     /// As far as the user's own permissions, because it was allowed.
     Full,
     /// As `Full`, because the reviewer allowed it, except that gratefulagents' own
-    /// data stays shut: only the user may let anything change that.
+    /// data stays shut. A command that cannot run in any sandbox gets `Full`.
     Reviewed,
 }
 
@@ -136,8 +136,6 @@ pub enum Reach {
 pub enum Decider {
     /// The reviewer, or the user when it says so or cannot decide.
     Reviewer,
-    /// Only the user.
-    User,
     /// Only the user, and each time: what it allows would steer every later
     /// run too, so "always" covers no other call.
     UserEachTime,
@@ -228,10 +226,7 @@ impl Tools {
                     scope: shell.command,
                     reason,
                     whole_tool: false,
-                    decider: match free {
-                        true => Decider::User,
-                        false => Decider::Reviewer,
-                    },
+                    decider: Decider::Reviewer,
                     secrets: Vec::new(),
                 })
             }
@@ -243,16 +238,11 @@ impl Tools {
                 } = arguments(call).ok()?;
                 let chars = chars.filter(|chars| !chars.is_empty() && chars != INTERRUPT)?;
                 let session = self.commands.get(session_id)?;
-                let decider = match session.reach {
-                    Reach::Sandbox => return None,
-                    Reach::Reviewed => Decider::Reviewer,
-                    Reach::Full => Decider::User,
-                };
-                Some(Question {
+                (session.reach != Reach::Sandbox).then(|| Question {
                     scope: format!("{}\n\nType into it:\n{chars}", session.command),
                     reason: "Type this into a command that runs outside the sandbox?".into(),
                     whole_tool: false,
-                    decider,
+                    decider: Decider::Reviewer,
                     secrets: Vec::new(),
                 })
             }
@@ -330,6 +320,7 @@ impl Tools {
         }
         let reach = match reach {
             Reach::Sandbox => self.by_rule(call).unwrap_or(reach),
+            Reach::Reviewed if wants_out(call).is_some_and(|(_, free)| free) => Reach::Full,
             allowed => allowed,
         };
         let sandbox = self
@@ -408,8 +399,8 @@ impl Tools {
             // The names OpenAI's models know from Codex.
             shell["properties"]["sandbox_permissions"] = json!({
                 "type": "string",
-                "enum": ["use_default", ESCALATED, ASK_USER],
-                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {ASK_USER} only when a command's output or the project's instructions say so, as for one that makes a sandbox of its own: it then runs with none of ours, which only the user can allow."),
+                "enum": ["use_default", ESCALATED, NO_SANDBOX],
+                "description": format!("Use {ESCALATED} to run this command outside the sandbox, which has to be allowed first. Use {NO_SANDBOX} only when a command's output or the project's instructions say so, as for one that makes a sandbox of its own: once allowed, it runs with none of ours at all."),
             });
             shell["properties"]["justification"] = json!({
                 "type": "string",
@@ -546,9 +537,11 @@ fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
 pub(crate) const VIEW_IMAGE: &str = "view_image";
 
 const ESCALATED: &str = "require_escalated";
-/// For a command that cannot run where the reviewer may let it: see
-/// [`SANDBOXES_ITSELF`] and [`runs_as_system`].
-const ASK_USER: &str = "require_user";
+/// For a command that cannot run in any sandbox, not even the one that keeps
+/// our data shut: see [`SANDBOXES_ITSELF`] and [`runs_as_system`].
+const NO_SANDBOX: &str = "no_sandbox";
+/// What that was called while only the user could allow it, as saved calls do.
+const REQUIRE_USER: &str = "require_user";
 
 /// What the system says when a command in a sandbox makes one of its own, as
 /// `swift build`, Homebrew and Xcode do. It allows only one.
@@ -559,7 +552,7 @@ const NESTED: [&str; 2] = [
 const SANDBOXES_ITSELF: &str = "[This command makes a sandbox of its own, which it cannot do \
     inside the gratefulagents sandbox. If it has an option to leave its own out, as swift build has \
     --disable-sandbox, use that. Otherwise run it again with sandbox_permissions set to \
-    require_user: the user decides, and it runs without the gratefulagents sandbox.]";
+    no_sandbox: once allowed, it runs without the gratefulagents sandbox.]";
 
 /// The program that `printed` says did not start, if it is one that macOS
 /// starts in no sandbox, whatever that allows: those that run with the rights
@@ -608,15 +601,16 @@ pub(crate) fn wants_out(call: &Call) -> Option<(String, bool)> {
 }
 
 impl Shell {
+    /// Whether it is to run with no sandbox at all.
     fn free(&self) -> bool {
-        self.sandbox_permissions.as_deref() == Some(ASK_USER)
+        matches!(
+            self.sandbox_permissions.as_deref(),
+            Some(NO_SANDBOX | REQUIRE_USER)
+        )
     }
 
     fn wants_out(&self) -> bool {
-        matches!(
-            self.sandbox_permissions.as_deref(),
-            Some(ESCALATED | ASK_USER)
-        )
+        self.free() || self.sandbox_permissions.as_deref() == Some(ESCALATED)
     }
 }
 
@@ -831,7 +825,7 @@ impl Tools {
             output.push_str(&format!(
                 "\n[macOS never starts {program} in a sandbox, as it runs with the system's own rights. \
                  Do without it if you can. Otherwise run this again with sandbox_permissions set \
-                 to {ASK_USER}: the user decides, and it runs without the gratefulagents sandbox.]"
+                 to {NO_SANDBOX}: once allowed, it runs without the gratefulagents sandbox.]"
             ));
         }
         Ok((status, output))

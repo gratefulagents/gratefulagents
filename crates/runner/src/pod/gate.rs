@@ -468,6 +468,7 @@ impl Shared {
         let about = turn.about();
         let instructions = review::Instructions {
             workspace: Some(&about),
+            data: None,
             user: turn.instructions.as_deref(),
             project: project.as_deref().ok(),
         };

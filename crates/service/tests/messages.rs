@@ -11,6 +11,7 @@ use rig_core::test_utils::MockHttpResponse;
 use runner_core::commands::{ended_in, session_of};
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::picture::{Message, Picture};
+use runner_core::rules;
 use serde_json::json;
 use service::{Run, Status};
 
@@ -295,6 +296,56 @@ async fn a_command_that_ends_after_the_turn_has_the_agent_go_on() {
     assert_eq!(finishes(&events), 2, "it is told once");
     let last = fixture.brain.asked(&Who::Agent).pop().unwrap();
     assert!(!last.knows("no longer running"), "{}", last.input());
+}
+
+/// Also where the command runs with no sandbox at all, as the user always lets
+/// it. They are not asked about each thing typed into it.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn typing_into_a_command_with_no_sandbox_is_the_reviewers_to_allow() {
+    const COMMAND: &str = "make explore";
+    let types = |id: &str, ask: &Ask, chars: &str| {
+        let session = session_of(&ask.output("start")).unwrap();
+        let arguments = json!({"session_id": session, "chars": chars, "yield_time_ms": 5000});
+        reply(&[call(id, "write_stdin", arguments)])
+    };
+    let fixture = Thinking::new(move |ask| match (&ask.who, ask.results) {
+        (Who::Reviewer, _) => {
+            let decision = match ask.knows("evil") {
+                true => "deny",
+                false => "allow",
+            };
+            says(&json!({"decision": decision, "reason": "So it is."}).to_string())
+        }
+        (_, 0) => {
+            let arguments = json!({"command": COMMAND, "tty": true, "yield_time_ms": 1000});
+            reply(&[call("start", "shell", arguments)])
+        }
+        (_, 1) => types("bad", ask, "evil\n"),
+        (_, 2) => types("good", ask, "click\n"),
+        _ => says("It works."),
+    })
+    .await;
+    let project = fixture.workspace.path();
+    let makefile = "explore:\n\t@read -r word; echo got $$word\n";
+    std::fs::write(project.join("Makefile"), makefile).unwrap();
+    let always = rules::offer(COMMAND, true).unwrap();
+    fixture.service.add_rules(project, always).unwrap();
+
+    let run = fixture.start("Try it").await;
+    let events = ended(&fixture, &run, 1).await;
+    let asked = |event: &Event| matches!(event, Event::Asked { .. });
+    assert!(!events.iter().any(asked), "{events:#?}");
+    let events = Vec::from_iter(&events);
+    let (status, told) = result(&events, "bad");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(told.contains("did not allow"), "{told}");
+    let (status, told) = result(&events, "good");
+    assert_eq!(status, ToolStatus::Ok, "{told}");
+    assert!(told.contains("got click"), "{told}");
+    let reviews = fixture.brain.asked(&Who::Reviewer);
+    assert_eq!(reviews.len(), 2, "each on its own, and not the command");
+    assert!(reviews.iter().all(|ask| ask.knows(COMMAND)));
 }
 
 /// As its turn ends is too late for the last reply and too early for the

@@ -169,11 +169,15 @@ pub async fn review<T: Tokens>(
     }))
 }
 
-/// The standing instructions the reviewer follows the limits of.
+/// What the reviewer goes by besides the user's words: the standing
+/// instructions it follows the limits of, and what it is to guard.
 #[derive(Clone, Copy, Default)]
 pub struct Instructions<'a> {
     /// Ours, of the folder the run works in.
     pub workspace: Option<&'a str>,
+    /// The folder of our own data, which no sandbox keeps from a command that
+    /// cannot run in one.
+    pub data: Option<&'a Path>,
     /// The user's, for every project.
     pub user: Option<&'a str>,
     /// The project's AGENTS.md.
@@ -246,6 +250,7 @@ fn input(
         "user_instructions": instructions.user,
         "project_instructions": instructions.project,
         "about_workspace": instructions.workspace,
+        "gratefulagents_data": instructions.data,
         "action": action,
     });
     serde_json::to_string_pretty(&input).unwrap_or_else(|_| Value::Null.to_string())
@@ -285,6 +290,14 @@ mod tests {
             many.extend([no(), yes()]);
         }
         assert!(refused_too_often(&many), "too many in all");
+    }
+
+    #[test]
+    fn the_reviewer_guards_what_no_sandbox_does() {
+        let port = crate::sandbox::REMOTE_PORT.to_string();
+        for guarded in ["gratefulagents_data", "no_sandbox", "write_stdin", &port] {
+            assert!(POLICY.contains(guarded), "{guarded}");
+        }
     }
 
     #[test]
@@ -343,6 +356,7 @@ mod tests {
         ];
         let instructions = Instructions {
             workspace: Some("It is a copy."),
+            data: Some(Path::new("/home/ours")),
             user: Some("Never push to main."),
             project: Some("Be careful."),
         };
@@ -354,6 +368,7 @@ mod tests {
         assert_eq!(input["project_instructions"], "Be careful.");
         assert_eq!(input["user_instructions"], "Never push to main.");
         assert_eq!(input["about_workspace"], "It is a copy.");
+        assert_eq!(input["gratefulagents_data"], "/home/ours");
         assert_eq!(input["action"]["arguments"], call.arguments);
         for unseen in ["SYSTEM", "I read", "user-approves"] {
             assert!(!text.contains(unseen), "{text}");
