@@ -8,6 +8,7 @@ name = "gratefulagents"
 path = "src/main.rs"
 
 [dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
 anyhow = "1.0.105"
 api = { version = "0.1.0", path = "../api" }
 gpui-kit = { version = "1", features = ["syntect"] }
