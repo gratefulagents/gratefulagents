@@ -1694,6 +1694,7 @@ dependencies = [
  "ignore",
  "keyring",
  "nucleo-matcher",
+ "qrcodegen",
  "rig-core",
  "runner-core",
  "serde",
@@ -6537,6 +6538,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6952,6 +6959,21 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "remote"
+version = "0.1.0"
+dependencies = [
+ "api",
+ "aws-lc-rs",
+ "axum",
+ "markdown",
+ "reqwest 0.13.5",
+ "runner-core",
+ "serde",
+ "serde_json",
+ "tokio",
+]
 
 [[package]]
 name = "renderdoc-sys"
@@ -7846,6 +7868,7 @@ dependencies = [
  "dirs 7.0.0",
  "futures-util",
  "nix",
+ "remote",
  "reqwest 0.13.5",
  "rig-core",
  "runner-core",

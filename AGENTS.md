@@ -4,6 +4,7 @@ A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a 
 
 - `crates/runner-core`: the agent's loop, its tools, the sandbox, the reviewer and ChatGPT or Claude Code (through `rig-core`). Runs on the Mac and in pods.
 - `crates/service`: runs on this Mac, in SQLite.
+- `crates/remote`: the web app for phones and tablets, which `service` serves.
 - `crates/api`: the types that the server, its clients and pods share, the client, and the tests any server has to pass (`contract.rs`).
 - `crates/server` (Postgres) and `crates/operator` (kube-rs): the cloud, in one process.
 - `crates/runner`: the command line, and what runs in a pod.

@@ -1,0 +1,105 @@
+# Plan: runs on a phone or iPad
+
+December 23, 2026 · Step 1 is built. It has not been tried through Tailscale or on a real iPhone yet: see [Try step 1](#try-step-1).
+
+A web app to follow, steer and start runs from an iPhone, an iPad or any browser. **This Mac** and **Cloud** each serve it for their own runs, and neither needs the other.
+
+| | This Mac | Cloud |
+| --- | --- | --- |
+| Served by | `gratefulagents-background` | The cloud server |
+| Address | A private one, through Tailscale | The server's own, over HTTPS |
+| Shows | Runs on this Mac | Runs in the cloud |
+| Keeps its paired phones in | SQLite, on the Mac | Postgres |
+| Works while | The Mac is awake and online | The server is up, also with the Mac off |
+
+The page and its rules are the same code in both, as Slack already is (`crates/slack`). Each place is turned on, paired and turned off by itself. Someone who uses both has two icons on the phone, and a phone paired with one can do nothing in the other. One merged list is left out on purpose: one place would have to hold the sign-in to the other.
+
+## Reaching the Mac without a server
+
+Something has to give the Mac an address. A phone cannot open a laptop from outside the home network by itself, and iOS allows notifications only for pages served over HTTPS. [Tailscale](https://tailscale.com/pricing) solves both and is free for personal use.
+
+1. `gratefulagents-background` listens on port 47319 of `127.0.0.1` and nowhere else. It already outlasts the app, and stays while remote is on, as it does for Slack.
+2. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) gives that port an address such as `https://my-mac.example.ts.net:47319`. Only devices in the user's own Tailscale network can open it, from anywhere. Turning remote on in Settings runs the command, and Settings shows what Tailscale says if something is missing. The number is the same outside, so it replaces nothing else served there, and Tailscale cannot open it to the public: it does that [on ports 443, 8443 and 10000 only](https://tailscale.com/docs/features/tailscale-funnel).
+3. Notifications go from the Mac to Apple directly.
+
+Left out, and why:
+
+- **The Mac's address at home**, such as `http://192.168.1.20`. Without HTTPS there are no notifications, and the phone's sign-in would cross the network unencrypted.
+- **A relay through our cloud server.** The Mac would need the server, and whoever controls the server could command the Mac.
+- **A private socket instead of a port.** Tailscale's Mac app [cannot connect to one](https://github.com/tailscale/tailscale/issues/21900).
+- **Cloudflare Tunnel** as the default. It works with a domain of your own, but the address is public. Settings could later take any HTTPS address that leads to the port. Quick tunnels are [for testing only](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/).
+
+## Pairing
+
+1. In Settings → **Remote**, turn it on for **This Mac**, or for **Cloud** from step 4 on, then choose **Connect a device**. That shows a QR code, good once and for 10 minutes. **Cancel** ends it sooner.
+2. The phone's camera opens the address. The code comes after a `#`, so it is not sent or logged with the page. The page trades it for a sign-in of this phone's own.
+3. The sign-in is a cookie that no script can read. When the user adds the page to the Home Screen, iOS 17.2 and later [copies cookies and nothing else](https://webkit.org/blog/14787/webkit-features-in-safari-17-2/), so the phone stays signed in.
+4. Settings lists the paired phones and when each was last seen. **Remove** ends a sign-in at once, with whatever that phone has open. Only a digest of each sign-in is kept.
+
+## What a phone may do
+
+| From the phone | Only in the Mac app |
+| --- | --- |
+| Follow runs and read conversations | Always allow, which on the Mac saves a lasting rule |
+| Write to a run, from step 2 also with pictures | Type in secrets |
+| Allow once, or deny | Accounts, tokens, settings and pairing |
+| Stop a run | Delete a run, take changes back, move a run |
+| From step 2, start a run and see what it changed | |
+
+On the Mac a new run starts only in a folder that had one before, in a copy of its own from the last commit. The phone picks from that list, and any other folder is refused. In the cloud it starts on a repository used before, or on one typed as `owner/name`.
+
+## Safety
+
+- **Off until turned on**, in each place by itself.
+- **The phone has routes of its own**, under `/remote`. Its sign-in does nothing on `/v1`, which hands out the GitHub and model tokens. An ingress can publish the phone's routes and leave `/v1` closed.
+- **Agents are kept out.** A sandboxed command may connect to any port on this machine, and listen on any that is free. It could try to answer its own run's question, or pose as the web app to collect a phone's sign-in. Both sandbox policies shut the port, as they shut the background process's socket. The stricter one, which commands run under by themselves, also hides the key that Tailscale's Mac app takes orders with: a command could otherwise have it lead phones to itself. Even without that, the port shows no run and takes no request without a phone's sign-in.
+- **An answer names its question** by the number of its event, as Slack's buttons do, because a later question can reuse a call's id. A question that asks for secrets, or cannot be shown exactly and in full, can only be denied from the phone.
+- **What an agent writes is not trusted.** Replies are made into HTML by the `markdown` crate, which shows raw HTML as text and drops unsafe links. Everything else is set as text. The page may load scripts, pictures and data only from its own address, so a reply cannot send anything elsewhere by itself.
+- **Other sites cannot act for the phone.** The cookie is `SameSite=Strict`, and any request the browser does not say comes from the page itself (`Sec-Fetch-Site`) is refused.
+- **Notifications** say the run's title and what happened, never a command or code.
+
+## What gets built
+
+| Where | What |
+| --- | --- |
+| `crates/remote`, new | The page, the phone's routes, pairing, notifications, and the tests both places have to pass |
+| `crates/service` | The Mac's side (`phones`), over SQLite, and the listener in the background process beside Slack's |
+| `crates/server` | The cloud's side, over Postgres, and `/v1/remote` for the app's settings |
+| `crates/runner-core` | The sandbox rule for the port, and the words for tool calls (`words`), which moved here from `crates/desktop` so that both say the same |
+| `crates/desktop` | Settings → Remote, with the QR code |
+| `deploy/chart` | An optional ingress for the phone's routes |
+
+- **One small trait for both places:** watch the runs, watch one, write, answer, stop, start, and so on. `api::Server` has 56 methods, most of them for pods, accounts and settings, so the Mac does not take it on.
+- **The phone gets rows, not events.** Saved events carry the provider's own copy of each reply, and long outputs. Rust folds them into what is shown: a message, a reply, one line for a tool call, a question, how a turn ended. The rules are then tested with the rest, and little goes over a mobile connection. A long output comes when it is opened.
+- **The page is plain HTML, CSS and JavaScript**, compiled into the program, with no npm and no build step. GPUI runs in browsers too, but the app's screens call SQLite, files and processes themselves and are laid out for windows at least 720 points wide. The phone's screens would have to be written either way.
+- **Dependencies:** `markdown`, which is in `Cargo.lock` through GPUI's components, and `qrcodegen`, a small new one for the QR code. `aws-lc-rs` has the cryptography notifications need.
+
+## Steps
+
+Each step can be used by itself. It ends with the checks in `AGENTS.md` and a look at the page in a browser, at the sizes of an iPhone and an iPad.
+
+1. **Follow and steer runs on this Mac.** Built: pairing, the list of runs, the live conversation, writing, allow once or deny, and stop.
+2. **Start and review runs.** New runs, pictures, and what a run changed, file by file.
+3. **Notifications** when a run is done, fails or needs an answer, but not while the user is at the app on the Mac. What counts as news moves out of `crates/desktop/src/notify.rs`, so that the app, the Mac and the cloud agree.
+4. **Cloud.** The same page from the server, its tab in Settings, and the ingress. With several copies of the server, one sends the notifications, as one listens to Slack now.
+5. **Comfort.** Keep the Mac awake while a run works, and start at login.
+
+## Limits
+
+- A sleeping Mac cannot be reached, and closing the lid usually puts it to sleep. The page then says so, rather than showing old runs as live.
+- After a restart the app has to be opened once, as for Slack, until step 5.
+- It needs iOS or iPadOS 17.2 or later.
+- HTTPS certificates are on public record, so the Mac's name in Tailscale can be looked up. Its address stays closed to anyone else.
+
+## Try step 1
+
+1. Install Tailscale on the Mac, the iPhone and the iPad, and sign in to the same account on each. In its admin page, turn on MagicDNS and HTTPS certificates.
+2. In gratefulagents, open Settings (⌘,) → **Remote** and turn it on. If something is missing, it says what, with a link.
+3. Choose **Connect a device** and scan the code with the iPhone's camera. In Safari, use Share → **Add to Home Screen**.
+
+Then check what only a real iPhone can show. If one of these fails, this plan changes before step 2:
+
+- The page opened from the Home Screen is still signed in.
+- A reply appears word by word, not all at once at the end.
+- The page catches up by itself after the phone was locked for a while.
+- The keyboard leaves the message box in view.

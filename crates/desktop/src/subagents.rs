@@ -12,6 +12,7 @@ use runner_core::commands::session_of;
 use runner_core::event::{Call, Event, Outcome, Sender, ToolStatus};
 use runner_core::subagents::{self as engine, TOOL};
 use runner_core::tools::visible;
+use runner_core::words::{quoted, sentence};
 
 use crate::theme::{self, Spinner};
 use crate::tool::Tool;
@@ -606,15 +607,8 @@ pub fn first_line(text: &str) -> SharedString {
         .chars()
         .filter(|letter| !matches!(letter, '*' | '`'))
         .collect();
-    let line = crate::theme::quoted(&visible(&line));
+    let line = quoted(&visible(&line));
     line.into()
-}
-
-/// `text` with a capital letter first.
-fn sentence(text: &str) -> String {
-    let mut rest = text.chars();
-    let first = rest.next().into_iter().flat_map(char::to_uppercase);
-    first.chain(rest).collect()
 }
 
 #[cfg(test)]

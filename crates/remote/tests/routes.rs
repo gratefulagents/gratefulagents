@@ -1,0 +1,453 @@
+//! What a phone's browser gets from a place over HTTP, and what it does not.
+
+mod common;
+
+use std::time::Duration;
+
+use api::Status;
+use common::{Did, Memory, reply, run, shell};
+use remote::Run;
+use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use runner_core::event::{Event, Outcome, ToolStatus};
+use serde_json::{Value, json};
+
+/// All that a phone needs a sign-in for.
+const ROUTES: [(&str, &str); 7] = [
+    ("GET", "/remote/runs"),
+    ("GET", "/remote/runs/a"),
+    ("GET", "/remote/runs/a/calls/1.0"),
+    ("GET", "/remote/runs/a/images/x"),
+    ("POST", "/remote/runs/a/messages"),
+    ("POST", "/remote/runs/a/answer"),
+    ("POST", "/remote/runs/a/stop"),
+];
+
+fn asked(id: &str, scope: &str) -> Event {
+    Event::Asked {
+        call_id: id.into(),
+        tool: "shell".into(),
+        scope: scope.into(),
+        reason: "Run this command with your full permissions?".into(),
+        secrets: Vec::new(),
+    }
+}
+
+/// The page, open in a phone's browser.
+struct Phone {
+    http: Client,
+    url: String,
+    cookie: Option<String>,
+}
+
+impl Phone {
+    fn new(url: &str) -> Self {
+        Self {
+            http: Client::new(),
+            url: url.into(),
+            cookie: None,
+        }
+    }
+
+    /// One that was let in as `name`.
+    async fn paired(memory: &Memory, url: &str, name: &str) -> Self {
+        let mut phone = Self::new(url);
+        let pair = json!({"code": memory.code(), "name": name});
+        let response = phone.post("/remote/pair", pair).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        phone.cookie = Some(cookie(&response).split(';').next().unwrap().into());
+        phone
+    }
+
+    fn ask(&self, method: &str, path: &str) -> RequestBuilder {
+        let method = Method::from_bytes(method.as_bytes()).unwrap();
+        let ask = self.http.request(method, format!("{}{path}", self.url));
+        let ask = ask.header("sec-fetch-site", "same-origin");
+        match &self.cookie {
+            Some(cookie) => ask.header("cookie", format!("other=1; {cookie}")),
+            None => ask,
+        }
+    }
+
+    async fn get(&self, path: &str) -> Response {
+        self.ask("GET", path).send().await.unwrap()
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Response {
+        let ask = self.ask("POST", path).body(body.to_string());
+        ask.send().await.unwrap()
+    }
+
+    async fn follow(&self, path: &str) -> Lines {
+        let response = self.get(path).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        Lines {
+            response,
+            rest: String::new(),
+        }
+    }
+}
+
+fn cookie(response: &Response) -> String {
+    let cookie = response.headers().get("set-cookie").expect("a cookie");
+    cookie.to_str().unwrap().to_owned()
+}
+
+/// What goes wrong, as the page is told.
+async fn wrong(response: Response) -> (StatusCode, String) {
+    let status = response.status();
+    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    (status, body["message"].as_str().unwrap().to_owned())
+}
+
+/// What a phone follows, line by line.
+struct Lines {
+    response: Response,
+    rest: String,
+}
+
+impl Lines {
+    /// The next one, or None once there are no more.
+    async fn next(&mut self) -> Option<Value> {
+        let next = async {
+            loop {
+                if let Some((line, rest)) = self.rest.split_once('\n') {
+                    let line = serde_json::from_str(line);
+                    self.rest = rest.to_owned();
+                    if let Ok(line) = line {
+                        return Some(line);
+                    }
+                    continue;
+                }
+                let more = self.response.chunk().await.ok().flatten()?;
+                self.rest.push_str(std::str::from_utf8(&more).unwrap());
+            }
+        };
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, next).await.expect("a line")
+    }
+
+    /// The next ones up to one that `is` what is waited for.
+    async fn until(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            let line = self.next().await.expect("more lines");
+            if is(&line) {
+                return line;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_code_lets_one_phone_in_once() {
+    let (memory, _did) = Memory::new();
+    let url = memory.serve(0).await;
+    let phone = Phone::new(&url);
+    let pair = |code: &str| {
+        // Its name must not read as anything else in Settings.
+        let name = format!("My\n iPhone\u{202e} {}", "x".repeat(99));
+        phone.post("/remote/pair", json!({"code": code, "name": name}))
+    };
+    let code = memory.code();
+    for bad in ["", "0", &code[1..], &code.to_uppercase()] {
+        assert_eq!(pair(bad).await.status(), StatusCode::UNAUTHORIZED);
+    }
+    let response = pair(&code).await;
+    let cookie = cookie(&response);
+    let (sign_in, rest) = cookie.split_once(';').unwrap();
+    assert_eq!(sign_in.len(), "__Host-phone=".len() + 64);
+    assert_eq!(
+        rest,
+        " Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=34560000"
+    );
+    assert_eq!(pair(&code).await.status(), StatusCode::UNAUTHORIZED);
+    let phones = memory.phones();
+    assert_eq!(phones.len(), 1);
+    assert!(phones[0].starts_with("My iPhone\\u{202e} xxx"));
+    assert_eq!(phones[0].chars().count(), 40);
+
+    // Using it keeps it for as long again.
+    let phone = Phone {
+        cookie: Some(sign_in.into()),
+        ..phone
+    };
+    let runs = phone.get("/remote/runs").await;
+    assert_eq!(self::cookie(&runs), cookie);
+}
+
+#[tokio::test]
+async fn without_a_sign_in_there_is_nothing_to_see_or_do() {
+    let (memory, mut did) = Memory::new();
+    memory.add(run("a"), vec![reply("", vec![shell("x", "ls")])]);
+    let mut phone = Phone::new(&memory.serve(0).await);
+    let made_up = format!("__Host-phone={}", remote::secret());
+    for cookie in [None, Some("__Host-phone=".into()), Some(made_up)] {
+        phone.cookie = cookie;
+        for (method, path) in ROUTES {
+            for path in [path.to_owned(), path.replace("runs/a", "runs/b")] {
+                let response = phone.ask(method, &path).send().await.unwrap();
+                let expected = "This device is not connected.".to_owned();
+                assert_eq!(
+                    wrong(response).await,
+                    (StatusCode::UNAUTHORIZED, expected),
+                    "{path}"
+                );
+            }
+        }
+    }
+    assert!(did.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn no_other_site_can_act_for_a_phone() {
+    let (memory, mut did) = Memory::new();
+    memory.add(run("a"), vec![reply("", vec![shell("x", "ls")])]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let code = memory.code();
+    let routes = ROUTES.into_iter().chain([("POST", "/remote/pair")]);
+    for (method, path) in routes {
+        for from in [None, Some("cross-site"), Some("same-site"), Some("none")] {
+            let ask = phone.ask(method, path).body(
+                json!({"code": code, "name": "x", "text": "x", "event": 2, "yes": true})
+                    .to_string(),
+            );
+            let mut ask = ask.build().unwrap();
+            ask.headers_mut().remove("sec-fetch-site");
+            if let Some(from) = from {
+                let from = from.parse().unwrap();
+                ask.headers_mut().insert("sec-fetch-site", from);
+            }
+            let response = phone.http.execute(ask).await.unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{path} from {from:?}"
+            );
+        }
+    }
+    assert!(did.try_recv().is_err());
+    assert_eq!(memory.phones(), ["iPhone"]);
+    // The page itself has to open from a link, such as the one in the code.
+    let page = phone.http.get(&url).send().await.unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_page_loads_nothing_from_elsewhere() {
+    let (memory, _did) = Memory::new();
+    let url = memory.serve(0).await;
+    let phone = Phone::new(&url);
+    for (path, kind, cache) in [
+        ("/", "text/html; charset=utf-8", "no-cache"),
+        ("/app.css", "text/css", "no-cache"),
+        ("/app.js", "text/javascript", "no-cache"),
+        ("/worker.js", "text/javascript", "no-cache"),
+        ("/app.webmanifest", "application/manifest+json", "no-cache"),
+        ("/icon.png", "image/png", "no-cache"),
+        ("/icon-large.png", "image/png", "no-cache"),
+        ("/remote/runs", "application/json", "no-store"),
+    ] {
+        let response = phone.get(path).await;
+        let header = |name| response.headers()[name].to_str().unwrap();
+        assert_eq!(
+            (header("content-type"), header("cache-control")),
+            (kind, cache),
+            "{path}"
+        );
+        let policy = header("content-security-policy");
+        assert!(policy.starts_with("default-src 'none';"), "{path}");
+        assert!(!policy.contains("unsafe") && !policy.contains("http"));
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert_eq!(header("x-content-type-options"), "nosniff");
+        assert_eq!(header("referrer-policy"), "no-referrer");
+    }
+    // Which would run nothing that is written into it.
+    let html = phone.get("/").await.text().await.unwrap();
+    for inline in ["<style", "style=", "onclick", "<script>", "{build}"] {
+        assert!(!html.contains(inline), "{inline}");
+    }
+}
+
+#[tokio::test]
+async fn a_phone_sees_the_runs_as_they_change() {
+    let (memory, _did) = Memory::new();
+    memory.add(run("a"), vec![]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut runs = phone.follow("/remote/runs").await;
+    let first = runs.next().await.unwrap();
+    assert_eq!(first["place"], "Sample Mac");
+    assert_eq!(
+        first["runs"][0],
+        json!({"id": "a", "title": "Run a", "project": "calculator", "folder": "~/calculator",
+               "status": "running", "asks": false, "words": "working",
+               "updated_at": 1_800_000_000_000_i64})
+    );
+    // The page can tell that there is a newer one of it.
+    let html = phone.get("/").await.text().await.unwrap();
+    let build = first["page"].as_str().unwrap();
+    assert!(html.contains(&format!("<meta name=\"build\" content=\"{build}\" />")));
+
+    // A run at work saves something all the time, which shows by the minute.
+    memory.set("a", |run| run.updated_at += 30_000);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    memory.set("a", |run| run.asks = true);
+    let next = runs.next().await.unwrap();
+    assert_eq!(next["runs"][0]["words"], "needs your answer");
+    assert_eq!(next["runs"][0]["updated_at"], 1_800_000_000_000_i64);
+
+    // Nothing in a title may hide or reorder what is around it.
+    memory.add(
+        Run {
+            title: "x\u{202e}y".into(),
+            ..run("b")
+        },
+        vec![],
+    );
+    let next = runs.next().await.unwrap();
+    assert_eq!(next["runs"][1]["title"], "x\\u{202e}y");
+}
+
+#[tokio::test]
+async fn a_phone_follows_a_run_and_steers_it() {
+    let (memory, mut did) = Memory::new();
+    memory.add(run("a"), vec![Event::user("Ship it")]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut lines = phone.follow("/remote/runs/a").await;
+    let first = lines.next().await.unwrap();
+    assert_eq!(first["run"]["title"], "Run a");
+    assert_eq!(
+        first["rows"],
+        json!({"at": 0, "now": [{"is": "said", "text": "Ship it", "images": []}]})
+    );
+    assert_eq!(first["waiting"], json!([]));
+
+    memory.live("a", "On *it*");
+    let live = lines.next().await.unwrap();
+    assert_eq!(
+        live,
+        json!({"live": {"at": 0, "now": ["<p>On <em>it</em></p>"]}})
+    );
+    memory.save("a", reply("On *it*", vec![shell("x", "make deploy")]));
+    memory.save("a", asked("x", "make deploy"));
+    memory.set("a", |run| run.status = Status::Asking);
+    let asks = lines
+        .until(|line| line["rows"]["now"][1]["is"] == "asked")
+        .await;
+    assert_eq!(asks["rows"]["now"][1]["scope"], "make deploy");
+    assert!(!asks.to_string().contains("for the provider alone"));
+
+    // An answer goes to the question it was given for, and to no other.
+    let answer = |event, yes| {
+        let answer = json!({"event": event, "yes": yes});
+        phone.post("/remote/runs/a/answer", answer)
+    };
+    assert_eq!(answer(2, true).await.status(), StatusCode::CONFLICT);
+    assert_eq!(answer(3, true).await.status(), StatusCode::OK);
+    let text = json!({"text": "Then tell me"});
+    let sent = phone.post("/remote/runs/a/messages", text).await;
+    assert_eq!(sent.status(), StatusCode::OK);
+    let stopped = phone.ask("POST", "/remote/runs/a/stop").send().await;
+    assert_eq!(stopped.unwrap().status(), StatusCode::OK);
+    for expected in [
+        Did::Answer(3, true),
+        Did::Send("Then tell me".into()),
+        Did::Stop,
+    ] {
+        assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
+    }
+
+    memory.wait("a", &["Then tell me"]);
+    let waits = lines.until(|line| !line["waiting"].is_null()).await;
+    assert_eq!(waits["waiting"], json!(["Then tell me"]));
+    memory.delete("a");
+    while lines.next().await.is_some() {}
+    let gone = phone.get("/remote/runs/a").await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_long_run_comes_from_its_end() {
+    let (memory, _did) = Memory::new();
+    let events = (0..300).map(|at| reply(&at.to_string(), vec![])).collect();
+    memory.add(run("a"), events);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let first = async |path: &str| {
+        let rows = phone.follow(path).await.next().await.unwrap()["rows"].take();
+        (rows["at"].clone(), rows["now"].as_array().unwrap().len())
+    };
+    assert_eq!(first("/remote/runs/a").await, (json!(240), 60));
+    assert_eq!(first("/remote/runs/a?from=40").await, (json!(40), 260));
+    let wrong = phone.get("/remote/runs/a?from=x").await;
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_step_and_an_image_can_be_looked_at() {
+    let (memory, _did) = Memory::new();
+    let image = memory.image();
+    let looked = Event::ToolResult {
+        call_id: "x".into(),
+        status: ToolStatus::Ok,
+        output: "two files".into(),
+        images: vec![image.clone()],
+        subagent: None,
+    };
+    memory.add(run("a"), vec![reply("", vec![shell("x", "ls")]), looked]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let opened = phone.get("/remote/runs/a/calls/1.0").await;
+    let opened: Value = serde_json::from_str(&opened.text().await.unwrap()).unwrap();
+    assert_eq!(opened["output"], "two files");
+
+    let path = format!("/remote/runs/a/images/{}", image.id);
+    let shown = phone.get(&path).await;
+    assert_eq!(shown.headers()["content-type"], "image/png");
+    let cached = shown.headers()["cache-control"].to_str().unwrap();
+    assert!(cached.starts_with("private"));
+    assert_eq!(shown.bytes().await.unwrap().len() as u64, image.bytes);
+
+    for missing in [
+        "/remote/runs/a/calls/1.1",
+        "/remote/runs/a/images/x",
+        "/remote/runs/b/calls/1.0",
+        "/remote/runs/b",
+    ] {
+        let (status, message) = wrong(phone.get(missing).await).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
+        assert!(!message.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_phone_that_was_removed_hears_nothing_more() {
+    let (memory, mut did) = Memory::new();
+    memory.add(run("a"), vec![Event::user("Go")]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let other = Phone::paired(&memory, &url, "iPad").await;
+    let mut open = [
+        phone.follow("/remote/runs").await,
+        phone.follow("/remote/runs/a").await,
+    ];
+    let mut others = other.follow("/remote/runs/a").await;
+    for lines in open.iter_mut().chain([&mut others]) {
+        lines.next().await.unwrap();
+    }
+    memory.remove("iPhone");
+    for lines in &mut open {
+        assert_eq!(lines.next().await, None);
+    }
+    for (method, path) in ROUTES {
+        let response = phone.ask(method, path).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+    assert!(did.try_recv().is_err());
+    // The other one goes on.
+    let outcome = Outcome::Stopped;
+    memory.save("a", Event::Finished { outcome });
+    let line = others.next().await.unwrap();
+    assert_eq!(line["rows"]["now"][0]["text"], "Stopped");
+}

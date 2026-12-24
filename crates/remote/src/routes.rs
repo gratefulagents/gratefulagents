@@ -1,0 +1,392 @@
+//! The phone's routes, over any [`Place`].
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use api::{Code, Error, Json, Result, Status, lines};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::{get, post};
+use runner_core::tools::visible;
+use runner_core::words::quoted;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::rows::opened;
+use crate::{Change, Conversation, Place, Run, digest, not_paired, page, secret};
+
+/// The cookie with a phone's sign-in. Browsers keep one of such a name only
+/// for the very address that set it, over HTTPS.
+const COOKIE: &str = "__Host-phone";
+/// How long one is kept unless the phone is used: as long as browsers allow.
+const KEPT: Duration = Duration::from_secs(400 * 24 * 60 * 60);
+/// How often a run that changes all the time is sent again.
+const EVERY: Duration = Duration::from_millis(120);
+/// How many runs are listed.
+const RUNS: usize = 100;
+/// More than anyone writes on a phone.
+const LONGEST: usize = 1 << 20;
+
+/// The page and its routes, for the runs of `place`. It has to be reached over
+/// HTTPS, or a browser neither keeps the sign-in nor says who asks.
+pub fn router<P: Place>(place: Arc<P>) -> Router {
+    let phone = Router::new()
+        .route("/remote/pair", post(pair::<P>))
+        .route("/remote/runs", get(runs::<P>))
+        .route("/remote/runs/{run}", get(run::<P>))
+        .route("/remote/runs/{run}/calls/{call}", get(call::<P>))
+        .route("/remote/runs/{run}/images/{image}", get(image::<P>))
+        .route("/remote/runs/{run}/messages", post(message::<P>))
+        .route("/remote/runs/{run}/answer", post(answer::<P>))
+        .route("/remote/runs/{run}/stop", post(stop::<P>))
+        .layer(DefaultBodyLimit::max(LONGEST))
+        .layer(middleware::from_fn(from_the_page))
+        .with_state(place);
+    phone
+        .merge(page::router())
+        .layer(middleware::map_response(guarded))
+}
+
+/// Refuse what another site had a phone's browser send.
+async fn from_the_page(request: Request, next: Next) -> Result<Response> {
+    let from = request.headers().get("sec-fetch-site");
+    if from.is_none_or(|from| from != "same-origin") {
+        let message = "Open this address in a browser over HTTPS.";
+        return Err(Error::new(Code::Forbidden, message));
+    }
+    Ok(next.run(request).await)
+}
+
+/// Let the page load nothing from elsewhere, and be shown in no other.
+async fn guarded(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    let mut set = |name: header::HeaderName, value: &'static str| {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    };
+    set(
+        header::CONTENT_SECURITY_POLICY,
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
+         connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'",
+    );
+    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    set(header::REFERRER_POLICY, "no-referrer");
+    set(header::CACHE_CONTROL, "no-store");
+    response
+}
+
+/// A phone that is let in, with its sign-in.
+struct Phone {
+    id: String,
+    sign_in: String,
+}
+
+impl<P: Place> FromRequestParts<Arc<P>> for Phone {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, place: &Arc<P>) -> Result<Self> {
+        let cookies = parts.headers.get_all(header::COOKIE).iter();
+        let sign_in = cookies
+            .filter_map(|cookies| cookies.to_str().ok())
+            .flat_map(|cookies| cookies.split(';'))
+            .filter_map(|cookie| cookie.trim().split_once('='))
+            .find_map(|(name, value)| (name == COOKIE).then(|| value.to_owned()))
+            .ok_or_else(not_paired)?;
+        let id = place.phone(&digest(&sign_in)).await?;
+        Ok(Self { id, sign_in })
+    }
+}
+
+/// Has the browser keep `sign_in`, from now on.
+fn keep(sign_in: &str, response: &mut Response) {
+    let cookie = format!(
+        "{COOKIE}={sign_in}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+        KEPT.as_secs()
+    );
+    let cookie = HeaderValue::from_str(&cookie).expect("a sign-in is plain letters");
+    response.headers_mut().insert(header::SET_COOKIE, cookie);
+}
+
+#[derive(Deserialize)]
+struct Pair {
+    code: String,
+    /// What the page thinks the phone is, such as "iPad".
+    name: String,
+}
+
+async fn pair<P: Place>(
+    State(place): State<Arc<P>>,
+    Json(Pair { code, name }): Json<Pair>,
+) -> Result<Response> {
+    let name: String = quoted(&visible(&name)).chars().take(40).collect();
+    let name = match name.as_str() {
+        "" => "A device",
+        name => name,
+    };
+    let sign_in = secret();
+    place.pair(&code, name, &digest(&sign_in)).await?;
+    let mut response = done();
+    keep(&sign_in, &mut response);
+    Ok(response)
+}
+
+/// What the list of runs is told by.
+#[derive(Clone, PartialEq, Serialize)]
+struct Listed {
+    /// Where they are, as the user calls it.
+    place: String,
+    /// Which build of the page fits this one.
+    page: &'static str,
+    runs: Vec<ListedRun>,
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+struct ListedRun {
+    #[serde(flatten)]
+    run: Run,
+    /// How it is, when it is not simply done.
+    words: Option<&'static str>,
+}
+
+impl ListedRun {
+    fn new(mut run: Run) -> Self {
+        // Each thing it saves changes when, which shows by the minute.
+        run.updated_at -= run.updated_at.rem_euclid(60_000);
+        for name in [&mut run.title, &mut run.project, &mut run.folder] {
+            *name = visible(name);
+        }
+        let words = run.status.words(run.asks);
+        Self { run, words }
+    }
+}
+
+async fn runs<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Response> {
+    let mut runs = place.watch_runs().await?;
+    let (sender, receiver) = mpsc::channel(1);
+    let name = place.name();
+    let list = {
+        let sender = sender.clone();
+        async move {
+            let mut sent = None;
+            while let Some(runs) = runs.recv().await {
+                let now = Listed {
+                    place: name.clone(),
+                    page: page::build(),
+                    runs: runs.into_iter().take(RUNS).map(ListedRun::new).collect(),
+                };
+                if sent.as_ref() != Some(&now) {
+                    sent = Some(now.clone());
+                    if sender.send(now).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    };
+    follow(place, phone.id, sender, list);
+    let mut response = lines(receiver);
+    // A phone that is used stays signed in.
+    keep(&phone.sign_in, &mut response);
+    Ok(response)
+}
+
+/// What a run is followed by.
+#[derive(Serialize)]
+struct Followed {
+    /// How it is now, if that changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run: Option<ListedRun>,
+    #[serde(flatten)]
+    change: Change,
+}
+
+async fn run<P: Place>(
+    State(place): State<Arc<P>>,
+    phone: Phone,
+    Named { run, .. }: Named,
+    Start(from): Start,
+) -> Result<Response> {
+    let mut updates = place.watch_run(&run).await?;
+    let mut runs = place.watch_runs().await?;
+    let (sender, receiver) = mpsc::channel(1);
+    let watch = {
+        let sender = sender.clone();
+        async move {
+            let mut shown = Conversation::new(from);
+            let (mut known, mut news): (Option<ListedRun>, _) = (None, false);
+            let mut next = Instant::now();
+            loop {
+                tokio::select! {
+                    // How the run is comes first: its calls are told by that.
+                    biased;
+                    listed = runs.recv() => {
+                        // It is gone with the rest, or was deleted.
+                        let now = listed.into_iter().flatten().find(|listed| listed.id == run);
+                        let Some(now) = now.map(ListedRun::new) else {
+                            return;
+                        };
+                        let status = now.run.status;
+                        shown.set_at_work(matches!(status, Status::Running | Status::Asking));
+                        news |= known.as_ref() != Some(&now);
+                        known = Some(now);
+                    }
+                    update = updates.recv() => match update {
+                        Some(update) => shown.update(update),
+                        None => return,
+                    },
+                    () = tokio::time::sleep_until(next), if shown.is_whole() && (news || shown.is_due()) => {
+                        let now = Followed {
+                            run: known.clone().filter(|_| std::mem::take(&mut news)),
+                            change: shown.change(),
+                        };
+                        if now.run.is_none() && now.change == Change::default() {
+                            continue;
+                        }
+                        if sender.send(now).await.is_err() {
+                            return;
+                        }
+                        next = Instant::now() + EVERY;
+                    }
+                }
+            }
+        }
+    };
+    follow(place, phone.id, sender, watch);
+    Ok(lines(receiver))
+}
+
+/// Let `work` send what `sender` does until it is done, the phone went away, or
+/// it is let in no more.
+fn follow<P: Place, T: Send + 'static>(
+    place: Arc<P>,
+    phone: String,
+    sender: mpsc::Sender<T>,
+    work: impl Future<Output = ()> + Send + 'static,
+) {
+    tokio::spawn(async move {
+        tokio::select! {
+            () = work => {}
+            () = sender.closed() => {}
+            () = place.gone(&phone) => {}
+        }
+    });
+}
+
+async fn call<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let events = place.events(&run).await?;
+    let opened = opened(&events, &part)
+        .ok_or_else(|| Error::new(Code::NotFound, "The run has no such step."))?;
+    Ok(api::json(StatusCode::OK, &opened))
+}
+
+async fn image<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let picture = place.image(&run, &part).await?;
+    let mut response = Response::new(Body::from(picture.bytes().to_vec()));
+    let headers = response.headers_mut();
+    let value = HeaderValue::from_static;
+    let kind = match picture.is_png() {
+        true => "image/png",
+        false => "image/jpeg",
+    };
+    headers.insert(header::CONTENT_TYPE, value(kind));
+    // Its id says what is in it, so it never changes.
+    headers.insert(header::CACHE_CONTROL, value("private, max-age=86400"));
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct Message {
+    text: String,
+}
+
+async fn message<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Message { text }): Json<Message>,
+) -> Result<Response> {
+    place.send(&run, &text).await?;
+    Ok(done())
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    event: i64,
+    yes: bool,
+}
+
+async fn answer<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Answer { event, yes }): Json<Answer>,
+) -> Result<Response> {
+    place.answer(&run, event, yes).await?;
+    Ok(done())
+}
+
+async fn stop<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    place.stop(&run).await?;
+    Ok(done())
+}
+
+fn done() -> Response {
+    api::json(StatusCode::OK, &api::Empty {})
+}
+
+/// The run a route is about, and which of its calls or images, if any.
+struct Named {
+    run: String,
+    part: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Named {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        let named = Path::<HashMap<String, String>>::from_request_parts(parts, state).await;
+        let Path(mut named) =
+            named.map_err(|_| Error::new(Code::BadRequest, "That is not an address here."))?;
+        let part = named.remove("call").or_else(|| named.remove("image"));
+        Ok(Self {
+            run: named.remove("run").unwrap_or_default(),
+            part: part.unwrap_or_default(),
+        })
+    }
+}
+
+/// The number of the row to begin with, in `?from=`.
+struct Start(Option<usize>);
+
+impl<S: Send + Sync> FromRequestParts<S> for Start {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self> {
+        let query = parts.uri.query().unwrap_or_default();
+        let from = query.strip_prefix("from=").map(str::parse).transpose();
+        from.map(Self)
+            .map_err(|_| Error::new(Code::BadRequest, "`from` has to be a number."))
+    }
+}

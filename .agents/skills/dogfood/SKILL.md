@@ -42,6 +42,10 @@ quit
 
 Use an actual absolute path, and wait for visible, enabled controls before clicking. Stay in the temporary project. The script is fixed, not a general chatbot. Send `quit` and wait for the process to exit. For provider faults, lost replies and interrupted cloud runs see `crates/desktop/examples/stand_in.rs` and the desktop `cloud` tests.
 
+## See the page for phones
+
+`cargo test --locked -p remote --test page -- --ignored --nocapture` serves it with made-up runs until it is stopped, and prints links to open in a browser. Look at it at the sizes of an iPhone and an iPad. For Settings → Remote in a real window, replace `desktop` **after** `--test dogfood` above with `remote`. With `explore`, open the address it prints in a browser, and paste the link that Settings → Remote copies. A script stands in for Tailscale, so the user's own is left alone.
+
 ## Optional checks and delivery
 
 - `make images` needs local Docker Desktop, network and space for development and release images. It builds the server and both runners, and runs the two container tests. `make cluster` needs Docker, Kind, kubectl, Helm and network; it uses a new named cluster, its own kubeconfig and stand-in images. Never point the operator test at an existing cluster: it deletes runners. Both commands clean up owned resources; Docker's build cache and pulled base images may remain.

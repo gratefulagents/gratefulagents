@@ -1,8 +1,8 @@
 //! Runs on this Mac outlast the app. Their agents work in a process of their
 //! own, which an app starts when there is none and talks to through a socket
 //! in the data folder. It ends by itself once nothing works and no app has
-//! been open for a while, and once a newer build of the app is there to start
-//! it again, when nothing works.
+//! been open for a while, unless Slack or a phone may come in, and once a
+//! newer build of the app is there to start it again, when nothing works.
 //!
 //! The app's [`Service`] still reads and writes the database itself. Only
 //! what lives in the agents' process goes through the socket: starting and
@@ -39,6 +39,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::db::Db;
+use crate::phones::Door;
 use crate::{Run, Service, TokenSource, Update, lock};
 
 /// The socket, in the data folder.
@@ -62,6 +63,9 @@ const PATIENCE: Duration = Duration::from_secs(300);
 const AGAIN: Duration = Duration::from_millis(300);
 /// How often a run's MCP servers are looked at for an app that watches it.
 const MCP_EVERY: Duration = Duration::from_secs(1);
+/// What one that is older than the app says to what is new in it, so this
+/// stays as it is.
+const UNKNOWN: &str = "The gratefulagents background process does not know that request.";
 
 /// A server set up in the app, which keeps the sign-ins. Runs in the
 /// background ask it for access tokens, as runs in the app do.
@@ -138,6 +142,9 @@ enum Request {
     Slack {
         request: crate::slack::Request,
     },
+    Phones {
+        request: crate::phones::Request,
+    },
     WatchRuns,
     WatchRun {
         run: String,
@@ -204,18 +211,20 @@ pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
 /// nothing works and no app has been open for `linger`, a newer build of the
 /// app is there to take over, or the system ends this process, as when the
 /// user logs out. `tokens` gives runs their access tokens from a server an
-/// app hands over.
+/// app hands over, and `door` says where phones come in.
 pub async fn serve(
     home: &Path,
     http: DynHttpClient,
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
+    door: Door,
 ) -> Result<()> {
-    serve_inner(home, http, linger, Box::new(tokens), None).await
+    serve_inner(home, http, linger, Box::new(tokens), None, door).await
 }
 
 /// As `serve`, with access to the desktop's Keychain. Only the process that
-/// holds the service lock may run the Slack listener.
+/// holds the service lock may run the Slack listener. Phones come in where the
+/// sandbox lets no command.
 pub async fn serve_with_slack(
     home: &Path,
     http: DynHttpClient,
@@ -223,7 +232,8 @@ pub async fn serve_with_slack(
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
     store: Arc<dyn crate::SlackStore>,
 ) -> Result<()> {
-    serve_inner(home, http, linger, Box::new(tokens), Some(store)).await
+    let door = Door::default();
+    serve_inner(home, http, linger, Box::new(tokens), Some(store), door).await
 }
 
 async fn serve_inner(
@@ -232,6 +242,7 @@ async fn serve_inner(
     linger: Duration,
     tokens: Box<ServerTokens>,
     store: Option<Arc<dyn crate::SlackStore>>,
+    door: Door,
 ) -> Result<()> {
     // From the start, so that it never ends without clearing up.
     let mut ended = signal(SignalKind::terminate())?;
@@ -259,6 +270,7 @@ async fn serve_inner(
         None => None,
     };
     let host = Arc::new(Host {
+        phones: crate::phones::Manager::open(service.clone(), door).await?,
         service: service.clone(),
         tokens,
         slack,
@@ -284,7 +296,8 @@ async fn serve_inner(
                 while connections.try_join_next().is_some() {}
                 let busy = service.busy();
                 if busy || host.apps.load(Ordering::Relaxed) > 0
-                    || host.slack.as_ref().is_some_and(|s| s.enabled()) {
+                    || host.slack.as_ref().is_some_and(|s| s.enabled())
+                    || host.phones.enabled() {
                     alone = Instant::now();
                 }
                 if !busy && (host.retire.load(Ordering::Relaxed) || alone.elapsed() >= linger) {
@@ -299,6 +312,7 @@ async fn serve_inner(
     if let Some(slack) = &host.slack {
         slack.stop().await;
     }
+    host.phones.stop().await;
     service.shutdown().await;
     Ok(())
 }
@@ -351,6 +365,7 @@ struct Host {
     service: Service,
     tokens: Box<ServerTokens>,
     slack: Option<crate::slack::Manager>,
+    phones: crate::phones::Manager,
     built: u64,
     /// A newer build is there to take over once nothing works.
     retire: AtomicBool,
@@ -379,9 +394,7 @@ impl Host {
         let request = match serde_json::from_str(&line) {
             Ok(request) => request,
             Err(_) => {
-                let refused: Result<Value, _> =
-                    Err("The gratefulagents background process does not know that request.");
-                let _ = write_line(&mut write, &refused).await;
+                let _ = write_line(&mut write, &Err::<Value, _>(UNKNOWN)).await;
                 return;
             }
         };
@@ -449,6 +462,7 @@ impl Host {
                 };
                 return Ok(serde_json::to_value(reply)?);
             }
+            Request::Phones { request } => return self.phones.handle(request).await,
             Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
         }
         Ok(Value::Null)
@@ -600,6 +614,17 @@ impl Background {
 
     pub(crate) async fn slack(&self, request: crate::slack::Request) -> Result<Value> {
         self.ask(Request::Slack { request }).await
+    }
+
+    pub(crate) async fn phones(&self, request: crate::phones::Request) -> Result<Value> {
+        let answer = self.ask(Request::Phones { request }).await;
+        answer.map_err(|error| match error.to_string() == UNKNOWN {
+            true => anyhow!(
+                "Runs from before gratefulagents was updated are still at work. This is ready once \
+                 they are done."
+            ),
+            false => error,
+        })
     }
 
     pub(crate) fn changed(&self, run: &str) {

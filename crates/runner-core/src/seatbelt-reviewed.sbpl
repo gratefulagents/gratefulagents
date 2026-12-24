@@ -14,6 +14,13 @@
 ; Nor the socket there that apps use to work with runs: a command could answer
 ; its own questions through it. Shutting files does not shut a socket.
 (deny network-outbound (remote unix-socket (subpath (param "PRIVATE"))))
+; Nor the web app for phones, as in `seatbelt.sbpl`.
+(deny network-bind network-inbound
+  (local tcp (string-append "localhost:" (param "REMOTE")))
+  (local tcp (string-append "*:" (param "REMOTE"))))
+(deny network-outbound
+  (remote tcp (string-append "localhost:" (param "REMOTE")))
+  (remote tcp (string-append "*:" (param "REMOTE"))))
 (allow file-read* (subpath (param "OUTPUTS")))
 (allow file-read* (subpath (param "SKILLS")))
 (allow file-read* file-write* (subpath (param "CACHE")))

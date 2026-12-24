@@ -14,6 +14,7 @@ gpui-kit = { version = "1", features = ["syntect"] }
 ignore = "0.4.35"
 keyring = "4.2.0"
 nucleo-matcher = "0.3.1"
+qrcodegen = "1.8.0"
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }
 serde = { version = "1.0.230", features = ["derive"] }

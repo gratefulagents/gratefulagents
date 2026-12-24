@@ -23,6 +23,7 @@ mod patch;
 mod picker;
 mod plugins;
 mod question;
+mod remote;
 mod repository;
 mod review;
 mod runs;
@@ -90,6 +91,7 @@ gpui_kit::assets::icon_assets!(
         Plug,
         ShieldAlert,
         ShieldCheck,
+        Smartphone,
         SquarePen,
         SquareTerminal
     ]

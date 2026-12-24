@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use runner_core::event::{Call, ToolStatus};
-use runner_core::sandbox::{ENFORCED, Sandbox};
+use runner_core::sandbox::{ENFORCED, REMOTE_PORT, Sandbox};
 use runner_core::tools::{Halt, Reach, Tools};
 #[cfg(target_os = "macos")]
 use runner_core::{commands::session_of, tools::Decider};
@@ -369,6 +369,73 @@ async fn what_runs_with_the_systems_rights_works_or_says_what_to_do() {
         let (_, output) = run("ps -p 1 > /dev/null; cat ../home/chatgpt.json").await;
         assert!(!output.contains("SECRET"), "{reach:?}: {output}");
     }
+}
+
+/// A phone answers a run's questions on that port, and trusts what it is shown
+/// there, so a command may neither use it nor take its place.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn no_command_gets_to_the_web_app_for_phones() {
+    let fixture = Fixture::new();
+    // The app itself may be listening there already.
+    let _listener = std::net::TcpListener::bind(("127.0.0.1", REMOTE_PORT));
+    for reach in [Reach::Sandbox, Reach::Reviewed] {
+        let python = async |code: &str| {
+            let command = format!("python3 -c 'from socket import *; {code}'");
+            fixture
+                .run("shell", json!({"command": command}), reach)
+                .await
+        };
+        for (host, family) in [
+            ("127.0.0.1", "AF_INET"),
+            ("0.0.0.0", "AF_INET"),
+            ("::1", "AF_INET6"),
+            ("::", "AF_INET6"),
+            ("::ffff:127.0.0.1", "AF_INET6"),
+        ] {
+            for act in ["connect", "bind"] {
+                let code = format!("socket({family}).{act}((\"{host}\", {REMOTE_PORT}))");
+                let (status, output) = python(&code).await;
+                assert_eq!(status, ToolStatus::Error, "{reach:?} {code}: {output}");
+                // Rather than that it is taken, or that nothing listens.
+                assert!(
+                    output.contains("not permitted"),
+                    "{reach:?} {code}: {output}"
+                );
+            }
+        }
+        let other = "a = create_server((\"127.0.0.1\", 0)); create_connection(a.getsockname())";
+        let (status, output) = python(other).await;
+        assert_eq!(status, ToolStatus::Ok, "{reach:?}: {output}");
+    }
+}
+
+/// Tailscale's Mac app takes orders from any program of the user's that knows
+/// a file of its own: by what is in it, or in the App Store's by its name.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_command_cannot_steer_tailscale() {
+    let fixture = Fixture::new();
+    let container = fixture.path("other/X.group.io.tailscale.ipn.macos");
+    std::fs::create_dir(&container).unwrap();
+    let store = container.join("sameuserproof-1-SECRET");
+    std::fs::write(fixture.path("other/sameuserproof-1"), "SECRET").unwrap();
+    std::fs::write(&store, "").unwrap();
+    // As the app holds it open, where a program without limits finds it.
+    let _open = std::fs::File::open(&store).unwrap();
+    let list = format!("/usr/sbin/lsof -n -p {}", std::process::id());
+    for command in [
+        "cat ../other/sameuserproof-1",
+        "ls ../other/X.group.io.tailscale.ipn.macos",
+        "find ../other",
+        &list,
+    ] {
+        let (_, output) = fixture.shell(command).await;
+        assert!(!output.contains("SECRET"), "{command}: {output}");
+    }
+    let arguments = json!({"command": list});
+    let (_, output) = fixture.run("shell", arguments, Reach::Reviewed).await;
+    assert!(output.contains("SECRET"), "{output}");
 }
 
 /// What is typed into a command reaches as far as the command, so it asks as

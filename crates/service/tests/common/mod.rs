@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -20,6 +21,12 @@ use tokio::sync::Notify;
 
 /// An unsigned token for `acct_1` that expires in 2100.
 pub const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
+
+pub fn sign_in(home: &Path) {
+    let record = json!({"access_token": TOKEN, "refresh_token": "r", "id_token": null,
+                        "expires_at": 4102444800_i64, "account_id": "acct_1"});
+    std::fs::write(home.join("chatgpt.json"), record.to_string()).unwrap();
+}
 
 pub fn reply(output: &[Value]) -> MockHttpResponse {
     let mut events = Vec::new();
@@ -231,6 +238,19 @@ pub fn types(begin: &str, rest: &str) -> MockHttpResponse {
 }
 
 impl Brain {
+    pub fn new(
+        answers: impl Fn(&Ask) -> (Duration, MockHttpResponse) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            asked: Arc::default(),
+            answers: Arc::new(answers),
+            models: Arc::new(Mutex::new(SequencedHttpClient::new([
+                MockHttpResponse::success(r#"{"models":[]}"#),
+            ]))),
+            goes_on: Arc::default(),
+        }
+    }
+
     pub fn asked(&self, by: &Who) -> Vec<Ask> {
         let asked = self.asked.lock().unwrap();
         asked.iter().filter(|ask| ask.who == *by).cloned().collect()
@@ -304,17 +324,8 @@ impl Thinking {
         answers: impl Fn(&Ask) -> (Duration, MockHttpResponse) + Send + Sync + 'static,
     ) -> Self {
         let home = tempfile::tempdir().unwrap();
-        let record = json!({"access_token": TOKEN, "refresh_token": "r", "id_token": null,
-                            "expires_at": 4102444800_i64, "account_id": "acct_1"});
-        std::fs::write(home.path().join("chatgpt.json"), record.to_string()).unwrap();
-        let brain = Brain {
-            asked: Arc::default(),
-            answers: Arc::new(answers),
-            models: Arc::new(Mutex::new(SequencedHttpClient::new([
-                MockHttpResponse::success(r#"{"models":[]}"#),
-            ]))),
-            goes_on: Arc::default(),
-        };
+        sign_in(home.path());
+        let brain = Brain::new(answers);
         let service = Service::open(home.path(), DynHttpClient::new(brain.clone()));
         Self {
             service: service.await.unwrap(),

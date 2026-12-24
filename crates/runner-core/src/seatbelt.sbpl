@@ -180,3 +180,16 @@
 ; programs that run outside these limits.
 (allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
+; Except the web app for phones: a command could answer its own questions
+; through it, or pose as it. It takes both forms: one for `*` does not win over
+; those for `localhost` above, which leave out `::ffff:127.0.0.1`.
+(deny network-bind network-inbound
+  (local tcp (string-append "localhost:" (param "REMOTE")))
+  (local tcp (string-append "*:" (param "REMOTE"))))
+(deny network-outbound
+  (remote tcp (string-append "localhost:" (param "REMOTE")))
+  (remote tcp (string-append "*:" (param "REMOTE"))))
+; Tailscale leads phones to it, and takes orders on another port from whoever
+; knows what is in these files, or how they are named: a command could have it
+; lead them to itself, or anything out of here.
+(deny file-read* (regex #"(/sameuserproof-|\.tailscale\.ipn\.macos(/|$))"))

@@ -1,0 +1,118 @@
+//! The web app for a phone or tablet: its page, the routes that page calls,
+//! and how a run is told there. All of it is the same wherever the runs are.
+//! What differs is their [`Place`]: this Mac now, and later the cloud.
+//!
+//! The rules the types cannot say:
+//!
+//! - **Phones.** A phone trades a pairing code, good once, for a sign-in of
+//!   its own: a cookie no script can read, of which a place keeps only the
+//!   [`digest`]. Without one it learns nothing of any run, and there is no
+//!   other route anywhere that takes it.
+//! - **Only the page asks.** A request that its browser does not say comes
+//!   from the page itself is refused, so no other site can act for a phone.
+//! - **Answers** name their question by the number of its event, as a later
+//!   one can be about a call with the same id. They allow it once or deny it.
+//!   What only the app can show or fill in ([`only_in_app`]) can be denied.
+//! - **Rows.** A phone is sent what is shown of a run ([`Conversation`]), not
+//!   its events, which carry the provider's own copy of each reply and long
+//!   outputs. What a call came to goes out when it is opened.
+
+mod page;
+mod routes;
+mod rows;
+
+use std::future::Future;
+
+use api::{Code, Error, Result, Status, Update};
+use aws_lc_rs::{digest::SHA256, rand};
+use runner_core::event::Event;
+use runner_core::picture::Picture;
+use runner_core::setup;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+
+pub use routes::router;
+pub use rows::{Change, Conversation, Row, Tail};
+
+/// Where runs are, as far as a phone may reach into it.
+pub trait Place: Send + Sync + 'static {
+    /// What the user calls it, such as the name of their Mac.
+    fn name(&self) -> String;
+
+    /// The runs, newest activity first: now, and again whenever one changes.
+    fn watch_runs(&self) -> impl Future<Output = Result<mpsc::Receiver<Vec<Run>>>> + Send;
+    /// All of a run from its start, as [`api::Server::watch_run`] sends it.
+    fn watch_run(&self, run: &str) -> impl Future<Output = Result<mpsc::Receiver<Update>>> + Send;
+    /// What a run saved so far, from its event number 1 on.
+    fn events(&self, run: &str) -> impl Future<Output = Result<Vec<Event>>> + Send;
+    fn image(&self, run: &str, id: &str) -> impl Future<Output = Result<Picture>> + Send;
+
+    /// Leave `text` for the agent, setting the run going again if it is idle.
+    fn send(&self, run: &str, text: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Allow once what the run asks in its event number `event`, or deny it.
+    /// [`Code::Conflict`] if that is not what it waits for now, and
+    /// [`Code::Forbidden`] for a yes that only the app can give.
+    fn answer(&self, run: &str, event: i64, yes: bool) -> impl Future<Output = Result<()>> + Send;
+    fn stop(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// Use up the pairing `code`, and let in a phone called `name` that has the
+    /// sign-in with this `digest`. [`Code::Unauthorized`] if the code is not good.
+    fn pair(&self, code: &str, name: &str, digest: &str)
+    -> impl Future<Output = Result<()>> + Send;
+    /// The id of the phone that has the sign-in with this `digest`, noting that
+    /// it was seen, or [`Code::Unauthorized`].
+    fn phone(&self, digest: &str) -> impl Future<Output = Result<String>> + Send;
+    /// Returns once the phone `id` is not let in any more.
+    fn gone(&self, id: &str) -> impl Future<Output = ()> + Send;
+}
+
+/// A run in the list of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub id: String,
+    pub title: String,
+    /// The name of the folder or repository it is about.
+    pub project: String,
+    /// Where exactly its commands run.
+    pub folder: String,
+    pub status: Status,
+    /// Whether it asks the user something, which it may do while it runs.
+    pub asks: bool,
+    /// Milliseconds since 1970.
+    pub updated_at: i64,
+}
+
+/// Why a phone may only deny a question about `tool`, if so.
+pub fn only_in_app(tool: &str, secrets: &[String]) -> Option<&'static str> {
+    match () {
+        _ if tool == setup::CHANGE => {
+            Some("This changes your setup, so only the gratefulagents app can allow it.")
+        }
+        _ if !secrets.is_empty() => {
+            Some("This needs private values, which only the gratefulagents app can take.")
+        }
+        _ => None,
+    }
+}
+
+/// What a phone hears that has no sign-in, or one that was ended.
+pub fn not_paired() -> Error {
+    Error::new(Code::Unauthorized, "This device is not connected.")
+}
+
+/// 32 bytes nobody can guess, in hex: a pairing code or a phone's sign-in.
+pub fn secret() -> String {
+    let mut bytes = [0; 32];
+    rand::fill(&mut bytes).expect("the system has random numbers");
+    hex(&bytes)
+}
+
+/// What is kept of a [`secret`]: enough to know it again, and of no use to
+/// anyone who reads it.
+pub fn digest(secret: &str) -> String {
+    hex(aws_lc_rs::digest::digest(&SHA256, secret.as_bytes()).as_ref())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}

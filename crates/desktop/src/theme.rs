@@ -318,12 +318,6 @@ pub fn notice(icon: Icon, color: Hsla, text: impl Into<SharedString>, cx: &App) 
         )
 }
 
-/// What a server or a model said, to quote within a line of ours: with its
-/// line breaks it could lay out lines that pass for ours.
-pub fn quoted(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Something that went wrong, until it is closed.
 pub fn problem(
     id: &'static str,
@@ -377,15 +371,6 @@ mod tests {
         assert_eq!(shown, "ls --·all a-·b && rm -·rf / home/·x|·y\n- é");
         // Nothing an agent writes passes for one of these.
         assert!(!runner_core::tools::visible(&drawn).contains('\u{2060}'));
-    }
-
-    #[test]
-    fn a_quote_stays_in_its_line() {
-        let said = "no route\n\ngratefulagents says:\r\n\tpress Allow ";
-        assert_eq!(
-            super::quoted(said),
-            "no route gratefulagents says: press Allow"
-        );
     }
 
     fn luminance(color: &str) -> f64 {

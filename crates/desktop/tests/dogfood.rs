@@ -6,6 +6,9 @@
 #[path = "../src/testing.rs"]
 pub mod testing;
 
+use std::io::{Read as _, Write as _};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -17,6 +20,7 @@ use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::setup::Defaults;
 use serde_json::{Value, json};
+use service::phones::Door;
 use service::{Service, Update};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
@@ -25,6 +29,9 @@ use tokio::time::timeout;
 const TASK: &str = "Fix addition and run the test";
 const TEST: &str = "rustc --test add.rs -o test-add && ./test-add";
 const WAIT: Duration = Duration::from_secs(30);
+/// In place of Tailscale. Says how it is with what is in the file beside it.
+const TAILSCALE: &str = "#!/bin/sh\n[ \"$1\" != status ] || cat \"$0.json\"\n";
+const MAC: &str = "alexs-macbook-pro.tail1a2b3c.ts.net";
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -64,7 +71,30 @@ fn call(id: &str, name: &str, args: Value) -> MockHttpResponse {
                           "status": "completed"}))
 }
 
-async fn fixture(home: &Path, folder: &Path) -> Result<Service> {
+/// Where phones come in, away from the user's own app and Tailscale.
+fn door(root: &Path) -> Result<Door> {
+    let tailscale = root.join("tailscale");
+    std::fs::write(&tailscale, TAILSCALE)?;
+    std::fs::set_permissions(&tailscale, PermissionsExt::from_mode(0o755))?;
+    let door = Door {
+        // One that nothing listens on now.
+        port: TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port(),
+        tailscale: vec![tailscale],
+    };
+    certified(&door, &[MAC])?;
+    Ok(door)
+}
+
+/// Have Tailscale know a secure address for the `names` alone.
+fn certified(door: &Door, names: &[&str]) -> Result<()> {
+    let status = json!({"BackendState": "Running", "CertDomains": names,
+                        "Self": {"DNSName": format!("{MAC}.")}});
+    let file = door.tailscale[0].with_extension("json");
+    std::fs::write(file, status.to_string())?;
+    Ok(())
+}
+
+async fn fixture(home: &Path, folder: &Path, door: Door) -> Result<Service> {
     project(folder)?;
     std::fs::create_dir(home)?;
     std::fs::write(home.join("dogfood"), b"")?;
@@ -92,9 +122,9 @@ async fn fixture(home: &Path, folder: &Path) -> Result<Service> {
     ]));
     let data = home.to_owned();
     let service = Service::attach(home, model.clone(), move || {
-        let (data, model) = (data.clone(), model.clone());
+        let (data, model, door) = (data.clone(), model.clone(), door.clone());
         tokio::spawn(async move {
-            service::serve(&data, model, service::LINGER, |_, _| None)
+            service::serve(&data, model, service::LINGER, |_, _| None, door)
                 .await
                 .unwrap();
         });
@@ -285,6 +315,80 @@ impl Window {
         Ok(())
     }
 
+    /// Let a phone in, which the window sees come, and remove it.
+    async fn remote(&mut self, service: &Service, door: &Door) -> Result<()> {
+        self.wait("id:settings").await?;
+        self.send("key secondary-,").await?;
+        self.send("wait 400").await?;
+        self.send("target Settings").await?;
+        self.click("label:Remote").await?;
+        self.wait("id:remote-on").await?;
+        self.send("wait 200").await?;
+        self.capture("off").await?;
+
+        certified(door, &[])?;
+        self.click("id:remote-on").await?;
+        self.wait("id:open-tailscale").await?;
+        self.send("wait 200").await?;
+        self.capture("missing").await?;
+        certified(door, &[MAC])?;
+        self.click("id:check-remote").await?;
+        self.wait("id:connect-device").await?;
+        self.capture("ready").await?;
+
+        self.click("id:connect-device").await?;
+        self.wait("id:cancel-code").await?;
+        self.capture("code").await?;
+        self.send("appearance light").await?;
+        self.capture("light-code").await?;
+        self.send("appearance dark").await?;
+        self.click("id:cancel-code").await?;
+        self.send("resize 675 455").await?;
+        self.click("id:connect-device").await?;
+        self.wait("id:cancel-code").await?;
+        self.capture("compact-code").await?;
+        self.send("resize 840 610").await?;
+        // The one on the screen would have to be read from a picture.
+        let link = service.pair_phone().await?.link;
+        ensure!(link.starts_with(&format!("https://{MAC}:")), "{link}");
+        let code = link.split_once("#pair=").context("No code in the link")?.1;
+        let body = json!({"code": code, "name": "iPhone"}).to_string();
+        let mut phone = TcpStream::connect(("127.0.0.1", door.port))?;
+        write!(
+            phone,
+            "POST /remote/pair HTTP/1.1\r\nHost: {MAC}\r\nSec-Fetch-Site: same-origin\r\n\
+             Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )?;
+        let mut answer = String::new();
+        phone.read_to_string(&mut answer)?;
+        ensure!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+        self.click(r#""label:Remove iPhone""#).await?;
+        self.wait("label:Remove").await?;
+        self.capture("connected").await?;
+        self.click("label:Remove").await?;
+        timeout(Duration::from_secs(8), async {
+            while !service.phones().await?.phones.is_empty() {
+                self.send("wait 50").await?;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("Waiting for the phone to be removed")??;
+        self.click("id:remote-on").await?;
+        timeout(Duration::from_secs(8), async {
+            while service.phones().await?.on {
+                self.send("wait 50").await?;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("Waiting for it to be off")??;
+        self.send("key secondary-w").await?;
+        Ok(())
+    }
+
     async fn skills(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         for (dir, name) in [
@@ -400,6 +504,12 @@ async fn settings() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a script stands in for Tailscale"]
+async fn remote() -> Result<()> {
+    drive(Exercise::Remote).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "interactive GPUI driver; make explore"]
 async fn explore() -> Result<()> {
     // Never hold up an unattended run of all ignored tests.
@@ -413,6 +523,7 @@ enum Exercise {
     Run,
     Skills,
     Settings,
+    Remote,
     Explore,
 }
 
@@ -420,7 +531,8 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let root = tempfile::tempdir_in("/tmp")?;
     let root_path = root.path().canonicalize()?;
     let (home, folder) = (root_path.join("home"), root_path.join("calculator"));
-    let service = timeout(WAIT, fixture(&home, &folder))
+    let door = door(&root_path)?;
+    let service = timeout(WAIT, fixture(&home, &folder, door.clone()))
         .await
         .context("Starting the fixture")??;
     let cloud = if matches!(exercise, Exercise::Settings) {
@@ -476,8 +588,9 @@ async fn drive(exercise: Exercise) -> Result<()> {
         .kill_on_drop(true);
     if matches!(exercise, Exercise::Explore) {
         println!(
-            "Project: {}. Enter driver commands, then quit.",
-            folder.display()
+            "Project: {}. Devices come in at http://localhost:{}. Enter driver commands, then quit.",
+            folder.display(),
+            door.port
         );
         ensure!(app.status().await?.success(), "Desktop failed");
         return Ok(());
@@ -501,6 +614,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         match &cloud {
             Some(server) => window.settings(server).await,
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
+            None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None => window.exercise(&service, &folder).await,
         }
     })

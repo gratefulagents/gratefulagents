@@ -217,7 +217,7 @@ impl Tools {
                 let mut reason = shell
                     .justification
                     .filter(|reason| !reason.trim().is_empty())
-                    .unwrap_or_else(|| "Run this command with your full permissions?".into());
+                    .unwrap_or_else(|| crate::words::COMMAND.into());
                 if free {
                     reason.push_str(
                         " It would run with no sandbox at all, so nothing would keep it from \

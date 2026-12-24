@@ -20,6 +20,7 @@ use runner_core::mcp::Status;
 use runner_core::model::is_web;
 use runner_core::picture::Picture;
 use runner_core::plan;
+use runner_core::words::{self, folds};
 use service::Update;
 
 use crate::app::ReadNow;
@@ -38,11 +39,6 @@ const ASKED: &str = "asked ";
 
 /// How long a conversation may take to appear before that is said.
 const SLOW: Duration = Duration::from_millis(400);
-
-/// How many finished calls in a row are summed up in one line.
-const MANY: usize = 3;
-/// How many of the latest ones are still shown while the agent carries on.
-const LATEST: usize = 4;
 
 pub struct Transcript {
     pub run: RunId,
@@ -367,7 +363,7 @@ impl Transcript {
         match event {
             Event::User { text, .. } if runner_core::subagents::wrote(&text).is_some() => {
                 let wrote = runner_core::subagents::wrote(&text).unwrap_or_default();
-                self.push(Row::Wrote(theme::quoted(wrote).into()), cx);
+                self.push(Row::Wrote(words::quoted(wrote).into()), cx);
             }
             Event::User {
                 mut text,
@@ -1551,28 +1547,6 @@ impl Transcript {
     }
 }
 
-/// The calls to sum up, in `rows` that say of each call whether it is over
-/// and needs nobody to look at it. Once the agent has said something after
-/// them that is all of them, and until then all but the latest few.
-fn folds(rows: &[Option<bool>]) -> Vec<Range<usize>> {
-    let said = rows.iter().rposition(Option::is_none).unwrap_or(0);
-    let mut folds = Vec::new();
-    let mut at = 0;
-    while at < rows.len() {
-        let quiet = rows[at..].iter().take_while(|row| **row == Some(true));
-        let quiet = quiet.count();
-        let summed_up = match at + quiet <= said {
-            true => quiet,
-            false => quiet.saturating_sub(LATEST),
-        };
-        if summed_up >= MANY {
-            folds.push(at..at + summed_up);
-        }
-        at += quiet.max(1);
-    }
-    folds
-}
-
 /// The image called `id` of `run`.
 async fn fetch(runs: &Runs, run: &RunId, id: &str) -> Result<Picture> {
     let picture = runs.image(run, id).await?;
@@ -1648,22 +1622,15 @@ fn reading(cx: &App) -> TextViewStyle {
         })
 }
 
-/// `text` with a capital letter first.
-fn sentence(text: &str) -> String {
-    let mut rest = text.chars();
-    let first = rest.next().into_iter().flat_map(char::to_uppercase);
-    first.chain(rest).collect()
-}
-
 /// How a turn ended, when it was not simply done. A subagent cannot be
 /// told to go on.
 fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let (icon, color, text): (_, _, SharedString) = match outcome {
-        Outcome::Failed { error } => (
+        Outcome::Failed { .. } => (
             Icon::new(IconName::CircleX),
             theme.danger,
-            sentence(error).into(),
+            words::over(outcome).into(),
         ),
         Outcome::Limit if subagent => (
             Icon::new(IconName::CircleAlert),
@@ -1673,12 +1640,12 @@ fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
         Outcome::Limit => (
             Icon::new(IconName::CircleAlert),
             theme.warning,
-            "Stopped, as it kept repeating the same step. Say what to do differently.".into(),
+            words::over(outcome).into(),
         ),
         Outcome::Stopped | Outcome::Done => (
             Icon::new(Extra::CircleStop),
             theme.muted_foreground,
-            "Stopped".into(),
+            words::over(outcome).into(),
         ),
     };
     let failed = matches!(outcome, Outcome::Failed { .. });
@@ -1725,7 +1692,7 @@ impl Render for Transcript {
                     Status::Ready(_) | Status::Starting => None,
                     Status::SignIn => Some(format!("To use {name}, sign in to it under Plugins.")),
                     Status::Failed(why) => {
-                        let why = theme::quoted(&why);
+                        let why = words::quoted(&why);
                         Some(format!("The MCP server {name} is not available: {why}"))
                     }
                 }
@@ -1821,7 +1788,7 @@ mod tests {
     use runner_core::plan;
     use serde_json::json;
 
-    use super::{Kept, Of, folds, goes_on, heading, latest_words};
+    use super::{Kept, Of, goes_on, heading, latest_words};
 
     #[test]
     fn a_plan_that_is_done_stays_until_the_next_message() {
@@ -1922,36 +1889,5 @@ mod tests {
         assert_eq!(heading("No titles here."), None);
         assert_eq!(heading("**Half"), None);
         assert_eq!(latest_words("**Only a title**"), "");
-    }
-
-    const DONE: Option<bool> = Some(true);
-    const NOT: Option<bool> = Some(false);
-    const SAID: Option<bool> = None;
-
-    #[test]
-    fn calls_are_summed_up_once_the_agent_has_moved_on() {
-        for (why, rows, wanted) in [
-            ("nothing", vec![], vec![]),
-            ("two are few enough", vec![SAID, DONE, DONE, SAID], vec![]),
-            ("three", vec![SAID, DONE, DONE, DONE, SAID], vec![(1, 4)]),
-            (
-                "the latest ones",
-                vec![SAID, DONE, DONE, DONE, DONE],
-                vec![],
-            ),
-            (
-                "all but the latest",
-                vec![SAID, DONE, DONE, DONE, DONE, DONE, DONE, DONE, NOT],
-                vec![(1, 4)],
-            ),
-            (
-                "one to look at is never hidden",
-                vec![DONE, DONE, DONE, NOT, DONE, DONE, DONE, SAID],
-                vec![(0, 3), (4, 7)],
-            ),
-        ] {
-            let folds = folds(&rows).into_iter().map(|fold| (fold.start, fold.end));
-            assert_eq!(folds.collect::<Vec<_>>(), wanted, "{why}");
-        }
     }
 }

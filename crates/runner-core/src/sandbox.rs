@@ -18,6 +18,10 @@ use tokio::process::Command;
 /// every command needs permission.
 pub const ENFORCED: bool = cfg!(target_os = "macos");
 
+/// Where this Mac's web app for phones listens. No command gets to it: it
+/// could answer its own run's question there, or pose as the web app.
+pub const REMOTE_PORT: u16 = 47319;
+
 const POLICY: &str = include_str!("seatbelt.sbpl");
 const REVIEWED: &str = include_str!("seatbelt-reviewed.sbpl");
 
@@ -116,6 +120,7 @@ impl Sandbox {
             command.arg("-D").arg(setting);
         }
         command
+            .args(["-D", &format!("REMOTE={REMOTE_PORT}")])
             .arg(shell)
             // Go cannot build without a cache it can write to, and the user's
             // own is out of reach.

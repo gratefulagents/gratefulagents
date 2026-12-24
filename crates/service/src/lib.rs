@@ -12,6 +12,7 @@ mod db;
 mod git;
 mod mcp;
 mod moving;
+pub mod phones;
 mod rules;
 mod setup;
 mod ship;
@@ -83,8 +84,19 @@ pub enum Update {
     /// Progress that is not saved yet.
     Live(Live),
     /// The messages the agent has not read yet, with their images only
-    /// counted, replacing any reported before.
+    /// counted, replacing any reported before. The first of these, which can
+    /// be empty, comes once all that was saved before has.
     Waiting(Vec<String>),
+}
+
+impl From<Update> for api::Update {
+    fn from(update: Update) -> Self {
+        match update {
+            Update::Saved { seq, event, at } => Self::Saved { seq, event, at },
+            Update::Live(live) => Self::Live(live),
+            Update::Waiting(texts) => Self::Waiting(texts),
+        }
+    }
 }
 
 /// Where runs here get their access tokens instead of from the
@@ -936,7 +948,7 @@ impl Inner {
         reply: Reply,
         sender: mpsc::Sender<Update>,
     ) -> Result<()> {
-        let mut waiting = Vec::new();
+        let mut waiting = None;
         let mut own = match after {
             0 => 0,
             after => self.db.last_own(run, after).await?,
@@ -959,8 +971,8 @@ impl Inner {
                     _ => None,
                 })
                 .collect();
-            if now != waiting {
-                waiting = now.clone();
+            if waiting.as_ref() != Some(&now) {
+                waiting = Some(now.clone());
                 sender.send(Update::Waiting(now)).await?;
             }
             if let Some(reply) = reply.take().filter(|reply| reply.after == own) {

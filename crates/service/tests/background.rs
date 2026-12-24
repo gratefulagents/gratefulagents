@@ -17,6 +17,7 @@ use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::sandbox::Sandbox;
 use script::Script;
 use serde_json::{Value, json};
+use service::phones::Door;
 use service::{Run, Service, Status, Update};
 use tempfile::TempDir;
 use tokio::process::Command;
@@ -95,7 +96,9 @@ impl Fixture {
         let (started, linger) = (self.started.clone(), self.linger);
         let start = move || {
             let (home, http) = (home.clone(), DynHttpClient::new(http.clone()));
-            let serving = async move { service::serve(&home, http, linger, |_, _| None).await };
+            let door = Door::default();
+            let serving =
+                async move { service::serve(&home, http, linger, |_, _| None, door).await };
             started.lock().unwrap().push(tokio::spawn(serving));
             Ok(())
         };

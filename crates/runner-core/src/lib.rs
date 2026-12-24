@@ -30,6 +30,7 @@ pub mod setup;
 pub mod skills;
 pub mod subagents;
 pub mod tools;
+pub mod words;
 
 use std::future::Future;
 use std::sync::Arc;

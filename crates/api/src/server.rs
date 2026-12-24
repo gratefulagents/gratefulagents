@@ -942,7 +942,7 @@ fn deleted(error: Error) -> Error {
     }
 }
 
-pub(crate) fn json(status: StatusCode, value: &impl Serialize) -> Response {
+pub fn json(status: StatusCode, value: &impl Serialize) -> Response {
     let body = serde_json::to_vec(value).expect("replies are plain data");
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
@@ -957,7 +957,7 @@ fn ok(value: &impl Serialize) -> Response {
 
 /// One JSON value per line as `receiver` gives them, and a blank line after
 /// each [`HEARTBEAT`] without one.
-fn lines<T: Serialize + Send + 'static>(receiver: mpsc::Receiver<T>) -> Response {
+pub fn lines<T: Serialize + Send + 'static>(receiver: mpsc::Receiver<T>) -> Response {
     let frames = stream::unfold(receiver, |mut receiver| async move {
         let frame = match tokio::time::timeout(HEARTBEAT, receiver.recv()).await {
             Ok(Some(item)) => {
@@ -1136,7 +1136,7 @@ fn number<N: FromStr>(parts: &Parts, name: &str) -> Result<Option<N>> {
 
 /// A JSON body. Saying what is wrong with one never repeats what it holds,
 /// which may be a token.
-struct Json<T>(T);
+pub struct Json<T>(pub T);
 
 impl<T: DeserializeOwned, S: Send + Sync> FromRequest<S> for Json<T> {
     type Rejection = Error;

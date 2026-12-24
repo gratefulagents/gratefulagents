@@ -166,16 +166,7 @@ impl Local {
                 .iter()
                 .any(|s| sensitive(s))
         );
-        let status = match run.status {
-            Status::Running => api::Status::Running,
-            Status::Asking => api::Status::Asking,
-            Status::Done => api::Status::Done,
-            Status::Stopped => api::Status::Stopped,
-            Status::Limit => api::Status::Limit,
-            Status::Failed => api::Status::Failed,
-            Status::Interrupted => api::Status::Interrupted,
-            Status::Moved => anyhow::bail!("This run moved to the cloud"),
-        };
+        ensure!(run.status != Status::Moved, "This run moved to the cloud");
         Ok(api::Run {
             id: run.id,
             title: run.title,
@@ -183,7 +174,7 @@ impl Local {
             branch: copy.from,
             model: run.model,
             effort: run.effort,
-            status,
+            status: run.status.into(),
             asks: run.asks,
             problem: None,
             commands: run.commands,

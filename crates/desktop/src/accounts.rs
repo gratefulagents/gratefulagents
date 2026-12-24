@@ -16,6 +16,7 @@ use runner_core::{ByProvider, Provider};
 
 use crate::app::{Abort, App as Main};
 use crate::cloud::Account;
+use crate::remote::Remote;
 use crate::runs::Place;
 use crate::settings::{self, CloudSettings};
 use crate::share::Sharing;
@@ -78,6 +79,7 @@ enum Pane {
     Accounts,
     Cloud,
     Integrations,
+    Remote,
 }
 
 struct SettingsWindow {
@@ -88,6 +90,7 @@ struct SettingsWindow {
     accounts_scroll: ScrollHandle,
     cloud: Option<Entity<CloudSettings>>,
     integrations: Option<Entity<Integrations>>,
+    remote: Option<Entity<Remote>>,
 }
 
 impl Main {
@@ -156,6 +159,7 @@ impl Main {
                     accounts_scroll: ScrollHandle::new(),
                     cloud: None,
                     integrations: None,
+                    remote: None,
                 }
             })
         });
@@ -586,6 +590,10 @@ impl SettingsWindow {
                 .detach();
                 self.integrations = Some(view);
             }
+            Pane::Remote if self.remote.is_none() => {
+                let service = app.runs.service().clone();
+                self.remote = Some(cx.new(|cx| Remote::new(service, window, cx)));
+            }
             _ => {}
         }
         self.pane = pane;
@@ -630,6 +638,12 @@ impl SettingsWindow {
                 "settings-integrations",
                 "Integrations",
                 IconName::Plug,
+            ))
+            .child(item(
+                Pane::Remote,
+                "settings-remote",
+                "Remote",
+                IconName::Smartphone,
             ));
         v_flex()
             .id("settings-sidebar")
@@ -673,6 +687,7 @@ impl Render for SettingsWindow {
                 }
                 Pane::Cloud => area.children(self.cloud.clone()),
                 Pane::Integrations => area.children(self.integrations.clone()),
+                Pane::Remote => area.children(self.remote.clone()),
             };
         h_flex()
             .size_full()

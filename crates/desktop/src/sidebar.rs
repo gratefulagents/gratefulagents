@@ -88,16 +88,7 @@ pub fn now() -> i64 {
 
 /// How a run is, in words, when it is not simply done.
 pub fn status_words(run: &Listed) -> Option<&'static str> {
-    match run.status {
-        Status::Running if !run.asks => Some("working"),
-        Status::Running | Status::Asking => Some("needs your answer"),
-        Status::Failed => Some("failed"),
-        Status::Interrupted => Some("stopped unexpectedly"),
-        Status::Limit => Some("stopped, as it kept repeating itself"),
-        Status::Stopped => Some("stopped"),
-        Status::Moved => Some("moved"),
-        Status::Done => None,
-    }
+    api::Status::from(run.status).words(run.asks)
 }
 
 /// How a run is, as a small sign, when it is not simply over.

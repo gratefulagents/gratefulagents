@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>gratefulagents</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="build" content="{build}" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="gratefulagents" />
+    <link rel="manifest" href="/app.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon.png" />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <link rel="stylesheet" href="/app.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <svg class="signs" aria-hidden="true">
+      <!-- The app's mark: a ring that opens, and a dot. -->
+      <symbol id="mark" viewBox="0 0 48 48">
+        <g class="ring">
+          <path d="M29.25 7.83A17 17 0 1 0 40.17 18.75" />
+          <path d="M20.41 16.30A8.5 8.5 0 1 0 31.70 27.59" />
+        </g>
+        <circle class="dot" cx="36.02" cy="11.98" r="4" />
+      </symbol>
+      <symbol id="back" viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" /></symbol>
+      <symbol id="more" viewBox="0 0 24 24"><path d="M9 6l6 6-6 6" /></symbol>
+      <symbol id="down" viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6" /></symbol>
+      <symbol id="up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6" /></symbol>
+      <symbol id="halt" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5" /></symbol>
+      <symbol id="failed" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" /><path d="M9 9l6 6M15 9l-6 6" />
+      </symbol>
+      <symbol id="interrupted" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" /><path d="M12 7.5v5.5M12 16.2v.2" />
+      </symbol>
+      <symbol id="refused" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" /><path d="M5.8 5.8l12.4 12.4" />
+      </symbol>
+      <symbol id="next" viewBox="0 0 24 24">
+        <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" />
+      </symbol>
+    </svg>
+
+    <p id="reach" role="status" hidden></p>
+
+    <div id="app" hidden>
+      <nav id="runs" aria-labelledby="place">
+        <header>
+          <h1 id="place"></h1>
+        </header>
+        <aside id="install" hidden>
+          <p>
+            To open this like an app, tap Share in Safari, then <b>Add to Home Screen</b>. You stay
+            connected there.
+          </p>
+          <button type="button" id="installed">Got it</button>
+        </aside>
+        <ul id="list"></ul>
+        <p id="none" class="empty" hidden>
+          No runs yet. Start one in gratefulagents on your Mac, and it shows up here.
+        </p>
+      </nav>
+
+      <main id="run">
+        <p id="unchosen" class="empty">Choose a run to follow it here.</p>
+        <section id="chosen" aria-labelledby="title" hidden>
+          <header>
+            <a id="leave" href="#/" aria-label="All runs"><svg class="icon"><use href="#back" /></svg></a>
+            <div class="names">
+              <h2 id="title" tabindex="-1"></h2>
+              <p id="about" class="about"></p>
+            </div>
+            <button type="button" id="stop" hidden>
+              <svg class="icon"><use href="#halt" /></svg><span>Stop</span>
+            </button>
+          </header>
+          <div id="talk">
+            <div class="column">
+              <button type="button" id="earlier" hidden>Show earlier</button>
+              <div id="rows"></div>
+              <div id="writing" class="reply" hidden></div>
+              <p id="thinking" class="call" hidden>
+                <svg class="icon mark turning"><use href="#mark" /></svg><span>Thinking</span>
+              </p>
+              <ul id="waiting" aria-label="Not read yet"></ul>
+            </div>
+          </div>
+          <form id="compose">
+            <button type="button" id="latest" aria-label="Go to the latest" hidden>
+              <svg class="icon"><use href="#down" /></svg>
+            </button>
+            <p id="problem" class="problem" role="alert" hidden></p>
+            <div class="box">
+              <textarea id="text" rows="1" placeholder="Send a message" aria-label="Message"></textarea>
+              <button id="send" aria-label="Send" disabled>
+                <svg class="icon"><use href="#up" /></svg>
+              </button>
+            </div>
+          </form>
+          <p id="news" class="unseen" role="status"></p>
+        </section>
+      </main>
+    </div>
+
+    <section id="door">
+      <svg class="mark"><use href="#mark" /></svg>
+      <h1 id="door-title">Connecting</h1>
+      <p id="door-text"></p>
+      <form id="connect" hidden>
+        <label for="link">Or paste the link from there</label>
+        <div>
+          <input id="link" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
+          <button>Connect</button>
+        </div>
+      </form>
+      <button type="button" id="retry" class="main" hidden>Try again</button>
+      <p id="door-problem" class="problem" role="alert" hidden></p>
+    </section>
+
+    <dialog id="picture" aria-label="Image"><img alt="" /></dialog>
+  </body>
+</html>

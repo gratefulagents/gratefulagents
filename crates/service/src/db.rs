@@ -102,6 +102,21 @@ impl From<&Outcome> for Status {
     }
 }
 
+impl From<Status> for api::Status {
+    fn from(status: Status) -> Self {
+        match status {
+            Status::Running => Self::Running,
+            Status::Asking => Self::Asking,
+            Status::Done => Self::Done,
+            Status::Stopped => Self::Stopped,
+            Status::Limit => Self::Limit,
+            Status::Failed => Self::Failed,
+            Status::Interrupted => Self::Interrupted,
+            Status::Moved => Self::Moved,
+        }
+    }
+}
+
 pub struct Db(SqlitePool);
 
 pub(crate) struct NewRun<'a> {

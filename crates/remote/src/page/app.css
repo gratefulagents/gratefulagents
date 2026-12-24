@@ -1,0 +1,1002 @@
+/* The Mac app's two themes. Amber only ever means that something needs you. */
+:root {
+  color-scheme: dark;
+  --ground: #121212;
+  --side: #161616;
+  --raised: #1c1c1c;
+  --press: #242424;
+  --line: #2a2a2a;
+  --edge: #3a3a3a;
+  --ink: #ededed;
+  --soft: #c4c4c4;
+  --quiet: #9c9c9c;
+  --ring: #919191;
+  --need: #e2a64f;
+  --lit: #e2a64f;
+  --bad: #ef7a72;
+  --good: #6cbf86;
+  --added: #17281d;
+  --removed: #321c1b;
+  --shade: #000000b3;
+  --code: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --ground: #ffffff;
+    --side: #f7f7f7;
+    --raised: #f4f4f4;
+    --press: #ebebeb;
+    --line: #e5e5e5;
+    --edge: #d4d4d4;
+    --ink: #1b1b1b;
+    --soft: #3c3c3c;
+    --quiet: #656565;
+    --ring: #7a7a7a;
+    --need: #8f5a00;
+    --lit: #c8841c;
+    --bad: #bf2f27;
+    --good: #1a6f38;
+    --added: #e6f4ea;
+    --removed: #fbe9e7;
+    --shade: #00000099;
+  }
+}
+
+/* The text size the user chose for their phone. */
+@media (pointer: coarse) {
+  @supports (font: -apple-system-body) {
+    html {
+      font: -apple-system-body;
+    }
+  }
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+body {
+  /* What the keyboard leaves of the screen: `app.js` keeps it right. */
+  height: var(--height, 100dvh);
+  /* Clear of the camera when the phone lies on its side. */
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--ground);
+  color: var(--ink);
+  font-family: -apple-system, system-ui, sans-serif;
+  font-size: 1rem;
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1,
+h2 {
+  font-size: inherit;
+  font-weight: 600;
+  line-height: 1.3;
+  text-wrap: balance;
+}
+
+ul {
+  padding: 0;
+  list-style: none;
+}
+
+a {
+  color: inherit;
+}
+
+button,
+input,
+textarea {
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+/* iOS zooms in on one with smaller text. */
+input,
+textarea {
+  font-size: max(1rem, 16px);
+}
+
+button {
+  min-height: 2.6rem;
+  padding: 0 1rem;
+  font-weight: 500;
+  touch-action: manipulation;
+}
+
+button:active {
+  background: var(--press);
+}
+
+button.main {
+  border-color: var(--ink);
+  background: var(--ink);
+  color: var(--ground);
+}
+
+button:disabled {
+  opacity: 0.45;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+.signs {
+  position: absolute;
+  width: 0;
+  height: 0;
+}
+
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.icon {
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* The app's mark says how a run is: the ring turns while it works, and stands
+   still by a lit dot when it waits for the user. */
+.mark {
+  fill: none;
+  stroke: var(--soft);
+  stroke-width: 4;
+  stroke-linecap: round;
+}
+
+/* The sign is a copy, which only takes on what is handed down. */
+.dot {
+  fill: var(--dot, var(--soft));
+  stroke: none;
+}
+
+.turning {
+  animation: turn 2.4s linear infinite;
+}
+
+.needs {
+  --dot: var(--lit);
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+/* What cannot be reached is not at work as far as anyone here knows. */
+.lost .turning {
+  animation-play-state: paused;
+  opacity: 0.5;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turning {
+    animation: none;
+  }
+}
+
+.empty {
+  padding: 2rem 1.25rem;
+  color: var(--quiet);
+  text-wrap: pretty;
+}
+
+.problem {
+  color: var(--bad);
+  font-size: 0.875rem;
+}
+
+#reach {
+  padding: calc(env(safe-area-inset-top) + 0.6rem) 1.25rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+  background: var(--raised);
+  color: var(--soft);
+  font-size: 0.875rem;
+  text-wrap: pretty;
+}
+
+/* The list, and one run: beside each other where there is room. */
+
+#app {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+}
+
+#runs,
+#run,
+#chosen {
+  min-width: 0;
+  min-height: 0;
+}
+
+.reading #runs,
+.listing #run {
+  display: none;
+}
+
+#runs {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: calc(env(safe-area-inset-bottom) + 1rem);
+}
+
+#runs > header {
+  padding: calc(env(safe-area-inset-top) + 1.25rem) 1.25rem 0.75rem;
+  font-size: 1.4rem;
+  overflow-wrap: anywhere;
+}
+
+#reach:not([hidden]) + #app header {
+  padding-top: 0.75rem;
+}
+
+#install {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+  margin: 0 1.25rem 0.75rem;
+  padding: 0.75rem 0;
+  border-block: 1px solid var(--line);
+  color: var(--soft);
+  font-size: 0.875rem;
+}
+
+#install button {
+  flex: none;
+  min-height: 2.2rem;
+  padding: 0 0.75rem;
+}
+
+.listed {
+  display: grid;
+  grid-template-columns: 1.25rem 1fr auto;
+  column-gap: 0.75rem;
+  padding: 0.7rem 1.25rem;
+  text-decoration: none;
+}
+
+.listed:active,
+.listed[aria-current] {
+  background: var(--press);
+}
+
+.listed .sign {
+  display: grid;
+  place-items: center;
+  height: 1.5rem;
+}
+
+.listed .mark {
+  width: 1.25rem;
+  height: 1.25rem;
+}
+
+.listed .failed {
+  stroke: var(--bad);
+}
+
+.listed .interrupted {
+  stroke: var(--quiet);
+}
+
+.listed .name {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.listed .ago,
+.listed .about {
+  color: var(--quiet);
+  font-size: 0.85rem;
+}
+
+.listed .ago {
+  padding-top: 0.15rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.listed .about {
+  grid-column: 2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.about b {
+  color: var(--need);
+  font-weight: 500;
+}
+
+#chosen {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+#chosen > header {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: calc(env(safe-area-inset-top) + 0.35rem) 0.75rem 0.35rem 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+#leave {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.75rem;
+  height: 2.75rem;
+  border-radius: 6px;
+}
+
+#leave .icon {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+
+.names {
+  flex: 1;
+  min-width: 0;
+}
+
+#title,
+#about {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#title {
+  outline: none;
+}
+
+#about {
+  min-height: 1.2rem;
+  color: var(--quiet);
+  font-size: 0.8rem;
+}
+
+#stop {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2.2rem;
+  padding: 0 0.7rem;
+  font-size: 0.9rem;
+}
+
+#stop .icon {
+  width: 0.95rem;
+  height: 0.95rem;
+  fill: currentColor;
+}
+
+#talk {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+}
+
+.column {
+  max-width: 48rem;
+  margin-inline: auto;
+  padding: 0.75rem 1.25rem 1.5rem;
+}
+
+#earlier {
+  display: block;
+  margin: 0.25rem auto 1rem;
+  border: none;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+/* What was said is easy to read, and what was done in between is quiet. */
+
+.said {
+  margin: 1rem 0 0.75rem;
+  padding: 0.6rem 0.85rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+}
+
+.said p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.said p.long {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 12;
+}
+
+.said button {
+  min-height: 2rem;
+  margin-top: 0.25rem;
+  padding: 0;
+  border: none;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+.reply {
+  padding: 0.35rem 0;
+  overflow-wrap: anywhere;
+}
+
+.reply > * + *,
+.reply li > * + *,
+.reply blockquote > * + * {
+  margin-top: 0.7em;
+}
+
+.reply :is(h1, h2, h3, h4, h5, h6) {
+  font-size: 1em;
+  font-weight: 600;
+}
+
+.reply h1 {
+  font-size: 1.2em;
+}
+
+.reply h2 {
+  font-size: 1.1em;
+}
+
+.reply :is(ul, ol) {
+  padding-left: 1.4em;
+}
+
+.reply ul {
+  list-style: disc;
+}
+
+.reply li + li {
+  margin-top: 0.3em;
+}
+
+.reply li::marker {
+  color: var(--quiet);
+}
+
+.reply blockquote {
+  padding-left: 0.85rem;
+  border-left: 2px solid var(--line);
+  color: var(--soft);
+}
+
+.reply hr {
+  border: none;
+  border-top: 1px solid var(--line);
+}
+
+.reply a {
+  text-decoration-color: var(--quiet);
+  text-underline-offset: 0.15em;
+}
+
+.reply code {
+  padding: 0.1em 0.3em;
+  border-radius: 4px;
+  background: var(--press);
+  font-family: var(--code);
+  font-size: 0.85em;
+}
+
+.reply pre {
+  overflow-x: auto;
+  padding: 0.65rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--side);
+  font-family: var(--code);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+.reply pre code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+  overflow-wrap: normal;
+}
+
+.reply .wide {
+  overflow-x: auto;
+}
+
+.reply table {
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.reply :is(th, td) {
+  min-width: 6rem;
+  padding: 0.4rem 0.7rem 0.4rem 0;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.call {
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+p.call,
+.call > .line,
+.call > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 0.45rem;
+  min-height: 2.1rem;
+  padding-top: 0.4rem;
+  list-style: none;
+}
+
+.call > summary {
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.call > summary::-webkit-details-marker {
+  display: none;
+}
+
+.call .icon {
+  align-self: flex-start;
+  width: 1rem;
+  height: 1.3rem;
+}
+
+.call .mark {
+  stroke-width: 4.5;
+}
+
+.call .verb {
+  flex: none;
+}
+
+.call .what {
+  overflow: hidden;
+  color: var(--soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call code.what {
+  font-family: var(--code);
+  font-size: 0.92em;
+}
+
+.call .bad,
+.call .icon.failed {
+  flex: none;
+  color: var(--bad);
+}
+
+.call[open] > summary > .icon.more {
+  transform: rotate(90deg);
+}
+
+.call .now {
+  padding: 0 0 0.35rem 1.45rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.call .why {
+  padding: 0 0 0.35rem 1.45rem;
+}
+
+.call .pictures {
+  padding-left: 1.45rem;
+}
+
+.call > .inside {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  padding: 0 0 0.6rem 1.45rem;
+}
+
+.calls > .inside {
+  gap: 0;
+}
+
+.call .reply {
+  color: var(--soft);
+}
+
+pre.text {
+  max-height: 55dvh;
+  overflow: auto;
+  overscroll-behavior: auto;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--side);
+  color: var(--soft);
+  font-family: var(--code);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+pre.text span {
+  display: block;
+  margin-inline: -0.75rem;
+  padding-inline: 0.75rem;
+}
+
+pre.text .added {
+  background: var(--added);
+}
+
+pre.text .removed {
+  background: var(--removed);
+}
+
+pre.text .file {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.pictures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.35rem 0;
+}
+
+.pictures button {
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  border-color: var(--line);
+}
+
+.pictures img {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: auto;
+  max-height: 11rem;
+}
+
+.note {
+  padding: 0.5rem 0;
+  color: var(--quiet);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+.note.failed {
+  color: var(--bad);
+}
+
+#waiting li {
+  display: flex;
+  gap: 0.45rem;
+  padding: 0.25rem 0;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#waiting .icon {
+  width: 1rem;
+  height: 1.3rem;
+}
+
+#waiting span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The one thing that stands out. */
+
+.asked {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  margin: 0.75rem 0;
+  padding: 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--lit) 55%, transparent);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--lit) 5%, transparent);
+}
+
+.asked h3 {
+  display: flex;
+  gap: 0.6rem;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.asked h3 .mark {
+  flex: none;
+  width: 1.35rem;
+  height: 1.35rem;
+}
+
+.asked .about,
+.asked .agent > span {
+  color: var(--quiet);
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.asked .agent {
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--line);
+  font-size: 0.93rem;
+  overflow-wrap: anywhere;
+}
+
+.asked .agent > span {
+  display: block;
+}
+
+.asked .warning {
+  font-size: 0.93rem;
+  font-weight: 500;
+}
+
+.asked pre.text {
+  max-height: 45dvh;
+  color: var(--ink);
+}
+
+.asked .answers {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(7.2em, 1fr));
+  gap: 0.6rem;
+}
+
+.asked .answers button {
+  min-height: 2.8rem;
+}
+
+#compose {
+  position: relative;
+  width: 100%;
+  max-width: 48rem;
+  margin-inline: auto;
+  padding: 0.5rem 0.75rem calc(env(safe-area-inset-bottom) + 0.6rem);
+}
+
+.typing #compose {
+  /* The keyboard covers what this keeps clear of. */
+  padding-bottom: 0.6rem;
+}
+
+#compose .box {
+  display: flex;
+  align-items: flex-end;
+  gap: 0.4rem;
+  padding: 0.3rem 0.3rem 0.3rem 0.8rem;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--side);
+}
+
+#compose .box:focus-within {
+  border-color: var(--ring);
+}
+
+#text {
+  flex: 1;
+  min-width: 0;
+  max-height: 9rem;
+  padding: 0.35rem 0;
+  border: none;
+  outline: none;
+  resize: none;
+  line-height: 1.4;
+}
+
+#text::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+
+#send {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 2.1rem;
+  min-height: 2.1rem;
+  padding: 0;
+  border: none;
+  background: var(--ink);
+  color: var(--ground);
+}
+
+#send:disabled {
+  background: var(--press);
+  color: var(--quiet);
+  opacity: 1;
+}
+
+#problem {
+  padding: 0 0.1rem 0.5rem;
+}
+
+#latest {
+  position: absolute;
+  right: 0.9rem;
+  bottom: calc(100% + 0.4rem);
+  display: grid;
+  place-items: center;
+  width: 2.5rem;
+  min-height: 2.5rem;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--raised);
+}
+
+/* Before there is anything to show. */
+
+#door {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.75rem;
+  width: 100%;
+  max-width: 27rem;
+  margin: 0 auto;
+  padding: calc(env(safe-area-inset-top) + 16dvh) 1.5rem 2rem;
+  overflow-y: auto;
+}
+
+#door .mark {
+  width: 3rem;
+  height: 3rem;
+  /* What is drawn starts where the text does. */
+  margin: 0 0 0.5rem -0.3rem;
+}
+
+#door h1 {
+  font-size: 1.4rem;
+}
+
+#door p {
+  color: var(--soft);
+  text-wrap: pretty;
+}
+
+#door p.problem {
+  color: var(--bad);
+}
+
+#retry {
+  margin-top: 0.5rem;
+}
+
+#connect {
+  display: grid;
+  gap: 0.5rem;
+  width: 100%;
+  margin-top: 1rem;
+}
+
+#connect div {
+  display: flex;
+  gap: 0.5rem;
+}
+
+#connect label {
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#connect input {
+  flex: 1;
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: 0 0.75rem;
+  background: var(--side);
+}
+
+#picture {
+  max-width: 100vw;
+  max-height: 100dvh;
+  margin: auto;
+  padding: 0;
+  border: none;
+  background: none;
+}
+
+#picture::backdrop {
+  background: var(--shade);
+}
+
+#picture img {
+  display: block;
+  max-width: 100vw;
+  max-height: 100dvh;
+  object-fit: contain;
+}
+
+@media (min-width: 48rem) {
+  #app {
+    grid-template-columns: minmax(17rem, 21rem) 1fr;
+  }
+
+  .reading #runs,
+  .listing #run {
+    display: block;
+  }
+
+  #runs {
+    border-right: 1px solid var(--line);
+    background: var(--side);
+  }
+
+  #leave {
+    display: none;
+  }
+
+  #chosen > header {
+    padding-left: 1.25rem;
+  }
+
+  #compose {
+    padding-inline: 1.25rem;
+  }
+}
+
+@media (hover: hover) {
+  .listed:hover,
+  button:hover:enabled {
+    background: var(--press);
+  }
+
+  button.main:hover:enabled,
+  #send:hover:enabled {
+    background: var(--soft);
+  }
+}

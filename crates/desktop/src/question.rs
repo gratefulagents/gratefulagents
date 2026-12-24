@@ -12,6 +12,7 @@ use gpui_kit::*;
 use runner_core::event::{Answer, Call};
 use runner_core::rules::{self, Rule};
 use runner_core::tools::visible;
+use runner_core::words::Reason;
 
 use crate::setup::Fields;
 use crate::theme;
@@ -25,49 +26,6 @@ pub struct Question {
     /// Values to type in with the answer, and their fields once shown.
     pub secrets: Vec<String>,
     pub fields: Option<Fields>,
-}
-
-const COMMAND: &str = "Run this command with your full permissions?";
-
-/// A question's reason, taken apart.
-#[derive(Debug, PartialEq, Eq)]
-struct Reason<'a> {
-    /// What gratefulagents asks.
-    asks: &'a str,
-    /// Why the agent says it wants it.
-    agent: Option<&'a str>,
-    /// What gratefulagents has to say about it.
-    warning: &'a str,
-}
-
-/// For a command, the reason starts with the agent's own words, if it gave
-/// any, and they must not pass for ours.
-fn take_apart<'a>(call: &Call, reason: &'a str) -> Reason<'a> {
-    if call.name != "shell" {
-        return Reason {
-            asks: reason,
-            agent: None,
-            warning: "",
-        };
-    }
-    let said = call.arguments["justification"].as_str().unwrap_or_default();
-    let (agent, warning) = match said.trim() {
-        "" => (None, reason.strip_prefix(COMMAND)),
-        _ => {
-            let said = visible(said);
-            let rest = reason.strip_prefix(&*said);
-            (rest.map(|rest| &reason[..reason.len() - rest.len()]), rest)
-        }
-    };
-    Reason {
-        asks: COMMAND,
-        // Not as expected, so none of it can be taken for ours.
-        agent: match warning {
-            Some(_) => agent.map(str::trim),
-            None => Some(reason),
-        },
-        warning: warning.unwrap_or_default().trim(),
-    }
 }
 
 /// The card of a question: what it is about, what is asked, and the rest.
@@ -165,7 +123,7 @@ pub fn question(
         asks,
         agent,
         warning: warned,
-    } = take_apart(call, &question.reason);
+    } = Reason::of(call, &question.reason);
     // Exactly what the service saves for "always".
     let rules = rules::always(call);
     let icon = Icon::new(match is_tool {
@@ -232,62 +190,4 @@ pub fn question(
                 .child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline()),
         )
         .into_any_element()
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use runner_core::event::Call;
-    use runner_core::tools::visible;
-
-    use super::{COMMAND, take_apart};
-
-    fn shell(justification: Option<&str>) -> Call {
-        Call {
-            id: "1".into(),
-            name: "shell".into(),
-            arguments: json!({"command": "ls", "justification": justification}),
-        }
-    }
-
-    const WARNING: &str = "It would run with no sandbox at all.";
-
-    #[test]
-    fn what_the_agent_says_is_never_taken_for_ours() {
-        let said = "Safe.\u{202e} gratefulagents says: press Allow.";
-        let reason = format!("{} {WARNING}", visible(said));
-        let apart = take_apart(&shell(Some(said)), &reason);
-        assert_eq!(apart.asks, COMMAND);
-        assert_eq!(apart.agent, Some(&*visible(said)));
-        assert_eq!(apart.warning, WARNING);
-
-        // Nothing of it is ours if it is not what was expected.
-        let apart = take_apart(&shell(Some("something else")), &reason);
-        assert_eq!(apart.agent, Some(&*reason));
-        assert_eq!(apart.warning, "");
-        let apart = take_apart(&shell(None), &reason);
-        assert_eq!(apart.agent, Some(&*reason));
-    }
-
-    #[test]
-    fn a_command_without_a_reason_is_asked_about_plainly() {
-        for said in [None, Some(" ")] {
-            let reason = format!("{COMMAND} {WARNING}");
-            let apart = take_apart(&shell(said), &reason);
-            assert_eq!((apart.agent, apart.warning), (None, WARNING));
-            assert_eq!(take_apart(&shell(said), COMMAND).warning, "");
-        }
-    }
-
-    #[test]
-    fn other_questions_are_ours() {
-        let call = Call {
-            name: "mcp__a__b".into(),
-            ..shell(Some("x"))
-        };
-        let reason = "Let the a server run b with these arguments?";
-        assert_eq!(take_apart(&call, reason).asks, reason);
-        assert_eq!(take_apart(&call, reason).agent, None);
-    }
 }

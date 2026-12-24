@@ -12,6 +12,7 @@ use gpui_kit::*;
 use runner_core::commands::{STOPPED_BY_USER, ended_in, line, session_of};
 use runner_core::event::{Event, Sender, ToolStatus};
 use runner_core::tools::visible;
+use runner_core::words::quoted;
 
 use crate::runs::{Place, RunId, Runs};
 use crate::subagents::State;
@@ -271,7 +272,7 @@ impl Commands {
 /// short if it is long.
 fn named(said: &str) -> Option<SharedString> {
     const MOST: usize = 80;
-    let said = theme::quoted(&visible(said));
+    let said = quoted(&visible(said));
     let mut name: String = said.chars().take(MOST).collect();
     if said.chars().count() > MOST {
         name.push('…');
@@ -337,7 +338,7 @@ fn over(status: ToolStatus, how: &str) -> State {
         _ => {
             let how = match how.strip_prefix("exit status: ") {
                 Some(code) => format!("Exit code {code}"),
-                None => theme::quoted(&visible(how)),
+                None => quoted(&visible(how)),
             };
             State::Failed(how.into())
         }

@@ -114,7 +114,7 @@ pub use moving::{
 pub use runner_core::model::Limits;
 pub use runner_core::pack::Pack;
 pub use runner_core::picture::Message;
-pub use server::{Caller, Ended, Launcher, NoRoom, Server, message_to, router};
+pub use server::{Caller, Ended, Json, Launcher, NoRoom, Server, json, lines, message_to, router};
 pub use setup::{
     ForgetSignIn, MakeChange, PushSetup, PushSignIn, Relay, RunnerServer, RunnerSetup, Setup,
     SetupChange, SetupStatus, SkillFiles, allowed, cloud_refuses, no_server, not_allowed, program,
@@ -184,6 +184,23 @@ impl From<&Outcome> for Status {
             Outcome::Stopped => Self::Stopped,
             Outcome::Limit => Self::Limit,
             Outcome::Failed { .. } => Self::Failed,
+        }
+    }
+}
+
+impl Status {
+    /// How a run is, in words, when it is not simply done. `asks` says whether
+    /// it asks the user something, which it may do while it runs.
+    pub fn words(self, asks: bool) -> Option<&'static str> {
+        match self {
+            Self::Running if !asks => Some("working"),
+            Self::Running | Self::Asking => Some("needs your answer"),
+            Self::Failed => Some("failed"),
+            Self::Interrupted => Some("stopped unexpectedly"),
+            Self::Limit => Some("stopped, as it kept repeating itself"),
+            Self::Stopped => Some("stopped"),
+            Self::Moved => Some("moved"),
+            Self::Done => None,
         }
     }
 }
