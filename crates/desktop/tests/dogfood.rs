@@ -552,6 +552,9 @@ impl Window {
         self.write("And bump the version").await?;
         let both = waiting(&["Then add a test", "And bump the version"]);
         until(updates, "both to wait", both).await?;
+        self.wait("id:remove-1").await?;
+        // A click is lost if the tray comes to rest in the middle of it.
+        self.send("wait 300").await?;
         self.click("id:remove-1").await?;
         until(updates, "one to go", waiting(&["Then add a test"])).await?;
         ensure!(self.written().await?.is_empty(), "It is not in the box");
@@ -777,6 +780,11 @@ async fn drive(exercise: Exercise) -> Result<()> {
         replies,
         pictures,
     };
+    // macOS looks through a new program before it starts it, which can take
+    // longer than anything the window does.
+    timeout(WAIT, window.send("windows"))
+        .await
+        .context("Starting the desktop")??;
     let result = timeout(WAIT, async {
         match &cloud {
             Some(server) => window.settings(server).await,
