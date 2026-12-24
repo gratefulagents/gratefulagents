@@ -1,6 +1,7 @@
 ; What a command may do on a Mac when the reviewer, not the user, let it go
 ; beyond the sandbox: anything the user can, except reach gratefulagents' own data,
-; which holds their sign-ins and their setup. Only the user can change that.
+; which holds their sign-ins and their setup. One that cannot run in any
+; sandbox, not even this, runs in none if the reviewer allows that.
 
 (version 1)
 (allow default)

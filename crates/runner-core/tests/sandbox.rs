@@ -313,8 +313,8 @@ async fn an_allowed_command_runs_with_the_users_permissions() {
     assert!(fixture.path("other/new.txt").exists());
 }
 
-/// Only the user can let anything change the gratefulagents setup, so a command the
-/// reviewer allowed goes beyond the sandbox, but not into our data.
+/// A command the reviewer allowed goes beyond the sandbox, but not into our
+/// data, unless it asked for no sandbox at all.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_command_the_reviewer_allowed_still_cannot_reach_our_data() {
@@ -336,10 +336,25 @@ async fn a_command_the_reviewer_allowed_still_cannot_reach_our_data() {
         assert!(!output.contains("SECRET"), "{command}: {output}");
     }
     assert!(!fixture.path("home/mcp.json").exists());
-    let (status, output) = fixture
-        .run("shell", escalated("cat ../home/chatgpt.json"), Reach::Full)
-        .await;
-    assert_eq!(status, ToolStatus::Ok, "the user's own yes: {output}");
+    // As a run from before `no_sandbox` has it, too.
+    for (permissions, reach) in [
+        ("require_escalated", Reach::Full),
+        ("no_sandbox", Reach::Reviewed),
+        ("require_user", Reach::Reviewed),
+    ] {
+        let free = json!({"command": "cat ../home/chatgpt.json",
+                          "sandbox_permissions": permissions});
+        let question = fixture.tools.question(&call("shell", free.clone()));
+        assert_eq!(question.unwrap().decider, Decider::Reviewer);
+        let (status, _) = fixture.run("shell", free.clone(), Reach::Sandbox).await;
+        assert_eq!(
+            status,
+            ToolStatus::Error,
+            "{permissions}: it was not allowed"
+        );
+        let (status, output) = fixture.run("shell", free, reach).await;
+        assert_eq!(status, ToolStatus::Ok, "{permissions}: {output}");
+    }
 }
 
 /// The system starts what runs with its own rights in no sandbox. `ps` and `top`
@@ -359,7 +374,7 @@ async fn what_runs_with_the_systems_rights_works_or_says_what_to_do() {
             let (status, output) = run(command).await;
             assert_eq!(status, ToolStatus::Error, "{reach:?}: {output}");
             assert!(output.contains("never starts"), "{reach:?}: {output}");
-            assert!(output.contains("require_user"), "{reach:?}: {output}");
+            assert!(output.contains("no_sandbox"), "{reach:?}: {output}");
         }
         // Another reason for the same words.
         let (status, output) = run("cat ../home/chatgpt.json").await;
@@ -447,7 +462,7 @@ async fn typing_into_a_command_outside_the_sandbox_asks_again() {
     for (reach, decider) in [
         (Reach::Sandbox, None),
         (Reach::Reviewed, Some(Decider::Reviewer)),
-        (Reach::Full, Some(Decider::User)),
+        (Reach::Full, Some(Decider::Reviewer)),
     ] {
         let arguments = json!({
             "command": "exec /bin/sh",
@@ -510,7 +525,7 @@ async fn what_the_user_always_allows_runs_outside_the_sandbox_at_once() {
         let covered = command("sh out.sh 1", permissions);
         assert!(fixture.tools.question(&covered).is_none(), "{permissions}");
     }
-    let freer = command("sh out.sh 1", "require_user");
+    let freer = command("sh out.sh 1", "no_sandbox");
     assert!(fixture.tools.question(&freer).is_some());
     let other = command("sh out.sh 2", "require_escalated");
     assert!(fixture.tools.question(&other).is_some());
