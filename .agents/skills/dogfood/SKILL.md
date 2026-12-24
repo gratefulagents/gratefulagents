@@ -26,6 +26,8 @@ cargo test --locked -p desktop --features driver --test dogfood desktop -- --ign
 
 It drives a real window, local service and sandbox. The first task in the temporary calculator project has a scripted provider: read the file, reproduce a test failure, edit, rerun, then review and commit through the UI. Check the printed screenshot directory with `view_image` (including `failure.png` if present). The home, Git history and window are temporary. The screenshots stay in the build directory.
 
+For the user's own terminals beside a run, replace the standalone `desktop` **after** `--test dogfood` above with `terminal`.
+
 For exploratory QA use `make explore`, or replace the standalone `desktop` **after** `--test dogfood` above with `explore`. Start it with `tty: true` and a short yield time. Send lines with `write_stdin`, checking the JSON replies. For example:
 
 ```text

@@ -592,6 +592,87 @@ impl Window {
         Ok(text.context("No message box")?.into())
     }
 
+    /// The user's own shells beside the run, which go on out of sight.
+    async fn terminal(&mut self, folder: &Path) -> Result<()> {
+        self.click(r#""label:Inspect the project""#).await?;
+        self.click("id:toggle-terminal").await?;
+        self.write("pwd; ls").await?;
+        self.prints(&format!("{}\nadd.rs", folder.display()))
+            .await?;
+        self.capture("terminal").await?;
+        self.send("appearance light").await?;
+        self.capture("light").await?;
+        self.send("appearance dark").await?;
+
+        // While it is hidden, what is typed is a message.
+        self.write("sleep 1; echo it is $((40 + 2))").await?;
+        self.send("key ctrl-`").await?;
+        self.count("role:terminal", 0).await?;
+        self.send("type Hello").await?;
+        ensure!(self.written().await? == "Hello");
+        self.send("key ctrl-`").await?;
+        self.prints("\nit is 42").await?;
+
+        // Keys that do something in the app are the shell's here.
+        self.write("echo up; cat").await?;
+        self.prints("\nup").await?;
+        self.send("key escape").await?;
+        self.prints("\nup\n^[").await?;
+        self.send("key ctrl-c").await?;
+
+        self.send("key secondary-t").await?;
+        self.count("role:tab", 3).await?;
+        self.write("stty size").await?;
+        self.prints("stty size\n").await?;
+        self.capture("second").await?;
+        self.click("id:tab-overview").await?;
+        self.count("role:terminal", 0).await?;
+        self.capture("overview").await?;
+        self.send("key ctrl-`").await?;
+        self.prints("stty size\n").await?;
+        self.write("exit").await?;
+        self.count("role:tab", 2).await?;
+        self.prints("\nit is 42").await?;
+        self.send("resize 720 480").await?;
+        self.send("wait 200").await?;
+        self.capture("compact").await?;
+        self.send("key secondary-w").await?;
+        self.count("role:tab", 0).await?;
+        // One that is still open does not hold up the end.
+        self.click("id:toggle-terminal").await?;
+        self.write("echo $((6 * 7))").await?;
+        self.prints("\n42").await?;
+        Ok(())
+    }
+
+    /// Wait until the terminal has `wanted` on its screen.
+    async fn prints(&mut self, wanted: &str) -> Result<()> {
+        timeout(Duration::from_secs(12), async {
+            loop {
+                let found = self.send("find role:terminal").await?;
+                let screen = found["elements"][0]["value"].as_str();
+                if screen.is_some_and(|screen| screen.contains(wanted)) {
+                    return anyhow::Ok(());
+                }
+                self.send("wait 50").await?;
+            }
+        })
+        .await
+        .with_context(|| format!("Waiting for the terminal to print {wanted:?}"))?
+    }
+
+    /// Wait until there are just so many of `selector`.
+    async fn count(&mut self, selector: &str, wanted: u64) -> Result<()> {
+        timeout(Duration::from_secs(12), async {
+            while self.send(&format!("find {selector}")).await?["count"] != wanted {
+                self.send("wait 50").await?;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .with_context(|| format!("Waiting for {wanted} of {selector}"))?
+    }
+
     async fn exercise(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.capture("new").await?;
@@ -667,6 +748,12 @@ async fn queue() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; the user's own shells beside a run"]
+async fn terminal() -> Result<()> {
+    drive(Exercise::Terminal).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; a script stands in for Tailscale"]
 async fn remote() -> Result<()> {
     drive(Exercise::Remote).await
@@ -687,6 +774,7 @@ enum Exercise {
     Skills,
     Settings,
     Queue,
+    Terminal,
     Remote,
     Explore,
 }
@@ -703,6 +791,8 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
         .await
         .context("Starting the fixture")??;
+    // The prompt of a shell names the user and this Mac otherwise.
+    std::fs::write(home.join(".profile"), "PS1='$ '\n")?;
     let cloud = if matches!(exercise, Exercise::Settings) {
         let server = TestServer::start().await;
         let now = std::time::SystemTime::now()
@@ -751,6 +841,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         .env("GPUI_KIT_DRIVER", "stdin")
         .env("GRATEFUL_HOME", &home)
         .env("HOME", &home)
+        .env("SHELL", "/bin/sh")
         .env_remove("GPUI_KIT_DRIVER_FOREGROUND")
         .env_remove("GPUI_KIT_DRIVER_SIZE")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -790,6 +881,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             Some(server) => window.settings(server).await,
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
             None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
+            None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None => window.exercise(&service, &folder).await,
         }

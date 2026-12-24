@@ -47,6 +47,7 @@ use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::subagents::State;
+use crate::terminal::Terminals;
 use crate::theme::{self, Spinner};
 use crate::transcript::{Answered, Open, Transcript, Undo};
 use crate::usage::Plans;
@@ -147,6 +148,8 @@ pub struct App {
     /// to open again once the run shown has it.
     pub(crate) views: HashMap<RunId, PanelView>,
     pub(crate) restore: Option<Opened>,
+    /// The terminals the user opened beside each run.
+    pub(crate) terminals: HashMap<RunId, Terminals>,
     /// Where the user writes to the subagent open in the panel, and what they
     /// had half written to others, by their run and call.
     pub(crate) subagent_box: Entity<TextareaState>,
@@ -368,6 +371,7 @@ impl App {
             unfolded: HashSet::new(),
             views: HashMap::new(),
             restore: None,
+            terminals: HashMap::new(),
             subagent_box,
             drafts: HashMap::new(),
             renaming: None,
@@ -460,6 +464,10 @@ impl App {
         let was_working = was_working.map(|run| run.id.clone());
         self.notice(&list, window, cx);
         self.list = list;
+        // Those of a run that was deleted end with it.
+        let list = &self.list;
+        self.terminals
+            .retain(|run, _| list.iter().any(|listed| listed.id == *run));
         // A turn that ended used some of the plan, or found it used up.
         let ended = self.shown_run(cx).filter(|run| !at_work(run));
         let ended = ended.filter(|run| Some(&run.id) == was_working.as_ref());
@@ -538,7 +546,7 @@ impl App {
         let goes_on = self
             .shown_run(cx)
             .is_some_and(|run| !run.commands.is_empty());
-        if at_work || minute || goes_on && self.panel_shown {
+        if at_work || minute || goes_on && self.panel_tells(cx) {
             cx.notify();
         }
     }
@@ -1611,7 +1619,7 @@ impl App {
             true => theme.warning.opacity(0.5),
             false => theme.input,
         };
-        let plan = self.render_plan_line(cx).filter(|_| !self.panel_shown);
+        let plan = self.render_plan_line(cx).filter(|_| !self.panel_tells(cx));
         let chip = self.render_chip(cx);
         v_flex()
             .w_full()
@@ -1872,7 +1880,7 @@ impl App {
             notes.push(theme::notice(sign, muted, shared, cx));
         }
         // The panel says so, when it is shown.
-        let left = run.filter(|run| !run.commands.is_empty() && !self.panel_shown);
+        let left = run.filter(|run| !run.commands.is_empty() && !self.panel_tells(cx));
         if let Some(run) = left {
             let left = format!("Still running: {}", run.commands.join(" · "));
             let icon = Icon::new(Extra::SquareTerminal);
@@ -1970,9 +1978,12 @@ impl App {
                 .children(self.render_copy(run, cx))
                 .children(changes)
                 .child(
-                    self.render_panel_button(self.panel_shown, cx)
+                    h_flex()
                         .flex_none()
-                        .when(alone, |this| this.ml_auto()),
+                        .gap_1()
+                        .when(alone, |this| this.ml_auto())
+                        .children(self.render_terminal_button(cx))
+                        .child(self.render_panel_button(self.panel_shown, cx)),
                 )
         });
         TitleBar::new()
@@ -2145,7 +2156,8 @@ impl Render for App {
             )
             .children(self.light.round(bright, px(56.)))
             .children(self.finder.as_ref().map(|(finder, _)| finder.clone()));
-        self.resize_panel(root, cx)
+        let root = self.resize_panel(root, cx);
+        self.hear_terminal_keys(root, cx)
     }
 }
 
