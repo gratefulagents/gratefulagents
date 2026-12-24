@@ -1174,6 +1174,7 @@ mod tests {
             run_id: "test".into(),
             model: "gpt-test".into(),
             effort: None,
+            log: None,
         };
         gate.turn(Turn {
             github: github(site),

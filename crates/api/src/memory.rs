@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{
-    Answerer, Event, Live, Outcome, Place, asks, last_own, said, to_subagent,
+    Answerer, Event, Live, Outcome, Place, asks, goes_on, image_ids, last_own, said, to_subagent,
+    unread,
 };
 use runner_core::github::{self, GitHub};
 use runner_core::picture::{Picture, Pictures};
@@ -23,9 +24,9 @@ use crate::{
     EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem,
     LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun, Pack,
     PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup,
-    Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Update,
-    allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed, reachable,
-    repository, slack, title,
+    Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Unsend,
+    Update, allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed,
+    reachable, repository, slack, title,
 };
 
 pub(crate) struct Memory {
@@ -231,6 +232,13 @@ impl State {
         Ok(())
     }
 
+    fn slack_status(&self) -> slack::Status {
+        slack::Status {
+            lists_people: true,
+            ..self.slack.clone()
+        }
+    }
+
     /// The stand-in knows just one workspace. The status alone tells us which
     /// tokens can be left blank; we never keep the tokens themselves.
     fn check_slack(
@@ -244,17 +252,18 @@ impl State {
         let app = tokens.app == "xapp-fake" || (saved && tokens.app.is_empty());
         let bot = tokens.bot == "xoxb-fake" || (saved && tokens.bot.is_empty());
         let user = tokens.user.is_empty() || (!tokens.remove_user && tokens.user == "xoxp-fake");
-        if !app || !bot || !user || owner != "U1" {
+        if !app || !bot || !user || !matches!(owner, "" | "U1") {
             return Err(Error::new(
                 Code::BadRequest,
                 "Check the test Slack tokens and owner.",
             ));
         }
+        let name = if owner.is_empty() { "" } else { "Alex" };
         Ok(slack::Check {
             team: "T1".into(),
             workspace: "Example".into(),
-            owner: "U1".into(),
-            owner_name: "Alex".into(),
+            owner: owner.into(),
+            owner_name: name.into(),
             app_id: "A1".into(),
             bot_id: "UB".into(),
             channels: vec![
@@ -270,6 +279,18 @@ impl State {
                 },
             ],
             more: false,
+            people: vec![
+                slack::Person {
+                    id: "U1".into(),
+                    name: "Alex Kim".into(),
+                    handle: "alex".into(),
+                },
+                slack::Person {
+                    id: "U2".into(),
+                    name: "Sam Ortiz".into(),
+                    handle: String::new(),
+                },
+            ],
         })
     }
 
@@ -654,7 +675,7 @@ impl Server for Memory {
     }
 
     async fn slack(&self) -> Result<slack::Status> {
-        Ok(self.shared.lock().slack.clone())
+        Ok(self.shared.lock().slack_status())
     }
 
     async fn check_slack(&self, probe: slack::Probe) -> Result<slack::Check> {
@@ -671,6 +692,12 @@ impl Server for Memory {
         } = update;
         let mut state = self.shared.lock();
         let check = state.check_slack(version, &config.owner, &tokens)?;
+        if check.owner.is_empty() {
+            return Err(Error::new(
+                Code::BadRequest,
+                "Choose the owner of the test Slack workspace.",
+            ));
+        }
         if !config.team.is_empty() && config.team != check.team {
             return Err(Error::new(
                 Code::BadRequest,
@@ -695,6 +722,7 @@ impl Server for Memory {
             version: version + 1,
             managed: false,
             connected: true,
+            needs_tokens: false,
             owner_name: check.owner_name,
             channels: check
                 .channels
@@ -707,8 +735,9 @@ impl Server for Memory {
             workspace: check.workspace,
             app_id: check.app_id,
             bot_id: check.bot_id,
+            lists_people: true,
         };
-        Ok(state.slack.clone())
+        Ok(state.slack_status())
     }
 
     async fn delete_slack(&self, version: i64) -> Result<slack::Status> {
@@ -718,7 +747,7 @@ impl Server for Memory {
             version: version + 1,
             ..slack::Status::default()
         };
-        Ok(state.slack.clone())
+        Ok(state.slack_status())
     }
 
     async fn create_run(&self, new: NewRun) -> Result<Run> {
@@ -956,6 +985,30 @@ impl Server for Memory {
             entry.touch();
             let idle = entry.run.status != Status::Running;
             Ok(((), if idle { entry.resume(false) } else { None }))
+        })
+    }
+
+    async fn unsend(&self, run: &str, Unsend { at, text }: Unsend) -> Result<Option<Message>> {
+        self.change(run, |entry| {
+            let alone = entry.run.status == Status::Running && entry.inputs.len() == 1;
+            let more = entry.events.iter().rev().find_map(goes_on);
+            let found = unread(&entry.inputs, at, &text);
+            let Some(found) = found.filter(|_| !alone || more == Some(true)) else {
+                return Ok((None, None));
+            };
+            let Event::User { text, images, .. } = entry.inputs.remove(found) else {
+                return Ok((None, None));
+            };
+            let its = images
+                .iter()
+                .filter_map(|image| entry.images.get(&image.id));
+            let images = its.cloned().collect();
+            let mut named = image_ids(&entry.events);
+            named.extend(image_ids(&entry.inputs));
+            entry.images.retain(|id, _| named.contains(id));
+            entry.changes += 1;
+            entry.touch();
+            Ok((Some(Message { text, images }), None))
         })
     }
 

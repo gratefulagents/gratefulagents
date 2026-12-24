@@ -24,6 +24,7 @@ use service::phones::Door;
 use service::{Service, Update};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
+use tokio::sync::mpsc::Receiver;
 use tokio::time::timeout;
 
 const TASK: &str = "Fix addition and run the test";
@@ -94,17 +95,11 @@ fn certified(door: &Door, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-async fn fixture(home: &Path, folder: &Path, door: Door) -> Result<Service> {
-    project(folder)?;
-    std::fs::create_dir(home)?;
-    std::fs::write(home.join("dogfood"), b"")?;
-    testing::sign_in(home, "fake");
-    std::fs::write(home.join("notifications"), "off")?;
+/// What the model says to [`TASK`].
+fn fixes() -> Vec<MockHttpResponse> {
     let patch =
         "*** Begin Patch\n*** Update File: add.rs\n@@\n-    a - b\n+    a + b\n*** End Patch";
-    let model = DynHttpClient::new(SequencedHttpClient::new([
-        testing::models(),
-        testing::says("Ready."),
+    vec![
         call("read", "read_file", json!({"path": "add.rs"})),
         call(
             "reproduce",
@@ -119,7 +114,35 @@ async fn fixture(home: &Path, folder: &Path, door: Door) -> Result<Service> {
         ),
         testing::says("Fixed `add` in `add.rs`. The addition test passed."),
         testing::says("This is an offline test run."),
-    ]));
+    ]
+}
+
+/// What it says to be at work until there is a file `go`, twice if it is cut
+/// short, and then to one more message.
+fn holds() -> Vec<MockHttpResponse> {
+    let command = "while [ ! -f go ]; do sleep 0.1; done; rm go";
+    let args = json!({"command": command, "description": "Wait", "yield_time_ms": 60_000});
+    vec![
+        call("first", "shell", args.clone()),
+        call("second", "shell", args),
+        testing::says("Done."),
+        testing::says("You are welcome."),
+    ]
+}
+
+async fn fixture(
+    home: &Path,
+    folder: &Path,
+    says: Vec<MockHttpResponse>,
+    door: Door,
+) -> Result<Service> {
+    project(folder)?;
+    std::fs::create_dir(home)?;
+    std::fs::write(home.join("dogfood"), b"")?;
+    testing::sign_in(home, "fake");
+    std::fs::write(home.join("notifications"), "off")?;
+    let seed = [testing::models(), testing::says("Ready.")];
+    let model = DynHttpClient::new(SequencedHttpClient::new(seed.into_iter().chain(says)));
     let data = home.to_owned();
     let service = Service::attach(home, model.clone(), move || {
         let (data, model, door) = (data.clone(), model.clone(), door.clone());
@@ -177,6 +200,30 @@ async fn finished(service: &Service, id: &str) -> Result<Vec<(String, String)>> 
         }
     }
     bail!("The service stopped before the run finished")
+}
+
+/// Wait for `wanted`, which is what `why` says.
+async fn until(
+    updates: &mut Receiver<Update>,
+    why: &str,
+    wanted: impl Fn(&Update) -> bool,
+) -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        while !wanted(&updates.recv().await.context("The service stopped")?) {}
+        Ok(())
+    })
+    .await
+    .with_context(|| format!("Waiting for: {why}"))?
+}
+
+/// That just these messages wait for the agent.
+fn waiting(texts: &'static [&'static str]) -> impl Fn(&Update) -> bool {
+    move |update| matches!(update, Update::Waiting(now) if now == texts)
+}
+
+/// That such an event was saved.
+fn saved(wanted: fn(&Event) -> bool) -> impl Fn(&Update) -> bool {
+    move |update| matches!(update, Update::Saved { event, .. } if wanted(event))
 }
 
 struct Window {
@@ -250,64 +297,98 @@ impl Window {
         self.wait("id:slack-mac").await?;
         self.wait("id:setup-slack").await?;
         self.capture("integrations").await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 200").await?;
+        self.capture("compact-integrations").await?;
+        self.send("resize 840 610").await?;
         // Open the default This Mac form without testing a real Slack connection.
         self.click("id:setup-slack").await?;
-        self.wait(r#""label:Your Slack member ID""#).await?;
+        self.wait("id:create-slack-app").await?;
         self.capture("local-setup").await?;
-        self.click(r#""label:Your Slack member ID""#).await?;
-        self.send("type U2").await?;
+        self.click("id:next-slack").await?;
+        // The wrong token is caught here, before anything is sent.
+        self.click(r#""label:App token""#).await?;
+        self.send("type xoxb-fake").await?;
+        self.click("id:next-slack").await?;
+        self.send("wait 150").await?;
+        self.capture("wrong-token").await?;
         self.click("id:cancel-slack").await?;
         ensure!(server.client().slack().await?.config.is_none());
 
-        // Only the in-memory server gets a probe. It accepts U1, not the local draft.
+        // Only the in-memory server gets a probe.
         self.click("id:slack-cloud").await?;
         self.click("id:setup-slack").await?;
-        self.wait("id:next-slack").await?;
-        self.capture("setup").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:App token""#).await?;
+        self.send("type xapp-fake").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Bot token""#).await?;
+        self.send("type xoxb-fake").await?;
+        self.capture("bot-token").await?;
         self.send("resize 675 455").await?;
         self.send("wait 150").await?;
-        self.capture("compact-setup").await?;
+        self.capture("compact-bot-token").await?;
         self.send("resize 840 610").await?;
-        for (name, value) in [
-            ("Your Slack member ID", "U1"),
-            ("App-level token", "xapp-fake"),
-            ("Bot token", "xoxb-fake"),
-        ] {
-            self.click(&format!(r#""label:{name}""#)).await?;
-            self.send(&format!("type {value:?}")).await?;
-        }
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Choose Alex Kim""#).await?;
+        self.capture("yourself").await?;
         self.click("id:next-slack").await?;
         self.click(r#""label:Find a repository""#).await?;
         self.send("type acme/api").await?;
-        self.click(r#""label:Add repository""#).await?;
+        self.click("id:add-typed").await?;
+        self.wait(r#""label:Remove acme/api""#).await?;
+        self.send("wait 200").await?;
+        self.capture("work").await?;
+        self.click("id:slack-channels").await?;
         self.click(r#""label:Add #general""#).await?;
         self.wait(r#""label:Remove #general""#).await?;
         self.send("wait 200").await?;
-        self.capture("access").await?;
+        self.capture("channels").await?;
         ensure!(server.client().slack().await?.config.is_none());
-        self.click("id:next-slack").await?;
+        self.click("id:slack-channels").await?;
+        self.click("id:slack-options").await?;
         self.wait(r#""label:Default branch""#).await?;
-        self.capture("defaults").await?;
+        self.capture("options").await?;
         self.click("id:slack-model").await?;
         self.send("wait 200").await?;
         self.capture("models").await?;
         self.send("key escape").await?;
-        self.click("id:back-slack").await?;
-        self.wait(r#""label:Remove #general""#).await?;
+        // Going back keeps what was chosen.
+        self.click(r#""label:Go back to: Choose yourself""#).await?;
+        self.wait(r#""label:Choose Alex Kim""#).await?;
         self.click("id:next-slack").await?;
+        self.wait(r#""label:Remove acme/api""#).await?;
         self.click("id:next-slack").await?;
         self.wait("id:test-slack").await?;
         self.capture("connected").await?;
         let saved = server.client().slack().await?;
         ensure!(saved.connected);
         let config = saved.config.context("No Slack settings saved")?;
+        ensure!(config.owner == "U1");
         ensure!(config.repos == ["acme/api"] && config.channels == ["C1"] && !config.direct);
         self.click("id:setup-slack").await?;
-        self.capture("edit").await?;
-        self.click("id:next-slack").await?;
         self.wait(r#""label:Remove #general""#).await?;
-        self.click("id:cancel-slack").await?;
+        self.send("wait 200").await?;
+        self.capture("edit").await?;
+        // With a second repository a channel can have its own.
+        self.click(r#""label:Find a repository""#).await?;
+        self.send("type acme/web").await?;
+        self.click("id:add-typed").await?;
+        self.click(r#""label:#general uses acme/api""#).await?;
+        self.send("wait 200").await?;
+        self.capture("channel-repo-menu").await?;
+        self.click("label:acme/web").await?;
+        self.wait(r#""label:#general uses acme/web""#).await?;
+        self.capture("channel-repo").await?;
+        self.click("id:next-slack").await?;
+        self.wait("id:test-slack").await?;
+        self.capture("connected-channel-repo").await?;
+        let saved = server.client().slack().await?.config;
+        let saved = saved.context("No Slack settings saved")?;
+        ensure!(saved.repo_for("C1") == Some("acme/web") && saved.repos[0] == "acme/api");
         self.click("id:ask-disconnect-slack").await?;
+        self.send("wait 150").await?;
+        self.capture("disconnect").await?;
         self.click("id:disconnect-slack").await?;
         self.wait("id:setup-slack").await?;
         ensure!(server.client().slack().await?.config.is_none());
@@ -435,6 +516,75 @@ impl Window {
         Ok(())
     }
 
+    /// What the user writes while the agent works waits over the message box,
+    /// where they can change it, take it back or have it read at once.
+    async fn queue(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        let mut runs = service.watch_runs();
+        self.write("Build it").await?;
+        let run = loop {
+            let list = runs.recv().await.context("Lost the run list")?;
+            if let Some(run) = list.into_iter().find(|run| run.title == "Build it") {
+                break run;
+            }
+        };
+        let mut updates = service.watch_run(&run.id, 0);
+        let updates = &mut updates;
+        let calls =
+            |event: &Event| matches!(event, Event::Assistant { calls, .. } if !calls.is_empty());
+        until(updates, "the agent to work", saved(calls)).await?;
+
+        self.write("Then adda test").await?;
+        until(updates, "the message to wait", waiting(&["Then adda test"])).await?;
+        self.wait("id:edit-0").await?;
+        self.send("wait 300").await?;
+        self.capture("waiting").await?;
+        self.send("key up").await?;
+        until(updates, "it to come back", waiting(&[])).await?;
+        ensure!(self.written().await? == "Then adda test");
+        self.capture("changing").await?;
+        self.send("key secondary-a").await?;
+        self.write("Then add a test").await?;
+        self.write("And bump the version").await?;
+        let both = waiting(&["Then add a test", "And bump the version"]);
+        until(updates, "both to wait", both).await?;
+        self.click("id:remove-1").await?;
+        until(updates, "one to go", waiting(&["Then add a test"])).await?;
+        ensure!(self.written().await?.is_empty(), "It is not in the box");
+        self.capture("removed").await?;
+
+        self.send("key escape").await?;
+        let read = |event: &Event| *event == Event::user("Then add a test");
+        until(updates, "the agent to read it now", saved(read)).await?;
+        until(updates, "the agent to go on", saved(calls)).await?;
+        std::fs::write(folder.join("go"), "")?;
+        let over = |event: &Event| matches!(event, Event::Finished { .. });
+        until(updates, "the agent to rest", saved(over)).await?;
+        // It reads this at once, so that is never shown as waiting.
+        self.write("Thanks").await?;
+        let queued = self.send("find id:edit-0").await?;
+        ensure!(queued["count"] == 0, "{queued}");
+        until(updates, "its answer", saved(over)).await?;
+        self.send("wait 200").await?;
+        self.capture("read").await?;
+        Ok(())
+    }
+
+    /// Send `text` from the message box.
+    async fn write(&mut self, text: &str) -> Result<()> {
+        self.send(&format!("type {text:?}")).await?;
+        self.send("key enter").await?;
+        Ok(())
+    }
+
+    /// What is in the message box.
+    async fn written(&mut self) -> Result<String> {
+        self.send("wait 100").await?;
+        let found = self.send("find role:multilinetextinput").await?;
+        let text = found["elements"][0]["value"].as_str();
+        Ok(text.context("No message box")?.into())
+    }
+
     async fn exercise(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.capture("new").await?;
@@ -504,6 +654,12 @@ async fn settings() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; messages that wait while the agent works"]
+async fn queue() -> Result<()> {
+    drive(Exercise::Queue).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; a script stands in for Tailscale"]
 async fn remote() -> Result<()> {
     drive(Exercise::Remote).await
@@ -523,6 +679,7 @@ enum Exercise {
     Run,
     Skills,
     Settings,
+    Queue,
     Remote,
     Explore,
 }
@@ -532,7 +689,11 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let root_path = root.path().canonicalize()?;
     let (home, folder) = (root_path.join("home"), root_path.join("calculator"));
     let door = door(&root_path)?;
-    let service = timeout(WAIT, fixture(&home, &folder, door.clone()))
+    let says = match exercise {
+        Exercise::Queue => holds(),
+        _ => fixes(),
+    };
+    let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
         .await
         .context("Starting the fixture")??;
     let cloud = if matches!(exercise, Exercise::Settings) {
@@ -559,10 +720,12 @@ async fn drive(exercise: Exercise) -> Result<()> {
             home.join("cloud.json"),
             json!({"server":server.url()}).to_string(),
         )?;
-        std::fs::write(
-            home.join("keychain-for-tests.json"),
-            json!({(server.url()):server.install_token()}).to_string(),
-        )?;
+        service::Credentials::new(&home)
+            .save_server(Some(&service::Server {
+                address: server.url().into(),
+                install_token: server.install_token().into(),
+            }))
+            .await?;
         Some(server)
     } else {
         None
@@ -614,6 +777,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         match &cloud {
             Some(server) => window.settings(server).await,
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
+            None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None => window.exercise(&service, &folder).await,
         }

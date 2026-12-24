@@ -34,7 +34,23 @@ pub fn command(task: &str) -> (&str, &str) {
 pub struct Options<'a> {
     pub repo: Option<&'a str>,
     pub branch: Option<&'a str>,
+    pub model: Option<&'a str>,
     pub task: String,
+}
+
+/// A model by its ID, or by part of that, like `opus`. The best and newest
+/// are known first.
+pub fn model(given: &str, known: &[String]) -> Option<String> {
+    let given = given.to_ascii_lowercase();
+    let part = format!("-{given}-");
+    let named = known.iter().find(|id| **id == given);
+    let fits = || known.iter().find(|id| format!("-{id}-").contains(&part));
+    // Not every model is known here.
+    let whole = given.starts_with("gpt-") || given.starts_with("claude-");
+    named
+        .or_else(fits)
+        .cloned()
+        .or_else(|| whole.then_some(given))
 }
 
 // Preserve indentation and ignore option-looking words inside code.
@@ -53,6 +69,16 @@ pub fn options(text: &str) -> Result<Options<'_>, &'static str> {
             if let Some(branch) = word.strip_prefix("branch=") {
                 if !valid_branch(branch) || parsed.branch.replace(branch).is_some() {
                     return Err("Give one valid base branch, like branch=main.");
+                }
+                continue;
+            }
+            if let Some(model) = word.strip_prefix("model=") {
+                let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+                if !(1..=128).contains(&model.len())
+                    || !model.bytes().all(plain)
+                    || parsed.model.replace(model).is_some()
+                {
+                    return Err("Give one model, like model=opus.");
                 }
                 continue;
             }
@@ -272,5 +298,22 @@ mod tests {
         );
         assert_eq!(body(&json!({"attachments": []})), json!({}));
         assert_eq!(body(&json!({"file": {}})), json!({"attachments": [true]}));
+    }
+
+    #[test]
+    fn a_model_is_chosen_by_its_id_or_part_of_it_outside_code() {
+        let parsed = options("Fix `model=no` model=Opus today").unwrap();
+        assert_eq!(parsed.model, Some("Opus"));
+        assert_eq!(parsed.task, "Fix `model=no` today");
+        for wrong in ["model= x", "model=a model=b x", "model=a/b x"] {
+            assert!(options(wrong).is_err(), "{wrong}");
+        }
+        let known = ["gpt-6.2-sol", "claude-opus-4-8", "claude-opus-4-6"].map(String::from);
+        let model = |given| model(given, &known);
+        assert_eq!(model("Opus").unwrap(), "claude-opus-4-8");
+        assert_eq!(model("claude-opus-4-6").unwrap(), "claude-opus-4-6");
+        assert_eq!(model("gpt-6.2").unwrap(), "gpt-6.2-sol");
+        assert_eq!(model("claude-new-1").unwrap(), "claude-new-1");
+        assert_eq!(model("op"), None);
     }
 }

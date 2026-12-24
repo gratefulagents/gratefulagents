@@ -455,14 +455,58 @@ impl Db {
 
     /// The image `id` of the run's, if it has it.
     pub async fn image(&self, run: &str, id: &str) -> Result<Option<Picture>> {
-        let bytes: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT bytes FROM images WHERE run_id = $1 AND id = $2")
-                .bind(run)
-                .bind(id)
-                .fetch_optional(&self.0)
-                .await?;
-        // A damaged one is as good as none: the run can go on without it.
-        Ok(bytes.and_then(|bytes| Picture::kept(bytes).ok()))
+        let mut connection = self.0.acquire().await?;
+        read_image(&mut connection, run, id).await
+    }
+
+    /// Give the user back their message to the agent that reads `text`, the
+    /// one at `at` of those that wait: see [`event::unread`]. None if the agent
+    /// has it, or is about to, as that message alone set it to work.
+    pub async fn unsend(&self, run: &str, at: usize, text: &str) -> Result<Option<Message>> {
+        let mut tx = self.0.begin().await?;
+        touch(&mut tx, run).await?;
+        let mut inputs = read_inputs(&mut tx, run).await?;
+        let Some(found) = event::unread(inputs.iter().map(|(_, input)| input), at, text) else {
+            return Ok(None);
+        };
+        let status: String = sqlx::query_scalar("SELECT status FROM runs WHERE id = $1")
+            .bind(run)
+            .fetch_one(&mut *tx)
+            .await?;
+        let running = status == Status::Running.as_str();
+        if running && inputs.len() == 1 && !goes_on(&mut tx, run).await? {
+            return Ok(None);
+        }
+        let (id, input) = inputs.swap_remove(found);
+        let Event::User { text, images, .. } = input else {
+            return Ok(None);
+        };
+        sqlx::query("DELETE FROM inputs WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let mut pictures = Vec::new();
+        for image in &images {
+            pictures.extend(read_image(&mut tx, run, &image.id).await?);
+        }
+        for image in &images {
+            sqlx::query(
+                "DELETE FROM images WHERE run_id = $1 AND id = $2
+                 AND NOT EXISTS
+                     (SELECT 1 FROM events WHERE run_id = $1 AND body LIKE '%' || $2 || '%')
+                 AND NOT EXISTS
+                     (SELECT 1 FROM inputs WHERE run_id = $1 AND body LIKE '%' || $2 || '%')",
+            )
+            .bind(run)
+            .bind(&image.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(Message {
+            text,
+            images: pictures,
+        }))
     }
 
     /// Leave what the user wrote for the agent, with its `images`. If no agent
@@ -659,6 +703,21 @@ async fn insert_images(
     Ok(())
 }
 
+async fn read_image(
+    connection: &mut SqliteConnection,
+    run: &str,
+    id: &str,
+) -> Result<Option<Picture>> {
+    let bytes: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT bytes FROM images WHERE run_id = $1 AND id = $2")
+            .bind(run)
+            .bind(id)
+            .fetch_optional(connection)
+            .await?;
+    // A damaged one is as good as none: the run can go on without it.
+    Ok(bytes.and_then(|bytes| Picture::kept(bytes).ok()))
+}
+
 /// What the run asks the user about from now on.
 async fn set_asks(
     tx: &mut Transaction<'_, Sqlite>,
@@ -702,6 +761,29 @@ async fn read_inputs(connection: &mut SqliteConnection, run: &str) -> Result<Vec
             Ok((id, event))
         })
         .collect()
+}
+
+/// Whether the agent of `run` has more to do than what waits for it: see
+/// [`event::goes_on`].
+async fn goes_on(connection: &mut SqliteConnection, run: &str) -> Result<bool> {
+    let mut before = i64::MAX;
+    loop {
+        let own: Option<(i64, String)> = sqlx::query_as(
+            "SELECT seq, body FROM events WHERE run_id = $1 AND seq < $2
+             AND body NOT LIKE '{\"type\":\"subagent\",%' ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(run)
+        .bind(before)
+        .fetch_optional(&mut *connection)
+        .await?;
+        let Some((seq, body)) = own else {
+            return Ok(false);
+        };
+        if let Some(goes_on) = event::goes_on(&serde_json::from_str(&body)?) {
+            return Ok(goes_on);
+        }
+        before = seq;
+    }
 }
 
 /// Save what waits for the agent, or only what its subagents are to read.
@@ -871,4 +953,75 @@ pub(crate) fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PNGs of one pixel, a red and a clear one.
+    const RED: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    const CLEAR: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+    fn picture(base64: &str) -> Picture {
+        serde_json::from_value(base64.into()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_message_comes_back_until_the_agent_has_it() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Db::open(&home.path().join("data.db")).await.unwrap();
+        let prompt = "go".into();
+        let run = db.create_run("/", "gpt-test", None, &prompt, None).await;
+        let run = run.unwrap().id;
+        let unsend = async |at, text: &str| db.unsend(&run, at, text).await.unwrap();
+        let send = async |message: &Message| {
+            let sent = db.add_input(&run, &message.event(), &message.images).await;
+            sent.unwrap()
+        };
+        let kept = async |picture: &Picture| db.image(&run, &picture.image.id).await.unwrap();
+
+        // It alone set the agent to work, which is about to read it.
+        assert_eq!(unsend(0, "go").await, None);
+        db.take_inputs(&run, false).await.unwrap();
+        assert_eq!(unsend(0, "go").await, None, "it was read");
+
+        let (red, clear) = (picture(RED), picture(CLEAR));
+        let shown = Message {
+            text: "look".into(),
+            images: vec![red.clone(), clear.clone(), red.clone()],
+        };
+        let same = Message {
+            text: String::new(),
+            images: vec![red.clone()],
+        };
+        for message in [&shown, &"more".into(), &same] {
+            assert!(send(message).await.is_none());
+        }
+        assert_eq!(unsend(0, "more").await, Some("more".into()));
+        assert_eq!(unsend(0, "more").await, None, "once");
+        assert_eq!(unsend(0, "look [3 images]").await, Some(shown));
+        // An image goes once nothing names it.
+        assert_eq!(kept(&clear).await, None);
+        assert_eq!(kept(&red).await, Some(red.clone()));
+        let (last, taken) = db.take_inputs(&run, false).await.unwrap();
+        assert_eq!((last, taken), (2, vec![same.event()]));
+        assert!(send(&same).await.is_none());
+        assert_eq!(unsend(0, "[1 image]").await, Some(same));
+        assert_eq!(kept(&red).await, Some(red));
+
+        // The turn ends without what was taken back, and what wakes the agent
+        // stays, unless there is more for it.
+        db.finish(&run, Outcome::Done).await.unwrap();
+        assert!(send(&"again".into()).await.is_some());
+        assert_eq!(unsend(0, "again").await, None);
+        assert!(send(&"and this".into()).await.is_none());
+        assert_eq!(unsend(0, "again").await, Some("again".into()));
+        assert_eq!(unsend(0, "and this").await, None);
+        // Once the agent is gone, nobody is about to read it.
+        db.interrupt_running().await.unwrap();
+        assert_eq!(unsend(0, "and this").await, Some("and this".into()));
+        assert!(db.inputs(&run).await.unwrap().is_empty());
+        assert!(db.unsend("none", 0, "go").await.is_err());
+    }
 }

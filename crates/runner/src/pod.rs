@@ -494,6 +494,7 @@ async fn run(
         http: http.clone(),
         model: loaded.run.model.clone(),
         effort: loaded.run.effort.clone(),
+        log: None,
     };
     let cloned = workspace.is_some();
     let workspace = workspace.map_or_else(|| repo::path(&settings.work), |w| w.path);

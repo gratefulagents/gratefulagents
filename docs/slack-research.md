@@ -1,8 +1,25 @@
 # Slack in coding agents
 
-December 17, 2026 · Based on the vendors’ documentation and release notes, not hands-on tests. Some features are previews or plan-specific.
+December 17, 2026, with Cursor and setup added on December 22. Based on the vendors’ documentation and release notes, not hands-on tests. Some features are previews or plan-specific.
 
 **Who can see a run and who can steer it are separate decisions.** Codex restricts follow-ups to the requester, Claude invites the team, and Copilot offers a choice. A public progress update need not grant control of someone else’s agent.
+
+## Cursor, feature by feature
+
+[Cursor’s Slack page](https://cursor.com/docs/integrations/slack) now describes the app as **Build (fka Cursor)**, mentioned as `@Build`. It runs in Cursor’s cloud, on a pool or on a named machine.
+
+| | Cursor | gratefulagents |
+| --- | --- | --- |
+| Setup | One hosted app: **Connect**, allow it, pick a default repository, turn on usage-based pricing. | Your own app: a filled-in link, two tokens, your name, a repository. Slack connects straight to your Mac or server. |
+| Choosing a repository | From the message, recent activity, keyword routing rules, a default for the channel, then a general default. | `repo=` in the first message or the **New run** form, then the channel's own, then a general default. |
+| Options in a message | `repo`, `env`, `branch`, `model`, `autopr`, `worker`, `pool`, `channel`. Repository, environment, branch and model also in plain words. | `repo=`, `branch=` and `model=`. |
+| Following up | Plain replies steer by default. An admin can require mentions. Each sender’s own access and billing apply to their turn. | Plain replies steer, from the requester and the owner. Everything runs as the owner, who approves each request of a teammate. |
+| Progress | A short plan first, then one status line, then **View PR** and **Open in Grok Build**. | One card with the steps, then the answer with **Review changes**, **Follow up**, **Run tests** and **Draft PR**. No link that opens the run in the app. |
+| Reviewing | On GitHub or in the browser. Summaries can include pictures of the diff. | The diff opens in Slack. Answers for a channel wait for the owner. |
+| Managing runs | `list my agents`, and a menu on each message to follow up, switch repository or delete. | Home shows ten runs with their controls. `!runs` and `!link` bring in runs started in the app. |
+| Starting without a mention | [Automations](https://cursor.com/docs/cloud-agent/automations): on a schedule, a new message, an emoji or a new channel. | None. |
+
+Worth taking next, in this order: a link from the thread to the run in the app, and pictures sent back to Slack.
 
 ## From request to result
 
@@ -10,7 +27,6 @@ December 17, 2026 · Based on the vendors’ documentation and release notes, no
 | --- | --- | --- |
 | [OpenAI Codex Cloud](https://developers.openai.com/codex/integrations/slack/) | Ask `@ChatGPT` to use Codex Cloud. It reads the thread and infers a repository or asks which one. Only the requester can steer the task by mentioning it again. | Posts a task link and completion summary in-thread. With no environment, the requester can choose a repository or cancel. Private channels and DMs can require confirmation before sharing context. |
 | [Claude Code → Claude Tag](https://code.claude.com/docs/en/slack) | Since August 3, 2026, the former research preview is part of Claude Tag (Team and Enterprise). `@Claude` starts a [shared session](https://claude.com/docs/claude-tag/overview); others can redirect it with ordinary replies. | A [live checklist](https://claude.com/docs/claude-tag/users/use-cases/fix-bugs) shows progress. **View session** reveals details; Claude reports a tested fix or a diagnosis and can link a draft PR back to the thread. |
-| [Cursor](https://cursor.com/docs/integrations/slack) | `@cursor` accepts screenshots and repository or branch overrides. Re-mention to continue. Plain replies become context, not instructions. In follow-ups, PR links provide context rather than switching repositories. | Returns a PR link, change summary and follow-up suggestions. A Slack-created agent can also post back to its originating thread from the web dashboard. |
 | [GitHub Copilot](https://docs.github.com/en/copilot/how-tos/use-copilot-agents/cloud-agent/integrate-cloud-agent/slack) | `@GitHub` can answer a question first, then act via **Create a pull request**. By default, only the initiator can direct the session; **Allow all users** opens it to others with repository write access. | Shows progress, a live log link, **Cancel**, and a PR card with a file summary. Follow-ups can revise the PR in the same thread. |
 | [Devin](https://docs.devin.ai/integrations/slack) | `@Devin` starts a session. `!ask` requests a read-only answer; `!aside` excludes a reply from context. Teams can require mentions or restrict control to the requester. | Posts updates and PRs; **Follow thread** opts into completion alerts. Even a session started outside Slack can [request a person’s input by DM](https://docs.devin.ai/work-with-devin/devin-across-your-tools/slack). |
 
@@ -39,6 +55,7 @@ Reviewed the sibling project's `user-docs/docs/integrations/slack.md`, `platform
 
 ## Slack API decisions · December 17, 2026
 
+- **Setup.** A [link with the manifest in it](https://docs.slack.dev/app-manifests/) opens Slack’s page for a new app with everything filled in. Slack has no such link for the app-level token, so the checklist says where to find it. [users.list](https://docs.slack.dev/reference/methods/users.list/) needs only the `users:read` scope the app already has, and saves the owner from looking up a member ID.
 - **Entry and identity.** Use [Agent view](https://docs.slack.dev/ai/developing-agents/) and [App Home](https://docs.slack.dev/surfaces/app-home/) together in the [manifest](https://docs.slack.dev/reference/app-manifest/). [Socket Mode](https://docs.slack.dev/apis/events-api/using-socket-mode/) handles events, forms and actions. Check the bot's app against the socket and resolve ambiguous [event authorizations](https://docs.slack.dev/reference/methods/apps.event.authorizations.list/) rather than assuming Slack listed every installation.
 - **Progress and control.** [Session status](https://docs.slack.dev/reference/methods/agents.sessions.setStatus/) and the [stop event](https://docs.slack.dev/reference/events/agent_session_stopped/) keep the native Stop control connected to the actual runner. The [plan block](https://docs.slack.dev/reference/block-kit/blocks/plan-block/) shows work in progress. Only a saved final answer goes into a [stream](https://docs.slack.dev/reference/methods/chat.startStream/); split at 12,000 characters per stream, then [finish](https://docs.slack.dev/reference/methods/chat.stopStream/) with [feedback](https://docs.slack.dev/reference/block-kit/block-elements/feedback-buttons-element/).
 - **Navigation and forms.** Use [message mentions](https://docs.slack.dev/reference/block-kit/block-elements/message-mention-element/) for thread links. Following the December 16 [changelog](https://docs.slack.dev/changelog/), set `show_search_input` explicitly on the repository menu rather than depending on the January 2027 default. Send GET parameters in the query, not a request body.

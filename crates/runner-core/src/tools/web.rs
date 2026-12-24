@@ -11,7 +11,7 @@ use tokio::time::timeout;
 use url::{Host, Url};
 
 use super::{Call, Decider, Halt, Picture, Question, Reach, ToolStatus, Tools, visible};
-use crate::model::RunModel;
+use crate::model::{Failure, RunModel};
 use crate::{Provider, RejectedToken, Tokens, chatgpt, claude, public};
 
 pub(super) const SEARCH: &str = "web_search";
@@ -271,6 +271,11 @@ impl<'a> Action<'a> {
             let response = match response {
                 Ok(response) => response,
                 Err(error) => {
+                    let operation = match self {
+                        Self::Search(_) => SEARCH,
+                        Self::Open { .. } => OPEN,
+                    };
+                    Failure::new(&error).log(model, operation).await;
                     let status = error.provider_response_status();
                     if provider == Provider::Claude
                         && rejected.is_none()

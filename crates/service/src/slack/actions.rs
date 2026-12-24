@@ -126,7 +126,10 @@ impl Local {
                 view
             }
             _ => {
-                let mut view = views::new_run(&self.aliases(), &self.branch);
+                let repo = self
+                    .repo_for(field(&p["channel"], "id"))
+                    .and_then(super::alias);
+                let mut view = views::new_run(&self.aliases(), repo, &self.branch);
                 if p["type"] == "message_action" {
                     let channel = field(&p["channel"], "id");
                     self.channel(channel, false).await?;
@@ -190,6 +193,7 @@ impl Local {
                         ts: None,
                         repo,
                         branch,
+                        model: None,
                         message,
                     },
                 )

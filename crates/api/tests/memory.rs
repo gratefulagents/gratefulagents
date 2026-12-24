@@ -134,6 +134,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, ru
             model: run.model,
             effort: run.effort,
             run_id: run.id,
+            log: None,
         },
         tools: Tools {
             outputs: workspace.join(".outputs"),
@@ -486,6 +487,8 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     };
     let refused = client.change_run("r", &change).await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
+    let refused = client.unsend("r", 0, "look").await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
 
     // An unsupported route is not a disconnected workspace or a successful change.
     let probe = slack::Probe::default();
@@ -508,22 +511,37 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
 async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     let server = TestServer::start().await;
     let client = server.client();
+    let none = slack::Status {
+        lists_people: true,
+        ..Default::default()
+    };
     let mut probe = slack::Probe {
         version: 0,
-        owner: "U1".into(),
+        owner: String::new(),
         tokens: slack::Tokens {
             app: "xapp-fake".into(),
             bot: "xoxb-fake".into(),
             ..Default::default()
         },
     };
+    // Nobody was chosen yet, so the check says who could be.
+    let check = client.check_slack(&probe).await.unwrap();
+    assert!(check.owner.is_empty());
+    assert_eq!(check.people[0].id, "U1");
+    let nobody = slack::Update {
+        tokens: probe.tokens.clone(),
+        ..Default::default()
+    };
+    let error = client.save_slack(&nobody).await.unwrap_err();
+    assert_eq!(error.code, Code::BadRequest);
+    probe.owner = "U1".into();
     let check = client.check_slack(&probe).await.unwrap();
     assert_eq!(check.workspace, "Example");
     assert_eq!(check.channels.len(), 2);
     assert_eq!(check.channels[0].id, "C1");
     assert_eq!(check.channels[1].id, "C2");
     assert!(check.channels[1].private);
-    assert_eq!(client.slack().await.unwrap(), slack::Status::default());
+    assert_eq!(client.slack().await.unwrap(), none);
 
     probe.tokens.user = "xoxp-fake-extra".into();
     let error = client.check_slack(&probe).await.unwrap_err();
@@ -560,13 +578,7 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     let removed = client.save_slack(&update).await.unwrap();
     assert!(!removed.has_user_token);
     let deleted = client.delete_slack(removed.version).await.unwrap();
-    assert_eq!(
-        deleted,
-        slack::Status {
-            version: 4,
-            ..Default::default()
-        }
-    );
+    assert_eq!(deleted, slack::Status { version: 4, ..none });
     assert_eq!(client.slack().await.unwrap(), deleted);
 }
 

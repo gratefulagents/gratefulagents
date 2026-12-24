@@ -1370,6 +1370,59 @@ async fn what_the_user_writes_meanwhile_counts_for_subagents() {
     assert!(last.input().contains(LIMIT));
 }
 
+/// Nor does it keep a subagent from hearing what they write next.
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn what_the_user_takes_back_counts_no_more() {
+    const LIMIT: &str = "Do NOT publish anything.";
+    const TASK: &str = "Build it, then publish it";
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => reply(&[
+            hands("h1", TASK),
+            call("own", "shell", json!({"command": waits_for("done")})),
+        ]),
+        (Who::Subagent(_), 0) => runs("build", &waits_for("built")),
+        (Who::Subagent(_), 1) => runs("test", &waits_for("tested")),
+        (Who::Subagent(_), 2) => reply(&[escalated("publish", "echo published > published.txt")]),
+        (Who::Reviewer, _) => decides(match ask.input().contains(LIMIT) {
+            true => "deny",
+            false => "allow",
+        }),
+        _ => says("Finished."),
+    })
+    .await;
+    let run = fixture.start("Build it and publish it").await;
+    let builds = Who::Subagent(TASK.into());
+    let asked = async |times: usize| {
+        fixture
+            .until(|fixture| fixture.brain.asked(&builds).len() == times)
+            .await;
+        fixture.brain.asked(&builds).pop().unwrap()
+    };
+    let done = |file: &str| std::fs::write(fixture.workspace.path().join(file), "").unwrap();
+    asked(1).await;
+    fixture.service.send_message(&run.id, LIMIT).await.unwrap();
+    done("built");
+    assert!(asked(2).await.knows(LIMIT));
+    let back = fixture.service.unsend(&run.id, 0, LIMIT).await.unwrap();
+    assert_eq!(back, Some(LIMIT.into()));
+    let other = fixture.service.send_message(&run.id, "Then tell me");
+    other.await.unwrap();
+    done("tested");
+    assert!(asked(3).await.knows("Then tell me"));
+    fixture
+        .until(|fixture| fixture.file("published.txt") == "published\n")
+        .await;
+    done("done");
+    let events = finished(&fixture.service, &run).await;
+    let said = |text: &str| {
+        let same =
+            |event: &&&Event| matches!(event, Event::User { text: said, .. } if said == text);
+        saved(&events).iter().filter(same).count()
+    };
+    assert_eq!((said(LIMIT), said("Then tell me")), (0, 1));
+}
+
 /// A subagent cannot ask, so it says what it needed, and the agent has the user
 /// asked.
 #[tokio::test]

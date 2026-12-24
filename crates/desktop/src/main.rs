@@ -14,7 +14,7 @@ mod fuzzy;
 mod git;
 mod github;
 mod images;
-mod keychain;
+mod light;
 mod manage;
 mod mention;
 mod notify;
@@ -23,6 +23,7 @@ mod patch;
 mod picker;
 mod plugins;
 mod question;
+mod queue;
 mod remote;
 mod repository;
 mod review;
@@ -45,7 +46,6 @@ mod usage;
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, input, v_flex};
@@ -107,6 +107,9 @@ impl AssetSource for Assets {
         if path == "mark.svg" {
             return Ok(Some(include_bytes!("../mark.svg").into()));
         }
+        if path == "light.svg" {
+            return Ok(Some(include_bytes!("../light.svg").into()));
+        }
         match Icons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => gpui_kit::assets::Assets.load(path),
@@ -142,7 +145,7 @@ fn main() -> Result<()> {
     let runs = runtime.block_on(async {
         let home = service::default_home()?;
         let service = attach(&home, first.as_deref()).await?;
-        let cloud = Cloud::open(&home, service.clone(), keychain(&home));
+        let cloud = Cloud::open(&home, service.clone()).await;
         anyhow::Ok(Runs::new(service, cloud))
     });
 
@@ -190,6 +193,13 @@ fn main() -> Result<()> {
 }
 
 async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
+    // A scripted window now uses the same credential files as a normal one.
+    #[cfg(all(feature = "driver", debug_assertions))]
+    anyhow::ensure!(
+        std::env::var_os("GPUI_KIT_DRIVER").is_none()
+            || (std::env::var_os("GRATEFUL_HOME").is_some() && home.is_absolute()),
+        "Set GRATEFUL_HOME to a separate data folder before using the desktop driver."
+    );
     // The test owns the background service. Never replace it with a live one,
     // or send even the window's usage and model-list requests to a provider.
     if first == Some(OsStr::new("--dogfood")) {
@@ -232,7 +242,7 @@ fn background(home: &Path) -> Result<()> {
         http,
         service::LINGER,
         cloud::tokens_from,
-        Arc::new(keychain::Slack(keychain(home))),
+        service::Credentials::new(home),
     );
     let served = runtime.block_on(serving);
     if let Err(error) = &served {
@@ -282,19 +292,6 @@ fn menus(cx: &mut App) {
             MenuItem::action("Show or Hide the Panel", app::TogglePanel),
         ]),
     ]);
-}
-
-/// Where the server's install token is kept. A scripted app keeps it in its
-/// own folder, away from the user's keychain.
-fn keychain(home: &std::path::Path) -> Arc<dyn keychain::Keychain> {
-    #[cfg(all(feature = "driver", debug_assertions))]
-    if std::env::var_os("GPUI_KIT_DRIVER").is_some() {
-        return Arc::new(keychain::Fake::in_file(
-            home.join("keychain-for-tests.json"),
-        ));
-    }
-    let _ = home;
-    Arc::new(keychain::System)
 }
 
 /// Shown when there is nothing to work with.

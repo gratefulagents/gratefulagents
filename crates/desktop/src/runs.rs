@@ -186,6 +186,16 @@ impl Runs {
         }
     }
 
+    /// Take back a message the run's agent has not read, which waited as
+    /// `text` at `at`. None if the agent has it by now. If no reply came from
+    /// the cloud, it may be gone: see [`lost`].
+    pub async fn unsend(&self, run: &RunId, at: usize, text: &str) -> Result<Option<Message>> {
+        match run.place {
+            Place::Here => self.service.unsend(&run.id, at, text).await,
+            Place::Cloud => Ok(self.client()?.unsend(&run.id, at, text).await?),
+        }
+    }
+
     /// An image of the run's conversation, if it is there.
     pub async fn image(&self, run: &RunId, id: &str) -> Result<Option<Picture>> {
         match run.place {
@@ -693,8 +703,6 @@ fn follow(client: Client, run: String) -> mpsc::Receiver<Update> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use api::testing::TestServer;
     use api::{Change, Save};
     use rig_core::http_client::DynHttpClient;
@@ -706,7 +714,6 @@ mod tests {
 
     use super::*;
     use crate::cloud::{Reach, State};
-    use crate::keychain::Fake;
     use crate::testing::{models, says, sign_in, until};
 
     async fn add_claude(runs: &Runs, server: &TestServer) {
@@ -758,7 +765,7 @@ mod tests {
         sign_in(home.path(), "refresh-here");
         let http = DynHttpClient::new(SequencedHttpClient::new([models(), says("Done here.")]));
         let service = Service::open(home.path(), http).await.unwrap();
-        let cloud = Cloud::open(home.path(), service.clone(), Arc::new(Fake::default()));
+        let cloud = Cloud::open(home.path(), service.clone()).await;
         let server = TestServer::start().await;
         cloud
             .connect(server.url(), server.install_token())
@@ -1127,5 +1134,27 @@ mod tests {
         // A server that is away cannot say.
         server.faults().away(Duration::from_secs(30));
         assert!(runs.arrived(&run, "yes", 1, 1).await.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_message_is_taken_back_here_and_in_the_cloud() {
+        let (_home, runs, server) = fixture().await;
+        let folder = tempfile::tempdir().unwrap();
+        let here = runs.create_here(folder.path(), "go").await.unwrap();
+        // The agent has it, or is about to.
+        assert_eq!(runs.unsend(&here, 0, "go").await.unwrap(), None);
+
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "go");
+        let there = runs.create_in_cloud(&new.unwrap()).await.unwrap();
+        runs.send_message(&there, "yes").await.unwrap();
+        let back = runs.unsend(&there, 1, "yes").await.unwrap();
+        assert_eq!(back, Some("yes".into()));
+
+        // If the reply is lost, it is gone all the same.
+        runs.send_message(&there, "yes").await.unwrap();
+        server.faults().lose_next_reply("/unsend");
+        let error = runs.unsend(&there, 1, "yes").await.unwrap_err();
+        assert!(lost(&error), "{error:#}");
+        assert_eq!(runs.unsend(&there, 1, "yes").await.unwrap(), None);
     }
 }

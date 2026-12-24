@@ -34,6 +34,9 @@ slack:
   # owner must approve each of their requests before it runs.
   channels: []
   commanders: []
+  # By channel, the repository to use there instead of the first, such as
+  # C0123: team/web. Both have to be listed above.
+  channelRepos: {}
   # Slack conversation timeout, not the lifetime of a runner pod.
   idleMinutes: 720
   # Send channel replies without first asking the owner to review a draft.

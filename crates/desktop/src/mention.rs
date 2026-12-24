@@ -499,8 +499,9 @@ impl App {
     /// box has them, which it has otherwise.
     pub(crate) fn mention_keys(&self, element: Div, cx: &mut Context<Self>) -> Div {
         element
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+            .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
                 this.move_in_list(-1, cx);
+                this.edit_last(window, cx);
             }))
             .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
                 this.move_in_list(1, cx);
@@ -664,7 +665,8 @@ impl App {
                 let cut = "Not all are listed: type more of the name.";
                 list.child(theme::note(cx).px_2().py_1().child(cut))
             });
-        let at = point(bounds.left() - px(6.), bounds.top() - px(10.));
+        // Its text is 19 in from the left edge of the box, and 17 from the top.
+        let at = point(bounds.left() - px(19.), bounds.top() - px(23.));
         let placed = anchored()
             .anchor(Anchor::BottomLeft)
             .position(at)

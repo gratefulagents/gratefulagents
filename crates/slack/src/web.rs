@@ -36,7 +36,17 @@ pub struct Identity {
 pub enum Failure {
     Unsupported,
     Stopped,
+    /// Slack asked to wait.
     Retry,
+    /// Slack did not get the request, or was only asked something. Anything
+    /// else may have been done without an answer, and is not sent twice.
+    Unreachable,
+}
+
+impl Failure {
+    pub fn passes(error: &anyhow::Error) -> bool {
+        matches!(error.downcast_ref(), Some(Self::Retry | Self::Unreachable))
+    }
 }
 
 impl std::fmt::Display for Failure {
@@ -180,12 +190,11 @@ impl Web {
         } else {
             self.http.post(&url).json(&body)
         };
-        let response = send
-            .bearer_auth(token)
-            .send()
-            .await
-            .ok()
-            .context("Slack did not answer")?;
+        let response = match send.bearer_auth(token).send().await {
+            Ok(response) => response,
+            Err(error) if get || error.is_connect() => bail!(Failure::Unreachable),
+            Err(_) => bail!("Slack did not answer"),
+        };
         if response.status() == StatusCode::TOO_MANY_REQUESTS {
             let wait = response
                 .headers()
@@ -198,12 +207,16 @@ impl Web {
             );
             bail!(Failure::Retry);
         }
+        ensure!(
+            !get || !response.status().is_server_error(),
+            Failure::Unreachable
+        );
         ensure!(response.status().is_success(), "Slack HTTP error");
-        let reply = response
-            .json::<Value>()
-            .await
-            .ok()
-            .context("Invalid Slack response")?;
+        let reply = match response.json::<Value>().await {
+            Ok(reply) => reply,
+            Err(error) if get && !error.is_decode() => bail!(Failure::Unreachable),
+            Err(_) => bail!("Invalid Slack response"),
+        };
         if reply["ok"] != true {
             match field(&reply, "error") {
                 "unknown_method"
@@ -349,5 +362,29 @@ mod tests {
             web.base = invalid.into();
             assert!(web.base().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn only_what_slack_did_not_get_is_sent_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut web = Web::new("xapp-fake".into(), "xoxb-fake".into(), None).unwrap();
+        web.base = format!("http://{}", listener.local_addr().unwrap());
+        let read = || web.bot_read("conversations.info", json!({}));
+        let post = || web.post("C1", "", "Done", vec![]);
+
+        // It takes each request and hangs up without an answer.
+        let hang_up = tokio::spawn(async move {
+            loop {
+                let (peer, _) = listener.accept().await.unwrap();
+                peer.readable().await.unwrap();
+            }
+        });
+        assert!(Failure::passes(&read().await.unwrap_err()));
+        assert!(!Failure::passes(&post().await.unwrap_err()));
+
+        hang_up.abort();
+        let _ = hang_up.await;
+        assert!(Failure::passes(&read().await.unwrap_err()));
+        assert!(Failure::passes(&post().await.unwrap_err()));
     }
 }

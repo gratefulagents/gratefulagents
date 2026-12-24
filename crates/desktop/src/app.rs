@@ -35,6 +35,7 @@ use crate::finder::{Chosen, Finder, Goal};
 use crate::folders::Folders;
 use crate::github::Repos;
 use crate::images::{Attached, Given};
+use crate::light::Light;
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
 use crate::notify::Notices;
@@ -105,6 +106,10 @@ const STARTS: [(Extra, &str, &str); 3] = [
 /// What images are dropped on: the message box and all that is over it.
 const PANE: &str = "pane";
 
+/// The corners of the message box, and the round buttons in one of them.
+const ROUND: Pixels = px(14.);
+const DISC: Pixels = px(28.);
+
 /// What the agent may do, shown under the message box.
 const ALLOWS: &str = if sandbox::ENFORCED {
     "gratefulagents can read your files and change the ones in this folder. A reviewer model decides when it wants to go further."
@@ -166,6 +171,8 @@ pub struct App {
     /// Whether all of the plan is shown above the message box, rather than
     /// the step at hand.
     pub(crate) plan_open: bool,
+    /// The light round the window and the message box.
+    light: Light,
     /// The folders whose runs are not listed, and those with more listed.
     pub(crate) folded: HashSet<SharedString>,
     pub(crate) listed_more: HashMap<SharedString, usize>,
@@ -373,6 +380,7 @@ impl App {
             panel_focus: cx.focus_handle(),
             panel_shown: false,
             plan_open: false,
+            light: Light::default(),
             folded: HashSet::new(),
             listed_more: HashMap::new(),
             finder: None,
@@ -749,7 +757,7 @@ impl App {
                 let wanted = said(message.text.trim(), message.images.len());
                 let (after, already) = shown.read(cx).seen(&wanted);
                 lookout = Some((run.clone(), wanted, after, already));
-                shown.update(cx, |shown, cx| shown.scroll_to_end(cx));
+                shown.update(cx, |shown, cx| shown.sent(cx));
                 let message = message.clone();
                 tokio::spawn(async move {
                     runs.send_message(&run, message).await?;
@@ -792,6 +800,7 @@ impl App {
         };
         // Cleared now so typing can go on, and given back if sending fails.
         let written_to = self.unsent.here();
+        self.note = None;
         let attached = std::mem::take(&mut self.attached);
         let comments = review
             .map(|review| review.update(cx, |review, _| std::mem::take(&mut review.comments)));
@@ -1598,6 +1607,10 @@ impl App {
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
+        let edge = match run.is_some_and(|run| run.asks) {
+            true => theme.warning.opacity(0.5),
+            false => theme.input,
+        };
         let plan = self.render_plan_line(cx).filter(|_| !self.panel_shown);
         let chip = self.render_chip(cx);
         v_flex()
@@ -1606,95 +1619,126 @@ impl App {
             .children(self.render_notes(cx))
             .children(plan)
             .children(chip)
+            .children(self.render_queue(cx))
             .child(
-                v_flex()
+                div()
                     .id("composer")
+                    .relative()
                     .w_full()
-                    .px(px(6.))
-                    .pt(px(6.))
-                    .pb(px(8.))
-                    .gap_1()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.input)
-                    .bg(match theme.is_dark() {
-                        true => theme.sidebar,
-                        false => theme.background,
-                    })
-                    .in_focus(|this| this.border_color(theme.ring))
+                    .p(px(1.))
+                    .rounded(ROUND)
+                    .bg(edge)
                     .cursor_text()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.composer
                             .update(cx, |composer, cx| composer.focus(window, cx));
                     }))
-                    .group_drag_over::<ExternalPaths>(PANE, |this| this.border_color(theme.ring))
-                    .children(self.render_attached(cx))
+                    .group_drag_over::<ExternalPaths>(PANE, |this| this.bg(theme.ring))
+                    .children(self.light.round(1., px(36.)).map(|light| {
+                        // GPUI cuts it off in a square. This covers what is
+                        // left outside the round corners, and only that.
+                        let over = px(7.);
+                        let corners = div()
+                            .absolute()
+                            .inset(-over)
+                            .rounded(ROUND + over)
+                            .border(over)
+                            .border_color(theme.background);
+                        let cut = div().absolute().inset_0().overflow_hidden();
+                        cut.child(light).child(corners)
+                    }))
                     .child(
-                        self.mention_keys(div(), cx)
-                            .w_full()
-                            .when(home, |this| this.min_h(px(64.)))
+                        v_flex()
+                            .relative()
+                            .p(px(8.))
+                            .gap(px(6.))
+                            .rounded(ROUND - px(1.))
+                            .bg(match theme.is_dark() {
+                                true => theme.sidebar,
+                                false => theme.background,
+                            })
+                            .children(self.render_attached(cx))
                             .child(
-                                Textarea::new(&self.composer)
-                                    .appearance(false)
-                                    .aria_label("Your message")
-                                    .on_paste(move |item, _, cx| {
-                                        app.update(cx, |this, cx| this.paste(item, cx))
-                                            .unwrap_or_default()
-                                    }),
+                                self.mention_keys(div(), cx)
+                                    .w_full()
+                                    .when(home, |this| this.min_h(px(64.)))
+                                    .child(
+                                        Textarea::new(&self.composer)
+                                            .appearance(false)
+                                            .aria_label("Your message")
+                                            .on_paste(move |item, _, cx| {
+                                                app.update(cx, |this, cx| this.paste(item, cx))
+                                                    .unwrap_or_default()
+                                            }),
+                                    )
+                                    .children(self.render_mentions(cx)),
                             )
-                            .children(self.render_mentions(cx)),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .pl_2()
-                            .pr(px(2.))
-                            .gap_3()
-                            .child(
-                                Button::new("add-images")
-                                    .ghost()
-                                    .small()
-                                    .ml(px(-4.))
-                                    .icon(theme::icon(Extra::ImagePlus, cx).small())
-                                    .accessibility_label("Add images")
-                                    .tooltip("Add images, or paste or drop them here")
-                                    .disabled(self.attached.len() >= MAX_IMAGES)
-                                    .on_click(cx.listener(|this, _, _, cx| this.choose_images(cx))),
-                            )
-                            .child(div().flex_1().min_w_0().overflow_hidden().children(doing))
                             .child(
                                 h_flex()
-                                    .flex_none()
-                                    .gap_1()
-                                    .children(self.render_usage(cx))
-                                    .children(self.render_model(cx))
-                                    .children(self.render_effort(cx)),
-                            )
-                            .when(working, |this| {
-                                this.child(
-                                    Button::new("stop")
-                                        .outline()
-                                        .small()
-                                        .label("Stop")
-                                        .tooltip_with_action(
-                                            "Stop the agent; commands it left running go on",
-                                            &Stop,
-                                            None,
+                                    .w_full()
+                                    .pl_2()
+                                    .gap_2()
+                                    .child(
+                                        Button::new("add-images")
+                                            .ghost()
+                                            .small()
+                                            .ml(px(-4.))
+                                            .icon(theme::icon(Extra::ImagePlus, cx).small())
+                                            .accessibility_label("Add images")
+                                            .tooltip("Add images, or paste or drop them here")
+                                            .disabled(self.attached.len() >= MAX_IMAGES)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.choose_images(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        div().flex_1().min_w_0().overflow_hidden().children(doing),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_none()
+                                            .children(self.render_usage(cx))
+                                            .children(self.render_model(cx))
+                                            .children(self.render_effort(cx)),
+                                    )
+                                    .when(working, |this| {
+                                        this.child(
+                                            Button::new("stop")
+                                                .outline()
+                                                .size(DISC)
+                                                .p_0()
+                                                .rounded(DISC / 2.)
+                                                .accessibility_label("Stop")
+                                                .tooltip_with_action(
+                                                    "Stop the agent; commands it left running go on",
+                                                    &Stop,
+                                                    None,
+                                                )
+                                                .child(
+                                                    div()
+                                                        .size(px(9.))
+                                                        .rounded(px(2.))
+                                                        .bg(theme.foreground),
+                                                )
+                                                .on_click(
+                                                    cx.listener(|this, _, _, cx| this.stop(cx)),
+                                                ),
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                                )
-                            })
-                            .child(
-                                Button::new("send")
-                                    .primary()
-                                    .small()
-                                    .icon(IconName::ArrowUp)
-                                    .accessibility_label("Send")
-                                    .tooltip("Send (Return)")
-                                    .disabled(disabled)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.send(window, cx);
-                                    })),
+                                    })
+                                    .child(
+                                        Button::new("send")
+                                            .primary()
+                                            .size(DISC)
+                                            .p_0()
+                                            .rounded(DISC / 2.)
+                                            .icon(IconName::ArrowUp)
+                                            .accessibility_label("Send")
+                                            .tooltip("Send (Return)")
+                                            .disabled(disabled)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.send(window, cx);
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -1725,7 +1769,7 @@ impl App {
                 .content_start()
                 .gap_x_2()
                 .overflow_hidden()
-                .text_size(theme::SMALL)
+                .text_size(px(13.))
                 .child(part().child(theme::dot(cx.theme().warning)))
                 .child(part().child("Waiting for your answer"))
                 .into_any_element();
@@ -1740,15 +1784,37 @@ impl App {
         h_flex()
             .w_full()
             .gap_2()
-            .text_size(theme::SMALL)
+            .text_size(px(13.))
             .text_color(cx.theme().muted_foreground)
-            .child(Spinner::new().xsmall())
-            .child(div().min_w_0().truncate().child(doing.unwrap_or_default()))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(cx.theme().sidebar_foreground)
+                    .child(doing.unwrap_or_default()),
+            )
             .children(since.map(|since| {
                 let since = since.elapsed().as_millis() as i64;
                 div().flex_none().child(lasted(since))
             }))
             .into_any_element()
+    }
+
+    /// The color of the light, which is on while the run that is shown works:
+    /// blue as long as only its subagents do.
+    fn light_color(&self, cx: &gpui_kit::App) -> Option<Hsla> {
+        let run = self.shown_run(cx).filter(|_| self.page.is_none())?;
+        if run.status != Status::Running || run.asks {
+            return None;
+        }
+        let shown = self.shown.as_ref()?.read(cx);
+        let rests = shown.resting() || shown.waits_for_subagents();
+        let mut subagents = shown.subagents.shown(true).into_iter();
+        let helped = subagents.any(|one| one.state(true) == State::Working);
+        Some(match rests && helped {
+            true => cx.theme().blue,
+            false => cx.theme().foreground,
+        })
     }
 
     /// Quiet lines above the message box: a server that does not answer, a
@@ -1955,6 +2021,7 @@ impl Render for App {
             .panel_fit(window, cx)
             .filter(|fit| idle || *fit != Fit::Instead);
         self.panel_shown = fit.is_some();
+        self.light.turn(self.light_color(cx), window, cx);
         // Keep the place picker available with a local-only sign-in. The
         // cloud cannot take a message until the server has that sign-in too.
         let moved = self
@@ -2021,6 +2088,11 @@ impl Render for App {
                 .children(self.render_error(cx))
                 .children(below)
         });
+        // On white it is a shade, which takes less to be seen.
+        let bright = match cx.theme().is_dark() {
+            true => 0.4,
+            false => 0.2,
+        };
         let root = h_flex()
             .size_full()
             .relative()
@@ -2071,6 +2143,7 @@ impl Render for App {
                             .children(fit.map(|fit| self.render_panel(fit, cx))),
                     ),
             )
+            .children(self.light.round(bright, px(56.)))
             .children(self.finder.as_ref().map(|(finder, _)| finder.clone()));
         self.resize_panel(root, cx)
     }

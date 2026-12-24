@@ -16,9 +16,12 @@ use rig_core::providers::auth::AuthContext;
 use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::{Value, json};
 
-use crate::model::{ModelChoice, ModelStream};
+use crate::model::{Failure, ModelChoice, ModelStream};
 
 pub(crate) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+// New models can require a newer client even when the account lists them.
+pub(crate) const USER_AGENT: &str = "claude-cli/2.1.356 (external, cli)";
+pub(crate) const VERSION_ERROR: &str = "claude_code_version_too_old";
 
 /// Earlier models use a token budget. Newer models use adaptive
 /// thinking and a separate effort setting. Reviews do not request either.
@@ -72,20 +75,13 @@ pub(crate) fn configure(
         .additional_params(params)
 }
 
-/// Only inspect the error message. Other fields can echo the entire request.
-/// Neither the message nor the body is safe to put in an event.
-fn reason(error: &ProviderError) -> String {
-    match error.provider_response_json() {
-        Ok(Some(body)) => body["error"]["message"]
-            .as_str()
-            .or_else(|| body["message"].as_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-        _ => error
-            .provider_response_body()
-            .unwrap_or_default()
-            .to_ascii_lowercase(),
-    }
+pub(crate) fn needs_update(failure: &Failure<'_>) -> bool {
+    failure.code() == Some(VERSION_ERROR)
+        || failure.why.contains(VERSION_ERROR)
+        || (failure.why.contains("claude code ")
+            && failure
+                .why
+                .contains("does not support this model; version "))
 }
 
 /// Remove just the rejected option, once. Leave tools and the review schema alone.
@@ -122,17 +118,20 @@ fn without_unsupported(why: &str, request: &mut CompletionRequest) -> bool {
 /// A bad request can be a sign-in restriction, not a malformed message.
 /// Only retry a specific optional field, never a denied credential.
 pub(crate) fn rejected(
-    error: &ProviderError,
+    failure: &Failure<'_>,
     request: &mut CompletionRequest,
 ) -> anyhow::Result<bool> {
     use http::StatusCode;
+    let error = failure.error;
     let Some(status @ (StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND)) =
         error.provider_response_status()
     else {
         return Ok(false);
     };
-    let why = reason(error);
-    let detail = if why.contains("only authorized for use with claude code")
+    let why = &failure.why;
+    let detail = if needs_update(failure) {
+        "This model requires a newer version of Claude Code. Update gratefulagents or choose another model."
+    } else if why.contains("only authorized for use with claude code")
         || why.contains("only be used with claude code")
     {
         "This sign-in is restricted to the Claude Code app. It cannot be used for requests from gratefulagents."
@@ -157,7 +156,7 @@ pub(crate) fn rejected(
         "Claude denied access to this request. Check the account's permissions."
     } else if status != StatusCode::BAD_REQUEST || error.report().is_context_overflow() {
         return Ok(false);
-    } else if without_unsupported(&why, request) {
+    } else if without_unsupported(why, request) {
         return Ok(true);
     } else if why.contains("input_schema")
         || why.contains("tools.")
@@ -342,10 +341,7 @@ fn beta(mut request: Request<Bytes>) -> Request<Bytes> {
     *request.uri_mut() = Uri::from_static("https://api.anthropic.com/v1/messages?beta=true");
     let headers = request.headers_mut();
     headers.insert("x-app", HeaderValue::from_static("cli"));
-    headers.insert(
-        "user-agent",
-        HeaderValue::from_static("claude-cli/2.1.280 (external, cli)"),
-    );
+    headers.insert("user-agent", HeaderValue::from_static(USER_AGENT));
     headers.insert(
         "anthropic-dangerous-direct-browser-access",
         HeaderValue::from_static("true"),

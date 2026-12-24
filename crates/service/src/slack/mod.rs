@@ -14,7 +14,6 @@ mod tests;
 
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use api::slack::Config;
@@ -22,13 +21,12 @@ use aws_lc_rs::aead::RandomizedNonceKey;
 use slack_kit::{Web, code, context, sensitive};
 use tokio::sync::Notify;
 
-use crate::{Service, Status};
-pub use connection::SlackStore;
+use crate::{Credentials, Service};
 pub(crate) use connection::{Manager, Request, unavailable};
 
 struct Local {
     service: Service,
-    store: Arc<dyn SlackStore>,
+    store: Credentials,
     config: Config,
     web: Web,
     im: String,
@@ -74,11 +72,21 @@ struct Start<'a> {
     ts: Option<&'a str>,
     repo: &'a str,
     branch: &'a str,
+    /// Another than the one in the settings.
+    model: Option<String>,
     message: context::Task,
 }
 
 fn alias(path: &str) -> Option<&str> {
     Path::new(path).file_name()?.to_str()
+}
+
+fn here(run: &api::Run) -> Result<()> {
+    ensure!(
+        run.status != api::Status::Moved,
+        "This run moved to the cloud"
+    );
+    Ok(())
 }
 
 impl Local {
@@ -106,12 +114,7 @@ impl Local {
     }
 
     async fn github(&self) -> Option<runner_core::github::GitHub> {
-        let store = self.store.clone();
-        let kept = tokio::task::spawn_blocking(move || store.get("github.com"))
-            .await
-            .ok()?
-            .ok()??;
-        serde_json::from_str(&kept).ok()
+        self.store.github().await.ok()?
     }
 
     async fn link(&self, id: &str) -> Result<Option<Link>> {
@@ -140,6 +143,13 @@ impl Local {
     }
 
     async fn checked(&self, link: &Link) -> Result<api::Run> {
+        let run = self.linked(link).await?;
+        here(&run)?;
+        Ok(run)
+    }
+
+    /// Also one that moved to the cloud, only to say so in its thread.
+    async fn linked(&self, link: &Link) -> Result<api::Run> {
         ensure!(link.requester == self.owner);
         let run = self
             .service
@@ -148,14 +158,20 @@ impl Local {
             .run(&link.run_id)
             .await?
             .context("No such run")?;
-        let run = self.project(run)?;
+        let run = self.describe(run)?;
         self.channel(&link.channel, link.code()).await?;
+        Ok(run)
+    }
+
+    fn project(&self, run: crate::Run) -> Result<api::Run> {
+        let run = self.describe(run)?;
+        here(&run)?;
         Ok(run)
     }
 
     // Both the original folder and the isolated copy matter. Selecting a
     // new location with the same name must not give it the old one's runs.
-    fn project(&self, run: crate::Run) -> Result<api::Run> {
+    fn describe(&self, run: crate::Run) -> Result<api::Run> {
         let copy = run.worktree.context("Slack requires a separate worktree")?;
         ensure!(self.repos.contains(&copy.folder));
         ensure!(
@@ -166,7 +182,6 @@ impl Local {
                 .iter()
                 .any(|s| sensitive(s))
         );
-        ensure!(run.status != Status::Moved, "This run moved to the cloud");
         Ok(api::Run {
             id: run.id,
             title: run.title,

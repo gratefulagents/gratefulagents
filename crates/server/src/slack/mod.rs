@@ -84,6 +84,16 @@ impl Settings {
         let owner = need("OWNER")?;
         let commanders = list("COMMANDERS")?;
         let channels = list("CHANNELS")?;
+        let channel_repos = list("CHANNEL_REPOS")?
+            .iter()
+            .map(|pair| {
+                let (channel, repo) = pair.split_once('=')?;
+                Some((channel.trim().to_owned(), repo.trim().to_owned()))
+            })
+            .collect::<Option<_>>()
+            .context(
+                "Set GRATEFUL_SLACK_CHANNEL_REPOS to pairs like C0123=owner/name, separated by commas",
+            )?;
         ensure!(
             identifier(&team, "T")
                 && identifier(&owner, "UW")
@@ -110,6 +120,7 @@ impl Settings {
             repos,
             branch,
             channels,
+            channel_repos,
             commanders,
             model: value("MODEL")?
                 .unwrap_or_else(|| runner_core::chatgpt::DEFAULT_MODEL.to_owned()),
@@ -118,6 +129,10 @@ impl Settings {
             code: boolean("CODE")?,
             idle_minutes,
         };
+        ensure!(
+            config.channel_repos_chosen(),
+            "GRATEFUL_SLACK_CHANNEL_REPOS must only name listed channels and repositories"
+        );
         ensure!(
             !config
                 .repos

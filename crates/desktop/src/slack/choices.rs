@@ -1,16 +1,19 @@
-//! What the Slack app can work on, and where it can answer besides DMs.
+//! Lists to choose from by typing: who the owner is, what Slack runs can
+//! work on, and where the app answers besides DMs.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
-use api::slack::{Check, Config};
+use api::slack::{Channel, Person};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::radio::Radio;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::*;
 use service::Service;
@@ -20,61 +23,51 @@ use crate::runs::Place;
 use crate::{picker, theme};
 
 const LIMIT: usize = 100;
-const ROW: Pixels = px(30.);
-
-pub(super) enum Source {
-    Folders(Service),
-    GitHub(Entity<Repos>),
-}
-
-pub(super) struct Choices {
-    github: Option<(Entity<Repos>, Subscription)>,
-    repos: Field,
-    channels: Field,
-    team: String,
-    more: bool,
-    reset_channel_search: bool,
-    folder_error: Option<&'static str>,
-}
+const ROW: Pixels = px(32.);
+const SHOWN: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(super) enum Kind {
+    Owner,
+    Teammate,
     Repo,
     Folder,
     Channel,
 }
 
-struct Field {
-    input: Entity<InputState>,
-    scroll: UniformListScrollHandle,
-    selected: Vec<String>,
-    offered: Vec<Item>,
-    _typing: Subscription,
-}
-
+/// The user looks for a name. Only the ID is saved.
 #[derive(Clone)]
 struct Item {
     id: SharedString,
-    channel: Option<SharedString>,
+    name: SharedString,
+    note: SharedString,
     private: bool,
 }
 
 impl Item {
-    fn plain(id: &str) -> Self {
-        Self {
+    /// One that was saved or typed, and may not be among those offered.
+    fn of(kind: Kind, id: &str) -> Self {
+        let mut item = Self {
             id: id.to_owned().into(),
-            channel: None,
+            name: id.to_owned().into(),
+            note: SharedString::default(),
             private: false,
+        };
+        // Slack shows the folder's name alone. The rest tells two apart here.
+        if kind == Kind::Folder
+            && let path = Path::new(id)
+            && let (Some(name), Some(parent)) = (path.file_name(), path.parent())
+        {
+            item.name = name.to_string_lossy().into_owned().into();
+            item.note = parent.to_string_lossy().into_owned().into();
         }
+        item
     }
 
     fn matches(&self, query: &str) -> bool {
-        query.is_empty()
-            || self.id.to_lowercase().contains(query)
-            || self
-                .channel
-                .as_ref()
-                .is_some_and(|name| name.to_lowercase().contains(query))
+        [&self.id, &self.name, &self.note]
+            .iter()
+            .any(|text| text.to_lowercase().contains(query))
     }
 }
 
@@ -122,9 +115,9 @@ pub(super) fn validate(place: Place, repos: &[String]) -> Result<(), &'static st
     }
 }
 
-fn channel_id(text: &str) -> bool {
+fn slack_id(text: &str, prefixes: [char; 2]) -> bool {
     (2..=32).contains(&text.len())
-        && text.starts_with(['C', 'G'])
+        && text.starts_with(prefixes)
         && text
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
@@ -154,17 +147,18 @@ fn make_default(ids: &mut [String], id: &str) {
 fn candidate<'a>(kind: Kind, selected: &[String], input: &'a str) -> Option<&'a str> {
     let text = input.trim();
     let valid = match kind {
+        Kind::Owner | Kind::Teammate => slack_id(text, ['U', 'W']),
         Kind::Repo => repository(text),
         Kind::Folder => folder(text),
-        Kind::Channel => channel_id(text),
+        Kind::Channel => slack_id(text, ['C', 'G']),
     };
     (valid && selected.len() < LIMIT && !contains(selected, text)).then_some(text)
 }
 
-/// Keep saved and manually entered choices visible even if discovery is partial.
-fn rows(selected: &[String], offered: &[Item], query: &str) -> Vec<Item> {
+/// Keep saved and manually entered choices visible even if discovery is
+/// partial. A choice stays where it was clicked.
+fn rows(kind: Kind, selected: &[String], offered: &[Item], query: &str) -> Vec<Item> {
     let query = query.trim().to_lowercase();
-    let mut rows = Vec::new();
     let mut seen = HashSet::new();
     // Never substitute the spelling of a different local path on a
     // case-sensitive volume, even though search is case-insensitive.
@@ -175,169 +169,182 @@ fn rows(selected: &[String], offered: &[Item], query: &str) -> Vec<Item> {
             id.to_ascii_lowercase()
         }
     };
-    for id in selected {
-        seen.insert(key(id));
-        let item = offered
-            .iter()
-            .find(|it| same(&it.id, id))
-            .cloned()
-            .unwrap_or_else(|| Item::plain(id));
-        if item.matches(&query) {
-            rows.push(item);
-        }
-    }
-    for item in offered {
-        if item.matches(&query) && seen.insert(key(&item.id)) {
-            rows.push(item.clone());
-        }
-    }
-    rows
+    let unlisted = selected
+        .iter()
+        .filter(|id| !offered.iter().any(|it| same(&it.id, id)))
+        .map(|id| Item::of(kind, id));
+    unlisted
+        .chain(offered.iter().cloned())
+        .filter(|item| item.matches(&query) && seen.insert(key(&item.id)))
+        .collect()
 }
 
-impl Field {
-    fn new(kind: Kind, ids: &[String], window: &mut Window, cx: &mut Context<Choices>) -> Self {
+pub(super) struct Chooser {
+    kind: Kind,
+    input: Entity<InputState>,
+    scroll: UniformListScrollHandle,
+    pub(super) selected: Vec<String>,
+    offered: Vec<Item>,
+    github: Option<(Entity<Repos>, Subscription)>,
+    /// For channels, the repositories to choose from.
+    repos: Option<(Entity<Chooser>, Subscription)>,
+    /// By channel, the repository to use there instead of the default one.
+    pub(super) channel_repos: BTreeMap<String, String>,
+    problem: Option<&'static str>,
+    _typing: Subscription,
+}
+
+impl Chooser {
+    pub(super) fn new(
+        kind: Kind,
+        ids: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let placeholder = match kind {
-            Kind::Repo => "Search or enter owner/repo",
-            Kind::Folder => "Search or enter /path/to/repo",
-            Kind::Channel => "Search or enter a channel ID",
+            Kind::Owner => "Search for your name",
+            Kind::Teammate => "Search for a name",
+            Kind::Repo => "Search, or type owner/repo",
+            Kind::Folder => "Search recent folders",
+            Kind::Channel => "Search channels",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
-        let typing = cx.subscribe_in(&input, window, move |this, _, event, window, cx| {
-            let field = this.field(kind);
-            match event {
-                InputEvent::Change => {
-                    field.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                    cx.notify();
-                }
-                InputEvent::PressEnter { .. } => field.submit(kind, window, cx),
-                _ => {}
+        let typing = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::Change => {
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                cx.notify();
             }
+            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            _ => {}
         });
         let mut selected = Vec::new();
         for id in ids {
             add(&mut selected, id);
         }
         Self {
+            kind,
             input,
             scroll: UniformListScrollHandle::new(),
             selected,
             offered: Vec::new(),
+            github: None,
+            repos: None,
+            channel_repos: BTreeMap::new(),
+            problem: None,
             _typing: typing,
         }
     }
 
-    fn repositories(&mut self, github: &Repos) {
-        self.offered = github
-            .list
-            .iter()
-            .map(|repo| Item {
-                private: repo.private,
-                ..Item::plain(&repo.name)
-            })
-            .collect();
-    }
-
-    fn submit(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Choices>) {
-        let input = self.input.read(cx).value();
-        if let Some(id) = candidate(kind, &self.selected, &input) {
-            self.selected.push(id.to_owned());
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.scroll
-                .scroll_to_item(self.selected.len() - 1, ScrollStrategy::Nearest);
+    pub(super) fn github(mut self, repos: Entity<Repos>, cx: &mut Context<Self>) -> Self {
+        let watching = cx.observe(&repos, |this, repos, cx| {
+            this.offer_repos(repos.read(cx));
             cx.notify();
-        }
-    }
-}
-
-impl Choices {
-    pub(super) fn new(
-        source: Source,
-        config: &Config,
-        check: &Check,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let (repos, github) = match source {
-            Source::GitHub(repos) => {
-                let watching = cx.observe(&repos, |this, repos, cx| {
-                    this.repos.repositories(repos.read(cx));
-                    cx.notify();
-                });
-                repos.update(cx, |repos, cx| repos.refresh(cx));
-                let mut field = Field::new(Kind::Repo, &config.repos, window, cx);
-                field.repositories(repos.read(cx));
-                (field, Some((repos, watching)))
-            }
-            Source::Folders(service) => {
-                let recent = tokio::spawn(async move { service.slack_folders().await });
-                cx.spawn(async move |this, cx| {
-                    let Ok(Ok(folders)) = recent.await else {
-                        return;
-                    };
-                    this.update(cx, |this, cx| {
-                        this.repos.offered = folders
-                            .iter()
-                            .filter(|p| folder(p))
-                            .map(|p| Item::plain(p))
-                            .collect();
-                        cx.notify();
-                    })
-                    .ok();
-                })
-                .detach();
-                (Field::new(Kind::Folder, &config.repos, window, cx), None)
-            }
-        };
-        let channels = Field::new(Kind::Channel, &config.channels, window, cx);
-        let mut this = Self {
-            github,
-            repos,
-            channels,
-            team: config.team.clone(),
-            more: false,
-            reset_channel_search: false,
-            folder_error: None,
-        };
-        this.refresh(check, cx);
-        this
+        });
+        repos.update(cx, |repos, cx| repos.refresh(cx));
+        self.offer_repos(repos.read(cx));
+        self.github = Some((repos, watching));
+        self
     }
 
-    pub(super) fn apply(&self, config: &mut Config, _: &App) {
-        config.repos.clone_from(&self.repos.selected);
-        config.channels.clone_from(&self.channels.selected);
-    }
-
-    pub(super) fn refresh(&mut self, check: &Check, cx: &mut Context<Self>) {
-        if self.team != check.team {
-            self.team.clone_from(&check.team);
-            self.channels.selected.clear();
-            self.reset_channel_search = true;
-        }
-        self.channels.offered = check
-            .channels
-            .iter()
-            .map(|channel| Item {
-                id: channel.id.clone().into(),
-                channel: Some(format!("#{}", channel.name).into()),
-                private: channel.private,
+    pub(super) fn recent(self, service: Service, cx: &mut Context<Self>) -> Self {
+        let recent = tokio::spawn(async move { service.slack_folders().await });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(folders)) = recent.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                let folders = folders.iter().filter(|path| folder(path));
+                this.offer(folders.map(|path| Item::of(Kind::Folder, path)).collect());
+                cx.notify();
             })
-            .collect();
-        self.more = check.more;
-        self.channels.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            .ok();
+        })
+        .detach();
+        self
+    }
+
+    /// One channel is often about one project.
+    pub(super) fn choose_repos(
+        &mut self,
+        repos: Entity<Chooser>,
+        chosen: BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let watching = cx.observe(&repos, |_, _, cx| cx.notify());
+        self.repos = Some((repos, watching));
+        self.channel_repos = chosen;
+    }
+
+    // What was chosen before comes first, and then stays put.
+    fn offer(&mut self, mut items: Vec<Item>) {
+        items.sort_by_key(|item| !contains(&self.selected, &item.id));
+        self.offered = items;
+    }
+
+    fn offer_repos(&mut self, github: &Repos) {
+        let item = |repo: &runner_core::github::Repo| Item {
+            private: repo.private,
+            ..Item::of(Kind::Repo, &repo.name)
+        };
+        self.offer(github.list.iter().map(item).collect());
+    }
+
+    pub(super) fn offer_people(&mut self, people: &[Person], cx: &mut Context<Self>) {
+        let item = |person: &Person| Item {
+            id: person.id.clone().into(),
+            name: person.name.clone().into(),
+            note: person.handle.clone().into(),
+            private: false,
+        };
+        self.offer(people.iter().map(item).collect());
         cx.notify();
     }
 
-    pub(super) fn ready(&self) -> bool {
-        validate(self.place(), &self.repos.selected).is_ok()
+    pub(super) fn offer_channels(&mut self, channels: &[Channel], cx: &mut Context<Self>) {
+        let item = |channel: &Channel| Item {
+            id: channel.id.clone().into(),
+            name: format!("#{}", channel.name).into(),
+            note: SharedString::default(),
+            private: channel.private,
+        };
+        self.offer(channels.iter().map(item).collect());
+        cx.notify();
     }
 
-    fn place(&self) -> Place {
-        if self.github.is_some() {
-            Place::Cloud
-        } else {
-            Place::Here
+    /// Another workspace has other people and channels.
+    pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.selected.clear();
+        self.channel_repos.clear();
+        cx.notify();
+    }
+
+    pub(super) fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.kind == Kind::Owner {
+            self.selected.clear();
         }
+        add(&mut self.selected, id);
+        cx.notify();
+    }
+
+    /// What the user knows this one by, or its ID.
+    pub(super) fn name(&self, id: &str) -> SharedString {
+        let listed = self.offered.iter().find(|it| same(&it.id, id));
+        listed.map_or_else(|| Item::of(self.kind, id).name, |it| it.name.clone())
+    }
+
+    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input.read(cx).value();
+        let Some(id) = candidate(self.kind, &self.selected, &input).map(str::to_owned) else {
+            return;
+        };
+        self.select(&id, cx);
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
     }
 
     fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -350,28 +357,24 @@ impl Choices {
         cx.spawn_in(window, async move |this, cx| {
             let result = chosen.await;
             this.update_in(cx, |this, window, cx| {
-                this.folder_error = None;
+                this.problem = None;
                 match result {
                     Ok(Ok(Some(paths))) => {
                         for path in paths {
                             if let Some(id) = path.to_str().filter(|id| folder(id)) {
-                                add(&mut this.repos.selected, id);
+                                add(&mut this.selected, id);
                             } else {
-                                this.folder_error = Some("Choose a folder with a valid path.");
+                                this.problem = Some("Choose a folder with a valid path.");
                             }
                         }
-                        this.repos
-                            .input
+                        this.input
                             .update(cx, |input, cx| input.set_value("", window, cx));
-                        this.repos.scroll.scroll_to_item(
-                            this.repos.selected.len().saturating_sub(1),
-                            ScrollStrategy::Nearest,
-                        );
+                        this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                     }
                     Ok(Ok(None)) => return,
                     _ => {
-                        this.folder_error =
-                            Some("Couldn’t open the folder picker. Enter the full path instead.")
+                        this.problem =
+                            Some("Couldn’t open the folder picker. Type the full path instead.")
                     }
                 }
                 cx.notify();
@@ -381,250 +384,300 @@ impl Choices {
         .detach();
     }
 
-    fn field(&mut self, kind: Kind) -> &mut Field {
-        match kind {
-            Kind::Repo | Kind::Folder => &mut self.repos,
-            Kind::Channel => &mut self.channels,
+    /// With one repository there is nothing to choose.
+    fn repo_menu(&self, channel: &Item, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let repos = self.repos.as_ref()?.0.read(cx);
+        if repos.selected.len() < 2 {
+            return None;
         }
+        let own = self.channel_repos.get(&*channel.id);
+        let own = own.filter(|repo| repos.selected.contains(repo));
+        let now = own.unwrap_or(&repos.selected[0]).clone();
+        let shown = repos.name(&now);
+        let choices: Vec<_> = repos
+            .selected
+            .iter()
+            .map(|id| (id.clone(), repos.name(id)))
+            .collect();
+        let (this, id) = (cx.entity().downgrade(), channel.id.to_string());
+        let button = Button::new(SharedString::from(format!("repo-{id}")))
+            .ghost()
+            .xsmall()
+            .label(shown.clone())
+            .accessibility_label(format!("{} uses {shown}", channel.name))
+            .dropdown_caret(true);
+        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            let mut menu = menu.scrollable(true);
+            for (at, (repo, name)) in choices.iter().enumerate() {
+                let (this, id, repo) = (this.clone(), id.clone(), repo.clone());
+                let label = match at {
+                    0 => format!("{name} (used by default)").into(),
+                    _ => name.clone(),
+                };
+                let item = PopupMenuItem::new(label).checked(repo == now);
+                menu = menu.item(item.on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| {
+                        // The default one goes along when that changes.
+                        match at {
+                            0 => this.channel_repos.remove(&id),
+                            _ => this.channel_repos.insert(id.clone(), repo.clone()),
+                        };
+                        cx.notify();
+                    })
+                    .ok();
+                }));
+            }
+            menu
+        });
+        Some(menu)
     }
 
-    fn row(&self, kind: Kind, item: &Item, cx: &Context<Self>) -> Div {
-        let selected = match kind {
-            Kind::Repo | Kind::Folder => &self.repos.selected,
-            Kind::Channel => &self.channels.selected,
-        };
+    fn row(&self, item: &Item, cx: &Context<Self>) -> Div {
         let id = item.id.clone();
-        let checked = contains(selected, &id);
-        let name = item.channel.as_ref().unwrap_or(&id);
-        let action = if checked { "Remove" } else { "Add" };
-        let mut label = h_flex().w_full().gap_2();
-        if kind == Kind::Repo {
-            label = label.child(theme::icon(picker::repo_icon(item.private), cx));
-        } else if kind == Kind::Folder {
-            label = label.child(theme::icon(IconName::Folder, cx));
+        let checked = contains(&self.selected, &id);
+        let icon = match self.kind {
+            Kind::Repo => Some(picker::repo_icon(item.private)),
+            Kind::Folder => Some(Icon::new(IconName::Folder)),
+            _ => None,
+        };
+        let mut label = h_flex()
+            .w_full()
+            .gap_2()
+            .children(icon.map(|icon| theme::icon(icon, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_full()
+                    .truncate()
+                    .child(item.name.clone()),
+            );
+        if !item.note.is_empty() {
+            let mut note = theme::note(cx).flex_1().min_w_0().truncate();
+            if self.kind == Kind::Folder {
+                note = note.text_ellipsis_start();
+            }
+            label = label.child(note.child(item.note.clone()));
         }
-        let mut text = div().flex_1().min_w_0().truncate();
-        if kind == Kind::Folder {
-            text = text.text_ellipsis_start();
-        }
-        label = label.child(text.child(name.clone()));
-        if item.private {
-            label = label.child(theme::note(cx).child("Private"));
-        }
-        if item.channel.is_some() {
-            label = label.child(theme::note(cx).truncate().max_w(px(128.)).child(id.clone()));
-        }
-        let toggle = Checkbox::new(id.clone())
-            .small()
-            .flex_1()
-            .min_w_0()
-            .checked(checked)
-            .disabled(!checked && selected.len() >= LIMIT)
-            .accessibility_label(format!("{action} {name}"))
-            .tooltip(format!("{action} {name}"))
-            .child(label)
-            .on_change(cx.listener({
-                let id = id.clone();
-                move |this, checked: &bool, _, cx| {
-                    let field = this.field(kind);
-                    if *checked {
-                        add(&mut field.selected, &id);
-                    } else {
-                        field.selected.retain(|it| !same(it, &id));
-                    }
+        let choose = cx.listener({
+            let id = id.clone();
+            move |this, checked: &bool, _, cx| {
+                if *checked {
+                    this.select(&id, cx);
+                } else {
+                    this.selected.retain(|it| !same(it, &id));
                     cx.notify();
                 }
-            }));
+            }
+        });
+        let control = if self.kind == Kind::Owner {
+            Radio::new(id.clone())
+                .small()
+                .flex_1()
+                .min_w_0()
+                .checked(checked)
+                .accessibility_label(format!("Choose {}", item.name))
+                .child(label)
+                .on_change(choose)
+                .into_any_element()
+        } else {
+            let action = if checked { "Remove" } else { "Add" };
+            Checkbox::new(id.clone())
+                .small()
+                .flex_1()
+                .min_w_0()
+                .checked(checked)
+                .disabled(!checked && self.selected.len() >= LIMIT)
+                .accessibility_label(format!("{action} {}", item.name))
+                .child(label)
+                .on_change(choose)
+                .into_any_element()
+        };
         let mut row = h_flex()
             .w_full()
             .h(ROW)
             .px(px(10.))
             .gap_2()
+            .text_sm()
             .hover(|row| row.bg(cx.theme().list_hover))
-            .child(toggle);
-        if checked && kind != Kind::Channel {
-            if same(&selected[0], &id) {
-                row = row.child(
-                    theme::note(cx)
-                        .px_2()
-                        .rounded(cx.theme().radius)
-                        .bg(cx.theme().accent)
-                        .child("Default"),
-                );
+            .child(control);
+        if item.private && self.kind == Kind::Channel {
+            row = row.child(theme::note(cx).child("Private"));
+        }
+        if checked {
+            row = row.children(self.repo_menu(item, cx));
+        }
+        // With one repository there is nothing to tell apart.
+        if checked && matches!(self.kind, Kind::Repo | Kind::Folder) && self.selected.len() > 1 {
+            row = if same(&self.selected[0], &id) {
+                row.child(theme::note(cx).child("Used by default"))
             } else {
-                row = row.child(
+                row.child(
                     Button::new(SharedString::from(format!("default-{id}")))
                         .ghost()
-                        .small()
-                        .label("Make default")
-                        .accessibility_label(format!("Make {id} default"))
+                        .xsmall()
+                        .label("Use by default")
+                        .accessibility_label(format!("Use {} by default", item.name))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            make_default(&mut this.repos.selected, &id);
-                            this.repos.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                            make_default(&mut this.selected, &id);
                             cx.notify();
                         })),
-                );
-            }
+                )
+            };
         }
         row
     }
 
-    fn selector(&self, kind: Kind, cx: &Context<Self>) -> Div {
-        let (field, title, find, action, empty) = match kind {
-            Kind::Repo => (
-                &self.repos,
-                "Repositories",
-                "Find a repository",
-                "Add repository",
-                "Choose at least one",
-            ),
-            Kind::Folder => (
-                &self.repos,
-                "Local Git repositories",
-                "Local repository path",
-                "Add folder",
-                "Choose at least one",
-            ),
-            Kind::Channel => (
-                &self.channels,
-                "Slack channels",
-                "Find a Slack channel",
-                "Add channel",
-                "Private DMs only",
-            ),
-        };
-        let status = match field.selected.len() {
-            0 => empty.to_owned(),
-            LIMIT => "100 selected · Limit reached".to_owned(),
-            n => format!("{n} selected"),
-        };
-        let query = field.input.read(cx).value();
-        let rows = rows(&field.selected, &field.offered, &query);
-        let can_add = candidate(kind, &field.selected, &query).is_some();
-        let mut section = v_flex()
-            .w_full()
-            .gap(px(6.))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_sm().font_medium().child(title))
-                    .child(theme::note(cx).child(status)),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&field.input)
-                                .small()
-                                .aria_label(find)
-                                .prefix(theme::icon(IconName::Search, cx))
-                                .cleanable(true),
-                        ),
+    fn hint(&self, nothing: bool, query: &str, cx: &App) -> Option<&'static str> {
+        if !query.trim().is_empty() && nothing {
+            return Some(match self.kind {
+                Kind::Owner | Kind::Teammate => "Nobody by that name. Type a member ID instead.",
+                Kind::Repo => "Nothing found. Type the whole name, as owner/repo.",
+                Kind::Folder => "Nothing found. Choose the folder, or type its full path.",
+                Kind::Channel => {
+                    "Nothing found. Invite the bot there first, or type the channel’s ID."
+                }
+            });
+        }
+        match (self.kind, &self.github) {
+            (Kind::Repo, Some((github, _))) => {
+                let github = github.read(cx);
+                if github.is_reading() && github.list.is_empty() {
+                    Some("Reading your repositories…")
+                } else if github.problem.is_some() {
+                    Some("Couldn’t list your GitHub repositories. Type owner/repo instead.")
+                } else if github.token == Some(false) {
+                    Some(
+                        "Type a public repository as owner/repo. To list yours, add a GitHub token under Cloud.",
                     )
-                    .children((kind == Kind::Folder).then(|| {
-                        Button::new("choose-slack-folder")
-                            .small()
-                            .outline()
-                            .icon(IconName::FolderOpen)
-                            .label("Choose…")
-                            .accessibility_label("Choose local Git folders")
-                            .disabled(field.selected.len() >= LIMIT)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
-                            )
-                    }))
-                    .child(
-                        Button::new(action)
-                            .small()
-                            .outline()
-                            .w(px(116.))
-                            .label(action)
-                            .disabled(!can_add)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.field(kind).submit(kind, window, cx);
-                            })),
-                    ),
-            );
-        if !rows.is_empty() {
-            let height = ROW * rows.len().min(3) as f32;
-            let list = uniform_list(
-                title,
-                rows.len(),
-                cx.processor(move |this, range: Range<usize>, _, cx| {
-                    range.map(|at| this.row(kind, &rows[at], cx)).collect()
-                }),
-            )
-            .track_scroll(&field.scroll)
-            .w_full()
-            .h(height);
-            section = section.child(
-                div()
-                    .id(title)
-                    .relative()
-                    .w_full()
-                    .rounded(cx.theme().radius_lg)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().sidebar)
-                    .overflow_hidden()
-                    .child(list)
-                    .vertical_scrollbar(&field.scroll),
-            );
-        } else if !query.trim().is_empty() && !can_add && field.selected.len() < LIMIT {
-            section = section.child(theme::note(cx).child(match kind {
-                Kind::Repo => "No matches. Enter a repository as owner/repo.",
-                Kind::Folder => "No matches. Enter an absolute path starting with /.",
-                Kind::Channel => "No matches. Enter a Slack channel ID starting with C or G.",
-            }));
+                } else if github.cut {
+                    Some("These are your most recent. Type owner/repo for another.")
+                } else {
+                    None
+                }
+            }
+            (Kind::Owner, _) => Some(
+                "Not listed? In Slack, open your profile, choose More, then Copy member ID, and paste it here.",
+            ),
+            (Kind::Channel, _) if nothing => {
+                Some("The bot isn’t in a channel yet. Invite it to one in Slack, then refresh.")
+            }
+            (Kind::Channel, _) if !self.selected.is_empty() => {
+                let (repos, _) = self.repos.as_ref()?;
+                let repos = repos.read(cx);
+                (repos.selected.len() > 1).then_some(match repos.kind {
+                    Kind::Folder => {
+                        "Runs from a channel work in the folder beside it, unless a message names another."
+                    }
+                    _ => {
+                        "Runs from a channel work in the repository beside it, unless a message names another."
+                    }
+                })
+            }
+            _ => None,
         }
-        if kind != Kind::Channel
-            && !field.selected.is_empty()
-            && let Err(why) = validate(self.place(), &field.selected)
-        {
-            section = section.child(theme::note(cx).text_color(cx.theme().danger).child(why));
-        }
-        section
     }
 }
 
-impl Render for Choices {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.reset_channel_search {
-            self.channels
-                .input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.reset_channel_search = false;
-        }
-        let repos = if let Some((github, _)) = &self.github {
-            let github = github.read(cx);
-            let hint = if github.is_reading() && github.list.is_empty() {
-                Some("Reading your repositories…")
-            } else if github.problem.is_some() {
-                Some("Couldn’t list GitHub repositories. Enter owner/repo instead.")
-            } else if github.token == Some(false) {
-                Some("Without a GitHub token, enter a public repository as owner/repo.")
-            } else if github.cut {
-                Some("Only recent repositories are listed. Enter owner/repo for another.")
-            } else {
-                None
+impl Render for Chooser {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.input.read(cx).value();
+        let rows = rows(self.kind, &self.selected, &self.offered, &query);
+        // One that is listed is chosen there, not added a second time.
+        let typed = candidate(self.kind, &self.selected, &query)
+            .filter(|id| !rows.iter().any(|row| same(&row.id, id)))
+            .map(|id| Item::of(self.kind, id).name);
+        let find = match self.kind {
+            Kind::Owner => "Find yourself",
+            Kind::Teammate => "Find a teammate",
+            Kind::Repo => "Find a repository",
+            Kind::Folder => "Find a folder",
+            Kind::Channel => "Find a Slack channel",
+        };
+        let folders = self.kind == Kind::Folder;
+        // A search over nothing is only in the way of the button.
+        let search = !folders || !rows.is_empty() || !query.is_empty();
+        let bar = h_flex()
+            .gap_2()
+            .children(search.then(|| {
+                div().flex_1().min_w_0().child(
+                    Input::new(&self.input)
+                        .small()
+                        .aria_label(find)
+                        .prefix(theme::icon(IconName::Search, cx))
+                        .cleanable(true),
+                )
+            }))
+            .children(folders.then(|| {
+                Button::new("choose-slack-folder")
+                    .small()
+                    .outline()
+                    .icon(theme::icon(IconName::FolderOpen, cx))
+                    .label("Choose a folder…")
+                    .disabled(self.selected.len() >= LIMIT)
+                    .on_click(cx.listener(|this, _, window, cx| this.choose_folder(window, cx)))
+            }));
+        let hint = self.hint(rows.is_empty() && typed.is_none(), &query, cx);
+        let problem = self.problem.or_else(|| {
+            let place = match self.kind {
+                Kind::Repo => Place::Cloud,
+                Kind::Folder => Place::Here,
+                _ => return None,
             };
-            self.selector(Kind::Repo, cx)
-                .children(hint.map(|text| theme::note(cx).child(text)))
-        } else {
-            self.selector(Kind::Folder, cx)
-                .child(theme::note(cx).child("Choose a recent Git folder or add one. Slack uses the folder name, not the full path."))
-                .children(self.folder_error.map(|text| theme::note(cx).text_color(cx.theme().danger).child(text)))
-        };
-        let invite = if self.more {
-            "Invite the bot to each channel. For unlisted channels, enter the ID."
-        } else {
-            "Invite the bot to each channel you add."
-        };
-        v_flex().w_full().gap(px(18.)).child(repos).child(
-            self.selector(Kind::Channel, cx)
-                .child(theme::note(cx).child(invite)),
-        )
+            (!self.selected.is_empty())
+                .then(|| validate(place, &self.selected).err())
+                .flatten()
+        });
+        let add = typed.map(|name| {
+            h_flex().w_full().px(px(4.)).py(px(3.)).child(
+                Button::new("add-typed")
+                    .ghost()
+                    .small()
+                    .icon(theme::icon(IconName::Plus, cx))
+                    .label(match self.kind {
+                        Kind::Owner => format!("I’m {name}"),
+                        _ => format!("Add {name}"),
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            )
+        });
+        let list = (!rows.is_empty()).then(|| {
+            let height = ROW * rows.len().min(SHOWN) as f32;
+            div()
+                .relative()
+                .w_full()
+                .child(
+                    uniform_list(
+                        "choices",
+                        rows.len(),
+                        cx.processor(move |this, range: Range<usize>, _, cx| {
+                            range.map(|at| this.row(&rows[at], cx)).collect()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .w_full()
+                    .h(height),
+                )
+                .vertical_scrollbar(&self.scroll)
+        });
+        let listed = (add.is_some() || list.is_some()).then(|| {
+            v_flex()
+                .w_full()
+                .rounded(cx.theme().radius_lg)
+                .border_1()
+                .border_color(cx.theme().border)
+                .bg(cx.theme().sidebar)
+                .overflow_hidden()
+                .children(add)
+                .children(list)
+        });
+        v_flex()
+            .id(find)
+            .w_full()
+            .gap(px(8.))
+            .child(bar)
+            .children(listed)
+            .children(problem.map(|text| theme::note(cx).text_color(cx.theme().danger).child(text)))
+            .children(hint.map(|text| theme::note(cx).line_height(px(18.)).child(text)))
     }
 }
 
@@ -660,10 +713,15 @@ mod tests {
         make_default(&mut selected, "/Projects/web");
         assert_eq!(selected, ["/Projects/web", "/Projects/api"]);
         assert!(validate(Place::Here, &selected).is_ok());
-        let offered = [Item::plain("/projects/api"), Item::plain("/Projects/web")];
-        let matches = rows(&selected, &offered, "api");
+        let offered = [
+            Item::of(Kind::Folder, "/projects/api"),
+            Item::of(Kind::Folder, "/Projects/web"),
+        ];
+        let matches = rows(Kind::Folder, &selected, &offered, "api");
         assert_eq!(matches[0].id, "/Projects/api");
         assert_eq!(matches[1].id, "/projects/api");
+        assert_eq!(matches[0].name, "api");
+        assert_eq!(matches[0].note, "/Projects");
         add(&mut selected, "/projects/api");
         assert!(validate(Place::Here, &selected).is_err());
     }
@@ -680,6 +738,11 @@ mod tests {
         assert_eq!(channel("G1"), Some("G1"));
         for text in ["", "G", "C-1", "D1", "U1", "general", "#general"] {
             assert_eq!(channel(text), None);
+        }
+        let person = |input| candidate(Kind::Owner, &[], input);
+        assert_eq!(person(" U123ABC "), Some("U123ABC"));
+        for text in ["", "U", "C123ABC", "u123abc", "Ada", "@ada"] {
+            assert_eq!(person(text), None);
         }
     }
 
@@ -698,34 +761,40 @@ mod tests {
     fn search_includes_unlisted_selections_and_matches_channel_names_and_ids() {
         let selected = ["C40".into(), "G20".into()];
         let private = Item {
-            channel: Some("#release".into()),
+            name: "#release".into(),
             private: true,
-            ..Item::plain("G20")
+            ..Item::of(Kind::Channel, "G20")
         };
-        let offered = [Item::plain("C30"), private.clone(), private];
-        let all = rows(&selected, &offered, "");
+        let offered = [Item::of(Kind::Channel, "C30"), private.clone(), private];
+        // One that was chosen in the list stays where it is.
+        let all = rows(Kind::Channel, &selected, &offered, "");
         assert_eq!(
             all.iter().map(|item| &*item.id).collect::<Vec<_>>(),
-            ["C40", "G20", "C30"]
+            ["C40", "C30", "G20"]
         );
-        assert!(all[1].private);
+        assert!(all[2].private);
         for query in ["#RELEASE", " lease ", "g2"] {
-            let found = rows(&selected, &offered, query);
+            let found = rows(Kind::Channel, &selected, &offered, query);
             assert_eq!(found.len(), 1);
             assert_eq!(found[0].id, "G20");
         }
-        assert_eq!(rows(&selected, &[], "c4")[0].id, "C40");
+        assert_eq!(rows(Kind::Channel, &selected, &[], "c4")[0].id, "C40");
     }
 
     #[test]
     fn search_reaches_the_end_of_a_long_list_even_at_the_selection_limit() {
-        let offered: Vec<_> = (0..1000).map(|n| Item::plain(&format!("C{n}"))).collect();
+        let offered: Vec<_> = (0..1000)
+            .map(|n| Item::of(Kind::Channel, &format!("C{n}")))
+            .collect();
         let mut selected = Vec::new();
         for item in &offered {
             add(&mut selected, &item.id);
         }
         assert_eq!(selected.len(), LIMIT);
         assert_eq!(candidate(Kind::Channel, &selected, "C999"), None);
-        assert_eq!(rows(&selected, &offered, "C999")[0].id, "C999");
+        assert_eq!(
+            rows(Kind::Channel, &selected, &offered, "C999")[0].id,
+            "C999"
+        );
     }
 }

@@ -222,15 +222,14 @@ pub async fn serve(
     serve_inner(home, http, linger, Box::new(tokens), None, door).await
 }
 
-/// As `serve`, with access to the desktop's Keychain. Only the process that
-/// holds the service lock may run the Slack listener. Phones come in where the
-/// sandbox lets no command.
+/// Only the process that holds the service lock may run the Slack listener.
+/// Phones come in where the sandbox lets no command.
 pub async fn serve_with_slack(
     home: &Path,
     http: DynHttpClient,
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
-    store: Arc<dyn crate::SlackStore>,
+    store: crate::Credentials,
 ) -> Result<()> {
     let door = Door::default();
     serve_inner(home, http, linger, Box::new(tokens), Some(store), door).await
@@ -241,7 +240,7 @@ async fn serve_inner(
     http: DynHttpClient,
     linger: Duration,
     tokens: Box<ServerTokens>,
-    store: Option<Arc<dyn crate::SlackStore>>,
+    store: Option<crate::Credentials>,
     door: Door,
 ) -> Result<()> {
     // From the start, so that it never ends without clearing up.

@@ -8,6 +8,7 @@
 mod background;
 pub mod catalog;
 mod changes;
+mod credentials;
 mod db;
 mod git;
 mod mcp;
@@ -51,6 +52,7 @@ use tokio_util::task::TaskTracker;
 
 use background::Background;
 pub use background::{LINGER, Server, serve, serve_with_slack, start_background};
+pub use credentials::Credentials;
 use db::Db;
 pub use db::{Run, Status};
 pub use mcp::{McpServer, project_file};
@@ -58,7 +60,6 @@ pub use moving::{Arriving, Leaving, https_of};
 pub use setup::Opener;
 pub use setup::inspect_prompt;
 pub use ship::{Remote, Shipping, committed};
-pub use slack::SlackStore;
 pub use undo::Undoing;
 pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
@@ -372,6 +373,18 @@ impl Service {
             running.hurried.notify_one();
         }
         Ok(())
+    }
+
+    /// Give the user back a message to the agent that it has not read yet: the
+    /// one that [`Update::Waiting`] had as `text`, at `at`. None if the agent
+    /// has it by now, or is about to as it has nothing else to do.
+    pub async fn unsend(&self, run: &str, at: usize, text: &str) -> Result<Option<Message>> {
+        let message = self.0.db.unsend(run, at, text).await?;
+        if message.is_some() {
+            // The reviewer and the subagents may know of it.
+            self.0.wrote(run);
+        }
+        Ok(message)
     }
 
     /// Say something to the subagent that the call `call_id` of the run
@@ -841,6 +854,7 @@ impl Service {
             model: run.model.clone(),
             effort: run.effort.clone(),
             run_id: run.id.clone(),
+            log: Some(self.0.home.join("providers.log")),
         };
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);
