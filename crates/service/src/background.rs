@@ -63,6 +63,8 @@ const PATIENCE: Duration = Duration::from_secs(300);
 const AGAIN: Duration = Duration::from_millis(300);
 /// How often a run's MCP servers are looked at for an app that watches it.
 const MCP_EVERY: Duration = Duration::from_secs(1);
+/// How long after the last run ended its end is surely known everywhere.
+const SETTLED: Duration = Duration::from_secs(1);
 /// What one that is older than the app says to what is new in it, so this
 /// stays as it is.
 const UNKNOWN: &str = "The gratefulagents background process does not know that request.";
@@ -279,6 +281,7 @@ async fn serve_inner(
     });
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     let mut alone = Instant::now();
+    let mut worked = Instant::now();
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -293,13 +296,20 @@ async fn serve_inner(
             _ = interrupted.recv() => break,
             _ = tick.tick() => {
                 while connections.try_join_next().is_some() {}
-                let busy = service.busy();
-                if busy || host.apps.load(Ordering::Relaxed) > 0
-                    || host.slack.as_ref().is_some_and(|s| s.enabled())
-                    || host.phones.enabled() {
+                let app = host.apps.load(Ordering::Relaxed) > 0;
+                let others = host.slack.as_ref().is_some_and(|s| s.enabled())
+                    || host.phones.enabled();
+                let busy = service.busy() || host.phones.telling();
+                if busy {
+                    worked = Instant::now();
+                }
+                if busy || app || others {
                     alone = Instant::now();
                 }
-                if !busy && (host.retire.load(Ordering::Relaxed) || alone.elapsed() >= linger) {
+                // With no app open, nobody would start the next one.
+                let retire = host.retire.load(Ordering::Relaxed) && (app || !others);
+                let retire = retire && worked.elapsed() >= SETTLED;
+                if !busy && (retire || alone.elapsed() >= linger) {
                     break;
                 }
             }
@@ -630,6 +640,11 @@ impl Background {
         self.send(Request::Changed {
             run: run.to_owned(),
         });
+    }
+
+    pub(crate) fn at_app(&self, now: crate::phones::AtApp) {
+        let request = crate::phones::Request::AtApp(now);
+        self.send(Request::Phones { request });
     }
 
     /// Have an agent work on `run`, which `service` marked running. If none

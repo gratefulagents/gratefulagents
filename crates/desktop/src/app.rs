@@ -48,6 +48,7 @@ use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
 use crate::settings::{self, CloudSettings};
 use crate::subagents::State;
+use crate::terminal::Terminals;
 use crate::theme::{self, Spinner};
 use crate::transcript::{Answered, Open, Transcript, Undo};
 use crate::usage::Plans;
@@ -150,6 +151,8 @@ pub struct App {
     /// to open again once the run shown has it.
     pub(crate) views: HashMap<RunId, PanelView>,
     pub(crate) restore: Option<Opened>,
+    /// The terminals the user opened beside each run.
+    pub(crate) terminals: HashMap<RunId, Terminals>,
     /// Where the user writes to the subagent open in the panel, and what they
     /// had half written to others, by their run and call.
     pub(crate) subagent_box: Entity<TextareaState>,
@@ -311,11 +314,15 @@ impl App {
                 }
             }
         });
-        // Times go on while nothing else changes.
-        let clock = cx.spawn(async move |this, cx| {
+        // Times go on while nothing else changes, and the user comes and goes.
+        let clock = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                let tick = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.at_app(window);
+                    this.tick(cx);
+                };
+                if this.update_in(cx, tick).is_err() {
                     return;
                 }
             }
@@ -351,6 +358,7 @@ impl App {
                     this.review_changed(true, cx);
                 }
                 this.looked(window, cx);
+                this.at_app(window);
             }),
             cx.subscribe_in(
                 &repository,
@@ -373,6 +381,7 @@ impl App {
             unfolded: HashSet::new(),
             views: HashMap::new(),
             restore: None,
+            terminals: HashMap::new(),
             subagent_box,
             drafts: HashMap::new(),
             renaming: None,
@@ -471,6 +480,10 @@ impl App {
         self.notice(&list, window, cx);
         self.others_changed(&list, cx);
         self.list = list;
+        // Those of a run that was deleted end with it.
+        let list = &self.list;
+        self.terminals
+            .retain(|run, _| list.iter().any(|listed| listed.id == *run));
         // A turn that ended used some of the plan, or found it used up.
         let ended = self.shown_run(cx).filter(|run| !at_work(run));
         let ended = ended.filter(|run| Some(&run.id) == was_working.as_ref());
@@ -548,7 +561,7 @@ impl App {
             .shown_run(cx)
             .is_some_and(|run| !run.commands.is_empty());
         let beside = self.others_tick(cx);
-        if at_work || beside || minute || goes_on && self.panel_shown {
+        if at_work || beside || minute || goes_on && self.panel_tells(cx) {
             cx.notify();
         }
     }
@@ -1641,7 +1654,7 @@ impl App {
             true => theme.warning.opacity(0.5),
             false => theme.input,
         };
-        let plan = self.render_plan_line(cx).filter(|_| !self.panel_shown);
+        let plan = self.render_plan_line(cx).filter(|_| !self.panel_tells(cx));
         let chip = self.render_chip(cx);
         let queue = self.shown.as_ref();
         let queue = queue.and_then(|shown| self.render_queue(shown, cx));
@@ -1910,7 +1923,7 @@ impl App {
             notes.push(theme::notice(sign, muted, shared, cx));
         }
         // The panel says so, when it is shown, and a pane beside its name.
-        let said = self.panel_shown || self.split();
+        let said = self.panel_tells(cx) || self.split();
         let left = run.filter(|run| !run.commands.is_empty() && !said);
         if let Some(run) = left {
             let left = format!("Still running: {}", run.commands.join(" · "));
@@ -1967,6 +1980,11 @@ impl App {
             let changes = self.render_changes_button(cx);
             let alone = changes.is_none();
             let place = SharedString::from(run.source.clone());
+            // With panes the bar has more to hold, so little is left of it.
+            let least = match self.panes.on {
+                true => px(28.),
+                false => px(120.),
+            };
             let mark = match run.id.place {
                 Place::Here => Icon::new(IconName::Folder),
                 Place::Cloud => settings::cloud_icon(),
@@ -1989,7 +2007,7 @@ impl App {
                         .id("place")
                         // Gives way before the title does, down to its end.
                         .flex_shrink(1000.)
-                        .min_w(px(120.))
+                        .min_w(least)
                         .gap_1()
                         .text_size(theme::SMALL)
                         .text_color(theme.muted_foreground)
@@ -2012,8 +2030,10 @@ impl App {
                 .child(
                     h_flex()
                         .flex_none()
+                        .gap_1()
                         .when(alone, |this| this.ml_auto())
                         .children(self.render_panes_end(true, window, cx))
+                        .children(self.render_terminal_button(cx))
                         .child(self.render_panel_button(self.panel_shown, cx)),
                 )
         });
@@ -2191,6 +2211,7 @@ impl Render for App {
             .children(self.light.round(bright, px(56.)))
             .children(self.finder.as_ref().map(|(finder, _)| finder.clone()));
         let root = self.resize_panel(root, cx);
+        let root = self.hear_terminal_keys(root, cx);
         self.pane_actions(root, cx)
     }
 }

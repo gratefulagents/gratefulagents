@@ -48,7 +48,7 @@ fn main() -> ExitCode {
         a_service_is_connected_only_if_the_user_allows,
         a_hostile_file_cannot_set_itself_up,
         a_command_the_reviewer_allowed_cannot_change_the_setup,
-        a_command_that_sandboxes_itself_is_the_users_to_allow,
+        a_command_that_sandboxes_itself_is_the_reviewers_to_allow,
         a_command_is_always_allowed_only_as_the_user_was_shown_it,
         a_server_given_values_the_user_has_says_so,
         a_value_that_was_wrong_is_typed_again,
@@ -995,8 +995,9 @@ async fn a_value_that_was_wrong_is_typed_again() {
 
 /// A command the reviewer allowed runs in a sandbox that keeps gratefulagents'
 /// files shut, and the system allows no sandbox inside another. The agent is
-/// told, and may then ask the user, never the reviewer, to do without it.
-async fn a_command_that_sandboxes_itself_is_the_users_to_allow() {
+/// told, and may then ask to do without it. That is the reviewer's to answer
+/// too, which knows what no sandbox guards then, and may have the user asked.
+async fn a_command_that_sandboxes_itself_is_the_reviewers_to_allow() {
     if !runner_core::sandbox::ENFORCED {
         return;
     }
@@ -1007,31 +1008,42 @@ async fn a_command_that_sandboxes_itself_is_the_users_to_allow() {
     let replies = [
         calls("c1", "shell", shell("require_escalated")),
         reviewed("allow", "The user asked for this."),
-        calls("c2", "shell", shell("require_user")),
+        calls("c2", "shell", shell("no_sandbox")),
+        reviewed("allow", "It is the build they asked for."),
+        calls("c3", "shell", shell("no_sandbox")),
+        reviewed("ask", "They want to be asked."),
         says("Built."),
     ];
     let fixture = Fixture::new(replies, json!({})).await;
     let run = fixture.start("Build it").await;
-    let Event::Asked { reason, .. } = asked(&fixture.service, &run, "c2").await else {
+    let Event::Asked { reason, .. } = asked(&fixture.service, &run, "c3").await else {
         unreachable!()
     };
     assert!(reason.starts_with("May I build?"), "{reason}");
     assert!(reason.contains("no sandbox at all"), "{reason}");
-    fixture.answer(&run, "c2", Answer::Once).await;
+    fixture.answer(&run, "c3", Answer::Once).await;
     let updates = finished(&fixture.service, &run).await;
     let (status, output) = result(&updates, "c1");
     assert_eq!(status, ToolStatus::Error, "{output}");
-    assert!(output.contains("set to require_user"), "{output}");
-    let (status, output) = result(&updates, "c2");
-    assert_eq!(status, ToolStatus::Ok, "{output}");
-    assert!(output.starts_with("built"), "{output}");
-    let reviews = fixture
-        .http
-        .requests()
+    assert!(output.contains("set to no_sandbox"), "{output}");
+    for id in ["c2", "c3"] {
+        let (status, output) = result(&updates, id);
+        assert_eq!(status, ToolStatus::Ok, "{id}: {output}");
+        assert!(output.starts_with("built"), "{id}: {output}");
+    }
+    assert!(!asked_about(&updates, "c2"), "the user was not asked");
+    let requests = fixture.http.requests();
+    let reviews: Vec<String> = requests
         .iter()
-        .filter(|r| is_review(r))
-        .count();
-    assert_eq!(reviews, 1, "only the first was the reviewer's to answer");
+        .filter(|request| is_review(request))
+        .map(|request| body(request).to_string())
+        .collect();
+    assert_eq!(reviews.len(), 3);
+    let home = fixture.home.path().canonicalize().unwrap();
+    let home = home.display().to_string();
+    for review in reviews {
+        assert!(review.contains(&home), "what it guards: {review}");
+    }
 }
 
 async fn a_command_is_always_allowed_only_as_the_user_was_shown_it() {

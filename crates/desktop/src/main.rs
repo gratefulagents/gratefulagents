@@ -38,6 +38,7 @@ mod sidebar;
 mod slack;
 mod subagents;
 mod sync;
+mod terminal;
 #[cfg(test)]
 mod testing;
 mod theme;
@@ -270,6 +271,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", accounts::CloseSettings, Some("Settings")),
         KeyBinding::new("escape", accounts::CloseSettings, Some("Settings")),
     ]);
+    terminal::bind_keys(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
@@ -278,6 +280,7 @@ pub(crate) fn menus(panes: bool, cx: &mut App) {
     let mut view = vec![
         MenuItem::action("Show or Hide the Sidebar", app::ToggleSidebar),
         MenuItem::action("Show or Hide the Panel", app::TogglePanel),
+        MenuItem::action("Show or Hide the Terminal", terminal::ToggleTerminal),
     ];
     if panes {
         view.extend(panes::menu());

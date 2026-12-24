@@ -1,28 +1,35 @@
 //! The user's phone, let in by the background process: what it sees of a run,
-//! what it has the run do, and until when. A script stands in for Tailscale,
-//! and the phone asks the port that would lead it to.
+//! what it has the run do, which runs it starts, what it is notified of, and
+//! until when. A script stands in for Tailscale, and the phone asks the port
+//! that would lead it to.
 
 #![cfg(unix)]
 
+#[path = "../../remote/tests/common/browser.rs"]
+mod browser;
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use browser::Browser;
 use common::{Ask, Brain, Who, call, reply, runs, says, sign_in, types};
 use reqwest::{Client, Method, Response, StatusCode};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::setup::Defaults;
 use serde_json::{Value, json};
 use service::Service;
-use service::phones::{Door, Status};
+use service::phones::{AtApp, Door, Status};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
+use uuid::Uuid;
 
 const LINGER: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_secs(20);
@@ -37,10 +44,11 @@ echo "$@" >> "$0.log"
 "#;
 
 /// A Mac with a data folder, Tailscale, and a background process for the runs,
-/// which apps start as often as they need.
+/// which apps start as often as they need. The user's work is in `web`.
 struct Mac {
-    home: TempDir,
-    workspace: TempDir,
+    _root: TempDir,
+    home: PathBuf,
+    web: PathBuf,
     brain: Brain,
     door: Door,
     /// Each background process started, in order.
@@ -49,20 +57,26 @@ struct Mac {
 
 impl Mac {
     fn new(answers: impl Fn(&Ask) -> MockHttpResponse + Send + Sync + 'static) -> Self {
-        let home = tempfile::tempdir().unwrap();
-        sign_in(home.path());
-        let program = home.path().join("tailscale");
+        let root = tempfile::tempdir().unwrap();
+        let [home, web] = ["home", "web"].map(|name| root.path().join(name));
+        for folder in [&home, &web] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        sign_in(&home);
+        let program = home.join("tailscale");
         std::fs::write(&program, TAILSCALE).unwrap();
         std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
         // One that nothing listens on now.
         let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mac = Self {
+            _root: root,
             home,
-            workspace: tempfile::tempdir().unwrap(),
+            web,
             brain: Brain::new(move |ask| (Duration::ZERO, answers(ask))),
             door: Door {
                 port: free.local_addr().unwrap().port(),
                 tailscale: vec![PathBuf::from("/nonexistent/tailscale"), program],
+                push: vec!["http://127.0.0.1:*".into()],
             },
             started: Arc::default(),
         };
@@ -72,20 +86,20 @@ impl Mac {
     }
 
     fn tailscale_says(&self, status: Value) {
-        let file = self.home.path().join("tailscale.json");
+        let file = self.home.join("tailscale.json");
         std::fs::write(file, status.to_string()).unwrap();
     }
 
     /// What Tailscale was asked, but for how it is.
     fn asked_tailscale(&self) -> Vec<String> {
-        let log = std::fs::read_to_string(self.home.path().join("tailscale.log"));
+        let log = std::fs::read_to_string(self.home.join("tailscale.log"));
         let log = log.unwrap_or_default();
         let asked = log.lines().filter(|line| !line.starts_with("status"));
         asked.map(str::to_owned).collect()
     }
 
     async fn app(&self) -> Service {
-        let (home, brain) = (self.home.path().to_owned(), self.brain.clone());
+        let (home, brain) = (self.home.clone(), self.brain.clone());
         let (door, started) = (self.door.clone(), self.started.clone());
         let start = move || {
             let (home, door) = (home.clone(), door.clone());
@@ -97,7 +111,7 @@ impl Mac {
         };
         // Its own model is never asked.
         let http = DynHttpClient::new(SequencedHttpClient::default());
-        let app = Service::attach(self.home.path(), http, start);
+        let app = Service::attach(&self.home, http, start);
         app.await.unwrap()
     }
 
@@ -112,13 +126,14 @@ impl Mac {
         ended.expect("it ended").unwrap().unwrap();
     }
 
-    /// End the background process, as a newer build of the app does.
-    async fn retire(&self) {
-        let socket = self.home.path().join("background.sock");
+    /// Have a newer build of the app come by, which is to take over.
+    async fn update(&self) {
+        let socket = self.home.join("background.sock");
         let mut socket = UnixStream::connect(socket).await.unwrap();
         let hello = format!("{{\"do\":\"hello\",\"built\":{}}}\n", u64::MAX);
         socket.write_all(hello.as_bytes()).await.unwrap();
-        self.ended().await;
+        let answer = BufReader::new(socket).lines().next_line().await;
+        assert_eq!(answer.unwrap().unwrap(), r#"{"Ok":null}"#);
     }
 
     /// A phone called `name` that opens `link`, or what it hears instead.
@@ -169,6 +184,16 @@ impl Phone {
         self.ask(Method::POST, path, what.to_string())
             .await
             .unwrap()
+    }
+
+    /// Have it notified from now on, through the browser returned.
+    async fn notified(&self) -> Browser {
+        let mut browser = Browser::open().await;
+        let on = json!({"to": browser.subscription(), "first": true});
+        let on = self.post("/remote/push", on).await;
+        assert_eq!(on.status(), StatusCode::OK);
+        assert_eq!(browser.told().await.0, "Notifications are on");
+        browser
     }
 
     async fn follow(&self, path: &str) -> Lines {
@@ -236,6 +261,21 @@ fn names(status: &Status) -> Vec<&str> {
     status.phones.iter().map(|phone| &*phone.name).collect()
 }
 
+/// Whether the run started last is at `status`.
+fn is(status: &'static str) -> impl Fn(&Value) -> Option<()> {
+    move |line| (line["runs"][0]["status"] == status).then_some(())
+}
+
+/// What `git` prints in `folder`.
+fn git(folder: &Path, args: &str) -> String {
+    let who = ["-c", "user.name=Someone", "-c", "user.email=me@example.com"];
+    let mut git = Command::new("git");
+    git.args(who).args(args.split_whitespace());
+    let done = git.current_dir(folder).output().unwrap();
+    assert!(done.status.success(), "git {args}: {done:?}");
+    String::from_utf8(done.stdout).unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_phone_follows_a_run_on_the_mac_and_steers_it() {
@@ -258,16 +298,15 @@ async fn a_phone_follows_a_run_on_the_mac_and_steers_it() {
     });
     let app = mac.app().await;
     let phone = mac.paired(&app, "iPhone").await;
-    let run = app.create_run(mac.workspace.path(), "gpt-test", "Ship it");
+    let run = app.create_run(&mac.web, "gpt-test", "Ship it");
     let run = run.await.unwrap();
     let mut list = phone.follow("/remote/runs").await;
     let listed = |line: &Value| Some(line["runs"][0].clone()).filter(|run| run["asks"] == true);
     let listed = list.until(listed).await;
-    let folder = mac.workspace.path();
     let expected = json!({
         "id": run.id, "title": "Ship it", "status": "asking", "asks": true,
-        "words": "needs your answer", "project": folder.file_name().unwrap().to_str(),
-        "folder": folder.to_str(), "updated_at": listed["updated_at"],
+        "words": "needs your answer", "project": "web", "folder": mac.web.to_str(),
+        "model": "gpt-test", "effort": null, "updated_at": listed["updated_at"],
     });
     assert_eq!(listed, expected);
 
@@ -288,7 +327,7 @@ async fn a_phone_follows_a_run_on_the_mac_and_steers_it() {
     let command = lines.asked().await;
     assert_eq!(command["scope"], "echo ran | tee -a log");
     assert_eq!(command["agent"], "May I?");
-    let log = folder.join("log");
+    let log = mac.web.join("log");
     assert_eq!(answer(&setup, true).await.0, StatusCode::CONFLICT);
     assert!(!log.exists());
     assert_eq!(answer(&command, true).await.0, StatusCode::OK);
@@ -327,6 +366,176 @@ async fn a_phone_follows_a_run_on_the_mac_and_steers_it() {
 
     let gone = phone.get("/remote/runs/none").await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_chooses_what_a_run_thinks_with() {
+    let mac = Mac::new(|_| types("Hel", "lo."));
+    let level = |effort: &str| json!({"effort": effort, "description": effort});
+    let models = json!({"models": [
+        {"slug": "gpt-test", "display_name": "Test", "visibility": "list",
+         "supported_reasoning_levels": [level("low"), level("xhigh")],
+         "default_reasoning_level": "low"},
+        {"slug": "gpt-other", "display_name": "Other", "visibility": "list",
+         "supported_reasoning_levels": [level("low"), level("medium")],
+         "default_reasoning_level": "medium"},
+    ]});
+    let models = MockHttpResponse::success(models.to_string());
+    *mac.brain.models.lock().unwrap() = SequencedHttpClient::new([models]);
+    let app = mac.app().await;
+    let chosen = Defaults {
+        model: Some("gpt-test".into()),
+        effort: Some("xhigh".into()),
+    };
+    app.set_defaults(&chosen).unwrap();
+    let phone = mac.paired(&app, "iPhone").await;
+    let offered = json!({
+        "models": [
+            {"id": "gpt-test", "name": "Test", "from": "ChatGPT", "usual": "low", "own": "low",
+             "levels": [{"id": "low", "name": "Low"}, {"id": "xhigh", "name": "Extra high"}]},
+            {"id": "gpt-other", "name": "Other", "from": "ChatGPT", "usual": "medium",
+             "own": "medium",
+             "levels": [{"id": "low", "name": "Low"}, {"id": "medium", "name": "Medium"}]},
+        ],
+        "model": "gpt-test", "effort": "xhigh",
+    });
+    assert_eq!(read(phone.get("/remote/models").await).await, offered);
+
+    let run = app.create_run(&mac.web, "gpt-test", "Say hello");
+    let run = run.await.unwrap();
+    let path = format!("/remote/runs/{}", run.id);
+    let mut list = phone.follow("/remote/runs").await;
+    mac.brain.goes_on.notify_one();
+    list.until(is("done")).await;
+    // Each choice counts from the next turn on. One that the model does not
+    // have gives way to the model's own.
+    for (choice, model, effort) in [
+        (json!({"model": "gpt-other"}), "gpt-other", "medium"),
+        (json!({"effort": "low"}), "gpt-other", "low"),
+        (json!({"model": "gpt-test"}), "gpt-test", "low"),
+        (
+            json!({"model": "gpt-other", "effort": "medium"}),
+            "gpt-other",
+            "medium",
+        ),
+    ] {
+        let chosen = phone.post(&format!("{path}/model"), choice).await;
+        assert_eq!(chosen.status(), StatusCode::OK);
+        list.until(|line| {
+            let run = &line["runs"][0];
+            (run["model"] == model && run["effort"] == effort).then_some(())
+        })
+        .await;
+        let again = json!({"text": "Again"});
+        let sent = phone.post(&format!("{path}/messages"), again).await;
+        assert_eq!(sent.status(), StatusCode::OK);
+        list.until(is("running")).await;
+        mac.brain.goes_on.notify_one();
+        list.until(is("done")).await;
+        let asked = mac.brain.asked.lock().unwrap().last().unwrap().body.clone();
+        assert_eq!(asked["model"], model);
+        assert_eq!(asked["reasoning"]["effort"], effort);
+    }
+    let nothing = phone.post(&format!("{path}/model"), json!({})).await;
+    assert_eq!(nothing.status(), StatusCode::BAD_REQUEST);
+
+    std::fs::remove_file(mac.home.join("chatgpt.json")).unwrap();
+    let signed_out = phone.get("/remote/models").await;
+    assert_eq!(signed_out.status(), StatusCode::CONFLICT);
+    let why = read(signed_out).await["message"].clone();
+    assert!(why.as_str().unwrap().starts_with("Sign in to"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_phone_starts_runs_where_others_worked_before() {
+    let mac = Mac::new(|ask| match ask.results {
+        _ if ask.knows("Look around") => types("Look", "ed."),
+        0 => runs("c1", "echo new > new.txt"),
+        _ => says("Done."),
+    });
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let folders = async || read(phone.get("/remote/folders").await).await["folders"].clone();
+    let new = |copy: bool| {
+        json!({"id": Uuid::now_v7().to_string(), "folder": mac.web, "copy": copy,
+               "model": "gpt-test", "effort": "high", "text": "Make a file"})
+    };
+    let start = async |new: &Value| {
+        let started = phone.post("/remote/runs", new.clone()).await;
+        (started.status(), read(started).await)
+    };
+    assert_eq!(folders().await, json!([]));
+    let (status, why) = start(&new(false)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let why = why["message"].as_str().unwrap();
+    assert!(why.starts_with("No run worked in that folder"), "{why}");
+
+    std::fs::write(mac.web.join("README.md"), "one\n").unwrap();
+    for args in ["init -q", "add -A", "commit -qm one"] {
+        git(&mac.web, args);
+    }
+    let looks = app.create_run(&mac.web, "gpt-test", "Look around");
+    looks.await.unwrap();
+    let folder = |copy: bool, busy: bool| {
+        json!([{"name": "web", "path": mac.web, "copies": true,
+                "copy": copy, "busy": busy}])
+    };
+    assert_eq!(folders().await, folder(false, true));
+    let mut list = phone.follow("/remote/runs").await;
+    mac.brain.goes_on.notify_one();
+    let over = |line: &Value| {
+        let runs = line["runs"].as_array().unwrap();
+        runs.iter().all(|run| run["status"] == "done").then_some(())
+    };
+    list.until(over).await;
+    assert_eq!(folders().await, folder(false, false));
+
+    // Sent again, as when the answer was lost, it is the same run.
+    let copied = new(true);
+    let sent = tokio::join!(start(&copied), start(&copied));
+    for (status, said) in [sent.0, sent.1, start(&copied).await] {
+        assert_eq!(status, StatusCode::OK, "{said}");
+    }
+    let listed = async |list: &mut Lines, new: &Value| {
+        let find = |line: &Value| {
+            let runs = line["runs"].as_array().unwrap();
+            let run = runs.iter().find(|run| run["id"] == new["id"]);
+            run.filter(|run| run["status"] == "done").cloned()
+        };
+        list.until(find).await
+    };
+    let done = listed(&mut list, &copied).await;
+    let made = PathBuf::from(done["folder"].as_str().unwrap());
+    assert_ne!(made, mac.web);
+    assert!(made.join("new.txt").exists());
+    assert!(!mac.web.join("new.txt").exists());
+    assert_eq!(git(&mac.web, "worktree list").lines().count(), 2);
+    assert_eq!(folders().await, folder(true, false));
+
+    let here = new(false);
+    assert_eq!(start(&here).await.0, StatusCode::OK);
+    let done = listed(&mut list, &here).await;
+    assert_eq!(done["folder"], json!(mac.web));
+    assert!(mac.web.join("new.txt").exists());
+    assert_eq!(
+        (&done["model"], &done["effort"]),
+        (&here["model"], &here["effort"])
+    );
+    assert_eq!(folders().await, folder(false, false));
+    // The app has them as it has its own.
+    let runs = app.watch_runs().recv().await.unwrap();
+    assert_eq!(runs.len(), 3);
+    assert!(runs.iter().all(|run| run.folder() == mac.web));
+
+    let mut wrong = new(false);
+    wrong["id"] = json!("mine");
+    assert_eq!(start(&wrong).await.0, StatusCode::BAD_REQUEST);
+    std::fs::remove_dir_all(&mac.web).unwrap();
+    assert_eq!(folders().await, json!([]));
+    let (_, why) = start(&new(false)).await;
+    let why = why["message"].as_str().unwrap();
+    assert!(why.ends_with("web is not a folder"), "{why}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -401,7 +610,9 @@ async fn phones_are_let_in_until_they_are_removed_or_it_is_off() {
     let app = mac.app().await;
     assert!(!app.phones().await.unwrap().on);
     app.switch_phones(true).await.unwrap();
-    mac.retire().await;
+    let _open = app.watch_runs();
+    mac.update().await;
+    mac.ended().await;
     let app = mac.app().await;
     let runs = tablet.get("/remote/runs").await;
     assert_eq!(runs.status(), StatusCode::OK);
@@ -409,6 +620,120 @@ async fn phones_are_let_in_until_they_are_removed_or_it_is_off() {
     assert_eq!((on.on, on.address), (true, None), "nobody asked Tailscale");
     let on = app.check_phones().await.unwrap();
     assert_eq!(on.address.as_deref(), Some(ADDRESS));
+}
+
+/// What a phone hears once the run `title` is done.
+fn done(title: &str) -> (String, String) {
+    (title.into(), "It is done.".into())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_notified_with_no_app_open_and_as_the_app_is_updated() {
+    let mac = Mac::new(|_| types("All ", "done."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let mut browser = phone.notified().await;
+    let key = read(phone.get("/remote/push").await).await;
+    let run = app.create_run(&mac.web, "gpt-test", "Ship it");
+    let path = format!("/remote/runs/{}", run.await.unwrap().id);
+    let works = |line: &Value| Some(line["live"]["now"][0].as_str()?.to_owned());
+    phone.follow(&path).await.until(works).await;
+
+    // With no app open nobody would start the next process, so this one stays.
+    mac.update().await;
+    drop(app);
+    mac.brain.goes_on.notify_one();
+    assert_eq!(browser.told().await, done("Ship it"));
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(read(phone.get("/remote/push").await).await, key);
+    assert_eq!(mac.starts(), 1);
+    let app = mac.app().await;
+    let _open = app.watch_runs();
+    mac.ended().await;
+
+    // The next one is the same to the phone, and ends once all was told.
+    assert!(app.phones().await.unwrap().on);
+    assert_eq!(read(phone.get("/remote/push").await).await, key);
+    let again = json!({"text": "Again"});
+    phone.post(&format!("{path}/messages"), again).await;
+    phone.follow(&path).await.until(works).await;
+    mac.update().await;
+    mac.brain.goes_on.notify_one();
+    assert_eq!(browser.told().await, done("Ship it"));
+    mac.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_is_not_notified_of_what_the_user_saw_at_the_app() {
+    let mac = Mac::new(|_| types("All ", "done."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let mut browser = phone.notified().await;
+    let run = app.create_run(&mac.web, "gpt-test", "Ship it");
+    let path = format!("/remote/runs/{}/messages", run.await.unwrap().id);
+    let mut list = phone.follow("/remote/runs").await;
+    // Whether the app is in front, and how long ago the Mac was touched.
+    let say = |(in_front, ago): (bool, i64)| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let touched_at = now.as_millis() as i64 - ago;
+        app.at_app(AtApp {
+            in_front,
+            touched_at,
+        });
+    };
+    for (before, after, told) in [
+        // They go on there, or turn to something else.
+        ((true, 0), Some((true, 0)), false),
+        ((true, 1_000), Some((false, 0)), false),
+        // They had left it like that, long ago or just now.
+        ((true, 90_000), None, true),
+        ((true, 59_500), None, true),
+        // They had left, and the screen went dark.
+        ((true, 30_000), Some((false, 30_000)), true),
+        // They are at something else.
+        ((false, 0), None, true),
+    ] {
+        list.until(is("running")).await;
+        say(before);
+        sleep(Duration::from_millis(200)).await;
+        mac.brain.goes_on.notify_one();
+        list.until(is("done")).await;
+        sleep(Duration::from_millis(100)).await;
+        after.map(say);
+        match told {
+            true => assert_eq!(browser.told().await, done("Ship it")),
+            false => browser.quiet().await,
+        }
+        let again = phone.post(&path, json!({"text": "Again"})).await;
+        assert_eq!(again.status(), StatusCode::OK);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_browser_is_notified_once_and_no_more_once_its_phone_is_removed() {
+    let mac = Mac::new(|_| types("All ", "done."));
+    let app = mac.app().await;
+    let mut browser = mac.paired(&app, "iPhone").await.notified().await;
+    // Its user scanned another code.
+    let phone = mac.paired(&app, "iPhone").await;
+    let on = json!({"to": browser.subscription()});
+    phone.post("/remote/push", on).await;
+    let mut list = phone.follow("/remote/runs").await;
+    let run = app.create_run(&mac.web, "gpt-test", "Ship it");
+    let run = run.await.unwrap();
+    mac.brain.goes_on.notify_one();
+    assert_eq!(browser.told().await, done("Ship it"));
+    browser.quiet().await;
+
+    list.until(is("done")).await;
+    app.send_message(&run.id, "Again").await.unwrap();
+    list.until(is("running")).await;
+    let phones = app.phones().await.unwrap().phones;
+    app.remove_phone(&phones[1].id).await.unwrap();
+    let mut runs = app.watch_runs();
+    mac.brain.goes_on.notify_one();
+    while runs.recv().await.unwrap()[0].status != service::Status::Done {}
+    browser.quiet().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -437,7 +762,7 @@ async fn what_keeps_phones_out_is_said() {
     assert!(problem.starts_with("Sign in to Tailscale"), "{problem}");
     assert_eq!(status.address, None);
 
-    std::fs::remove_file(mac.home.path().join("tailscale")).unwrap();
+    std::fs::remove_file(mac.home.join("tailscale")).unwrap();
     let problem = app.check_phones().await.unwrap().problem.unwrap();
     assert!(problem.text.starts_with("Install Tailscale"));
     let link = problem.link.as_deref();

@@ -20,6 +20,7 @@ use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Send
 use crate::model::{Heard, ModelChoice, Reply, RunModel};
 use crate::picture::{self, Picture, Pictures};
 use crate::review::Review;
+use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
 use crate::{Store, Tokens, plan, prompts, review};
@@ -727,7 +728,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let of_run = || self.store.works_for().unwrap_or_else(|| run.said());
         let permission = |events: &[Event]| match question.decider {
             Decider::UserEachTime => event::permission(&own(events, call), call, None),
-            _ => match &helps {
+            Decider::Reviewer => match &helps {
                 Some(theirs) if event::always_allowed(theirs, call, question.always()) => {
                     Permission::Granted
                 }
@@ -748,6 +749,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             let review = loop {
                 let instructions = review::Instructions {
                     workspace: about.as_deref(),
+                    data: self.tools.sandbox.as_ref().map(Sandbox::private),
                     user: standing.as_deref(),
                     project: project.as_deref().ok(),
                 };

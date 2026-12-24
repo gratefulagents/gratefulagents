@@ -5,23 +5,23 @@
 //! macOS posts notifications only for an app in a bundle, with an identity of
 //! its own. The app as `cargo run` starts it has none, so GPUI leaves them out
 //! and it gets the count and the bounce alone.
+//!
+//! Their phone hears it from the background process, which is told here
+//! whether they are at the app, as they need not hear it twice.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::{App, Context, SharedString, SystemNotification, Window};
 use service::Status;
+use service::phones::AtApp;
 
 use crate::runs::{Listed, Place, RunId};
+use crate::sidebar::now;
 
-/// What there is to tell about a run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum News {
-    Done,
-    /// It failed, or stopped by itself.
-    Ended,
-    Asking,
-}
+/// To how many milliseconds it is known when the user last touched this Mac.
+const EXACT: i64 = 100;
 
 /// What the user has been told and has not looked at yet.
 pub struct Notices {
@@ -30,9 +30,11 @@ pub struct Notices {
     pub on: bool,
     /// How each run was when last listed, and whether it asked the user
     /// something.
-    seen: HashMap<RunId, (Status, bool)>,
+    seen: HashMap<RunId, (api::Status, bool)>,
     /// The runs with news the user has not looked at, oldest first.
     unseen: Vec<RunId>,
+    /// Whether they are at the app, as last said.
+    said: AtApp,
 }
 
 impl Notices {
@@ -44,29 +46,23 @@ impl Notices {
             on: !off,
             seen: HashMap::new(),
             unseen: Vec::new(),
+            said: AtApp::default(),
         }
     }
 
     /// The runs in `list` that the user is to hear about now, if they are
-    /// `away` from the app: those that were at work when last listed, and ask
-    /// something new or work no more.
-    pub fn listed<'a>(&mut self, list: &'a [Listed], away: bool) -> Vec<(&'a Listed, News)> {
+    /// `away` from the app, and what of each.
+    pub fn listed<'a>(
+        &mut self,
+        list: &'a [Listed],
+        away: bool,
+    ) -> Vec<(&'a Listed, &'static str)> {
         let mut news = Vec::new();
         for run in list {
-            let before = self.seen.insert(run.id.clone(), (run.status, run.asks));
-            let Some((Status::Running, asked)) = before else {
-                continue;
-            };
-            let what = match run.status {
-                // Told when it asked, while its subagents went on.
-                _ if run.asks && asked => continue,
-                _ if run.asks => News::Asking,
-                Status::Done => News::Done,
-                Status::Failed | Status::Limit | Status::Interrupted => News::Ended,
-                // The user stopped or moved it, or it is still at work.
-                Status::Asking | Status::Stopped | Status::Moved | Status::Running => continue,
-            };
-            if self.on && away {
+            let now = (run.status.into(), run.asks);
+            let before = self.seen.insert(run.id.clone(), now);
+            let what = before.and_then(|before| api::news(before, now));
+            if let Some(what) = what.filter(|_| self.on && away) {
                 self.unseen.retain(|id| *id != run.id);
                 self.unseen.push(run.id.clone());
                 news.push((run, what));
@@ -114,6 +110,11 @@ fn tag_of(run: &RunId) -> String {
     }
 }
 
+/// Whether to say how it is `now`, after `said` was said.
+fn differs(said: AtApp, now: AtApp) -> bool {
+    said.in_front != now.in_front || now.touched_at - said.touched_at > EXACT
+}
+
 impl crate::app::App {
     /// Tell the user what is new in `list`, if they are away, and count it on
     /// the Dock.
@@ -142,6 +143,24 @@ impl crate::app::App {
         badge(self.notices.count());
     }
 
+    /// Say whether the user is at the app, if that is new.
+    pub(crate) fn at_app(&mut self, window: &Window) {
+        let in_front = window.is_window_active();
+        let said = &mut self.notices.said;
+        // What they do elsewhere is of no use to anyone.
+        if !in_front && !said.in_front {
+            return;
+        }
+        let now = AtApp {
+            in_front,
+            touched_at: now() - untouched().as_millis() as i64,
+        };
+        if differs(*said, now) {
+            *said = now;
+            self.runs.service().at_app(now);
+        }
+    }
+
     /// Show the run the notification `tag` is about.
     pub(crate) fn open_notified(&mut self, tag: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(run) = self.notices.run_of(tag) {
@@ -158,19 +177,12 @@ impl crate::app::App {
 }
 
 /// Tell the user `news` of `run`, as far as this app can.
-pub fn tell(run: &Listed, news: News, window: &Window, cx: &mut App) {
+pub fn tell(run: &Listed, news: &'static str, window: &Window, cx: &mut App) {
     window.request_attention();
-    let body = match (news, run.status) {
-        (News::Done, _) => "It is done.",
-        (News::Asking, _) => "It needs your answer.",
-        (_, Status::Limit) => "It stopped, as it kept repeating the same step.",
-        (_, Status::Interrupted) => "It stopped unexpectedly.",
-        _ => "It failed.",
-    };
     cx.show_system_notification(SystemNotification {
         tag: tag_of(&run.id).into(),
         title: SharedString::from(run.title.clone()),
-        body: body.into(),
+        body: news.into(),
         actions: Vec::new(),
     });
 }
@@ -216,6 +228,25 @@ pub fn badge(count: usize) {
 #[cfg(not(target_os = "macos"))]
 pub fn badge(_count: usize) {}
 
+/// For how long the user has touched neither keys, mouse nor trackpad.
+#[cfg(target_os = "macos")]
+fn untouched() -> Duration {
+    const HARDWARE: i32 = 1;
+    const ANYTHING: u32 = u32::MAX;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(source: i32, event: u32) -> f64;
+    }
+    // SAFETY: it takes two numbers, each of which it knows.
+    let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(HARDWARE, ANYTHING) };
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn untouched() -> Duration {
+    Duration::ZERO
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,7 +273,7 @@ mod tests {
         }
     }
 
-    fn told(notices: &mut Notices, list: &[Listed], away: bool) -> Vec<(String, News)> {
+    fn told(notices: &mut Notices, list: &[Listed], away: bool) -> Vec<(String, &'static str)> {
         let news = notices.listed(list, away);
         news.into_iter()
             .map(|(run, news)| (run.title.clone(), news))
@@ -271,9 +302,9 @@ mod tests {
         ];
         let news = told(&mut notices, &ended, true);
         let expected = [
-            ("a".to_owned(), News::Done),
-            ("b".to_owned(), News::Asking),
-            ("c".to_owned(), News::Ended),
+            ("a".to_owned(), "It is done."),
+            ("b".to_owned(), "It needs your answer."),
+            ("c".to_owned(), "It failed."),
         ];
         assert_eq!(news, expected);
         assert_eq!(notices.count(), 3);
@@ -296,7 +327,7 @@ mod tests {
             ..run("b", Place::Cloud, Status::Running)
         };
         let asks = [asks, again[1].clone()];
-        let expected = [("b".to_owned(), News::Asking)];
+        let expected = [("b".to_owned(), "It needs your answer.")];
         assert_eq!(told(&mut notices, &asks, true), expected);
         assert_eq!(notices.count(), 2);
         let idle = [run("b", Place::Cloud, Status::Asking), again[1].clone()];
@@ -314,5 +345,20 @@ mod tests {
         assert!(!later.on);
         told(&mut later, &again, true);
         assert!(told(&mut later, &asked, true).is_empty());
+    }
+
+    #[test]
+    fn it_is_said_that_the_user_is_here_when_that_is_new() {
+        let at = |in_front, touched_at| AtApp {
+            in_front,
+            touched_at,
+        };
+        for (now, new) in [
+            (at(true, 10_003), false),
+            (at(true, 11_000), true),
+            (at(false, 10_000), true),
+        ] {
+            assert_eq!(differs(at(true, 10_000), now), new, "{now:?}");
+        }
     }
 }

@@ -207,6 +207,25 @@ impl Status {
     }
 }
 
+/// What the user is to hear of a run, if anything: `before` and `now` say how
+/// it was and is, and whether it asks them something. It has to have been at
+/// work, and then to end by itself or to ask what it did not ask already.
+pub fn news(before: (Status, bool), now: (Status, bool)) -> Option<&'static str> {
+    let ((Status::Running, asked), (status, asks)) = (before, now) else {
+        return None;
+    };
+    match status {
+        // Told when it asked, while its subagents went on.
+        _ if asks => (!asked).then_some("It needs your answer."),
+        Status::Done => Some("It is done."),
+        Status::Failed => Some("It failed."),
+        Status::Interrupted => Some("It stopped unexpectedly."),
+        Status::Limit => Some("It stopped, as it kept repeating the same step."),
+        // The user stopped or moved it, or it is still at work.
+        Status::Asking | Status::Stopped | Status::Moved | Status::Running => None,
+    }
+}
+
 /// A run to start. The client chooses its id, so that sending it again makes
 /// no second run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

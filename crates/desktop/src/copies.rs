@@ -434,7 +434,8 @@ impl App {
                         }),
                     )
             });
-        Some(div().flex_none().child(button))
+        // Gives way before the bar gets too long for a small window.
+        Some(div().min_w(px(60.)).child(button))
     }
 
     /// Ask which branch the work in the run's copy should be on.

@@ -310,16 +310,20 @@ impl Service {
     /// How hard a new run with `model` thinks: the level last chosen, if the
     /// model has it as the models were last listed, else the model's own.
     pub fn effort_for(&self, model: &str) -> Option<String> {
-        let wanted = self.defaults().ok()?.effort;
+        self.effort_with(model, self.defaults().ok()?.effort.as_deref())
+    }
+
+    /// As [`Service::effort_for`], when `wanted` was the level last chosen.
+    pub(crate) fn effort_with(&self, model: &str, wanted: Option<&str>) -> Option<String> {
         let provider = Provider::for_model(model);
         // Not while they are being listed, which can take long.
         let listed = self.0.models[provider].try_lock().ok();
         let models = listed.as_ref().and_then(|listed| listed.as_ref());
         if models.is_none() && provider == Provider::Claude {
-            return model::effort_for(&claude::models(), model, wanted.as_deref());
+            return model::effort_for(&claude::models(), model, wanted);
         }
         let models = models.map_or(&[][..], |(_, _, models)| models);
-        model::effort_for(models, model, wanted.as_deref())
+        model::effort_for(models, model, wanted)
     }
 
     /// Start a run in the directory `workspace`.

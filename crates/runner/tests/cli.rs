@@ -111,7 +111,7 @@ fn prompt_inspection_is_offline_redacted_and_role_specific() {
     assert_eq!(fields["justification"]["type"], "string");
     assert_eq!(
         fields["sandbox_permissions"]["enum"],
-        serde_json::json!(["use_default", "require_escalated", "require_user"])
+        serde_json::json!(["use_default", "require_escalated", "no_sandbox"])
     );
     for name in ["change_setup", "subagent", "update_plan"] {
         assert!(!tools.as_array().unwrap().iter().any(|t| t == name));

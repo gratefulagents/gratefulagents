@@ -2,11 +2,17 @@
 
 #![allow(dead_code)]
 
+pub mod browser;
+
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use api::{Code, Error, Result, Status, Update};
-use remote::{Place, Run, not_paired, only_in_app};
+use remote::{
+    Folder, Models, NewRun, Place, Push, Run, SERVICES, Subscription, not_paired, only_in_app,
+};
 use runner_core::event::{self, Call, Event, Live};
+use runner_core::model::{Level, ModelChoice};
 use runner_core::picture::Picture;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -20,7 +26,23 @@ pub fn run(id: &str) -> Run {
         folder: "~/calculator".into(),
         status: Status::Running,
         asks: false,
+        model: "gpt-test".into(),
+        effort: Some("medium".into()),
         updated_at: 1_800_000_000_000,
+    }
+}
+
+pub fn model(id: &str, name: &str, levels: &[&str], own: &str) -> ModelChoice {
+    let levels = levels.iter().map(|effort| Level {
+        effort: effort.to_string(),
+        about: String::new(),
+    });
+    ModelChoice {
+        id: id.into(),
+        name: name.into(),
+        levels: levels.collect(),
+        default_level: Some(own.into()),
+        ..ModelChoice::default()
     }
 }
 
@@ -50,6 +72,9 @@ pub fn shell(id: &str, command: &str) -> Call {
 /// What a phone had a run do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Did {
+    Start(NewRun),
+    /// Use this model, and think as hard as this.
+    Choose(Option<String>, Option<String>),
     Send(String),
     Answer(i64, bool),
     Stop,
@@ -64,14 +89,23 @@ struct Inner {
     changed: watch::Sender<()>,
     did: mpsc::UnboundedSender<(String, Did)>,
     picture: Picture,
+    push: Push,
 }
 
 #[derive(Default)]
 struct Kept {
     runs: Vec<Whole>,
+    models: Models,
+    folders: Vec<Folder>,
+    /// How long making a copy takes.
+    copying: Duration,
     code: Option<String>,
     /// The name and the digest of each. It is known by its name.
     phones: Vec<(String, String)>,
+    /// How to notify each that wants it.
+    subscribed: Vec<(String, Subscription)>,
+    /// Whether the user sees all that happens.
+    seen: bool,
 }
 
 struct Whole {
@@ -82,6 +116,15 @@ struct Whole {
 }
 
 impl Whole {
+    fn new(run: Run, events: Vec<Event>) -> Self {
+        Self {
+            run,
+            events,
+            waiting: Vec::new(),
+            watched: Vec::new(),
+        }
+    }
+
     fn tell(&mut self, update: Update) {
         self.watched
             .retain(|watcher| watcher.try_send(update.clone()).is_ok());
@@ -89,25 +132,32 @@ impl Whole {
 }
 
 impl Memory {
-    /// With what phones have its runs do, which is all that comes of it.
+    /// With what phones have its runs do, which is all that comes of it, but
+    /// for a run they start: that is there.
     pub fn new() -> (Self, mpsc::UnboundedReceiver<(String, Did)>) {
         let (did, done) = mpsc::unbounded_channel();
         let icon = include_bytes!("../../src/page/icon-large.png");
+        // Those of real browsers too, for whoever looks at the page in one.
+        let services = SERVICES.into_iter().chain(["http://127.0.0.1:*"]);
+        let services = services.map(str::to_owned).collect();
         let inner = Inner {
             kept: Mutex::default(),
             changed: watch::Sender::new(()),
             did,
             picture: Picture::kept(icon.to_vec()).unwrap(),
+            push: Push::new(&Push::new_key(), services).unwrap(),
         };
         (Self(Arc::new(inner)), done)
     }
 
-    /// Serve it on `port`, or any that is free if that is 0. Returns where.
+    /// Serve it on `port`, or any that is free if that is 0, and notify its
+    /// phones. Returns where.
     pub async fn serve(&self, port: u16) -> String {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = remote::router(Arc::new(self.clone()));
         tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(remote::tell(Arc::new(self.clone())));
         url
     }
 
@@ -128,12 +178,7 @@ impl Memory {
     }
 
     pub fn add(&self, run: Run, events: Vec<Event>) {
-        self.kept().runs.push(Whole {
-            run,
-            events,
-            waiting: Vec::new(),
-            watched: Vec::new(),
-        });
+        self.kept().runs.push(Whole::new(run, events));
         self.0.changed.send_replace(());
     }
 
@@ -167,6 +212,16 @@ impl Memory {
         self.with(run, wait).unwrap();
     }
 
+    /// What new runs can be started with.
+    pub fn offer(&self, models: Models, folders: Vec<Folder>) {
+        let mut kept = self.kept();
+        (kept.models, kept.folders) = (models, folders);
+    }
+
+    pub fn copying_takes(&self, long: Duration) {
+        self.kept().copying = long;
+    }
+
     pub fn delete(&self, run: &str) {
         self.kept().runs.retain(|whole| whole.run.id != run);
         self.0.changed.send_replace(());
@@ -190,8 +245,23 @@ impl Memory {
     }
 
     pub fn remove(&self, phone: &str) {
-        self.kept().phones.retain(|(name, _)| name != phone);
+        let mut kept = self.kept();
+        kept.phones.retain(|(name, _)| name != phone);
+        kept.subscribed.retain(|(name, _)| name != phone);
+        drop(kept);
         self.0.changed.send_replace(());
+    }
+
+    /// Whether the user is where they see all that happens.
+    pub fn see(&self, seen: bool) {
+        self.kept().seen = seen;
+    }
+
+    /// The names of the phones that want notifications.
+    pub fn notified(&self) -> Vec<String> {
+        let kept = self.kept();
+        let names = kept.subscribed.iter().map(|(name, _)| name.clone());
+        names.collect()
     }
 
     fn did(&self, run: &str, did: Did) -> Result<()> {
@@ -257,6 +327,45 @@ impl Place for Memory {
         }
     }
 
+    async fn models(&self) -> Result<Models> {
+        Ok(self.kept().models.clone())
+    }
+
+    async fn folders(&self) -> Result<Vec<Folder>> {
+        Ok(self.kept().folders.clone())
+    }
+
+    async fn start(&self, new: NewRun) -> Result<()> {
+        let folder = |folder: &&Folder| folder.path == new.folder;
+        let folder = self.kept().folders.iter().find(folder).cloned();
+        let folder =
+            folder.ok_or_else(|| Error::new(Code::Forbidden, "There is no such folder."))?;
+        if new.copy {
+            let copying = self.kept().copying;
+            tokio::time::sleep(copying).await;
+        }
+        if self.with(&new.id, |_| ()).is_ok() {
+            return Ok(());
+        }
+        let started = Run {
+            title: new.text.clone(),
+            project: folder.name,
+            folder: folder.path,
+            model: new.model.clone(),
+            effort: new.effort.clone(),
+            ..run(&new.id)
+        };
+        self.kept().runs.insert(0, Whole::new(started, Vec::new()));
+        self.0.changed.send_replace(());
+        let id = new.id.clone();
+        self.did(&id, Did::Start(new))
+    }
+
+    async fn choose(&self, run: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+        let own = |what: Option<&str>| what.map(str::to_owned);
+        self.did(run, Did::Choose(own(model), own(effort)))
+    }
+
     async fn send(&self, run: &str, text: &str) -> Result<()> {
         self.did(run, Did::Send(text.into()))
     }
@@ -300,5 +409,25 @@ impl Place for Memory {
                 return;
             }
         }
+    }
+
+    fn push(&self) -> &Push {
+        &self.0.push
+    }
+
+    async fn subscribe(&self, phone: &str, to: Option<&Subscription>) -> Result<()> {
+        let mut kept = self.kept();
+        kept.subscribed.retain(|(name, _)| name != phone);
+        let to = to.map(|to| (phone.to_owned(), to.clone()));
+        kept.subscribed.extend(to);
+        Ok(())
+    }
+
+    async fn subscribed(&self) -> Result<Vec<(String, Subscription)>> {
+        Ok(self.kept().subscribed.clone())
+    }
+
+    async fn seen(&self) -> bool {
+        self.kept().seen
     }
 }

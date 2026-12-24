@@ -46,6 +46,9 @@ const PATIENCE: Duration = Duration::from_secs(3);
 const HEAD: Pixels = px(32.);
 /// How wide a pane is at least to say beside its name what its run changed.
 const COUNTS: Pixels = px(340.);
+/// How wide the window is at least for words on the buttons for panes beside
+/// the name of a run.
+const WORDS: Pixels = px(1000.);
 /// How far from the sides of a pane all in it starts, and how wide the sign
 /// before its name is.
 pub const SIDE: Pixels = px(14.);
@@ -57,6 +60,10 @@ const HOLD: Pixels = px(3.);
 /// How many runs a pane for a new one offers to show instead.
 const FEW: usize = 6;
 const NO_ROOM: &str = "There is no room for another pane. Make the window larger, or close one.";
+
+/// Where tmux's keys work, if the user wants them: not in a terminal, where
+/// they are for what runs in it, which can be tmux itself.
+const CTRL_B: &str = "ctrl_b && !Terminal";
 
 /// What the keys do, as Settings lists them: the app's own, and tmux's.
 const KEYS: [(&str, &str, &str); 7] = [
@@ -161,15 +168,15 @@ pub fn bind_keys(cx: &mut gpui_kit::App) {
             .map(|place| KeyBinding::new(keys, action.clone(), Some(place)))
     }
     let tmux = [
-        bind("ctrl_b", "ctrl-b %", SplitRight),
-        bind("ctrl_b", "ctrl-b \"", SplitDown),
-        bind("ctrl_b", "ctrl-b left", GoLeft),
-        bind("ctrl_b", "ctrl-b right", GoRight),
-        bind("ctrl_b", "ctrl-b up", GoUp),
-        bind("ctrl_b", "ctrl-b down", GoDown),
-        bind("ctrl_b", "ctrl-b o", NextPane),
-        bind("ctrl_b", "ctrl-b z", Zoom),
-        bind("ctrl_b", "ctrl-b x", ClosePane),
+        bind(CTRL_B, "ctrl-b %", SplitRight),
+        bind(CTRL_B, "ctrl-b \"", SplitDown),
+        bind(CTRL_B, "ctrl-b left", GoLeft),
+        bind(CTRL_B, "ctrl-b right", GoRight),
+        bind(CTRL_B, "ctrl-b up", GoUp),
+        bind(CTRL_B, "ctrl-b down", GoDown),
+        bind(CTRL_B, "ctrl-b o", NextPane),
+        bind(CTRL_B, "ctrl-b z", Zoom),
+        bind(CTRL_B, "ctrl-b x", ClosePane),
     ];
     // The last ones are those the app says.
     let own = [
@@ -224,6 +231,11 @@ impl App {
             all.width - px(self.sidebar_width()),
             all.height - theme::BAR,
         )
+    }
+
+    /// Whether the buttons for panes in the bar have words on them.
+    fn wordy(&self, window: &Window) -> bool {
+        self.split() || self.shown.is_none() || window.viewport_size().width >= WORDS
     }
 
     /// Turn panes and tmux's keys for them on or off, from now on. The run in
@@ -1217,16 +1229,23 @@ impl App {
         if several < 2 || self.page.is_some() {
             return None;
         }
+        let (wordy, words) = (self.wordy(window), format!("Back to {several} panes"));
         let back = Button::new("back-to-panes")
             .ghost()
             .small()
             .icon(theme::icon(Extra::Minimize2, cx))
-            .label(format!("Back to {several} panes"))
+            .accessibility_label(words.clone())
+            .when(wordy, |button| button.label(words))
             .text_color(cx.theme().muted_foreground)
             .tooltip_with_action("Back to all panes", &Zoom, Some("Panes"))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_zoom(window, cx)));
         // Its sign is in line with what the bar starts with otherwise.
-        Some(h_flex().flex_none().ml(px(-8.)).child(back))
+        let before = match (self.sidebar_hidden, wordy) {
+            (true, _) => px(0.),
+            (false, true) => px(-8.),
+            (false, false) => px(-5.),
+        };
+        Some(h_flex().flex_none().ml(before).child(back))
     }
 
     /// The end of the bar while panes are on: ways to more of them. It is
@@ -1265,7 +1284,7 @@ impl App {
             .accessibility_label("Split to the right")
             .tooltip_with_action("Split to the right", &SplitRight, Some("Panes"))
             .on_click(cx.listener(|this, _, window, cx| this.split_pane(Way::Right, window, cx)));
-        let end = h_flex().flex_none().children(asking.flatten());
+        let end = h_flex().flex_none().gap_1().children(asking.flatten());
         Some(end.children(all).child(split))
     }
 
@@ -1274,27 +1293,36 @@ impl App {
     fn render_asking(&self, window: &Window, cx: &mut Context<Self>) -> Option<Button> {
         let (split, here) = (self.split(), self.unsent.here());
         let asking = self.asking();
-        let words = match asking.iter().filter(|run| split || **run != here).count() {
+        let count = asking.iter().filter(|run| split || **run != here).count();
+        let words = match count {
             0 => return None,
             1 => "1 needs you".to_owned(),
             count => format!("{count} need you"),
         };
+        let wordy = self.wordy(window);
         let theme = cx.theme();
-        let key = Kbd::binding_for_action(&NextAsking, Some("Panes"), window);
+        let key = Kbd::binding_for_action(&NextAsking, Some("Panes"), window).filter(|_| wordy);
         let key = key.map(|key| theme::note(cx).child(key.appearance(false)));
         Some(
             Button::new("needs-you")
                 .ghost()
                 .small()
                 .accessibility_label(words.clone())
-                .tooltip("Go to the next run that waits for you")
+                .tooltip_with_action(
+                    "Go to the next run that waits for you",
+                    &NextAsking,
+                    Some("Panes"),
+                )
                 .child(
                     h_flex()
                         .gap_2()
                         .text_size(px(13.))
                         .text_color(theme.warning)
                         .child(theme::dot(theme.warning))
-                        .child(words)
+                        .child(match wordy {
+                            true => words,
+                            false => count.to_string(),
+                        })
                         .children(key),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.next_asking(window, cx))),
@@ -1333,7 +1361,8 @@ impl App {
         );
         let tmux = row(
             "Use the keys of tmux too",
-            "Press ⌃B and then one more key. ⌃B no longer moves the cursor back while you write.",
+            "Press ⌃B and then one more key. ⌃B no longer moves the cursor back while you write. \
+             In a terminal it still goes to the shell, so tmux itself works there.",
             Switch::new("panes-ctrl-b")
                 .checked(ctrl_b)
                 .on_click(cx.listener(|this, ctrl_b: &bool, _, cx| {

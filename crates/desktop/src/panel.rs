@@ -4,7 +4,8 @@
 //! conversation. What is over stays with them until the user's next message,
 //! and from then on in one row at the end, which opens to show each. The panel
 //! is there or it is not: it never lies over the conversation, and it
-//! remembers being closed and how wide it was made.
+//! remembers being closed and how wide it was made. A run's
+//! [terminals](crate::terminal) are tabs of it.
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,9 @@ use crate::{settings, theme};
 /// How wide the panel is at first, and the least it is.
 const WIDTH: f32 = 400.;
 const LEAST: f32 = 320.;
+/// How wide it is at first beside a run with terminals: the 80 columns that
+/// programs count on, and the room beside them.
+const WITH_TERMINAL: f32 = 648.;
 /// The least the conversation keeps beside it.
 const CHAT: f32 = 460.;
 /// With more subagents than this, those done and those waiting are a row
@@ -62,7 +66,8 @@ pub struct PanelView {
 pub struct Panel {
     /// Whether the user wants it, once they have said so.
     chosen: Option<bool>,
-    width: f32,
+    /// How wide it is, and how wide beside a run with terminals.
+    widths: [f32; 2],
     file: PathBuf,
 }
 
@@ -77,11 +82,14 @@ impl Panel {
             Some("closed") => Some(false),
             _ => None,
         };
-        let width = words.next().and_then(|width| width.parse().ok());
-        let width = width.filter(|width: &f32| *width >= LEAST);
+        let widths = [WIDTH, WITH_TERMINAL].map(|first| {
+            let width = words.next().and_then(|width| width.parse().ok());
+            let width = width.filter(|width: &f32| *width >= LEAST);
+            width.unwrap_or(first)
+        });
         Self {
             chosen,
-            width: width.unwrap_or(WIDTH),
+            widths,
             file,
         }
     }
@@ -92,8 +100,9 @@ impl Panel {
             Some(false) => "closed",
             None => "unsaid",
         };
+        let [width, terminal] = self.widths.map(f32::round);
         // Only a preference: if it is not kept, the panel is as at first.
-        let _ = std::fs::write(&self.file, format!("{chosen} {}", self.width.round()));
+        let _ = std::fs::write(&self.file, format!("{chosen} {width} {terminal}"));
     }
 }
 
@@ -149,11 +158,25 @@ impl App {
             || !shown.subagents.finished(shown.at_work).is_empty()
             || !shown.commands.shown(&shown.left, turn, now).is_empty()
             || !shown.commands.finished(&shown.left, turn, now).is_empty();
+        let width = self.panel.widths[self.width_at(cx)];
         let wanted = self
             .panel
             .chosen
-            .unwrap_or(live && by_itself(window, sidebar, self.panel.width));
-        wanted.then(|| fit(window, sidebar, self.panel.width))
+            .unwrap_or(live && by_itself(window, sidebar, width));
+        let wanted = wanted || self.shown_terminal(cx).is_some();
+        wanted.then(|| fit(window, sidebar, width))
+    }
+
+    /// Whether the panel tells how the run goes now, which a terminal in it
+    /// does not.
+    pub(crate) fn panel_tells(&self, cx: &gpui_kit::App) -> bool {
+        self.panel_shown && self.shown_terminal(cx).is_none()
+    }
+
+    /// Which of its widths the panel has now: the same one for all tabs, which
+    /// stay under the mouse so.
+    fn width_at(&self, cx: &gpui_kit::App) -> usize {
+        usize::from(self.terminals(cx).is_some())
     }
 
     pub(crate) fn sidebar_width(&self) -> f32 {
@@ -171,6 +194,7 @@ impl App {
                 self.keep_draft(cx);
                 self.opened = None;
                 self.output = None;
+                self.hide_terminal(window, cx);
                 cx.notify();
             }
             None => self.open_panel(window, cx),
@@ -178,17 +202,24 @@ impl App {
         self.restore = None;
     }
 
-    fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Open it at its sections, or at what of them is open.
+    pub(crate) fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.zoom_in(cx);
         if self.panel.chosen != Some(true) {
             self.panel.chosen = Some(true);
             self.panel.keep();
         }
+        self.hide_terminal(window, cx);
+        self.make_room(window, cx);
+        cx.notify();
+    }
+
+    /// Hide the sidebar, if only that makes room for the panel.
+    pub(crate) fn make_room(&mut self, window: &Window, cx: &gpui_kit::App) {
         let width = f32::from(window.viewport_size().width);
-        if !self.sidebar_hidden && hides_sidebar(width, self.panel.width) {
+        if !self.sidebar_hidden && hides_sidebar(width, self.panel.widths[self.width_at(cx)]) {
             self.sidebar_hidden = true;
         }
-        cx.notify();
     }
 
     /// Show the conversation of the subagent of `call` in the panel.
@@ -458,11 +489,14 @@ impl App {
 
     /// The panel, which `fit` says where to put.
     pub(crate) fn render_panel(&self, fit: Fit, cx: &mut Context<Self>) -> AnyElement {
-        let body = match (&self.opened, &self.output) {
-            (Some(opened), _) => self.render_opened(opened, cx),
-            (None, Some(output)) => self.render_output(output, cx),
-            (None, None) => self.render_sections(cx),
+        let terminal = self.shown_terminal(cx).cloned();
+        let body = match (terminal, &self.opened, &self.output) {
+            (Some(terminal), ..) => terminal.into_any_element(),
+            (None, Some(opened), _) => self.render_opened(opened, cx),
+            (None, None, Some(output)) => self.render_output(output, cx),
+            (None, None, None) => self.render_sections(cx),
         };
+        let tabs = self.render_tabs(cx);
         let theme = cx.theme();
         let edge = div()
             .id("panel-edge")
@@ -472,6 +506,8 @@ impl App {
             .left(px(-3.))
             .w(px(6.))
             .cursor(CursorStyle::ResizeColumn)
+            // The user goes on typing where they did.
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_drag(Edge, |_, _, _, cx| cx.new(|_| Empty));
         v_flex()
             .id("panel")
@@ -487,7 +523,8 @@ impl App {
                 Fit::Beside(width) => this.flex_none().w(px(width)),
                 Fit::Instead => this.flex_1().min_w_0(),
             })
-            .child(body)
+            .children(tabs)
+            .child(div().w_full().flex_1().min_h_0().child(body))
             .when(matches!(fit, Fit::Beside(_)), |this| this.child(edge))
             .into_any_element()
     }
@@ -499,7 +536,8 @@ impl App {
                 let window = f32::from(window.viewport_size().width);
                 let most = window - this.sidebar_width() - CHAT;
                 let width = window - f32::from(moved.event.position.x);
-                this.panel.width = width.min(most).max(LEAST);
+                let at = this.width_at(cx);
+                this.panel.widths[at] = width.min(most).max(LEAST);
                 cx.notify();
             }),
         )
@@ -1710,7 +1748,28 @@ fn strip(marks: &[Mark], line: bool, cx: &gpui_kit::App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fit, by_itself, fit, hides_sidebar};
+    use super::{Fit, Panel, WIDTH, WITH_TERMINAL, by_itself, fit, hides_sidebar};
+
+    #[test]
+    fn the_panel_is_as_it_was_left() {
+        let home = tempfile::tempdir().unwrap();
+        let read = |kept: &str| {
+            std::fs::write(home.path().join("panel"), kept).unwrap();
+            let panel = Panel::new(home.path());
+            (panel.chosen, panel.widths)
+        };
+        assert_eq!(read(""), (None, [WIDTH, WITH_TERMINAL]));
+        // As it was kept before there were terminals.
+        assert_eq!(read("open 440"), (Some(true), [440., WITH_TERMINAL]));
+        assert_eq!(read("closed 440 700"), (Some(false), [440., 700.]));
+        // Too narrow, or no width at all.
+        assert_eq!(read("unsaid 10 wide"), (None, [WIDTH, WITH_TERMINAL]));
+        let mut panel = Panel::new(home.path());
+        (panel.chosen, panel.widths) = (Some(true), [410.4, 720.]);
+        panel.keep();
+        let panel = Panel::new(home.path());
+        assert_eq!((panel.chosen, panel.widths), (Some(true), [410., 720.]));
+    }
 
     #[test]
     fn the_panel_takes_only_the_room_the_conversation_can_spare() {

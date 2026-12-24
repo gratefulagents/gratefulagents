@@ -722,8 +722,14 @@ fn being_made(copy: &Path) -> bool {
 }
 
 /// What `work` comes to, unless that takes too long.
-async fn soon<T>(work: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn soon<T>(work: impl Future<Output = T>) -> Option<T> {
     tokio::time::timeout(ASK_TIME, work).await.ok()
+}
+
+/// Whether a run can work in a copy of `folder`.
+pub(crate) async fn can_copy(folder: &Path) -> bool {
+    let committed = async { Repo::of(folder).await.ok()?.commit("HEAD").await };
+    soon(committed).await.flatten().is_some()
 }
 
 /// The names of the branches `listed`, in that order, `current` first. One on

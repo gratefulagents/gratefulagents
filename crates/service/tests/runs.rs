@@ -766,13 +766,17 @@ async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
         reply(&[calls(id, "shell", arguments)])
     };
     let fixture = Fixture::new([
-        make("c1", "make check", "require_user"),
+        make("c1", "make check", "no_sandbox"),
+        undecided(),
         reply(&[says("Done.")]),
         make("c2", "make check N=2 2>&1 | tail -3", "use_default"),
         reply(&[says("Done.")]),
-        make("c3", "make other", "require_user"),
-        make("c4", "make check", "require_user"),
-        make("c5", "make check", "require_user"),
+        make("c3", "make other", "no_sandbox"),
+        undecided(),
+        make("c4", "make check", "no_sandbox"),
+        undecided(),
+        make("c5", "make check", "no_sandbox"),
+        undecided(),
     ])
     .await;
     let (service, project) = (&fixture.service, fixture.workspace.path());
@@ -800,7 +804,7 @@ async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     let (status, output) = result(&updates, "c2");
     assert_eq!(status, ToolStatus::Ok, "{output}");
     assert!(output.starts_with("1\nn=2"), "{output}");
-    let told = body(&fixture.http.requests()[2])["instructions"].to_string();
+    let told = body(&fixture.http.requests()[3])["instructions"].to_string();
     assert!(told.contains("- make check …"), "{told}");
 
     // Not another target, nor another project, nor once it is taken back.

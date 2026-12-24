@@ -3,7 +3,8 @@
 //! A command may read files, change the project and temporary files, and use
 //! the network within this machine. The system enforces that on everything
 //! the command starts; `seatbelt.sbpl` has the rules. A command the reviewer
-//! lets go further still cannot reach our own data (`seatbelt-reviewed.sbpl`).
+//! lets go further still cannot reach our own data (`seatbelt-reviewed.sbpl`),
+//! unless it cannot run in any sandbox: then the reviewer alone guards that.
 //! Our own file tools run in this process, so they check here instead.
 //!
 //! This is for the user's own computer. In a pod, the pod is the limit.
@@ -128,6 +129,11 @@ impl Sandbox {
             // Lets `git status` work while `.git` cannot be changed.
             .env("GIT_OPTIONAL_LOCKS", "0");
         command
+    }
+
+    /// The folder of our own data.
+    pub fn private(&self) -> &Path {
+        &self.private
     }
 
     pub fn may_read(&self, path: &Path) -> bool {

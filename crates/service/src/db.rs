@@ -205,6 +205,11 @@ impl Db {
             prompt,
             background: String::new(),
         };
+        self.create(new).await
+    }
+
+    /// As [`Db::create_run`], unless there is a run with that id.
+    pub(crate) async fn create(&self, new: NewRun<'_>) -> Result<Run> {
         let mut tx = self.0.begin().await?;
         let run = Self::create_in(&mut tx, new).await?;
         tx.commit().await?;

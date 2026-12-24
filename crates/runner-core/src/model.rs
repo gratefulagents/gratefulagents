@@ -19,7 +19,7 @@ use rig_core::streaming::{Item, StreamEvent, Streamed};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{Browse, Call, Event, Live, Usage};
-use crate::{Provider, RejectedToken, Tokens, chatgpt, claude};
+use crate::{ByProvider, Provider, RejectedToken, Tokens, chatgpt, claude};
 pub(crate) use failure::Failure;
 
 /// `at`, in seconds since 1970, as the user reads a time.
@@ -136,10 +136,18 @@ impl ModelChoice {
         self.levels.iter().any(|level| level.effort == effort)
     }
 
-    pub(crate) fn default_effort(&self) -> Option<String> {
+    /// The level it takes in place of one it does not have.
+    pub fn default_effort(&self) -> Option<String> {
         self.default_level
             .clone()
             .filter(|own| self.has_effort(own))
+    }
+
+    /// The level it thinks at while none is chosen, to show the user. Claude
+    /// does not say, so its own is only ever a fallback.
+    pub fn usual_effort(&self) -> Option<&str> {
+        let says = Provider::for_model(&self.id) == Provider::ChatGpt;
+        self.default_level.as_deref().filter(|_| says)
     }
 }
 
@@ -152,6 +160,55 @@ pub struct Level {
     /// What it is for, in a few words.
     #[serde(default, rename = "description")]
     pub about: String,
+}
+
+/// What the user knows a level of thinking by.
+pub fn level_name(effort: &str) -> String {
+    match effort {
+        "xhigh" => "Extra high".into(),
+        _ => {
+            let effort = effort.replace(['_', '-'], " ");
+            let mut letters = effort.chars();
+            let first = letters.next().map(|first| first.to_uppercase());
+            first.into_iter().flatten().chain(letters).collect()
+        }
+    }
+}
+
+/// What the user can choose from: the models `listed` for the subscriptions
+/// that are `available`. If only one list came through there is still a way
+/// back to the other account, and `now` is there even if it is on neither.
+pub fn choices(
+    listed: &[ModelChoice],
+    available: &ByProvider<bool>,
+    now: &str,
+) -> Vec<ModelChoice> {
+    let whose = |choice: &ModelChoice| Provider::for_model(&choice.id);
+    let missing =
+        |provider| available[provider] && !listed.iter().any(|choice| whose(choice) == provider);
+    let mut choices = listed.to_vec();
+    choices.retain(|choice| available[whose(choice)]);
+    if missing(Provider::ChatGpt) {
+        let default = ModelChoice {
+            id: Provider::ChatGpt.default_model().into(),
+            name: "ChatGPT default".into(),
+            ..ModelChoice::default()
+        };
+        choices.insert(0, default);
+    }
+    if missing(Provider::Claude) {
+        choices.extend(claude::models());
+    }
+    if !choices.iter().any(|choice| choice.id == now) {
+        let unlisted = ModelChoice {
+            id: now.into(),
+            name: now.into(),
+            images: true,
+            ..ModelChoice::default()
+        };
+        choices.insert(0, unlisted);
+    }
+    choices
 }
 
 /// The level `model` is to think at when `wanted` was the last one chosen:
@@ -465,5 +522,54 @@ pub async fn limits(
     match provider {
         Provider::ChatGpt => chatgpt::limits(access, account, http).await,
         Provider::Claude => claude::limits(access, http).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_is_a_way_back_to_an_account_whose_list_did_not_come_through() {
+        let both = ByProvider::new(|_| true);
+        let mut listed = claude::models();
+        let offered = choices(&listed, &both, claude::DEFAULT_MODEL);
+        assert_eq!(offered[0].id, Provider::ChatGpt.default_model());
+        assert_eq!(offered[1..], listed);
+
+        let gpt = ModelChoice {
+            id: "gpt-test".into(),
+            ..ModelChoice::default()
+        };
+        listed.push(gpt.clone());
+        assert_eq!(choices(&listed, &both, "gpt-test"), listed);
+        let only = ByProvider::new(|provider| provider == Provider::Claude);
+        let offered = choices(&listed, &only, claude::DEFAULT_MODEL);
+        assert_eq!(offered, claude::models());
+        let offered = choices(&[gpt], &both, "gpt-test");
+        assert_eq!(offered[1..], claude::models());
+
+        // One that is in use is there, though neither account lists it.
+        let offered = choices(&listed, &both, "gpt-own");
+        assert_eq!((&*offered[0].id, &*offered[0].name), ("gpt-own", "gpt-own"));
+        assert_eq!(offered[1..], listed);
+    }
+
+    #[test]
+    fn levels_have_plain_names() {
+        let names = ["low", "medium", "xhigh", "none", "deep_think"].map(level_name);
+        assert_eq!(names, ["Low", "Medium", "Extra high", "None", "Deep think"]);
+    }
+
+    #[test]
+    fn only_a_level_that_the_provider_says_is_shown_when_none_is_chosen() {
+        let mut choice = ModelChoice {
+            id: "gpt-test".into(),
+            default_level: Some("medium".into()),
+            ..ModelChoice::default()
+        };
+        assert_eq!(choice.usual_effort(), Some("medium"));
+        choice.id = "claude-test".into();
+        assert_eq!(choice.usual_effort(), None);
     }
 }
