@@ -1395,9 +1395,9 @@ async fn what_the_user_takes_back_counts_no_more() {
     let builds = Who::Subagent(TASK.into());
     let asked = async |times: usize| {
         fixture
-            .until(|fixture| fixture.brain.asked(&builds).len() == times)
+            .until(|fixture| fixture.brain.asked(&builds).len() >= times)
             .await;
-        fixture.brain.asked(&builds).pop().unwrap()
+        fixture.brain.asked(&builds).swap_remove(times - 1)
     };
     let done = |file: &str| std::fs::write(fixture.workspace.path().join(file), "").unwrap();
     asked(1).await;
