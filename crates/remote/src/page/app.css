@@ -98,6 +98,7 @@ a {
 
 button,
 input,
+select,
 textarea {
   border: 1px solid var(--edge);
   border-radius: 6px;
@@ -108,6 +109,7 @@ textarea {
 
 /* iOS zooms in on one with smaller text. */
 input,
+select,
 textarea {
   font-size: max(1rem, 16px);
 }
@@ -213,6 +215,7 @@ button:disabled {
 .problem {
   color: var(--bad);
   font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 #reach {
@@ -251,9 +254,30 @@ button:disabled {
 }
 
 #runs > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
   padding: calc(env(safe-area-inset-top) + 1.25rem) 1.25rem 0.75rem;
+}
+
+#place {
   font-size: 1.4rem;
   overflow-wrap: anywhere;
+}
+
+#begin {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 2.4rem;
+  padding: 0 0.8rem 0 0.6rem;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  font-size: 0.9rem;
+  font-weight: 500;
+  text-decoration: none;
 }
 
 #reach:not([hidden]) + #app header {
@@ -286,7 +310,8 @@ button:disabled {
 }
 
 .listed:active,
-.listed[aria-current] {
+#begin:active,
+#runs [aria-current] {
   background: var(--press);
 }
 
@@ -370,7 +395,12 @@ button:disabled {
 
 .names {
   flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
   min-width: 0;
+  /* As high as the way back beside it, also where that is not needed. */
+  min-height: 2.75rem;
 }
 
 #title,
@@ -424,6 +454,39 @@ button:disabled {
   border: none;
   color: var(--quiet);
   font-size: 0.875rem;
+}
+
+/* Above the box a new run is written in. */
+
+#talk:has(> .column > #fresh:not([hidden])) {
+  display: grid;
+  align-items: center;
+}
+
+#fresh {
+  display: grid;
+  justify-items: center;
+  gap: 0.6rem;
+  text-align: center;
+  text-wrap: balance;
+}
+
+#fresh .mark {
+  width: 2.75rem;
+  height: 2.75rem;
+  margin-bottom: 0.25rem;
+}
+
+#task {
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+#where {
+  max-width: 26rem;
+  color: var(--quiet);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 /* What was said is easy to read, and what was done in between is quiet. */
@@ -864,6 +927,74 @@ pre.text .file {
   padding: 0 0.1rem 0.5rem;
 }
 
+#note {
+  padding: 0 0.1rem 0.5rem;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+#picks {
+  display: flex;
+  flex-wrap: wrap;
+  padding-top: 0.25rem;
+}
+
+#picks > div {
+  display: flex;
+  min-width: 0;
+}
+
+.pick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-width: 0;
+  height: 2.4rem;
+  padding: 0 0.5rem;
+  border-radius: 6px;
+  color: var(--quiet);
+  font-size: 0.875rem;
+}
+
+.pick:active {
+  background: var(--press);
+}
+
+/* Those with a few words of ours are read whole. */
+.pick:has([name="copy"], [name="effort"]) {
+  flex: none;
+}
+
+.pick:has(:focus-visible) {
+  outline: 2px solid var(--ring);
+}
+
+.pick:has(select:disabled) {
+  opacity: 0.45;
+}
+
+.pick span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pick .icon {
+  width: 1rem;
+  height: 1rem;
+}
+
+.pick select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  background: var(--raised);
+  color: var(--ink);
+  appearance: none;
+}
+
 #latest {
   position: absolute;
   right: 0.9rem;
@@ -991,6 +1122,8 @@ pre.text .file {
 
 @media (hover: hover) {
   .listed:hover,
+  #begin:hover,
+  .pick:hover,
   button:hover:enabled {
     background: var(--press);
   }

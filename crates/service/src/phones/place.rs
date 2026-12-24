@@ -4,20 +4,30 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::{Context as _, ensure};
 use api::{Code, Error, Result, Update};
-use remote::{Place, digest, not_paired, only_in_app};
+use futures_util::future::join_all;
+use remote::{Folder, Models, NewRun, Place, digest, not_paired, only_in_app};
+use runner_core::ByProvider;
 use runner_core::event::{Answer, Event};
+use runner_core::model;
 use runner_core::picture::Picture;
+use runner_core::tools::visible;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::State;
-use crate::db::{Db, now};
-use crate::{Run, Service, Status, lock};
+use crate::db::{self, Db, now};
+use crate::worktree::{Source, can_copy, soon};
+use crate::{Run, Service, Start, Status, Worktree, checked, lock};
 
 /// How often it is noted that a phone is still there.
 const NOTED: Duration = Duration::from_secs(60);
+/// How long a phone waits for the models to be listed.
+const LISTING: Duration = Duration::from_secs(5);
+/// How many folders a phone can choose from.
+const FOLDERS: usize = 20;
 
 pub(super) struct Runs {
     pub service: Service,
@@ -40,6 +50,37 @@ impl Runs {
     async fn run(&self, id: &str) -> Result<Run> {
         let run = self.service.0.db.run(id).await.map_err(failed)?;
         run.ok_or_else(|| Error::new(Code::NotFound, "This run is no longer on your Mac."))
+    }
+
+    /// Start `new` in `folder`, or in a copy of that as it is now.
+    async fn begin(&self, folder: &Path, new: NewRun) -> anyhow::Result<()> {
+        let prompt = checked(folder, new.text.into())?;
+        let model = new.model.trim().to_owned();
+        ensure!(!model.is_empty(), "choose a model");
+        let effort = self.service.effort_with(&model, new.effort.as_deref());
+        let create = move |service: Service, workspace: String, worktree: Option<Worktree>| async move {
+            let new = db::NewRun {
+                id: new.id,
+                workspace: &workspace,
+                worktree: worktree.as_ref(),
+                model: &model,
+                effort: effort.as_deref(),
+                prompt: &prompt,
+                background: String::new(),
+            };
+            service.0.db.create(new).await
+        };
+        if new.copy {
+            let create = |service, workspace, copy| create(service, workspace, Some(copy));
+            let source = Source::Desktop(Start::Folder);
+            let started = self.service.run_in_copy(folder, source, |_| {}, create);
+            started.await?;
+        } else {
+            let workspace = folder.to_str().context("its name is not valid text")?;
+            let run = create(self.service.clone(), workspace.to_owned(), None).await?;
+            self.service.launch(&run, CancellationToken::new());
+        }
+        Ok(())
     }
 
     /// Note that the phone `id` is there now. Whether it is let in.
@@ -78,6 +119,78 @@ impl Place for Runs {
     async fn image(&self, run: &str, id: &str) -> Result<Picture> {
         let image = self.service.image(run, id).await.map_err(failed)?;
         image.ok_or_else(|| Error::new(Code::NotFound, "The run has no such image."))
+    }
+
+    async fn models(&self) -> Result<Models> {
+        let available = ByProvider::new(|provider| self.service.signed_in(provider));
+        if !available.chatgpt && !available.claude {
+            let message = "Sign in to ChatGPT or Claude Code in gratefulagents on your Mac first.";
+            return Err(Error::new(Code::SignedOut, message));
+        }
+        let defaults = self.service.defaults().map_err(failed)?;
+        let model = self.service.available_model(defaults.model()).to_owned();
+        // Listing them goes on if it takes longer, and is done the next time.
+        let service = self.service.clone();
+        let listing = tokio::spawn(async move { service.models().await });
+        let listed = match tokio::time::timeout(LISTING, listing).await {
+            Ok(Ok(Ok(listed))) => listed,
+            _ => Vec::new(),
+        };
+        Ok(Models {
+            list: model::choices(&listed, &available, &model),
+            model,
+            effort: defaults.effort,
+        })
+    }
+
+    async fn folders(&self) -> Result<Vec<Folder>> {
+        let runs = self.service.0.db.runs().await.map_err(failed)?;
+        let last = used(&runs).into_iter().take(FOLDERS);
+        let found = join_all(last.map(|folder| look(folder, &runs))).await;
+        Ok(found.into_iter().flatten().collect())
+    }
+
+    async fn start(&self, new: NewRun) -> Result<()> {
+        let bad = |_| Error::new(Code::BadRequest, "A run’s id must be a UUID.");
+        let id = Uuid::parse_str(&new.id).map_err(bad)?.to_string();
+        let there = async || Ok(self.service.0.db.run(&id).await.map_err(failed)?.is_some());
+        if there().await? {
+            return Ok(());
+        }
+        let runs = self.service.0.db.runs().await.map_err(failed)?;
+        let mut folders = used(&runs).into_iter();
+        let folder = folders.find(|folder| short(folder) == new.folder);
+        let folder = folder.ok_or_else(|| {
+            let message = "No run worked in that folder before. Start the first one on your Mac.";
+            Error::new(Code::Forbidden, message)
+        })?;
+        let new = NewRun {
+            id: id.clone(),
+            ..new
+        };
+        let started = self.begin(folder, new).await;
+        // Or the same one was on its way, as its phone sent it again.
+        if started.is_err() && there().await? {
+            return Ok(());
+        }
+        started.map_err(failed)
+    }
+
+    async fn choose(&self, run: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+        let now = self.run(run).await?;
+        let chosen = match model {
+            Some(model) => {
+                let effort = effort.or(now.effort.as_deref());
+                let effort = self.service.effort_with(model.trim(), effort);
+                let chosen = self.service.set_run_choice(run, model, effort.as_deref());
+                chosen.await
+            }
+            None => {
+                let effort = effort.unwrap_or_default();
+                self.service.set_run_effort(run, effort).await
+            }
+        };
+        chosen.map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))
     }
 
     async fn send(&self, run: &str, text: &str) -> Result<()> {
@@ -129,10 +242,10 @@ impl Place for Runs {
     }
 
     async fn stop(&self, run: &str) -> Result<()> {
-        let status = self.run(run).await?.status;
+        let now = self.run(run).await?;
         // For one that rests it would stop the commands it left running, which
         // a phone says nothing of.
-        if matches!(status, Status::Running | Status::Asking) {
+        if at_work(&now) {
             self.service.cancel_run(run).await.map_err(failed)?;
         }
         Ok(())
@@ -189,26 +302,69 @@ impl Place for Runs {
 }
 
 fn listed(run: Run) -> remote::Run {
-    let folder = run.folder();
-    let project = folder.file_name().map(|name| name.to_string_lossy());
     remote::Run {
-        project: project.map_or_else(|| short(folder), Into::into),
+        project: name(run.folder()),
         folder: short(Path::new(&run.workspace)),
         status: run.status.into(),
         asks: run.status == Status::Asking || run.status == Status::Running && run.asks.is_some(),
         id: run.id,
         title: run.title,
+        model: run.model,
+        effort: run.effort,
         updated_at: run.updated_at,
     }
+}
+
+fn at_work(run: &Run) -> bool {
+    matches!(run.status, Status::Running | Status::Asking)
+}
+
+/// The folders that `runs` worked in, each once, in their order.
+fn used(runs: &[Run]) -> Vec<&Path> {
+    let mut folders = Vec::new();
+    for folder in runs.iter().map(Run::folder) {
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// What a phone is told of `folder`, which some of `runs` worked in, if it is
+/// still there.
+async fn look(folder: &Path, runs: &[Run]) -> Option<Folder> {
+    let (there, copies) = tokio::join!(soon(tokio::fs::metadata(folder)), can_copy(folder));
+    there?.ok().filter(|there| there.is_dir())?;
+    // Their ids are in the order they were started.
+    let here = runs.iter().filter(|run| run.folder() == folder);
+    let last = here.max_by(|one, other| one.id.cmp(&other.id))?;
+    let shares = |run: &Run| {
+        // One can be in a part of what the other has.
+        let inside = run.folder().starts_with(folder) || folder.starts_with(run.folder());
+        inside && run.worktree.is_none() && at_work(run)
+    };
+    Some(Folder {
+        name: name(folder),
+        path: short(folder),
+        copies,
+        copy: copies && last.worktree.is_some(),
+        busy: runs.iter().any(shares),
+    })
+}
+
+/// What the user calls `folder`.
+fn name(folder: &Path) -> String {
+    let name = folder.file_name().map(|name| name.to_string_lossy());
+    name.map_or_else(|| short(folder), |name| visible(&name))
 }
 
 /// `path` with the home folder as `~`.
 fn short(path: &Path) -> String {
     let inside = dirs::home_dir().and_then(|home| path.strip_prefix(home).ok());
-    match inside {
+    visible(&match inside {
         Some(inside) => format!("~/{}", inside.display()),
         None => path.display().to_string(),
-    }
+    })
 }
 
 /// What `make` makes of each that `from` gives, until either end goes.

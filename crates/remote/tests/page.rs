@@ -4,9 +4,10 @@
 //! cargo test -p remote --test page -- --ignored --nocapture
 //! ```
 //!
-//! What is written to a run says what its made-up agent does: "ask" or "patch"
-//! has it ask something, "fail" has it fail, "work" has it work until it is
-//! stopped, "remove" signs the phone out, and all else is answered.
+//! What is written to a run, or to start one, says what its made-up agent
+//! does: "ask" or "patch" has it ask something, "fail" has it fail, "work" has
+//! it work until it is stopped, "remove" signs the phone out, and all else is
+//! answered.
 
 mod common;
 
@@ -14,9 +15,11 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use api::Status;
-use common::{Did, Memory, call, reply, run, shell};
-use remote::Run;
+use common::{Did, Memory, call, model, reply, run, shell};
+use remote::{Folder, Models, Run};
+use runner_core::claude;
 use runner_core::event::{Answer, Answerer, Browse, Event, Outcome, ToolStatus};
+use runner_core::model::{ModelChoice, effort_for};
 use serde_json::json;
 use tokio::time::sleep;
 
@@ -169,6 +172,43 @@ fn long(memory: &Memory) -> Vec<Event> {
     events
 }
 
+fn models() -> Models {
+    let all = ["low", "medium", "high", "xhigh"];
+    let mut list = vec![
+        model("gpt-6.2-sol", "GPT-6.2 Sol", &all, "medium"),
+        model("gpt-6.2-luna", "GPT-6.2 Luna", &all[..3], "low"),
+        ModelChoice {
+            id: "gpt-6-lite".into(),
+            name: "GPT-6 Lite".into(),
+            ..ModelChoice::default()
+        },
+    ];
+    list.extend(claude::models());
+    Models {
+        list,
+        model: "gpt-6.2-sol".into(),
+        effort: Some("xhigh".into()),
+    }
+}
+
+fn folders() -> Vec<Folder> {
+    let folder = |path: &str, copies, copy, busy| Folder {
+        name: path.rsplit('/').next().unwrap().into(),
+        path: path.into(),
+        copies,
+        copy,
+        busy,
+    };
+    let long = "~/code/clients/northwind-trading/storefront-and-checkout-service";
+    vec![
+        folder("~/code/calculator", true, true, false),
+        folder("~/code/docs-site", true, false, true),
+        folder("~/code/website", true, false, false),
+        folder("~/Documents/Notes", false, false, false),
+        folder(long, true, true, false),
+    ]
+}
+
 fn samples(memory: &Memory) {
     let now = now();
     let sample = |id: &str, title: &str, project: &str, status, ago: i64| Run {
@@ -177,6 +217,7 @@ fn samples(memory: &Memory) {
         folder: format!("~/code/{project}"),
         status,
         asks: status == Status::Asking,
+        model: "gpt-6.2-sol".into(),
         updated_at: now - ago,
         ..run(id)
     };
@@ -223,13 +264,17 @@ fn samples(memory: &Memory) {
         events,
     );
     memory.add(
-        sample(
-            "long",
-            "Why signing in times out on slow networks",
-            "client",
-            Status::Done,
-            26 * MINUTE,
-        ),
+        Run {
+            model: claude::DEFAULT_MODEL.into(),
+            effort: None,
+            ..sample(
+                "long",
+                "Why signing in times out on slow networks",
+                "client",
+                Status::Done,
+                26 * MINUTE,
+            )
+        },
         long(memory),
     );
     let failed = |error: &str| Event::Finished {
@@ -238,13 +283,17 @@ fn samples(memory: &Memory) {
         },
     };
     memory.add(
-        sample(
-            "failed",
-            "Keep settings in SQLite",
-            "calculator",
-            Status::Failed,
-            3 * HOUR,
-        ),
+        Run {
+            // On no list any more.
+            model: "gpt-5-codex-preview".into(),
+            ..sample(
+                "failed",
+                "Keep settings in SQLite",
+                "calculator",
+                Status::Failed,
+                3 * HOUR,
+            )
+        },
         vec![
             Event::user("Move the settings to SQLite"),
             failed("the model provider is overloaded. Send a message to go on."),
@@ -389,6 +438,8 @@ async fn turn(memory: Memory, run: String, text: String) {
 async fn page() {
     let (memory, mut did) = Memory::new();
     samples(&memory);
+    memory.offer(models(), folders());
+    memory.copying_takes(Duration::from_secs(3));
     let url = memory.serve(0).await.replace("127.0.0.1", "localhost");
     let codes = memory.clone();
     tokio::spawn(async move {
@@ -403,6 +454,18 @@ async fn page() {
     while let Some((run, did)) = did.recv().await {
         let last = turns.remove(&run);
         match did {
+            Did::Start(new) => {
+                let turn = turn(memory.clone(), run.clone(), new.text);
+                turns.insert(run, tokio::spawn(turn));
+            }
+            Did::Choose(model, effort) => {
+                turns.extend(last.map(|last| (run.clone(), last)));
+                memory.set(&run, |run| {
+                    run.model = model.unwrap_or(run.model.clone());
+                    let effort = effort.or(run.effort.take());
+                    run.effort = effort_for(&models().list, &run.model, effort.as_deref());
+                });
+            }
             Did::Send(text) if text.trim() == "remove" => {
                 memory
                     .phones()

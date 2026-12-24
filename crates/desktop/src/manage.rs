@@ -9,7 +9,7 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
 use gpui_kit::*;
-use runner_core::model::{self, Level, ModelChoice};
+use runner_core::model::{self, Level, ModelChoice, level_name};
 use runner_core::setup::Defaults;
 use runner_core::subagents::Choice;
 use runner_core::tools::visible;
@@ -54,36 +54,6 @@ impl Models {
         known.map_or(model, |choice| &choice.name).to_owned().into()
     }
 
-    /// Keep a way back to either account if only one list came through.
-    /// An unlisted run still shows its own model.
-    fn choices(&self, available: ByProvider<bool>, now: &str) -> Vec<ModelChoice> {
-        let mut choices = self.list.clone();
-        choices.retain(|choice| available[Provider::for_model(&choice.id)]);
-        if available.chatgpt && !self.has(Provider::ChatGpt) {
-            choices.insert(
-                0,
-                ModelChoice {
-                    id: Provider::ChatGpt.default_model().into(),
-                    name: "ChatGPT default".into(),
-                    ..ModelChoice::default()
-                },
-            );
-        }
-        if available.claude && !self.has(Provider::Claude) {
-            choices.extend(claude::models());
-        }
-        if !choices.iter().any(|choice| choice.id == now) {
-            let unlisted = ModelChoice {
-                id: now.into(),
-                name: now.into(),
-                images: true,
-                ..ModelChoice::default()
-            };
-            choices.insert(0, unlisted);
-        }
-        choices
-    }
-
     /// A subagent's model and level, and how they are read aloud.
     pub(crate) fn subagent(&self, choice: &Choice) -> (SharedString, String, String) {
         let name = self.name(&choice.model);
@@ -96,19 +66,6 @@ impl Models {
     /// The level `model` is to think at when `wanted` was the last one chosen.
     pub(crate) fn effort(&self, model: &str, wanted: Option<&str>) -> Option<String> {
         model::effort_for(&self.list, model, wanted)
-    }
-}
-
-/// What the user knows a level of thinking by.
-pub(crate) fn level_name(effort: &str) -> String {
-    match effort {
-        "xhigh" => "Extra high".into(),
-        _ => {
-            let effort = effort.replace(['_', '-'], " ");
-            let mut letters = effort.chars();
-            let first = letters.next().map(|first| first.to_uppercase());
-            first.into_iter().flatten().chain(letters).collect()
-        }
     }
 }
 
@@ -331,7 +288,7 @@ impl App {
         let name = self.models.name(&now);
         let app = cx.entity().downgrade();
         let available = ByProvider::new(|p| self.can_use(place, p));
-        let choices = self.models.choices(available, &now);
+        let choices = model::choices(&self.models.list, &available, &now);
         let problem = self.models.problem.clone();
         let button = Button::new("model")
             .ghost()
@@ -436,11 +393,7 @@ impl App {
             .map(|choice| choice.levels.clone())
             .unwrap_or_default();
         // With no explicit effort, show only a default the provider lists.
-        // Claude's fallback for an unsupported level is not a declared default.
-        let shown = now.or_else(|| {
-            let choice = choice.filter(|_| Provider::for_model(&model) == Provider::ChatGpt)?;
-            choice.default_level.clone()
-        });
+        let shown = now.or_else(|| choice?.usual_effort().map(Into::into));
         let label = shown.as_deref().map_or("Default".into(), level_name);
         let about = match run.map(|run| run.status) {
             None => "How hard new runs think",
@@ -732,20 +685,17 @@ fn model_item(choice: &ModelChoice) -> PopupMenuItem {
 
 #[cfg(test)]
 mod tests {
-    use runner_core::{ByProvider, Provider, claude};
+    use runner_core::claude;
     use service::{Unsaved, Worktree};
 
     use super::{Choice, Listed, ModelChoice, Models, Place, RunId, Status, what_goes};
 
     #[test]
-    fn the_picker_keeps_the_other_plan_and_checks_images_on_the_selected_model() {
+    fn only_a_model_known_not_to_see_images_is_said_to_be_blind() {
         let mut models = Models {
             list: claude::models(),
             ..Models::default()
         };
-        let both = ByProvider::new(|_| true);
-        let choices = models.choices(both.clone(), claude::DEFAULT_MODEL);
-        assert_eq!(choices[0].id, Provider::ChatGpt.default_model());
         assert_eq!(models.blind("gpt-test"), None, "not known yet");
         models.list.push(ModelChoice {
             id: "gpt-test".into(),
@@ -755,20 +705,6 @@ mod tests {
         });
         assert_eq!(models.blind("gpt-test").as_deref(), Some("Text only"));
         assert_eq!(models.blind(claude::DEFAULT_MODEL), None);
-        let choices = models.choices(both, "gpt-test");
-        assert_eq!(choices.len(), models.list.len());
-        let only = ByProvider::new(|p| p == Provider::Claude);
-        let choices = models.choices(only, claude::DEFAULT_MODEL);
-        assert_eq!(choices, claude::models());
-        models.list.retain(|m| m.id == "gpt-test");
-        let choices = models.choices(ByProvider::new(|_| true), "gpt-test");
-        assert_eq!(choices[1..], claude::models());
-    }
-
-    #[test]
-    fn levels_have_plain_names() {
-        let names = ["low", "medium", "xhigh", "none", "deep_think"].map(super::level_name);
-        assert_eq!(names, ["Low", "Medium", "Extra high", "None", "Deep think"]);
     }
 
     #[test]

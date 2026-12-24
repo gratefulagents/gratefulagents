@@ -1,5 +1,5 @@
-//! Which of the user's phones, tablets and other browsers may follow and steer
-//! the runs on this Mac.
+//! Which of the user's phones, tablets and other browsers may start, follow
+//! and steer runs on this Mac.
 
 use std::time::Duration;
 
@@ -314,7 +314,7 @@ impl Remote {
     }
 
     fn devices(&self, status: &Status, cx: &Context<Self>) -> Div {
-        let can = "Connect only your own. They can read and steer every run on this Mac, and allow \
+        let can = "Connect only your own. They can start runs, read and steer every one, and allow \
                    what it asks for.";
         let rows = status.phones.iter().enumerate().map(|(at, phone)| {
             self.device(phone, cx).when(at > 0, |row| {
@@ -532,7 +532,7 @@ impl Render for Remote {
         let devices = known.filter(|status| !status.phones.is_empty() || status.ready().is_some());
         let parts = settings::pane(
             "Remote",
-            "Follow and steer your runs from your iPhone, iPad or another browser.",
+            "Start, follow and steer runs from your iPhone, iPad or another browser.",
             None,
             cx,
         )

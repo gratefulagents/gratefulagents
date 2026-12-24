@@ -44,6 +44,11 @@
       <symbol id="next" viewBox="0 0 24 24">
         <circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" />
       </symbol>
+      <symbol id="plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></symbol>
+      <symbol id="caret" viewBox="0 0 24 24"><path d="M7 10l5 5 5-5" /></symbol>
+      <symbol id="folder" viewBox="0 0 24 24">
+        <path d="M3 18.5v-13A1.5 1.5 0 0 1 4.5 4H9l2.5 3h8A1.5 1.5 0 0 1 21 8.5v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18.5z" />
+      </symbol>
     </svg>
 
     <p id="reach" role="status" hidden></p>
@@ -52,6 +57,9 @@
       <nav id="runs" aria-labelledby="place">
         <header>
           <h1 id="place"></h1>
+          <a id="begin" href="#/new" hidden>
+            <svg class="icon"><use href="#plus" /></svg><span>New run</span>
+          </a>
         </header>
         <aside id="install" hidden>
           <p>
@@ -81,6 +89,11 @@
           </header>
           <div id="talk">
             <div class="column">
+              <div id="fresh" hidden>
+                <svg class="mark"><use href="#mark" /></svg>
+                <p id="task" role="status"></p>
+                <p id="where"></p>
+              </div>
               <button type="button" id="earlier" hidden>Show earlier</button>
               <div id="rows"></div>
               <div id="writing" class="reply" hidden></div>
@@ -95,11 +108,36 @@
               <svg class="icon"><use href="#down" /></svg>
             </button>
             <p id="problem" class="problem" role="alert" hidden></p>
+            <p id="note" role="status" hidden></p>
             <div class="box">
-              <textarea id="text" rows="1" placeholder="Send a message" aria-label="Message"></textarea>
+              <textarea id="text" rows="1"></textarea>
               <button id="send" aria-label="Send" disabled>
                 <svg class="icon"><use href="#up" /></svg>
               </button>
+            </div>
+            <!-- Each menu is the phone's own, laid over what it shows. -->
+            <div id="picks">
+              <div>
+                <label class="pick" hidden>
+                  <svg class="icon"><use href="#folder" /></svg><span></span>
+                  <svg class="icon"><use href="#caret" /></svg>
+                  <select name="folder" aria-label="Folder"></select>
+                </label>
+                <label class="pick" hidden>
+                  <span></span><svg class="icon"><use href="#caret" /></svg>
+                  <select name="copy" aria-label="Where it works"></select>
+                </label>
+              </div>
+              <div>
+                <label class="pick" hidden>
+                  <span></span><svg class="icon"><use href="#caret" /></svg>
+                  <select name="model" aria-label="Model"></select>
+                </label>
+                <label class="pick" hidden>
+                  <span></span><svg class="icon"><use href="#caret" /></svg>
+                  <select name="effort" aria-label="Thinking"></select>
+                </label>
+              </div>
             </div>
           </form>
           <p id="news" class="unseen" role="status"></p>

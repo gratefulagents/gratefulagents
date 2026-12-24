@@ -14,6 +14,8 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
+use runner_core::Provider;
+use runner_core::model::{ModelChoice, level_name};
 use runner_core::tools::visible;
 use runner_core::words::quoted;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,9 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::rows::opened;
-use crate::{Change, Conversation, Place, Run, digest, not_paired, page, secret};
+use crate::{
+    Change, Conversation, Folder, Models, NewRun, Place, Run, digest, not_paired, page, secret,
+};
 
 /// The cookie with a phone's sign-in. Browsers keep one of such a name only
 /// for the very address that set it, over HTTPS.
@@ -40,10 +44,13 @@ const LONGEST: usize = 1 << 20;
 pub fn router<P: Place>(place: Arc<P>) -> Router {
     let phone = Router::new()
         .route("/remote/pair", post(pair::<P>))
-        .route("/remote/runs", get(runs::<P>))
+        .route("/remote/models", get(models::<P>))
+        .route("/remote/folders", get(folders::<P>))
+        .route("/remote/runs", get(runs::<P>).post(start::<P>))
         .route("/remote/runs/{run}", get(run::<P>))
         .route("/remote/runs/{run}/calls/{call}", get(call::<P>))
         .route("/remote/runs/{run}/images/{image}", get(image::<P>))
+        .route("/remote/runs/{run}/model", post(choose::<P>))
         .route("/remote/runs/{run}/messages", post(message::<P>))
         .route("/remote/runs/{run}/answer", post(answer::<P>))
         .route("/remote/runs/{run}/stop", post(stop::<P>))
@@ -263,6 +270,105 @@ async fn run<P: Place>(
     };
     follow(place, phone.id, sender, watch);
     Ok(lines(receiver))
+}
+
+/// What there is to choose from, as the page shows it.
+#[derive(Serialize)]
+struct Offered {
+    models: Vec<OfferedModel>,
+    /// What a new run uses, unless the user says otherwise.
+    model: String,
+    effort: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OfferedModel {
+    id: String,
+    name: String,
+    /// Whose it is.
+    from: &'static str,
+    levels: Vec<OfferedLevel>,
+    /// The level it thinks at while none is chosen, if that is known.
+    usual: Option<String>,
+    /// The one it takes in place of one it does not have.
+    own: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OfferedLevel {
+    id: String,
+    name: String,
+}
+
+impl OfferedModel {
+    fn new(choice: ModelChoice) -> Self {
+        let levels = choice.levels.iter().map(|level| OfferedLevel {
+            id: level.effort.clone(),
+            name: level_name(&level.effort),
+        });
+        Self {
+            from: Provider::for_model(&choice.id).name(),
+            levels: levels.collect(),
+            usual: choice.usual_effort().map(Into::into),
+            own: choice.default_effort(),
+            id: choice.id,
+            name: choice.name,
+        }
+    }
+}
+
+async fn models<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Result<Response> {
+    let Models {
+        list,
+        model,
+        effort,
+    } = place.models().await?;
+    let offered = Offered {
+        models: list.into_iter().map(OfferedModel::new).collect(),
+        model,
+        effort,
+    };
+    Ok(api::json(StatusCode::OK, &offered))
+}
+
+#[derive(Serialize)]
+struct Folders {
+    folders: Vec<Folder>,
+}
+
+async fn folders<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Result<Response> {
+    let folders = place.folders().await?;
+    Ok(api::json(StatusCode::OK, &Folders { folders }))
+}
+
+async fn start<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Json(new): Json<NewRun>,
+) -> Result<Response> {
+    // By itself, as this is dropped once the phone goes away.
+    let starting = tokio::spawn(async move { place.start(new).await });
+    let crashed = |_| Error::new(Code::Internal, "The run could not be started.");
+    starting.await.map_err(crashed)??;
+    Ok(done())
+}
+
+/// What to change about a run. What is left out stays as it is.
+#[derive(Deserialize)]
+struct Chosen {
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+async fn choose<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Chosen { model, effort }): Json<Chosen>,
+) -> Result<Response> {
+    let chosen = place.choose(&run, model.as_deref(), effort.as_deref());
+    chosen.await?;
+    Ok(done())
 }
 
 /// Let `work` send what `sender` does until it is done, the phone went away, or

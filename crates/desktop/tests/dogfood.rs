@@ -3,6 +3,8 @@
 
 #![cfg(all(target_os = "macos", debug_assertions))]
 
+#[path = "../../service/tests/script/mod.rs"]
+mod script;
 #[path = "../src/testing.rs"]
 pub mod testing;
 
@@ -16,9 +18,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use api::testing::TestServer;
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::MockHttpResponse;
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::setup::Defaults;
+use script::Script;
 use serde_json::{Value, json};
 use service::phones::Door;
 use service::{Service, Update};
@@ -141,8 +144,9 @@ async fn fixture(
     std::fs::write(home.join("dogfood"), b"")?;
     testing::sign_in(home, "fake");
     std::fs::write(home.join("notifications"), "off")?;
-    let seed = [testing::models(), testing::says("Ready.")];
-    let model = DynHttpClient::new(SequencedHttpClient::new(seed.into_iter().chain(says)));
+    let replies = [testing::says("Ready.")].into_iter().chain(says);
+    let test = json!({"slug": "gpt-test", "display_name": "Test", "visibility": "list"});
+    let model = DynHttpClient::new(Script::new(replies, &[test]));
     let data = home.to_owned();
     let service = Service::attach(home, model.clone(), move || {
         let (data, model, door) = (data.clone(), model.clone(), door.clone());

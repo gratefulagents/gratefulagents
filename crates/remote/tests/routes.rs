@@ -5,18 +5,22 @@ mod common;
 use std::time::Duration;
 
 use api::Status;
-use common::{Did, Memory, reply, run, shell};
-use remote::Run;
+use common::{Did, Memory, model, reply, run, shell};
+use remote::{Folder, Models, NewRun, Run};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use runner_core::event::{Event, Outcome, ToolStatus};
 use serde_json::{Value, json};
 
 /// All that a phone needs a sign-in for.
-const ROUTES: [(&str, &str); 7] = [
+const ROUTES: [(&str, &str); 11] = [
     ("GET", "/remote/runs"),
     ("GET", "/remote/runs/a"),
     ("GET", "/remote/runs/a/calls/1.0"),
     ("GET", "/remote/runs/a/images/x"),
+    ("GET", "/remote/models"),
+    ("GET", "/remote/folders"),
+    ("POST", "/remote/runs"),
+    ("POST", "/remote/runs/a/model"),
     ("POST", "/remote/runs/a/messages"),
     ("POST", "/remote/runs/a/answer"),
     ("POST", "/remote/runs/a/stop"),
@@ -92,10 +96,14 @@ fn cookie(response: &Response) -> String {
     cookie.to_str().unwrap().to_owned()
 }
 
+async fn read(response: Response) -> Value {
+    serde_json::from_str(&response.text().await.unwrap()).unwrap()
+}
+
 /// What goes wrong, as the page is told.
 async fn wrong(response: Response) -> (StatusCode, String) {
     let status = response.status();
-    let body: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+    let body = read(response).await;
     (status, body["message"].as_str().unwrap().to_owned())
 }
 
@@ -281,6 +289,7 @@ async fn a_phone_sees_the_runs_as_they_change() {
         first["runs"][0],
         json!({"id": "a", "title": "Run a", "project": "calculator", "folder": "~/calculator",
                "status": "running", "asks": false, "words": "working",
+               "model": "gpt-test", "effort": "medium",
                "updated_at": 1_800_000_000_000_i64})
     );
     // The page can tell that there is a newer one of it.
@@ -348,11 +357,17 @@ async fn a_phone_follows_a_run_and_steers_it() {
     let text = json!({"text": "Then tell me"});
     let sent = phone.post("/remote/runs/a/messages", text).await;
     assert_eq!(sent.status(), StatusCode::OK);
+    for chosen in [json!({"model": "gpt-other"}), json!({"effort": "low"})] {
+        let chosen = phone.post("/remote/runs/a/model", chosen).await;
+        assert_eq!(chosen.status(), StatusCode::OK);
+    }
     let stopped = phone.ask("POST", "/remote/runs/a/stop").send().await;
     assert_eq!(stopped.unwrap().status(), StatusCode::OK);
     for expected in [
         Did::Answer(3, true),
         Did::Send("Then tell me".into()),
+        Did::Choose(Some("gpt-other".into()), None),
+        Did::Choose(None, Some("low".into())),
         Did::Stop,
     ] {
         assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
@@ -365,6 +380,83 @@ async fn a_phone_follows_a_run_and_steers_it() {
     while lines.next().await.is_some() {}
     let gone = phone.get("/remote/runs/a").await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+/// Let runs start in one folder, with one of two models.
+fn offer(memory: &Memory) {
+    let models = Models {
+        list: vec![
+            model("gpt-test", "GPT Test", &["medium", "xhigh"], "medium"),
+            model("claude-test", "Claude Test", &["high"], "high"),
+        ],
+        model: "gpt-test".into(),
+        effort: Some("xhigh".into()),
+    };
+    let folder = Folder {
+        name: "calculator".into(),
+        path: "~/calculator".into(),
+        copies: true,
+        copy: true,
+        busy: false,
+    };
+    memory.offer(models, vec![folder]);
+}
+
+#[tokio::test]
+async fn a_phone_is_told_what_a_run_can_start_with() {
+    let (memory, _did) = Memory::new();
+    offer(&memory);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let gpt = json!({
+        "id": "gpt-test", "name": "GPT Test", "from": "ChatGPT",
+        "levels": [{"id": "medium", "name": "Medium"}, {"id": "xhigh", "name": "Extra high"}],
+        "usual": "medium", "own": "medium",
+    });
+    // What it does by itself is not known, so it is not said.
+    let claude = json!({
+        "id": "claude-test", "name": "Claude Test", "from": "Claude Code",
+        "levels": [{"id": "high", "name": "High"}], "usual": null, "own": "high",
+    });
+    assert_eq!(
+        read(phone.get("/remote/models").await).await,
+        json!({"models": [gpt, claude], "model": "gpt-test", "effort": "xhigh"})
+    );
+    assert_eq!(
+        read(phone.get("/remote/folders").await).await,
+        json!({"folders": [{"name": "calculator", "path": "~/calculator", "copies": true,
+                            "copy": true, "busy": false}]})
+    );
+}
+
+#[tokio::test]
+async fn a_run_starts_once_even_if_its_phone_goes_away() {
+    let (memory, mut did) = Memory::new();
+    offer(&memory);
+    memory.copying_takes(Duration::from_millis(400));
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let new = |id: &str, folder: &str| NewRun {
+        id: id.into(),
+        folder: folder.into(),
+        copy: true,
+        model: "claude-test".into(),
+        effort: None,
+        text: "Ship it".into(),
+    };
+    let one = new("a", "~/calculator");
+    let locked = Duration::from_millis(100);
+    let heard = tokio::time::timeout(locked, phone.post("/remote/runs", json!(one)));
+    assert!(heard.await.is_err(), "it was locked before that");
+    let limit = Duration::from_secs(5);
+    let started = tokio::time::timeout(limit, did.recv()).await.unwrap();
+    assert_eq!(started, Some(("a".into(), Did::Start(one.clone()))));
+
+    let again = phone.post("/remote/runs", json!(one)).await;
+    assert_eq!(again.status(), StatusCode::OK);
+    let elsewhere = phone.post("/remote/runs", json!(new("b", "/"))).await;
+    assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
+    assert!(did.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -398,8 +490,7 @@ async fn a_step_and_an_image_can_be_looked_at() {
     memory.add(run("a"), vec![reply("", vec![shell("x", "ls")]), looked]);
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
-    let opened = phone.get("/remote/runs/a/calls/1.0").await;
-    let opened: Value = serde_json::from_str(&opened.text().await.unwrap()).unwrap();
+    let opened = read(phone.get("/remote/runs/a/calls/1.0").await).await;
     assert_eq!(opened["output"], "two files");
 
     let path = format!("/remote/runs/a/images/{}", image.id);

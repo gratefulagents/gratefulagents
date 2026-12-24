@@ -1,7 +1,7 @@
 {
   "name": "gratefulagents",
   "short_name": "gratefulagents",
-  "description": "Follow and steer your runs.",
+  "description": "Start, follow and steer your runs.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

@@ -1,6 +1,6 @@
 # Plan: runs on a phone or iPad
 
-December 23, 2026 · Step 1 is built. It has not been tried through Tailscale or on a real iPhone yet: see [Try step 1](#try-step-1).
+December 24, 2026 · Step 1 is in use. Of step 2, starting runs and choosing their model is built, and not yet tried on a real iPhone: see [Try it](#try-it).
 
 A web app to follow, steer and start runs from an iPhone, an iPad or any browser. **This Mac** and **Cloud** each serve it for their own runs, and neither needs the other.
 
@@ -41,12 +41,16 @@ Left out, and why:
 | From the phone | Only in the Mac app |
 | --- | --- |
 | Follow runs and read conversations | Always allow, which on the Mac saves a lasting rule |
-| Write to a run, from step 2 also with pictures | Type in secrets |
+| Write to a run, later also with pictures | Type in secrets |
 | Allow once, or deny | Accounts, tokens, settings and pairing |
 | Stop a run | Delete a run, take changes back, move a run |
-| From step 2, start a run and see what it changed | |
+| Start a run in a folder used before | Start the first run in a folder |
+| Choose a run's model and how hard it thinks | Choose what the Mac starts new runs with |
+| Later, see what a run changed | |
 
-On the Mac a new run starts only in a folder that had one before, in a copy of its own from the last commit. The phone picks from that list, and any other folder is refused. In the cloud it starts on a repository used before, or on one typed as `owner/name`.
+On the Mac a new run starts only in a folder that had one before. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
+
+The phone chooses the new run's id. If the answer gets lost on the way, sending the same again finds that run rather than making a second one. A copy of a big folder can take a while, and is finished even if the phone is locked meanwhile.
 
 ## Safety
 
@@ -65,7 +69,7 @@ On the Mac a new run starts only in a folder that had one before, in a copy of i
 | `crates/remote`, new | The page, the phone's routes, pairing, notifications, and the tests both places have to pass |
 | `crates/service` | The Mac's side (`phones`), over SQLite, and the listener in the background process beside Slack's |
 | `crates/server` | The cloud's side, over Postgres, and `/v1/remote` for the app's settings |
-| `crates/runner-core` | The sandbox rule for the port, and the words for tool calls (`words`), which moved here from `crates/desktop` so that both say the same |
+| `crates/runner-core` | The sandbox rule for the port. The words for tool calls (`words`) and which models there are to choose from (`model`) moved here from `crates/desktop`, so that app and phone agree |
 | `crates/desktop` | Settings → Remote, with the QR code |
 | `deploy/chart` | An optional ingress for the phone's routes |
 
@@ -79,7 +83,7 @@ On the Mac a new run starts only in a folder that had one before, in a copy of i
 Each step can be used by itself. It ends with the checks in `AGENTS.md` and a look at the page in a browser, at the sizes of an iPhone and an iPad.
 
 1. **Follow and steer runs on this Mac.** Built: pairing, the list of runs, the live conversation, writing, allow once or deny, and stop.
-2. **Start and review runs.** New runs, pictures, and what a run changed, file by file.
+2. **Start and review runs.** Built: new runs, and the model and thinking of any run. To come: pictures, and what a run changed, file by file.
 3. **Notifications** when a run is done, fails or needs an answer, but not while the user is at the app on the Mac. What counts as news moves out of `crates/desktop/src/notify.rs`, so that the app, the Mac and the cloud agree.
 4. **Cloud.** The same page from the server, its tab in Settings, and the ingress. With several copies of the server, one sends the notifications, as one listens to Slack now.
 5. **Comfort.** Keep the Mac awake while a run works, and start at login.
@@ -91,15 +95,18 @@ Each step can be used by itself. It ends with the checks in `AGENTS.md` and a lo
 - It needs iOS or iPadOS 17.2 or later.
 - HTTPS certificates are on public record, so the Mac's name in Tailscale can be looked up. Its address stays closed to anyone else.
 
-## Try step 1
+## Try it
 
 1. Install Tailscale on the Mac, the iPhone and the iPad, and sign in to the same account on each. In its admin page, turn on MagicDNS and HTTPS certificates.
 2. In gratefulagents, open Settings (⌘,) → **Remote** and turn it on. If something is missing, it says what, with a link.
 3. Choose **Connect a device** and scan the code with the iPhone's camera. In Safari, use Share → **Add to Home Screen**.
+4. Tap **New run**, choose a folder, a model and how hard it thinks, and say what should get done.
 
-Then check what only a real iPhone can show. If one of these fails, this plan changes before step 2:
+Then check what only a real iPhone can show:
 
 - The page opened from the Home Screen is still signed in.
 - A reply appears word by word, not all at once at the end.
 - The page catches up by itself after the phone was locked for a while.
 - The keyboard leaves the message box in view.
+- The folder, the model and the thinking open the iPhone's own menus.
+- A run that was starting as the phone was locked is open when it is unlocked.

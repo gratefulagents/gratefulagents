@@ -13,6 +13,9 @@
 //! - **Answers** name their question by the number of its event, as a later
 //!   one can be about a call with the same id. They allow it once or deny it.
 //!   What only the app can show or fill in ([`only_in_app`]) can be denied.
+//! - **New runs** start only in folders that runs worked in before, so it takes
+//!   the app to open a new one to them. One that is starting goes on when its
+//!   phone goes away, as they do when they are locked.
 //! - **Rows.** A phone is sent what is shown of a run ([`Conversation`]), not
 //!   its events, which carry the provider's own copy of each reply and long
 //!   outputs. What a call came to goes out when it is opened.
@@ -26,6 +29,7 @@ use std::future::Future;
 use api::{Code, Error, Result, Status, Update};
 use aws_lc_rs::{digest::SHA256, rand};
 use runner_core::event::Event;
+use runner_core::model::ModelChoice;
 use runner_core::picture::Picture;
 use runner_core::setup;
 use serde::{Deserialize, Serialize};
@@ -46,6 +50,20 @@ pub trait Place: Send + Sync + 'static {
     /// What a run saved so far, from its event number 1 on.
     fn events(&self, run: &str) -> impl Future<Output = Result<Vec<Event>>> + Send;
     fn image(&self, run: &str, id: &str) -> impl Future<Output = Result<Picture>> + Send;
+
+    fn models(&self) -> impl Future<Output = Result<Models>> + Send;
+    /// Where a new run can work, the last used first.
+    fn folders(&self) -> impl Future<Output = Result<Vec<Folder>>> + Send;
+    /// Start `new` in one of the [`Place::folders`], unless it was already.
+    fn start(&self, new: NewRun) -> impl Future<Output = Result<()>> + Send;
+    /// Have a run use `model`, or think as hard as `effort` says, from its next
+    /// turn on. What is not given stays, as far as the model has it.
+    fn choose(
+        &self,
+        run: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Leave `text` for the agent, setting the run going again if it is idle.
     fn send(&self, run: &str, text: &str) -> impl Future<Output = Result<()>> + Send;
@@ -78,8 +96,47 @@ pub struct Run {
     pub status: Status,
     /// Whether it asks the user something, which it may do while it runs.
     pub asks: bool,
+    pub model: String,
+    /// How hard its model thinks, or None for as it does by default.
+    pub effort: Option<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
+}
+
+/// What runs can think with.
+#[derive(Clone, Debug, Default)]
+pub struct Models {
+    pub list: Vec<ModelChoice>,
+    /// What a new run uses, unless the user says otherwise.
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+/// A folder that runs worked in, where a new one can.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Folder {
+    pub name: String,
+    /// Where it is, as the user is shown it. A phone names it by that.
+    pub path: String,
+    /// Whether a run can work in a copy of it, rather than in it.
+    pub copies: bool,
+    /// Whether the last one did, as the next then does too.
+    pub copy: bool,
+    /// Whether a run is at work in the folder itself.
+    pub busy: bool,
+}
+
+/// A run to start. The phone chooses its id, so that sending it again makes
+/// no second run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewRun {
+    pub id: String,
+    /// The [`Folder::path`].
+    pub folder: String,
+    pub copy: bool,
+    pub model: String,
+    pub effort: Option<String>,
+    pub text: String,
 }
 
 /// Why a phone may only deny a question about `tool`, if so.

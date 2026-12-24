@@ -1,9 +1,12 @@
-// The list of runs, one run's conversation, and letting this device in. What
-// there is to show comes ready from `rows.rs`. Here it only becomes elements:
-// a reply is HTML by then, and everything else goes in as text.
+// The list of runs, one run's conversation, starting a new one, and letting
+// this device in. What there is to show comes ready from `rows.rs`. Here it
+// only becomes elements: a reply is HTML by then, and everything else goes in
+// as text.
 
 /** How long a request may take to get going. */
 const PATIENCE = 10_000;
+/** How long a run may take to start, as it may need a copy of a big folder. */
+const STARTING = 300_000;
 /** How long one that is followed may be silent: it says something every 10 s.
     One that a phone took up again after a while had better be asked anew. */
 const SILENCE = 25_000;
@@ -18,6 +21,8 @@ const AWAY =
   "Can’t reach your Mac. It may be asleep, or Tailscale may be off there or on this device.";
 const SHUT =
   "Your Mac is there, but gratefulagents isn’t answering. Open it on the Mac, and check that Remote is on in its settings.";
+const UNCLEAR =
+  "It’s not clear whether this started. If it did, it opens here in a moment. If not, send it again.";
 
 const build = document.querySelector('meta[name="build"]').content;
 const $ = (id) => document.getElementById(id);
@@ -52,8 +57,8 @@ class Trouble extends Error {
   }
 }
 
-async function ask(path, options, request = new AbortController()) {
-  const slow = setTimeout(() => request.abort(), PATIENCE);
+async function ask(path, { patience = PATIENCE, ...options } = {}, request = new AbortController()) {
+  const slow = setTimeout(() => request.abort(), patience);
   try {
     const response = await fetch(path, { ...options, signal: request.signal });
     if (response.ok) return response;
@@ -69,7 +74,8 @@ async function ask(path, options, request = new AbortController()) {
   }
 }
 
-const tell = (path, what = {}) => ask(path, { method: "POST", body: JSON.stringify(what) });
+const tell = (path, what = {}, patience) =>
+  ask(path, { method: "POST", body: JSON.stringify(what), patience });
 
 /** Give `take` each thing that comes from `path()`, and ask anew whenever that
     ends. `trouble` hears what is in the way, and null once nothing is. */
@@ -226,6 +232,9 @@ function start() {
       $("reach").textContent = trouble?.message ?? "";
       $("reach").hidden = !trouble;
       document.body.classList.toggle("lost", !!trouble);
+      // They may have changed meanwhile, or never came.
+      if (!trouble) learn("models");
+      if (!trouble && shown?.id === "new") learn("folders");
     }
   });
 }
@@ -241,6 +250,8 @@ function showList({ place, page, runs }) {
   }
   $("place").textContent = place;
   $("none").hidden = runs.length > 0;
+  // It starts where runs worked before.
+  $("begin").hidden = runs.length === 0;
   // What needs the user comes first.
   runs = [...runs.filter((run) => run.asks), ...runs.filter((run) => !run.asks)];
   const before = new Map(listed);
@@ -257,6 +268,7 @@ function showList({ place, page, runs }) {
   const asking = runs.filter((run) => run.asks).length;
   document.title = asking ? `(${asking}) gratefulagents` : "gratefulagents";
   mark();
+  if (listed.has(draft.id)) started(draft.id);
 }
 
 /** The app was updated: load its page, unless something is being written. */
@@ -284,14 +296,20 @@ function item({ id, title, project, status, asks, words, updated_at }) {
     when,
     el("span", { className: "about" }, about({ project, asks, words })),
   );
+  leads(link);
+  return el("li", {}, link);
+}
+
+/** Have `link` open what it is to, from where the list is one step back. */
+function leads(link) {
   link.addEventListener("click", (event) => {
     if (event.metaKey || event.ctrlKey) return;
     event.preventDefault();
     history.pushState({ listed: true }, "", link.href);
     go();
   });
-  return el("li", {}, link);
 }
+leads($("begin"));
 
 /** Where a run is, and how it is. */
 const about = ({ project, asks, words }) =>
@@ -311,31 +329,52 @@ setInterval(() => {
   for (const when of $("list").querySelectorAll("time")) when.textContent = ago(+when.dataset.at);
 }, 30_000);
 
-/** Say in the list which run is open. */
+/** Say in the list what is open. */
 function mark() {
-  for (const [id, { node }] of listed) {
-    const link = node.firstChild;
-    if (id === shown?.id) link.setAttribute("aria-current", "page");
+  for (const link of $("runs").querySelectorAll("a")) {
+    if (link.hash === `#/${shown?.id}`) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
 }
 
-// One run.
+// One run, or a new one.
 
 let shown = null;
 
-/** Open the run `id`, or none. */
+/** Open the run `id`, a "new" one, or none. */
 function open(id) {
   if (id === (shown?.id ?? null)) return;
   shown?.stop();
-  shown = id ? converse(id) : null;
+  clear();
+  if (id === "new") shown = begin();
+  else shown = id ? converse(id) : null;
   document.body.classList.toggle("reading", !!id);
   document.body.classList.toggle("listing", !id);
   $("chosen").hidden = !id;
   $("unchosen").hidden = !!id;
+  shown?.offer();
+  grow();
+  toEnd();
   mark();
   // For who has the page read out: this is another screen.
-  if (id) $("title").focus({ preventScroll: true });
+  if (id === "new" && hasKeys()) $("text").focus();
+  else if (id) $("title").focus({ preventScroll: true });
+}
+
+/** Leave nothing of what was open. */
+function clear() {
+  $("title").textContent = $("about").textContent = "";
+  $("about").hidden = false;
+  $("rows").replaceChildren();
+  $("writing").replaceChildren();
+  $("waiting").replaceChildren();
+  $("writing").hidden = $("thinking").hidden = $("stop").hidden = $("earlier").hidden = true;
+  $("fresh").hidden = $("compose").hidden = true;
+  $("text").value = "";
+  $("news").textContent = "";
+  problem("");
+  note("");
+  for (const pick of picks()) offer(pick.name, []);
 }
 
 const talk = $("talk");
@@ -363,6 +402,7 @@ resized.observe(talk.firstElementChild);
 /** The conversation of the run `id`, kept up to date. */
 function converse(id) {
   const base = `/remote/runs/${id}`;
+  const kept = `draft ${id}`;
   /** The number of the first row here, and each from there on. It is null
       until there are any, and `wanted` one from before that. */
   let first = null;
@@ -372,17 +412,9 @@ function converse(id) {
   const opened = new Set();
   let run = null;
 
-  $("title").textContent = $("about").textContent = "";
-  $("rows").replaceChildren();
-  $("writing").replaceChildren();
-  $("waiting").replaceChildren();
-  $("writing").hidden = $("thinking").hidden = $("stop").hidden = $("earlier").hidden = true;
-  $("compose").hidden = true;
-  $("news").textContent = "";
-  problem("");
-  $("text").value = localStorage.getItem(`draft ${id}`) ?? "";
-  grow();
-  toEnd();
+  $("text").placeholder = "Send a message";
+  $("text").ariaLabel = "Message";
+  $("text").value = localStorage.getItem(kept) ?? "";
 
   function take(change) {
     const stay = atEnd;
@@ -454,10 +486,45 @@ function converse(id) {
     $("about").replaceChildren(...about(run));
     const works = ["running", "asking"].includes(run.status);
     $("stop").hidden = !works;
-    if (!works) $("stop").disabled = false;
+    if (!works) {
+      $("stop").disabled = false;
+      note("");
+    }
     // One that moved goes on elsewhere.
     $("compose").hidden = run.status === "moved";
+    offerThinking();
     grow();
+  }
+
+  const offerThinking = () => run && offerModels(run.model, run.effort);
+
+  /** Change what it thinks with, from its next turn on. */
+  async function choose(what, value) {
+    const before = run;
+    run = { ...run, [what]: value };
+    offerThinking();
+    problem("");
+    try {
+      await tell(`${base}/model`, { [what]: value });
+      if (shown?.id !== id) return;
+      if (run.status === "asking") note("The change applies once you answer.");
+      else if (run.status === "running") note("The change applies after what the run is doing now.");
+    } catch (error) {
+      if (shown?.id !== id) return;
+      run = { ...run, [what]: before[what] };
+      offerThinking();
+      problem(error.message);
+    }
+  }
+
+  async function send(words) {
+    try {
+      await tell(`${base}/messages`, { text: words });
+    } catch (error) {
+      if (error.kind !== "away") throw error;
+      throw new Error("That may not have arrived. If it isn’t above in a moment, send it again.");
+    }
+    localStorage.removeItem(kept);
   }
 
   function draw(row) {
@@ -634,14 +701,14 @@ function converse(id) {
 
   return {
     id,
+    base,
     stop: all.stop,
     check: all.check,
-    /** The user sent `text`, or wrote it to send later. */
-    draft(text) {
-      if (text) localStorage.setItem(`draft ${id}`, text);
-      else localStorage.removeItem(`draft ${id}`);
-    },
-    base,
+    offer: offerThinking,
+    choose,
+    keep: (words) => (words ? localStorage.setItem(kept, words) : localStorage.removeItem(kept)),
+    ready: () => true,
+    send,
   };
 }
 
@@ -679,32 +746,227 @@ function prose(html, className = "") {
 
 $("picture").addEventListener("click", () => $("picture").close());
 
-// Writing to a run.
+// A new run.
+
+/** What the user wrote and chose for it so far. It has an `id` once it was
+    sent, until something changes: the same one again makes no second run. */
+let draft = JSON.parse(localStorage.getItem("new") ?? "{}");
+
+function keep(now) {
+  draft = now;
+  localStorage.setItem("new", JSON.stringify(draft));
+}
+
+/** An id that sorts by when it was made, as those made on the Mac do. */
+function newId() {
+  const now = Date.now().toString(16).padStart(12, "0");
+  return `${now.slice(0, 8)}-${now.slice(8)}-7${crypto.randomUUID().slice(15)}`;
+}
+
+/** The run `id` is there: go on to it, and forget what was written for it. What
+    it thinks with stays chosen for the next one, as in the app. */
+function started(id) {
+  if (draft.id !== id) return;
+  keep({ model: draft.model, effort: draft.effort });
+  sending.delete("new");
+  if (shown?.id !== "new") return;
+  history.replaceState(history.state, "", `#/${id}`);
+  go();
+}
+
+/** The box a new run is written in, with what it will work on and with. */
+function begin() {
+  const change = (what) => keep({ ...draft, ...what, id: undefined, problem: undefined });
+
+  /** What the user chose, as far as it is there, and else what the Mac has for
+      new runs. */
+  function plan() {
+    const { folders = [] } = known.folders ?? {};
+    const { models = [], model, effort } = known.models ?? {};
+    const folder = folders.find(({ path }) => path === draft.folder) ?? folders[0];
+    return {
+      folder,
+      copy: !!folder?.copies && (draft.copy ?? folder.copy),
+      model: models.find(({ id }) => id === draft.model)?.id ?? model,
+      effort: draft.effort ?? effort,
+    };
+  }
+
+  function where({ folder, copy }) {
+    const problem = known.models?.problem ?? known.folders?.problem;
+    if (problem) return problem;
+    if (!folder && !known.folders) return "";
+    if (!folder) {
+      return "From here, runs start in a folder that you used before. Start the first one in gratefulagents on your Mac.";
+    }
+    const { path, copies, busy } = folder;
+    if (copy) return `It works in a separate copy of ${path} as it is now. Your files there stay as they are.`;
+    const shared =
+      " Another run is at work in this folder. In a separate copy, this one would not get in its way.";
+    return `It works in ${path} itself.${busy && copies ? shared : ""}`;
+  }
+
+  function offerAll() {
+    const now = plan();
+    const { folder, copy, model, effort } = now;
+    const starts = sending.has("new");
+    const { folders = [] } = known.folders ?? {};
+    offer("folder", folders.map(({ name, path }) => ({ id: path, name, path })), folder?.path);
+    const ways = [{ id: "copy", name: "In a copy" }, { id: "folder", name: "In the folder" }];
+    offer("copy", folder?.copies ? ways : [], copy ? "copy" : "folder");
+    offerModels(model, effort);
+    for (const pick of picks()) pick.disabled = starts;
+    const starting = copy ? `Making a copy of ${folder?.name}…` : "Starting…";
+    $("task").textContent = starts ? starting : "What should get done?";
+    $("where").textContent = where(now);
+    $("fresh").querySelector(".mark").classList.toggle("turning", starts);
+  }
+
+  async function send(text) {
+    const { folder, ...others } = plan();
+    const id = draft.id ?? newId();
+    // For when this page is gone before the answer comes.
+    keep({ ...draft, id, problem: UNCLEAR });
+    try {
+      await tell("/remote/runs", { ...others, id, folder: folder.path, text }, STARTING);
+    } catch (error) {
+      // The list said by now that it is there.
+      if (draft.id !== id) return;
+      if (error.kind !== "away") keep({ ...draft, problem: error.message });
+      throw new Error(draft.problem);
+    }
+    started(id);
+  }
+
+  $("title").textContent = "New run";
+  $("about").hidden = true;
+  $("fresh").hidden = $("compose").hidden = false;
+  $("text").placeholder = "Describe a task";
+  $("text").ariaLabel = "Task";
+  $("text").value = draft.text ?? "";
+  if (!sending.has("new")) problem(draft.problem);
+  learnAll();
+  return {
+    id: "new",
+    stop() {},
+    check: learnAll,
+    offer: offerAll,
+    choose(what, value) {
+      if (what === "folder") change({ folder: value, copy: undefined });
+      else change({ [what]: what === "copy" ? value === "copy" : value });
+      problem("");
+      offerAll();
+    },
+    keep: (text) => change({ text }),
+    ready: () => !!known.models?.model && !!plan().folder,
+    send,
+  };
+}
+
+// Choosing where and with what a run works.
+
+/** The models, and the folders a new run can start in, as last told, or the
+    `problem` with them. */
+const known = {};
+
+async function learn(what) {
+  try {
+    const response = await ask(`/remote/${what}`);
+    known[what] = await response.json();
+  } catch (error) {
+    // The list says when the Mac cannot be reached.
+    if (error.kind !== "said") return;
+    known[what] = { problem: error.message };
+  }
+  shown?.offer();
+  grow();
+}
+
+function learnAll() {
+  learn("models");
+  learn("folders");
+}
+
+const picks = () => [...$("picks").querySelectorAll("select")];
+
+/** Let the user choose one of `options` in the pick `name`, where it is `now`.
+    It is gone if there are none. */
+function offer(name, options, now = "") {
+  const pick = $("compose").elements[name];
+  pick.parentElement.hidden = !options.length;
+  pick.disabled = false;
+  const said = JSON.stringify([options, now]);
+  // One that is open would close.
+  if (pick.said === said && pick.value === now) return;
+  pick.said = said;
+  pick.replaceChildren();
+  for (const { id, name, path, from } of options) {
+    const option = el("option", { value: id }, path ?? name);
+    let group = pick.lastElementChild;
+    if (from && group?.label !== from) pick.append((group = el("optgroup", { label: from })));
+    (from ? group : pick).append(option);
+  }
+  pick.value = now;
+  const chosen = options.find(({ id }) => id === now);
+  pick.parentElement.querySelector("span").textContent = chosen?.name ?? "";
+}
+
+/** Offer the models, where it is the one with this `id`, and the levels that
+    one has, where `effort` was chosen last. */
+function offerModels(id, effort) {
+  const { models = [] } = known.models ?? {};
+  // It may be on no list, and there may be none yet.
+  const model = models.find((model) => model.id === id) ?? { id, name: id, levels: [] };
+  const all = models.includes(model) ? models : [model, ...models];
+  offer("model", id ? all : [], id);
+  const { levels, own, usual } = model;
+  const has = (wanted) => levels.find((level) => level.id === wanted);
+  const level = has(effort) ?? has(effort ? own : usual) ?? { id: "", name: "Default" };
+  offer("effort", level.id || !levels.length ? levels : [level, ...levels], level.id);
+}
+
+$("compose").addEventListener("change", ({ target }) => {
+  if (target.name) shown?.choose(target.name, target.value);
+});
+
+// Writing to a run, or for a new one.
+
+/** The ids of the runs that something is on its way to: "new" if one starts. */
+const sending = new Set();
 
 function problem(message) {
-  $("problem").textContent = message;
+  $("problem").textContent = message ?? "";
   $("problem").hidden = !message;
 }
 
-/** Make room for what is written. */
+function note(message) {
+  $("note").textContent = message;
+  $("note").hidden = !message;
+}
+
+/** Make room for what is written, and let it be sent if it can. */
 function grow() {
   const box = $("text");
   box.style.height = "auto";
   box.style.height = `${box.scrollHeight}px`;
-  $("send").disabled = !box.value.trim();
+  box.readOnly = sending.has(shown?.id);
+  $("send").disabled = box.readOnly || !box.value.trim() || !shown?.ready();
 }
 
 $("text").addEventListener("input", () => {
-  grow();
   problem("");
-  shown?.draft($("text").value);
+  shown?.keep($("text").value);
+  grow();
 });
 addEventListener("resize", grow);
 
+/** Whether there is a keyboard, rather than one on the screen. */
+const hasKeys = () => matchMedia("(hover: hover) and (pointer: fine)").matches;
+
 $("text").addEventListener("keydown", (event) => {
   // On a phone, Return starts a new line. The button is right there.
-  const keys = matchMedia("(hover: hover) and (pointer: fine)").matches && !event.shiftKey;
-  if (event.key === "Enter" && !event.isComposing && (keys || event.metaKey || event.ctrlKey)) {
+  const sends = (hasKeys() && !event.shiftKey) || event.metaKey || event.ctrlKey;
+  if (event.key === "Enter" && !event.isComposing && sends) {
     event.preventDefault();
     $("compose").requestSubmit();
   }
@@ -712,23 +974,24 @@ $("text").addEventListener("keydown", (event) => {
 
 $("compose").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const words = $("text").value.trim();
-  if (!words || !shown || $("text").readOnly) return;
+  if ($("send").disabled) return;
   const to = shown;
-  $("text").readOnly = $("send").disabled = true;
+  sending.add(to.id);
   problem("");
+  to.offer();
+  grow();
   try {
-    await tell(`${to.base}/messages`, { text: words });
-    to.draft("");
-    if (shown === to) {
+    await to.send($("text").value.trim());
+    // The user may be somewhere else by now, or back.
+    if (shown?.id === to.id) {
       $("text").value = "";
       toEnd();
     }
   } catch (error) {
-    const lost = "That may not have arrived. If it isn’t above in a moment, send it again.";
-    if (shown === to) problem(error.kind === "away" ? lost : error.message);
+    if (shown?.id === to.id) problem(error.message);
   } finally {
-    $("text").readOnly = false;
+    sending.delete(to.id);
+    shown?.offer();
     grow();
   }
 });
