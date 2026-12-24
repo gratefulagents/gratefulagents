@@ -136,7 +136,9 @@ struct Edge;
 impl App {
     /// Where the panel goes now, if it is shown.
     pub(crate) fn panel_fit(&self, window: &Window, cx: &gpui_kit::App) -> Option<Fit> {
-        let run = self.shown_run(cx).filter(|_| self.page.is_none())?;
+        // Beside several panes there is no room for it.
+        let alone = self.page.is_none() && !self.split();
+        let run = self.shown_run(cx).filter(|_| alone)?;
         let shown = self.shown.as_ref()?.read(cx);
         let window = f32::from(window.viewport_size().width);
         let sidebar = self.sidebar_width();
@@ -154,7 +156,7 @@ impl App {
         wanted.then(|| fit(window, sidebar, self.panel.width))
     }
 
-    fn sidebar_width(&self) -> f32 {
+    pub(crate) fn sidebar_width(&self) -> f32 {
         match self.sidebar_hidden {
             true => 0.,
             false => f32::from(theme::SIDEBAR),
@@ -177,6 +179,7 @@ impl App {
     }
 
     fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.zoom_in(cx);
         if self.panel.chosen != Some(true) {
             self.panel.chosen = Some(true);
             self.panel.keep();
@@ -261,7 +264,8 @@ impl App {
     }
 
     /// Open again what was open in the panel of the run `shown`, as soon as
-    /// it has it: it reads its events anew.
+    /// it has it: it reads its events anew. Not beside other panes, where
+    /// there is no panel.
     pub(crate) fn open_again(
         &mut self,
         shown: &Entity<Transcript>,
@@ -269,6 +273,7 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         let there = match &self.restore {
+            _ if self.split() => false,
             Some(Opened::Subagent(call)) => shown.read(cx).subagents.get(call).is_some(),
             Some(Opened::Command(call)) => shown.read(cx).command(call).is_some(),
             None => false,

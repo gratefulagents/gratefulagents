@@ -19,10 +19,9 @@ use gpui_kit::*;
 use service::Status;
 
 use crate::app::{App, FindRun, NewRun, ToggleSidebar};
-use crate::manage;
 use crate::runs::{Listed, Place};
-use crate::settings;
 use crate::theme::{self, Spinner};
+use crate::{manage, panes, settings};
 
 /// How many runs of a folder are listed at first, and how many more at a time.
 const FEW: usize = 6;
@@ -125,11 +124,27 @@ pub fn status_mark(run: &Listed, cx: &gpui_kit::App) -> Option<AnyElement> {
 }
 
 /// The sign of a run that works in a copy of its folder.
-fn copy_mark(cx: &gpui_kit::App) -> impl IntoElement {
+pub fn copy_mark(cx: &gpui_kit::App) -> impl IntoElement + use<> {
     div()
         .id("in-a-copy")
         .tooltip(|window, cx| Tooltip::new("In a separate copy").build(window, cx))
         .child(theme::icon(Extra::GitBranch, cx))
+}
+
+/// The signs at the end of a run's row: where it works, and how it is or when
+/// it was last at work.
+pub fn signs(run: &Listed, now: i64, cx: &gpui_kit::App) -> Div {
+    h_flex()
+        .flex_none()
+        .gap_1p5()
+        .when(run.id.place == Place::Cloud, |this| {
+            this.child(settings::cloud_mark(cx))
+        })
+        .when(run.worktree.is_some(), |this| this.child(copy_mark(cx)))
+        .child(status_mark(run, cx).unwrap_or_else(|| {
+            let ago = ago(run.updated_at, now);
+            theme::note(cx).child(ago).into_any_element()
+        }))
 }
 
 type Draw = Rc<dyn Fn(&mut Window, &mut gpui_kit::App) -> AnyElement>;
@@ -239,8 +254,6 @@ impl App {
         cx: &mut Context<Self>,
     ) -> SidebarMenuItem {
         let id = run.id.clone();
-        let in_cloud = run.id.place == Place::Cloud;
-        let in_copy = run.worktree.is_some();
         let asking = run.asks;
         let how = match status_words(run) {
             Some(words) => format!("{}, {words}", run.title),
@@ -248,28 +261,43 @@ impl App {
         };
         let marked = run.clone();
         let (app, managed) = (cx.entity().downgrade(), run.id.clone());
+        let theme = cx.theme();
+        let several = self.panes.on;
+        // A thin line marks those in a pane.
+        let there = self.panes.layout.count() > 1 && self.page.is_none();
+        let there = there && self.panes.layout.has(&Some(id.clone()));
+        let line = match active {
+            true => theme.foreground,
+            false => theme.ring.opacity(0.6),
+        };
         SidebarMenuItem::new(run.title.clone())
             .id(SharedString::from(run.id.id.clone()))
             .accessibility_label(how)
             .active(active)
             .when(asking, |this| {
-                this.text_color(cx.theme().sidebar_accent_foreground)
+                this.text_color(theme.sidebar_accent_foreground)
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.show(Some(id.clone()), window, cx);
+            .when(there, |this| {
+                this.border_l_2()
+                    .border_color(line)
+                    .rounded_l_none()
+                    // With it, the name is as far in as the others.
+                    .pl(px(5.5))
+            })
+            .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
+                match several && click.modifiers().platform {
+                    true => this.open_beside(id.clone(), window, cx),
+                    false => this.show(Some(id.clone()), window, cx),
+                }
             }))
-            .context_menu(move |menu, _, _| manage::run_menu(menu, &app, &managed))
-            .suffix(move |_, cx| {
-                h_flex()
-                    .flex_none()
-                    .gap_1p5()
-                    .when(in_cloud, |this| this.child(settings::cloud_mark(cx)))
-                    .when(in_copy, |this| this.child(copy_mark(cx)))
-                    .child(status_mark(&marked, cx).unwrap_or_else(|| {
-                        let ago = ago(marked.updated_at, now);
-                        theme::note(cx).child(ago).into_any_element()
-                    }))
+            .context_menu(move |menu, _, _| {
+                let menu = match several {
+                    true => panes::beside_menu(menu, &app, &managed),
+                    false => menu,
+                };
+                manage::run_menu(menu, &app, &managed)
             })
+            .suffix(move |_, cx| signs(&marked, now, cx))
     }
 
     /// The name of a folder, which folds its runs away, and a way to start
@@ -377,7 +405,7 @@ impl App {
                     .id("new-run")
                     .icon(Icon::new(Extra::SquarePen).small())
                     .active(home)
-                    .on_click(cx.listener(|this, _, window, cx| this.show(None, window, cx)))
+                    .on_click(cx.listener(|this, _, window, cx| this.new_run(window, cx)))
                     .suffix(move |_, cx| {
                         let hint = new_run.clone().map(|hint| hint.appearance(false));
                         theme::note(cx).children(hint)

@@ -58,6 +58,16 @@ pub(crate) fn pane(
         .child(heading)
 }
 
+/// What holds the rows of a Settings pane.
+pub(crate) fn boxed(cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(cx.theme().border)
+        .bg(cx.theme().sidebar)
+}
+
 /// Keep the position in the view, even while another pane is on screen.
 pub(crate) fn scroll(id: &'static str, handle: &ScrollHandle, parts: Div) -> Div {
     div()

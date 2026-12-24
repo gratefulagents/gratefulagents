@@ -14,11 +14,13 @@ mod fuzzy;
 mod git;
 mod github;
 mod images;
+mod layout;
 mod light;
 mod manage;
 mod mention;
 mod notify;
 mod panel;
+mod panes;
 mod patch;
 mod picker;
 mod plugins;
@@ -73,6 +75,7 @@ gpui_kit::assets::icon_assets!(
         Clock,
         Cloud,
         CloudOff,
+        Columns2,
         Compass,
         FileDiff,
         FolderGit2,
@@ -85,8 +88,11 @@ gpui_kit::assets::icon_assets!(
         ImagePlus,
         ListTodo,
         Laptop,
+        LayoutGrid,
         Lock,
+        Maximize2,
         MessageSquareText,
+        Minimize2,
         Pencil,
         Plug,
         ShieldAlert,
@@ -152,7 +158,8 @@ fn main() -> Result<()> {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         theme::init(&service::default_home().unwrap_or_default(), cx);
-        menus(cx);
+        bind_keys(cx);
+        menus(false, cx);
         cx.activate(true);
         let mut options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(780.)), cx)),
@@ -253,9 +260,10 @@ fn background(home: &Path) -> Result<()> {
 
 gpui_kit::actions!([Quit]);
 
-/// The menu bar, and the keys that work anywhere.
-fn menus(cx: &mut App) {
+/// The keys that work anywhere.
+fn bind_keys(cx: &mut App) {
     app::bind_keys(cx);
+    panes::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-,", accounts::OpenSettings, None),
@@ -263,6 +271,17 @@ fn menus(cx: &mut App) {
         KeyBinding::new("escape", accounts::CloseSettings, Some("Settings")),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
+}
+
+/// The menu bar, with what there is to do with `panes` if the user has them.
+pub(crate) fn menus(panes: bool, cx: &mut App) {
+    let mut view = vec![
+        MenuItem::action("Show or Hide the Sidebar", app::ToggleSidebar),
+        MenuItem::action("Show or Hide the Panel", app::TogglePanel),
+    ];
+    if panes {
+        view.extend(panes::menu());
+    }
     cx.set_menus([
         Menu::new(APP_NAME).items([
             MenuItem::action("Settings…", accounts::OpenSettings),
@@ -287,10 +306,7 @@ fn menus(cx: &mut App) {
             MenuItem::os_action("Paste", input::Paste, OsAction::Paste),
             MenuItem::os_action("Select All", input::SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("View").items([
-            MenuItem::action("Show or Hide the Sidebar", app::ToggleSidebar),
-            MenuItem::action("Show or Hide the Panel", app::TogglePanel),
-        ]),
+        Menu::new("View").items(view),
     ]);
 }
 

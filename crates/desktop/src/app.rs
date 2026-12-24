@@ -41,6 +41,7 @@ use crate::mention::Mentions;
 use crate::notify::Notices;
 use crate::panel::{Fit, Panel};
 use crate::panel::{Opened, PanelView};
+use crate::panes::{self, Panes};
 use crate::plugins::{PluginsPage, UseSkill};
 use crate::repository::{self, Repository};
 use crate::review::Review;
@@ -104,7 +105,7 @@ const STARTS: [(Extra, &str, &str); 3] = [
 ];
 
 /// What images are dropped on: the message box and all that is over it.
-const PANE: &str = "pane";
+pub(crate) const PANE: &str = "pane";
 
 /// The corners of the message box, and the round buttons in one of them.
 const ROUND: Pixels = px(14.);
@@ -131,9 +132,11 @@ pub struct App {
     pub(crate) runs: Runs,
     pub(crate) list: Vec<Listed>,
     /// When each run at work started, if that was seen.
-    since: HashMap<RunId, Option<Instant>>,
+    pub(crate) since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
     pub(crate) shown: Option<Entity<Transcript>>,
+    /// It and the runs beside it, if the user wants several on the screen.
+    pub(crate) panes: Panes,
     /// The conversation of one of its subagents, when the panel shows it.
     pub(crate) opened: Option<Entity<Transcript>>,
     /// What one of its commands printed, when the panel shows that.
@@ -176,13 +179,14 @@ pub struct App {
     /// The folders whose runs are not listed, and those with more listed.
     pub(crate) folded: HashSet<SharedString>,
     pub(crate) listed_more: HashMap<SharedString, usize>,
-    finder: Option<(Entity<Finder>, Subscription)>,
+    pub(crate) finder: Option<(Entity<Finder>, Subscription)>,
     focus: FocusHandle,
     /// The model new runs use.
     pub(crate) model: SharedString,
     /// How hard the model of new runs thinks, as last chosen.
     pub(crate) effort: Option<String>,
     pub(crate) models: Models,
+    _changed: Option<Subscription>,
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
     _open: Option<Subscription>,
@@ -362,6 +366,7 @@ impl App {
             list: Vec::new(),
             since: HashMap::new(),
             shown: None,
+            panes: Panes::new(&home),
             opened: None,
             output: None,
             stopping: HashSet::new(),
@@ -388,6 +393,7 @@ impl App {
             model: SharedString::default(),
             effort: None,
             models: Models::default(),
+            _changed: None,
             _answers: None,
             _undo: None,
             _open: None,
@@ -421,6 +427,7 @@ impl App {
         this.read_model();
         this.read_models(cx);
         this.read_limits(cx);
+        this.open_panes(window, cx);
         this
     }
 
@@ -452,13 +459,17 @@ impl App {
             })
             .collect();
         // One just started may not be listed yet.
-        let was_there = self.shown_run(cx).map(|run| run.id.clone());
+        let there = |list: &[Listed], id: &RunId| list.iter().any(|run| run.id == *id);
+        let on_screen = self.panes.layout.runs().flatten();
+        let gone = on_screen.filter(|run| there(&self.list, run) && !there(&list, run));
+        let gone: Vec<RunId> = gone.cloned().collect();
         let provider = self
             .shown_run(cx)
             .map(|run| Provider::for_model(&run.model));
         let was_working = self.shown_run(cx).filter(|run| at_work(run));
         let was_working = was_working.map(|run| run.id.clone());
         self.notice(&list, window, cx);
+        self.others_changed(&list, cx);
         self.list = list;
         // A turn that ended used some of the plan, or found it used up.
         let ended = self.shown_run(cx).filter(|run| !at_work(run));
@@ -476,36 +487,30 @@ impl App {
         }
         self.review_changed(turn_ended, cx);
         self.run_changed(cx);
-        if let Some(gone) = was_there.filter(|_| self.shown_run(cx).is_none()) {
+        for gone in gone {
             // It was deleted, here or elsewhere.
-            self.turn_to(None, window, cx);
+            let run = Some(gone.clone());
+            let used = self.unsent.here() == run;
+            self.close_pane(&run, window, cx);
             self.unsent.forget(gone);
-            if self.page.is_none() && self.finder.is_none() {
+            if used && self.page.is_none() && self.finder.is_none() {
                 self.focus_again(window, cx);
             }
         }
-        if let Some(run) = self.shown_run(cx) {
-            let place = SharedString::from(run.place());
-            if let Some(shown) = &self.shown
-                && shown.read(cx).place != place
-            {
-                shown.update(cx, |shown, _| shown.place = place);
-            }
-        }
+        self.restore_panes(false, window, cx);
         cx.notify();
     }
 
-    /// Tell the run shown whether it is at work, and what its subagents are
-    /// called. Undoing waits for the agent, not for an answer. One not
-    /// listed yet was just started.
-    fn run_changed(&mut self, cx: &mut Context<Self>) {
-        let run = self.shown_run(cx);
-        let working = run.is_none_or(|run| run.status == Status::Running);
-        let busy = run.is_none_or(at_work);
-        let names = run
-            .map(|run| run.subagent_names.clone())
-            .unwrap_or_default();
-        for shown in self.shown.iter().chain(&self.opened) {
+    /// Tell each run on the screen whether it is at work, where, and what its
+    /// subagents are called. Undoing waits for the agent, not for an answer.
+    /// One not listed yet was just started.
+    pub(crate) fn run_changed(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown.iter().chain(self.panes.others());
+        for shown in shown.chain(&self.opened) {
+            let id = &shown.read(cx).run;
+            let run = self.list.iter().find(|run| run.id == *id);
+            let working = run.is_none_or(|run| run.status == Status::Running);
+            let busy = run.is_none_or(at_work);
             if (shown.read(cx).working, shown.read(cx).at_work) != (working, busy) {
                 shown.update(cx, |shown, cx| {
                     shown.working = working;
@@ -513,13 +518,17 @@ impl App {
                     cx.notify();
                 });
             }
-        }
-        let left = run.map(|run| run.commands.clone()).unwrap_or_default();
-        if let Some(shown) = &self.shown {
+            if shown.read(cx).of.is_some() {
+                continue;
+            }
+            let names = run.map(|run| run.subagent_names.clone());
+            let left = run.map(|run| run.commands.clone()).unwrap_or_default();
+            let place = run.map(|run| SharedString::from(run.place()));
             shown.update(cx, |shown, cx| {
-                shown.subagents.name(&names);
-                if shown.left != left {
-                    shown.left = left;
+                shown.subagents.name(&names.unwrap_or_default());
+                let place = place.unwrap_or_else(|| shown.place.clone());
+                if (&shown.left, &shown.place) != (&left, &place) {
+                    (shown.left, shown.place) = (left, place);
                     cx.notify();
                 }
             });
@@ -538,7 +547,8 @@ impl App {
         let goes_on = self
             .shown_run(cx)
             .is_some_and(|run| !run.commands.is_empty());
-        if at_work || minute || goes_on && self.panel_shown {
+        let beside = self.others_tick(cx);
+        if at_work || beside || minute || goes_on && self.panel_shown {
             cx.notify();
         }
     }
@@ -559,13 +569,11 @@ impl App {
                 self.place = Place::Here;
             }
             // The server state and the list arrive separately. Even if this
-            // comes first, put the cloud run's draft and panel away with it.
-            if self
-                .shown
-                .as_ref()
-                .is_some_and(|shown| shown.read(cx).run.place == Place::Cloud)
-            {
-                self.turn_to(None, window, cx);
+            // comes first, put each cloud run's draft and panel away with it.
+            let on_screen = self.panes.layout.runs().flatten();
+            let in_cloud = on_screen.filter(|run| run.place == Place::Cloud);
+            for run in in_cloud.cloned().collect::<Vec<_>>() {
+                self.close_pane(&Some(run), window, cx);
             }
         }
         if changed {
@@ -589,17 +597,20 @@ impl App {
     }
 
     /// Show `run`, or the start of a new one, where no page is in front.
-    fn turn_to(&mut self, run: Option<RunId>, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn turn_to(
+        &mut self,
+        run: Option<RunId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.mentions = Mentions::default();
+        let left = self.unsent.here();
         let comments = self.turn_drafts(run.clone(), window, cx);
         self.keep_view(cx);
         let view = run.as_ref().and_then(|run| self.views.remove(run));
-        self.shown = run.map(|run| {
-            let listed = self.list.iter().find(|listed| listed.id == run);
-            let place = listed.map(Listed::place);
-            let place = place.unwrap_or_default().into();
-            cx.new(|cx| Transcript::new(&self.runs, run, place, None, cx))
-        });
+        let ready = self.turn_panes(&left, &run, cx);
+        let (shown, review) = ready.unzip();
+        self.shown = shown.or_else(|| run.map(|run| self.new_transcript(run, cx)));
         self.opened = None;
         self.output = None;
         self.renaming = None;
@@ -607,40 +618,42 @@ impl App {
         let view = view.unwrap_or_default();
         self.unfolded = view.unfolded;
         self.restore = view.open;
-        self.run_changed(cx);
+        self.fill_panes(cx);
         // Read now, for what the button over it says.
-        self.review = None;
+        self.review = review;
         self.reviewing = false;
         self.review(cx);
         self.add_comments(comments, cx);
-        match &self.shown {
-            // What it is doing is also said beside the message box.
-            Some(shown) => cx
-                .observe_in(shown, window, |this, shown, window, cx| {
-                    this.open_again(&shown, window, cx);
-                    // A subagent that was stopped is over once it says so.
-                    let shown = shown.read(cx);
-                    let live = |call: &String| {
-                        let one = shown.subagents.get(call);
-                        let state = one.map(|one| one.state(shown.at_work));
-                        let ran = shown.command(call).map(|(_, state)| state);
-                        matches!(state.or(ran), Some(State::Working | State::Waiting))
-                    };
-                    this.stopping.retain(live);
-                    // One that was undone is gone.
-                    if let Some(call) = this.opened_call(cx)
-                        && shown.subagents.get(&call).is_none()
-                    {
-                        this.opened = None;
-                    }
-                    if let Some(output) = &this.output
-                        && shown.command(&output.read(cx).call).is_none()
-                    {
-                        this.output = None;
-                    }
-                    cx.notify();
-                })
-                .detach(),
+        // What it is doing is also said beside the message box.
+        self._changed = self.shown.as_ref().map(|shown| {
+            cx.observe_in(shown, window, |this, shown, window, cx| {
+                this.open_again(&shown, window, cx);
+                // A subagent that was stopped is over once it says so.
+                let shown = shown.read(cx);
+                let live = |call: &String| {
+                    let one = shown.subagents.get(call);
+                    let state = one.map(|one| one.state(shown.at_work));
+                    let ran = shown.command(call).map(|(_, state)| state);
+                    matches!(state.or(ran), Some(State::Working | State::Waiting))
+                };
+                this.stopping.retain(live);
+                // One that was undone is gone.
+                if let Some(call) = this.opened_call(cx)
+                    && shown.subagents.get(&call).is_none()
+                {
+                    this.opened = None;
+                }
+                if let Some(output) = &this.output
+                    && shown.command(&output.read(cx).call).is_none()
+                {
+                    this.output = None;
+                }
+                cx.notify();
+            })
+        });
+        match self.shown.clone() {
+            // One that was on the screen already has its events.
+            Some(shown) => self.open_again(&shown, window, cx),
             None => {
                 self.read_model();
                 self.read_starts(cx);
@@ -688,6 +701,13 @@ impl App {
         cx.notify();
     }
 
+    pub(crate) fn new_transcript(&self, run: RunId, cx: &mut Context<Self>) -> Entity<Transcript> {
+        let listed = self.list.iter().find(|listed| listed.id == run);
+        let place = listed.map(Listed::place);
+        let place = place.unwrap_or_default().into();
+        cx.new(|cx| Transcript::new(&self.runs, run, place, None, cx))
+    }
+
     /// Do something in the background, and show it if it fails.
     pub(crate) fn start(
         &mut self,
@@ -721,7 +741,7 @@ impl App {
         }
     }
 
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let Some(images) = self.pictures() else {
             return;
@@ -834,8 +854,12 @@ impl App {
     /// else. What they wrote meanwhile is for it.
     pub(crate) fn show_started(&mut self, run: RunId, window: &mut Window, cx: &mut Context<Self>) {
         if self.shown.is_none() && self.page.is_none() {
-            self.unsent.follow(None, run.clone());
+            self.follow(None, run.clone());
             self.show(Some(run), window, cx);
+        } else if self.unsent.here().is_some() && self.panes.layout.has(&None) {
+            // They went on to the pane beside it.
+            self.follow(None, run);
+            self.fill_panes(cx);
         }
     }
 
@@ -976,7 +1000,7 @@ impl App {
     ) {
         self.set_folder(Some(folder), cx);
         self.place = Place::Here;
-        self.show(None, window, cx);
+        self.new_run(window, cx);
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -996,7 +1020,7 @@ impl App {
             &finder,
             window,
             |this, _, Chosen(goal): &Chosen, window, cx| match goal {
-                Some(Goal::New) => this.show(None, window, cx),
+                Some(Goal::New) => this.new_run(window, cx),
                 Some(Goal::Run(run)) => this.show(Some(run.clone()), window, cx),
                 Some(Goal::Plugins) => this.show_plugins(window, cx),
                 Some(Goal::Cloud) => this.show_cloud(window, cx),
@@ -1131,6 +1155,21 @@ impl App {
             && self
                 .shown_run(cx)
                 .is_none_or(|run| run.status != Status::Moved)
+    }
+
+    /// Whether there is something to send, and nothing it has to wait for.
+    pub(crate) fn sends(&self, cx: &gpui_kit::App) -> bool {
+        let home = self.shown.is_none();
+        let comments = self.review.as_ref().filter(|_| !home);
+        let comments = comments.is_some_and(|review| !review.read(cx).comments.is_empty());
+        let empty = self.composer.read(cx).value().trim().is_empty()
+            && self.attached.is_empty()
+            && !comments;
+        let reading = self.pictures().is_none();
+        let making = home
+            && self.place == Place::Here
+            && (self.folders.is_cloning() || self.copies.is_making());
+        !(empty || reading || self.looking || making) && self.can_send(cx)
     }
 
     pub(crate) fn add_account(
@@ -1498,7 +1537,7 @@ impl App {
     }
 
     /// Where a new run works, under the message box.
-    fn render_where(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_where(&self, cx: &mut Context<Self>) -> Div {
         let app = cx.entity().downgrade();
         let connected = self.cloud.server.is_some();
         let place = self.place;
@@ -1585,21 +1624,12 @@ impl App {
             .py_2()
             .into_any_element();
         }
-        let app = cx.entity().downgrade();
         let home = self.shown.is_none();
         let working = run.is_some_and(at_work);
         let in_cloud = match run {
             Some(run) => run.id.place == Place::Cloud,
             None => home && self.place == Place::Cloud,
         };
-        let comments = self.review.as_ref().filter(|_| !home);
-        let comments = comments.is_some_and(|review| !review.read(cx).comments.is_empty());
-        let empty = self.composer.read(cx).value().trim().is_empty()
-            && self.attached.is_empty()
-            && !comments;
-        let reading = self.pictures().is_none();
-        let waiting = home && !in_cloud && (self.folders.is_cloning() || self.copies.is_making());
-        let disabled = empty || reading || self.looking || waiting || !self.can_send(cx);
         let in_copy = match run {
             Some(run) => run.worktree.is_some(),
             None => home && self.copies.chosen().is_some(),
@@ -1613,13 +1643,16 @@ impl App {
         };
         let plan = self.render_plan_line(cx).filter(|_| !self.panel_shown);
         let chip = self.render_chip(cx);
+        let queue = self.shown.as_ref();
+        let queue = queue.and_then(|shown| self.render_queue(shown, cx));
         v_flex()
             .w_full()
             .gap_2()
             .children(self.render_notes(cx))
             .children(plan)
             .children(chip)
-            .children(self.render_queue(cx))
+            // Up against the box.
+            .children(queue.map(|queue| queue.mb(px(-8.))))
             .child(
                 div()
                     .id("composer")
@@ -1658,21 +1691,7 @@ impl App {
                                 false => theme.background,
                             })
                             .children(self.render_attached(cx))
-                            .child(
-                                self.mention_keys(div(), cx)
-                                    .w_full()
-                                    .when(home, |this| this.min_h(px(64.)))
-                                    .child(
-                                        Textarea::new(&self.composer)
-                                            .appearance(false)
-                                            .aria_label("Your message")
-                                            .on_paste(move |item, _, cx| {
-                                                app.update(cx, |this, cx| this.paste(item, cx))
-                                                    .unwrap_or_default()
-                                            }),
-                                    )
-                                    .children(self.render_mentions(cx)),
-                            )
+                            .child(self.render_field(cx).when(home, |this| this.min_h(px(64.))))
                             .child(
                                 h_flex()
                                     .w_full()
@@ -1687,9 +1706,11 @@ impl App {
                                             .accessibility_label("Add images")
                                             .tooltip("Add images, or paste or drop them here")
                                             .disabled(self.attached.len() >= MAX_IMAGES)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.choose_images(cx)
-                                            })),
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.choose_images(cx)
+                                                }),
+                                            ),
                                     )
                                     .child(
                                         div().flex_1().min_w_0().overflow_hidden().children(doing),
@@ -1701,44 +1722,8 @@ impl App {
                                             .children(self.render_model(cx))
                                             .children(self.render_effort(cx)),
                                     )
-                                    .when(working, |this| {
-                                        this.child(
-                                            Button::new("stop")
-                                                .outline()
-                                                .size(DISC)
-                                                .p_0()
-                                                .rounded(DISC / 2.)
-                                                .accessibility_label("Stop")
-                                                .tooltip_with_action(
-                                                    "Stop the agent; commands it left running go on",
-                                                    &Stop,
-                                                    None,
-                                                )
-                                                .child(
-                                                    div()
-                                                        .size(px(9.))
-                                                        .rounded(px(2.))
-                                                        .bg(theme.foreground),
-                                                )
-                                                .on_click(
-                                                    cx.listener(|this, _, _, cx| this.stop(cx)),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("send")
-                                            .primary()
-                                            .size(DISC)
-                                            .p_0()
-                                            .rounded(DISC / 2.)
-                                            .icon(IconName::ArrowUp)
-                                            .accessibility_label("Send")
-                                            .tooltip("Send (Return)")
-                                            .disabled(disabled)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx);
-                                            })),
-                                    ),
+                                    .children(working.then(|| self.stop_button(DISC, cx)))
+                                    .child(self.send_button(DISC, cx)),
                             ),
                     ),
             )
@@ -1754,6 +1739,58 @@ impl App {
                     }),
             )
             .into_any_element()
+    }
+
+    /// Where the message is typed, with the list over it to point at files or
+    /// skills from.
+    pub(crate) fn render_field(&self, cx: &mut Context<Self>) -> Div {
+        let app = cx.entity().downgrade();
+        let field = Textarea::new(&self.composer)
+            .appearance(false)
+            .aria_label("Your message")
+            .on_paste(move |item, _, cx| {
+                app.update(cx, |this, cx| this.paste(item, cx))
+                    .unwrap_or_default()
+            });
+        self.mention_keys(div(), cx)
+            .w_full()
+            .child(field)
+            .children(self.render_mentions(cx))
+    }
+
+    /// The round button that stops the agent of the run shown, `wide` across.
+    pub(crate) fn stop_button(&self, wide: Pixels, cx: &mut Context<Self>) -> Button {
+        let square = div()
+            .size((wide / 3.).floor())
+            .rounded(px(2.))
+            .bg(cx.theme().foreground);
+        Button::new("stop")
+            .outline()
+            .size(wide)
+            .p_0()
+            .rounded(wide / 2.)
+            .accessibility_label("Stop")
+            .tooltip_with_action(
+                "Stop the agent; commands it left running go on",
+                &Stop,
+                None,
+            )
+            .child(square)
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+    }
+
+    /// The round button that sends what is in the message box, `wide` across.
+    pub(crate) fn send_button(&self, wide: Pixels, cx: &mut Context<Self>) -> Button {
+        Button::new("send")
+            .primary()
+            .size(wide)
+            .p_0()
+            .rounded(wide / 2.)
+            .icon(IconName::ArrowUp)
+            .accessibility_label("Send")
+            .tooltip("Send (Return)")
+            .disabled(!self.sends(cx))
+            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))
     }
 
     /// What a run at work is doing, and for how long it has been.
@@ -1803,7 +1840,8 @@ impl App {
     /// The color of the light, which is on while the run that is shown works:
     /// blue as long as only its subagents do.
     fn light_color(&self, cx: &gpui_kit::App) -> Option<Hsla> {
-        let run = self.shown_run(cx).filter(|_| self.page.is_none())?;
+        let alone = self.page.is_none() && !self.split();
+        let run = self.shown_run(cx).filter(|_| alone)?;
         if run.status != Status::Running || run.asks {
             return None;
         }
@@ -1819,7 +1857,7 @@ impl App {
 
     /// Quiet lines above the message box: a server that does not answer, a
     /// message whose reply was lost, and why a run stopped unexpectedly.
-    fn render_notes(&self, cx: &mut Context<Self>) -> Vec<Div> {
+    pub(crate) fn render_notes(&self, cx: &mut Context<Self>) -> Vec<Div> {
         let comments = self.render_comments_note(cx);
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -1871,8 +1909,9 @@ impl App {
             let sign = Icon::new(IconName::Info);
             notes.push(theme::notice(sign, muted, shared, cx));
         }
-        // The panel says so, when it is shown.
-        let left = run.filter(|run| !run.commands.is_empty() && !self.panel_shown);
+        // The panel says so, when it is shown, and a pane beside its name.
+        let said = self.panel_shown || self.split();
+        let left = run.filter(|run| !run.commands.is_empty() && !said);
         if let Some(run) = left {
             let left = format!("Still running: {}", run.commands.join(" · "));
             let icon = Icon::new(Extra::SquareTerminal);
@@ -1902,7 +1941,7 @@ impl App {
         notes
     }
 
-    fn render_error(&self, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn render_error(&self, cx: &mut Context<Self>) -> Option<Div> {
         let error = self.error.clone()?;
         let close = cx.listener(|this, _, _, cx| {
             this.error = None;
@@ -1920,9 +1959,10 @@ impl App {
     }
 
     /// The row at the top of the window: which run this is, and where.
-    fn render_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let run = self.shown_run(cx).filter(|_| self.page.is_none());
+        let split = self.split();
+        let run = self.shown_run(cx).filter(|_| self.page.is_none() && !split);
         let title = run.map(|run| {
             let changes = self.render_changes_button(cx);
             let alone = changes.is_none();
@@ -1970,23 +2010,29 @@ impl App {
                 .children(self.render_copy(run, cx))
                 .children(changes)
                 .child(
-                    self.render_panel_button(self.panel_shown, cx)
+                    h_flex()
                         .flex_none()
-                        .when(alone, |this| this.ml_auto()),
+                        .when(alone, |this| this.ml_auto())
+                        .children(self.render_panes_end(true, window, cx))
+                        .child(self.render_panel_button(self.panel_shown, cx)),
                 )
         });
+        let end = match title {
+            Some(_) => None,
+            None => self.render_panes_end(false, window, cx),
+        };
         TitleBar::new()
             .h(theme::BAR)
             .bg(theme.background)
-            .border_color(match title {
-                Some(_) => theme.border,
-                None => transparent_black(),
+            .border_color(match split || title.is_some() {
+                true => theme.border,
+                false => transparent_black(),
             })
             // Clear of the window's own buttons, which are over this now.
-            .pl(if self.sidebar_hidden {
-                px(84.)
-            } else {
-                px(22.)
+            .pl(match self.sidebar_hidden {
+                true => px(84.),
+                false if split => panes::SIDE,
+                false => px(22.),
             })
             .child(
                 h_flex()
@@ -2004,11 +2050,13 @@ impl App {
                                 .accessibility_label("New run")
                                 .tooltip_with_action("New run", &NewRun, None)
                                 .on_click(
-                                    cx.listener(|this, _, window, cx| this.show(None, window, cx)),
+                                    cx.listener(|this, _, window, cx| this.new_run(window, cx)),
                                 ),
                         )
                     })
-                    .children(title),
+                    .children(self.render_panes_start(window, cx))
+                    .children(title)
+                    .children(end.map(|end| end.ml_auto())),
             )
     }
 }
@@ -2017,6 +2065,7 @@ impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A panel filling a small window must not hide a sign-in in progress.
         let idle = matches!(self.sign_in, SignIn::Idle);
+        let split = self.split();
         let fit = self
             .panel_fit(window, cx)
             .filter(|fit| idle || *fit != Fit::Instead);
@@ -2035,6 +2084,7 @@ impl Render for App {
                 }));
         let review = self.review.clone().filter(|_| self.reviewing);
         let main = match (&self.page, &self.shown, review) {
+            _ if split => self.render_panes(signed_in, window, cx),
             (Some((_, page)), _, _) => page.clone().into_any_element(),
             (None, Some(_), Some(review)) => review.into_any_element(),
             (None, Some(shown), None) => shown.clone().into_any_element(),
@@ -2042,7 +2092,8 @@ impl Render for App {
             (None, None, _) => self.render_sign_in(cx),
         };
         // Under a run: the message box, or the way to sign in again.
-        let below = (self.page.is_none() && self.shown.is_some()).then(|| match signed_in {
+        let below = self.page.is_none() && self.shown.is_some() && !split;
+        let below = below.then(|| match signed_in {
             true => div()
                 .w_full()
                 .max_w(theme::COLUMN)
@@ -2066,26 +2117,20 @@ impl Render for App {
                 .h_full()
                 .flex_1()
                 .min_w_0()
-                .when(writing, |this| {
+                .when(writing && !split, |this| {
                     this.group(PANE)
-                        .on_drag_move(|drag: &DragMoveEvent<ExternalPaths>, window, cx| {
-                            // After typing, GPUI takes nothing to be under
-                            // the mouse until it moves, and would drop the
-                            // files nowhere.
-                            if window.last_input_was_keyboard() {
-                                let moved = PlatformInput::MouseMove(drag.event.clone());
-                                window.defer(cx, |window, cx| {
-                                    window.dispatch_event(moved, cx);
-                                });
-                            }
-                        })
+                        .on_drag_move(find_mouse)
                         .on_drop(cx.listener(|this, files: &ExternalPaths, _, cx| {
                             let files = files.paths().iter().cloned();
                             this.attach(files.map(Given::File).collect(), cx);
                         }))
                 })
+                // The keys for panes work without the message box too.
+                .when(self.panes.on && self.page.is_none() && !writing, |this| {
+                    this.track_focus(&self.composer.focus_handle(cx))
+                })
                 .child(v_flex().flex_1().min_h_0().justify_center().child(main))
-                .children(self.render_error(cx))
+                .children((!split).then(|| self.render_error(cx)).flatten())
                 .children(below)
         });
         // On white it is a shade, which takes less to be seen.
@@ -2103,7 +2148,7 @@ impl Render for App {
                     this.open_settings(window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &NewRun, window, cx| this.show(None, window, cx)))
+            .on_action(cx.listener(|this, _: &NewRun, window, cx| this.new_run(window, cx)))
             .on_action(cx.listener(|this, _: &FindRun, window, cx| this.find_run(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(
@@ -2133,7 +2178,7 @@ impl Render for App {
                     .h_full()
                     .flex_1()
                     .min_w_0()
-                    .child(self.render_bar(cx))
+                    .child(self.render_bar(window, cx))
                     .child(
                         h_flex()
                             .flex_1()
@@ -2145,12 +2190,28 @@ impl Render for App {
             )
             .children(self.light.round(bright, px(56.)))
             .children(self.finder.as_ref().map(|(finder, _)| finder.clone()));
-        self.resize_panel(root, cx)
+        let root = self.resize_panel(root, cx);
+        self.pane_actions(root, cx)
     }
 }
 
 pub(crate) fn at_work(run: &Listed) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
+}
+
+/// After typing, GPUI takes nothing to be under the mouse until it moves, and
+/// would drop files nowhere.
+pub(crate) fn find_mouse(
+    drag: &DragMoveEvent<ExternalPaths>,
+    window: &mut Window,
+    cx: &mut gpui_kit::App,
+) {
+    if window.last_input_was_keyboard() {
+        let moved = PlatformInput::MouseMove(drag.event.clone());
+        window.defer(cx, |window, cx| {
+            window.dispatch_event(moved, cx);
+        });
+    }
 }
 
 /// Plugins inserts at the caret. A typed @ or $ already starts a word.

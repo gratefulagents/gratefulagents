@@ -80,6 +80,7 @@ enum Pane {
     Cloud,
     Integrations,
     Remote,
+    Panes,
 }
 
 struct SettingsWindow {
@@ -91,6 +92,7 @@ struct SettingsWindow {
     cloud: Option<Entity<CloudSettings>>,
     integrations: Option<Entity<Integrations>>,
     remote: Option<Entity<Remote>>,
+    panes_scroll: ScrollHandle,
 }
 
 impl Main {
@@ -126,7 +128,7 @@ impl Main {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
                 cx.observe(&main, |this: &mut SettingsWindow, _, cx| {
-                    if this.pane == Pane::Accounts {
+                    if matches!(this.pane, Pane::Accounts | Pane::Panes) {
                         cx.notify();
                     }
                 })
@@ -160,6 +162,7 @@ impl Main {
                     cloud: None,
                     integrations: None,
                     remote: None,
+                    panes_scroll: ScrollHandle::new(),
                 }
             })
         });
@@ -644,6 +647,12 @@ impl SettingsWindow {
                 "settings-remote",
                 "Remote",
                 IconName::Smartphone,
+            ))
+            .child(item(
+                Pane::Panes,
+                "settings-side-by-side",
+                "Panes",
+                IconName::Columns2,
             ));
         v_flex()
             .id("settings-sidebar")
@@ -688,6 +697,15 @@ impl Render for SettingsWindow {
                 Pane::Cloud => area.children(self.cloud.clone()),
                 Pane::Integrations => area.children(self.integrations.clone()),
                 Pane::Remote => area.children(self.remote.clone()),
+                Pane::Panes => {
+                    let parts = self
+                        .main
+                        .update(cx, |app, cx| app.render_panes_settings(cx))
+                        .ok();
+                    area.children(parts.map(|parts| {
+                        settings::scroll("settings-panes-scroll", &self.panes_scroll, parts)
+                    }))
+                }
             };
         h_flex()
             .size_full()

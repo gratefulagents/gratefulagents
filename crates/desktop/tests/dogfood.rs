@@ -21,7 +21,7 @@ use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::setup::Defaults;
 use serde_json::{Value, json};
 use service::phones::Door;
-use service::{Service, Update};
+use service::{Run, Service, Update};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::mpsc::Receiver;
@@ -130,6 +130,29 @@ fn holds() -> Vec<MockHttpResponse> {
     ]
 }
 
+/// What it says to one run that is at work until there is a file `go`, and
+/// then to one that needs the user.
+fn several() -> Vec<MockHttpResponse> {
+    let wait = "while [ ! -f go ]; do sleep 0.1; done; rm go";
+    vec![
+        call(
+            "wait",
+            "shell",
+            json!({"command": wait, "description": "Run the tests", "yield_time_ms": 60_000}),
+        ),
+        call(
+            "publish",
+            "shell",
+            json!({"command": "echo 2.4.0 > released", "sandbox_permissions": "require_escalated",
+                   "justification": "Pushing the tag starts the release."}),
+        ),
+        // The reviewer, so the user is asked.
+        testing::says("I cannot tell."),
+        testing::says("The release is out."),
+        testing::says("Done."),
+    ]
+}
+
 async fn fixture(
     home: &Path,
     folder: &Path,
@@ -202,6 +225,16 @@ async fn finished(service: &Service, id: &str) -> Result<Vec<(String, String)>> 
     bail!("The service stopped before the run finished")
 }
 
+/// The run called `title`, once it is listed.
+async fn listed(runs: &mut Receiver<Vec<Run>>, title: &str) -> Result<Run> {
+    loop {
+        let list = runs.recv().await.context("Lost the run list")?;
+        if let Some(run) = list.into_iter().find(|run| run.title == title) {
+            return Ok(run);
+        }
+    }
+}
+
 /// Wait for `wanted`, which is what `why` says.
 async fn until(
     updates: &mut Receiver<Update>,
@@ -219,6 +252,15 @@ async fn until(
 /// That just these messages wait for the agent.
 fn waiting(texts: &'static [&'static str]) -> impl Fn(&Update) -> bool {
     move |update| matches!(update, Update::Waiting(now) if now == texts)
+}
+
+/// The agent wants to do something.
+fn calls(event: &Event) -> bool {
+    matches!(event, Event::Assistant { calls, .. } if !calls.is_empty())
+}
+
+fn over(event: &Event) -> bool {
+    matches!(event, Event::Finished { .. })
 }
 
 /// That such an event was saved.
@@ -522,16 +564,9 @@ impl Window {
         self.wait(r#""label:Folder: calculator""#).await?;
         let mut runs = service.watch_runs();
         self.write("Build it").await?;
-        let run = loop {
-            let list = runs.recv().await.context("Lost the run list")?;
-            if let Some(run) = list.into_iter().find(|run| run.title == "Build it") {
-                break run;
-            }
-        };
+        let run = listed(&mut runs, "Build it").await?;
         let mut updates = service.watch_run(&run.id, 0);
         let updates = &mut updates;
-        let calls =
-            |event: &Event| matches!(event, Event::Assistant { calls, .. } if !calls.is_empty());
         until(updates, "the agent to work", saved(calls)).await?;
 
         self.write("Then adda test").await?;
@@ -548,6 +583,8 @@ impl Window {
         self.write("And bump the version").await?;
         let both = waiting(&["Then add a test", "And bump the version"]);
         until(updates, "both to wait", both).await?;
+        // A click is lost if the tray comes to rest in the middle of it.
+        self.send("wait 300").await?;
         self.click("id:remove-1").await?;
         until(updates, "one to go", waiting(&["Then add a test"])).await?;
         ensure!(self.written().await?.is_empty(), "It is not in the box");
@@ -558,7 +595,6 @@ impl Window {
         until(updates, "the agent to read it now", saved(read)).await?;
         until(updates, "the agent to go on", saved(calls)).await?;
         std::fs::write(folder.join("go"), "")?;
-        let over = |event: &Event| matches!(event, Event::Finished { .. });
         until(updates, "the agent to rest", saved(over)).await?;
         // It reads this at once, so that is never shown as waiting.
         self.write("Thanks").await?;
@@ -567,6 +603,93 @@ impl Window {
         until(updates, "its answer", saved(over)).await?;
         self.send("wait 200").await?;
         self.capture("read").await?;
+        Ok(())
+    }
+
+    /// Several runs side by side, once that is turned on: a click or a key
+    /// goes from one to the other, each with what is half written to it.
+    async fn panes(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        self.send("key secondary-d").await?;
+        let split = self.send("find id:split").await?;
+        ensure!(split["count"] == 0, "It is off at first: {split}");
+        self.send("key secondary-,").await?;
+        self.send("wait 400").await?;
+        self.send("target Settings").await?;
+        self.click("label:Panes").await?;
+        self.wait("id:panes-on").await?;
+        self.send("wait 200").await?;
+        self.capture("off").await?;
+        self.click("id:panes-on").await?;
+        self.click("id:panes-ctrl-b").await?;
+        self.send("wait 300").await?;
+        self.capture("on").await?;
+        self.send("key secondary-w").await?;
+        self.send("target gratefulagents").await?;
+
+        let mut runs = service.watch_runs();
+        self.write("Fix the leap year test").await?;
+        let fix = listed(&mut runs, "Fix the leap year test").await?;
+        let mut fixing = service.watch_run(&fix.id, 0);
+        until(&mut fixing, "one to be at work", saved(calls)).await?;
+        self.send("key secondary-d").await?;
+        self.wait("id:pane-new").await?;
+        self.send("wait 300").await?;
+        self.capture("split").await?;
+        self.write("Publish the release").await?;
+        let publish = listed(&mut runs, "Publish the release").await?;
+        let mut publishing = service.watch_run(&publish.id, 0);
+        let asked = |event: &Event| matches!(event, Event::Asked { .. });
+        until(&mut publishing, "the other to ask", saved(asked)).await?;
+        self.wait("label:Allow").await?;
+
+        // Its answers are there again once it is gone back to.
+        self.send("key secondary-alt-left").await?;
+        self.send(r#"type "also cover 2100""#).await?;
+        self.send("wait 300").await?;
+        self.capture("asks").await?;
+        let allow = self.send("find label:Allow").await?;
+        ensure!(allow["elements"][0]["visible"] != true, "{allow}");
+        self.send("appearance light").await?;
+        self.send("wait 200").await?;
+        self.capture("light").await?;
+        self.send("appearance dark").await?;
+        self.send("key secondary-j").await?;
+        ensure!(
+            self.written().await?.is_empty(),
+            "It was written to the other"
+        );
+        self.click("label:Allow").await?;
+        until(&mut publishing, "it to be done", saved(over)).await?;
+        ensure!(folder.join("released").is_file());
+        self.click(r#""label:Go to Fix the leap year test""#)
+            .await?;
+        ensure!(self.written().await? == "also cover 2100");
+
+        self.send(r#"key ctrl-b '"'"#).await?;
+        self.wait("id:pane-new").await?;
+        self.send("wait 300").await?;
+        self.capture("three").await?;
+        self.send("resize 720 480").await?;
+        self.send("wait 300").await?;
+        self.capture("small").await?;
+        self.send("resize 1180 780").await?;
+        self.send("key ctrl-b x").await?;
+        self.send("wait 200").await?;
+        let new = self.send("find id:pane-new").await?;
+        ensure!(new["count"] == 0, "{new}");
+        ensure!(self.written().await? == "also cover 2100");
+
+        self.send("key secondary-shift-enter").await?;
+        self.wait("id:back-to-panes").await?;
+        self.send("wait 200").await?;
+        self.capture("zoomed").await?;
+        self.click("id:back-to-panes").await?;
+        self.wait(&format!("id:pane-{}", publish.id)).await?;
+        std::fs::write(folder.join("go"), "")?;
+        until(&mut fixing, "the first to be done", saved(over)).await?;
+        self.send("wait 200").await?;
+        self.capture("done").await?;
         Ok(())
     }
 
@@ -591,12 +714,7 @@ impl Window {
         self.send(&format!("type {TASK:?}")).await?;
         let mut runs = service.watch_runs();
         self.send("click label:Send").await?;
-        let run = loop {
-            let list = runs.recv().await.context("Lost the run list")?;
-            if let Some(run) = list.into_iter().find(|r| r.title == TASK) {
-                break run;
-            }
-        };
+        let run = listed(&mut runs, TASK).await?;
         ensure!(run.folder() == folder, "Wrong workspace");
         let tools = finished(service, &run.id).await?;
         ensure!(
@@ -660,6 +778,12 @@ async fn queue() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; several runs side by side"]
+async fn panes() -> Result<()> {
+    drive(Exercise::Panes).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; a script stands in for Tailscale"]
 async fn remote() -> Result<()> {
     drive(Exercise::Remote).await
@@ -680,6 +804,7 @@ enum Exercise {
     Skills,
     Settings,
     Queue,
+    Panes,
     Remote,
     Explore,
 }
@@ -691,6 +816,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let door = door(&root_path)?;
     let says = match exercise {
         Exercise::Queue => holds(),
+        Exercise::Panes => several(),
         _ => fixes(),
     };
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
@@ -778,6 +904,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             Some(server) => window.settings(server).await,
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
             None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
+            None if matches!(exercise, Exercise::Panes) => window.panes(&service, &folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None => window.exercise(&service, &folder).await,
         }

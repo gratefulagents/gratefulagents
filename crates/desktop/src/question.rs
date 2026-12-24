@@ -107,12 +107,31 @@ pub fn answer(
         }))
 }
 
+/// The `buttons` under a question. In a pane the user is not in only their
+/// place is kept, as the first click there goes to the pane.
+pub fn answers(buttons: Div, aside: bool, cx: &App) -> Div {
+    if !aside {
+        return buttons;
+    }
+    div().relative().child(buttons.invisible()).child(
+        theme::note(cx)
+            .absolute()
+            .top_0()
+            // As high as the first line of buttons.
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .child("Click to answer"),
+    )
+}
+
 /// A question about anything but the setup, with its answers. `place` is
-/// where the run works.
+/// where the run works, and `aside` is for one in a pane the user is not in.
 pub fn question(
     tool: &Tool,
     question: &Question,
     place: &SharedString,
+    aside: bool,
     cx: &Context<Transcript>,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -181,13 +200,15 @@ pub fn question(
                         .map(|rule| theme::mono(cx).child(Rule::shown(rule))),
                 )
         }))
-        .child(
+        .child(answers(
             h_flex()
                 .gap_2()
                 .flex_wrap()
                 .child(answer(call, "allow", "Allow", Answer::Once, None, cx).primary())
                 .child(answer(call, "always", always, Answer::Always, None, cx).outline())
                 .child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline()),
-        )
+            aside,
+            cx,
+        ))
         .into_any_element()
 }

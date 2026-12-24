@@ -9,6 +9,7 @@ use gpui_kit::base::Collapsible;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::picture::Message;
 use runner_core::words::quoted;
@@ -17,6 +18,7 @@ use crate::app::{App, ReadNow};
 use crate::images::Given;
 use crate::runs;
 use crate::theme;
+use crate::transcript::Transcript;
 
 /// How high the messages are together before they are scrolled.
 const HIGH: Pixels = px(140.);
@@ -24,9 +26,16 @@ const HIGH: Pixels = px(140.);
 const RISE: Duration = Duration::from_millis(180);
 
 impl App {
-    /// The messages that wait for the agent of the run shown, over the box.
-    pub(crate) fn render_queue(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let shown = self.shown.as_ref()?.read(cx);
+    /// The messages that wait for the agent of the run `shown`, to go over
+    /// the box, in line with the text in it. In a pane the user is not in
+    /// only the place of their buttons is kept.
+    pub(crate) fn render_queue(
+        &self,
+        shown: &Entity<Transcript>,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let aside = self.shown.as_ref() != Some(shown);
+        let shown = shown.read(cx);
         let last = shown.queued().len().checked_sub(1)?;
         let theme = cx.theme();
         let rows = shown.queued().iter().enumerate().map(|(at, text)| {
@@ -63,7 +72,14 @@ impl App {
                         .text_ellipsis()
                         .child(quoted(text)),
                 )
-                .child(h_flex().flex_none().h(px(20.)).child(edit).child(remove))
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .h(px(20.))
+                        .when(aside, |this| this.invisible())
+                        .child(edit)
+                        .child(remove),
+                )
         });
         let now = match (shown.at_work, shown.hurried()) {
             (false, _) => None,
@@ -72,6 +88,7 @@ impl App {
                 Button::new("read-now")
                     .ghost()
                     .xsmall()
+                    .when(aside, |this| this.invisible())
                     .label("Send now")
                     // The key's sign looks like one for undoing.
                     .child(Kbd::label("esc").outline())
@@ -126,9 +143,7 @@ impl App {
             true => tray.reveal("rise", up),
             false => tray.open(true),
         });
-        // In line with the text in the box, and up against it.
-        let tray = div().mx(px(10.)).mb(px(-8.)).child(tray);
-        Some(tray.into_any_element())
+        Some(div().mx(px(10.)).child(tray))
     }
 
     /// Take back the message at `at` of those that wait for the agent of the

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use gpui_kit::*;
+use runner_core::event::said;
 use runner_core::picture::Message;
 
 use crate::app::App;
@@ -50,6 +51,12 @@ impl Drafts {
     /// The run that what is in the message box is for, or none for a new one.
     pub(crate) fn here(&self) -> Option<RunId> {
         self.here.clone()
+    }
+
+    /// What waits to be sent to `run`, or to a new one, in words alone.
+    pub(crate) fn said(&self, run: &Option<RunId>) -> String {
+        let draft = self.others.get(run);
+        draft.map_or_else(String::new, |draft| said(&draft.text, draft.attached.len()))
     }
 
     /// What is written to `from` is for `to`, which it became.

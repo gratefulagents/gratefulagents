@@ -663,7 +663,7 @@ impl App {
             this.update_in(cx, |this, window, cx| {
                 this.note = None;
                 if let Some(there) = this.done(moved, cx) {
-                    this.unsent.follow(Some(from), there.clone());
+                    this.follow(Some(from), there.clone());
                     this.show(Some(there), window, cx);
                 }
             })

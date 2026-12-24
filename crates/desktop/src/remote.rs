@@ -275,7 +275,7 @@ impl Remote {
                         .value(address),
                 )
         });
-        boxed(cx)
+        settings::boxed(cx)
             .child(
                 h_flex()
                     .items_start()
@@ -321,7 +321,7 @@ impl Remote {
                 row.border_t_1().border_color(cx.theme().border)
             })
         });
-        let list = (!status.phones.is_empty()).then(|| boxed(cx).children(rows));
+        let list = (!status.phones.is_empty()).then(|| settings::boxed(cx).children(rows));
         let connect = match &self.code {
             _ if status.ready().is_none() => None,
             Some(code) => Some(self.scan(code, cx)),
@@ -416,7 +416,7 @@ impl Remote {
             .ghost()
             .label("Cancel")
             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)));
-        boxed(cx).child(
+        settings::boxed(cx).child(
             h_flex()
                 .gap(px(18.))
                 .p(px(14.))
@@ -477,15 +477,6 @@ fn drawn(code: &QrCode) -> Stateful<Div> {
         .rounded(px(8.))
         .bg(white())
         .child(canvas(|_, _, _| {}, paint).size_full())
-}
-
-fn boxed(cx: &App) -> Div {
-    v_flex()
-        .w_full()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(cx.theme().border)
-        .bg(cx.theme().sidebar)
 }
 
 fn words(text: impl Into<SharedString>) -> Div {

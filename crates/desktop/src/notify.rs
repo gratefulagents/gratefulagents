@@ -125,13 +125,19 @@ impl crate::app::App {
         self.looked(window, cx);
     }
 
-    /// The user sees the run shown, if they look at the app at all.
+    /// The user sees the run shown, and those in panes beside it, if they
+    /// look at the app at all.
     pub(crate) fn looked(&mut self, window: &Window, cx: &App) {
         if window.is_window_active()
             && let Some(shown) = &self.shown
         {
             let run = shown.read(cx).run.clone();
             self.notices.looked_at(&run);
+        }
+        if window.is_window_active() && self.split() {
+            for run in self.panes.layout.runs().flatten() {
+                self.notices.looked_at(run);
+            }
         }
         badge(self.notices.count());
     }

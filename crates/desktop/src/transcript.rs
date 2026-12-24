@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use gpui_kit::assets::IconName as Extra;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -25,6 +26,7 @@ use service::Update;
 
 use crate::commands::{Commands, Ran};
 use crate::images::{self, Small};
+use crate::panes;
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
@@ -79,6 +81,13 @@ pub struct Transcript {
     scroller: Entity<MessageScrollerState>,
     /// Whether a question is shown from its start, rather than the latest.
     at_question: bool,
+    /// Whether it is in a pane beside others, and whether the user is in
+    /// another one: a click there only goes to it, so a question does not
+    /// offer its answers yet.
+    in_pane: bool,
+    aside: bool,
+    /// How much room its rows had when it was last drawn in a pane.
+    room: Size<Pixels>,
     /// The rows of each turn undone that can still be redone, the last last.
     undone: Vec<Vec<Row>>,
     /// Whether the run's agent is at work, when nothing can be undone.
@@ -274,6 +283,9 @@ impl Transcript {
             images: HashMap::new(),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             at_question: false,
+            in_pane: false,
+            aside: false,
+            room: Size::default(),
             undone: Vec::new(),
             working: false,
             at_work: true,
@@ -292,6 +304,34 @@ impl Transcript {
     fn loading(&mut self, loading: bool, cx: &mut Context<Self>) {
         self.loading = loading;
         cx.notify();
+    }
+
+    /// Have it drawn in a pane beside others or not, which the user is in or
+    /// not.
+    pub fn arrange(&mut self, in_pane: bool, aside: bool, cx: &mut Context<Self>) {
+        if self.in_pane != in_pane {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.remeasure(cx));
+        }
+        if (self.in_pane, self.aside) != (in_pane, aside) {
+            (self.in_pane, self.aside) = (in_pane, aside);
+            cx.notify();
+        }
+    }
+
+    /// It was drawn in a pane with this much `room`. If that is less than
+    /// before, what a question is about can be out of sight, but not its
+    /// buttons: then it is shown from its start again.
+    fn drawn_in(&mut self, room: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let changed = std::mem::replace(&mut self.room, room) != room;
+        let top = self.scroller.read(cx).logical_scroll_top();
+        let row = self.rows.get(top.item_ix);
+        let asks = matches!(row, Some(Row::Tool(tool)) if tool.question.is_some());
+        if changed && asks && top.offset_in_item > px(0.) {
+            self.scroller
+                .update(cx, |scroller, cx| scroller.scroll_to_item(top.item_ix, cx));
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
     }
 
     fn update(&mut self, update: Update, cx: &mut Context<Self>) {
@@ -912,10 +952,10 @@ impl Transcript {
     }
 
     fn render_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let narrow = self.of.is_some();
+        let column = self.column(self.of.is_some());
         if let Some(asked) = self.asked_together(at) {
             return match at == asked.start {
-                true => column(narrow).child(self.render_asked(&asked, cx)),
+                true => column.child(self.render_asked(&asked, cx)),
                 false => div(),
             }
             .into_any_element();
@@ -929,7 +969,7 @@ impl Transcript {
             .map(|fold| self.render_fold(&fold, !folded, cx));
         if folded {
             return match summary {
-                Some(summary) => column(narrow).child(summary).into_any_element(),
+                Some(summary) => column.child(summary).into_any_element(),
                 None => div().into_any_element(),
             };
         }
@@ -984,9 +1024,9 @@ impl Transcript {
                 .into_any_element(),
             Row::Tool(tool) => match &tool.question {
                 Some(question) if setup::is_change(&tool.call.name) => {
-                    setup::question(&tool.call, question, cx)
+                    setup::question(&tool.call, question, self.aside, cx)
                 }
-                Some(question) => question::question(tool, question, &self.place, cx),
+                Some(question) => question::question(tool, question, &self.place, self.aside, cx),
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));
@@ -1040,10 +1080,18 @@ impl Transcript {
                     .into_any_element()
             }
         };
-        column(narrow)
-            .children(summary)
-            .child(row)
-            .into_any_element()
+        column.children(summary).child(row).into_any_element()
+    }
+
+    /// A row, as wide as text is set, with less room around it in the
+    /// `narrow` panel. In a pane it starts where the name of that does.
+    fn column(&self, narrow: bool) -> Div {
+        let row = v_flex().w_full().max_w(theme::COLUMN).items_stretch();
+        match narrow {
+            _ if self.in_pane => row.px(panes::SIDE),
+            true => row.mx_auto().px_4(),
+            false => row.mx_auto().px_6(),
+        }
     }
 
     /// The row of a call that asked a subagent for something: what it is to
@@ -1588,20 +1636,6 @@ fn latest_words(thinking: &str) -> String {
     latest.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A row, as wide as text is set, with less room around it in the
-/// `narrow` panel.
-fn column(narrow: bool) -> Div {
-    v_flex()
-        .w_full()
-        .max_w(theme::COLUMN)
-        .mx_auto()
-        .map(|this| match narrow {
-            true => this.px_4(),
-            false => this.px_6(),
-        })
-        .items_stretch()
-}
-
 /// How the agent's markdown is set: headings that do not shout, and code in
 /// a box like any other.
 fn reading(cx: &App) -> TextViewStyle {
@@ -1666,6 +1700,7 @@ fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
 impl Render for Transcript {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        let drawn = this.clone();
         // MCP servers that are not there while the run works or asks.
         let missing: Vec<String> = self
             .runs
@@ -1683,6 +1718,7 @@ impl Render for Transcript {
                 }
             })
             .collect();
+        let rows = StyleRefinement::default().pb_0();
         let scroller = MessageScroller::new(
             "transcript",
             self.scroller.clone(),
@@ -1691,7 +1727,10 @@ impl Render for Transcript {
                     .unwrap_or_else(|_| div().into_any_element())
             },
         )
-        .with_row_style(StyleRefinement::default().pb_0())
+        .with_row_style(match self.in_pane {
+            true => rows.px_0(),
+            false => rows,
+        })
         .with_list_style(StyleRefinement::default().pt_2().pb_4());
         // Nothing may lie over a question or its buttons.
         let top = self.scroller.read(cx).logical_scroll_top().item_ix;
@@ -1714,7 +1753,7 @@ impl Render for Transcript {
             .size_full()
             .when(self.loading, |this| {
                 this.child(
-                    column(false).pt_4().child(
+                    self.column(false).pt_4().child(
                         h_flex()
                             .gap_2()
                             .text_size(theme::SMALL)
@@ -1724,11 +1763,23 @@ impl Render for Transcript {
                     ),
                 )
             })
-            .child(div().flex_1().min_h_0().child(scroller))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(scroller)
+                    .when(self.in_pane, |rows| {
+                        rows.on_prepaint(move |place, window, cx| {
+                            drawn
+                                .update(cx, |this, cx| this.drawn_in(place.size, window, cx))
+                                .ok();
+                        })
+                    }),
+            )
             .when(!missing.is_empty(), |this| {
                 let warning = cx.theme().warning;
                 this.child(
-                    column(false).pt_1().gap_1().children(
+                    self.column(false).pt_1().gap_1().children(
                         missing
                             .into_iter()
                             .map(|text| theme::notice(Icon::new(Extra::Plug), warning, text, cx)),

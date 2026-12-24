@@ -72,8 +72,13 @@ fn connects(call: &Call) -> Option<&'static Connector> {
     }
 }
 
-/// The question, with its answers.
-pub fn question(call: &Call, question: &Question, cx: &Context<Transcript>) -> AnyElement {
+/// The question, with its answers, or without if it is `aside`.
+pub fn question(
+    call: &Call,
+    question: &Question,
+    aside: bool,
+    cx: &Context<Transcript>,
+) -> AnyElement {
     let connector = connects(call);
     let fields = question.fields.as_ref();
     // What is asked, and then what that means.
@@ -123,11 +128,13 @@ pub fn question(call: &Call, question: &Question, cx: &Context<Transcript>) -> A
                 .child(question::exactly(call, question.scope.clone())),
         })
         .children(secrets)
-        .child(
+        .child(question::answers(
             h_flex()
                 .gap_2()
                 .child(answer("allow", yes, Answer::Once).primary())
                 .child(answer("refuse", no, Answer::No).outline()),
-        )
+            aside,
+            cx,
+        ))
         .into_any_element()
 }

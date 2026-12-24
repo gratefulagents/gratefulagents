@@ -736,16 +736,23 @@ impl App {
         {
             return Some(review.clone());
         }
-        let title = self.list.iter().find(|listed| listed.id == run);
-        let title = title.map(|listed| listed.title.clone()).unwrap_or_default();
-        let review = cx.new(|cx| Review::new(&self.runs, run, title, cx));
-        cx.observe(&review, |_, _, cx| cx.notify()).detach();
+        let review = self.new_review(run, cx);
         self.review = Some(review.clone());
         Some(review)
     }
 
+    /// The review of `run`, which says how much it changed.
+    pub(crate) fn new_review(&self, run: RunId, cx: &mut Context<Self>) -> Entity<Review> {
+        let title = self.list.iter().find(|listed| listed.id == run);
+        let title = title.map(|listed| listed.title.clone()).unwrap_or_default();
+        let review = cx.new(|cx| Review::new(&self.runs, run, title, cx));
+        cx.observe(&review, |_, _, cx| cx.notify()).detach();
+        review
+    }
+
     /// Show what the run changed, or the conversation again.
     pub(crate) fn toggle_review(&mut self, cx: &mut Context<Self>) {
+        self.zoom_in(cx);
         self.reviewing = !self.reviewing;
         if self.reviewing
             && let Some(review) = self.review(cx)

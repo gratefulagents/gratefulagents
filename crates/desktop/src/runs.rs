@@ -11,13 +11,14 @@ use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
 use runner_core::picture::{Message, Picture};
+use serde::{Deserialize, Serialize};
 use service::{Remote, Service, Shipping, Start, Status, Undoing, Update, Worktree};
 use tokio::sync::mpsc;
 
 use crate::cloud::Cloud;
 
 /// Where a run works.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Place {
     /// On this Mac, in a folder.
     Here,
@@ -25,7 +26,7 @@ pub enum Place {
     Cloud,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RunId {
     pub place: Place,
     pub id: String,
