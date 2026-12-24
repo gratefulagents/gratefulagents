@@ -27,6 +27,7 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 uuid = { version = "1.29.3", features = ["v7"] }
 
 [dev-dependencies]
+base64 = "0.22"
 futures-util = "0.3.34"
 nix = { version = "0.32.0", features = ["signal"] }
 rig-core = { version = "0.47.2", features = ["test-utils"] }

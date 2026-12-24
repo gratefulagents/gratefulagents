@@ -84,6 +84,7 @@ fn door(root: &Path) -> Result<Door> {
         // One that nothing listens on now.
         port: TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port(),
         tailscale: vec![tailscale],
+        push: Vec::new(),
     };
     certified(&door, &[MAC])?;
     Ok(door)

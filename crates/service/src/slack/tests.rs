@@ -372,14 +372,15 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         let saved = slack.configure(&app, &repo).await?;
         let first = slack.live(&app).await?;
 
-        // A newer build takes over without deleting the installation.
-        drop(watching);
-        drop(app);
+        // A newer build takes over without deleting the installation, once it
+        // is open.
         let mut next = UnixStream::connect(&private).await?;
         let hello = json!({"do":"hello","built":u64::MAX});
         next.write_all(format!("{hello}\n").as_bytes()).await?;
         host.await??;
         closed(first).await?;
+        drop(watching);
+        drop(app);
         let (app, host) = start(&home, &slack, model.clone()).await?;
         let mut socket = slack.live(&app).await?;
         let restored = app.slack().await?;

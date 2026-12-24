@@ -284,7 +284,22 @@ button:disabled {
   padding-top: 0.75rem;
 }
 
-#install {
+#bell {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 2.4rem;
+  min-height: 2.4rem;
+  margin-left: auto;
+  padding: 0;
+  border-color: transparent;
+}
+
+#bell[aria-pressed="false"] {
+  color: var(--quiet);
+}
+
+aside {
   display: flex;
   gap: 0.75rem;
   align-items: flex-start;
@@ -295,10 +310,20 @@ button:disabled {
   font-size: 0.875rem;
 }
 
-#install button {
+aside button {
   flex: none;
   min-height: 2.2rem;
   padding: 0 0.75rem;
+}
+
+#hint {
+  flex-wrap: wrap;
+}
+
+#hint-text {
+  flex-basis: 100%;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
 }
 
 .listed {

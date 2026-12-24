@@ -7,7 +7,7 @@
 //! What is written to a run, or to start one, says what its made-up agent
 //! does: "ask" or "patch" has it ask something, "fail" has it fail, "work" has
 //! it work until it is stopped, "remove" signs the phone out, and all else is
-//! answered.
+//! answered. The bell notifies a real browser too, through its push service.
 
 mod common;
 

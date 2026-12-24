@@ -2,6 +2,9 @@
 //! listens, who is let in, and how they find it. Only the process that holds
 //! the service lock listens, on a port that no other machine reaches.
 //! Tailscale leads there from the user's own devices, wherever those are.
+//!
+//! Phones that want to be are told what the runs did, unless the user sees it
+//! at the app ([`AtApp`]).
 
 mod place;
 mod tailscale;
@@ -14,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use axum::serve::ListenerExt as _;
+use remote::Push;
 use runner_core::sandbox::REMOTE_PORT;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -85,6 +89,9 @@ pub struct Door {
     pub port: u16,
     /// Where Tailscale's program may be.
     pub tailscale: Vec<PathBuf>,
+    /// The push services they may be notified through, as
+    /// [`remote::SERVICES`] says them.
+    pub push: Vec<String>,
 }
 
 impl Default for Door {
@@ -92,8 +99,18 @@ impl Default for Door {
         Self {
             port: REMOTE_PORT,
             tailscale: tailscale::PROGRAMS.map(PathBuf::from).into(),
+            push: remote::SERVICES.map(str::to_owned).into(),
         }
     }
+}
+
+/// Whether the user is at the app, as the app says every now and then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AtApp {
+    /// Whether it is in front of all else.
+    pub in_front: bool,
+    /// When they last touched this Mac, in milliseconds since 1970.
+    pub touched_at: i64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -105,6 +122,7 @@ pub(crate) enum Request {
     Pair,
     Cancel,
     Remove(String),
+    AtApp(AtApp),
 }
 
 impl Service {
@@ -143,6 +161,14 @@ impl Service {
     pub async fn remove_phone(&self, id: &str) -> Result<Status> {
         self.ask_phones(Request::Remove(id.to_owned())).await
     }
+
+    /// Say whether the user is at the app. Phones are not told what they see
+    /// there.
+    pub fn at_app(&self, now: AtApp) {
+        if let Some(background) = &self.0.background {
+            background.at_app(now);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -155,6 +181,7 @@ struct State {
     code: Mutex<Option<Code>>,
     /// Sent whenever a phone is removed.
     removed: watch::Sender<()>,
+    at_app: watch::Sender<AtApp>,
 }
 
 struct Code {
@@ -180,6 +207,7 @@ pub(crate) struct Manager {
     service: Service,
     door: Door,
     state: Arc<State>,
+    push: Arc<Push>,
     listening: tokio::sync::Mutex<Option<Listening>>,
     /// Tailscale is asked one thing at a time. It may take long, which turning
     /// this off must not wait for.
@@ -188,8 +216,21 @@ pub(crate) struct Manager {
 
 impl Manager {
     pub(crate) async fn open(service: Service, door: Door) -> Result<Self> {
-        let on = sqlx::query_scalar("SELECT is_on FROM phone_settings");
-        let on: bool = on.fetch_one(service.0.db.pool()).await?;
+        let kept = sqlx::query_as("SELECT is_on, push_key FROM phone_settings");
+        let kept = kept.fetch_one(service.0.db.pool()).await?;
+        let (on, key): (bool, Option<Vec<u8>>) = kept;
+        let key = match key {
+            Some(key) => key,
+            None => {
+                let key = Push::new_key();
+                sqlx::query("UPDATE phone_settings SET push_key = $1")
+                    .bind(&key)
+                    .execute(service.0.db.pool())
+                    .await?;
+                key
+            }
+        };
+        let push = Push::new(&key, door.push.clone())?;
         let manager = Self {
             service,
             door,
@@ -197,6 +238,7 @@ impl Manager {
                 on: AtomicBool::new(on),
                 ..State::default()
             }),
+            push: Arc::new(push),
             listening: tokio::sync::Mutex::default(),
             leading: tokio::sync::Mutex::default(),
         };
@@ -209,6 +251,11 @@ impl Manager {
 
     pub(crate) fn enabled(&self) -> bool {
         self.state.on.load(Ordering::Relaxed)
+    }
+
+    /// Whether phones are being told something just now.
+    pub(crate) fn telling(&self) -> bool {
+        self.push.is_telling()
     }
 
     pub(crate) async fn stop(&self) {
@@ -231,6 +278,10 @@ impl Manager {
                     .execute(self.service.0.db.pool())
                     .await?;
                 self.state.removed.send_replace(());
+            }
+            Request::AtApp(now) => {
+                self.state.at_app.send_replace(now);
+                return Ok(Value::Null);
             }
         }
         Ok(serde_json::to_value(self.status().await?)?)
@@ -279,7 +330,9 @@ impl Manager {
     /// Have Tailscale lead here, or no longer, as this is on or off.
     async fn lead(&self) {
         let _one = self.leading.lock().await;
-        let Door { port, tailscale } = &self.door;
+        let Door {
+            port, tailscale, ..
+        } = &self.door;
         let address = if self.enabled() {
             Some(tailscale::lead(tailscale, *port).await)
         } else {
@@ -306,21 +359,27 @@ impl Manager {
         })
     }
 
-    /// Let phones in from now on.
+    /// Let phones in from now on, and notify them.
     async fn listen(&self) -> Listening {
         let port = self.door.port;
         let bound = TcpListener::bind(("127.0.0.1", port)).await;
         *lock(&self.state.shut) = bound.as_ref().err().map(|error| taken(port, error));
         let stop = CancellationToken::new();
-        let place = place::Runs {
+        let place = Arc::new(place::Runs {
             service: self.service.clone(),
             state: self.state.clone(),
+            push: self.push.clone(),
             name: computer_name().await,
             stop: stop.clone(),
-        };
+        });
         Listening {
             stop,
-            task: tokio::spawn(let_in(Arc::new(place), port, bound)),
+            task: tokio::spawn(async move {
+                tokio::select! {
+                    () = let_in(place.clone(), port, bound) => {}
+                    () = remote::tell(place) => {}
+                }
+            }),
         }
     }
 }
@@ -384,6 +443,7 @@ mod tests {
         let place = place::Runs {
             service: Service::open(home.path(), http).await.unwrap(),
             state: Arc::default(),
+            push: Arc::new(Push::new(&Push::new_key(), Vec::new()).unwrap()),
             name: String::new(),
             stop: CancellationToken::new(),
         };

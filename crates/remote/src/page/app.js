@@ -1,7 +1,7 @@
-// The list of runs, one run's conversation, starting a new one, and letting
-// this device in. What there is to show comes ready from `rows.rs`. Here it
-// only becomes elements: a reply is HTML by then, and everything else goes in
-// as text.
+// The list of runs, one run's conversation, starting a new one, notifications,
+// and letting this device in. What there is to show comes ready from `rows.rs`.
+// Here it only becomes elements: a reply is HTML by then, and everything else
+// goes in as text.
 
 /** How long a request may take to get going. */
 const PATIENCE = 10_000;
@@ -23,6 +23,8 @@ const SHUT =
   "Your Mac is there, but gratefulagents isn’t answering. Open it on the Mac, and check that Remote is on in its settings.";
 const UNCLEAR =
   "It’s not clear whether this started. If it did, it opens here in a moment. If not, send it again.";
+const OFFER =
+  "Get a notification when a run is done, fails or needs your answer, also while this is closed.";
 
 const build = document.querySelector('meta[name="build"]').content;
 const $ = (id) => document.getElementById(id);
@@ -235,6 +237,7 @@ function start() {
       // They may have changed meanwhile, or never came.
       if (!trouble) learn("models");
       if (!trouble && shown?.id === "new") learn("folders");
+      if (!trouble) checkBell();
     }
   });
 }
@@ -356,6 +359,7 @@ function open(id) {
   grow();
   toEnd();
   mark();
+  if (id) seen(id);
   // For who has the page read out: this is another screen.
   if (id === "new" && hasKeys()) $("text").focus();
   else if (id) $("title").focus({ preventScroll: true });
@@ -1004,6 +1008,152 @@ $("stop").addEventListener("click", async () => {
     $("stop").disabled = false;
     problem(error.message);
   }
+});
+
+// Notifications. An iPhone or iPad has them once this is on its Home Screen.
+
+/** What takes them, also while this is closed. */
+let worker;
+/** What it takes: only what it shows, and only from the Mac with this key. */
+let terms;
+
+/** Where the Mac can notify this device, which is the same each time. */
+async function subscribe() {
+  const { pushManager } = worker;
+  try {
+    return await pushManager.subscribe(terms);
+  } catch (error) {
+    // There is one for another key, as from before the Mac was set up anew.
+    if (error.name !== "InvalidStateError") throw error;
+    await (await pushManager.getSubscription())?.unsubscribe();
+    return pushManager.subscribe(terms);
+  }
+}
+
+/** Tell the Mac where to send them. At `first` it sends one right away. */
+const notifyAt = (to, first = false) =>
+  tell("/remote/push", { to: { ...to.toJSON(), page: location.origin }, first }, 30_000);
+
+/** Find out whether they are on here. The Mac is told so again, as it may have
+    forgotten. */
+async function checkBell() {
+  if (!worker?.pushManager) return;
+  try {
+    const { key } = await (await ask("/remote/push")).json();
+    terms = { userVisibleOnly: true, applicationServerKey: key };
+    const may = await worker.pushManager.permissionState(terms);
+    const on = may === "granted" && (await worker.pushManager.getSubscription());
+    showBell(!!on);
+    if (on) await notifyAt(await subscribe());
+    if (may === "prompt" && !localStorage.getItem("offered")) hint(OFFER, true);
+  } catch {
+    // The list says when the Mac cannot be reached.
+  }
+}
+
+function showBell(on) {
+  $("bell").hidden = false;
+  $("bell").ariaPressed = on;
+  $("bell").querySelector("use").setAttribute("href", on ? "#rings" : "#silent");
+}
+
+/** Say something about them, or `offer` them, or nothing any more. */
+function hint(text = "", offer = false) {
+  $("hint").hidden = !text;
+  $("hint-text").textContent = text;
+  $("turn-on").hidden = !offer;
+  $("dismiss").textContent = offer ? "Not now" : "OK";
+}
+
+async function turnOn() {
+  let now;
+  try {
+    // The phone asks the user, if they never said.
+    now = await subscribe();
+    await notifyAt(now, true);
+    showBell(true);
+    hint();
+  } catch (error) {
+    await now?.unsubscribe();
+    const may = await worker.pushManager.permissionState(terms);
+    if (may === "denied") hint(blocked());
+    else if (may === "granted") hint(`Notifications could not be turned on. ${error.message}`);
+  }
+}
+
+const blocked = () =>
+  navigator.standalone
+    ? `This ${device()} does not allow notifications from here. To change that, open its Settings, then Notifications, then gratefulagents.`
+    : "This browser does not allow notifications from here. To change that, open its settings for this page.";
+
+async function turnOff() {
+  showBell(false);
+  const now = await worker.pushManager.getSubscription();
+  await now?.unsubscribe();
+  // If this does not get there, it finds out as it sends the next one.
+  await tell("/remote/push", { to: null }).catch(() => {});
+}
+
+for (const button of [$("bell"), $("turn-on")]) {
+  button.addEventListener("click", async () => {
+    $("bell").disabled = $("turn-on").disabled = true;
+    try {
+      await ($("bell").ariaPressed === "true" ? turnOff() : turnOn());
+    } finally {
+      $("bell").disabled = $("turn-on").disabled = false;
+    }
+  });
+}
+$("dismiss").addEventListener("click", () => {
+  if (!$("turn-on").hidden) localStorage.setItem("offered", "yes");
+  hint();
+});
+
+/** Open the run that one was about. */
+function visit(id) {
+  if (!id) return;
+  if (shown) history.replaceState(history.state, "", `#/${id}`);
+  else history.pushState({ listed: true }, "", `#/${id}`);
+  go();
+}
+
+navigator.serviceWorker?.addEventListener("message", ({ data }) => visit(data.open));
+
+/** The user sees the run `id`, so what was said of it can go. */
+async function seen(id) {
+  if (!worker) return;
+  for (const one of await worker.getNotifications({ tag: id })) one.close();
+  await (await caches.open("news")).delete(`/${id}`);
+}
+
+/** The runs that `worker.js` noted one of, which is gone by now. */
+async function gone() {
+  const [news, there] = await Promise.all([caches.open("news"), worker.getNotifications()]);
+  const notes = (await news.keys()).map(({ url }) => new URL(url).pathname);
+  const old = notes.filter((note) => !there.some(({ tag }) => note === `/${tag}`));
+  await Promise.all(old.map((note) => news.delete(note)));
+  return old.map((note) => note.slice(1));
+}
+
+/** iOS opens the run itself if this was closed when one was tapped. Otherwise
+    it only brings this back, and says nothing of it: then it is the one that is
+    gone, if there is only one. One that was swiped away looks the same. */
+async function back() {
+  if (!worker) return;
+  // One that is gone before this is out of sight does not bring it back.
+  const [run, ...others] = await gone();
+  if (document.visibilityState !== "visible") return;
+  const sure = run && !others.length && !$("text").value.trim();
+  if (navigator.standalone && sure) visit(run);
+  else if (shown) seen(shown.id);
+}
+document.addEventListener("visibilitychange", back);
+
+navigator.serviceWorker?.ready.then((ready) => {
+  worker = ready;
+  checkBell();
+  // What is gone already was not tapped just now.
+  gone();
 });
 
 // Getting around.

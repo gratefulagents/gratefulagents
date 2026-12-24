@@ -5,6 +5,7 @@ mod common;
 use std::time::Duration;
 
 use api::Status;
+use common::browser::{Browser, PAGE};
 use common::{Did, Memory, model, reply, run, shell};
 use remote::{Folder, Models, NewRun, Run};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
@@ -12,13 +13,15 @@ use runner_core::event::{Event, Outcome, ToolStatus};
 use serde_json::{Value, json};
 
 /// All that a phone needs a sign-in for.
-const ROUTES: [(&str, &str); 11] = [
+const ROUTES: [(&str, &str); 13] = [
     ("GET", "/remote/runs"),
     ("GET", "/remote/runs/a"),
     ("GET", "/remote/runs/a/calls/1.0"),
     ("GET", "/remote/runs/a/images/x"),
     ("GET", "/remote/models"),
     ("GET", "/remote/folders"),
+    ("GET", "/remote/push"),
+    ("POST", "/remote/push"),
     ("POST", "/remote/runs"),
     ("POST", "/remote/runs/a/model"),
     ("POST", "/remote/runs/a/messages"),
@@ -519,6 +522,9 @@ async fn a_phone_that_was_removed_hears_nothing_more() {
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
     let other = Phone::paired(&memory, &url, "iPad").await;
+    let mut browser = Browser::open().await;
+    let on = json!({"to": browser.subscription()});
+    phone.post("/remote/push", on).await;
     let mut open = [
         phone.follow("/remote/runs").await,
         phone.follow("/remote/runs/a").await,
@@ -536,9 +542,150 @@ async fn a_phone_that_was_removed_hears_nothing_more() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
     assert!(did.try_recv().is_err());
+    memory.set("a", |run| run.status = Status::Failed);
+    browser.quiet().await;
     // The other one goes on.
     let outcome = Outcome::Stopped;
     memory.save("a", Event::Finished { outcome });
-    let line = others.next().await.unwrap();
+    let line = others.until(|line| !line["rows"].is_null()).await;
     assert_eq!(line["rows"]["now"][0]["text"], "Stopped");
+}
+
+/// Until all that watch the runs saw how they are.
+async fn seen() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+#[tokio::test]
+async fn a_phone_that_asks_for_it_is_notified() {
+    let (memory, _did) = Memory::new();
+    for id in ["a", "b", "c-d"] {
+        memory.add(run(id), vec![]);
+    }
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut browser = Browser::open().await;
+    let on = json!({"to": browser.subscription(), "first": true});
+    let on = phone.post("/remote/push", on).await;
+    assert_eq!(on.status(), StatusCode::OK);
+    assert_eq!(browser.told().await.0, "Notifications are on");
+    assert_eq!(memory.notified(), ["iPhone"]);
+
+    memory.set("a", |run| run.asks = true);
+    let (headers, message) = browser.next().await;
+    let expected = json!({
+        "web_push": 8030,
+        "notification": {"title": "Run a", "body": "It needs your answer.",
+                         "navigate": format!("{PAGE}/#/a"), "tag": "a"},
+        "mutable": true,
+    });
+    assert_eq!(message, expected);
+    let key = read(phone.get("/remote/push").await).await["key"].take();
+    let header = |name| headers[name].to_str().unwrap();
+    let signed = header("authorization");
+    assert!(signed.starts_with("vapid t="), "{signed}");
+    assert!(signed.ends_with(&format!(", k={}", key.as_str().unwrap())));
+    for (name, value) in [
+        ("content-encoding", "aes128gcm"),
+        ("topic", "a"),
+        ("ttl", "86400"),
+        ("urgency", "high"),
+    ] {
+        assert_eq!(header(name), value);
+    }
+
+    // It is not told again as its subagents are done, nor what the user did.
+    memory.set("a", |run| run.status = Status::Asking);
+    memory.set("b", |run| run.status = Status::Stopped);
+    browser.quiet().await;
+    memory.set("a", |run| (run.status, run.asks) = (Status::Running, false));
+    browser.quiet().await;
+    memory.set("a", |run| run.status = Status::Done);
+    let done = ("Run a".to_owned(), "It is done.".to_owned());
+    assert_eq!(browser.told().await, done);
+
+    // Nor what they saw themselves.
+    memory.see(true);
+    memory.set("c-d", |run| run.asks = true);
+    browser.quiet().await;
+    memory.see(false);
+    memory.set("c-d", |run| run.asks = false);
+    seen().await;
+    memory.set("c-d", |run| run.status = Status::Limit);
+    let (headers, _) = browser.next().await;
+    assert_eq!(headers["topic"], "cd", "it takes no more than 32 letters");
+
+    let off = phone.post("/remote/push", json!({"to": null})).await;
+    assert_eq!(off.status(), StatusCode::OK);
+    memory.set("b", |run| run.status = Status::Running);
+    seen().await;
+    memory.set("b", |run| run.status = Status::Done);
+    browser.quiet().await;
+}
+
+#[tokio::test]
+async fn a_phone_is_told_once_that_is_possible_if_it_is_still_true() {
+    let (memory, _did) = Memory::new();
+    memory.add(run("a"), vec![]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut browser = Browser::open().await;
+    let on = json!({"to": browser.subscription()});
+    phone.post("/remote/push", on).await;
+    seen().await;
+
+    browser.answers(503);
+    memory.set("a", |run| run.asks = true);
+    let asks = ("Run a".to_owned(), "It needs your answer.".to_owned());
+    assert_eq!(browser.told().await, asks);
+    browser.answers(429);
+    assert_eq!(browser.told().await, asks);
+    // It was answered, so that is over.
+    memory.set("a", |run| run.asks = false);
+    browser.answers(201);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    browser.quiet().await;
+
+    // The user forbade it, which only the push service knows.
+    browser.answers(410);
+    memory.set("a", |run| run.status = Status::Failed);
+    browser.next().await;
+    seen().await;
+    assert!(memory.notified().is_empty());
+    assert_eq!(memory.phones(), ["iPhone"], "it is still let in");
+}
+
+#[tokio::test]
+async fn a_phone_hears_at_once_why_it_cannot_be_notified() {
+    let (memory, _did) = Memory::new();
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let browser = Browser::open().await;
+    let mut elsewhere = browser.subscription();
+    elsewhere["endpoint"] = json!("https://example.test/phone");
+    let mut broken = browser.subscription();
+    broken["keys"]["p256dh"] = json!("AAAA");
+    for (to, answers, status, why) in [
+        (elsewhere, 201, StatusCode::BAD_REQUEST, "Safari, Chrome"),
+        (broken, 201, StatusCode::BAD_REQUEST, "keys"),
+        (
+            browser.subscription(),
+            403,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "BecauseISaySo",
+        ),
+        (
+            browser.subscription(),
+            500,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "can’t be reached",
+        ),
+    ] {
+        browser.answers(answers);
+        let on = phone.post("/remote/push", json!({"to": to, "first": true}));
+        let (said, message) = wrong(on.await).await;
+        assert_eq!(said, status);
+        assert!(message.contains(why), "{message}");
+        assert!(memory.notified().is_empty());
+    }
 }

@@ -310,11 +310,15 @@ impl App {
                 }
             }
         });
-        // Times go on while nothing else changes.
-        let clock = cx.spawn(async move |this, cx| {
+        // Times go on while nothing else changes, and the user comes and goes.
+        let clock = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                let tick = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.at_app(window);
+                    this.tick(cx);
+                };
+                if this.update_in(cx, tick).is_err() {
                     return;
                 }
             }
@@ -350,6 +354,7 @@ impl App {
                     this.review_changed(true, cx);
                 }
                 this.looked(window, cx);
+                this.at_app(window);
             }),
             cx.subscribe_in(
                 &repository,

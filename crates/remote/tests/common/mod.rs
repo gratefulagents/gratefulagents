@@ -2,11 +2,15 @@
 
 #![allow(dead_code)]
 
+pub mod browser;
+
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use api::{Code, Error, Result, Status, Update};
-use remote::{Folder, Models, NewRun, Place, Run, not_paired, only_in_app};
+use remote::{
+    Folder, Models, NewRun, Place, Push, Run, SERVICES, Subscription, not_paired, only_in_app,
+};
 use runner_core::event::{self, Call, Event, Live};
 use runner_core::model::{Level, ModelChoice};
 use runner_core::picture::Picture;
@@ -85,6 +89,7 @@ struct Inner {
     changed: watch::Sender<()>,
     did: mpsc::UnboundedSender<(String, Did)>,
     picture: Picture,
+    push: Push,
 }
 
 #[derive(Default)]
@@ -97,6 +102,10 @@ struct Kept {
     code: Option<String>,
     /// The name and the digest of each. It is known by its name.
     phones: Vec<(String, String)>,
+    /// How to notify each that wants it.
+    subscribed: Vec<(String, Subscription)>,
+    /// Whether the user sees all that happens.
+    seen: bool,
 }
 
 struct Whole {
@@ -128,21 +137,27 @@ impl Memory {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<(String, Did)>) {
         let (did, done) = mpsc::unbounded_channel();
         let icon = include_bytes!("../../src/page/icon-large.png");
+        // Those of real browsers too, for whoever looks at the page in one.
+        let services = SERVICES.into_iter().chain(["http://127.0.0.1:*"]);
+        let services = services.map(str::to_owned).collect();
         let inner = Inner {
             kept: Mutex::default(),
             changed: watch::Sender::new(()),
             did,
             picture: Picture::kept(icon.to_vec()).unwrap(),
+            push: Push::new(&Push::new_key(), services).unwrap(),
         };
         (Self(Arc::new(inner)), done)
     }
 
-    /// Serve it on `port`, or any that is free if that is 0. Returns where.
+    /// Serve it on `port`, or any that is free if that is 0, and notify its
+    /// phones. Returns where.
     pub async fn serve(&self, port: u16) -> String {
         let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = remote::router(Arc::new(self.clone()));
         tokio::spawn(async move { axum::serve(listener, router).await });
+        tokio::spawn(remote::tell(Arc::new(self.clone())));
         url
     }
 
@@ -230,8 +245,23 @@ impl Memory {
     }
 
     pub fn remove(&self, phone: &str) {
-        self.kept().phones.retain(|(name, _)| name != phone);
+        let mut kept = self.kept();
+        kept.phones.retain(|(name, _)| name != phone);
+        kept.subscribed.retain(|(name, _)| name != phone);
+        drop(kept);
         self.0.changed.send_replace(());
+    }
+
+    /// Whether the user is where they see all that happens.
+    pub fn see(&self, seen: bool) {
+        self.kept().seen = seen;
+    }
+
+    /// The names of the phones that want notifications.
+    pub fn notified(&self) -> Vec<String> {
+        let kept = self.kept();
+        let names = kept.subscribed.iter().map(|(name, _)| name.clone());
+        names.collect()
     }
 
     fn did(&self, run: &str, did: Did) -> Result<()> {
@@ -379,5 +409,25 @@ impl Place for Memory {
                 return;
             }
         }
+    }
+
+    fn push(&self) -> &Push {
+        &self.0.push
+    }
+
+    async fn subscribe(&self, phone: &str, to: Option<&Subscription>) -> Result<()> {
+        let mut kept = self.kept();
+        kept.subscribed.retain(|(name, _)| name != phone);
+        let to = to.map(|to| (phone.to_owned(), to.clone()));
+        kept.subscribed.extend(to);
+        Ok(())
+    }
+
+    async fn subscribed(&self) -> Result<Vec<(String, Subscription)>> {
+        Ok(self.kept().subscribed.clone())
+    }
+
+    async fn seen(&self) -> bool {
+        self.kept().seen
     }
 }

@@ -19,8 +19,14 @@
 //! - **Rows.** A phone is sent what is shown of a run ([`Conversation`]), not
 //!   its events, which carry the provider's own copy of each reply and long
 //!   outputs. What a call came to goes out when it is opened.
+//! - **Notifications** say what a run is called and what became of it, and
+//!   never what it does. They go to a phone that asked for them, by the way of
+//!   its browser's own push service and no other ([`SERVICES`]), until it is
+//!   let in no more.
 
+mod news;
 mod page;
+mod push;
 mod routes;
 mod rows;
 
@@ -35,6 +41,8 @@ use runner_core::setup;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use news::tell;
+pub use push::{Push, SERVICES, Subscription};
 pub use routes::router;
 pub use rows::{Change, Conversation, Row, Tail};
 
@@ -82,6 +90,20 @@ pub trait Place: Send + Sync + 'static {
     fn phone(&self, digest: &str) -> impl Future<Output = Result<String>> + Send;
     /// Returns once the phone `id` is not let in any more.
     fn gone(&self, id: &str) -> impl Future<Output = ()> + Send;
+
+    /// What sends notifications from here.
+    fn push(&self) -> &Push;
+    /// Notify the phone `id` by the way of `to` from now on, or no longer.
+    fn subscribe(
+        &self,
+        id: &str,
+        to: Option<&Subscription>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The ids of the phones to notify, and how.
+    fn subscribed(&self) -> impl Future<Output = Result<Vec<(String, Subscription)>>> + Send;
+    /// Whether the user saw for themselves what a run did just now. Returns
+    /// once that is known, which it may not be at first.
+    fn seen(&self) -> impl Future<Output = bool> + Send;
 }
 
 /// A run in the list of them.

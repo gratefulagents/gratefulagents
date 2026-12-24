@@ -22,9 +22,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::push::Notification;
 use crate::rows::opened;
 use crate::{
-    Change, Conversation, Folder, Models, NewRun, Place, Run, digest, not_paired, page, secret,
+    Change, Conversation, Folder, Models, NewRun, Place, Run, Subscription, digest, not_paired,
+    page, secret,
 };
 
 /// The cookie with a phone's sign-in. Browsers keep one of such a name only
@@ -44,6 +46,7 @@ const LONGEST: usize = 1 << 20;
 pub fn router<P: Place>(place: Arc<P>) -> Router {
     let phone = Router::new()
         .route("/remote/pair", post(pair::<P>))
+        .route("/remote/push", get(push_key::<P>).post(subscribe::<P>))
         .route("/remote/models", get(models::<P>))
         .route("/remote/folders", get(folders::<P>))
         .route("/remote/runs", get(runs::<P>).post(start::<P>))
@@ -145,6 +148,45 @@ async fn pair<P: Place>(
     let mut response = done();
     keep(&sign_in, &mut response);
     Ok(response)
+}
+
+/// What a browser takes notifications from here with.
+#[derive(Serialize)]
+struct PushKey {
+    key: String,
+}
+
+async fn push_key<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Response {
+    let key = place.push().key();
+    api::json(StatusCode::OK, &PushKey { key })
+}
+
+/// Where the phone is to be notified, if it is.
+#[derive(Deserialize)]
+struct Wanted {
+    to: Option<Subscription>,
+    /// Whether the user turned that on just now.
+    #[serde(default)]
+    first: bool,
+}
+
+async fn subscribe<P: Place>(
+    State(place): State<Arc<P>>,
+    phone: Phone,
+    Json(Wanted { to, first }): Json<Wanted>,
+) -> Result<Response> {
+    // The user sees at once whether they arrive.
+    if let Some(to) = to.as_ref().filter(|_| first) {
+        let what = "You hear when a run is done, fails or needs your answer.";
+        let hello = Notification {
+            title: "Notifications are on",
+            body: what,
+            run: None,
+        };
+        place.push().send(to, &hello).await?;
+    }
+    place.subscribe(&phone.id, to.as_ref()).await?;
+    Ok(done())
 }
 
 /// What the list of runs is told by.

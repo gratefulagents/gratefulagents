@@ -7,17 +7,18 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use api::{Code, Error, Result, Update};
 use futures_util::future::join_all;
-use remote::{Folder, Models, NewRun, Place, digest, not_paired, only_in_app};
+use remote::{Folder, Models, NewRun, Place, Push, Subscription, digest, not_paired, only_in_app};
 use runner_core::ByProvider;
 use runner_core::event::{Answer, Event};
 use runner_core::model;
 use runner_core::picture::Picture;
 use runner_core::tools::visible;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::State;
+use super::{AtApp, State};
 use crate::db::{self, Db, now};
 use crate::worktree::{Source, can_copy, soon};
 use crate::{Run, Service, Start, Status, Worktree, checked, lock};
@@ -28,10 +29,14 @@ const NOTED: Duration = Duration::from_secs(60);
 const LISTING: Duration = Duration::from_secs(5);
 /// How many folders a phone can choose from.
 const FOLDERS: usize = 20;
+/// For how many milliseconds the user may touch nothing, with the app in
+/// front, and still be there.
+const THERE: i64 = 60_000;
 
 pub(super) struct Runs {
     pub service: Service,
     pub state: Arc<State>,
+    pub push: Arc<Push>,
     pub name: String,
     /// Cancelled once no phone is let in any more.
     pub stop: CancellationToken,
@@ -296,6 +301,50 @@ impl Place for Runs {
                 () = self.stop.cancelled() => return,
                 _ = removed.changed() => {}
                 () = tokio::time::sleep(NOTED) => {}
+            }
+        }
+    }
+
+    fn push(&self) -> &Push {
+        &self.push
+    }
+
+    async fn subscribe(&self, id: &str, to: Option<&Subscription>) -> Result<()> {
+        let to = to.map(serde_json::to_string).transpose().map_err(failed)?;
+        // A browser that was let in anew is not told twice.
+        let kept =
+            "UPDATE phones SET push = CASE id WHEN $1 THEN $2 END WHERE id = $1 OR push = $2";
+        let kept = sqlx::query(kept).bind(id).bind(to);
+        kept.execute(self.pool()).await.map_err(failed)?;
+        Ok(())
+    }
+
+    async fn subscribed(&self) -> Result<Vec<(String, Subscription)>> {
+        let phones = sqlx::query_as("SELECT id, push FROM phones WHERE push IS NOT NULL");
+        let phones: Vec<(String, String)> = phones.fetch_all(self.pool()).await.map_err(failed)?;
+        let read = |(id, to): (String, String)| Some((id, serde_json::from_str(&to).ok()?));
+        Ok(phones.into_iter().filter_map(read).collect())
+    }
+
+    async fn seen(&self) -> bool {
+        let at = now();
+        let mut said = self.state.at_app.subscribe();
+        loop {
+            let AtApp {
+                in_front,
+                touched_at,
+            } = *said.borrow_and_update();
+            if !in_front {
+                return false;
+            }
+            // They may have left it like that.
+            let left = (touched_at + THERE - now()).clamp(0, THERE);
+            let more = timeout(Duration::from_millis(left as u64), said.changed());
+            if more.await.is_err() {
+                return false;
+            }
+            if said.borrow().touched_at > at {
+                return true;
             }
         }
     }
