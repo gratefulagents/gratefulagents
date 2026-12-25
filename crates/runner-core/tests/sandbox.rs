@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 
 use runner_core::event::{Call, ToolStatus};
-use runner_core::sandbox::{ENFORCED, REMOTE_PORT, Sandbox};
+use runner_core::sandbox::{ENFORCED, Sandbox};
 use runner_core::tools::{Halt, Reach, Tools};
 #[cfg(target_os = "macos")]
-use runner_core::{commands::session_of, tools::Decider};
+use runner_core::{commands::session_of, sandbox::REMOTE_PORT, tools::Decider};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
