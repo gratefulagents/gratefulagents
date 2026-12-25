@@ -104,24 +104,37 @@ fn choice(id: &str, name: &str, model: &Value) -> ModelChoice {
         });
     let budget = !adaptive && reasons;
     let effort = &capabilities["effort"];
-    let levels: Vec<_> = ["low", "medium", "high", "xhigh", "max"]
-        .into_iter()
-        .filter(|&key| {
-            let standard = matches!(key, "low" | "medium" | "high");
-            if budget {
-                // The levels in the menu are our presets for budget_tokens.
-                return standard;
+    let mut keys = Vec::new();
+    if budget {
+        // These are our presets for budget_tokens, not adaptive effort names.
+        keys.extend(["low", "medium", "high"]);
+    } else if reasons && effort["supported"] != false {
+        let order = ["low", "medium", "high", "xhigh", "max"];
+        let mut listed = false;
+        if let Some(levels) = effort.as_object() {
+            for (name, level) in levels {
+                if let Some(supported) = level["supported"].as_bool() {
+                    listed = true;
+                    if supported && !name.trim().is_empty() {
+                        keys.push(name.as_str());
+                    }
+                }
             }
-            reasons
-                && effort["supported"] != false
-                && effort[key]["supported"].as_bool().unwrap_or_else(|| {
-                    known
-                        .and_then(|s| s.reasoning.levels())
-                        .map_or(standard, |levels| {
-                            levels.iter().any(|level| level.as_str() == key)
-                        })
-                })
-        })
+        }
+        if listed {
+            keys.sort_by_key(|key| order.iter().position(|k| k == key).unwrap_or(order.len()));
+        } else {
+            let fallback = known.and_then(|s| s.reasoning.levels());
+            keys.extend(order.into_iter().filter(|&key| {
+                fallback.map_or_else(
+                    || matches!(key, "low" | "medium" | "high"),
+                    |levels| levels.iter().any(|level| level.as_str() == key),
+                )
+            }));
+        }
+    }
+    let levels: Vec<_> = keys
+        .into_iter()
         .map(|effort| Level {
             effort: effort.into(),
             about: String::new(),
@@ -541,6 +554,30 @@ mod tests {
         );
         assert_eq!(new.compact_at, Some(COMPACT_AT));
         assert!(new.has_effort("max") && !new.has_effort("low"));
+    }
+
+    #[test]
+    fn adaptive_efforts_follow_the_provider_even_for_a_new_level() {
+        let model = choice(
+            "claude-new",
+            "New",
+            &json!({"capabilities":{"effort":{
+                "supported":true, "low":{"supported":false}, "high":{"supported":true},
+                "ultra":{"supported":true}, "medium":{"supported":true}
+            }}}),
+        );
+        let levels: Vec<_> = model.levels.iter().map(|l| l.effort.as_str()).collect();
+        assert_eq!(levels, ["medium", "high", "ultra"]);
+        assert_eq!(
+            messages::thinking(&model, Some("ultra"))["output_config"]["effort"],
+            "ultra"
+        );
+        let none = choice(
+            "claude-new",
+            "New",
+            &json!({"capabilities":{"effort":{"high":{"supported":false}}}}),
+        );
+        assert!(none.levels.is_empty());
     }
 
     #[test]

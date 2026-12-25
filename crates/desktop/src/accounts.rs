@@ -196,6 +196,7 @@ impl Main {
         self.settings.confirming = None;
         if refresh {
             self.runs.cloud().check_now();
+            self.models.update(cx, |models, cx| models.reload(true, cx));
         }
         for provider in Provider::ALL {
             self.settings.reading[provider] = None;
@@ -586,7 +587,9 @@ impl SettingsWindow {
                 let cloud = app.runs.cloud().clone();
                 let service = app.runs.service().clone();
                 let repos = app.repos.clone();
-                let view = cx.new(|cx| Integrations::new(service, cloud, repos, window, cx));
+                let models = app.models.clone();
+                let view =
+                    cx.new(|cx| Integrations::new(service, cloud, repos, models, window, cx));
                 cx.subscribe_in(&view, window, |this, _, _: &OpenCloud, window, cx| {
                     this.show(Pane::Cloud, window, cx);
                 })

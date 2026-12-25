@@ -35,6 +35,16 @@ pub(super) async fn claim(db: &Db, key: &str, id: i64) -> Result<Transaction<'st
 }
 
 impl Local {
+    pub(super) fn default_model(&self) -> Result<String> {
+        Ok(match self.config.model.trim() {
+            "" => self
+                .service
+                .available_model(self.service.defaults()?.model())
+                .to_owned(),
+            model => model.to_owned(),
+        })
+    }
+
     pub(super) async fn start(&self, id: i64, start: Start<'_>) -> Result<()> {
         // The service also uses the run ID as the name of its output folder.
         let run_id = start.run_id;
@@ -46,20 +56,14 @@ impl Local {
             .folder(start.repo)
             .context("No such selected repository.")?;
         let prompt = crate::checked(folder, start.message.request)?;
-        let model = match (&start.model, self.config.model.as_str()) {
-            (Some(model), _) => model.clone(),
-            (None, "") => self
-                .service
-                .available_model(self.service.defaults()?.model())
-                .to_owned(),
-            (None, model) => model.trim().to_owned(),
+        let (model, effort) = match start.choice {
+            Some(choice) => (choice.model, choice.effort),
+            None => (
+                self.default_model()?,
+                self.config.effort.as_deref().map(|e| e.trim().to_owned()),
+            ),
         };
         ensure!(!model.is_empty(), "choose a model");
-        // The level in the settings is for the model in the settings.
-        let effort = match start.model {
-            Some(_) => self.service.effort_for(&model),
-            None => self.config.effort.as_deref().map(|e| e.trim().to_owned()),
-        };
         ensure!(
             effort.as_deref() != Some(""),
             "choose how hard the model thinks"

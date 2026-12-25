@@ -20,7 +20,7 @@ use uuid::Uuid;
 use super::{Link, Local, Start, alias};
 use crate::db::now;
 
-const HELP: &str = "Send a task to work in a separate Git worktree on your Mac. Reply here to steer it. Use `repo=folder`, `branch=main` or `model=opus` when starting a run.\n`!new TASK` starts over · `!status` · `!changes` · `!stop` · `!aside` keeps a note out of the run.\nIn a DM: `!runs` · `!link RUN_ID` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals.";
+const HELP: &str = "Send a task to work in a separate Git worktree on your Mac. Reply here to steer it. Use `repo=folder`, `branch=main`, `model=opus` or `effort=high` when starting a run.\n`!new TASK` starts over · `!status` · `!changes` · `!stop` · `!aside` keeps a note out of the run.\nIn a DM: `!models` · `!runs` · `!link RUN_ID` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals.";
 
 impl Local {
     pub(super) async fn listen(&self, connected: &AtomicBool) -> Result<()> {
@@ -228,27 +228,6 @@ impl Local {
         }
     }
 
-    /// The model a message asks for, if a run here could use it.
-    async fn chosen_model(&self, given: &str) -> Result<String, String> {
-        // Without the lists a whole name still works.
-        let listed = self.service.models().await.unwrap_or_default();
-        let known: Vec<String> = listed.into_iter().map(|model| model.id).collect();
-        let Some(model) = input::model(given, &known) else {
-            return Err(match known.is_empty() {
-                true => "Give the model’s whole name.".into(),
-                false => format!("I don’t know that model. Choose from: {}", known.join(", ")),
-            });
-        };
-        let provider = Provider::for_model(&model);
-        if !self.service.signed_in(provider) {
-            return Err(format!(
-                "Sign in to {} on your Mac to use {model}.",
-                provider.name()
-            ));
-        }
-        Ok(model)
-    }
-
     async fn incoming(&self, id: i64, event: &Value) -> Result<()> {
         ensure!(event["user"] == self.owner);
         let channel = field(event, "channel");
@@ -286,6 +265,10 @@ impl Local {
                 return self.control(&link, cmd).await;
             }
             "!runs" if direct => return self.list_runs().await,
+            "!models" if direct => {
+                let listed = self.service.list_models(true).await.unwrap_or_default();
+                return reply(&input::menu(&listed)).await;
+            }
             "!link" if direct => return self.attach(id, thread, rest).await,
             "!search" if direct => {
                 return read::search(
@@ -303,7 +286,7 @@ impl Local {
                     .await;
             }
             "!new" if code => return reply("Start another Code channel with !code in a DM.").await,
-            "!runs" | "!link" | "!read" | "!search" if !direct => {
+            "!models" | "!runs" | "!link" | "!read" | "!search" if !direct => {
                 return reply("Use that command in a private DM.").await;
             }
             _ => (),
@@ -321,9 +304,10 @@ impl Local {
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
-            && (params.repo.is_some() || params.branch.is_some() || params.model.is_some())
+            && (params.repo.is_some() || params.branch.is_some() || params.overrides())
         {
-            return reply("Use !new to change repository, branch or model.").await;
+            return reply("Use !new to change repository, branch, model or reasoning effort.")
+                .await;
         }
         let repo = params
             .repo
@@ -348,12 +332,27 @@ impl Local {
                     .await;
             }
         }
-        let model = match params.model {
-            None => None,
-            Some(given) => match self.chosen_model(given).await {
-                Ok(model) => Some(model),
+        let choice = if params.overrides() {
+            let listed = self.service.models().await.unwrap_or_default();
+            let mut choice = match params.choice(&self.default_model()?, &listed) {
+                Ok(choice) => choice,
                 Err(why) => return reply(&why).await,
-            },
+            };
+            let provider = Provider::for_model(&choice.model);
+            if !self.service.signed_in(provider) {
+                return reply(&format!(
+                    "Sign in to {} on your Mac to use {}.",
+                    provider.name(),
+                    choice.model
+                ))
+                .await;
+            }
+            if params.effort.is_none() {
+                choice.effort = self.service.effort_for(&choice.model);
+            }
+            Some(choice)
+        } else {
+            None
         };
         let _ = self
             .web
@@ -395,7 +394,7 @@ impl Local {
                     ts: Some(ts),
                     repo,
                     branch: params.branch.unwrap_or(&self.branch),
-                    model,
+                    choice,
                     message,
                 },
             )

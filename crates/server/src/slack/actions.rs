@@ -204,7 +204,7 @@ impl Slack<'_> {
                         ts: None,
                         repo,
                         branch,
-                        model: None,
+                        choice: None,
                         message,
                     },
                 )

@@ -393,13 +393,19 @@ impl Window {
         self.capture("channels").await?;
         ensure!(server.client().slack().await?.config.is_none());
         self.click("id:slack-channels").await?;
+        self.send("resize 840 795").await?;
         self.click("id:slack-options").await?;
         self.wait(r#""label:Default branch""#).await?;
         self.capture("options").await?;
         self.click("id:slack-model").await?;
-        self.send("wait 200").await?;
+        self.wait(r#""label:Lab. gpt-lab""#).await?;
         self.capture("models").await?;
-        self.send("key escape").await?;
+        self.click(r#""label:Lab. gpt-lab""#).await?;
+        self.click("id:slack-effort").await?;
+        self.wait(r#""label:Very high""#).await?;
+        self.capture("efforts").await?;
+        self.click(r#""label:Very high""#).await?;
+        self.send("resize 840 610").await?;
         // Going back keeps what was chosen.
         self.click(r#""label:Go back to: Choose yourself""#).await?;
         self.wait(r#""label:Choose Alex Kim""#).await?;
@@ -412,6 +418,7 @@ impl Window {
         ensure!(saved.connected);
         let config = saved.config.context("No Slack settings saved")?;
         ensure!(config.owner == "U1");
+        ensure!(config.model == "gpt-lab" && config.effort.as_deref() == Some("very_high"));
         ensure!(config.repos == ["acme/api"] && config.channels == ["C1"] && !config.direct);
         self.click("id:setup-slack").await?;
         self.wait(r#""label:Remove #general""#).await?;
@@ -427,12 +434,18 @@ impl Window {
         self.click("label:acme/web").await?;
         self.wait(r#""label:#general uses acme/web""#).await?;
         self.capture("channel-repo").await?;
+        // Models without reasoning levels must not inherit the previous effort.
+        self.send("resize 840 925").await?;
+        self.click("id:slack-model").await?;
+        self.click(r#""label:Test. gpt-test""#).await?;
+        self.send("resize 840 610").await?;
         self.click("id:next-slack").await?;
         self.wait("id:test-slack").await?;
         self.capture("connected-channel-repo").await?;
         let saved = server.client().slack().await?.config;
         let saved = saved.context("No Slack settings saved")?;
         ensure!(saved.repo_for("C1") == Some("acme/web") && saved.repos[0] == "acme/api");
+        ensure!(saved.model == "gpt-test" && saved.effort.is_none());
         self.click("id:ask-disconnect-slack").await?;
         self.send("wait 150").await?;
         self.capture("disconnect").await?;

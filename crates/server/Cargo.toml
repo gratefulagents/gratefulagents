@@ -32,6 +32,7 @@ uuid = { version = "1.29.3", features = ["v7"] }
 # Its own tests use the fake pod identity, and run the api's contract tests.
 api = { path = "../api", features = ["test-server"] }
 nix = { version = "0.32.0", features = ["signal"] }
+rig-core = { version = "0.47.2", features = ["test-utils"] }
 server = { path = ".", features = ["testing"] }
 slack-kit = { path = "../slack", features = ["testing"] }
 tokio = { version = "1.54.2", features = ["io-util", "process"] }

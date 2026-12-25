@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use api::{NewRun, Server, Status};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use runner_core::Provider;
+use runner_core::model::ModelChoice;
+use runner_core::{ByProvider, Provider};
 use serde_json::{Value, json};
 pub(super) use slack_kit::input::root;
 use slack_kit::input::{self, Admission, command, options, task};
@@ -44,8 +45,7 @@ pub(super) struct Start<'a> {
     pub ts: Option<&'a str>,
     pub repo: &'a str,
     pub branch: &'a str,
-    /// Another than the one in the settings.
-    pub model: Option<String>,
+    pub choice: Option<input::Choice>,
     pub message: context::Task,
 }
 
@@ -301,6 +301,10 @@ impl Slack<'_> {
                 return self.control(&link, user, cmd).await;
             }
             "!runs" if direct => return self.list_runs().await,
+            "!models" if direct && user == self.owner => {
+                let listed = self.list_models(true).await?;
+                return reply(&input::menu(&listed)).await;
+            }
             "!link" if direct => return self.attach(id, thread, rest).await,
             "!search" if direct => {
                 return read::search(
@@ -322,7 +326,7 @@ impl Slack<'_> {
             "!new" if code => {
                 return reply("One run per Code channel. Start another with !code in a DM.").await;
             }
-            "!link" | "!runs" | "!read" | "!search" if !direct => {
+            "!models" | "!link" | "!runs" | "!read" | "!search" if !direct => {
                 return reply("Use that command in a private DM with gratefulagents.").await;
             }
             _ => (),
@@ -343,9 +347,10 @@ impl Slack<'_> {
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
-            && (params.repo.is_some() || params.branch.is_some() || params.model.is_some())
+            && (params.repo.is_some() || params.branch.is_some() || params.overrides())
         {
-            return reply("That run already has a checkout and a model. Use !new with the repository, branch or model and your task.").await;
+            return reply("Use !new to change repository, branch, model or reasoning effort.")
+                .await;
         }
         let own = self.repo_for(channel).unwrap_or_default();
         let Some(repo) = self.repo(params.repo.unwrap_or(own)) else {
@@ -368,8 +373,8 @@ impl Slack<'_> {
             }
         }
         if user != self.owner {
-            if params.model.is_some() {
-                return reply("Only the owner can choose a model. Send the task without it.").await;
+            if params.overrides() {
+                return reply("Only the owner can choose a model or reasoning effort. Send the task without those options.").await;
             }
             return self
                 .propose(
@@ -383,12 +388,24 @@ impl Slack<'_> {
                 )
                 .await;
         }
-        let model = match params.model {
-            None => None,
-            Some(given) => match self.chosen_model(given).await? {
-                Ok(model) => Some(model),
+        let choice = if params.overrides() {
+            let listed = self.list_models(false).await?;
+            let choice = match params.choice(&self.model, &listed) {
+                Ok(choice) => choice,
                 Err(why) => return reply(&why).await,
-            },
+            };
+            let provider = Provider::for_model(&choice.model);
+            if !self.server.login(provider).await?.signed_in {
+                return reply(&format!(
+                    "Sign in to {} on the server to use {}.",
+                    provider.name(),
+                    choice.model
+                ))
+                .await;
+            }
+            Some(choice)
+        } else {
+            None
         };
         let _ = self
             .web
@@ -441,7 +458,7 @@ impl Slack<'_> {
                     ts: Some(ts),
                     repo,
                     branch: params.branch.unwrap_or(&self.branch),
-                    model,
+                    choice,
                     message,
                 },
             )
@@ -456,26 +473,19 @@ impl Slack<'_> {
         Ok(())
     }
 
-    /// The model a message asks for, if a run on this server could use it.
-    async fn chosen_model(&self, given: &str) -> Result<Result<String, String>> {
-        let known: Vec<String> = [Provider::ChatGpt.default_model().to_owned()]
-            .into_iter()
-            .chain(runner_core::claude::models().into_iter().map(|m| m.id))
-            .collect();
-        let Some(model) = input::model(given, &known) else {
-            return Ok(Err(format!(
-                "I don’t know that model. Give its whole name, or choose from: {}",
-                known.join(", ")
-            )));
-        };
-        let provider = Provider::for_model(&model);
-        if !self.server.login(provider).await?.signed_in {
-            return Ok(Err(format!(
-                "Sign in to {} on the server to use {model}.",
-                provider.name()
-            )));
+    async fn list_models(&self, refresh: bool) -> Result<Vec<ModelChoice>> {
+        let mut available = ByProvider::default();
+        for provider in Provider::ALL {
+            available[provider] = self.server.login(provider).await?.signed_in;
         }
-        Ok(Ok(model))
+        // An explicit ID still works if discovery is down.
+        let listed = self
+            .models
+            .list(&available, refresh, |p| async move {
+                Ok(self.server.access_token(p).await?.into())
+            })
+            .await;
+        Ok(listed.unwrap_or_default())
     }
 
     pub(super) fn permitted(&self, run: &api::Run) -> bool {
@@ -509,18 +519,21 @@ impl Slack<'_> {
             ts,
             repo,
             branch,
-            model,
+            choice,
             message,
         } = start;
+        let (model, effort) = match choice {
+            Some(choice) => (choice.model, choice.effort),
+            None => (self.model.clone(), self.effort.clone()),
+        };
         let mut new = NewRun::new(
             &format!("https://github.com/{repo}"),
             branch,
             &message.request.text,
-            model.as_ref().unwrap_or(&self.model),
+            &model,
         );
         new.id = run.to_string();
-        // The level in the settings is for the model in the settings.
-        new.effort = self.effort.clone().filter(|_| model.is_none());
+        new.effort = effort;
         new.images = message.request.images;
         let mut tx = self.claim(id).await?;
         let previous: Option<Uuid> = sqlx::query_scalar(
@@ -577,7 +590,7 @@ impl Slack<'_> {
     }
 }
 
-const HELP: &str = "Send a task, then reply in its thread to steer the run. Start a message with `!aside` to leave me out.\n• `!status` · `!changes` · `!stop`\n• `!new repo=team/api branch=main model=opus Fix the flaky test` starts fresh.\n• In a DM: `!runs`, `!link RUN_ID`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n• In Home, review changes, steer a run, or start another. Permission requests go privately to the owner.";
+const HELP: &str = "Send a task, then reply in its thread to steer the run. Start a message with `!aside` to leave me out.\n• `!status` · `!changes` · `!stop`\n• `!new repo=team/api branch=main model=opus effort=high Fix the flaky test` starts fresh.\n• In a DM: `!models`, `!runs`, `!link RUN_ID`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n• In Home, review changes, steer a run, or start another. Permission requests go privately to the owner.";
 
 #[cfg(test)]
 mod tests {

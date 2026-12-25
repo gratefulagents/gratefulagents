@@ -193,7 +193,7 @@ impl Local {
                         ts: None,
                         repo,
                         branch,
-                        model: None,
+                        choice: None,
                         message,
                     },
                 )

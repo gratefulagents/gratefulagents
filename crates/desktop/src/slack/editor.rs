@@ -4,7 +4,7 @@
 use api::slack::{Check, Config, Person, Probe, Status, Tokens, Update};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
@@ -12,10 +12,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::Provider;
+use runner_core::model::level_name;
+use runner_core::{ByProvider, Provider};
 
 use super::Integrations;
 use super::choices::{Chooser, Kind, validate};
+use crate::manage::{effort_menu, model_menu};
 use crate::runs::Place;
 use crate::{settings, theme};
 
@@ -164,19 +166,15 @@ impl Editor {
         let saved = status.config.is_some();
         let mut config = initial(status, place);
         if config.model.is_empty() {
+            let defaults = page.service.defaults().unwrap_or_default();
             config.model = match place {
-                Place::Here => {
-                    let defaults = page.service.defaults().unwrap_or_default();
-                    page.service.available_model(defaults.model()).to_owned()
-                }
-                Place::Cloud => {
-                    let default = Provider::ChatGpt.default_model();
-                    page.state
-                        .model_for_cloud(default)
-                        .unwrap_or(default)
-                        .into()
-                }
-            };
+                Place::Here => page.service.available_model(defaults.model()),
+                Place::Cloud => page
+                    .state
+                    .model_for_cloud(defaults.model())
+                    .unwrap_or(defaults.model()),
+            }
+            .to_owned();
         }
         let mut field = |value: String, tip: &'static str| {
             cx.new(|cx| {
@@ -211,7 +209,13 @@ impl Editor {
             })
             .detach();
         }
-        for input in [&user, &branch, &model, &effort, &idle] {
+        cx.subscribe_in(&model, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.model_changed(window, cx);
+            }
+        })
+        .detach();
+        for input in [&user, &branch, &effort, &idle] {
             cx.subscribe(input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.change(cx, |_| {});
@@ -450,6 +454,29 @@ impl Editor {
 }
 
 impl Integrations {
+    fn signed_in(&self, provider: Provider) -> bool {
+        match self.place() {
+            Place::Here => self.service.signed_in(provider),
+            Place::Cloud => self.state.accounts[provider].on_server(),
+        }
+    }
+
+    /// A partial ID while typing tells us nothing about supported levels.
+    fn model_changed(&mut self, window: &mut Window, cx: &mut Cx) {
+        let Some(editor) = &self.editor else { return };
+        let model = text(&editor.model, cx);
+        let effort = text(&editor.effort, cx);
+        if !effort.is_empty()
+            && let Some(choice) = self.models.read(cx).at(editor.place).choice(&model)
+            && !choice.has_effort(&effort)
+        {
+            editor
+                .effort
+                .update(cx, |field, cx| field.set_value("", window, cx));
+        }
+        self.change(cx, |_| {});
+    }
+
     fn change(&mut self, cx: &mut Cx, change: impl FnOnce(&mut Editor)) {
         if let Some(editor) = &mut self.editor {
             change(editor);
@@ -492,7 +519,23 @@ impl Integrations {
         match editor.next(status, &self.other().known, cx) {
             Ok(Next::Show(step)) => self.show(step, window, cx),
             Ok(Next::Check) => self.test(window, cx),
-            Ok(Next::Save(update, app_id)) => self.save(*update, app_id, window, cx),
+            Ok(Next::Save(update, app_id)) => {
+                let config = &update.config;
+                if let Some(effort) = &config.effort
+                    && let Some(choice) =
+                        self.models.read(cx).at(editor.place).choice(&config.model)
+                    && !choice.has_effort(effort)
+                    && !status
+                        .config
+                        .as_ref()
+                        .is_some_and(|old| old.model == config.model && old.effort == config.effort)
+                {
+                    self.problem = Some(format!("{} doesn’t support that reasoning effort. Choose a listed level or Model default.", choice.name).into());
+                    cx.notify();
+                    return;
+                }
+                self.save(*update, app_id, window, cx)
+            }
             Err(why) => {
                 self.problem = Some(why);
                 cx.notify();
@@ -685,39 +728,56 @@ impl Editor {
             )
     }
 
-    fn model_field(&self, busy: bool, cx: &Cx) -> Div {
-        let current = text(&self.model, cx);
+    fn model_field(&self, page: &Integrations) -> Div {
+        let models = page.models.clone();
+        let place = self.place;
+        let available = ByProvider::new(|p| page.signed_in(p));
         let model = self.model.clone();
-        let choose = Button::new("slack-model")
-            .small()
-            .outline()
-            .disabled(busy)
-            .icon(IconName::ChevronDown)
-            .accessibility_label("Choose a default model")
-            .tooltip("Choose a default model")
-            .dropdown_menu(move |mut menu, _, _| {
-                for provider in Provider::ALL {
-                    let name = provider.default_model();
-                    let model = model.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("{name} ({})", provider.name()))
-                            .checked(current == name)
-                            .on_click(move |_, window, cx| {
-                                model.update(cx, |field, cx| field.set_value(name, window, cx));
-                            }),
-                    );
-                }
-                menu
+        let choose = arrow("slack-model", "Choose a default model", page.busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let model = model.clone();
+                model_menu(
+                    menu,
+                    &models,
+                    place,
+                    &available,
+                    &text(&model, cx),
+                    cx,
+                    move |id, window, cx| {
+                        model.update(cx, |field, cx| field.replace_all(id, window, cx));
+                    },
+                )
             });
-        h_flex()
-            .min_w_0()
-            .items_end()
-            .gap_1()
-            .child(field("Model", &self.model, busy).flex_1())
-            .child(div().pb(px(3.)).child(choose))
+        labeled(
+            "Model",
+            Input::new(&self.model).suffix(choose).disabled(page.busy),
+        )
     }
 
-    fn option_fields(&self, status: &Status, busy: bool, cx: &Cx) -> Div {
+    fn effort_field(&self, page: &Integrations) -> Div {
+        let models = page.models.clone();
+        let place = self.place;
+        let (model, effort) = (self.model.clone(), self.effort.clone());
+        let choose = arrow("slack-effort", "Choose reasoning effort", page.busy)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let choice = models.read(cx).at(place).choice(&text(&model, cx));
+                let now = text(&effort, cx);
+                let now = (!now.is_empty()).then_some(now.as_str());
+                let effort = effort.clone();
+                effort_menu(menu, choice, now, true, move |level, window, cx| {
+                    effort.update(cx, |field, cx| {
+                        field.replace_all(level.unwrap_or_default(), window, cx)
+                    });
+                })
+            });
+        labeled(
+            "Reasoning effort",
+            Input::new(&self.effort).suffix(choose).disabled(page.busy),
+        )
+    }
+
+    fn option_fields(&self, status: &Status, page: &Integrations, cx: &Cx) -> Div {
+        let busy = page.busy;
         let note = |text: &'static str| theme::note(cx).line_height(px(18.)).child(text);
         v_flex()
             .gap_4()
@@ -729,7 +789,7 @@ impl Editor {
                             .gap_3()
                             .items_end()
                             .child(field("Default branch", &self.branch, busy).flex_1())
-                            .child(self.model_field(busy, cx).flex_1()),
+                            .child(self.model_field(page).flex_1()),
                     )
                     .children((self.place == Place::Here).then(|| {
                         note("HEAD is the commit you have checked out, without uncommitted changes. Each run gets its own worktree.")
@@ -743,7 +803,7 @@ impl Editor {
                             .gap_3()
                             .items_end()
                             .child(field("Thread timeout (minutes)", &self.idle, busy).flex_1())
-                            .child(field("Reasoning effort", &self.effort, busy).flex_1()),
+                            .child(self.effort_field(page).flex_1()),
                     )
                     .child(note(
                         "A thread that has been quiet for this long starts a new run with the next request.",
@@ -789,11 +849,11 @@ impl Editor {
     /// Without its account a run could not start.
     fn sign_in(&self, page: &Integrations, cx: &Cx) -> Option<Div> {
         let provider = Provider::for_model(&text(&self.model, cx));
-        let (signed_in, place) = match self.place {
-            Place::Here => (page.service.signed_in(provider), "on this Mac"),
-            Place::Cloud => (page.state.accounts[provider].on_server(), "on the server"),
+        let place = match self.place {
+            Place::Here => "on this Mac",
+            Place::Cloud => "on the server",
         };
-        (!signed_in).then(|| {
+        (!page.signed_in(provider)).then(|| {
             theme::notice(
                 Icon::new(IconName::TriangleAlert),
                 cx.theme().warning,
@@ -818,7 +878,15 @@ impl Editor {
             Place::Here if branch == "HEAD" => "your current commit",
             _ => &branch,
         };
-        let defaults = format!("Runs start from {from} with {}.", text(&self.model, cx));
+        let effort = text(&self.effort, cx);
+        let model = text(&self.model, cx);
+        let defaults = match effort.is_empty() {
+            true => format!("Runs start from {from} with {model}."),
+            false => format!(
+                "Runs start from {from} with {model} ({}).",
+                level_name(&effort)
+            ),
+        };
         v_flex()
             .gap_4()
             .child(self.repos.clone())
@@ -850,7 +918,7 @@ impl Editor {
                         cx,
                     ))
                     .when(self.show_options, |part| {
-                        part.child(self.option_fields(status, page.busy, cx).pl(px(14.)))
+                        part.child(self.option_fields(status, page, cx).pl(px(14.)))
                     }),
             )
     }
@@ -868,7 +936,7 @@ impl Editor {
             .child(
                 section("New runs")
                     .children(self.sign_in(page, cx))
-                    .child(self.option_fields(status, page.busy, cx)),
+                    .child(self.option_fields(status, page, cx)),
             )
             .child(
                 v_flex()
@@ -1122,11 +1190,25 @@ fn guide(words: &'static str, cx: &App) -> Div {
 }
 
 fn field(label: &'static str, state: &Field, disabled: bool) -> Div {
+    labeled(label, Input::new(state).disabled(disabled))
+}
+
+fn labeled(label: &'static str, input: Input) -> Div {
     v_flex()
         .gap(px(5.))
         .min_w_0()
         .child(div().text_size(px(13.)).font_medium().child(label))
-        .child(Input::new(state).aria_label(label).disabled(disabled))
+        .child(input.aria_label(label))
+}
+
+fn arrow(id: &'static str, label: &'static str, disabled: bool) -> Button {
+    Button::new(id)
+        .small()
+        .ghost()
+        .icon(IconName::ChevronDown)
+        .accessibility_label(label)
+        .tooltip(label)
+        .disabled(disabled)
 }
 
 fn section(title: &'static str) -> Div {

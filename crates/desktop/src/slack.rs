@@ -13,6 +13,7 @@ use service::Service;
 
 use crate::cloud::{Cloud, Reach, State};
 use crate::github::Repos;
+use crate::manage::Models;
 use crate::runs::Place;
 use editor::Editor;
 
@@ -107,6 +108,7 @@ pub(crate) struct Integrations {
     service: Service,
     state: State,
     repos: Entity<Repos>,
+    models: Entity<Models>,
     mac: Snapshot,
     cloud: Snapshot,
     selected: Option<Place>,
@@ -127,9 +129,11 @@ impl Integrations {
         service: Service,
         cloud: Cloud,
         repos: Entity<Repos>,
+        models: Entity<Models>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(&models, |_, _, cx| cx.notify()).detach();
         let mut states = cloud.state();
         let state = states.borrow().clone();
         let watching = cx.spawn_in(window, async move |this, cx| {
@@ -175,6 +179,7 @@ impl Integrations {
             service,
             state,
             repos,
+            models,
             mac: Snapshot::default(),
             cloud: Snapshot::default(),
             selected: None,
@@ -477,6 +482,8 @@ impl Integrations {
         };
         let saved = status.config.is_some();
         self.editor = Some(Editor::new(status, self, window, cx));
+        self.models
+            .update(cx, |models, cx| models.reload(false, cx));
         if saved {
             self.list(window, cx);
         }

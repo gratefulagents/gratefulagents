@@ -5,6 +5,7 @@ use std::future::Future;
 
 use anyhow::Result;
 use api::slack::Config;
+use runner_core::model::ModelChoice;
 use serde_json::{Value, json};
 
 use crate::{Web, field, identifier, valid_branch};
@@ -35,7 +36,93 @@ pub struct Options<'a> {
     pub repo: Option<&'a str>,
     pub branch: Option<&'a str>,
     pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
     pub task: String,
+}
+
+/// An explicit override for a new run, not a change to the connection.
+pub struct Choice {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+fn plain(name: &str) -> bool {
+    (1..=128).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        && !crate::sensitive(name)
+}
+
+impl Options<'_> {
+    pub fn overrides(&self) -> bool {
+        self.model.is_some() || self.effort.is_some()
+    }
+
+    pub fn choice(&self, default: &str, listed: &[ModelChoice]) -> Result<Choice, String> {
+        let model = if let Some(given) = self.model {
+            let known: Vec<_> = listed
+                .iter()
+                .filter(|m| plain(&m.id))
+                .map(|m| m.id.clone())
+                .collect();
+            model(given, &known).ok_or_else(|| {
+                if known.is_empty() {
+                    "I couldn’t list your models. Give the model’s whole name.".into()
+                } else {
+                    format!("I don’t know that model. Choose from: {}", known.join(", "))
+                }
+            })?
+        } else {
+            default.to_owned()
+        };
+        let mut effort = self
+            .effort
+            .filter(|e| !e.eq_ignore_ascii_case("default"))
+            .map(str::to_owned);
+        if let Some(wanted) = &effort
+            && let Some(choice) = listed.iter().find(|m| m.id == model)
+        {
+            let levels = choice
+                .levels
+                .iter()
+                .map(|l| l.effort.as_str())
+                .filter(|level| plain(level));
+            let Some(level) = levels.clone().find(|e| e.eq_ignore_ascii_case(wanted)) else {
+                let levels = levels.chain(["default"]).collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "For {model}, choose one reasoning effort: {levels}."
+                ));
+            };
+            effort = Some(level.to_owned());
+        }
+        Ok(Choice { model, effort })
+    }
+}
+
+/// Show only IDs the owner can use in a message, never provider-supplied markup.
+pub fn menu(listed: &[ModelChoice]) -> String {
+    let mut lines = Vec::new();
+    for model in listed.iter().filter(|model| plain(&model.id)) {
+        let levels = model
+            .levels
+            .iter()
+            .map(|l| l.effort.as_str())
+            .filter(|level| plain(level))
+            .collect::<Vec<_>>();
+        lines.push(if levels.is_empty() {
+            format!("`{}`", model.id)
+        } else {
+            format!("`{}`: {}", model.id, levels.join(", "))
+        });
+    }
+    if lines.is_empty() {
+        return "I couldn’t list your models. Check your sign-in and try again.".into();
+    }
+    format!(
+        "Use `model=ID` and optionally `effort=LEVEL` when starting a run.\n{}",
+        lines.join("\n")
+    )
 }
 
 /// A model by its ID, or by part of that, like `opus`. The best and newest
@@ -43,8 +130,12 @@ pub struct Options<'a> {
 pub fn model(given: &str, known: &[String]) -> Option<String> {
     let given = given.to_ascii_lowercase();
     let part = format!("-{given}-");
-    let named = known.iter().find(|id| **id == given);
-    let fits = || known.iter().find(|id| format!("-{id}-").contains(&part));
+    let named = known.iter().find(|id| id.eq_ignore_ascii_case(&given));
+    let fits = || {
+        known
+            .iter()
+            .find(|id| format!("-{id}-").to_ascii_lowercase().contains(&part))
+    };
     // Not every model is known here.
     let whole = given.starts_with("gpt-") || given.starts_with("claude-");
     named
@@ -73,12 +164,14 @@ pub fn options(text: &str) -> Result<Options<'_>, &'static str> {
                 continue;
             }
             if let Some(model) = word.strip_prefix("model=") {
-                let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
-                if !(1..=128).contains(&model.len())
-                    || !model.bytes().all(plain)
-                    || parsed.model.replace(model).is_some()
-                {
+                if !plain(model) || parsed.model.replace(model).is_some() {
                     return Err("Give one model, like model=opus.");
+                }
+                continue;
+            }
+            if let Some(effort) = word.strip_prefix("effort=") {
+                if !plain(effort) || parsed.effort.replace(effort).is_some() {
+                    return Err("Give one reasoning effort, like effort=high.");
                 }
                 continue;
             }
@@ -308,12 +401,51 @@ mod tests {
         for wrong in ["model= x", "model=a model=b x", "model=a/b x"] {
             assert!(options(wrong).is_err(), "{wrong}");
         }
-        let known = ["gpt-6.2-sol", "claude-opus-4-8", "claude-opus-4-6"].map(String::from);
+        let known = [
+            "gpt-6.2-sol",
+            "claude-opus-4-8",
+            "claude-opus-4-6",
+            "gpt-Lab",
+        ]
+        .map(String::from);
         let model = |given| model(given, &known);
         assert_eq!(model("Opus").unwrap(), "claude-opus-4-8");
         assert_eq!(model("claude-opus-4-6").unwrap(), "claude-opus-4-6");
         assert_eq!(model("gpt-6.2").unwrap(), "gpt-6.2-sol");
+        assert_eq!(model("lab").unwrap(), "gpt-Lab");
         assert_eq!(model("claude-new-1").unwrap(), "claude-new-1");
         assert_eq!(model("op"), None);
+    }
+
+    #[test]
+    fn an_effort_is_for_the_requested_model_or_the_default_one() {
+        use runner_core::model::Level;
+
+        let listed = [ModelChoice {
+            id: "claude-new".into(),
+            levels: vec![Level {
+                effort: "deep_thought".into(),
+                ..Level::default()
+            }],
+            ..ModelChoice::default()
+        }];
+        for wrong in ["effort=", "effort=high effort=low", "effort=../bad"] {
+            assert!(options(wrong).is_err(), "{wrong}");
+        }
+        let params = options("Try `effort=low` effort=DEEP_THOUGHT here").unwrap();
+        assert_eq!(params.task, "Try `effort=low` here");
+        let chosen = params.choice("claude-new", &listed).unwrap();
+        assert_eq!(chosen.effort.as_deref(), Some("deep_thought"));
+        let choose = |text| options(text).unwrap().choice("gpt-test", &listed);
+        assert!(choose("model=new effort=low").is_err());
+        assert_eq!(choose("model=new effort=default").unwrap().effort, None);
+        assert_eq!(choose("model=new").unwrap().effort, None);
+        assert_eq!(
+            choose("model=gpt-unlisted effort=fast")
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("fast")
+        );
     }
 }

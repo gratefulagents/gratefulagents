@@ -72,8 +72,7 @@ struct Start<'a> {
     ts: Option<&'a str>,
     repo: &'a str,
     branch: &'a str,
-    /// Another than the one in the settings.
-    model: Option<String>,
+    choice: Option<slack_kit::input::Choice>,
     message: context::Task,
 }
 
