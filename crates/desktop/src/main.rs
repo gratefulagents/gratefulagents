@@ -112,8 +112,9 @@ impl AssetSource for Assets {
         if let Some(logo) = plugins::logo(path) {
             return Ok(Some(logo.into()));
         }
-        if path == "mark.svg" {
-            return Ok(Some(include_bytes!("../mark.svg").into()));
+        if path == "logo.png" {
+            // Orbit at twice the 44-point size, so its fine lines stay sharp.
+            return Ok(Some(include_bytes!("../logo.png").into()));
         }
         if path == "light.svg" {
             return Ok(Some(include_bytes!("../light.svg").into()));
@@ -159,6 +160,8 @@ fn main() -> Result<()> {
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        notify::dock_icon(include_bytes!("../icon.png"));
         theme::init(&service::default_home().unwrap_or_default(), cx);
         bind_keys(cx);
         menus(false, cx);
@@ -335,7 +338,7 @@ impl Render for Failed {
                     .px_6()
                     .pb(theme::BAR)
                     .gap_4()
-                    .child(theme::mark(px(44.), cx))
+                    .child(theme::logo(px(44.)))
                     .child(
                         div()
                             .text_size(px(20.))

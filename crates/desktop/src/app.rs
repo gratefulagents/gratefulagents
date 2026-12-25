@@ -1456,7 +1456,7 @@ impl App {
             .items_center()
             .gap_2()
             .when(alone, |this| {
-                this.pb(px(48.)).child(theme::mark(px(44.), cx).mb_4())
+                this.pb(px(48.)).child(theme::logo(px(44.)).mb_4())
             })
             .child(
                 h_flex()
@@ -1543,7 +1543,7 @@ impl App {
                     .pb(px(56.))
                     .justify_center()
                     .items_center()
-                    .child(theme::mark(px(44.), cx))
+                    .child(theme::logo(px(44.)))
                     .child(
                         div()
                             .pt(px(18.))

@@ -286,10 +286,7 @@ fn example(cx: &App) -> Div {
         .text_size(px(12.))
         .text_color(theme.muted_foreground)
         .child("A");
-    let app = theme::tile(cx)
-        .size(px(26.))
-        .rounded(px(6.))
-        .child(theme::mark(px(14.), cx));
+    let app = div().flex_none().child(theme::logo(px(26.)));
     let message = |tile: Div, name: &'static str, said: Div| {
         h_flex().items_start().gap(px(10.)).child(tile).child(
             v_flex()

@@ -36,11 +36,11 @@ function el(tag, props, ...children) {
   return made;
 }
 
-function icon(name, more = "") {
+function icon(name) {
   const make = (tag) => document.createElementNS("http://www.w3.org/2000/svg", tag);
   const [svg, use] = [make("svg"), make("use")];
   use.setAttribute("href", `#${name}`);
-  svg.setAttribute("class", `icon ${name} ${more}`);
+  svg.setAttribute("class", `icon ${name}`);
   svg.setAttribute("aria-hidden", "true");
   svg.append(use);
   return svg;
@@ -173,12 +173,12 @@ function door(title, { text = "", problem = "", connect = false, retry = false }
   $("reach").hidden = true;
   $("door").hidden = false;
   $("door-title").textContent = title;
+  if (title === "Connecting") $("door-title").prepend(icon("turning"));
   $("door-text").textContent = text;
   $("door-problem").textContent = problem;
   $("door-problem").hidden = !problem;
   $("connect").hidden = !connect;
   $("retry").hidden = !retry;
-  $("door").querySelector(".mark").classList.toggle("turning", title === "Connecting");
 }
 
 function locked(problem) {
@@ -282,8 +282,8 @@ function renew(page) {
 
 function item({ id, title, project, status, asks, words, updated_at }) {
   const sign = () => {
-    if (asks) return icon("mark", "needs");
-    if (status === "running") return icon("mark", "turning");
+    if (asks) return icon("needs");
+    if (status === "running") return icon("turning");
     if (status === "failed") return icon("failed");
     return ["interrupted", "limit"].includes(status) && icon("interrupted");
   };
@@ -593,7 +593,7 @@ function converse(id) {
 
   function call({ id: key, state, verb, what, code, note, refused, now, opens: more, images }) {
     const sign = () => {
-      if (state === "now") return icon("mark", "turning");
+      if (state === "now") return icon("turning");
       if (["next", "failed", "refused", "interrupted"].includes(state)) return icon(state);
       return more ? icon("more") : el("span", { className: "icon" });
     };
@@ -672,7 +672,7 @@ function converse(id) {
     return el(
       "section",
       { className: "asked" },
-      el("h3", {}, icon("mark", "needs"), asks),
+      el("h3", {}, icon("needs"), asks),
       here && el("p", { className: "about" }, where),
       text(scope),
       patch && changes(patch),
@@ -821,8 +821,8 @@ function begin() {
     for (const pick of picks()) pick.disabled = starts;
     const starting = copy ? `Making a copy of ${folder?.name}…` : "Starting…";
     $("task").textContent = starts ? starting : "What should get done?";
+    if (starts) $("task").prepend(icon("turning"));
     $("where").textContent = where(now);
-    $("fresh").querySelector(".mark").classList.toggle("turning", starts);
   }
 
   async function send(text) {

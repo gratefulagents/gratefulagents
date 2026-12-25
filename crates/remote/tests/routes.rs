@@ -254,7 +254,9 @@ async fn the_page_loads_nothing_from_elsewhere() {
         ("/app.js", "text/javascript", "no-cache"),
         ("/worker.js", "text/javascript", "no-cache"),
         ("/app.webmanifest", "application/manifest+json", "no-cache"),
+        ("/favicon.ico", "image/x-icon", "no-cache"),
         ("/icon.png", "image/png", "no-cache"),
+        ("/icon-192.png", "image/png", "no-cache"),
         ("/icon-large.png", "image/png", "no-cache"),
         ("/remote/runs", "application/json", "no-store"),
     ] {

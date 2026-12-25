@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 256 256">
+  <title>Orbit</title>
+  <defs>
+    <g id="side">
+      <path fill="#121212" stroke="#b6bdc6" stroke-width="9" d="M98 108H60c-17 0-26 11-26 27s10 27 26 27h38Z"/>
+      <path stroke="#86aee0" stroke-width="9" stroke-linecap="round" d="M51 132v6m15-6v6"/>
+    </g>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#121212"/>
+  <g fill="none" stroke="#ededed" stroke-width="10" stroke-linecap="round">
+    <path d="M90 214a94 94 0 1 1 76 0"/>
+    <path d="M128 11v49M45 45l27 27m139-27-27 27M11 128h22m190 0h22M45 211l16-16m150 16-16-16"/>
+  </g>
+  <circle cx="128" cy="66" r="11" fill="#86aee0"/>
+  <use xlink:href="#side"/>
+  <use xlink:href="#side" transform="translate(256 0) scale(-1 1)"/>
+  <rect x="80" y="93" width="96" height="76" rx="34" fill="#121212" stroke="#ededed" stroke-width="10"/>
+  <path stroke="#86aee0" stroke-width="12" stroke-linecap="round" d="M112 124v14m32-14v14"/>
+  <path fill="#86aee0" d="M130 183h20l-18 21h22l-46 44 14-32h-20Z"/>
+</svg>

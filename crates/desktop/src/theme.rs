@@ -70,13 +70,8 @@ pub fn switch(cx: &mut App) -> std::io::Result<()> {
     std::fs::write(file, mode.name())
 }
 
-/// The app's own mark: a ring that opens where something new starts.
-pub fn mark(size: Pixels, cx: &App) -> Svg {
-    svg()
-        .path("mark.svg")
-        .flex_none()
-        .size(size)
-        .text_color(cx.theme().muted_foreground.opacity(0.55))
+pub fn logo(size: Pixels) -> Img {
+    img("logo.png").flex_none().size(size)
 }
 
 /// That something is at work. GPUI turns it in the picture it already has, as

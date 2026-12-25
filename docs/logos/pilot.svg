@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 256 256">
+  <title>Pilot</title>
+  <defs>
+    <path id="handle" d="M-8-70v-21q-8-16 8-28 16 12 8 28v21Z"/>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#121212"/>
+  <g fill="#ededed" transform="translate(128 128)">
+    <use xlink:href="#handle"/>
+    <use xlink:href="#handle" transform="rotate(45)"/>
+    <use xlink:href="#handle" transform="rotate(90)"/>
+    <use xlink:href="#handle" transform="rotate(135)"/>
+    <use xlink:href="#handle" transform="rotate(225)"/>
+    <use xlink:href="#handle" transform="rotate(270)"/>
+    <use xlink:href="#handle" transform="rotate(315)"/>
+    <path d="M-48 74a88 88 0 1 1 96 0L38 58a69 69 0 1 0-76 0Z"/>
+    <path d="M0-55c-35 0-56 20-56 51 0 28 19 45 44 49l-19 33h30l-17 43 47-59H8l12-19C43 37 56 21 56-4c0-31-21-51-56-51Z"/>
+    <rect x="-42" y="-27" width="84" height="46" rx="23" fill="#121212"/>
+    <g fill="#86aee0">
+      <circle cx="-16" cy="-4" r="9"/>
+      <circle cx="16" cy="-4" r="9"/>
+    </g>
+  </g>
+</svg>

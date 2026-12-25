@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 256 256">
+  <title>Crew</title>
+  <defs>
+    <g id="mate">
+      <path fill="#ededed" d="M54 100c-28 0-46 16-46 41 0 28 24 49 66 49h29l-8-60c-2-19-18-30-41-30Z"/>
+      <rect x="21" y="125" width="65" height="36" rx="18" fill="#121212"/>
+      <path stroke="#ededed" stroke-width="10" stroke-linecap="round" d="M36 140v6m17-6v6"/>
+    </g>
+  </defs>
+  <rect width="256" height="256" rx="56" fill="#121212"/>
+  <g fill="none" stroke="#ededed" stroke-width="15" stroke-linecap="round">
+    <path d="M72 84a57 57 0 0 1 112 0"/>
+    <path d="M128 16v60M73 39l38 38m72-38-38 38"/>
+  </g>
+  <use xlink:href="#mate"/>
+  <use xlink:href="#mate" transform="translate(256 0) scale(-1 1)"/>
+  <path fill="#ededed" stroke="#121212" stroke-width="18" stroke-linejoin="round" paint-order="stroke" d="M128 76c-34 0-56 20-56 51 0 27 16 45 41 51l-17 27h27l-15 36 53-49h-27l12-15c23-6 38-24 38-50 0-31-22-51-56-51Z"/>
+  <rect x="84" y="103" width="88" height="51" rx="25.5" fill="#121212"/>
+  <path stroke="#ededed" stroke-width="14" stroke-linecap="round" d="M112 123v11m32-11v11"/>
+</svg>

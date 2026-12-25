@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="512" height="512" viewBox="0 0 256 256">
+  <title>Night watch</title>
+  <defs>
+    <linearGradient id="steel" x2="0" y2="1">
+      <stop stop-color="#858e9a"/>
+      <stop offset="1" stop-color="#282c31"/>
+    </linearGradient>
+    <linearGradient id="blue" x2="0" y2="1">
+      <stop stop-color="#384959"/>
+      <stop offset="1" stop-color="#86aee0"/>
+    </linearGradient>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset="1" stop-color="#c6cdd6"/>
+    </linearGradient>
+    <path id="spoke" d="M-4 0v-42q-2-7 4-14 6 7 4 14V0Z"/>
+    <g id="wing">
+      <g fill="url(#shell)" stroke="#0d0f12" stroke-width="5" stroke-linejoin="round">
+        <path d="M47 124q-5-27 26-31-14 11-6 27Z"/>
+        <path d="M44 158q8 24 49 45l10-46Z"/>
+        <path d="M68 114c-20 0-34 14-34 32 0 17 18 33 34 33s34-16 34-33c0-18-14-32-34-32Z"/>
+      </g>
+      <path fill="#0d0f12" d="M68 135c-12 0-25-3-25 13s13 14 25 14 26 2 26-14-14-13-26-13Z"/>
+      <g fill="#86aee0">
+        <circle cx="55" cy="148.5" r="5.5"/>
+        <circle cx="73.5" cy="148.5" r="5.5"/>
+      </g>
+    </g>
+  </defs>
+  <circle cx="128" cy="128" r="126" fill="#0d0f12"/>
+  <path fill="url(#steel)" d="M80 17C38 54 21 110 42 155q17 41 65 59l-16 14 16 19A121 121 0 0 1 80 17Z"/>
+  <path fill="url(#blue)" d="M176 17c42 37 59 93 38 138q-17 41-65 59l16 14-16 19a121 121 0 0 0 27-230Z"/>
+  <g transform="translate(128 65)" fill="#ededed">
+    <circle r="37" fill="none" stroke="#ededed" stroke-width="9"/>
+    <use xlink:href="#spoke"/>
+    <use xlink:href="#spoke" transform="rotate(45)"/>
+    <use xlink:href="#spoke" transform="rotate(90)"/>
+    <use xlink:href="#spoke" transform="rotate(135)"/>
+    <use xlink:href="#spoke" transform="rotate(180)"/>
+    <use xlink:href="#spoke" transform="rotate(225)"/>
+    <use xlink:href="#spoke" transform="rotate(270)"/>
+    <use xlink:href="#spoke" transform="rotate(315)"/>
+    <circle r="17"/>
+    <circle r="7" fill="#0d0f12"/>
+  </g>
+  <use xlink:href="#wing"/>
+  <use xlink:href="#wing" transform="translate(256 0) scale(-1 1)"/>
+  <path fill="url(#shell)" stroke="#0d0f12" stroke-width="6" d="M99 163q-15 12-11 40l10 4 12-44Zm58 0q15 12 11 40l-10 4-12-44Z"/>
+  <path fill="#ededed" d="M105 166q-9 19-3 42l14 4-15 15 17 6-8 16 44-28-18-6 18-17q2-17-5-32Z"/>
+  <path fill="url(#shell)" stroke="#0d0f12" stroke-width="6" d="M128 106c-25 0-41 17-41 40 0 22 22 41 41 41s41-19 41-41c0-23-16-40-41-40Z"/>
+  <path fill="#0d0f12" d="M128 130c-14 0-32-4-32 17s18 17 32 17 32 4 32-17-18-17-32-17Z"/>
+  <g fill="#a4d6ff">
+    <circle cx="115" cy="147" r="7.5"/>
+    <circle cx="141" cy="147" r="7.5"/>
+  </g>
+  <circle cx="128" cy="128" r="126" fill="none" stroke="#34393f" stroke-width="2"/>
+</svg>

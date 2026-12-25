@@ -187,41 +187,32 @@ pub fn tell(run: &Listed, news: &'static str, window: &Window, cx: &mut App) {
     });
 }
 
+/// Even when started without an app bundle, as with `cargo run`.
+#[cfg(target_os = "macos")]
+pub fn dock_icon(png: &[u8]) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+
+    let main = MainThreadMarker::new().expect("GPUI starts on the main thread");
+    if let Some(icon) = NSImage::initWithData(main.alloc(), &NSData::with_bytes(png)) {
+        let app = NSApplication::sharedApplication(main);
+        // SAFETY: the image is non-null and this is the main thread.
+        unsafe { app.setApplicationIconImage(Some(&icon)) };
+    }
+}
+
 /// Show `count` on the app's Dock icon, or nothing for none.
 #[cfg(target_os = "macos")]
 pub fn badge(count: usize) {
-    use std::ffi::{CString, c_char, c_void};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::NSString;
 
-    type Object = *mut c_void;
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> Object;
-        fn sel_registerName(name: *const c_char) -> Object;
-        fn objc_msgSend();
-    }
-    let label = (count > 0).then(|| CString::new(count.to_string()).expect("digits"));
-    // SAFETY: each message is sent with the types its method takes, on the
-    // main thread, where the app's own work runs.
-    unsafe {
-        let send = objc_msgSend as unsafe extern "C" fn();
-        let ask: unsafe extern "C" fn(Object, Object) -> Object = std::mem::transmute(send);
-        let with_text: unsafe extern "C" fn(Object, Object, *const c_char) -> Object =
-            std::mem::transmute(send);
-        let with: unsafe extern "C" fn(Object, Object, Object) = std::mem::transmute(send);
-        let app = ask(
-            objc_getClass(c"NSApplication".as_ptr()),
-            sel_registerName(c"sharedApplication".as_ptr()),
-        );
-        let tile = ask(app, sel_registerName(c"dockTile".as_ptr()));
-        let text = match &label {
-            Some(label) => with_text(
-                objc_getClass(c"NSString".as_ptr()),
-                sel_registerName(c"stringWithUTF8String:".as_ptr()),
-                label.as_ptr(),
-            ),
-            None => std::ptr::null_mut(),
-        };
-        with(tile, sel_registerName(c"setBadgeLabel:".as_ptr()), text);
+    if let Some(main) = MainThreadMarker::new() {
+        let tile = NSApplication::sharedApplication(main).dockTile();
+        let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
+        tile.setBadgeLabel(label.as_deref());
     }
 }
 

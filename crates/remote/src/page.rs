@@ -13,7 +13,7 @@ use crate::hex;
 
 const HTML: &str = include_str!("page/index.html");
 /// The rest of it, by the address and the type of each.
-const FILES: [(&str, &str, &[u8]); 6] = [
+const FILES: [(&str, &str, &[u8]); 8] = [
     ("/app.css", "text/css", include_bytes!("page/app.css")),
     ("/app.js", "text/javascript", include_bytes!("page/app.js")),
     (
@@ -26,7 +26,17 @@ const FILES: [(&str, &str, &[u8]); 6] = [
         "application/manifest+json",
         include_bytes!("page/app.webmanifest"),
     ),
+    (
+        "/favicon.ico",
+        "image/x-icon",
+        include_bytes!("page/favicon.ico"),
+    ),
     ("/icon.png", "image/png", include_bytes!("page/icon.png")),
+    (
+        "/icon-192.png",
+        "image/png",
+        include_bytes!("page/icon-192.png"),
+    ),
     (
         "/icon-large.png",
         "image/png",

@@ -2,7 +2,7 @@
 // when the Mac cannot be reached, and takes notifications while it is closed.
 // Of a run it never keeps more than its id.
 
-const FILES = ["/", "/app.css", "/app.js", "/app.webmanifest", "/icon.png"];
+const FILES = ["/", "/app.css", "/app.js", "/app.webmanifest", "/favicon.ico", "/icon.png"];
 
 // How long a Mac that may be asleep gets to answer.
 const PATIENCE = 4000;
