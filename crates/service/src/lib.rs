@@ -853,12 +853,7 @@ impl Service {
         let rules = rules.unwrap_or_default();
         let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
             service: self.clone(),
-            workspace: workspace.clone(),
-            folder: run.folder().map(Path::to_owned),
-            about: match &run.worktree {
-                Some(worktree) => Some(worktree.about()),
-                None => run.plain.then(|| plain::ABOUT.to_owned()),
-            },
+            run: run.clone(),
         });
         let subagent_names = run.subagent_names.clone();
         let agent = {

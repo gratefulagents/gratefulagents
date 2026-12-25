@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use api::{
     Code, Error, PushSetup, PushSignIn, Relay, Result, Runner, RunnerSetup, Setup, SetupChange,
-    SetupStatus, allowed, no_server, not_allowed, reachable,
+    SetupStatus, approved, no_server, reachable,
 };
 use runner_core::setup::Change;
 use sqlx::{PgExecutor, PgPool};
@@ -205,13 +205,11 @@ impl Kept {
     ) -> Result<RunnerSetup> {
         let id = run_id(&runner.run)?;
         let mut tx = runs::begin(pool).await?;
-        runs::lock(&mut tx, id).await?.leads(runner)?;
+        let state = runs::lock(&mut tx, id).await?;
+        state.leads(runner)?;
         let events = runs::events_after(&mut tx, id, 0).await?;
         let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
-        let calls = allowed(&events, &change);
-        if calls.is_empty() {
-            return Err(not_allowed());
-        }
+        let (calls, automation) = approved(&state.run, &events, &change)?;
         let mut unmade = None;
         for call in calls {
             let made = sqlx::query(
@@ -231,6 +229,11 @@ impl Kept {
         // Made already, for each call that asked for it.
         if unmade.is_none() {
             return self.runner_of(&mut *tx, kept).await;
+        }
+        if let Some(automation) = automation {
+            let runner = self.runner_of(&mut *tx, kept).await?;
+            crate::automations::change_in(tx, automation).await?;
+            return Ok(runner);
         }
         let (mut setup, values) = kept.unwrap_or_default();
         setup

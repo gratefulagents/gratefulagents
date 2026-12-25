@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use api::automation::{self, Action, Automation, Change, Occurrence, Spec, Target};
 use futures_util::{StreamExt, stream};
+use runner_core::setup::{Schedule, Where};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 use tokio_util::sync::CancellationToken;
@@ -16,7 +17,7 @@ use uuid::Uuid;
 use crate::db::{Db, NewRun, now};
 use crate::git::{self, Repo};
 use crate::worktree::{Source, head_at_root};
-use crate::{Service, Worktree, lock};
+use crate::{Run, Service, Worktree, lock};
 
 fn read(row: SqliteRow) -> Result<Automation> {
     Ok(Automation {
@@ -84,6 +85,35 @@ async fn check_target(spec: &mut Spec) -> Result<()> {
     Ok(())
 }
 
+impl Run {
+    pub(crate) async fn automation(&self, schedule: &Schedule) -> Result<Spec> {
+        // Never schedule work in the temporary folder that goes with this run.
+        let target = match (schedule.target, self.folder()) {
+            (Where::Empty, _) | (Where::Current, None) => Target::Empty,
+            (_, None) => {
+                bail!("This run has no project. Start a run in the folder you want to use.")
+            }
+            (kind, Some(folder)) => {
+                let folder = folder
+                    .to_str()
+                    .context("The folder’s name is not valid text.")?
+                    .to_owned();
+                if kind == Where::Worktree || (kind == Where::Current && self.worktree.is_some()) {
+                    Target::Worktree {
+                        folder,
+                        branch: "HEAD".into(),
+                    }
+                } else {
+                    Target::Folder { folder }
+                }
+            }
+        };
+        let mut spec = Spec::proposed(schedule, target, &self.model, self.effort.clone())?;
+        check_target(&mut spec).await?;
+        Ok(spec)
+    }
+}
+
 impl Service {
     pub async fn automations(&self) -> Result<Vec<Automation>> {
         let mut tx = self.0.db.pool().begin().await?;
@@ -122,6 +152,12 @@ impl Service {
         if let Action::Save { spec } = &mut change.action {
             check_target(spec).await?;
         }
+        self.write_automation(change).await
+    }
+
+    /// Keep the checked path. Resolving it again after checking the user's
+    /// approval could follow a changed symlink to another project.
+    pub(crate) async fn write_automation(&self, change: Change) -> Result<()> {
         let mut tx = self.0.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let before = current(&mut tx, &change.id).await?;
         if let Action::Run { run } = &change.action {

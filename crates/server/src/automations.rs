@@ -73,8 +73,12 @@ pub(crate) async fn list(pool: &PgPool) -> Result<Vec<Automation>> {
 }
 
 pub(crate) async fn change(pool: &PgPool, change: Change) -> Result<()> {
+    change_in(runs::begin(pool).await?, change).await
+}
+
+/// Commit the schedule together with the agent's use of its approval, if any.
+pub(crate) async fn change_in(mut tx: Tx, change: Change) -> Result<()> {
     let id: Uuid = change.id.parse().map_err(Error::internal)?;
-    let mut tx = runs::begin(pool).await?;
     let current = sqlx::query_as::<_, Saved>("SELECT * FROM automations WHERE id = $1 FOR UPDATE")
         .bind(id)
         .fetch_optional(&mut *tx)

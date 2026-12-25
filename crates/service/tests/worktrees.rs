@@ -210,6 +210,34 @@ async fn gone(path: &Path) {
 }
 
 #[tokio::test]
+async fn an_automation_in_a_copy_uses_the_original_repository() {
+    let arguments = json!({
+        "change":"create_automation", "name":"Tests", "prompt":"Run the tests.",
+        "cron":"0 2 * * *", "timezone":"UTC", "branch":"main"
+    });
+    let schedule = reply(json!({
+        "type":"function_call", "id":"fc_c", "call_id":"c", "name":"change_setup",
+        "arguments":arguments.to_string(), "status":"completed"
+    }));
+    let fixture = Fixture::new([schedule, says("Scheduled.")]).await;
+    let (run, _) = fixture.start().await;
+    let service = &fixture.service;
+    service
+        .answer(&run.id, "c", runner_core::event::Answer::Once)
+        .await
+        .unwrap();
+    assert_eq!(fixture.over(&run).await.status, Status::Done);
+    let all = service.automations().await.unwrap();
+    assert_eq!(
+        all[0].spec.target,
+        api::automation::Target::Worktree {
+            folder: fixture.web().to_str().unwrap().into(),
+            branch: "main".into()
+        }
+    );
+}
+
+#[tokio::test]
 async fn a_run_in_a_copy_leaves_the_folder_alone_and_its_work_gets_to_a_branch() {
     let fixture = Fixture::new([
         shell("echo two >> README.md && echo new > added.txt && git status --short && git diff"),

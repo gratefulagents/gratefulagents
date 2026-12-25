@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
 use runner_core::connectors;
+use runner_core::event::Place;
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::model::ModelChoice;
 use runner_core::rules::Rule;
-use runner_core::setup::{self as agent, Change, Defaults, Setup};
+use runner_core::setup::{self as agent, Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
 
@@ -59,12 +60,7 @@ fn read_instructions(file: &Path) -> Result<Option<String>> {
 
 pub(crate) struct RunSetup {
     pub(crate) service: Service,
-    pub(crate) workspace: PathBuf,
-    /// The user's own folder, which the workspace can be a copy of. None if
-    /// they chose none: there is no project then.
-    pub(crate) folder: Option<PathBuf>,
-    /// What the agent has to know of the workspace, if it is not that folder.
-    pub(crate) about: Option<String>,
+    pub(crate) run: crate::Run,
 }
 
 const NO_PROJECT: &str = "this run has no folder, so there is no project to allow a command in";
@@ -72,7 +68,7 @@ const NO_PROJECT: &str = "this run has no folder, so there is no project to allo
 impl RunSetup {
     /// The workspace, if a project is in it.
     fn project(&self) -> Option<&Path> {
-        self.folder.as_ref().map(|_| &*self.workspace)
+        self.run.folder().map(|_| Path::new(&self.run.workspace))
     }
 }
 
@@ -192,8 +188,9 @@ impl Service {
             } => self.write_skill(name, description, text, files),
             Change::RemoveSkill { name } if !self.skills_dir().join(name).exists() => Ok(()),
             Change::RemoveSkill { name } => self.remove_skill(name),
-            // Never made in the cloud, so there is nothing to make here.
-            Change::Connect { .. }
+            // Cloud schedules stay in the cloud. The rest are Mac-only.
+            Change::CreateAutomation(_)
+            | Change::Connect { .. }
             | Change::SignIn { .. }
             | Change::SetDefaults { .. }
             | Change::AllowCommand { .. }
@@ -225,7 +222,7 @@ impl Setup for RunSetup {
     async fn show(&self) -> Result<String> {
         let service = &self.service;
         let project = self.project();
-        let servers = service.servers_in(project, self.folder.as_deref())?;
+        let servers = service.servers_in(project, self.run.folder())?;
         let and_project = |file: Option<PathBuf>| match file {
             Some(file) => format!(", this project's in {}", file.display()),
             None => String::new(),
@@ -304,6 +301,10 @@ impl Setup for RunSetup {
             service.available_model(service.defaults()?.model()),
             service.settings_file().display()
         ));
+        text.push_str(&format!(
+            "\nThis Mac’s time zone: {}.\n",
+            api::automation::local_timezone()
+        ));
         let file = service.instructions_file();
         let standing = self.instructions().await?;
         text.push_str(&format!(
@@ -346,7 +347,11 @@ impl Setup for RunSetup {
         Ok(names.iter().filter(|name| !given(name)).cloned().collect())
     }
 
-    async fn change(&self, change: &Change) -> Result<()> {
+    async fn preview(&self, schedule: &Schedule) -> Result<(String, String)> {
+        Ok(self.run.automation(schedule).await?.preview(Place::Mac)?)
+    }
+
+    async fn change(&self, change: &Change, call_id: &str) -> Result<()> {
         let service = &self.service;
         match change {
             Change::Connect { name } => {
@@ -380,12 +385,24 @@ impl Setup for RunSetup {
                 model: Some(model.clone()),
                 ..service.defaults()?
             }),
+            Change::CreateAutomation(schedule) => {
+                let spec = self.run.automation(schedule).await?;
+                let events = service.all_events(&self.run.id).await?;
+                let calls = api::allowed(&events, change, Some(&spec.scope(Place::Mac)));
+                anyhow::ensure!(
+                    calls.iter().any(|id| id == call_id),
+                    "The automation settings changed since you were asked. Nothing was saved."
+                );
+                service
+                    .write_automation(api::automation::Change::create(spec))
+                    .await
+            }
             Change::AllowCommand { .. } => {
                 let rules = change.rules().context("the command cannot be covered")?;
-                service.add_rules(self.folder.as_deref().context(NO_PROJECT)?, rules)
+                service.add_rules(self.run.folder().context(NO_PROJECT)?, rules)
             }
             Change::ForgetCommand { command } => {
-                let folder = self.folder.as_deref().context(NO_PROJECT)?;
+                let folder = self.run.folder().context(NO_PROJECT)?;
                 let rules = service.rules(folder)?;
                 let rule = rules.iter().find(|rule| rule.shown() == *command);
                 service.remove_rule(folder, rule.context("it is not there any more")?)
@@ -417,12 +434,15 @@ impl Setup for RunSetup {
     }
 
     async fn rules(&self) -> Result<Vec<Rule>> {
-        let folder = self.folder.as_deref();
+        let folder = self.run.folder();
         folder.map_or(Ok(Vec::new()), |folder| self.service.rules(folder))
     }
 
     fn about_workspace(&self) -> Option<String> {
-        self.about.clone()
+        match &self.run.worktree {
+            Some(worktree) => Some(worktree.about()),
+            None => self.run.plain.then(|| crate::plain::ABOUT.to_owned()),
+        }
     }
 
     fn refuses(&self, change: &Change) -> Option<String> {
@@ -430,11 +450,11 @@ impl Setup for RunSetup {
             change,
             Change::AllowCommand { .. } | Change::ForgetCommand { .. }
         );
-        (of_project && self.folder.is_none()).then(|| NO_PROJECT.into())
+        (of_project && self.run.folder().is_none()).then(|| NO_PROJECT.into())
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
-        let usable = self.service.usable(self.project(), self.folder.as_deref());
+        let usable = self.service.usable(self.project(), self.run.folder());
         Ok(usable
             .into_iter()
             .find(|(started, _)| started == name)

@@ -1,6 +1,10 @@
 # Schedule a run
 
-Open **Automations** in the sidebar. Choose **New automation** or start from an example. Give it a name, a prompt and a place to work. Choose a schedule and a model, check the next run time, then choose **Create automation**. Saving schedules the first run; **Run now** starts one immediately.
+Start a run and ask the agent, for example: **“Every weekday at 9 AM New York time, review the last 24 hours of commits in this project and flag possible regressions. Don’t edit files.”** Check the proposed prompt, schedule and workspace, then choose **Allow** to save it. Nothing is scheduled if you decline.
+
+The automation uses the run’s model and runs on the same Mac or cloud server. Start in the project you want, or use a run without a folder for tasks that don’t need one. In a separate copy, the automation starts from the original repository’s committed files, not this run’s changes.
+
+To set one up by hand, open **Automations** in the sidebar. Choose **New automation** or start from an example. Give it a name, a prompt and a place to work. Choose a schedule and a model, check the next run time, then choose **Create automation**. Saving schedules the first run; **Run now** starts one immediately.
 
 Each run starts a new conversation. Include enough context for the agent to work without the previous conversation. The usual sandbox, permission checks and model usage limits apply. Use connected services for credentials, not a token in a prompt or repository address.
 

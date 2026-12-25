@@ -347,6 +347,7 @@ impl Line {
                         ("Saving the skill", "Saved the skill", "save the skill"),
                         name,
                     ),
+                    "create_automation" => (("Scheduling", "Scheduled", "schedule"), name),
                     "set_defaults" => {
                         let verbs = (
                             "Setting the model of new runs to",

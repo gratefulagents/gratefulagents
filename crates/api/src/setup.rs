@@ -17,14 +17,14 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderName, header};
 use axum::response::{IntoResponse, Response};
-use runner_core::event::{Answer, Answerer, Event};
+use runner_core::event::{Answer, Answerer, Event, Place};
 use runner_core::mcp::{self, Server};
 use runner_core::public::Unreached;
 use runner_core::setup::{self, Change};
 use runner_core::skills;
 use serde::{Deserialize, Serialize};
 
-use crate::{Code, Error, Result};
+use crate::{Code, Error, Result, Run, automation};
 
 /// The largest setup a server keeps: skills are text, and every request of
 /// every run in the cloud carries the instructions.
@@ -304,6 +304,7 @@ impl Setup {
                     bail!("there is no skill named {name}");
                 }
             }
+            Change::CreateAutomation(_) => bail!("Automations are not part of the synced setup."),
             Change::Connect { .. }
             | Change::SignIn { .. }
             | Change::SetDefaults { .. }
@@ -325,10 +326,29 @@ pub fn cloud_refuses() -> &'static str {
      this Mac, which a run in the cloud cannot reach."
 }
 
+/// A cloud automation stays on the server. Resolve the same settings the
+/// user saw before consuming their approval, even if the run has changed.
+pub fn approved(
+    run: &Run,
+    events: &[Event],
+    change: &Change,
+) -> Result<(Vec<String>, Option<automation::Change>)> {
+    let spec = match change {
+        Change::CreateAutomation(schedule) => Some(automation::Spec::in_cloud(schedule, run)?),
+        _ => None,
+    };
+    let scope = spec.as_ref().map(|spec| spec.scope(Place::Cloud));
+    let calls = allowed(events, change, scope.as_deref());
+    if calls.is_empty() {
+        return Err(not_allowed());
+    }
+    Ok((calls, spec.map(automation::Change::create)))
+}
+
 /// The calls in `events` that asked for exactly `change` and that the user
 /// allowed, latest first: only their own answer to that very call counts,
 /// and none in what they undid.
-pub fn allowed(events: &[Event], change: &Change) -> Vec<String> {
+pub fn allowed(events: &[Event], change: &Change, scope: Option<&str>) -> Vec<String> {
     // What the user undid counts for nothing.
     let events = &runner_core::event::kept(events)[..];
     let mut found = Vec::new();
@@ -339,7 +359,7 @@ pub fn allowed(events: &[Event], change: &Change) -> Vec<String> {
         let asking = calls.iter().filter(|call| call.name == setup::CHANGE);
         for call in asking {
             let same = setup::parse(call).is_ok_and(|asked| asked == *change);
-            if same && answered(&events[at + 1..], &call.id) {
+            if same && answered(&events[at + 1..], &call.id, scope) {
                 found.push(call.id.clone());
             }
         }
@@ -349,11 +369,18 @@ pub fn allowed(events: &[Event], change: &Change) -> Vec<String> {
 
 /// Whether the user said yes when asked about the call `call_id`, in
 /// `events`, which follow the reply that made it.
-fn answered(events: &[Event], call_id: &str) -> bool {
+fn answered(events: &[Event], call_id: &str, scope: Option<&str>) -> bool {
     let mut asked = false;
     for event in events {
         match event {
-            Event::Asked { call_id: id, .. } if id == call_id => asked = true,
+            Event::Asked {
+                call_id: id,
+                tool,
+                scope: shown,
+                ..
+            } if id == call_id => {
+                asked = tool == setup::CHANGE && scope.is_none_or(|scope| scope == shown);
+            }
             Event::Answered {
                 call_id: id,
                 answer,
@@ -527,15 +554,16 @@ mod tests {
                 reason: None,
             },
         ];
-        assert_eq!(allowed(&events, &change), ["c1"]);
+        assert_eq!(allowed(&events, &change, None), ["c1"]);
+        assert!(allowed(&events, &change, Some("other settings")).is_empty());
         events.push(Event::Undone {
             from: 1,
             files: Vec::new(),
             tree: None,
         });
-        assert!(allowed(&events, &change).is_empty());
+        assert!(allowed(&events, &change, None).is_empty());
         events.push(Event::Redone);
-        assert_eq!(allowed(&events, &change), ["c1"]);
+        assert_eq!(allowed(&events, &change, None), ["c1"]);
     }
 
     #[tokio::test]

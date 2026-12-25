@@ -1,5 +1,5 @@
 //! The gratefulagents setup, as the agent sees and changes it when the user asks:
-//! their MCP servers, their standing instructions, their skills and the model
+//! their MCP servers, standing instructions, skills, automations and the model
 //! new runs use, through the tools `setup` and `change_setup`.
 //!
 //! Every change is the user's to answer: the reviewer never answers one, and
@@ -51,7 +51,9 @@ pub trait Setup: Send + Sync {
     async fn missing(&self, names: &[String]) -> Result<Vec<String>>;
     /// Make `change`, which the user allowed. A sign-in returns once the
     /// user has signed in.
-    async fn change(&self, change: &Change) -> Result<()>;
+    async fn change(&self, change: &Change, call_id: &str) -> Result<()>;
+    /// The exact schedule and the question to show before saving it here.
+    async fn preview(&self, schedule: &Schedule) -> Result<(String, String)>;
     /// How the server `name` starts in this run now: None if there is no
     /// such server, or why it may not start.
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>>;
@@ -100,6 +102,29 @@ impl Defaults {
             .as_deref()
             .unwrap_or(crate::chatgpt::DEFAULT_MODEL)
     }
+}
+
+/// An agent can schedule work in this run's project, not choose another path.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Schedule {
+    pub name: String,
+    pub prompt: String,
+    pub cron: String,
+    pub timezone: String,
+    #[serde(default)]
+    pub target: Where,
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Where {
+    #[default]
+    Current,
+    Empty,
+    Folder,
+    Worktree,
 }
 
 /// One change, as the model asks for it.
@@ -151,6 +176,7 @@ pub enum Change {
     SetDefaults {
         model: String,
     },
+    CreateAutomation(Schedule),
     /// Always let a command run outside the sandbox in this project.
     AllowCommand {
         command: String,
@@ -188,17 +214,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
     vec![
         tool(
             SHOW,
-            "Show the current setup (MCP servers, standing instructions, skills, defaults) and \
-             a guide to using and configuring gratefulagents. Call it before answering questions \
-             about gratefulagents or changing its setup.",
+            "Show setup and guide. Call before answering questions about gratefulagents, changing setup or scheduling runs.",
             json!({"type": "object", "properties": {}}),
         ),
         tool(
             CHANGE,
             &format!(
-                "Ask the user to approve one change to the gratefulagents setup. They see exactly \
-                 what would be saved. If their request needs one of these services and you have \
-                 no tools for it, offer it with connect: {directory}."
+                "Ask approval for one change. Use create_automation for recurring runs. \
+                 If a needed service lacks tools, offer it with connect: {directory}."
             ),
             json!({
                 "type": "object",
@@ -208,10 +231,15 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "enum": [
                             "connect", "add_server", "remove_server", "switch_server", "sign_in",
                             "remember", "forget", "write_skill", "remove_skill", "set_defaults",
-                            "allow_command", "forget_command",
+                            "allow_command", "forget_command", "create_automation",
                         ],
                     },
-                    "name": {"type": "string", "description": "The service, server or skill."},
+                    "name": {"type": "string"},
+                    "prompt": {"type": "string", "description": "create_automation: task for each fresh run. Also give name, cron and timezone."},
+                    "cron": {"type": "string"},
+                    "timezone": {"type": "string"},
+                    "target": {"type": "string", "enum": ["current", "empty", "folder", "worktree"]},
+                    "branch": {"type": "string"},
                     "server": {
                         "type": "object",
                         "description": "add_server: a command, or a url. Write each secret as ${NAME}.",
@@ -224,14 +252,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         },
                     },
                     "on": {"type": "boolean", "description": "switch_server"},
-                    "text": {"type": "string", "description": "remember, forget: one instruction for every project. write_skill: its instructions."},
-                    "description": {"type": "string", "description": "write_skill: what it does and when to use it."},
+                    "text": {"type": "string", "description": "remember, forget: one instruction. write_skill: steps."},
+                    "description": {"type": "string", "description": "write_skill: when to use it."},
                     "files": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
                         "description": "write_skill: other files, by path in its folder.",
                     },
-                    "model": {"type": "string", "description": "set_defaults: for new runs."},
+                    "model": {"type": "string"},
                     "command": {"type": "string", "description": "allow_command: always runs outside the sandbox in this project. forget_command: as listed."},
                     "no_sandbox": {"type": "boolean", "description": "allow_command: it makes its own."},
                 },
@@ -411,6 +439,10 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             );
             (format!("model: {model}"), reason, Vec::new())
         }
+        Change::CreateAutomation(schedule) => {
+            let (scope, reason) = setup.preview(schedule).await?;
+            (scope, reason, Vec::new())
+        }
         Change::AllowCommand { no_sandbox, .. } => {
             let rules = change.rules().context(CANNOT_ALLOW)?;
             let mut reason = "Always let this run outside the sandbox, in every run in this \
@@ -504,7 +536,7 @@ async fn change(
     cancel: &CancellationToken,
 ) -> Result<String> {
     let change = parse(call)?;
-    let made = tokio::time::timeout(SIGN_IN, setup.change(&change));
+    let made = tokio::time::timeout(SIGN_IN, setup.change(&change, &call.id));
     tokio::select! {
         () = cancel.cancelled() => bail!("The user interrupted this before it was done."),
         made = made => made.map_err(|_| anyhow::anyhow!(
@@ -523,6 +555,12 @@ async fn change(
         Change::RemoveSkill { name } => return Ok(format!("Deleted the skill {name}.")),
         Change::SetDefaults { .. } => {
             return Ok("Saved. New runs start with these; this run keeps its own.".into());
+        }
+        Change::CreateAutomation(schedule) => {
+            return Ok(format!(
+                "Scheduled {}. Manage it in Automations. No run was started immediately.",
+                schedule.name
+            ));
         }
         Change::AllowCommand { .. } => {
             return Ok("Saved. It runs outside the sandbox from the next turn on.".into());
@@ -605,6 +643,26 @@ pub fn parse(call: &Call) -> Result<Change> {
             }
         }
         Change::RemoveSkill { name } => skills::check_name(name)?,
+        Change::CreateAutomation(schedule) => {
+            for text in [
+                &schedule.name,
+                &schedule.prompt,
+                &schedule.cron,
+                &schedule.timezone,
+            ]
+            .into_iter()
+            .chain(&schedule.branch)
+            {
+                ensure!(
+                    !looks_secret(text),
+                    "Remove the secret from the automation. Use a connected service instead."
+                );
+                ensure!(
+                    visible(text) == *text,
+                    "Remove hidden characters from the automation."
+                );
+            }
+        }
         Change::SetDefaults { model } => {
             let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
             ensure!(

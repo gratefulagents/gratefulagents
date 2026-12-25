@@ -108,6 +108,7 @@ macro_rules! contract_tests {
             images_go_with_what_names_them,
             the_setup_goes_in_and_its_secrets_never_come_out,
             a_run_changes_the_setup_only_as_the_user_allowed,
+            a_run_schedules_only_the_approved_cloud_automation_once,
             a_pods_call_to_a_web_server_is_signed_in_on_the_way,
             a_repositorys_environment_goes_to_its_runs_alone,
             a_run_moves_between_the_mac_and_the_cloud,
@@ -2197,6 +2198,78 @@ pub async fn a_run_changes_the_setup_only_as_the_user_allowed(subject: &impl Sub
         Some(both)
     );
     app.forget_setup_changes(changes[0].id).await.unwrap();
+    assert!(app.setup_changes().await.unwrap().is_empty());
+}
+
+pub async fn a_run_schedules_only_the_approved_cloud_automation_once(subject: &impl Subject) {
+    use crate::automation::Spec;
+    use runner_core::setup::{self, Change as SetupChange};
+
+    let app = app(subject);
+    let (run, first) = start(subject, "Schedule a morning review").await;
+    let one = runner(subject, &first);
+    let call = Call {
+        id: "schedule".into(),
+        name: setup::CHANGE.into(),
+        arguments: json!({
+            "change": "create_automation", "name": "Review", "prompt": "Review recent commits.",
+            "cron": "0 9 * * 1-5", "timezone": "America/New_York"
+        }),
+    };
+    let change = setup::parse(&call).unwrap();
+    let SetupChange::CreateAutomation(schedule) = &change else {
+        unreachable!()
+    };
+    let spec = Spec::in_cloud(schedule, &run).unwrap();
+    let (scope, reason) = spec.preview(Place::Cloud).unwrap();
+    let question = Event::Asked {
+        call_id: call.id.clone(),
+        tool: call.name.clone(),
+        scope,
+        reason,
+        secrets: Vec::new(),
+    };
+    let made = Event::Assistant {
+        text: String::new(),
+        calls: vec![call],
+        usage: Default::default(),
+        compacted: false,
+        paused: false,
+        native: Default::default(),
+    };
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    save(&one, 1, append([made])).await.unwrap();
+    assert_eq!(code(one.change_setup(&change).await), Code::Forbidden);
+    save(
+        &one,
+        2,
+        Change::Wait {
+            question: Some(question),
+        },
+    )
+    .await
+    .unwrap();
+    app.answer(&run.id, "schedule", Answer::Once).await.unwrap();
+    let (second, _) = subject.launches().next().await;
+    let two = runner(subject, &second);
+    save(&two, 3, Change::TAKE_INPUTS).await.unwrap();
+
+    let mut other = schedule.clone();
+    other.cron = "* * * * *".into();
+    assert_eq!(
+        code(
+            two.change_setup(&SetupChange::CreateAutomation(other))
+                .await
+        ),
+        Code::Forbidden
+    );
+    assert!(app.automations().await.unwrap().is_empty());
+    two.change_setup(&change).await.unwrap();
+    two.change_setup(&change).await.unwrap();
+    let all = app.automations().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].spec, spec);
+    assert!(all[0].next_at.is_some());
     assert!(app.setup_changes().await.unwrap().is_empty());
 }
 

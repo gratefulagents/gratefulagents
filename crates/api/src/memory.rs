@@ -26,8 +26,8 @@ use crate::{
     LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun, Pack,
     PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup,
     Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Unsend,
-    Update, allowed, catch_up, gone_from, message_to, moved_away, no_server, not_allowed,
-    reachable, repository, slack, title,
+    Update, approved, catch_up, gone_from, message_to, moved_away, no_server, reachable,
+    repository, slack, title,
 };
 
 pub(crate) struct Memory {
@@ -1381,10 +1381,7 @@ impl Server for Memory {
         let mut state = self.shared.lock();
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
-        let calls = allowed(&entry.events, &change);
-        if calls.is_empty() {
-            return Err(not_allowed());
-        }
+        let (calls, automation) = approved(&entry.run, &entry.events, &change)?;
         let kept = &mut state.kept;
         let unmade = calls
             .into_iter()
@@ -1394,6 +1391,12 @@ impl Server for Memory {
         let Some(call) = unmade else {
             return Ok(kept.runner());
         };
+        if let Some(automation) = automation {
+            let saved = automation.apply(None, now())?.expect("a creation");
+            kept.made.insert(call);
+            state.automations.insert(saved.id.clone(), saved);
+            return Ok(state.kept.runner());
+        }
         let mut setup = kept.setup.clone().unwrap_or_default();
         setup
             .apply(&change)

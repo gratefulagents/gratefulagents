@@ -57,6 +57,10 @@ fn main() -> ExitCode {
         a_skill_is_written_listed_and_read_but_not_changed,
         a_skill_is_removed_and_a_bad_one_never_asked_about,
         the_model_for_new_runs_changes_and_this_run_keeps_its_own,
+        an_automation_is_scheduled_only_as_shown,
+        an_automation_without_a_project_gets_a_fresh_folder,
+        an_automation_cannot_switch_models_after_approval,
+        bad_automations_are_not_offered,
     ];
     if args.iter().any(|arg| arg == "--list") {
         for (name, _) in tests {
@@ -68,9 +72,19 @@ fn main() -> ExitCode {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let failed = runtime.block_on(async {
         let mut running = Vec::new();
+        // Each service opens its own database and pipes. Stay under the Mac's
+        // default limit of 256 open files as this suite grows.
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(8));
         for (name, test) in tests {
             if filters.is_empty() || filters.iter().any(|filter| name.contains(filter.as_str())) {
-                running.push((name, tokio::spawn(test())));
+                let slot = slots.clone().acquire_owned().await.unwrap();
+                running.push((
+                    name,
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        test().await;
+                    }),
+                ));
             }
         }
         println!("running {} tests", running.len());
@@ -206,6 +220,14 @@ fn calls(id: &str, name: &str, arguments: Value) -> MockHttpResponse {
 /// A call of change_setup.
 fn changes(id: &str, change: Value) -> MockHttpResponse {
     calls(id, "change_setup", change)
+}
+
+fn automation() -> Value {
+    json!({
+        "change": "create_automation", "name": "Morning review",
+        "prompt": "Review yesterday’s changes.\nDon’t edit files.",
+        "cron": "0  9 * * 1-5", "timezone": "America/New_York"
+    })
 }
 
 fn reviewed(decision: &str, reason: &str) -> MockHttpResponse {
@@ -380,6 +402,124 @@ fn everything(dir: &Path) -> String {
         }
     }
     text
+}
+
+async fn an_automation_is_scheduled_only_as_shown() {
+    let fixture = Fixture::new(
+        [
+            calls("guide", "setup", json!({})),
+            changes("offer", automation()),
+            changes("again", automation()),
+            says("Done."),
+        ],
+        json!({}),
+    )
+    .await;
+    let service = &fixture.service;
+    let run = fixture
+        .start("Schedule a weekday review at 9 in New York")
+        .await;
+    let Event::Asked { scope, reason, .. } = asked(service, &run, "offer").await else {
+        unreachable!()
+    };
+    let folder = fixture.workspace.path().canonicalize().unwrap();
+    for part in [
+        "Morning review",
+        "0 9 * * 1-5",
+        "America/New_York",
+        "This Mac",
+        folder.to_str().unwrap(),
+        "gpt-test",
+        automation()["prompt"].as_str().unwrap(),
+    ] {
+        assert!(scope.contains(part), "{scope}");
+    }
+    assert!(
+        reason.contains("Weekdays at 09:00") && reason.contains("Next run:"),
+        "{reason}"
+    );
+    assert!(service.automations().await.unwrap().is_empty());
+
+    fixture.answer(&run, "offer", Answer::Once).await;
+    asked(service, &run, "again").await;
+    fixture.answer(&run, "again", Answer::No).await;
+    let updates = finished(service, &run).await;
+    let guide = result(&updates, "guide").1;
+    assert!(guide.contains("create_automation") && guide.contains("This Mac’s time zone"));
+    let (status, output) = result(&updates, "offer");
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert_eq!(result(&updates, "again").0, ToolStatus::Error);
+    let all = service.automations().await.unwrap();
+    assert_eq!(all.len(), 1);
+    let saved = &all[0];
+    assert_eq!(saved.spec.scope(runner_core::event::Place::Mac), scope);
+    assert_eq!(
+        saved.spec.target,
+        api::automation::Target::Folder {
+            folder: folder.to_str().unwrap().into()
+        }
+    );
+    assert!(saved.next_at.is_some() && saved.recent.is_empty());
+}
+
+async fn an_automation_without_a_project_gets_a_fresh_folder() {
+    let fixture = Fixture::new([changes("c1", automation()), says("Done.")], json!({})).await;
+    let service = &fixture.service;
+    let run = service
+        .create_plain_run("gpt-test", "Schedule a review")
+        .await
+        .unwrap();
+    let Event::Asked { scope, .. } = asked(service, &run, "c1").await else {
+        unreachable!()
+    };
+    assert!(scope.contains("No folder") && !scope.contains(&run.workspace));
+    fixture.answer(&run, "c1", Answer::Once).await;
+    let updates = finished(service, &run).await;
+    assert_eq!(result(&updates, "c1").0, ToolStatus::Ok);
+    assert_eq!(
+        service.automations().await.unwrap()[0].spec.target,
+        api::automation::Target::Empty
+    );
+}
+
+async fn an_automation_cannot_switch_models_after_approval() {
+    let fixture = Fixture::new([changes("c1", automation()), says("Not saved.")], json!({})).await;
+    let service = &fixture.service;
+    let run = fixture.start("Schedule a review").await;
+    asked(service, &run, "c1").await;
+    service.set_run_model(&run.id, "gpt-other").await.unwrap();
+    fixture.answer(&run, "c1", Answer::Once).await;
+    let updates = finished(service, &run).await;
+    let (status, output) = result(&updates, "c1");
+    assert_eq!(status, ToolStatus::Error, "{output}");
+    assert!(output.contains("settings changed"), "{output}");
+    assert!(service.automations().await.unwrap().is_empty());
+}
+
+async fn bad_automations_are_not_offered() {
+    let bad = [
+        ("cron", "0 9 31 2 *"),
+        ("timezone", "Space/Moon"),
+        ("name", "  "),
+        ("prompt", "ghp_abcdefghijklmnopqrst"),
+        ("prompt", "Hidden\u{202e}text"),
+        ("folder", "/another/project"),
+        ("branch", "main"),
+    ];
+    let offers = bad.iter().enumerate().map(|(i, (key, value))| {
+        let mut change = automation();
+        change[*key] = json!(value);
+        changes(&i.to_string(), change)
+    });
+    let fixture = Fixture::new(offers.chain([says("Done.")]), json!({})).await;
+    let run = fixture.start("Schedule a review").await;
+    let updates = finished(&fixture.service, &run).await;
+    for i in 0..bad.len() {
+        let id = i.to_string();
+        assert!(!asked_about(&updates, &id));
+        assert_eq!(result(&updates, &id).0, ToolStatus::Error);
+    }
+    assert!(fixture.service.automations().await.unwrap().is_empty());
 }
 
 async fn a_server_added_mid_run_is_usable_in_the_same_run() {

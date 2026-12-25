@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Result, bail};
-use api::{Loaded, RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
+use api::{Loaded, Run, RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
 use runner_core::Provider;
+use runner_core::event::Place;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
 use runner_core::model::ModelChoice;
 use runner_core::rules::Rule;
-use runner_core::setup::{Change, Defaults, Setup};
+use runner_core::setup::{Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
 
@@ -23,8 +24,7 @@ const COMMAND: &str = "it is a command on the user's Mac, so it runs only in run
 pub struct PodSetup {
     client: RunnerClient,
     status: Mutex<RunnerSetup>,
-    /// The model loaded for this turn, not the Mac's default for new runs.
-    model: String,
+    run: Run,
     /// Where the skills are written out, for the agent to read.
     skills: PathBuf,
     /// The folder servers start in.
@@ -44,7 +44,7 @@ impl PodSetup {
         let setup = Self {
             client,
             status: Mutex::new(RunnerSetup::default()),
-            model: loaded.run.model.clone(),
+            run: loaded.run.clone(),
             skills: work.join("skills"),
             work: work.into(),
             about,
@@ -151,8 +151,8 @@ impl Setup for PodSetup {
         ));
         text.push_str(&format!(
             "\nThis run uses {} ({}). The default for new runs is set in the app.\n",
-            Provider::for_model(&self.model).name(),
-            visible(&self.model),
+            Provider::for_model(&self.run.model).name(),
+            visible(&self.run.model),
         ));
         text.push_str(&format!(
             "\nStanding instructions for every project: {}\n",
@@ -186,7 +186,11 @@ impl Setup for PodSetup {
             .collect())
     }
 
-    async fn change(&self, change: &Change) -> Result<()> {
+    async fn preview(&self, schedule: &Schedule) -> Result<(String, String)> {
+        Ok(api::automation::Spec::in_cloud(schedule, &self.run)?.preview(Place::Cloud)?)
+    }
+
+    async fn change(&self, change: &Change, _call_id: &str) -> Result<()> {
         if let Some(why) = self.refuses(change) {
             bail!("{why}");
         }

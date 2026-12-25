@@ -1,12 +1,24 @@
 //! A saved prompt that starts a fresh run on the Mac or in the cloud. Only
 //! edits change the version: an open editor survives a scheduled run.
 
+mod agent;
+mod repeat;
+
+pub use repeat::{DAYS, Repeat};
+
 use croner::Cron;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{Code, Error, NewRun, Result};
+
+pub fn local_timezone() -> String {
+    jiff::tz::TimeZone::system()
+        .iana_name()
+        .unwrap_or("UTC")
+        .into()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Automation {
@@ -109,6 +121,34 @@ impl Spec {
         next_after(&self.cron, &self.timezone, now)
     }
 
+    fn check(&mut self) -> Result<()> {
+        self.name = self.name.trim().to_owned();
+        if self.name.is_empty()
+            || self.name.chars().any(char::is_control)
+            || self.name.chars().count() > 80
+        {
+            return Err(bad("Give the automation a name of up to 80 characters."));
+        }
+        if runner_core::setup::looks_secret(&self.prompt)
+            || runner_core::setup::looks_secret(&self.name)
+        {
+            return Err(bad(
+                "Remove the secret before saving. Use a connected service instead.",
+            ));
+        }
+        let new = NewRun {
+            effort: self.effort.take(),
+            ..NewRun::new("", "", &self.prompt, &self.model)
+        }
+        .checked()?;
+        self.prompt = new.prompt;
+        self.model = new.model;
+        self.effort = new.effort;
+        self.timezone = self.timezone.trim().to_owned();
+        self.cron = self.cron.split_whitespace().collect::<Vec<_>>().join(" ");
+        Ok(())
+    }
+
     pub fn cloud_run(&self) -> Result<NewRun> {
         let (repo, branch) = match &self.target {
             Target::Empty => ("", ""),
@@ -180,32 +220,7 @@ impl Change {
         }
         match &mut self.action {
             Action::Run { run } if !valid(run) => return Err(bad("The run’s id must be a UUID.")),
-            Action::Save { spec } => {
-                spec.name = spec.name.trim().to_owned();
-                if spec.name.is_empty()
-                    || spec.name.chars().any(char::is_control)
-                    || spec.name.chars().count() > 80
-                {
-                    return Err(bad("Give the automation a name of up to 80 characters."));
-                }
-                if runner_core::setup::looks_secret(&spec.prompt)
-                    || runner_core::setup::looks_secret(&spec.name)
-                {
-                    return Err(bad(
-                        "Remove the secret before saving. Use a connected service instead.",
-                    ));
-                }
-                let new = NewRun {
-                    effort: spec.effort.take(),
-                    ..NewRun::new("", "", &spec.prompt, &spec.model)
-                }
-                .checked()?;
-                spec.prompt = new.prompt;
-                spec.model = new.model;
-                spec.effort = new.effort;
-                spec.timezone = spec.timezone.trim().to_owned();
-                spec.cron = spec.cron.split_whitespace().collect::<Vec<_>>().join(" ");
-            }
+            Action::Save { spec } => spec.check()?,
             _ => {}
         }
         Ok(self)

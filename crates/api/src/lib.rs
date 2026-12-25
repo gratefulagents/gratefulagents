@@ -120,8 +120,8 @@ pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Json, Launcher, NoRoom, Server, json, lines, message_to, router};
 pub use setup::{
     ForgetSignIn, MakeChange, PushSetup, PushSignIn, Relay, RunnerServer, RunnerSetup, Setup,
-    SetupChange, SetupStatus, SkillFiles, allowed, cloud_refuses, no_server, not_allowed, program,
-    reachable,
+    SetupChange, SetupStatus, SkillFiles, allowed, approved, cloud_refuses, no_server, not_allowed,
+    program, reachable,
 };
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

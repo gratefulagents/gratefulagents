@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use api::automation::{Action, Automation, Change, Occurrence, Spec, Target};
+use api::automation::{Action, Automation, Change, Occurrence, Repeat, Spec, Target};
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab, TabBar};
@@ -17,13 +17,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use jiff::{Timestamp, tz::TimeZone};
+use jiff::Timestamp;
 use service::Status;
 
 use crate::app::{App as Main, folder_name};
 use crate::runs::{Place, RunId};
 use crate::{settings, sidebar, theme};
-use editor::{Editor, Repeat};
+use editor::Editor;
 
 struct Example {
     icon: Extra,
@@ -281,7 +281,7 @@ impl Page {
                 name: example.map_or("", |e| e.name).into(),
                 prompt: example.map_or("", |e| e.prompt).into(),
                 cron: example.map_or("0 9 * * 1-5", |e| e.cron).into(),
-                timezone: TimeZone::system().iana_name().unwrap_or("UTC").into(),
+                timezone: api::automation::local_timezone(),
                 model: model.into(),
                 effort: app
                     .models

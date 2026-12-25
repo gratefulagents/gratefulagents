@@ -1328,6 +1328,49 @@ async fn a_cloud_run_has_the_users_own_setup() {
     assert_eq!(held.trim(), "Answer in French.\n\nKeep answers short.");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_schedules_an_automation_in_its_repository() {
+    let world = World::new().await;
+    let client = world.server.client();
+    let schedule = json!({
+        "change":"create_automation", "name":"Morning review", "prompt":"Review recent commits.",
+        "cron":"0 9 * * 1-5", "timezone":"America/New_York"
+    });
+    world.model.script([
+        reply(&[call("c1", "change_setup", schedule)]),
+        reply(&[says("Scheduled.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Schedule a morning review").await;
+    let _pod = world.pod(&runner, "work");
+    let updates = until(&client, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Asked { .. },
+                ..
+            }
+        ) || finished(update)
+    })
+    .await;
+    let events = saved(&updates);
+    let Some(Event::Asked { scope, .. }) = events.last() else {
+        panic!("{events:#?}")
+    };
+    assert!(scope.contains("Cloud") && scope.contains(&run.repo) && scope.contains("Branch: main"));
+    assert!(client.automations().await.unwrap().is_empty());
+    client
+        .answer(&run.id, "c1", runner_core::event::Answer::Once)
+        .await
+        .unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let _again = world.pod(&second, "work");
+    let events = world.finished(&run).await;
+    let all = client.automations().await.unwrap();
+    assert_eq!(all.len(), 1, "{events:#?}");
+    assert_eq!(all[0].spec.scope(runner_core::event::Place::Cloud), *scope);
+    assert!(client.setup_changes().await.unwrap().is_empty());
+}
+
 /// A run of the Mac goes on in the cloud with its files as they were there:
 /// its commits, what was not committed, and no file that may hold secrets.
 /// The agent is told it moved. Moved back, the run's files go with it, what
