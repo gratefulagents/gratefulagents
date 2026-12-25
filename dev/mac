@@ -1,0 +1,49 @@
+#!/bin/bash
+# Exercise the release scripts with a disposable key. Never open the app or
+# install anything on the Mac running this test.
+set -euo pipefail
+root=$PWD
+mkdir -p target
+work=$(mktemp -d "$root/target/mac-test.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work"/{deploy,crates/desktop,target}
+cp -R deploy/mac "$work/deploy/"
+cp crates/desktop/icon.png "$work/crates/desktop/"
+cp LICENSE "$work/"
+for archive in target/Sparkle-*.tar.xz; do
+  if [[ -f $archive ]]; then cp "$archive" "$work/target/"; fi
+done
+cd "$work"
+export HOME=$work/home
+mkdir -p "$HOME"
+umask 077
+swift -module-cache-path "$work/modules" -e '
+  import CryptoKit
+  import Foundation
+  let key = Curve25519.Signing.PrivateKey()
+  try key.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: "key"))
+  print(key.publicKey.rawRepresentation.base64EncodedString())
+' | (read -r public; plutil -replace SUPublicEDKey -string "$public" deploy/mac/Info.plist)
+deploy/mac/package 0.1.42 /usr/bin/true
+SPARKLE_PRIVATE_KEY=$(cat key) deploy/mac/sign 0.1.42
+grep -Fq '<sparkle:version>0.1.42</sparkle:version>' target/dist/appcast.xml
+grep -Fq '<sparkle:bundleIdentifier>com.gratefulagents.gratefulagents</sparkle:bundleIdentifier>' target/dist/appcast.xml
+
+curl() {
+  [[ ${!#} == https://github.com/gratefulagents/gratefulagents/releases/download/v0.1.42/gratefulagents.zip ]]
+  while [[ $1 != -o ]]; do shift; done
+  cp "$download" "$2"
+}
+open() { test -x "$1/Contents/MacOS/gratefulagents"; }
+app=$HOME/Applications/gratefulagents.app
+# The developer may already have the app installed system-wide.
+sed -i '' 's|"/Applications/|"$HOME/system/|' target/dist/install.sh
+set +e
+(download=/dev/null; source target/dist/install.sh)
+rejected=$?
+set -e
+[[ $rejected != 0 ]]
+[[ ! -e $app ]]
+(download=target/dist/gratefulagents.zip; source target/dist/install.sh)
+codesign --verify --deep --strict "$app"
+(download=/does-not-exist; source target/dist/install.sh)

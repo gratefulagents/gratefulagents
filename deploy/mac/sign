@@ -1,0 +1,12 @@
+#!/bin/bash
+# Keep the signing key out of build steps, arguments, files and logs.
+set -euo pipefail
+key=${SPARKLE_PRIVATE_KEY:?Set the Sparkle signing secret}
+unset SPARKLE_PRIVATE_KEY
+version=${1:?expected a version}
+url=https://github.com/gratefulagents/gratefulagents/releases/download/v$version/
+printf '%s' "$key" | target/generate_appcast --ed-key-file - --download-url-prefix "$url" target/dist
+feed=target/dist/appcast.xml
+printf '%s' "$key" | target/sign_update --ed-key-file - --verify "$feed"
+grep -Fq "url=\"${url}gratefulagents.zip\"" "$feed"
+grep -Fq 'sparkle:edSignature=' "$feed"

@@ -1,10 +1,11 @@
 # The server, which is also the operator that starts runners.
 server:
   image:
-    repository: grateful-server
+    repository: ghcr.io/gratefulagents/grateful-server
     # The chart's appVersion if empty.
     tag: ""
-    pullPolicy: IfNotPresent
+    # Let Kubernetes choose Always for latest and IfNotPresent for pinned tags.
+    pullPolicy: ""
   replicas: 1
   resources:
     requests: {cpu: 100m, memory: 128Mi}
@@ -48,7 +49,7 @@ slack:
 # The runners: one pod for each run at work, and one disk for each run.
 runner:
   image:
-    repository: grateful-runner
+    repository: ghcr.io/gratefulagents/grateful-runner
     tag: ""
   # Where runners run. "<release namespace>-runners" if empty. It is made
   # by the chart, and enforces the "restricted" Pod Security level.

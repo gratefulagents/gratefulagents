@@ -1,0 +1,47 @@
+#!/bin/bash
+# Run from the repository root. Only the app bundle needs Sparkle.
+set -euo pipefail
+version=${1:?expected a version and a desktop binary}
+binary=${2:?expected a desktop binary}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+mkdir -p target
+stage=$(mktemp -d target/mac.XXXXXXXX)
+trap 'rm -rf "$stage"' EXIT
+app=$stage/gratefulagents.app
+contents=$app/Contents
+mkdir -p "$contents"/{MacOS,Frameworks,Resources}
+cp "$binary" "$contents/MacOS/gratefulagents"
+cp LICENSE "$contents/Resources/LICENSE"
+cp deploy/mac/Info.plist "$contents/Info.plist"
+plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
+plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+
+icons=$stage/gratefulagents.iconset
+mkdir "$icons"
+for size in 16 32 128 256 512; do
+  sips -Z "$size" crates/desktop/icon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
+  sips -Z "$((size * 2))" crates/desktop/icon.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$contents/Resources/gratefulagents.icns"
+
+sparkle=2.11.1
+sum=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
+archive=target/Sparkle-$sparkle.tar.xz
+if [[ ! -e $archive ]]; then
+  curl -q -fsSL --proto '=https' --retry 3 -o "$stage/download" \
+    "https://github.com/sparkle-project/Sparkle/releases/download/$sparkle/Sparkle-$sparkle.tar.xz"
+  mv "$stage/download" "$archive"
+fi
+echo "$sum  $archive" | shasum -a 256 -c -
+tar -xJf "$archive" -C "$stage" Sparkle.framework LICENSE bin
+mv "$stage/Sparkle.framework" "$contents/Frameworks/"
+mv "$stage/LICENSE" "$contents/Resources/Sparkle-LICENSE"
+cp "$stage/bin/generate_appcast" "$stage/bin/sign_update" target/
+
+# An ad hoc signature seals the bundle, but isn't Apple notarization.
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+mkdir target/dist
+ditto -c -k --sequesterRsrc --keepParent "$app" target/dist/gratefulagents.zip
+hash=$(shasum -a 256 target/dist/gratefulagents.zip)
+sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/${hash%% *}/g" deploy/mac/install.sh >target/dist/install.sh

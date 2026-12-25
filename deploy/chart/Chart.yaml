@@ -3,5 +3,5 @@ name: gratefulagents
 description: The gratefulagents server, which runs each agent in a pod of its own.
 type: application
 version: 0.1.0
-appVersion: "0.1.0"
+appVersion: "latest"
 kubeVersion: ">=1.32.0-0"

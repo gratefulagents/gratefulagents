@@ -46,6 +46,8 @@ mod theme;
 mod tool;
 mod transcript;
 mod undo;
+#[cfg(target_os = "macos")]
+mod update;
 mod usage;
 
 use std::ffi::OsStr;
@@ -162,7 +164,10 @@ fn main() -> Result<()> {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         #[cfg(target_os = "macos")]
-        notify::dock_icon(include_bytes!("../icon.png"));
+        {
+            notify::dock_icon(include_bytes!("../icon.png"));
+            update::init(cx);
+        }
         theme::init(&service::default_home().unwrap_or_default(), cx);
         bind_keys(cx);
         menus(false, cx);
@@ -284,6 +289,18 @@ fn bind_keys(cx: &mut App) {
 
 /// The menu bar, with what there is to do with `panes` if the user has them.
 pub(crate) fn menus(panes: bool, cx: &mut App) {
+    let mut app = vec![MenuItem::action("Settings…", accounts::OpenSettings)];
+    #[cfg(target_os = "macos")]
+    if cx.has_global::<update::Updater>() {
+        app.push(MenuItem::action(
+            "Check for Updates…",
+            update::CheckForUpdates,
+        ));
+    }
+    app.extend([
+        MenuItem::separator(),
+        MenuItem::action("Quit gratefulagents", Quit),
+    ]);
     let mut view = vec![
         MenuItem::action("Show or Hide the Sidebar", app::ToggleSidebar),
         MenuItem::action("Show or Hide the Panel", app::TogglePanel),
@@ -293,11 +310,7 @@ pub(crate) fn menus(panes: bool, cx: &mut App) {
         view.extend(panes::menu());
     }
     cx.set_menus([
-        Menu::new(APP_NAME).items([
-            MenuItem::action("Settings…", accounts::OpenSettings),
-            MenuItem::separator(),
-            MenuItem::action("Quit gratefulagents", Quit),
-        ]),
+        Menu::new(APP_NAME).items(app),
         Menu::new("Run").items([
             MenuItem::action("New Run", app::NewRun),
             MenuItem::action("Find a Run…", app::FindRun),

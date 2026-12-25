@@ -1,9 +1,13 @@
 name: ci
-# Only when someone starts it, to save Actions minutes.
 on:
+  push:
+    branches: ['**']
+  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  CARGO_INCREMENTAL: '0'
 jobs:
   rust:
     strategy:
@@ -12,7 +16,9 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install GPUI dependencies and Postgres on Linux
         if: runner.os == 'Linux'
         run: |
@@ -27,3 +33,16 @@ jobs:
       - name: Test the workspace on macOS
         if: runner.os == 'macOS'
         run: cargo test --locked --workspace
+      - name: Test installation and update signing with a disposable key
+        if: runner.os == 'macOS'
+        run: dev/mac
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'gratefulagents/gratefulagents'
+    needs: rust
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    secrets:
+      SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}

@@ -56,7 +56,9 @@ spec:
       containers:
         - name: server
           image: {{ include "grateful.image" (dict "image" .Values.server.image "chart" .Chart) }}
-          imagePullPolicy: {{ .Values.server.image.pullPolicy }}
+          {{- with .Values.server.image.pullPolicy }}
+          imagePullPolicy: {{ . }}
+          {{- end }}
           ports:
             - name: http
               containerPort: 8080

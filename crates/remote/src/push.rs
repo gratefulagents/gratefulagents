@@ -30,7 +30,7 @@ pub const SERVICES: [&str; 4] = [
     "https://*.notify.windows.com",
 ];
 /// Whom they can turn to about what is sent, as they ask to be told.
-const CONTACT: &str = "https://github.com/gratefulagents/grateful-next";
+const CONTACT: &str = "https://github.com/gratefulagents/gratefulagents";
 /// How long they keep one for a phone that is off.
 pub(crate) const KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long they may take to answer.
