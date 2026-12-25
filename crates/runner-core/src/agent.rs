@@ -23,7 +23,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Store, Tokens, plan, prompts, review};
+use crate::{Store, Tokens, page, plan, prompts, review};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -244,6 +244,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 call_id: call.id,
                 images: Vec::new(),
                 subagent: None,
+                page: None,
             };
             open.into_iter().map(result).collect()
         });
@@ -431,8 +432,22 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     output,
                     images: Vec::new(),
                     subagent,
+                    page: None,
                 });
                 self.save(run, new, &[]).await?;
+                continue;
+            }
+            if helps && call.name == page::TOOL {
+                let (status, output, page) = self.tools.show_page(&call, halt).await;
+                let shown = Event::ToolResult {
+                    call_id: call.id,
+                    status,
+                    output,
+                    images: Vec::new(),
+                    subagent: None,
+                    page,
+                };
+                self.save(run, vec![shown], &[]).await?;
                 continue;
             }
             // Review the exact request we'll send, even in a pod. Only the
@@ -478,6 +493,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             status,
             output,
             subagent: None,
+            page: None,
             images: pictures
                 .iter()
                 .map(|picture| picture.image.clone())
@@ -977,6 +993,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                             output: why.into(),
                             images: Vec::new(),
                             subagent: None,
+                            page: None,
                         }),
                 );
                 new
@@ -1134,6 +1151,7 @@ mod tests {
             output: String::new(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         }
     }
 

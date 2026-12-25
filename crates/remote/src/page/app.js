@@ -346,6 +346,7 @@ let shown = null;
 
 /** Open the run `id`, a "new" one, or none. */
 function open(id) {
+  $("page").close();
   if (id === (shown?.id ?? null)) return;
   shown?.stop();
   clear();
@@ -591,7 +592,8 @@ function converse(id) {
     return node;
   }
 
-  function call({ id: key, state, verb, what, code, note, refused, now, opens: more, images }) {
+  function call({ id: key, state, verb, what, code, note, refused, now, opens: more, shows, images }) {
+    if (shows) return showed(key, what);
     const sign = () => {
       if (state === "now") return icon("turning");
       if (["next", "failed", "refused", "interrupted"].includes(state)) return icon(state);
@@ -612,6 +614,14 @@ function converse(id) {
     const node = el("details", { className: "call" }, el("summary", {}, line));
     opens(node, key, (inside) => look(inside, key));
     return rest.some(Boolean) ? el("div", {}, node, el("div", { className: "call" }, rest)) : node;
+  }
+
+  /** The page `what` that the call `key` showed, to be opened. */
+  function showed(key, what) {
+    const name = el("span", { className: "what" }, what);
+    const node = el("button", { type: "button", className: "showed" }, icon("window"), name, "Open");
+    node.addEventListener("click", () => openPage(what, `${base}/pages/${key}`));
+    return node;
   }
 
   function calls({ id: key, did, failed, calls: all, before }) {
@@ -749,6 +759,21 @@ function prose(html, className = "") {
 }
 
 $("picture").addEventListener("click", () => $("picture").close());
+
+/** Show a page an agent made, which the Mac cuts off from this one too. It is a
+    step of its own to go back from, as phones have a gesture for that. */
+function openPage(title, src) {
+  $("page-title").textContent = title;
+  $("page").append(el("iframe", { title, sandbox: "allow-scripts allow-forms", src }));
+  $("page").showModal();
+  history.pushState({ ...history.state, page: true }, "");
+}
+
+$("close").addEventListener("click", () => $("page").close());
+$("page").addEventListener("close", () => {
+  $("page").querySelector("iframe").remove();
+  go();
+});
 
 // A new run.
 
@@ -1111,7 +1136,7 @@ $("dismiss").addEventListener("click", () => {
 /** Open the run that one was about. */
 function visit(id) {
   if (!id) return;
-  if (shown) history.replaceState(history.state, "", `#/${id}`);
+  if (shown) history.replaceState({ ...history.state, page: false }, "", `#/${id}`);
   else history.pushState({ listed: true }, "", `#/${id}`);
   go();
 }
@@ -1157,7 +1182,12 @@ navigator.serviceWorker?.ready.then((ready) => {
 
 // Getting around.
 
-const go = () => open(location.hash.match(/^#\/([\w-]+)$/)?.[1] ?? null);
+function go() {
+  // The page that was open here is not any more. Where browsers can, they skip
+  // the steps that were taken in it.
+  if (history.state?.page && !$("page").open) (window.navigation ?? history).back();
+  open(location.hash.match(/^#\/([\w-]+)$/)?.[1] ?? null);
+}
 addEventListener("popstate", go);
 
 $("leave").addEventListener("click", (event) => {

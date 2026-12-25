@@ -11,7 +11,7 @@ use crate::model::ModelChoice;
 use crate::rules::Rule;
 use crate::skills::{self, Skill};
 use crate::tools::{Tools, VIEW_IMAGE};
-use crate::{plan, sandbox, setup, subagents};
+use crate::{page, plan, sandbox, setup, subagents};
 
 mod inspect;
 pub use inspect::{Inspection, inspect};
@@ -205,6 +205,7 @@ pub(crate) fn for_role(
         tools.retain(|tool| tool.name.as_str() != setup::CHANGE);
     } else {
         tools.push(plan::definition());
+        tools.push(page::definition());
         tools.extend(subagents::definitions(events, models, model, effort));
     }
     tools

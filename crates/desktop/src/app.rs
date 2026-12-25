@@ -43,6 +43,7 @@ use crate::panel::{Fit, Panel};
 use crate::panel::{Opened, PanelView};
 use crate::panes::{self, Panes};
 use crate::plugins::{PluginsPage, UseSkill};
+use crate::preview::Preview;
 use crate::repository::{self, Repository};
 use crate::review::Review;
 use crate::runs::{self, Listed, Place, RunId, Runs};
@@ -50,7 +51,7 @@ use crate::settings::{self, CloudSettings};
 use crate::subagents::State;
 use crate::terminal::Terminals;
 use crate::theme::{self, Spinner};
-use crate::transcript::{Answered, Open, Transcript, Undo};
+use crate::transcript::{Answered, Open, Showed, Transcript, Undo};
 use crate::usage::Plans;
 
 gpui_kit::actions!([
@@ -149,6 +150,10 @@ pub struct App {
     pub(crate) opened: Option<Entity<Transcript>>,
     /// What one of its commands printed, when the panel shows that.
     pub(crate) output: Option<Entity<Output>>,
+    /// The page of its agent's that is open, over either of those.
+    pub(crate) preview: Option<Entity<Preview>>,
+    /// The view of the page shown last, and for how many frames it outlasts it.
+    pub(crate) leaving: Option<(NativeView, u8)>,
     /// The subagents of the run shown that the user stopped, by their calls,
     /// until they are over.
     pub(crate) stopping: HashSet<String>,
@@ -200,6 +205,7 @@ pub struct App {
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
     _open: Option<Subscription>,
+    _showed: Option<Subscription>,
     /// The folder for the next new run here, or none for one without.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) folders: Folders,
@@ -393,6 +399,8 @@ impl App {
             panes: Panes::new(&home),
             opened: None,
             output: None,
+            preview: None,
+            leaving: None,
             stopping: HashSet::new(),
             unfolded: HashSet::new(),
             views: HashMap::new(),
@@ -422,6 +430,7 @@ impl App {
             _answers: None,
             _undo: None,
             _open: None,
+            _showed: None,
             folder: None,
             folders: Folders::new(window, cx),
             copies: Copies::new(window, cx),
@@ -650,6 +659,7 @@ impl App {
         self.shown = shown.or_else(|| run.map(|run| self.new_transcript(run, cx)));
         self.opened = None;
         self.output = None;
+        self.preview = None;
         self.renaming = None;
         self.stopping.clear();
         let view = view.unwrap_or_default();
@@ -685,6 +695,11 @@ impl App {
                 {
                     this.output = None;
                 }
+                if let Some(preview) = &this.preview
+                    && shown.page(&preview.read(cx).page.call).is_none()
+                {
+                    this.preview = None;
+                }
                 cx.notify();
             })
         });
@@ -717,8 +732,20 @@ impl App {
             })
         });
         self._open = self.shown.as_ref().map(|shown| {
-            cx.subscribe_in(shown, window, |this, _, Open(call), window, cx| {
-                this.open_subagent(call.clone(), window, cx);
+            cx.subscribe_in(
+                shown,
+                window,
+                |this, shown, Open(call), window, cx| match shown.read(cx).page(call) {
+                    Some(page) => this.open_preview(page, window, cx),
+                    None => this.open_subagent(call.clone(), window, cx),
+                },
+            )
+        });
+        self._showed = self.shown.as_ref().map(|shown| {
+            cx.subscribe_in(shown, window, |this, shown, Showed(call), window, cx| {
+                if let Some(page) = shown.read(cx).page(call) {
+                    this.showed(page, window, cx);
+                }
             })
         });
         self.error = None;
@@ -2143,6 +2170,7 @@ impl Render for App {
             .panel_fit(window, cx)
             .filter(|fit| idle || *fit != Fit::Instead);
         self.panel_shown = fit.is_some();
+        let leaving = self.render_leaving(window, cx);
         self.light.turn(self.light_color(cx), window, cx);
         // Keep the place picker available with a local-only sign-in. The
         // cloud cannot take a message until the server has that sign-in too.
@@ -2245,6 +2273,7 @@ impl Render for App {
             })
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .children(leaving)
             .child(self.render_sidebar(window, cx))
             .child(
                 v_flex()

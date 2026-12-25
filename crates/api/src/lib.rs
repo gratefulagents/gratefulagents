@@ -412,7 +412,8 @@ pub enum Update {
     /// Progress that is not saved yet.
     Live(#[serde(with = "LiveForm")] Live),
     /// The messages the agent has not read yet, with their images only
-    /// counted, replacing any reported before.
+    /// counted, replacing any reported before. The first of these, which can
+    /// be empty, comes once all that was saved before has.
     Waiting(Vec<String>),
 }
 
@@ -869,6 +870,7 @@ mod tests {
             output: String::new(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         }
     }
 

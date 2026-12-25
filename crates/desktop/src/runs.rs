@@ -901,6 +901,7 @@ mod tests {
             output: "Started.".into(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         };
         let events = vec![asked, started];
         let append = Change::Append {

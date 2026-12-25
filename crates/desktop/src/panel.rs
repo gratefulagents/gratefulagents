@@ -1,11 +1,11 @@
 //! The panel at the right of a run: a column of short sections on what goes
 //! on beside its conversation, each there only while it has something to
 //! say, or one of its subagents or commands, opened from there or from the
-//! conversation. What is over stays with them until the user's next message,
-//! and from then on in one row at the end, which opens to show each. The panel
-//! is there or it is not: it never lies over the conversation, and it
-//! remembers being closed and how wide it was made. A run's
-//! [terminals](crate::terminal) are tabs of it.
+//! conversation, or a [page](crate::preview) its agent made. What is over stays
+//! with them until the user's next message, and from then on in one row at the
+//! end, which opens to show each. The panel is there or it is not: it never
+//! lies over the conversation, and it remembers being closed and how wide it
+//! was made. A run's [terminals](crate::terminal) are tabs of it.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +24,7 @@ use runner_core::tools::visible;
 use crate::app::{App, Back, TogglePanel, folder_name, lasted};
 use crate::commands::{Output, Ran};
 use crate::folders::folder_icon;
+use crate::preview::{Page, Preview};
 use crate::runs::{Listed, Place, RunId};
 use crate::subagents::{self, Look, Mark, State, Subagent};
 use crate::transcript::Transcript;
@@ -34,8 +35,8 @@ use crate::{settings, theme};
 const WIDTH: f32 = 400.;
 const LEAST: f32 = 320.;
 /// How wide it is at first beside a run with terminals: the 80 columns that
-/// programs count on, and the room beside them.
-const WITH_TERMINAL: f32 = 648.;
+/// programs count on, and the room beside them. A page has use for it too.
+const WIDE: f32 = 648.;
 /// The least the conversation keeps beside it.
 const CHAT: f32 = 460.;
 /// With more subagents than this, those done and those waiting are a row
@@ -48,11 +49,13 @@ const PLAN: &str = "finished-plan";
 const DONE: &str = "folded-done";
 const WAITING: &str = "folded-waiting";
 
-/// What was open in the panel of a run, by the call it came from.
+/// What was open in the panel of a run, by the call it came from, or a page by
+/// its file: it is opened again as it was last shown.
 #[derive(Clone)]
 pub enum Opened {
     Subagent(String),
     Command(String),
+    Page(SharedString),
 }
 
 /// How the user left the panel of a run: what was open, and which rows that
@@ -67,7 +70,7 @@ pub struct PanelView {
 pub struct Panel {
     /// Whether the user wants it, once they have said so.
     chosen: Option<bool>,
-    /// How wide it is, and how wide beside a run with terminals.
+    /// How wide it is, and how wide with a page or beside a run with terminals.
     widths: [f32; 2],
     file: PathBuf,
 }
@@ -83,7 +86,7 @@ impl Panel {
             Some("closed") => Some(false),
             _ => None,
         };
-        let widths = [WIDTH, WITH_TERMINAL].map(|first| {
+        let widths = [WIDTH, WIDE].map(|first| {
             let width = words.next().and_then(|width| width.parse().ok());
             let width = width.filter(|width: &f32| *width >= LEAST);
             width.unwrap_or(first)
@@ -164,20 +167,20 @@ impl App {
             .panel
             .chosen
             .unwrap_or(live && by_itself(window, sidebar, width));
-        let wanted = wanted || self.shown_terminal(cx).is_some();
+        let wanted = wanted || self.shown_terminal(cx).is_some() || self.preview.is_some();
         wanted.then(|| fit(window, sidebar, width))
     }
 
     /// Whether the panel tells how the run goes now, which a terminal in it
-    /// does not.
+    /// or a page does not.
     pub(crate) fn panel_tells(&self, cx: &gpui_kit::App) -> bool {
-        self.panel_shown && self.shown_terminal(cx).is_none()
+        self.panel_shown && self.shown_terminal(cx).is_none() && self.preview.is_none()
     }
 
     /// Which of its widths the panel has now: the same one for all tabs, which
     /// stay under the mouse so.
     fn width_at(&self, cx: &gpui_kit::App) -> usize {
-        usize::from(self.terminals(cx).is_some())
+        usize::from(self.terminals(cx).is_some() || self.preview.is_some())
     }
 
     pub(crate) fn sidebar_width(&self) -> f32 {
@@ -188,8 +191,12 @@ impl App {
     }
 
     pub(crate) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.panel_fit(window, cx) {
-            Some(_) => {
+        let shown = self.panel_fit(window, cx).is_some();
+        let page = shown && self.close_preview(window, cx);
+        match shown {
+            // It was only there for the page: they said nothing of the rest.
+            true if page && self.panel_fit(window, cx).is_none() => {}
+            true => {
                 self.panel.chosen = Some(false);
                 self.panel.keep();
                 self.keep_draft(cx);
@@ -198,7 +205,7 @@ impl App {
                 self.hide_terminal(window, cx);
                 cx.notify();
             }
-            None => self.open_panel(window, cx),
+            false => self.open_panel(window, cx),
         }
         self.restore = None;
     }
@@ -260,6 +267,7 @@ impl App {
         self.renaming = None;
         self.opened = Some(opened);
         self.output = None;
+        self.preview = None;
     }
 
     /// Show what the command of `call` printed in the panel.
@@ -278,7 +286,63 @@ impl App {
         self.keep_draft(cx);
         self.renaming = None;
         self.opened = None;
+        self.preview = None;
         self.output = Some(cx.new(|cx| Output::new(&self.runs, shown, call, cx)));
+    }
+
+    /// Open `page`, as the user asked.
+    pub(crate) fn open_preview(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_preview(page, window, cx);
+        self.zoom_in(cx);
+        self.hide_terminal(window, cx);
+        self.make_room(window, cx);
+        self.panel_focus.focus(window, cx);
+    }
+
+    /// The agent showed `page`. It opens by itself where that takes nothing
+    /// from the user: neither the conversation, nor what they are at in the
+    /// panel. One that is open already changes where it is.
+    pub(crate) fn showed(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.preview.as_ref();
+        let same = open.is_some_and(|open| open.read(cx).page.path == page.path);
+        let wide = f32::from(window.viewport_size().width);
+        let free = self.page.is_none()
+            && !self.split()
+            && fit(wide, self.sidebar_width(), self.panel.widths[1]) != Fit::Instead
+            && !self.panel_focus.contains_focused(window, cx);
+        if free {
+            self.hide_terminal(window, cx);
+        }
+        if free || same {
+            self.show_preview(page, window, cx);
+        }
+    }
+
+    /// Have the panel show `page` over what else it has, which is there again
+    /// once the page is closed.
+    fn show_preview(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.restore = None;
+        match &self.preview {
+            Some(open) => open.update(cx, |open, cx| open.turn_to(page, cx)),
+            None => self.preview = Some(cx.new(|cx| Preview::new(page, window, cx))),
+        }
+        cx.notify();
+    }
+
+    /// Close the page, if one is open: the panel is as it was without it, which
+    /// can be not there. Returns whether one was.
+    fn close_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.preview.take().is_none() {
+            return false;
+        }
+        if self.panel_focus.contains_focused(window, cx) {
+            match self.opened.is_some() || self.output.is_some() {
+                true => self.panel_focus.focus(window, cx),
+                false => self.focus_again(window, cx),
+            }
+        }
+        cx.notify();
+        true
     }
 
     /// Keep how the panel of the run shown is, for when it is shown again.
@@ -287,10 +351,11 @@ impl App {
         let Some(run) = self.shown.as_ref().map(|shown| shown.read(cx).run.clone()) else {
             return;
         };
-        let open = match (self.opened_call(cx), &self.output) {
-            (Some(call), _) => Some(Opened::Subagent(call)),
-            (None, Some(output)) => Some(Opened::Command(output.read(cx).call.clone())),
-            (None, None) => self.restore.take(),
+        let open = match (&self.preview, self.opened_call(cx), &self.output) {
+            (Some(open), ..) => Some(Opened::Page(open.read(cx).page.path.clone())),
+            (None, Some(call), _) => Some(Opened::Subagent(call)),
+            (None, None, Some(output)) => Some(Opened::Command(output.read(cx).call.clone())),
+            (None, None, None) => self.restore.take(),
         };
         let unfolded = std::mem::take(&mut self.unfolded);
         self.views.insert(run, PanelView { open, unfolded });
@@ -309,11 +374,17 @@ impl App {
             _ if self.split() => false,
             Some(Opened::Subagent(call)) => shown.read(cx).subagents.get(call).is_some(),
             Some(Opened::Command(call)) => shown.read(cx).command(call).is_some(),
+            Some(Opened::Page(path)) => shown.read(cx).last_page(path).is_some(),
             None => false,
         };
         match self.restore.take_if(|_| there) {
             Some(Opened::Subagent(call)) => self.show_subagent(call, window, cx),
             Some(Opened::Command(call)) => self.show_command(call, cx),
+            Some(Opened::Page(path)) => {
+                if let Some(page) = shown.read(cx).last_page(&path) {
+                    self.show_preview(page, window, cx);
+                }
+            }
             None => {}
         }
     }
@@ -337,8 +408,11 @@ impl App {
         }
     }
 
-    /// Back to the panel's sections.
+    /// Back to the panel's sections, or from a page to what was there before.
     pub(crate) fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_preview(window, cx) {
+            return;
+        }
         self.keep_draft(cx);
         self.renaming = None;
         self.restore = None;
@@ -492,11 +566,12 @@ impl App {
     /// The panel, which `fit` says where to put.
     pub(crate) fn render_panel(&self, fit: Fit, cx: &mut Context<Self>) -> AnyElement {
         let terminal = self.shown_terminal(cx).cloned();
-        let body = match (terminal, &self.opened, &self.output) {
+        let body = match (terminal, &self.preview, &self.opened, &self.output) {
             (Some(terminal), ..) => terminal.into_any_element(),
-            (None, Some(opened), _) => self.render_opened(opened, cx),
-            (None, None, Some(output)) => self.render_output(output, cx),
-            (None, None, None) => self.render_sections(cx),
+            (None, Some(preview), ..) => self.render_preview(preview, cx),
+            (None, None, Some(opened), _) => self.render_opened(opened, cx),
+            (None, None, None, Some(output)) => self.render_output(output, cx),
+            (None, None, None, None) => self.render_sections(cx),
         };
         let tabs = self.render_tabs(cx);
         let theme = cx.theme();
@@ -508,6 +583,8 @@ impl App {
             .left(px(-3.))
             .w(px(6.))
             .cursor(CursorStyle::ResizeColumn)
+            // A page would have the mouse there otherwise.
+            .block_mouse_except_scroll()
             // The user goes on typing where they did.
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_drag(Edge, |_, _, _, cx| cx.new(|_| Empty));
@@ -1242,6 +1319,82 @@ impl App {
             .into_any_element()
     }
 
+    /// The page that is open, under what it is called.
+    fn render_preview(&self, preview: &Entity<Preview>, cx: &mut Context<Self>) -> AnyElement {
+        let Page { title, path, .. } = preview.read(cx).page.clone();
+        let theme = cx.theme();
+        let button = |id: &'static str, icon: Icon, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .xsmall()
+                .icon(icon)
+                .accessibility_label(label)
+        };
+        let again = button(
+            "page-again",
+            theme::icon(IconName::RefreshCw, cx),
+            "Start the page again",
+        )
+        .tooltip("Start it again")
+        .on_click({
+            let preview = preview.clone();
+            move |_, _, cx| preview.read(cx).start()
+        });
+        let browser = button(
+            "page-browser",
+            theme::icon(IconName::ExternalLink, cx),
+            "Open the page in the browser",
+        )
+        .tooltip("Open it in the browser")
+        .on_click(cx.listener(|this, _, _, cx| this.preview_in_browser(cx)));
+        let close = button(
+            "page-close",
+            theme::icon(IconName::Close, cx),
+            "Close the page",
+        )
+        .tooltip_with_action("Close it", &Back, None)
+        .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)));
+        let header = h_flex()
+            .flex_none()
+            .h(px(40.))
+            .pl(px(14.))
+            .pr(px(8.))
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.border)
+            .text_size(px(13.))
+            .child(theme::icon(Extra::AppWindow, cx))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .child(
+                theme::note(cx)
+                    .flex_1()
+                    // Gives way before the title does, down to its end.
+                    .flex_shrink(1000.)
+                    .min_w(px(28.))
+                    .truncate()
+                    .text_ellipsis_start()
+                    .child(path),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .child(again)
+                    .child(browser)
+                    .child(close),
+            );
+        v_flex()
+            .size_full()
+            .child(header)
+            .child(div().flex_1().min_h_0().child(preview.clone()))
+            .into_any_element()
+    }
+
     /// The button that leads back to the panel's sections.
     fn render_back(&self, cx: &mut Context<Self>) -> Button {
         Button::new("panel-back")
@@ -1447,6 +1600,7 @@ impl App {
             .focus_visible(|this| this.border_color(theme.ring))
             .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
             .on_click(cx.listener(|this, _, window, cx| {
+                this.preview = None;
                 this.back(window, cx);
                 this.open_panel(window, cx);
             }))
@@ -1755,7 +1909,7 @@ fn strip(marks: &[Mark], line: bool, cx: &gpui_kit::App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{Fit, Panel, WIDTH, WITH_TERMINAL, by_itself, fit, hides_sidebar};
+    use super::{Fit, Panel, WIDE, WIDTH, by_itself, fit, hides_sidebar};
 
     #[test]
     fn the_panel_is_as_it_was_left() {
@@ -1765,12 +1919,12 @@ mod tests {
             let panel = Panel::new(home.path());
             (panel.chosen, panel.widths)
         };
-        assert_eq!(read(""), (None, [WIDTH, WITH_TERMINAL]));
+        assert_eq!(read(""), (None, [WIDTH, WIDE]));
         // As it was kept before there were terminals.
-        assert_eq!(read("open 440"), (Some(true), [440., WITH_TERMINAL]));
+        assert_eq!(read("open 440"), (Some(true), [440., WIDE]));
         assert_eq!(read("closed 440 700"), (Some(false), [440., 700.]));
         // Too narrow, or no width at all.
-        assert_eq!(read("unsaid 10 wide"), (None, [WIDTH, WITH_TERMINAL]));
+        assert_eq!(read("unsaid 10 wide"), (None, [WIDTH, WIDE]));
         let mut panel = Panel::new(home.path());
         (panel.chosen, panel.widths) = (Some(true), [410.4, 720.]);
         panel.keep();

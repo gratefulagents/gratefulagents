@@ -510,7 +510,7 @@ impl Client {
         let follow = Follow {
             url: self.http.url(routes::WATCH_RUN, Some(run)),
             after,
-            waiting: Vec::new(),
+            waiting: None,
             text: String::new(),
             thinking: String::new(),
             catching_up: false,
@@ -1345,7 +1345,9 @@ impl Resume for AllRuns {
 struct Follow {
     url: Url,
     after: i64,
-    waiting: Vec<String>,
+    /// None until the server first says. That is passed on even if there are
+    /// none, as it comes once all that was saved before has.
+    waiting: Option<Vec<String>>,
     /// The live text passed on since the last saved event.
     text: String,
     /// And the thinking before it.
@@ -1382,9 +1384,9 @@ impl Resume for Follow {
                 }
                 vec![Update::Saved { seq, event, at }]
             }
-            Update::Waiting(texts) if texts == self.waiting => vec![],
+            Update::Waiting(texts) if self.waiting.as_ref() == Some(&texts) => vec![],
             Update::Waiting(texts) => {
-                self.waiting = texts.clone();
+                self.waiting = Some(texts.clone());
                 vec![Update::Waiting(texts)]
             }
             Update::Live(Live::Restart) => {
@@ -1454,7 +1456,7 @@ mod tests {
         Follow {
             url: Url::parse("http://127.0.0.1/v1/runs/r/watch").unwrap(),
             after: 0,
-            waiting: Vec::new(),
+            waiting: None,
             text: String::new(),
             thinking: String::new(),
             catching_up: false,
@@ -1527,9 +1529,11 @@ mod tests {
     #[test]
     fn a_reconnected_watch_repeats_no_text() {
         let mut follow = follow();
+        let none = Update::Waiting(vec![]);
+        assert_eq!(follow.pass(none.clone()), Some(vec![none.clone()]));
         assert_eq!(follow.pass(text("Hel")), Some(vec![text("Hel")]));
         follow.lost();
-        assert_eq!(follow.pass(Update::Waiting(vec![])), Some(vec![]));
+        assert_eq!(follow.pass(none), Some(vec![]));
         assert_eq!(follow.pass(text("Hello")), Some(vec![text("lo")]));
         assert_eq!(follow.pass(text(" you")), Some(vec![text(" you")]));
 

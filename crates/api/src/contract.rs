@@ -505,6 +505,7 @@ pub async fn a_subagent_wakes_when_written_to(subject: &impl Subject) {
             model: "swift".into(),
             effort: Some("skim".into()),
         }),
+        page: Some("<!doctype html>\n<p>Größe: \"5\" 🎉</p>".into()),
     };
     save(&one, 1, append([hands, started.clone()]))
         .await
@@ -607,6 +608,7 @@ pub async fn subagents_work_beside_the_agent(subject: &impl Subject) {
     saw(&mut watch, 4, its("a note")).await;
     assert_eq!(next(&mut watch).await, Update::Live(text("lo")));
     let mut late = app.watch_run(&run.id, 4).await.unwrap();
+    assert_eq!(next(&mut late).await, Update::Waiting(vec![]));
     assert_eq!(next(&mut late).await, Update::Live(text("Hello")));
 
     // What the user writes to one is taken without what they write to the
@@ -1026,6 +1028,7 @@ pub async fn one_command_is_stopped_alone(subject: &impl Subject) {
             output: "up\n[still running, session_id 7]".into(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         },
     ];
     save(&one, 1, append(left)).await.unwrap();
@@ -1272,6 +1275,7 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     // From the middle: the rest, then the reply so far.
     let mut later = app.watch_run(&run.id, 2).await.unwrap();
     saw(&mut later, 3, reply("two")).await;
+    assert_eq!(next(&mut later).await, Update::Waiting(vec![]));
     assert_eq!(next(&mut later).await, text("Hello"));
 
     live(&one, 3, [Live::Restart, Live::Text("Hi".into())]).await;
@@ -1291,6 +1295,7 @@ pub async fn a_watch_carries_on_from_any_event(subject: &impl Subject) {
     assert_eq!(next(&mut all).await, thinking(" ahead"));
     assert_eq!(next(&mut all).await, text("!"));
     let mut later = app.watch_run(&run.id, 3).await.unwrap();
+    assert_eq!(next(&mut later).await, Update::Waiting(vec![]));
     assert_eq!(next(&mut later).await, thinking("**Plan** ahead"));
     assert_eq!(next(&mut later).await, text("Hi!"));
     live(&one, 3, [Live::Restart, Live::Text("Hi".into())]).await;
@@ -1900,6 +1905,7 @@ pub async fn images_go_with_what_names_them(subject: &impl Subject) {
         status: ToolStatus::Ok,
         output: "a.png".into(),
         subagent: None,
+        page: None,
         images: pictures
             .iter()
             .map(|picture| picture.image.clone())

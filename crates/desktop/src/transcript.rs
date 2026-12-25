@@ -27,6 +27,7 @@ use service::Update;
 use crate::commands::{Commands, Ran};
 use crate::images::{self, Small};
 use crate::panes;
+use crate::preview::Page;
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
@@ -52,6 +53,9 @@ pub struct Transcript {
     pub plain: bool,
     /// The number of the last event shown.
     after: i64,
+    /// Whether all that was saved before it was opened has come, so that what
+    /// comes now is new.
+    caught_up: bool,
     /// Whether it takes long to appear.
     loading: bool,
     rows: Vec<Row>,
@@ -214,10 +218,16 @@ pub enum Undo {
 
 impl EventEmitter<Undo> for Transcript {}
 
-/// The user wants to see the conversation of the subagent of this call.
+/// The user wants to see the conversation of the subagent of this call, or the
+/// page it showed.
 pub struct Open(pub String);
 
 impl EventEmitter<Open> for Transcript {}
+
+/// The agent just showed the page of this call.
+pub struct Showed(pub String);
+
+impl EventEmitter<Showed> for Transcript {}
 
 /// The user answered a question about a call.
 pub struct Answered {
@@ -270,6 +280,7 @@ impl Transcript {
             place,
             plain: false,
             after: 0,
+            caught_up: false,
             loading: false,
             rows: Vec::new(),
             live: false,
@@ -367,6 +378,7 @@ impl Transcript {
             }
             Update::Live(_) | Update::Waiting(_) if self.of.is_some() => return,
             Update::Waiting(texts) => {
+                self.caught_up = true;
                 if texts.len() > self.waiting.len() {
                     self.queue.scroll_to_bottom();
                 }
@@ -525,14 +537,20 @@ impl Transcript {
                 status,
                 output,
                 images,
+                page,
                 ..
             } => {
                 self.leave_question(cx);
+                let showed = page.is_some() && self.caught_up;
                 self.change_tool(&call_id, cx, |tool| {
                     tool.question = None;
                     tool.images = images;
+                    tool.html = page.map(Into::into);
                     tool.result = Some((status, output.trim().to_owned().into()));
                 });
+                if showed {
+                    cx.emit(Showed(call_id));
+                }
             }
             Event::Asked {
                 call_id,
@@ -637,6 +655,26 @@ impl Transcript {
     /// The command that the call `call` left running, and how it stands now.
     pub fn command(&self, call: &str) -> Option<(&Ran, subagents::State)> {
         self.commands.get(call, &self.left, crate::sidebar::now())
+    }
+
+    /// The page that the call `call` showed.
+    pub fn page(&self, call: &str) -> Option<Page> {
+        self.pages().find(|page| page.call == call)
+    }
+
+    /// The page in the file at `path` as it was last shown, once all that was
+    /// saved before has come.
+    pub fn last_page(&self, path: &str) -> Option<Page> {
+        let mut pages = self.pages().filter(|_| self.caught_up);
+        pages.find(|page| page.path == path)
+    }
+
+    /// The pages its agent showed, the last first.
+    fn pages(&self) -> impl Iterator<Item = Page> {
+        self.rows.iter().rev().filter_map(|row| match row {
+            Row::Tool(tool) => tool.page(),
+            _ => None,
+        })
     }
 
     /// The command that goes on as `session`.
@@ -932,6 +970,8 @@ impl Transcript {
             .map(|(at, row)| match row {
                 // Subagents asked for in a row are summed up by themselves.
                 Row::Tool(_) if self.helps(at) => None,
+                // A page is always there to open.
+                Row::Tool(tool) if tool.html.is_some() => None,
                 Row::Tool(tool) => Some(tool.is_quiet()),
                 // Summed up with the calls it led to, once it is whole.
                 Row::Thought(_) if self.thinking == Some(at) => Some(false),

@@ -133,6 +133,7 @@ pub fn card(
                 "subagent" => "Delegate work",
                 "update_plan" => "Update plan",
                 "view_image" => "Inspect image",
+                "show_page" => "Show page",
                 _ => "Use tool",
             };
             let desc = field(&call.arguments, "description");

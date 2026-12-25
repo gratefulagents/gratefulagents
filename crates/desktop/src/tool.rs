@@ -12,6 +12,7 @@ use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
 use runner_core::words::{self, Kind, Line, State};
 
 use crate::patch::{self, FilePatch, What};
+use crate::preview::Page;
 use crate::question::Question;
 use crate::theme::{self, Spinner};
 use crate::transcript::{Open, Transcript};
@@ -27,6 +28,8 @@ pub struct Tool {
     pub result: Option<(ToolStatus, SharedString)>,
     /// The images that came of it.
     pub images: Vec<Image>,
+    /// All of the page it showed.
+    pub html: Option<SharedString>,
     line: Line,
     /// What its patch changes, if it is one that can be shown as a diff.
     files: Option<Vec<FilePatch>>,
@@ -52,6 +55,7 @@ fn icon(kind: Kind) -> Icon {
         Kind::See => Icon::new(Extra::Image),
         Kind::Edit => Icon::new(Extra::Pencil),
         Kind::Find => Icon::new(IconName::Search),
+        Kind::Show => Icon::new(Extra::AppWindow),
         Kind::Web | Kind::Page => Icon::new(Extra::Globe),
         Kind::Look | Kind::Set => Icon::new(IconName::Settings2),
         Kind::Use => Icon::new(Extra::Plug),
@@ -83,6 +87,7 @@ impl Tool {
             answer: None,
             result: None,
             images: Vec::new(),
+            html: None,
             files,
             diffs: Vec::new(),
         }
@@ -101,6 +106,7 @@ impl Tool {
             answer: None,
             result: Some((ToolStatus::Ok, "".into())),
             images: Vec::new(),
+            html: None,
             line: Line::browsed(step),
             files: None,
             diffs: Vec::new(),
@@ -121,6 +127,7 @@ impl Tool {
             answer: None,
             result: Some((status, output.into())),
             images: Vec::new(),
+            html: None,
             line,
             files: None,
             diffs: Vec::new(),
@@ -153,6 +160,16 @@ impl Tool {
     /// Say which subagent it is about, by its name.
     pub fn name_subagent(&mut self, name: SharedString) {
         self.line.subject = name.into();
+    }
+
+    /// The page it showed, to open.
+    pub fn page(&self) -> Option<Page> {
+        Some(Page {
+            call: self.call.id.clone(),
+            title: (&self.line.subject).into(),
+            path: self.detail().unwrap_or_default(),
+            html: self.html.clone()?,
+        })
     }
 
     /// Whether it is over and needs nobody to look at it.
@@ -193,6 +210,9 @@ impl Tool {
         whole: bool,
         cx: &Context<Transcript>,
     ) -> AnyElement {
+        if self.html.is_some() {
+            return self.render_page(cx);
+        }
         let theme = cx.theme();
         let kind = self.line.kind;
         let subject = SharedString::from(&self.line.subject);
@@ -325,6 +345,35 @@ impl Tool {
                         ),
                 )
             })
+            .into_any_element()
+    }
+
+    /// The page it showed, which opens beside the conversation.
+    fn render_page(&self, cx: &Context<Transcript>) -> AnyElement {
+        let theme = cx.theme();
+        let title = SharedString::from(&self.line.subject);
+        let id = self.call.id.clone();
+        h_flex()
+            .id(SharedString::from(format!("tool-{id}")))
+            .role(Role::Button)
+            .aria_label(format!("Open {title}"))
+            .tab_index(0)
+            .my_1()
+            .h(px(38.))
+            .px(px(12.))
+            .gap(px(10.))
+            .rounded(theme.radius_lg)
+            .border_1()
+            .border_color(theme.border)
+            .text_sm()
+            .cursor_pointer()
+            .hover(|this| this.bg(theme.list_hover))
+            .focus_visible(|this| this.border_color(theme.ring))
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(id.clone()))))
+            .child(theme::icon(Extra::AppWindow, cx))
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(theme::note(cx).flex_none().child("Open"))
+            .test_support()
             .into_any_element()
     }
 

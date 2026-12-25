@@ -19,6 +19,9 @@
 //! - **Rows.** A phone is sent what is shown of a run ([`Conversation`]), not
 //!   its events, which carry the provider's own copy of each reply and long
 //!   outputs. What a call came to goes out when it is opened.
+//! - **Pages** that an agent made open in a frame that is cut off from all
+//!   else, as if they came from another site: they have no sign-in, load
+//!   nothing, and cannot lead anywhere.
 //! - **Notifications** say what a run is called and what became of it, and
 //!   never what it does. They go to a phone that asked for them, by the way of
 //!   its browser's own push service and no other ([`SERVICES`]), until it is

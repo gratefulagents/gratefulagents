@@ -70,6 +70,8 @@ pub struct Call {
     pub now: Option<String>,
     /// Whether there is more to see: [`opened`].
     pub opens: bool,
+    /// Whether it showed a page: [`page_of`].
+    pub shows: bool,
     pub images: Vec<Image>,
 }
 
@@ -161,6 +163,7 @@ struct Did {
     refused: bool,
     status: Option<ToolStatus>,
     has_output: bool,
+    has_page: bool,
     /// What the command it left running goes on as.
     left: Option<u32>,
     images: Vec<Image>,
@@ -178,6 +181,7 @@ impl Did {
             refused: false,
             status: None,
             has_output: false,
+            has_page: false,
             left: None,
             images: Vec::new(),
             now: None,
@@ -335,8 +339,8 @@ impl Conversation {
     /// What each row is about: one item, or several calls summed up.
     fn outline(&self) -> Vec<Range<usize>> {
         let quiet = self.items.iter().map(|item| match item {
-            // What a subagent was asked is always there to see.
-            Item::Did(did) if did.line.kind != Kind::Hand => Some(did.is_quiet()),
+            // What a subagent was asked is always there to see, as is a page.
+            Item::Did(did) if did.line.kind != Kind::Hand && !did.has_page => Some(did.is_quiet()),
             _ => None,
         });
         let folds = words::folds(&quiet.collect::<Vec<_>>());
@@ -415,7 +419,8 @@ impl Conversation {
             note,
             refused: did.said.clone().filter(|_| did.refused),
             now: did.now.clone().filter(|_| state == State::Now),
-            opens: did.line.detail.is_some() || did.has_output,
+            opens: !did.has_page && (did.line.detail.is_some() || did.has_output),
+            shows: did.has_page,
             images: did.images.clone(),
         }
     }
@@ -518,12 +523,14 @@ impl Conversation {
                 status,
                 output,
                 images,
+                page,
                 ..
             } => {
                 if let Some(did) = self.did(&call_id) {
                     did.question = None;
                     did.status = Some(status);
                     did.has_output = !output.trim().is_empty();
+                    did.has_page = page.is_some();
                     did.left = session_of(&output).filter(|_| status == ToolStatus::Running);
                     did.images = images;
                     did.now = None;
@@ -711,17 +718,38 @@ fn blocks(text: &str) -> Vec<usize> {
     starts.map(line).collect()
 }
 
-/// All there is to see of the call `id` in a run with these `events`.
-pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
+/// Where in a run's events the one is that [`Call::id`] names, and the call's
+/// place in that.
+fn place(id: &str) -> Option<(usize, Option<usize>)> {
     let (event, place) = match id.split_once('.') {
-        Some((event, place)) => (event, Some(place)),
+        Some((event, place)) => (event, Some(place.parse().ok()?)),
         None => (id, None),
     };
-    let at = event.parse::<usize>().ok()?.checked_sub(1)?;
+    Some((event.parse::<usize>().ok()?.checked_sub(1)?, place))
+}
+
+/// The page that the call `id` showed in a run with these `events`.
+pub fn page_of<'a>(events: &'a [Event], id: &str) -> Option<&'a str> {
+    let (at, place) = place(id)?;
+    let Event::Assistant { calls, .. } = events.get(at)? else {
+        return None;
+    };
+    let call = calls.get(place?)?;
+    // The first one, as a later call may have the same id.
+    let page = events[at + 1..].iter().find_map(|event| match event {
+        Event::ToolResult { call_id, page, .. } if *call_id == call.id => Some(page.as_deref()),
+        _ => None,
+    });
+    page?
+}
+
+/// All there is to see of the call `id` in a run with these `events`.
+pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
+    let (at, place) = place(id)?;
     let written = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
     let (line, opened) = match events.get(at)? {
         Event::Assistant { calls, .. } => {
-            let call = calls.get(place?.parse::<usize>().ok()?)?;
+            let call = calls.get(place?)?;
             let line = Line::of(call);
             // Up to where a later call may have the same id.
             let mut opened = Opened::default();
@@ -816,6 +844,7 @@ mod tests {
             output: output.into(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         }
     }
 
@@ -1370,5 +1399,59 @@ mod tests {
         for wrong in ["", "0", "1", "1.2", "1.x", "2", "99", "99.0", "-1.0"] {
             assert_eq!(open(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn a_page_the_agent_showed_is_there_to_open_as_it_was() {
+        let show = |id| {
+            let arguments = json!({"path": "/tmp/a.html", "title": "Sign-in screen"});
+            reply("", vec![shell("s", "ls"), call(id, "show_page", arguments)])
+        };
+        let showed = |id: &str, page: &str| Event::ToolResult {
+            call_id: id.into(),
+            status: ToolStatus::Ok,
+            output: "The user can see it now.".into(),
+            images: Vec::new(),
+            subagent: None,
+            page: Some(page.into()),
+        };
+        let mut events = vec![show("a"), showed("a", "<p>1</p>")];
+        // The id of the one before, which that has nothing to do with.
+        events.extend([show("a"), showed("a", "<p>2</p>")]);
+        events.push(show("b"));
+        events.push(result("b", ToolStatus::Error, "could not show it"));
+        events.push(reply("Have a look.", vec![]));
+        let rows = shown(&events);
+        let calls = rows.iter().filter_map(|row| match row {
+            Row::Call(call) if call.what == "Sign-in screen" => {
+                Some((&*call.id, &*call.verb, call.shows, call.opens))
+            }
+            _ => None,
+        });
+        assert_eq!(
+            calls.collect::<Vec<_>>(),
+            [
+                ("1.1", "Showed", true, false),
+                ("3.1", "Showed", true, false),
+                ("5.1", "Could not show", false, true),
+            ],
+            "{rows:?}"
+        );
+        assert_eq!(page_of(&events, "1.1"), Some("<p>1</p>"));
+        assert_eq!(page_of(&events, "3.1"), Some("<p>2</p>"));
+        for none in ["", "1", "1.0", "1.2", "2.1", "5.1", "7", "99.1", "-1.1"] {
+            assert_eq!(page_of(&events, none), None, "{none}");
+        }
+        // They are never summed up with what was done around them.
+        let done = |id| {
+            [
+                show(id),
+                result("s", ToolStatus::Ok, ""),
+                showed(id, "<p>3</p>"),
+            ]
+        };
+        let many: Vec<Event> = ["a", "b", "c", "d"].into_iter().flat_map(done).collect();
+        let shows = |row: &&Row| matches!(row, Row::Call(call) if call.shows);
+        assert_eq!(shown(&many).iter().filter(shows).count(), 4);
     }
 }
