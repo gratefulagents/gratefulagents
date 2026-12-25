@@ -21,6 +21,9 @@ pub const GITHUB: &str = "/v1/github";
 pub const SLACK: &str = "/v1/slack";
 /// POST [`crate::slack::Probe`]: [`crate::slack::Check`], without saving.
 pub const SLACK_CHECK: &str = "/v1/slack/check";
+/// GET: the user's [`crate::automation::Automation`]s. POST a versioned
+/// [`crate::automation::Change`] to save, pause, resume, delete or run one.
+pub const AUTOMATIONS: &str = "/v1/automations";
 /// GET: [`crate::Limits`], what is left of the ChatGPT plan the server's
 /// sign-in is on, as ChatGPT says now.
 pub const LIMITS: &str = "/v1/limits";

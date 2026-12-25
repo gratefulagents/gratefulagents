@@ -6,7 +6,9 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0.105"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+croner = { version = "5", default-features = false, features = ["jiff", "std"] }
 futures-util = "0.3.34"
+jiff = { version = "1.1.1", features = ["tzdb-bundle-always"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 rig-core = "0.47.2"
 runner-core = { version = "0.1.0", path = "../runner-core" }

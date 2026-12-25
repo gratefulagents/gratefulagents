@@ -1,8 +1,8 @@
 //! Runs on this Mac outlast the app. Their agents work in a process of their
 //! own, which an app starts when there is none and talks to through a socket
-//! in the data folder. It ends by itself once nothing works and no app has
-//! been open for a while, unless Slack or a phone may come in, and once a
-//! newer build of the app is there to start it again, when nothing works.
+//! in the data folder. It ends once idle and no app has been open for a
+//! while, unless an automation, Slack or a phone may start a run. It also
+//! retires when idle if a newer app is there to start it again.
 //!
 //! The app's [`Service`] still reads and writes the database itself. Only
 //! what lives in the agents' process goes through the socket: starting and
@@ -147,6 +147,9 @@ enum Request {
     Phones {
         request: crate::phones::Request,
     },
+    Automation {
+        change: Box<api::automation::Change>,
+    },
     WatchRuns,
     WatchRun {
         run: String,
@@ -280,6 +283,7 @@ async fn serve_inner(
         apps: AtomicUsize::new(0),
     });
     let mut tick = tokio::time::interval(Duration::from_millis(250));
+    service.0.tasks.spawn(service.clone().schedule());
     let mut alone = Instant::now();
     let mut worked = Instant::now();
     let mut connections = tokio::task::JoinSet::new();
@@ -307,10 +311,12 @@ async fn serve_inner(
                     alone = Instant::now();
                 }
                 // With no app open, nobody would start the next one.
-                let retire = host.retire.load(Ordering::Relaxed) && (app || !others);
-                let retire = retire && worked.elapsed() >= SETTLED;
-                if !busy && (retire || alone.elapsed() >= linger) {
-                    break;
+                let retire = host.retire.load(Ordering::Relaxed) && worked.elapsed() >= SETTLED;
+                if !busy && (retire && (app || !others) || alone.elapsed() >= linger) {
+                    if app || matches!(service.next_automation().await, Ok(None)) {
+                        break;
+                    }
+                    alone = Instant::now();
                 }
             }
         }
@@ -472,6 +478,7 @@ impl Host {
                 return Ok(serde_json::to_value(reply)?);
             }
             Request::Phones { request } => return self.phones.handle(request).await,
+            Request::Automation { change } => service.apply_automation(*change).await?,
             Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
         }
         Ok(Value::Null)
@@ -623,6 +630,14 @@ impl Background {
 
     pub(crate) async fn slack(&self, request: crate::slack::Request) -> Result<Value> {
         self.ask(Request::Slack { request }).await
+    }
+
+    pub(crate) async fn automation(&self, change: api::automation::Change) -> Result<()> {
+        let request = Request::Automation {
+            change: Box::new(change),
+        };
+        self.ask(request).await?;
+        Ok(())
     }
 
     pub(crate) async fn phones(&self, request: crate::phones::Request) -> Result<Value> {

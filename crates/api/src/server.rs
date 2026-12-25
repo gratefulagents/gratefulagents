@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
 
+use crate::automation;
 use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
     ANSWER_FIRST, AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error,
@@ -153,6 +154,12 @@ pub trait Server: Send + Sync + 'static {
     /// Forget the environment of `repo`, in [`crate::repository`]'s form, if
     /// there is one.
     fn forget_environment(&self, repo: &str) -> impl Future<Output = Result<()>> + Send;
+
+    fn automations(&self) -> impl Future<Output = Result<Vec<automation::Automation>>> + Send;
+    fn change_automation(
+        &self,
+        change: automation::Change,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
@@ -387,6 +394,10 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                 .delete(delete_slack::<S>),
         )
         .route(routes::SLACK_CHECK, post(check_slack::<S>))
+        .route(
+            routes::AUTOMATIONS,
+            get(automations::<S>).post(change_automation::<S>),
+        )
         .route(routes::RUNS, get(runs::<S>).post(create_run::<S>))
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
         .route(
@@ -559,6 +570,19 @@ async fn delete_slack<S: Server>(
     Version(version): Version,
 ) -> Result<Response> {
     Ok(ok(&server.delete_slack(version).await?))
+}
+
+async fn automations<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.automations().await?))
+}
+
+async fn change_automation<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(change): Json<automation::Change>,
+) -> Result<Response> {
+    server.change_automation(change.checked_cloud()?).await?;
+    Ok(ok(&Empty {}))
 }
 
 async fn runs<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {

@@ -9,10 +9,13 @@
 //!   order for each run by whichever copy gets to them first, so a crash
 //!   loses none. A restart interrupts nothing: pods keep trying for five
 //!   minutes.
+//! - **Automations** advance under a row lock, in the same transaction as
+//!   the runs they start.
 //! - **Each sign-in** is refreshed here only, under its row's lock, and
 //!   kept sealed.
 //! - **The GitHub token** is kept sealed too, and lent to the runs' pods.
 
+mod automations;
 mod environments;
 mod github;
 mod launch;
@@ -32,6 +35,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use api::automation;
 use api::work::{Asked, Did, Work, Worked};
 use api::{
     AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
@@ -185,6 +189,7 @@ impl PgServer {
         let listening = options.application_name("gratefulagents-listen");
         tokio::spawn(watch::listen(server.clone(), listening));
         tokio::spawn(watch::ping(server.clone()));
+        tokio::spawn(automations::schedule(server.clone()));
         tokio::spawn(slack::watch(server.clone()));
         Ok(server)
     }
@@ -252,8 +257,8 @@ impl PgServer {
         }
     }
 
-    /// Stop following changes and launching. Watches end, so their clients
-    /// go to another copy.
+    /// Stop following changes, scheduling and launching. Watches end, so
+    /// their clients go to another copy.
     pub fn close(&self) {
         self.0.closing.cancel();
     }
@@ -367,6 +372,14 @@ impl api::Server for PgServer {
 
     async fn delete_slack(&self, version: i64) -> Result<api::slack::Status> {
         slack::disconnect(self, version).await
+    }
+
+    async fn automations(&self) -> Result<Vec<automation::Automation>> {
+        automations::list(&self.0.pool).await
+    }
+
+    async fn change_automation(&self, change: automation::Change) -> Result<()> {
+        automations::change(&self.0.pool, change.checked_cloud()?).await
     }
 
     async fn create_run(&self, new: NewRun) -> Result<Run> {

@@ -18,6 +18,7 @@ use runner_core::{setup, subagents};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
+use crate::automation::{self, Action, Automation, Occurrence};
 use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
     ANSWER_FIRST, AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment,
@@ -54,6 +55,7 @@ struct State {
     slack: slack::Status,
     limits: ByProvider<Option<Limits>>,
     runs: HashMap<String, Entry>,
+    automations: BTreeMap<String, Automation>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
     kept: Kept,
@@ -218,6 +220,43 @@ impl Shared {
 }
 
 impl State {
+    fn create(&mut self, new: NewRun, name: Option<String>) {
+        let prompt = new.message();
+        let run = Run {
+            id: new.id.clone(),
+            title: name.unwrap_or_else(|| title(&prompt.title())),
+            repo: new.repo,
+            branch: new.branch,
+            model: new.model,
+            effort: new.effort,
+            status: Status::Running,
+            asks: None,
+            problem: None,
+            commands: Vec::new(),
+            subagent_names: BTreeMap::new(),
+            updated_at: now(),
+        };
+        let mut entry = Entry {
+            run,
+            turn_model: None,
+            events: Vec::new(),
+            times: Vec::new(),
+            inputs: vec![prompt.event()],
+            images: Pictures::new(),
+            attempt: 0,
+            stop: false,
+            stopped: Vec::new(),
+            changes: 0,
+            read_now: 0,
+            waits: Waits::Unsaid,
+            called: false,
+            reply: Reply::default(),
+            woken: false,
+        };
+        entry.keep(new.images);
+        self.runs.insert(new.id, entry);
+    }
+
     fn entry(&mut self, run: &str) -> Result<&mut Entry> {
         self.runs.get_mut(run).ok_or_else(|| Error::not_found(run))
     }
@@ -750,47 +789,71 @@ impl Server for Memory {
         Ok(state.slack_status())
     }
 
+    async fn automations(&self) -> Result<Vec<Automation>> {
+        let mut all: Vec<_> = self.shared.lock().automations.values().cloned().collect();
+        for automation in &mut all {
+            automation.recent.truncate(5);
+        }
+        Ok(all)
+    }
+
+    async fn change_automation(&self, change: automation::Change) -> Result<()> {
+        let mut state = self.shared.lock();
+        let current = state.automations.get(&change.id);
+        if let Action::Run { run } = &change.action {
+            let saved = change.current(current)?;
+            if saved
+                .recent
+                .iter()
+                .any(|item| item.run == *run && item.manual)
+            {
+                return Ok(());
+            }
+            if state.runs.contains_key(run)
+                || saved.recent.iter().any(|item| {
+                    let run = &state.runs[&item.run].run;
+                    matches!(run.status, Status::Running | Status::Asking)
+                        || !run.commands.is_empty()
+                })
+            {
+                return Err(automation::busy());
+            }
+            let mut new = saved.spec.cloud_run()?;
+            new.id = run.clone();
+            let name = saved.spec.name.clone();
+            let recent = &mut state.automations.get_mut(&change.id).unwrap().recent;
+            recent.insert(
+                0,
+                Occurrence {
+                    run: run.clone(),
+                    at: now(),
+                    manual: true,
+                },
+            );
+            state.create(new, Some(name));
+            drop(state);
+            return self.change(run, |entry| Ok(((), entry.relaunch(false))));
+        }
+        match change.apply(current, now())? {
+            Some(saved) => {
+                state.automations.insert(change.id, saved);
+            }
+            None => {
+                state.automations.remove(&change.id);
+            }
+        }
+        Ok(())
+    }
+
     async fn create_run(&self, new: NewRun) -> Result<Run> {
         let mut state = self.shared.lock();
         if let Some(entry) = state.runs.get(&new.id) {
             return Ok(entry.run.clone());
         }
-        let prompt = new.message();
-        let run = Run {
-            id: new.id.clone(),
-            title: title(&prompt.title()),
-            repo: new.repo,
-            branch: new.branch,
-            model: new.model,
-            effort: new.effort,
-            status: Status::Running,
-            asks: None,
-            problem: None,
-            commands: Vec::new(),
-            subagent_names: BTreeMap::new(),
-            updated_at: now(),
-        };
-        let mut entry = Entry {
-            run: run.clone(),
-            turn_model: None,
-            events: Vec::new(),
-            times: Vec::new(),
-            inputs: vec![prompt.event()],
-            images: Pictures::new(),
-            attempt: 0,
-            stop: false,
-            stopped: Vec::new(),
-            changes: 0,
-            read_now: 0,
-            waits: Waits::Unsaid,
-            called: false,
-            reply: Reply::default(),
-            woken: false,
-        };
-        entry.keep(new.images);
-        state.runs.insert(new.id.clone(), entry);
+        let id = new.id.clone();
+        state.create(new, None);
         drop(state);
-        self.change(&new.id, |entry| {
+        self.change(&id, |entry| {
             let launch = entry.relaunch(false);
             Ok((entry.run.clone(), launch))
         })
@@ -940,9 +1003,14 @@ impl Server for Memory {
     }
 
     async fn delete_run(&self, run: &str) -> Result<()> {
-        let Some(entry) = self.shared.lock().runs.remove(run) else {
+        let mut state = self.shared.lock();
+        let Some(entry) = state.runs.remove(run) else {
             return Ok(());
         };
+        for saved in state.automations.values_mut() {
+            saved.recent.retain(|item| item.run != run);
+        }
+        drop(state);
         self.work.forget(run);
         self.shared.changes.send_replace(());
         let _ = self.launches.send(Launch::Delete(Runner {

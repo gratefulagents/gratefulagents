@@ -5,6 +5,7 @@
 //! offers the same methods over the network, with Postgres for the database
 //! and a pod for each run, so they deal only in plain data.
 
+mod automations;
 mod background;
 pub mod catalog;
 mod changes;
@@ -132,6 +133,7 @@ struct Inner {
     /// Model lists are private to the account that requested them.
     models: model::Catalog,
     signals: broadcast::Sender<Signal>,
+    schedule_changed: Notify,
     tasks: TaskTracker,
     /// Cancelled when the app ends.
     closing: CancellationToken,
@@ -219,6 +221,7 @@ impl Service {
             commands: Mutex::default(),
             checks: Mutex::default(),
             signals: broadcast::channel(4096).0,
+            schedule_changed: Notify::new(),
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
             opener: Mutex::new(Arc::new(setup::browse)),

@@ -1,0 +1,284 @@
+//! A saved prompt that starts a fresh run on the Mac or in the cloud. Only
+//! edits change the version: an open editor survives a scheduled run.
+
+use croner::Cron;
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::{Code, Error, NewRun, Result};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Automation {
+    pub id: String,
+    pub version: i64,
+    pub spec: Spec,
+    /// Milliseconds since 1970, or None while paused.
+    pub next_at: Option<i64>,
+    /// Trouble starting the run. Once started, the run speaks for itself.
+    pub last_error: Option<String>,
+    /// The five most recent runs that still exist, newest first.
+    pub recent: Vec<Occurrence>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Occurrence {
+    pub run: String,
+    pub at: i64,
+    pub manual: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    pub name: String,
+    pub prompt: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub target: Target,
+    pub cron: String,
+    /// Kept even when the user travels or the server runs in UTC.
+    pub timezone: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Target {
+    Empty,
+    Folder { folder: String },
+    Worktree { folder: String, branch: String },
+    Repository { repo: String, branch: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    pub id: String,
+    /// Zero only for a new automation.
+    pub version: i64,
+    pub action: Action,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Save {
+        spec: Spec,
+    },
+    Pause,
+    Resume,
+    Delete,
+    /// The caller picks the run id just as for an ordinary new run.
+    Run {
+        run: String,
+    },
+}
+
+fn bad(why: &str) -> Error {
+    Error::new(Code::BadRequest, why)
+}
+
+pub fn busy() -> Error {
+    Error::new(
+        Code::Conflict,
+        "A run of this automation is still at work or waiting for you.",
+    )
+}
+
+/// Strictly after `now`, both in milliseconds. This is also the editor's
+/// preview, so it uses exactly the scheduler's rules for daylight saving.
+pub fn next_after(cron: &str, timezone: &str, now: i64) -> Result<i64> {
+    if cron.len() > 256 || cron.split_whitespace().count() != 5 {
+        return Err(bad(
+            "Use five cron fields: minute, hour, day of month, month and day of week.",
+        ));
+    }
+    let cron = cron
+        .parse::<Cron>()
+        .map_err(|_| bad("Check the cron schedule. For weekdays at 9:00, use 0 9 * * 1-5."))?;
+    let time = Timestamp::from_millisecond(now)
+        .and_then(|at| at.in_tz(timezone.trim()))
+        .map_err(|_| bad("Enter a time zone such as America/New_York or UTC."))?;
+    cron.find_next_occurrence(&time, false)
+        .map(|next| next.timestamp().as_millisecond())
+        .map_err(|_| bad("This schedule has no next date. Check the day and month."))
+}
+
+impl Spec {
+    pub fn next_after(&self, now: i64) -> Result<i64> {
+        next_after(&self.cron, &self.timezone, now)
+    }
+
+    pub fn cloud_run(&self) -> Result<NewRun> {
+        let (repo, branch) = match &self.target {
+            Target::Empty => ("", ""),
+            Target::Repository { repo, branch } => {
+                let url = reqwest::Url::parse(repo.trim())
+                    .map_err(|_| bad("Enter a repository’s https address."))?;
+                if !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err(bad(
+                        "Use the repository’s https address without credentials or a query.",
+                    ));
+                }
+                (repo.as_str(), branch.as_str())
+            }
+            _ => return Err(bad("Cloud runs cannot work in a folder on your Mac.")),
+        };
+        NewRun {
+            effort: self.effort.clone(),
+            ..NewRun::new(repo, branch, &self.prompt, &self.model)
+        }
+        .checked()
+    }
+}
+
+impl Automation {
+    pub fn run_now(&self) -> Change {
+        self.change(Action::Run {
+            run: Uuid::now_v7().to_string(),
+        })
+    }
+
+    pub fn change(&self, action: Action) -> Change {
+        Change {
+            id: self.id.clone(),
+            version: self.version,
+            action,
+        }
+    }
+}
+
+impl Change {
+    pub fn create(spec: Spec) -> Self {
+        Self {
+            id: Uuid::now_v7().to_string(),
+            version: 0,
+            action: Action::Save { spec },
+        }
+    }
+
+    pub fn checked_cloud(self) -> Result<Self> {
+        let mut change = self.checked()?;
+        if let Action::Save { spec } = &mut change.action {
+            let new = spec.cloud_run()?;
+            if let Target::Repository { repo, branch } = &mut spec.target {
+                *repo = new.repo;
+                *branch = new.branch;
+            }
+        }
+        Ok(change)
+    }
+
+    pub fn checked(mut self) -> Result<Self> {
+        let valid = |id: &str| Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == id);
+        if !valid(&self.id) || self.version < 0 {
+            return Err(bad("Check the automation’s id and version."));
+        }
+        match &mut self.action {
+            Action::Run { run } if !valid(run) => return Err(bad("The run’s id must be a UUID.")),
+            Action::Save { spec } => {
+                spec.name = spec.name.trim().to_owned();
+                if spec.name.is_empty()
+                    || spec.name.chars().any(char::is_control)
+                    || spec.name.chars().count() > 80
+                {
+                    return Err(bad("Give the automation a name of up to 80 characters."));
+                }
+                if runner_core::setup::looks_secret(&spec.prompt)
+                    || runner_core::setup::looks_secret(&spec.name)
+                {
+                    return Err(bad(
+                        "Remove the secret before saving. Use a connected service instead.",
+                    ));
+                }
+                let new = NewRun {
+                    effort: spec.effort.take(),
+                    ..NewRun::new("", "", &spec.prompt, &spec.model)
+                }
+                .checked()?;
+                spec.prompt = new.prompt;
+                spec.model = new.model;
+                spec.effort = new.effort;
+                spec.timezone = spec.timezone.trim().to_owned();
+                spec.cron = spec.cron.split_whitespace().collect::<Vec<_>>().join(" ");
+            }
+            _ => {}
+        }
+        Ok(self)
+    }
+
+    pub fn current<'a>(&self, current: Option<&'a Automation>) -> Result<&'a Automation> {
+        let saved =
+            current.ok_or_else(|| Error::new(Code::NotFound, "This automation was deleted."))?;
+        if self.version != saved.version || self.id != saved.id {
+            return Err(Error::new(
+                Code::Conflict,
+                "This automation changed. Open it again before editing.",
+            ));
+        }
+        Ok(saved)
+    }
+
+    /// Make a new schedule or edit one. Never catch up a paused schedule or
+    /// silently resume it when the user edits its prompt.
+    pub fn apply(&self, current: Option<&Automation>, now: i64) -> Result<Option<Automation>> {
+        if let Action::Save { spec } = &self.action
+            && self.version == 0
+            && current.is_none()
+        {
+            return Ok(Some(Automation {
+                id: self.id.clone(),
+                version: 1,
+                spec: spec.clone(),
+                next_at: Some(spec.next_after(now)?),
+                last_error: None,
+                recent: Vec::new(),
+            }));
+        }
+        let mut saved = self.current(current)?.clone();
+        match &self.action {
+            Action::Save { spec } => {
+                let next = spec.next_after(now)?;
+                saved.spec = spec.clone();
+                saved.next_at = saved.next_at.map(|_| next);
+                saved.last_error = None;
+            }
+            Action::Pause => saved.next_at = None,
+            Action::Resume => saved.next_at = Some(saved.spec.next_after(now)?),
+            Action::Delete => return Ok(None),
+            Action::Run { .. } => return Err(bad("Starting a run does not change its schedule.")),
+        }
+        saved.version += 1;
+        Ok(Some(saved))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(iso: &str) -> i64 {
+        iso.parse::<Timestamp>().unwrap().as_millisecond()
+    }
+
+    #[test]
+    fn weekday_mornings_follow_the_saved_zone_across_dst() {
+        let next = |after| next_after("0 9 * * MON-FRI", "America/New_York", ms(after)).unwrap();
+        assert_eq!(next("2026-03-06T13:59:59.999Z"), ms("2026-03-06T14:00:00Z"));
+        assert_eq!(next("2026-03-06T14:00:00Z"), ms("2026-03-09T13:00:00Z"));
+        assert_eq!(next("2026-10-30T13:00:00Z"), ms("2026-11-02T14:00:00Z"));
+    }
+
+    #[test]
+    fn minutes_not_seconds_and_a_real_date_and_zone() {
+        for cron in ["* * * * * *", "60 * * * *", "*/0 * * * *", "0 9 31 2 *", ""] {
+            assert!(next_after(cron, "UTC", 0).is_err(), "{cron}");
+        }
+        assert!(next_after("* * * * *", "Somewhere/Else", 0).is_err());
+        assert_eq!(next_after("*/15 * * * *", "UTC", 1).unwrap(), 900_000);
+    }
+}

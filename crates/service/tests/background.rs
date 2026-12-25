@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use api::automation::{Action, Change, Spec, Target};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Event, Outcome, ToolStatus};
@@ -186,6 +187,101 @@ async fn listed(app: &Service, run: &Run, wanted: impl Fn(&Run) -> bool) -> Run 
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await
         .expect("timed out")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_automation_keeps_the_background_process_and_runs_once_after_a_restart() {
+    let fixture = Fixture::new(
+        [says("All clear."), says("Still clear.")],
+        Duration::from_millis(450),
+    );
+    let app = fixture.app().await;
+    let spec = Spec {
+        name: "Morning checks".into(),
+        prompt: "What changed?".into(),
+        model: "gpt-test".into(),
+        effort: None,
+        target: Target::Folder {
+            folder: fixture.workspace.path().to_str().unwrap().into(),
+        },
+        cron: "0 9 * * 1-5".into(),
+        timezone: "America/Vancouver".into(),
+    };
+    app.change_automation(Change::create(spec)).await.unwrap();
+    let first = app.automations().await.unwrap().pop().unwrap();
+    assert!(first.next_at.is_some() && first.recent.is_empty());
+    drop(app);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let app = fixture.app().await;
+    assert_eq!(fixture.starts(), 1, "an active schedule keeps it alive");
+    app.change_automation(first.change(Action::Pause))
+        .await
+        .unwrap();
+    assert!(
+        app.change_automation(first.change(Action::Resume))
+            .await
+            .is_err()
+    );
+    drop(app);
+    fixture.ended().await;
+
+    // Stand in for a long sleep. No real clock or calendar boundary to wait for.
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(fixture.home.path().join("grateful.db"));
+    let db = sqlx::SqlitePool::connect_with(options).await.unwrap();
+    sqlx::query("UPDATE automations SET next_at=1")
+        .execute(&db)
+        .await
+        .unwrap();
+    let app = fixture.app().await;
+    let mut list = app.watch_runs();
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(run) = list.recv().await.unwrap().pop() {
+                break run;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run.title, first.spec.name);
+    let events = until(&app, &run, finished).await;
+    assert!(matches!(saved(&events)[0], Event::User { text, .. } if text == "What changed?"));
+    let saved = app.automations().await.unwrap().pop().unwrap();
+    assert_eq!(saved.recent.len(), 1);
+    assert!(!saved.recent[0].manual);
+    assert!(saved.next_at.unwrap() > run.updated_at);
+    app.change_automation(saved.change(Action::Pause))
+        .await
+        .unwrap();
+    let paused = app.automations().await.unwrap().pop().unwrap();
+    let manual = paused.run_now();
+    let (first, retry) = tokio::join!(
+        app.change_automation(manual.clone()),
+        app.change_automation(manual.clone()),
+    );
+    first.unwrap();
+    retry.unwrap();
+    app.change_automation(manual).await.unwrap();
+    let paused = app.automations().await.unwrap().pop().unwrap();
+    assert!(paused.next_at.is_none());
+    assert_eq!(paused.recent.len(), 2);
+    assert!(paused.recent[0].manual);
+    app.change_automation(paused.change(Action::Delete))
+        .await
+        .unwrap();
+    assert!(app.automations().await.unwrap().is_empty());
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+    assert_eq!(fixture.model.requests().len(), 2);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM runs WHERE automation_id IS NULL")
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+        2
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

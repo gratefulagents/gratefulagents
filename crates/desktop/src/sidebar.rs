@@ -425,6 +425,13 @@ impl App {
                     }),
             )
             .child(
+                SidebarMenuItem::new("Automations")
+                    .id("automations")
+                    .icon(Icon::new(Extra::Clock).small())
+                    .active(page == Some("Automations"))
+                    .on_click(cx.listener(|this, _, window, cx| this.show_automations(window, cx))),
+            )
+            .child(
                 SidebarMenuItem::new("Plugins")
                     .id("plugins")
                     .icon(Icon::new(Extra::Plug).small())

@@ -594,6 +594,13 @@ impl App {
                 .any(|p| state.accounts[p] != self.cloud.accounts[p]);
         self.cloud = state;
         if server_changed {
+            // Never submit an open automation form to a different server.
+            if let Some((_, page)) = &self.page
+                && let Ok(form) = page.clone().downcast::<crate::automations::Page>()
+                && form.read(cx).in_cloud()
+            {
+                self.page = None;
+            }
             self.new_in_cloud = None;
             if self.cloud.server.is_none() {
                 self.place = Place::Here;
@@ -952,6 +959,23 @@ impl App {
         self.page = Some((title, page));
         self.finder = None;
         cx.notify();
+    }
+
+    pub(crate) fn show_automations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .page
+            .as_ref()
+            .is_some_and(|(title, _)| *title == "Automations")
+        {
+            return;
+        }
+        let app = cx.entity();
+        let page = cx.new(|cx| crate::automations::Page::new(&app, self, window, cx));
+        cx.subscribe_in(&page, window, |this, _, run: &RunId, window, cx| {
+            this.show(Some(run.clone()), window, cx);
+        })
+        .detach();
+        self.show_page("Automations", page.into(), cx);
     }
 
     pub(crate) fn show_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
