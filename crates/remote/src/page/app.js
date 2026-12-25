@@ -253,8 +253,6 @@ function showList({ place, page, runs }) {
   }
   $("place").textContent = place;
   $("none").hidden = runs.length > 0;
-  // It starts where runs worked before.
-  $("begin").hidden = runs.length === 0;
   // What needs the user comes first.
   runs = [...runs.filter((run) => run.asks), ...runs.filter((run) => !run.asks)];
   const before = new Map(listed);
@@ -314,9 +312,11 @@ function leads(link) {
 }
 leads($("begin"));
 
-/** Where a run is, and how it is. */
+/** Where a run is, if it has a folder, and how it is. */
 const about = ({ project, asks, words }) =>
-  asks ? [el("b", {}, sentence(words)), ` in ${project}`] : [[project, words].filter(Boolean).join(", ")];
+  asks
+    ? [el("b", {}, sentence(words)), project && ` in ${project}`]
+    : [[project || "No folder", words].filter(Boolean).join(", ")];
 
 /** How long ago `then` was, in a few letters. */
 function ago(then) {
@@ -787,7 +787,7 @@ function begin() {
   function plan() {
     const { folders = [] } = known.folders ?? {};
     const { models = [], model, effort } = known.models ?? {};
-    const folder = folders.find(({ path }) => path === draft.folder) ?? folders[0];
+    const folder = folders.find(({ path }) => (path ?? "") === draft.folder) ?? folders[0];
     return {
       folder,
       copy: !!folder?.copies && (draft.copy ?? folder.copy),
@@ -799,11 +799,9 @@ function begin() {
   function where({ folder, copy }) {
     const problem = known.models?.problem ?? known.folders?.problem;
     if (problem) return problem;
-    if (!folder && !known.folders) return "";
-    if (!folder) {
-      return "From here, runs start in a folder that you used before. Start the first one in gratefulagents on your Mac.";
-    }
+    if (!folder) return "";
     const { path, copies, busy } = folder;
+    if (!path) return "It works in an empty folder of its own, which is deleted with the run.";
     if (copy) return `It works in a separate copy of ${path} as it is now. Your files there stay as they are.`;
     const shared =
       " Another run is at work in this folder. In a separate copy, this one would not get in its way.";
@@ -815,7 +813,8 @@ function begin() {
     const { folder, copy, model, effort } = now;
     const starts = sending.has("new");
     const { folders = [] } = known.folders ?? {};
-    offer("folder", folders.map(({ name, path }) => ({ id: path, name, path })), folder?.path);
+    const places = folders.map(({ name, path }) => ({ id: path ?? "", name, path }));
+    offer("folder", places, folder?.path ?? "");
     const ways = [{ id: "copy", name: "In a copy" }, { id: "folder", name: "In the folder" }];
     offer("copy", folder?.copies ? ways : [], copy ? "copy" : "folder");
     offerModels(model, effort);

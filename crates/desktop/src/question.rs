@@ -126,11 +126,13 @@ pub fn answers(buttons: Div, aside: bool, cx: &App) -> Div {
 }
 
 /// A question about anything but the setup, with its answers. `place` is
-/// where the run works, and `aside` is for one in a pane the user is not in.
+/// where the run works, `plain` is for one that is in no project, and `aside`
+/// for one in a pane the user is not in.
 pub fn question(
     tool: &Tool,
     question: &Question,
     place: &SharedString,
+    plain: bool,
     aside: bool,
     cx: &Context<Transcript>,
 ) -> AnyElement {
@@ -143,8 +145,8 @@ pub fn question(
         agent,
         warning: warned,
     } = Reason::of(call, &question.reason);
-    // Exactly what the service saves for "always".
-    let rules = rules::always(call);
+    // Exactly what the service saves for "always", which is for a project.
+    let rules = rules::always(call).filter(|_| !plain);
     let icon = Icon::new(match is_tool {
         true => Extra::Plug,
         false => Extra::ShieldAlert,

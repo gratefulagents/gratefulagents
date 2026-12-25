@@ -16,6 +16,7 @@ use service::{Remote, Service, Shipping, Start, Status, Undoing, Update, Worktre
 use tokio::sync::mpsc;
 
 use crate::cloud::Cloud;
+use crate::folders::NO_FOLDER;
 
 /// Where a run works.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -39,9 +40,10 @@ pub struct Listed {
     pub title: String,
     /// The folder, or the repository and branch, as shown.
     pub source: String,
-    /// The folder of a run here.
+    /// The folder of a run here. None if the user chose none.
     pub folder: Option<PathBuf>,
-    /// Where its agent works, which is in a copy of that folder if it has one.
+    /// Where its agent works, which is in a copy of that folder if it has one,
+    /// and in an empty one of its own without a folder.
     pub workspace: Option<PathBuf>,
     /// The separate copy of that folder it works in, if it has one.
     pub worktree: Option<Worktree>,
@@ -63,10 +65,16 @@ pub struct Listed {
 }
 
 impl Listed {
+    /// Whether it works here without a folder of the user's.
+    pub fn is_plain(&self) -> bool {
+        self.id.place == Place::Here && self.folder.is_none()
+    }
+
     /// Where its agent works, as its questions say it.
     pub fn place(&self) -> String {
         match self.worktree {
             Some(_) => format!("a copy of {}", self.source),
+            None if self.is_plain() => "a folder of its own".into(),
             None => self.source.clone(),
         }
     }
@@ -121,15 +129,20 @@ impl Runs {
         receiver
     }
 
-    /// Start a run in `folder` on this Mac, with the model new runs use.
-    pub async fn create_here(&self, folder: &Path, message: impl Into<Message>) -> Result<RunId> {
+    /// Start a run on this Mac, in `folder` if there is one, with the model
+    /// new runs use.
+    pub async fn create_here(
+        &self,
+        folder: Option<&Path>,
+        message: impl Into<Message>,
+    ) -> Result<RunId> {
         let defaults = self.service.defaults()?;
-        let run = self.service.create_run(
-            folder,
-            self.service.available_model(defaults.model()),
-            message,
-        );
-        Ok(here(run.await?.id))
+        let model = self.service.available_model(defaults.model());
+        let run = match folder {
+            Some(folder) => self.service.create_run(folder, model, message).await,
+            None => self.service.create_plain_run(model, message).await,
+        };
+        Ok(here(run?.id))
     }
 
     /// Start a run in a separate copy of `folder`, telling how many hundredths
@@ -610,11 +623,12 @@ fn in_cloud(id: String) -> RunId {
 }
 
 fn listed_here(run: &service::Run) -> Listed {
+    let folder = run.folder();
     Listed {
         id: here(run.id.clone()),
         title: run.title.clone(),
-        source: crate::app::short(run.folder()),
-        folder: Some(run.folder().to_owned()),
+        source: folder.map_or(NO_FOLDER.into(), crate::app::short),
+        folder: folder.map(Path::to_owned),
         workspace: Some(run.workspace.clone().into()),
         worktree: run.worktree.clone(),
         model: run.model.clone(),
@@ -890,7 +904,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let mut list = runs.watch();
         let here = runs
-            .create_here(folder.path(), "Fix it here")
+            .create_here(Some(folder.path()), "Fix it here")
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -970,6 +984,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_here_can_have_no_folder() {
+        let (_home, runs, _server) = fixture().await;
+        let folder = tempfile::tempdir().unwrap();
+        runs.create_here(None, "Look it up").await.unwrap();
+        let there = runs.create_here(Some(folder.path()), "Fix it").await;
+        there.unwrap();
+        let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Fix it there");
+        runs.create_in_cloud(&new.unwrap()).await.unwrap();
+        let all = next(&mut runs.watch(), |runs| runs.len() == 3).await;
+        let plain: Vec<_> = all.iter().filter(|run| run.is_plain()).collect();
+        let [plain] = plain[..] else {
+            panic!("{all:?}")
+        };
+        assert_eq!((&*plain.title, &*plain.source), ("Look it up", "No folder"));
+        assert_eq!(plain.place(), "a folder of its own");
+        assert!(plain.workspace.as_ref().is_some_and(|own| own.is_dir()));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn runs_here_and_in_the_cloud_are_managed_alike() {
         let (_home, runs, server) = fixture().await;
         // The models were not listed, so the level last chosen is kept.
@@ -979,7 +1012,8 @@ mod tests {
         };
         runs.service().set_defaults(&chosen).unwrap();
         let folder = tempfile::tempdir().unwrap();
-        let here = runs.create_here(folder.path(), "Fix it").await.unwrap();
+        let here = runs.create_here(Some(folder.path()), "Fix it").await;
+        let here = here.unwrap();
         let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Fix it");
         let there = runs.create_in_cloud(&new.unwrap()).await.unwrap();
         let mut list = runs.watch();
@@ -1073,7 +1107,7 @@ mod tests {
             images: vec![red.clone(); images],
         };
         let folder = tempfile::tempdir().unwrap();
-        let here = runs.create_here(folder.path(), message("", 1)).await;
+        let here = runs.create_here(Some(folder.path()), message("", 1)).await;
         let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", message("", 1));
         let new = new.unwrap();
         let there = runs.create_in_cloud(&new).await.unwrap();
@@ -1141,7 +1175,7 @@ mod tests {
     async fn a_message_is_taken_back_here_and_in_the_cloud() {
         let (_home, runs, server) = fixture().await;
         let folder = tempfile::tempdir().unwrap();
-        let here = runs.create_here(folder.path(), "go").await.unwrap();
+        let here = runs.create_here(Some(folder.path()), "go").await.unwrap();
         // The agent has it, or is about to.
         assert_eq!(runs.unsend(&here, 0, "go").await.unwrap(), None);
 

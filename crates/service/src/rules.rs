@@ -57,9 +57,14 @@ impl Service {
     }
 
     /// Save what the user's "always" to the call `run` asks about stands for.
+    /// Without a folder there is no project to save it for: it then covers
+    /// that very call, for the rest of the run.
     pub(crate) async fn save_rules(&self, run: &str, call_id: &str) -> Result<()> {
         let events = self.0.db.events(run, 0).await?;
         let run = self.0.db.run(run).await?.context("there is no such run")?;
+        let Some(folder) = run.folder() else {
+            return Ok(());
+        };
         let asks = run.asks.as_deref() == Some(call_id);
         let calls = events.iter().rev().find_map(|(_, event)| match event {
             Event::Assistant { calls, .. } => Some(calls),
@@ -70,6 +75,6 @@ impl Service {
         let Some(new) = call.and_then(rules::always) else {
             return Ok(());
         };
-        self.add_rules(run.folder(), new)
+        self.add_rules(folder, new)
     }
 }

@@ -1,6 +1,5 @@
 //! The left side of the window: where to go, and the runs by folder.
 
-use std::path::Path;
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Extra;
@@ -27,13 +26,13 @@ use crate::{manage, panes, settings};
 const FEW: usize = 6;
 const MORE: usize = 20;
 
-/// The runs of one folder, or of one repository in the cloud.
+/// The runs of one folder, of one repository in the cloud, or those here
+/// without a folder.
 struct Project<'a> {
     /// What tells it from the others: its folder or repository.
     key: &'a str,
     /// Its short name.
     name: String,
-    folder: Option<&'a Path>,
     runs: Vec<&'a Listed>,
 }
 
@@ -51,7 +50,6 @@ fn projects(runs: &[Listed]) -> Vec<Project<'_>> {
             None => projects.push(Project {
                 key,
                 name: key.rsplit('/').next().unwrap_or(key).to_owned(),
-                folder: run.folder.as_deref(),
                 runs: vec![run],
             }),
         }
@@ -260,7 +258,7 @@ impl App {
             None => run.title.clone(),
         };
         let marked = run.clone();
-        let (app, managed) = (cx.entity().downgrade(), run.id.clone());
+        let (app, managed, plain) = (cx.entity().downgrade(), run.id.clone(), run.is_plain());
         let theme = cx.theme();
         let several = self.panes.on;
         // A thin line marks those in a pane.
@@ -295,7 +293,7 @@ impl App {
                     true => panes::beside_menu(menu, &app, &managed),
                     false => menu,
                 };
-                manage::run_menu(menu, &app, &managed)
+                manage::run_menu(menu, &app, &managed, plain)
             })
             .suffix(move |_, cx| signs(&marked, now, cx))
     }
@@ -311,7 +309,22 @@ impl App {
     ) -> Draw {
         let name = SharedString::from(project.name.clone());
         let full = SharedString::from(project.key.to_owned());
-        let folder = project.folder.map(Path::to_path_buf);
+        // Another one here is for the same folder, or for none as these are.
+        let here = project.runs.iter().find(|run| run.id.place == Place::Here);
+        let folder = here.map(|run| run.folder.clone());
+        let (runs, new, hint) = match folder {
+            Some(None) => (
+                "Runs without a folder".into(),
+                "New run without a folder".into(),
+                "New run without a folder",
+            ),
+            _ => (
+                format!("Runs in {full}"),
+                format!("New run in {name}"),
+                "New run in this folder",
+            ),
+        };
+        let (runs, new) = (SharedString::from(runs), SharedString::from(new));
         let app = cx.entity().downgrade();
         Rc::new(move |_, cx| {
             let theme = cx.theme();
@@ -327,7 +340,7 @@ impl App {
                     h_flex()
                         .id(SharedString::from(format!("project-{key}")))
                         .role(Role::Button)
-                        .aria_label(format!("Runs in {full}"))
+                        .aria_label(runs.clone())
                         .aria_expanded(!folded)
                         .tab_index(0)
                         .flex_1()
@@ -368,8 +381,8 @@ impl App {
                                 .ghost()
                                 .xsmall()
                                 .icon(IconName::Plus)
-                                .accessibility_label(format!("New run in {name}"))
-                                .tooltip("New run in this folder")
+                                .accessibility_label(new.clone())
+                                .tooltip(hint)
                                 .on_click(move |_, window, cx| {
                                     let folder = folder.clone();
                                     start
@@ -585,9 +598,11 @@ mod tests {
     use service::Status;
 
     use super::{ago, projects};
+    use crate::folders::NO_FOLDER;
     use crate::runs::{Listed, Place, RunId};
 
     fn run(id: &str, place: Place, source: &str) -> Listed {
+        let folder = PathBuf::from(source);
         Listed {
             id: RunId {
                 place,
@@ -595,7 +610,7 @@ mod tests {
             },
             title: id.into(),
             source: source.into(),
-            folder: (place == Place::Here).then(|| PathBuf::from(source)),
+            folder: (place == Place::Here && source != NO_FOLDER).then_some(folder),
             workspace: None,
             worktree: None,
             model: String::new(),
@@ -617,6 +632,8 @@ mod tests {
             run("3", Place::Cloud, "github.com/me/almanac · main"),
             run("4", Place::Here, "~/code/site"),
             run("5", Place::Cloud, "github.com/me/almanac · next"),
+            run("6", Place::Here, NO_FOLDER),
+            run("7", Place::Here, NO_FOLDER),
         ];
         let projects = projects(&runs);
         let seen: Vec<(&str, Vec<&str>)> = projects
@@ -632,6 +649,7 @@ mod tests {
                 ("site", vec!["1", "4"]),
                 ("code/almanac", vec!["2"]),
                 ("me/almanac", vec!["3", "5"]),
+                ("No folder", vec!["6", "7"]),
             ]
         );
     }

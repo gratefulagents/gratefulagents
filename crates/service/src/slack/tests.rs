@@ -411,7 +411,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         assert_eq!(run.model, "gpt-test");
         assert_eq!(run.effort.as_deref(), Some("high"));
         assert_eq!(run.title, "Fix login");
-        assert_eq!(run.folder(), repo);
+        assert_eq!(run.folder(), Some(&*repo));
         let copy = run.worktree.as_ref().context("no separate worktree")?;
         assert_eq!(copy.root, run.workspace);
         assert_eq!(copy.start, head);
@@ -613,7 +613,7 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         assert_eq!(draft["channel"], "D1");
         let runs = app.0.db.runs().await?;
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].folder(), api);
+        assert_eq!(runs[0].folder(), Some(&*api));
         assert_eq!(runs[0].title, "Fix login");
         assert_eq!(runs[0].model, "gpt-other");
         // The saved level is for the saved model.

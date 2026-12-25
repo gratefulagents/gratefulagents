@@ -194,7 +194,7 @@ fn models() -> Models {
 fn folders() -> Vec<Folder> {
     let folder = |path: &str, copies, copy, busy| Folder {
         name: path.rsplit('/').next().unwrap().into(),
-        path: path.into(),
+        path: Some(path.into()),
         copies,
         copy,
         busy,
@@ -203,6 +203,7 @@ fn folders() -> Vec<Folder> {
     vec![
         folder("~/code/calculator", true, true, false),
         folder("~/code/docs-site", true, false, true),
+        Folder::none(),
         folder("~/code/website", true, false, false),
         folder("~/Documents/Notes", false, false, false),
         folder(long, true, true, false),

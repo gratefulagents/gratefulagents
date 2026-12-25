@@ -456,6 +456,8 @@ async fn a_phone_starts_runs_where_others_worked_before() {
     });
     let app = mac.app().await;
     let phone = mac.paired(&app, "iPhone").await;
+    let none = json!({"name": "No folder", "path": null, "copies": false, "copy": false,
+                      "busy": false});
     let folders = async || read(phone.get("/remote/folders").await).await["folders"].clone();
     let new = |copy: bool| {
         json!({"id": Uuid::now_v7().to_string(), "folder": mac.web, "copy": copy,
@@ -465,7 +467,7 @@ async fn a_phone_starts_runs_where_others_worked_before() {
         let started = phone.post("/remote/runs", new.clone()).await;
         (started.status(), read(started).await)
     };
-    assert_eq!(folders().await, json!([]));
+    assert_eq!(folders().await, json!([none]));
     let (status, why) = start(&new(false)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let why = why["message"].as_str().unwrap();
@@ -478,8 +480,9 @@ async fn a_phone_starts_runs_where_others_worked_before() {
     let looks = app.create_run(&mac.web, "gpt-test", "Look around");
     looks.await.unwrap();
     let folder = |copy: bool, busy: bool| {
-        json!([{"name": "web", "path": mac.web, "copies": true,
-                "copy": copy, "busy": busy}])
+        let web = json!({"name": "web", "path": mac.web, "copies": true,
+                         "copy": copy, "busy": busy});
+        json!([web, none])
     };
     assert_eq!(folders().await, folder(false, true));
     let mut list = phone.follow("/remote/runs").await;
@@ -526,16 +529,59 @@ async fn a_phone_starts_runs_where_others_worked_before() {
     // The app has them as it has its own.
     let runs = app.watch_runs().recv().await.unwrap();
     assert_eq!(runs.len(), 3);
-    assert!(runs.iter().all(|run| run.folder() == mac.web));
+    assert!(runs.iter().all(|run| run.folder() == Some(&*mac.web)));
 
     let mut wrong = new(false);
     wrong["id"] = json!("mine");
     assert_eq!(start(&wrong).await.0, StatusCode::BAD_REQUEST);
     std::fs::remove_dir_all(&mac.web).unwrap();
-    assert_eq!(folders().await, json!([]));
+    assert_eq!(folders().await, json!([none]));
     let (_, why) = start(&new(false)).await;
     let why = why["message"].as_str().unwrap();
     assert!(why.ends_with("web is not a folder"), "{why}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_phone_starts_the_first_run_without_a_folder() {
+    let mac = Mac::new(|ask| match ask.results {
+        0 => runs("c1", "ls -A; echo new > new.txt"),
+        _ => says("Done."),
+    });
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let new = json!({"id": Uuid::now_v7().to_string(), "folder": null, "copy": false,
+                     "model": "gpt-test", "effort": null, "text": "Make a file"});
+    let mut list = phone.follow("/remote/runs").await;
+    for _ in 0..2 {
+        let started = phone.post("/remote/runs", new.clone()).await;
+        assert_eq!(started.status(), StatusCode::OK);
+    }
+    let done = |line: &Value| {
+        let run = &line["runs"][0];
+        (run["status"] == "done").then(|| run.clone())
+    };
+    let done = list.until(done).await;
+    assert_eq!((&done["id"], &done["project"]), (&new["id"], &json!("")));
+    let made = PathBuf::from(done["folder"].as_str().unwrap());
+    assert!(made.join("new.txt").exists(), "{made:?}");
+    let runs = app.watch_runs().recv().await.unwrap();
+    let [run] = &runs[..] else {
+        panic!("{runs:#?}")
+    };
+    assert_eq!(run.folder(), None);
+
+    // The next one starts the same way, until one worked in a folder since.
+    let folders = async || {
+        let folders = read(phone.get("/remote/folders").await).await["folders"].clone();
+        let names = folders.as_array().unwrap().iter();
+        let names = names.map(|folder| folder["name"].as_str().unwrap().to_owned());
+        names.collect::<Vec<_>>()
+    };
+    assert_eq!(folders().await, ["No folder"]);
+    let run = app.create_run(&mac.web, "gpt-test", "Look around");
+    run.await.unwrap();
+    assert_eq!(folders().await, ["web", "No folder"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

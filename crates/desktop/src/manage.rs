@@ -8,6 +8,7 @@ use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::model::{self, Level, ModelChoice, level_name};
 use runner_core::setup::Defaults;
@@ -69,8 +70,9 @@ impl Models {
     }
 }
 
-/// What can be done with a run, as the menus on it offer it.
-pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId) -> PopupMenu {
+/// What can be done with a run, as the menus on it offer it. A `plain` one
+/// stays here: it has no repository, which the cloud needs.
+pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, plain: bool) -> PopupMenu {
     let ask = |ask: fn(&mut App, RunId, &mut Window, &mut Context<App>)| {
         let (app, run) = (app.clone(), run.clone());
         move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
@@ -79,11 +81,13 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId) -> PopupMen
         }
     };
     let moving = match run.place {
-        Place::Here => "Move to the cloud…",
-        Place::Cloud => "Move to this Mac…",
+        Place::Here if plain => None,
+        Place::Here => Some("Move to the cloud…"),
+        Place::Cloud => Some("Move to this Mac…"),
     };
+    let moving = moving.map(|to| PopupMenuItem::new(to).on_click(ask(App::ask_move)));
     menu.item(PopupMenuItem::new("Rename…").on_click(ask(App::ask_name)))
-        .item(PopupMenuItem::new(moving).on_click(ask(App::ask_move)))
+        .when_some(moving, PopupMenu::item)
         .item(
             PopupMenuItem::new("Delete…")
                 .danger()
@@ -91,13 +95,14 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId) -> PopupMen
         )
 }
 
-/// What is lost with `run`, and what is not. For one that works in a copy,
-/// `copy` is what is only there, or why nobody can tell, once that is known.
-fn what_goes(run: &Listed, copy: Option<&anyhow::Result<Unsaved>>) -> String {
+/// What is lost with `run`, and what is not. For one that works in a folder
+/// made for it, `unsaved` is what is only there, or why nobody can tell, once
+/// that is known.
+fn what_goes(run: &Listed, unsaved: Option<&anyhow::Result<Unsaved>>) -> String {
     let mut words = match run.id.place {
         Place::Here if let Some(worktree) = &run.worktree => {
             // What matters most comes first, by itself.
-            let found = match copy {
+            let found = match unsaved {
                 None => "Looking for work in the copy that would be lost…".into(),
                 Some(Err(error)) => format!(
                     "Nobody can tell whether there is work in the copy that would be lost: \
@@ -109,6 +114,29 @@ fn what_goes(run: &Listed, copy: Option<&anyhow::Result<Unsaved>>) -> String {
                 "{found}\n\n“{}”, its conversation and its copy of {} will be deleted for good. \
                  Your own files stay as they are.",
                 run.title, run.source
+            )
+        }
+        Place::Here if run.is_plain() => {
+            let found = match unsaved {
+                None => "Looking for files that would be lost…".into(),
+                Some(Err(error)) => {
+                    format!(
+                        "Nobody can tell whether there are files that would be lost: {error:#}."
+                    )
+                }
+                Some(Ok(unsaved)) if unsaved.is_empty() => {
+                    "There are no files that would be lost.".into()
+                }
+                Some(Ok(unsaved)) => format!(
+                    "These files would be lost: {}. To keep them, cancel and move them elsewhere \
+                     first.",
+                    few(&unsaved.files)
+                ),
+            };
+            format!(
+                "{found}\n\n“{}”, its conversation and the folder made for it will be deleted for \
+                 good. Your own files stay as they are.",
+                run.title
             )
         }
         Place::Here => format!(
@@ -129,23 +157,25 @@ fn what_goes(run: &Listed, copy: Option<&anyhow::Result<Unsaved>>) -> String {
     words
 }
 
+/// The first few of `names`, and how many more there are.
+fn few(names: &[String]) -> String {
+    let shown = names.iter().take(3).map(|name| visible(name));
+    let shown = shown.collect::<Vec<_>>().join(", ");
+    match names.len().saturating_sub(3) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// What would be lost with a copy that has `unsaved` in it.
 fn what_is_lost(unsaved: &Unsaved, branch: Option<&str>) -> String {
-    let some = |names: &[String]| {
-        let shown = names.iter().take(3).map(|name| visible(name));
-        let shown = shown.collect::<Vec<_>>().join(", ");
-        match names.len().saturating_sub(3) {
-            0 => shown,
-            more => format!("{shown} and {more} more"),
-        }
-    };
     let count = |many: usize, one: &str| match many {
         1 => format!("1 {one}"),
         _ => format!("{many} {one}s"),
     };
     let mut lost = Vec::new();
     if !unsaved.files.is_empty() {
-        let (files, names) = (unsaved.files.len(), some(&unsaved.files));
+        let (files, names) = (unsaved.files.len(), few(&unsaved.files));
         lost.push(format!(
             "{} not committed ({names})",
             count(files, "change")
@@ -163,7 +193,7 @@ fn what_is_lost(unsaved: &Unsaved, branch: Option<&str>) -> String {
         ),
     };
     if !unsaved.ignored.is_empty() {
-        let names = some(&unsaved.ignored);
+        let names = few(&unsaved.ignored);
         words.push_str(&format!(" What Git ignores goes too: {names}."));
     }
     words
@@ -505,7 +535,7 @@ impl App {
         // What the user is told, and whether that is that work may be lost. If
         // not, it is looked at again, as the run can have gone on since.
         let told = Rc::new(RefCell::new((what_goes(listed, None), false)));
-        if listed.worktree.is_some() {
+        if listed.worktree.is_some() || listed.is_plain() {
             let (listed, told) = (listed.clone(), told.clone());
             let (service, id) = (self.runs.service().clone(), run.id.clone());
             let unsaved = tokio::spawn(async move { service.unsaved(&id).await });
@@ -631,15 +661,15 @@ impl App {
     }
 
     /// The menu beside the name of the run that is shown.
-    pub(crate) fn render_run_menu(&self, run: &RunId, cx: &mut Context<Self>) -> AnyElement {
-        let (app, run) = (cx.entity().downgrade(), run.clone());
+    pub(crate) fn render_run_menu(&self, run: &Listed, cx: &mut Context<Self>) -> AnyElement {
+        let (app, run, plain) = (cx.entity().downgrade(), run.id.clone(), run.is_plain());
         let button = Button::new("run-menu")
             .ghost()
             .small()
             .icon(theme::icon(IconName::Ellipsis, cx))
             .accessibility_label("Rename or delete this run")
             .tooltip("Rename or delete")
-            .dropdown_menu(move |menu, _, _| run_menu(menu, &app, &run));
+            .dropdown_menu(move |menu, _, _| run_menu(menu, &app, &run, plain));
         div().flex_none().child(button).into_any_element()
     }
 }
@@ -741,7 +771,7 @@ mod tests {
             },
             title: "Fix it".into(),
             source: "~/web".into(),
-            folder: None,
+            folder: Some("/code/web".into()),
             workspace: None,
             worktree: None,
             model: "gpt-test".into(),
@@ -790,6 +820,16 @@ mod tests {
         run.commands = vec!["npm run dev".into()];
         let left = what_goes(&run, None);
         assert!(left.contains("commands it left running"), "{left}");
+
+        run.folder = None;
+        let mut unsaved = Unsaved::default();
+        let none = what_goes(&run, Some(&Ok(unsaved.clone())));
+        assert!(none.contains("no files that would be lost"), "{none}");
+        unsaved.files = vec!["note.txt".into(), "out/".into()];
+        let lost = what_goes(&run, Some(&Ok(unsaved)));
+        assert!(lost.contains("be lost: note.txt, out/."), "{lost}");
+        assert!(lost.contains("Your own files stay"), "{lost}");
+
         run.id.place = Place::Cloud;
         run.status = Status::Running;
         let cloud = what_goes(&run, None);

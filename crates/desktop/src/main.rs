@@ -99,6 +99,7 @@ gpui_kit::assets::icon_assets!(
         ShieldAlert,
         ShieldCheck,
         Smartphone,
+        SquareDashed,
         SquarePen,
         SquareTerminal
     ]

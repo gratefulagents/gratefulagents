@@ -44,11 +44,11 @@ Left out, and why:
 | Write to a run, later also with pictures | Type in secrets |
 | Allow once, or deny | Accounts, tokens, settings and pairing |
 | Stop a run | Delete a run, take changes back, move a run |
-| Start a run in a folder used before | Start the first run in a folder |
+| Start a run in a folder used before, or without one | Start the first run in a folder |
 | Choose a run's model and how hard it thinks | Choose what the Mac starts new runs with |
 | Later, see what a run changed | |
 
-On the Mac a new run starts only in a folder that had one before. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
+On the Mac a new run starts only in a folder that had one before, or in none. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. Without a folder it works in an empty one of its own, which is deleted with it. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
 
 The phone chooses the new run's id. If the answer gets lost on the way, sending the same again finds that run rather than making a second one. A copy of a big folder can take a while, and is finished even if the phone is locked meanwhile.
 
@@ -112,7 +112,7 @@ Each step can be used by itself. It ends with the checks in `AGENTS.md` and a lo
 1. Install Tailscale on the Mac, the iPhone and the iPad, and sign in to the same account on each. In its admin page, turn on MagicDNS and HTTPS certificates.
 2. In gratefulagents, open Settings (⌘,) → **Remote** and turn it on. If something is missing, it says what, with a link.
 3. Choose **Connect a device** and scan the code with the iPhone's camera. In Safari, use Share → **Add to Home Screen**.
-4. Tap **New run**, choose a folder, a model and how hard it thinks, and say what should get done.
+4. Tap **New run**, choose a folder or none, a model and how hard it thinks, and say what should get done.
 5. Open the page from the Home Screen and choose **Turn on**, or tap the bell. The iPhone asks once whether to allow notifications, and a first one arrives.
 
 Then check what only a real iPhone can show:

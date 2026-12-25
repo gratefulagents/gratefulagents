@@ -157,6 +157,28 @@ fn several() -> Vec<MockHttpResponse> {
     ]
 }
 
+/// What it says to a run without a folder: it makes a file there, and asks for
+/// something else.
+fn writes() -> Vec<MockHttpResponse> {
+    vec![
+        call(
+            "write",
+            "shell",
+            json!({"command": "echo 'An old silent pond' > haiku.txt",
+                   "description": "Write the haiku"}),
+        ),
+        call(
+            "copy",
+            "shell",
+            json!({"command": "cp haiku.txt copy.txt", "sandbox_permissions": "require_escalated",
+                   "justification": "You wanted a second one."}),
+        ),
+        // The reviewer, so the user is asked.
+        testing::says("I cannot tell."),
+        testing::says("The haiku is in `haiku.txt`, with a copy beside it."),
+    ]
+}
+
 async fn fixture(
     home: &Path,
     folder: &Path,
@@ -744,6 +766,57 @@ impl Window {
         Ok(text.context("No message box")?.into())
     }
 
+    /// A run for which no folder is chosen, and what it made, which goes with
+    /// it.
+    async fn plain(&mut self, service: &Service) -> Result<()> {
+        self.click(r#""label:Folder: calculator""#).await?;
+        self.send("wait 300").await?;
+        self.capture("folders").await?;
+        self.send(r#"type "no f""#).await?;
+        self.send("key enter").await?;
+        self.wait(r#""label:Folder: No folder""#).await?;
+        self.count("id:copy", 0).await?;
+        self.send("wait 300").await?;
+        self.capture("new").await?;
+
+        let mut runs = service.watch_runs();
+        self.write("Write a haiku").await?;
+        let run = listed(&mut runs, "Write a haiku").await?;
+        ensure!(run.folder().is_none(), "It has a folder: {run:?}");
+        let made = PathBuf::from(&run.workspace);
+        // It is in no project to allow anything in for good.
+        self.wait(r#""label:Always allow in this run""#).await?;
+        self.capture("asks").await?;
+        self.click("label:Allow").await?;
+        let mut updates = service.watch_run(&run.id, 0);
+        until(&mut updates, "it to be done", saved(over)).await?;
+        ensure!(made.join("copy.txt").is_file());
+        self.count("id:changes", 0).await?;
+        self.click("id:copy-menu").await?;
+        self.wait(r#""label:Show in Finder""#).await?;
+        self.send("wait 300").await?;
+        self.capture("menu").await?;
+        self.send("key escape").await?;
+
+        self.click("id:run-menu").await?;
+        self.click("label:Delete…").await?;
+        self.wait("label:Delete").await?;
+        self.send("wait 300").await?;
+        self.capture("delete").await?;
+        self.click("label:Delete").await?;
+        timeout(Duration::from_secs(8), async {
+            while made.exists() {
+                self.send("wait 50").await?;
+            }
+            anyhow::Ok(())
+        })
+        .await
+        .context("Waiting for its folder to go with it")??;
+        // The next one is like it, until a folder is chosen.
+        self.wait(r#""label:Folder: No folder""#).await?;
+        Ok(())
+    }
+
     /// The user's own shells beside the run, which go on out of sight.
     async fn terminal(&mut self, folder: &Path) -> Result<()> {
         self.click(r#""label:Inspect the project""#).await?;
@@ -832,7 +905,7 @@ impl Window {
         let mut runs = service.watch_runs();
         self.send("click label:Send").await?;
         let run = listed(&mut runs, TASK).await?;
-        ensure!(run.folder() == folder, "Wrong workspace");
+        ensure!(run.folder() == Some(folder), "Wrong workspace");
         let tools = finished(service, &run.id).await?;
         ensure!(
             matches!(&tools[..], [(read, source), (red, failure), (fix, _), (test, output)]
@@ -901,6 +974,12 @@ async fn panes() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a run without a folder"]
+async fn plain() -> Result<()> {
+    drive(Exercise::Plain).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; the user's own shells beside a run"]
 async fn terminal() -> Result<()> {
     drive(Exercise::Terminal).await
@@ -928,6 +1007,7 @@ enum Exercise {
     Settings,
     Queue,
     Panes,
+    Plain,
     Terminal,
     Remote,
     Explore,
@@ -941,6 +1021,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let says = match exercise {
         Exercise::Queue => holds(),
         Exercise::Panes => several(),
+        Exercise::Plain => writes(),
         _ => fixes(),
     };
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
@@ -1037,6 +1118,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
             None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
             None if matches!(exercise, Exercise::Panes) => window.panes(&service, &folder).await,
+            None if matches!(exercise, Exercise::Plain) => window.plain(&service).await,
             None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None => window.exercise(&service, &folder).await,

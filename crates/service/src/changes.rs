@@ -108,7 +108,7 @@ impl Service {
                 "The copy is gone: there is no {root}."
             );
         }
-        let repo = kept_by_git(Path::new(&run.workspace)).await?;
+        let repo = repo_of(&run).await?;
         let snapshots = self.0.db.snapshots(&run.id).await?;
         let start = match (snapshots.first(), &run.worktree) {
             (Some(first), _) => first.tree.clone(),
@@ -218,8 +218,19 @@ impl Service {
     }
 }
 
+/// The repository that keeps the files of the folder `run` works in. One made
+/// for a plain run has none, though it can be inside another, such as one of
+/// the user's settings with all of their home in it.
+pub(crate) async fn repo_of(run: &Run) -> Result<Repo> {
+    ensure!(
+        !run.plain,
+        "This run has no folder of yours, so gratefulagents does not keep track of what it changes."
+    );
+    kept_by_git(Path::new(&run.workspace)).await
+}
+
 /// The repository that keeps the files of `folder`.
-pub(crate) async fn kept_by_git(folder: &Path) -> Result<Repo> {
+async fn kept_by_git(folder: &Path) -> Result<Repo> {
     let repo = Repo::of(folder).await.ok();
     let ignored = match &repo {
         Some(repo) => repo.ignores_folder().await,

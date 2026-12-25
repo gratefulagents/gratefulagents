@@ -397,12 +397,12 @@ fn offer(memory: &Memory) {
     };
     let folder = Folder {
         name: "calculator".into(),
-        path: "~/calculator".into(),
+        path: Some("~/calculator".into()),
         copies: true,
         copy: true,
         busy: false,
     };
-    memory.offer(models, vec![folder]);
+    memory.offer(models, vec![folder, Folder::none()]);
 }
 
 #[tokio::test]
@@ -428,7 +428,9 @@ async fn a_phone_is_told_what_a_run_can_start_with() {
     assert_eq!(
         read(phone.get("/remote/folders").await).await,
         json!({"folders": [{"name": "calculator", "path": "~/calculator", "copies": true,
-                            "copy": true, "busy": false}]})
+                            "copy": true, "busy": false},
+                           {"name": "No folder", "path": null, "copies": false,
+                            "copy": false, "busy": false}]})
     );
 }
 
@@ -439,15 +441,15 @@ async fn a_run_starts_once_even_if_its_phone_goes_away() {
     memory.copying_takes(Duration::from_millis(400));
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
-    let new = |id: &str, folder: &str| NewRun {
+    let new = |id: &str, folder: Option<&str>| NewRun {
         id: id.into(),
-        folder: folder.into(),
-        copy: true,
+        folder: folder.map(Into::into),
+        copy: folder.is_some(),
         model: "claude-test".into(),
         effort: None,
         text: "Ship it".into(),
     };
-    let one = new("a", "~/calculator");
+    let one = new("a", Some("~/calculator"));
     let locked = Duration::from_millis(100);
     let heard = tokio::time::timeout(locked, phone.post("/remote/runs", json!(one)));
     assert!(heard.await.is_err(), "it was locked before that");
@@ -457,9 +459,15 @@ async fn a_run_starts_once_even_if_its_phone_goes_away() {
 
     let again = phone.post("/remote/runs", json!(one)).await;
     assert_eq!(again.status(), StatusCode::OK);
-    let elsewhere = phone.post("/remote/runs", json!(new("b", "/"))).await;
+    let elsewhere = json!(new("b", Some("/")));
+    let elsewhere = phone.post("/remote/runs", elsewhere).await;
     assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
     assert!(did.try_recv().is_err());
+
+    let plain = new("c", None);
+    let started = phone.post("/remote/runs", json!(plain)).await;
+    assert_eq!(started.status(), StatusCode::OK);
+    assert_eq!(did.recv().await, Some(("c".into(), Did::Start(plain))));
 }
 
 #[tokio::test]

@@ -21,7 +21,7 @@ use anyhow::{Context, Result, ensure};
 use runner_core::connectors::Connector;
 use runner_core::mcp::{self, Config, Server, Servers, Start, Status, ToStart, Values};
 
-use crate::{Service, lock};
+use crate::{Run, Service, lock};
 
 /// A server as the user sees it in their settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -264,11 +264,12 @@ impl Service {
         servers.map(|servers| servers.status()).unwrap_or_default()
     }
 
-    /// The servers of the run `id`, started if they are not running yet.
-    pub(crate) fn run_servers(&self, id: &str, workspace: &Path, folder: &Path) -> Arc<Servers> {
+    /// The servers of `run`, started if they are not running yet.
+    pub(crate) fn run_servers(&self, run: &Run) -> Arc<Servers> {
         let mut all = lock(&self.0.servers);
-        let servers = all.entry(id.to_owned()).or_insert_with(|| {
-            let usable = self.usable(Some(workspace), Some(folder));
+        let servers = all.entry(run.id.clone()).or_insert_with(|| {
+            let folder = run.folder();
+            let usable = self.usable(folder.map(|_| Path::new(&run.workspace)), folder);
             Arc::new(Servers::start(usable, &self.0.home))
         });
         servers.clone()

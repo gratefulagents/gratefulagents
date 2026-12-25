@@ -19,7 +19,7 @@ use service::{Service, Start};
 
 use crate::app::{Abort, App};
 use crate::fuzzy;
-use crate::runs::Place;
+use crate::runs::{Listed, Place};
 use crate::theme;
 
 /// How many are shown at once: typing more finds the others.
@@ -321,8 +321,12 @@ impl App {
     }
 
     /// A cloud repository or a branch not yet checked out has no local
-    /// skills directory. Never substitute the folder of a different chat.
+    /// skills directory, and a run without a folder is in no project. Never
+    /// substitute the folder of a different chat.
     pub(crate) fn skill_workspace(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
+        if self.shown_run(cx).is_some_and(Listed::is_plain) {
+            return None;
+        }
         match self.file_source(cx) {
             Some(Source::Folder(folder)) => Some(folder),
             _ => None,
@@ -570,10 +574,16 @@ impl App {
             },
             _ if self.file_source(cx).is_none() => Some(match self.shown {
                 Some(_) => "The files of this run are not known yet.".into(),
+                None if self.place == Place::Here => {
+                    "No folder is chosen, so there are no files to list. You can still write \
+                     where one is."
+                        .into()
+                }
                 None => "Choose where the run works to point at its files.".into(),
             }),
             None => Some("Listing the files…".into()),
             Some(Err(problem)) => Some(problem.clone()),
+            Some(Ok(files)) if files.paths.is_empty() => Some("There are no files yet.".into()),
             Some(Ok(_)) if mentions.found.is_empty() => {
                 Some(format!("No file or folder matches “{query}”.").into())
             }

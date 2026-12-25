@@ -9,12 +9,13 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::picture::Message;
 use service::{Kept, Start, Starts, Worktree};
 
 use crate::app::{Abort, App, at_work, end_of, folder_name, short};
-use crate::folders::under_way;
+use crate::folders::{folder_icon, under_way};
 use crate::fuzzy;
 use crate::manage::ask_text;
 use crate::picker::{self, Foot, Group, Picker, Row};
@@ -188,6 +189,8 @@ impl App {
     /// See what a copy of the folder could start from, as it is now.
     pub(crate) fn read_starts(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.clone() else {
+            // The one chosen before may still be read.
+            self.copies._reading = Task::ready(());
             return;
         };
         let service = self.runs.service().clone();
@@ -377,33 +380,45 @@ impl App {
         Some(under_way("making", words, stop, cx))
     }
 
-    /// Which copy `run` works in, and what can be done with it.
+    /// The folder that was made for `run`, a copy or one of its own, and what
+    /// can be done with it.
     pub(crate) fn render_copy(
         &self,
         run: &Listed,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
-        let worktree = run.worktree.as_ref()?;
-        let label: SharedString = match &worktree.branch {
-            Some(branch) => format!("Copy on {branch}").into(),
-            None => format!("Copy from {}", worktree.from).into(),
+        let (label, icon, about, path) = match (&run.worktree, &run.workspace) {
+            (Some(copy), _) => {
+                let label = match &copy.branch {
+                    Some(branch) => format!("Copy on {branch}"),
+                    None => format!("Copy from {}", copy.from),
+                };
+                let about = "The separate copy this run works in";
+                let icon = Icon::new(Extra::GitBranch);
+                (label, icon, about, PathBuf::from(&copy.root))
+            }
+            (None, Some(own)) if run.is_plain() => {
+                let about = "The folder made for this run";
+                (run.source.clone(), folder_icon(None), about, own.clone())
+            }
+            _ => return None,
         };
-        let path = PathBuf::from(&worktree.root);
-        let working = at_work(run);
+        let label = SharedString::from(label);
+        let (in_copy, working) = (run.worktree.is_some(), at_work(run));
         let (app, run) = (cx.entity().downgrade(), run.id.clone());
         let button = Button::new("copy-menu")
             .ghost()
             .small()
             .max_w(px(260.))
             .accessibility_label(label.clone())
-            .tooltip("The separate copy this run works in")
+            .tooltip(about)
             .child(
                 h_flex()
                     .min_w_0()
                     .gap_1()
                     .text_size(theme::SMALL)
                     .text_color(cx.theme().muted_foreground)
-                    .child(theme::icon(Extra::GitBranch, cx))
+                    .child(theme::icon(icon, cx))
                     .child(div().min_w_0().truncate().child(label)),
             )
             .dropdown_caret(true)
@@ -421,18 +436,19 @@ impl App {
                             cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()));
                         }),
                     )
-                    .separator()
-                    .item(
-                        PopupMenuItem::new(match working {
-                            true => "Put the work on a branch, once it is done",
-                            false => "Put the work on a branch…",
-                        })
-                        .disabled(working)
-                        .on_click(move |_, window, cx| {
-                            app.update(cx, |this, cx| this.ask_branch(run.clone(), window, cx))
-                                .ok();
-                        }),
-                    )
+                    .when(in_copy, |menu| {
+                        menu.separator().item(
+                            PopupMenuItem::new(match working {
+                                true => "Put the work on a branch, once it is done",
+                                false => "Put the work on a branch…",
+                            })
+                            .disabled(working)
+                            .on_click(move |_, window, cx| {
+                                app.update(cx, |this, cx| this.ask_branch(run.clone(), window, cx))
+                                    .ok();
+                            }),
+                        )
+                    })
             });
         // Gives way before the bar gets too long for a small window.
         Some(div().min_w(px(60.)).child(button))

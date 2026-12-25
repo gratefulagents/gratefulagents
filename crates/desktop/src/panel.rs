@@ -23,6 +23,7 @@ use runner_core::tools::visible;
 
 use crate::app::{App, Back, TogglePanel, folder_name, lasted};
 use crate::commands::{Output, Ran};
+use crate::folders::folder_icon;
 use crate::runs::{Listed, Place, RunId};
 use crate::subagents::{self, Look, Mark, State, Subagent};
 use crate::transcript::Transcript;
@@ -242,12 +243,13 @@ impl App {
         let Some(shown) = self.shown.as_ref().map(|shown| shown.read(cx)) else {
             return;
         };
-        let (run, place) = (shown.run.clone(), shown.place.clone());
+        let (run, place, plain) = (shown.run.clone(), shown.place.clone(), shown.plain);
         let (working, at_work) = (shown.working, shown.at_work);
         let opened = cx.new(|cx| {
             let mut opened =
                 Transcript::new(&self.runs, run.clone(), place, Some(call.clone()), cx);
             (opened.working, opened.at_work) = (working, at_work);
+            opened.plain = plain;
             opened
         });
         cx.observe(&opened, |_, _, cx| cx.notify()).detach();
@@ -598,11 +600,16 @@ impl App {
             .hover(|this| this.bg(cx.theme().list_hover))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_review(cx)))
             .child(counts);
+        let sign = match run.is_plain() {
+            true => folder_icon(None),
+            false => Icon::new(IconName::Folder),
+        };
         section(None, None, cx)
             .child(item(theme::icon(icon, cx), place, cx))
-            .child(item(theme::icon(IconName::Folder, cx), folder, cx))
+            .child(item(theme::icon(sign, cx), folder, cx))
             .children(branch.map(|branch| item(theme::icon(Extra::GitBranch, cx), branch, cx)))
-            .child(changes)
+            // Nobody keeps track of them without a folder.
+            .children((!run.is_plain()).then_some(changes))
     }
 
     fn render_plan_section(&self, cx: &mut Context<Self>) -> Option<Div> {

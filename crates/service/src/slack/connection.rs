@@ -91,7 +91,7 @@ impl Service {
             .runs()
             .await?
             .iter()
-            .filter_map(|r| r.folder().to_str())
+            .filter_map(|r| r.folder()?.to_str())
             .filter(|p| seen.insert(*p) && Path::new(p).join(".git").exists())
             .take(100)
             .map(str::to_owned)

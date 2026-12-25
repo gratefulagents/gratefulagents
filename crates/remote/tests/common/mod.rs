@@ -347,10 +347,14 @@ impl Place for Memory {
         if self.with(&new.id, |_| ()).is_ok() {
             return Ok(());
         }
+        let (project, folder) = match folder.path {
+            Some(path) => (folder.name, path),
+            None => (String::new(), "~/.grateful/worktrees/1a2b3c/files".into()),
+        };
         let started = Run {
             title: new.text.clone(),
-            project: folder.name,
-            folder: folder.path,
+            project,
+            folder,
             model: new.model.clone(),
             effort: new.effort.clone(),
             ..run(&new.id)

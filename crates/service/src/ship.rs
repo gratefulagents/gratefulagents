@@ -15,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use runner_core::tools::visible;
 
 use crate::Service;
-use crate::changes::{keep, kept_by_git, names, whose};
+use crate::changes::{keep, names, repo_of, whose};
 use crate::git::{self, Repo, Scratch, git, output, text};
 
 /// How long a push may take.
@@ -193,7 +193,7 @@ impl Service {
         ensure!(!message.is_empty(), "Write what the commit is for.");
         self.not_at_work(run).await?;
         let found = self.0.db.run(run).await?.context("there is no such run")?;
-        let repo = kept_by_git(Path::new(&found.workspace)).await?;
+        let repo = repo_of(&found).await?;
         self.alone(run, &repo.root).await?;
         ensure!(
             author(&repo).await.is_some(),
@@ -300,7 +300,7 @@ impl Service {
     pub async fn push(&self, run: &str, shown: &Shipping) -> Result<Remote> {
         self.not_at_work(run).await?;
         let found = self.0.db.run(run).await?.context("there is no such run")?;
-        let repo = kept_by_git(Path::new(&found.workspace)).await?;
+        let repo = repo_of(&found).await?;
         self.alone(run, &repo.root).await?;
         let now = self.shipping(run).await?;
         let (Some(branch), Some(remote), Some(head)) = (&now.branch, &now.remote, &now.head) else {

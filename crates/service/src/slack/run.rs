@@ -45,7 +45,7 @@ impl Local {
         let folder = self
             .folder(start.repo)
             .context("No such selected repository.")?;
-        let prompt = crate::checked(folder, start.message.request)?;
+        let prompt = crate::checked(Some(folder), start.message.request)?;
         let model = match (&start.model, self.config.model.as_str()) {
             (Some(model), _) => model.clone(),
             (None, "") => self
@@ -83,6 +83,7 @@ impl Local {
                         id: run_id,
                         workspace: &workspace,
                         worktree: Some(&worktree),
+                        plain: false,
                         model: &model,
                         effort: effort.as_deref(),
                         prompt: &prompt,

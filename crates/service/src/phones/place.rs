@@ -57,23 +57,30 @@ impl Runs {
         run.ok_or_else(|| Error::new(Code::NotFound, "This run is no longer on your Mac."))
     }
 
-    /// Start `new` in `folder`, or in a copy of that as it is now.
-    async fn begin(&self, folder: &Path, new: NewRun) -> anyhow::Result<()> {
+    /// Start `new` in `folder`, in a copy of that as it is now, or in none.
+    async fn begin(&self, folder: Option<&Path>, new: NewRun) -> anyhow::Result<()> {
         let prompt = checked(folder, new.text.into())?;
         let model = new.model.trim().to_owned();
         ensure!(!model.is_empty(), "choose a model");
         let effort = self.service.effort_with(&model, new.effort.as_deref());
+        let plain = folder.is_none();
         let create = move |service: Service, workspace: String, worktree: Option<Worktree>| async move {
             let new = db::NewRun {
                 id: new.id,
                 workspace: &workspace,
                 worktree: worktree.as_ref(),
+                plain,
                 model: &model,
                 effort: effort.as_deref(),
                 prompt: &prompt,
                 background: String::new(),
             };
             service.0.db.create(new).await
+        };
+        let Some(folder) = folder else {
+            let create = |workspace| create(self.service.clone(), workspace, None);
+            self.service.run_without_folder(create).await?;
+            return Ok(());
         };
         if new.copy {
             let create = |service, workspace, copy| create(service, workspace, Some(copy));
@@ -150,8 +157,9 @@ impl Place for Runs {
 
     async fn folders(&self) -> Result<Vec<Folder>> {
         let runs = self.service.0.db.runs().await.map_err(failed)?;
-        let last = used(&runs).into_iter().take(FOLDERS);
-        let found = join_all(last.map(|folder| look(folder, &runs))).await;
+        let last = used(&runs).into_iter().enumerate();
+        let last = last.filter(|(at, folder)| *at < FOLDERS || folder.is_none());
+        let found = join_all(last.map(|(_, folder)| look(folder, &runs))).await;
         Ok(found.into_iter().flatten().collect())
     }
 
@@ -164,7 +172,7 @@ impl Place for Runs {
         }
         let runs = self.service.0.db.runs().await.map_err(failed)?;
         let mut folders = used(&runs).into_iter();
-        let folder = folders.find(|folder| short(folder) == new.folder);
+        let folder = folders.find(|folder| folder.map(short) == new.folder);
         let folder = folder.ok_or_else(|| {
             let message = "No run worked in that folder before. Start the first one on your Mac.";
             Error::new(Code::Forbidden, message)
@@ -352,7 +360,7 @@ impl Place for Runs {
 
 fn listed(run: Run) -> remote::Run {
     remote::Run {
-        project: name(run.folder()),
+        project: run.folder().map(name).unwrap_or_default(),
         folder: short(Path::new(&run.workspace)),
         status: run.status.into(),
         asks: run.status == Status::Asking || run.status == Status::Running && run.asks.is_some(),
@@ -368,10 +376,11 @@ fn at_work(run: &Run) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
 }
 
-/// The folders that `runs` worked in, each once, in their order.
-fn used(runs: &[Run]) -> Vec<&Path> {
+/// The folders that `runs` worked in, each once, in their order. None stands
+/// for no folder, which there is in any case.
+fn used(runs: &[Run]) -> Vec<Option<&Path>> {
     let mut folders = Vec::new();
-    for folder in runs.iter().map(Run::folder) {
+    for folder in runs.iter().map(Run::folder).chain([None]) {
         if !folders.contains(&folder) {
             folders.push(folder);
         }
@@ -381,20 +390,23 @@ fn used(runs: &[Run]) -> Vec<&Path> {
 
 /// What a phone is told of `folder`, which some of `runs` worked in, if it is
 /// still there.
-async fn look(folder: &Path, runs: &[Run]) -> Option<Folder> {
+async fn look(folder: Option<&Path>, runs: &[Run]) -> Option<Folder> {
+    let Some(folder) = folder else {
+        return Some(Folder::none());
+    };
     let (there, copies) = tokio::join!(soon(tokio::fs::metadata(folder)), can_copy(folder));
     there?.ok().filter(|there| there.is_dir())?;
     // Their ids are in the order they were started.
-    let here = runs.iter().filter(|run| run.folder() == folder);
+    let here = runs.iter().filter(|run| run.folder() == Some(folder));
     let last = here.max_by(|one, other| one.id.cmp(&other.id))?;
     let shares = |run: &Run| {
         // One can be in a part of what the other has.
-        let inside = run.folder().starts_with(folder) || folder.starts_with(run.folder());
-        inside && run.worktree.is_none() && at_work(run)
+        let inside = |other: &Path| other.starts_with(folder) || folder.starts_with(other);
+        run.folder().is_some_and(inside) && run.worktree.is_none() && at_work(run)
     };
     Some(Folder {
         name: name(folder),
-        path: short(folder),
+        path: Some(short(folder)),
         copies,
         copy: copies && last.worktree.is_some(),
         busy: runs.iter().any(shares),

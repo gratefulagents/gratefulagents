@@ -126,6 +126,13 @@ const IN_A_COPY: &str = if sandbox::ENFORCED {
     "gratefulagents works in its own copy of this folder. A reviewer model decides before it runs any command."
 };
 
+/// What it may do when the user chose no folder.
+const WITHOUT_FOLDER: &str = if sandbox::ENFORCED {
+    "gratefulagents can read your files and works in a folder of its own. A reviewer model decides when it wants to go further."
+} else {
+    "gratefulagents can read your files and works in a folder of its own. A reviewer model decides before it runs any command."
+};
+
 /// What the agent does in the cloud, shown under the message box.
 const IN_CLOUD: &str = "gratefulagents works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.";
 
@@ -193,7 +200,7 @@ pub struct App {
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
     _open: Option<Subscription>,
-    /// The folder for the next new run here.
+    /// The folder for the next new run here, or none for one without.
     pub(crate) folder: Option<PathBuf>,
     pub(crate) folders: Folders,
     /// Whether that run works in a copy of the folder.
@@ -288,12 +295,19 @@ impl App {
 
         let mut updates = runs.watch();
         let listing = cx.spawn_in(window, async move |this, cx| {
+            // Whether the last run here was seen, which the next one is like
+            // until the user chooses.
+            let mut seen = false;
             while let Some(list) = updates.recv().await {
                 let shown = this.update_in(cx, |this, window, cx| {
                     this.listed(list, window, cx);
-                    if this.folder.is_none() {
-                        let last = this.list.iter().find_map(|run| run.folder.clone());
-                        this.set_folder(last, cx);
+                    let last = this.list.iter().find(|run| run.id.place == Place::Here);
+                    let last = last.filter(|_| !seen).map(|run| run.folder.clone());
+                    if let Some(folder) = last {
+                        seen = true;
+                        if this.folder.is_none() {
+                            this.set_folder(folder, cx);
+                        }
                     }
                 });
                 if shown.is_err() {
@@ -536,12 +550,13 @@ impl App {
             }
             let names = run.map(|run| run.subagent_names.clone());
             let left = run.map(|run| run.commands.clone()).unwrap_or_default();
-            let place = run.map(|run| SharedString::from(run.place()));
+            let place = run.map(|run| (SharedString::from(run.place()), run.is_plain()));
             shown.update(cx, |shown, cx| {
                 shown.subagents.name(&names.unwrap_or_default());
-                let place = place.unwrap_or_else(|| shown.place.clone());
-                if (&shown.left, &shown.place) != (&left, &place) {
-                    (shown.left, shown.place) = (left, place);
+                let place = place.unwrap_or_else(|| (shown.place.clone(), shown.plain));
+                if (&shown.left, &shown.place, shown.plain) != (&left, &place.0, place.1) {
+                    shown.left = left;
+                    (shown.place, shown.plain) = place;
                     cx.notify();
                 }
             });
@@ -819,16 +834,17 @@ impl App {
             // The folder it is for is not there yet.
             None if self.folders.is_cloning() || self.copies.is_making() => return,
             None => {
-                let Some(folder) = self.folder.clone() else {
-                    self.choose_folder(window, cx);
-                    return;
-                };
-                if let Some(start) = self.copies.chosen().cloned() {
+                let folder = self.folder.clone();
+                let start = self.copies.chosen().cloned();
+                if let Some((folder, start)) = folder.clone().zip(start) {
                     self.start_in_copy(folder, start, message, window, cx);
                     return;
                 }
                 let message = message.clone();
-                tokio::spawn(async move { Ok(Some(runs.create_here(&folder, message).await?)) })
+                tokio::spawn(async move {
+                    let run = runs.create_here(folder.as_deref(), message).await?;
+                    Ok(Some(run))
+                })
             }
         };
         // Cleared now so typing can go on, and given back if sending fails.
@@ -1004,14 +1020,14 @@ impl App {
         self.show_page("Cloud", page.into(), cx);
     }
 
-    /// Write a new run for `folder`.
+    /// Write a new run for `folder`, or one without.
     pub(crate) fn start_in(
         &mut self,
-        folder: PathBuf,
+        folder: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.set_folder(Some(folder), cx);
+        self.set_folder(folder, cx);
         self.place = Place::Here;
         self.new_run(window, cx);
     }
@@ -1469,6 +1485,9 @@ impl App {
     fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let in_cloud = self.place == Place::Cloud;
+        let plain = !in_cloud && self.folder.is_none();
+        // They are about a project. Someone new is asked for one.
+        let offered = !plain || self.list.is_empty();
         // The cloud has what was pushed, not what was left uncommitted, and a
         // copy that starts from a branch does not have that either.
         let committed = in_cloud || matches!(self.copies.chosen(), Some(Start::Branch(_)));
@@ -1500,6 +1519,9 @@ impl App {
                         composer.set_value(*task, window, cx);
                         composer.focus(window, cx);
                     });
+                    if plain {
+                        this.choose_folder(window, cx);
+                    }
                     cx.notify();
                 }))
                 .child(theme::icon(*icon, cx).small())
@@ -1532,7 +1554,7 @@ impl App {
                             .child("What should get done?"),
                     )
                     // Images need the room in a small window.
-                    .when(self.attached.is_empty(), |this| {
+                    .when(offered && self.attached.is_empty(), |this| {
                         this.child(
                             h_flex()
                                 .w_full()
@@ -1647,6 +1669,10 @@ impl App {
             Some(run) => run.worktree.is_some(),
             None => home && self.copies.chosen().is_some(),
         };
+        let plain = match run {
+            Some(run) => run.is_plain(),
+            None => home && self.folder.is_none(),
+        };
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
@@ -1748,6 +1774,7 @@ impl App {
                     .child(match in_copy {
                         _ if in_cloud => IN_CLOUD,
                         true => IN_A_COPY,
+                        false if plain => WITHOUT_FOLDER,
                         false => ALLOWS,
                     }),
             )
@@ -1977,7 +2004,9 @@ impl App {
         let split = self.split();
         let run = self.shown_run(cx).filter(|_| self.page.is_none() && !split);
         let title = run.map(|run| {
-            let changes = self.render_changes_button(cx);
+            // Nobody keeps track of them without a folder.
+            let changes = (!run.is_plain()).then(|| self.render_changes_button(cx));
+            let changes = changes.flatten();
             let alone = changes.is_none();
             let place = SharedString::from(run.source.clone());
             // With panes the bar has more to hold, so little is left of it.
@@ -2001,8 +2030,8 @@ impl App {
                         .font_medium()
                         .child(run.title.clone()),
                 )
-                .child(self.render_run_menu(&run.id, cx))
-                .child(
+                .child(self.render_run_menu(run, cx))
+                .children((!run.is_plain()).then(|| {
                     h_flex()
                         .id("place")
                         // Gives way before the title does, down to its end.
@@ -2023,8 +2052,8 @@ impl App {
                                 .truncate()
                                 .text_ellipsis_start()
                                 .child(place),
-                        ),
-                )
+                        )
+                }))
                 .children(self.render_copy(run, cx))
                 .children(changes)
                 .child(

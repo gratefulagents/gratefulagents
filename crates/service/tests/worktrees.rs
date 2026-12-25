@@ -227,7 +227,7 @@ async fn a_run_in_a_copy_leaves_the_folder_alone_and_its_work_gets_to_a_branch()
     let (run, copy) = fixture.start().await;
     let made = worktree(&run);
     assert_eq!((&*made.from, made.changes), ("main", true));
-    assert_eq!(run.folder(), web);
+    assert_eq!(run.folder(), Some(&*web));
     assert_eq!(copy.file_name(), web.file_name());
     assert!(copy.starts_with(fixture.path("home-worktrees")), "{copy:?}");
 
@@ -406,7 +406,7 @@ async fn a_part_of_a_repository_and_a_worktree_of_one_can_be_copied() {
     let copy = Path::new(&run.workspace);
     assert!(copy.ends_with("web/api"), "{copy:?}");
     assert_eq!(read(copy.join("../README.md")), "one\n");
-    assert_eq!(run.folder(), web.join("api"));
+    assert_eq!(run.folder(), Some(&*web.join("api")));
     // Work beside the folder counts too.
     write(copy.join("../README.md"), "changed\n");
     let unsaved = fixture.service.unsaved(&run.id).await.unwrap();

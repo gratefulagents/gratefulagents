@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::git::{self, Repo, Scratch, git, list, output, text};
-use crate::{Run, Service, create_private};
+use crate::{Run, Service, create_private, plain};
 
 /// How long Git has to say something about a repository.
 const ASK_TIME: Duration = Duration::from_secs(5);
@@ -105,11 +105,11 @@ pub struct Starts {
     pub submodules: bool,
 }
 
-/// What is in a copy and nowhere else.
+/// What is in the folder made for a run and nowhere else.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Unsaved {
-    /// The files that are not committed as they are, nor the same in the
-    /// user's folder.
+    /// In a copy, the files that are not committed as they are, nor the same
+    /// in the user's folder.
     pub files: Vec<String>,
     /// How many commits are on no branch.
     pub commits: usize,
@@ -224,7 +224,7 @@ impl Service {
         prompt: impl Into<Message>,
         told: impl Fn(u8) + Send + Sync + 'static,
     ) -> Result<Run> {
-        let prompt = crate::checked(folder, prompt.into())?;
+        let prompt = crate::checked(Some(folder), prompt.into())?;
         let effort = self.effort_for(model);
         let model = model.to_owned();
         self.run_in_copy(
@@ -293,18 +293,22 @@ impl Service {
     }
 
     /// A place for a copy of the repository `folder` is in. It keeps that
-    /// one's name, which tools show and some go by. Clearing up leaves it
-    /// alone while the file returned is open.
+    /// one's name, which tools show and some go by.
     pub(crate) async fn new_root(&self, folder: &Path) -> Result<(PathBuf, File)> {
         let repo = Repo::of(folder).await;
         let repo = repo.with_context(|| format!("{} cannot be copied", folder.display()))?;
+        self.new_place(repo.root.file_name().unwrap_or(OsStr::new("repository")))
+    }
+
+    /// Where a folder for one run alone can be, called `name`. Clearing up
+    /// leaves it alone while the file returned is open.
+    pub(crate) fn new_place(&self, name: &OsStr) -> Result<(PathBuf, File)> {
         create_private(&self.0.copies)?;
         let random = Uuid::now_v7().simple().to_string();
         let own = self.0.copies.canonicalize()?.join(&random[26..]);
         std::fs::create_dir(&own).with_context(|| format!("could not create {}", own.display()))?;
         let making = File::create(own.join(UNUSED))?;
         making.lock()?;
-        let name = repo.root.file_name().unwrap_or(OsStr::new("repository"));
         Ok((own.join(name), making))
     }
 
@@ -421,12 +425,16 @@ impl Service {
         Ok((words(&workspace)?, worktree))
     }
 
-    /// What would be lost with the copy `run` works in. Nothing, if it works
-    /// in the user's own folder or its copy is gone.
+    /// What would be lost with the folder made for `run`. Nothing, if it works
+    /// in the user's own or that is gone.
     pub async fn unsaved(&self, run: &str) -> Result<Unsaved> {
-        match self.0.db.run(run).await?.and_then(|run| run.worktree) {
-            Some(worktree) => self.unsaved_in(&worktree).await,
-            None => Ok(Unsaved::default()),
+        match self.0.db.run(run).await? {
+            Some(Run {
+                worktree: Some(copy),
+                ..
+            }) => self.unsaved_in(&copy).await,
+            Some(run) if run.plain => plain::files_in(Path::new(&run.workspace)),
+            _ => Ok(Unsaved::default()),
         }
     }
 
@@ -607,7 +615,7 @@ impl Service {
     async fn in_copy(&self, run: &str) -> Result<(Run, Worktree)> {
         let run = self.0.db.run(run).await?.context("there is no such run")?;
         let worktree = run.worktree.clone();
-        let worktree = worktree.context("the run works in your own folder")?;
+        let worktree = worktree.context("the run does not work in a copy")?;
         ensure!(
             worktree.root().exists(),
             "The copy is gone: there is no {}.",
@@ -647,8 +655,8 @@ impl Service {
         Ok(())
     }
 
-    /// Take the copy at `root` away: from its repository and its place now,
-    /// and its files while the app goes on.
+    /// Take the copy or other folder made for a run at `root` away: from its
+    /// repository and its place now, and its files while the app goes on.
     pub(crate) async fn discard(&self, root: &Path) -> Result<()> {
         let Some(own) = root.parent().filter(|own| own.exists()) else {
             return Ok(());
@@ -679,8 +687,8 @@ impl Service {
         Ok(())
     }
 
-    /// Take away the copies that no run has, because the app ended while it
-    /// was making or removing them.
+    /// Take away the folders made for runs that no run has, because the app
+    /// ended while it was making or removing them.
     pub(crate) async fn clear_up(&self) -> Result<()> {
         let Ok(copies) = std::fs::read_dir(&self.0.copies) else {
             return Ok(());
@@ -691,7 +699,7 @@ impl Service {
             .runs()
             .await?
             .into_iter()
-            .filter_map(|run| Some(Path::new(&run.worktree?.root).parent()?.to_owned()))
+            .filter_map(|run| Some(run.made()?.parent()?.to_owned()))
             .collect();
         let copies = copies.filter_map(|copy| copy.ok()?.path().canonicalize().ok());
         let unused: Vec<PathBuf> = copies

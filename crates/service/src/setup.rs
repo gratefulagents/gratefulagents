@@ -60,10 +60,20 @@ fn read_instructions(file: &Path) -> Result<Option<String>> {
 pub(crate) struct RunSetup {
     pub(crate) service: Service,
     pub(crate) workspace: PathBuf,
-    /// The user's own folder, which the workspace can be a copy of.
-    pub(crate) folder: PathBuf,
-    /// What the agent has to know of such a copy.
+    /// The user's own folder, which the workspace can be a copy of. None if
+    /// they chose none: there is no project then.
+    pub(crate) folder: Option<PathBuf>,
+    /// What the agent has to know of the workspace, if it is not that folder.
     pub(crate) about: Option<String>,
+}
+
+const NO_PROJECT: &str = "this run has no folder, so there is no project to allow a command in";
+
+impl RunSetup {
+    /// The workspace, if a project is in it.
+    fn project(&self) -> Option<&Path> {
+        self.folder.as_ref().map(|_| &*self.workspace)
+    }
 }
 
 impl Service {
@@ -214,11 +224,16 @@ pub(crate) fn browse(page: String) {
 impl Setup for RunSetup {
     async fn show(&self) -> Result<String> {
         let service = &self.service;
-        let servers = service.servers_in(Some(&self.workspace), Some(&self.folder))?;
+        let project = self.project();
+        let servers = service.servers_in(project, self.folder.as_deref())?;
+        let and_project = |file: Option<PathBuf>| match file {
+            Some(file) => format!(", this project's in {}", file.display()),
+            None => String::new(),
+        };
         let mut text = format!(
-            "MCP servers. The user's own are in {}, this project's in {}.\n",
+            "MCP servers. The user's own are in {}{}.\n",
             service.mcp_file().display(),
-            project_file(&self.workspace).display()
+            and_project(project.map(project_file))
         );
         if servers.is_empty() {
             text.push_str("- none\n");
@@ -265,21 +280,20 @@ impl Setup for RunSetup {
             ));
         }
         let mut lines: Vec<String> = Vec::new();
+        let skills_dir = project.map(skills::project_dir);
+        let of_project = skills_dir.as_deref().map(skills::find);
         for (skills, whose) in [
             (self.skills().await?, "yours"),
-            (
-                skills::find(&skills::project_dir(&self.workspace)),
-                "this project's",
-            ),
+            (of_project.unwrap_or_default(), "this project's"),
         ] {
             for Skill { name, path, .. } in skills {
                 lines.push(format!("- {name} ({whose}): {}", path.display()));
             }
         }
         text.push_str(&format!(
-            "\nSkills. The user's are in {}, this project's in {}.\n{}\n",
+            "\nSkills. The user's are in {}{}.\n{}\n",
             service.skills_dir().display(),
-            skills::project_dir(&self.workspace).display(),
+            and_project(skills_dir),
             match lines.is_empty() {
                 true => "- none".to_owned(),
                 false => lines.join("\n"),
@@ -300,7 +314,7 @@ impl Setup for RunSetup {
                 None => "none yet",
             }
         ));
-        let rules = service.rules(&self.folder)?;
+        let rules = self.rules().await?;
         if !rules.is_empty() {
             text.push_str("\nAlways run outside the sandbox in this project:\n");
             for rule in rules {
@@ -368,12 +382,13 @@ impl Setup for RunSetup {
             }),
             Change::AllowCommand { .. } => {
                 let rules = change.rules().context("the command cannot be covered")?;
-                service.add_rules(&self.folder, rules)
+                service.add_rules(self.folder.as_deref().context(NO_PROJECT)?, rules)
             }
             Change::ForgetCommand { command } => {
-                let rules = service.rules(&self.folder)?;
+                let folder = self.folder.as_deref().context(NO_PROJECT)?;
+                let rules = service.rules(folder)?;
                 let rule = rules.iter().find(|rule| rule.shown() == *command);
-                service.remove_rule(&self.folder, rule.context("it is not there any more")?)
+                service.remove_rule(folder, rule.context("it is not there any more")?)
             }
             Change::RemoveSkill { name } => service.remove_skill(name),
             Change::Forget { text } => service.change_instructions(|now| {
@@ -402,17 +417,24 @@ impl Setup for RunSetup {
     }
 
     async fn rules(&self) -> Result<Vec<Rule>> {
-        self.service.rules(&self.folder)
+        let folder = self.folder.as_deref();
+        folder.map_or(Ok(Vec::new()), |folder| self.service.rules(folder))
     }
 
     fn about_workspace(&self) -> Option<String> {
         self.about.clone()
     }
 
+    fn refuses(&self, change: &Change) -> Option<String> {
+        let of_project = matches!(
+            change,
+            Change::AllowCommand { .. } | Change::ForgetCommand { .. }
+        );
+        (of_project && self.folder.is_none()).then(|| NO_PROJECT.into())
+    }
+
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
-        let usable = self
-            .service
-            .usable(Some(&self.workspace), Some(&self.folder));
+        let usable = self.service.usable(self.project(), self.folder.as_deref());
         Ok(usable
             .into_iter()
             .find(|(started, _)| started == name)

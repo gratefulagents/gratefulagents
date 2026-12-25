@@ -5,14 +5,13 @@
 //! outside the folder. Until something new is said, it can all be redone.
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use runner_core::changes::{self, Changed};
 use runner_core::event::{self, Event};
 use runner_core::picture::Message;
 
-use crate::changes::{diff, keep, kept_by_git, names, whose};
+use crate::changes::{diff, keep, names, repo_of, whose};
 use crate::db::Snapshot;
 use crate::git::{self, Repo, Scratch, git, list, output};
 use crate::{Run, Service, Status};
@@ -268,7 +267,7 @@ impl Service {
     /// kept at.
     async fn kept_files_of(&self, run: &str) -> Result<(Run, Repo, Vec<Snapshot>)> {
         let found = self.0.db.run(run).await?.context("there is no such run")?;
-        let repo = kept_by_git(Path::new(&found.workspace)).await?;
+        let repo = repo_of(&found).await?;
         let snapshots = self.0.db.snapshots(run).await?;
         Ok((found, repo, snapshots))
     }
@@ -276,7 +275,7 @@ impl Service {
     /// Fails if another run is at work in the folder `run` works in.
     async fn alone_in_folder(&self, run: &str) -> Result<()> {
         let found = self.0.db.run(run).await?.context("there is no such run")?;
-        let top = match kept_by_git(Path::new(&found.workspace)).await {
+        let top = match repo_of(&found).await {
             Ok(repo) => repo.root,
             Err(_) => found.workspace.into(),
         };

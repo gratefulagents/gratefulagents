@@ -93,6 +93,11 @@ impl Service {
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         ensure!(found.status != Status::Running, AT_WORK);
         ensure!(found.status != Status::Asking, ANSWER_FIRST);
+        ensure!(
+            !found.plain,
+            "This run has no folder of yours, and a run in the cloud needs a repository to clone. \
+             It stays on this Mac."
+        );
         let events = self.all_events(run).await?;
         ensure!(
             !api_moved(&events),
@@ -197,12 +202,11 @@ impl Service {
         let wanted = https_of(repo)?;
         let runs = self.0.db.runs().await.ok()?;
         let mut seen = BTreeSet::new();
-        for run in runs {
-            let folder = run.folder().to_owned();
-            if !seen.insert(folder.clone()) || !folder.is_dir() {
+        for folder in runs.iter().filter_map(Run::folder) {
+            if !seen.insert(folder) || !folder.is_dir() {
                 continue;
             }
-            let Ok(remotes) = text(git(&folder).args(["remote", "-v"])).await else {
+            let Ok(remotes) = text(git(folder).args(["remote", "-v"])).await else {
                 continue;
             };
             let same = remotes.lines().any(|line| {
@@ -211,7 +215,7 @@ impl Service {
                 https_of(url).is_some_and(|url| url.eq_ignore_ascii_case(&wanted))
             });
             if same {
-                return Some(folder);
+                return Some(folder.to_owned());
             }
         }
         None

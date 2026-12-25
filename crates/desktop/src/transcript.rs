@@ -48,6 +48,8 @@ pub struct Transcript {
     runs: Runs,
     /// Where the run works, as shown.
     pub place: SharedString,
+    /// Whether that is in no project, so nothing can be allowed there for good.
+    pub plain: bool,
     /// The number of the last event shown.
     after: i64,
     /// Whether it takes long to appear.
@@ -266,6 +268,7 @@ impl Transcript {
             of: of.map(|call| Of { call, over: false }),
             runs: runs.clone(),
             place,
+            plain: false,
             after: 0,
             loading: false,
             rows: Vec::new(),
@@ -1026,7 +1029,10 @@ impl Transcript {
                 Some(question) if setup::is_change(&tool.call.name) => {
                     setup::question(&tool.call, question, self.aside, cx)
                 }
-                Some(question) => question::question(tool, question, &self.place, self.aside, cx),
+                Some(question) => {
+                    let (place, plain, aside) = (&self.place, self.plain, self.aside);
+                    question::question(tool, question, place, plain, aside, cx)
+                }
                 None => {
                     let id = &tool.call.id;
                     let (open, all) = (self.open.contains(id), self.open.contains(&whole(id)));

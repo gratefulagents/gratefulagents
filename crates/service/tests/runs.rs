@@ -1430,7 +1430,10 @@ async fn opens_from(version: usize) {
         panic!("{runs:#?}")
     };
     assert_eq!(old.id, "r1");
-    assert_eq!((old.folder(), &old.worktree), (workspace.path(), &None));
+    assert_eq!(
+        (old.folder(), &old.worktree),
+        (Some(workspace.path()), &None)
+    );
     let updates = until(&service, old, finished).await;
     let answered = ("c1".to_owned(), Answer::Once, Answerer::User, None);
     assert_eq!(answers(&updates), [answered]);

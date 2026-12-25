@@ -14,6 +14,7 @@ mod git;
 mod mcp;
 mod moving;
 pub mod phones;
+mod plain;
 mod rules;
 mod setup;
 mod ship;
@@ -120,7 +121,7 @@ pub struct Service(Arc<Inner>);
 struct Inner {
     db: Db,
     home: PathBuf,
-    /// Where the copies that runs work in are.
+    /// Where the folders made for runs are, most of them copies.
     copies: PathBuf,
     http: DynHttpClient,
     login: ByProvider<Login>,
@@ -335,7 +336,7 @@ impl Service {
     ) -> Result<Run> {
         let model = model.trim();
         ensure!(!model.is_empty(), "choose a model");
-        let prompt = checked(workspace, prompt.into())?;
+        let prompt = checked(Some(workspace), prompt.into())?;
         let workspace = workspace
             .to_str()
             .context("the folder's name is not valid text")?;
@@ -609,10 +610,10 @@ impl Service {
     }
 
     /// Delete a run and all that was saved of it here, stopping it first if
-    /// it is at work. What it did in the user's own folder stays as it is. A
-    /// copy it works in goes with it: without `lose_work` only if there is
-    /// nothing [`Service::unsaved`] in it. Does nothing if there is no such
-    /// run.
+    /// it is at work. What it did in the user's own folder stays as it is. One
+    /// made for it, such as a copy, goes with it: without `lose_work` only if
+    /// there is nothing [`Service::unsaved`] in it. Does nothing if there is
+    /// no such run.
     pub async fn delete_run(&self, run: &str, lose_work: bool) -> Result<()> {
         if let Some(background) = &self.0.background {
             return background.delete(run, lose_work).await;
@@ -633,30 +634,34 @@ impl Service {
         if let Some(commands) = commands {
             commands.stop().await;
         }
-        let worktree = self.0.db.run(run).await?.and_then(|run| run.worktree);
-        if let Some(worktree) = &worktree {
-            let root = Path::new(&worktree.root);
+        let found = self.0.db.run(run).await?;
+        if let Some(found) = &found
+            && let Some(made) = found.made()
+        {
             let others = self.0.db.runs().await?;
-            let other = others
-                .iter()
-                .find(|other| other.id != run && other.folder().starts_with(root));
+            let inside = |other: &Run| other.folder().is_some_and(|other| other.starts_with(made));
+            let other = others.iter().find(|other| other.id != run && inside(other));
+            let (place, work) = match found.plain {
+                true => ("folder", "are files in its folder, which goes with it"),
+                false => ("copy", "is work in its copy that is on no branch"),
+            };
             if let Some(other) = other {
                 anyhow::bail!(
-                    "Another run, “{}”, works in this one’s copy. Delete that one first.",
+                    "Another run, “{}”, works in this one’s {place}. Delete that one first.",
                     other.title
                 );
             }
             ensure!(
                 lose_work || self.unsaved(run).await?.is_empty(),
-                "The run was stopped but not deleted: there is work in its copy that is on no \
-                 branch. Delete it again to see what would be lost."
+                "The run was stopped but not deleted: there {work}. Delete it again to see what \
+                 would be lost."
             );
         }
         // A run that asks has kept these.
         let servers = lock(&self.0.servers).remove(run);
         drop(servers);
-        if let Some(worktree) = worktree {
-            self.discard(Path::new(&worktree.root)).await?;
+        if let Some(made) = found.as_ref().and_then(Run::made) {
+            self.discard(made).await?;
         }
         if self.0.db.delete_run(run).await? {
             self.0.changed(run);
@@ -849,7 +854,7 @@ impl Service {
             inner: self.0.clone(),
             run: run.id.clone(),
             running: running.clone(),
-            workspace: PathBuf::from(&run.workspace),
+            tracked: (!run.plain).then(|| PathBuf::from(&run.workspace)),
             noted: Arc::default(),
         };
         let model = RunModel {
@@ -862,21 +867,28 @@ impl Service {
         };
         let home = self.0.home.clone();
         let workspace = PathBuf::from(&run.workspace);
-        let folder = run.folder().to_owned();
+        if run.plain {
+            // The user may have cleared it away, not knowing whose it is.
+            let _ = create_private(&workspace);
+        }
         let outputs = home.join("outputs").join(&run.id);
         // An agent told to stop only records that it did.
         let mcp = match cancel.is_cancelled() {
             true => Arc::default(),
-            false => self.run_servers(&run.id, &workspace, &folder),
+            false => self.run_servers(run),
         };
         let commands = self.run_commands(&run.id);
         // If they cannot be read, the agent asks as if there were none.
-        let rules = self.rules(&folder).unwrap_or_default();
+        let rules = run.folder().and_then(|folder| self.rules(folder).ok());
+        let rules = rules.unwrap_or_default();
         let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
             service: self.clone(),
             workspace: workspace.clone(),
-            folder,
-            about: run.worktree.as_ref().map(Worktree::about),
+            folder: run.folder().map(Path::to_owned),
+            about: match &run.worktree {
+                Some(worktree) => Some(worktree.about()),
+                None => run.plain.then(|| plain::ABOUT.to_owned()),
+            },
         });
         let subagent_names = run.subagent_names.clone();
         let agent = {
@@ -1055,7 +1067,8 @@ struct RunStore {
     inner: Arc<Inner>,
     run: String,
     running: Arc<Running>,
-    workspace: PathBuf,
+    /// The folder it works in, if what changes there is kept track of.
+    tracked: Option<PathBuf>,
     /// The event the files were last kept at, by this agent.
     noted: Arc<Mutex<Option<i64>>>,
 }
@@ -1064,7 +1077,7 @@ impl RunStore {
     /// The files as they are now, kept: see [`changes`].
     async fn keep(&self) -> Option<(String, Option<String>)> {
         Service(self.inner.clone())
-            .keep_files(&self.workspace)
+            .keep_files(self.tracked.as_deref()?)
             .await
     }
 
@@ -1244,15 +1257,17 @@ fn stays(last: Option<&Event>) -> Result<()> {
     Ok(())
 }
 
-/// `prompt` trimmed, if a run can start from it in `folder`.
-fn checked(folder: &Path, prompt: Message) -> Result<Message> {
+/// `prompt` trimmed, if a run can start from it, in `folder` if there is one.
+fn checked(folder: Option<&Path>, prompt: Message) -> Result<Message> {
     let empty = prompt.text.trim().is_empty() && prompt.images.is_empty();
     ensure!(!empty, "say what you want done");
-    ensure!(
-        folder.is_absolute() && folder.is_dir(),
-        "{} is not a folder",
-        folder.display()
-    );
+    if let Some(folder) = folder {
+        ensure!(
+            folder.is_absolute() && folder.is_dir(),
+            "{} is not a folder",
+            folder.display()
+        );
+    }
     prompt.checked()
 }
 

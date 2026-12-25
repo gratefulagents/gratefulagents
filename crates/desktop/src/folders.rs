@@ -1,9 +1,11 @@
-//! Choosing the folder a run on this Mac works in: one used before, any
-//! other, or a repository from GitHub, which is cloned if it is not here yet.
+//! Choosing the folder a run on this Mac works in, or none: one used before,
+//! any other, or a repository from GitHub, which is cloned if it is not here
+//! yet.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
@@ -22,6 +24,8 @@ use crate::theme::Spinner;
 const RECENT: usize = 6;
 /// How many folders are looked at for what they are clones of.
 const LOOKED_AT: usize = 40;
+/// What a run has in place of a folder's name if the user chose none.
+pub const NO_FOLDER: &str = "No folder";
 
 /// The list of folders, and what it knows.
 pub struct Folders {
@@ -43,7 +47,7 @@ struct Cloning {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Goal {
-    Folder(PathBuf),
+    Folder(Option<PathBuf>),
     /// A repository's address.
     Repo(String),
     Other,
@@ -66,6 +70,14 @@ impl Folders {
     }
 }
 
+/// The sign of `folder`, or of having none.
+pub fn folder_icon(folder: Option<&Path>) -> Icon {
+    match folder {
+        Some(_) => Icon::new(IconName::Folder),
+        None => Icon::new(Extra::SquareDashed),
+    }
+}
+
 /// What there is to choose from that `query` finds.
 fn choices(
     query: &str,
@@ -83,7 +95,7 @@ fn choices(
     let hits = fuzzy::search(query, names.iter().map(|name| &**name), most);
     let score = hits.first().map_or(0, |hit| hit.score);
     let rows = hits.into_iter().map(|hit| Row {
-        goal: Goal::Folder(folders[hit.at].clone()),
+        goal: Goal::Folder(Some(folders[hit.at].clone())),
         icon: Icon::new(IconName::Folder),
         name: names[hit.at].clone().into(),
         letters: hit.letters,
@@ -104,9 +116,28 @@ fn choices(
         |repo| at(repo).map(|folder| end_of(&short(folder), 26)),
         "",
     );
+    let none = fuzzy::search(query, [NO_FOLDER], 1).into_iter();
+    let none = none.map(|hit| Row {
+        goal: Goal::Folder(None),
+        icon: folder_icon(None),
+        name: NO_FOLDER.into(),
+        letters: hit.letters,
+        note: SharedString::default(),
+        checked: chosen.is_none(),
+    });
+    let none = Group {
+        label: None,
+        rows: none.collect(),
+        score: 0,
+    };
     let mut groups = vec![here, listed];
     groups.sort_by_key(|group| std::cmp::Reverse(group.score));
     groups.extend(picker::spelled(query, repos, "Clone", Goal::Repo));
+    // Return chooses the first: what was looked for, if anything was.
+    match query.trim().is_empty() {
+        true => groups.insert(0, none),
+        false => groups.push(none),
+    }
     groups.push(Group {
         label: None,
         rows: vec![Row {
@@ -177,7 +208,7 @@ impl App {
         }
         let label: SharedString = match &self.folder {
             Some(folder) => folder_name(folder).into(),
-            None => "Choose a folder".into(),
+            None => NO_FOLDER.into(),
         };
         let full = self.folder.as_deref().map(short);
         let query = self.folders.list.read(cx).query(cx);
@@ -195,10 +226,10 @@ impl App {
         }
         let picker = Picker {
             id: "folders",
-            button: quiet("folder", Icon::new(IconName::Folder), cx)
+            button: quiet("folder", folder_icon(self.folder.as_deref()), cx)
                 .label(label.clone())
                 .accessibility_label(format!("Folder: {label}"))
-                .tooltip(full.unwrap_or_else(|| "The folder it works in".into())),
+                .tooltip(full.unwrap_or_else(|| "It works in an empty folder of its own".into())),
             list: self.folders.list.clone(),
             open: self.folders.open,
             placeholder: "Find a folder or a repository, or paste an address",
@@ -266,7 +297,7 @@ impl App {
         self.folders.open = false;
         self.focus_again(window, cx);
         match goal {
-            Goal::Folder(folder) => self.set_folder(Some(folder), cx),
+            Goal::Folder(folder) => self.set_folder(folder, cx),
             Goal::Other => self.choose_folder(window, cx),
             Goal::Token => self.ask_for_token(window, cx),
             Goal::Repo(repo) => match self.folders.clones.get(&git::key(&repo)) {
@@ -375,11 +406,12 @@ mod tests {
         let clones = HashMap::from([(git::key(web), folders[9].clone())]);
         let find = |query: &str| choices(query, &folders, &clones, &repos, None, 0);
 
-        // Nothing typed: the last used, then the repositories, then any other.
+        // Nothing typed: none, the last used, the repositories, then any other.
         let all = find("");
-        assert_eq!(all[0].rows.len(), super::RECENT);
-        assert_eq!(all[1].rows.len(), 2);
-        assert_eq!(all[1].rows[0].note, "/code/almanac");
+        assert_eq!(goals(&all[..1]), [Goal::Folder(None)]);
+        assert_eq!(all[1].rows.len(), super::RECENT);
+        assert_eq!(all[2].rows.len(), 2);
+        assert_eq!(all[2].rows[0].note, "/code/almanac");
         assert_eq!(goals(&all).last(), Some(&Goal::Other));
 
         let address = |name: &str| Goal::Repo(format!("https://github.com/{name}"));
@@ -388,8 +420,13 @@ mod tests {
             [address("acme/gratefulagents"), Goal::Other]
         );
         // One not listed while nothing was typed.
-        let almanac = Goal::Folder(folders[9].clone());
+        let almanac = Goal::Folder(Some(folders[9].clone()));
         assert_eq!(goals(&find("almanac")), [almanac, Goal::Other]);
+        // None is found by its name, but never before what else is.
+        assert_eq!(goals(&find("no f")), [Goal::Folder(None), Goal::Other]);
+        let all = goals(&find("old"));
+        assert!(matches!(all[0], Goal::Folder(Some(_))), "{all:?}");
+        assert!(all.ends_with(&[Goal::Folder(None), Goal::Other]), "{all:?}");
         // The better fit comes first, whichever kind it is.
         assert_eq!(goals(&find("web"))[0], address("acme/web"));
         // One that is not listed at all can be spelled out.

@@ -460,9 +460,14 @@ impl App {
             if !fits {
                 return self.no_room(cx);
             }
-            // It is likely for the folder of the run beside it.
-            let folder = self.shown_run(cx).and_then(|run| run.folder.clone());
-            if folder.is_some() && self.unsent.said(&None).is_empty() {
+            // It is likely for the folder of the run beside it, or for none
+            // like that.
+            let beside = self.shown_run(cx);
+            let beside = beside.filter(|run| run.id.place == Place::Here);
+            let folder = beside.map(|run| run.folder.clone());
+            if let Some(folder) = folder
+                && self.unsent.said(&None).is_empty()
+            {
                 self.place = Place::Here;
                 self.set_folder(folder, cx);
             }
@@ -968,6 +973,7 @@ impl App {
                     .child(close),
             );
         let (app, managed) = (cx.entity().downgrade(), run.clone());
+        let plain = listed.is_some_and(Listed::is_plain);
         h_flex()
             .id("head")
             .group("head")
@@ -1033,7 +1039,7 @@ impl App {
                     )
                     .item(PopupMenuItem::new("Close the pane").on_click(to(App::close_pane)));
                 match &managed {
-                    Some(run) => run_menu(menu.separator(), &app, run),
+                    Some(run) => run_menu(menu.separator(), &app, run, plain),
                     None => menu,
                 }
             })

@@ -26,6 +26,10 @@ pub struct Run {
     pub workspace: String,
     /// The separate copy of the user's folder that is in, if it is in one.
     pub worktree: Option<Worktree>,
+    /// Whether the user chose no folder. The one the agent works in was then
+    /// made for this run.
+    #[serde(default)]
+    pub plain: bool,
     pub model: String,
     /// How hard its model thinks, or None for as it does by default.
     pub effort: Option<String>,
@@ -44,9 +48,17 @@ pub struct Run {
 
 impl Run {
     /// The folder the user chose, whether or not the agent works in a copy.
-    pub fn folder(&self) -> &Path {
+    /// None if they chose none.
+    pub fn folder(&self) -> Option<&Path> {
         let copied = self.worktree.as_ref().map(|worktree| &worktree.folder);
-        Path::new(copied.unwrap_or(&self.workspace))
+        (!self.plain).then(|| Path::new(copied.unwrap_or(&self.workspace)))
+    }
+
+    /// The folder that was made for this run and goes with it, if one was.
+    pub(crate) fn made(&self) -> Option<&Path> {
+        let copy = self.worktree.as_ref().map(|worktree| &worktree.root);
+        let own = copy.or(self.plain.then_some(&self.workspace));
+        own.map(Path::new)
     }
 }
 
@@ -123,6 +135,7 @@ pub(crate) struct NewRun<'a> {
     pub id: String,
     pub workspace: &'a str,
     pub worktree: Option<&'a Worktree>,
+    pub plain: bool,
     pub model: &'a str,
     pub effort: Option<&'a str>,
     pub prompt: &'a Message,
@@ -200,6 +213,7 @@ impl Db {
             id: Uuid::now_v7().to_string(),
             workspace,
             worktree,
+            plain: false,
             model,
             effort,
             prompt,
@@ -225,6 +239,7 @@ impl Db {
             title: title(&new.prompt.title()),
             workspace: new.workspace.to_owned(),
             worktree: new.worktree.cloned(),
+            plain: new.plain,
             model: new.model.to_owned(),
             effort: new.effort.map(Into::into),
             status: Status::Running,
@@ -235,8 +250,9 @@ impl Db {
         };
         sqlx::query(
             "INSERT INTO runs
-                (id, title, workspace, model, status, created_at, updated_at, worktree, effort)
-             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8)",
+                (id, title, workspace, model, status, created_at, updated_at, worktree, effort,
+                 plain)
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $7, $8, $9)",
         )
         .bind(&run.id)
         .bind(&run.title)
@@ -246,6 +262,7 @@ impl Db {
         .bind(run.updated_at)
         .bind(new.worktree.map(serde_json::to_string).transpose()?)
         .bind(&run.effort)
+        .bind(run.plain)
         .execute(&mut **tx)
         .await?;
         insert_images(tx, &run.id, &new.prompt.images).await?;
@@ -265,6 +282,7 @@ impl Db {
             title: title(&arriving.title),
             workspace: workspace.to_owned(),
             worktree: worktree.cloned(),
+            plain: false,
             model: arriving.model.clone(),
             effort: arriving.effort.clone(),
             status: Status::Done,
@@ -852,6 +870,7 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .map(serde_json::from_str)
             .transpose()
             .context("could not read where a run works")?,
+        plain: row.try_get("plain")?,
         model: row.try_get("model")?,
         effort: row.try_get("effort")?,
         status: Status::ALL
