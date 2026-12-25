@@ -289,6 +289,21 @@ impl Client {
         Ok(())
     }
 
+    pub async fn automations(&self) -> Result<Vec<crate::automation::Automation>> {
+        let url = self.http.url(routes::AUTOMATIONS, None);
+        self.http
+            .send(Method::GET, url, None::<&Empty>, Repeat::Never)
+            .await
+    }
+
+    pub async fn change_automation(&self, change: &crate::automation::Change) -> Result<()> {
+        let url = self.http.url(routes::AUTOMATIONS, None);
+        self.http
+            .send(Method::POST, url, Some(change), Repeat::Never)
+            .await
+            .map(|Empty {}| ())
+    }
+
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
         self.check_model(&new.model).await?;
         self.takes(&new.id, &new.images).await?;

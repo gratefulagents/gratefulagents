@@ -79,6 +79,7 @@
 //! - **Slack** tokens go from the app to the server for a check or a change.
 //!   Neither the app nor a runner can read them back.
 
+pub mod automation;
 mod client;
 #[cfg(feature = "test-server")]
 pub mod contract;

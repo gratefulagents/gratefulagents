@@ -359,7 +359,9 @@ dependencies = [
  "anyhow",
  "api",
  "axum",
+ "croner",
  "futures-util",
+ "jiff 1.1.1",
  "reqwest 0.13.5",
  "rig-core",
  "runner-core",
@@ -1580,6 +1582,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "croner"
+version = "5.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a43a7a5e466026996d96573b8cdec6a2f634375d36c05353a78489409dd3d0f"
+dependencies = [
+ "chrono",
+ "jiff 1.1.1",
+ "serde",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1712,6 +1725,7 @@ dependencies = [
  "api",
  "gpui-kit",
  "ignore",
+ "jiff 1.1.1",
  "nucleo-matcher",
  "qrcodegen",
  "rig-core",
@@ -4373,6 +4387,7 @@ checksum = "9d5393684dfd5427b4d4082e58d89fcbf1d7ed781ccb099fa4abd2274a77c2ec"
 dependencies = [
  "jiff-core 1.1.1",
  "jiff-static 1.1.1",
+ "jiff-tzdb 1.0.0",
  "jiff-tzdb-platform 1.0.0",
  "js-sys",
  "log",

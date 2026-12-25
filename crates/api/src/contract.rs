@@ -99,6 +99,7 @@ macro_rules! contract_tests {
             the_refresh_token_never_comes_out,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
             slack_requires_the_app_and_never_echoes_bad_input,
+            automations_start_ordinary_runs_without_changing_the_schedule,
             runs_only_receive_their_own_providers_token,
             switching_providers_takes_effect_on_the_next_turn,
             a_run_is_made_once_and_listed,
@@ -144,6 +145,16 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     let pod = subject.runner_token(&runner_a);
     let pod_as_app = Client::new(&url, &pod).unwrap();
     assert_eq!(code(pod_as_app.runs().await), Code::Forbidden);
+    assert_eq!(code(pod_as_app.automations().await), Code::Forbidden);
+    let (status, _) = raw(
+        subject,
+        reqwest::Method::POST,
+        routes::AUTOMATIONS,
+        Some(&pod),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, 403);
     assert_eq!(code(pod_as_app.run(&a.id).await), Code::Forbidden);
     assert_eq!(code(pod_as_app.cancel_run(&a.id).await), Code::Forbidden);
     for provider in runner_core::Provider::ALL {
@@ -1573,6 +1584,77 @@ pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {
     assert_eq!(app.login(ChatGpt).await.unwrap(), LoginStatus::default());
     assert_eq!(code(app.access_token(ChatGpt).await), Code::SignedOut);
     assert_eq!(code(one.token().await), Code::SignedOut);
+}
+
+pub async fn automations_start_ordinary_runs_without_changing_the_schedule(subject: &impl Subject) {
+    use crate::automation::{Action, Change, Spec, Target};
+
+    let app = app(subject);
+    let new = new_run("Summarize the changes");
+    let mut spec = Spec {
+        name: "Morning review".into(),
+        prompt: new.prompt,
+        model: new.model,
+        effort: Some("high".into()),
+        cron: "0 8 * * MON-FRI".into(),
+        timezone: "Europe/London".into(),
+        target: Target::Folder {
+            folder: "/tmp/project".into(),
+        },
+    };
+    let local = Change::create(spec.clone());
+    assert_eq!(code(app.change_automation(&local).await), Code::BadRequest);
+    spec.target = Target::Repository {
+        repo: new.repo.clone(),
+        branch: new.branch.clone(),
+    };
+    let create = Change::create(spec.clone());
+    app.change_automation(&create).await.unwrap();
+    let first = app.automations().await.unwrap().pop().unwrap();
+    assert_eq!(first.spec, spec);
+    assert!(first.next_at.is_some());
+    assert!(first.recent.is_empty());
+    assert!(app.runs().await.unwrap().is_empty());
+    app.change_automation(&first.change(Action::Pause))
+        .await
+        .unwrap();
+    assert_eq!(
+        code(app.change_automation(&first.change(Action::Delete)).await),
+        Code::Conflict
+    );
+    let paused = app.automations().await.unwrap().pop().unwrap();
+    assert!(paused.next_at.is_none());
+    let once = paused.change(Action::Run {
+        run: new.id.clone(),
+    });
+    app.change_automation(&once).await.unwrap();
+    app.change_automation(&once).await.unwrap();
+    let (started, run) = subject.launches().next().await;
+    assert_eq!(started.run, new.id);
+    assert_eq!(run.title, spec.name);
+    assert_eq!(run.model, spec.model);
+    assert_eq!(run.effort, spec.effort);
+    assert_eq!((run.repo, run.branch), (new.repo, new.branch));
+    let listed = app.automations().await.unwrap().pop().unwrap();
+    assert_eq!(listed.next_at, None);
+    assert_eq!(listed.recent.len(), 1);
+    assert_eq!(listed.recent[0].run, new.id);
+    assert!(listed.recent[0].manual);
+    let busy = listed.change(Action::Run {
+        run: new_run("other").id,
+    });
+    assert_eq!(code(app.change_automation(&busy).await), Code::Conflict);
+    app.change_automation(&listed.change(Action::Resume))
+        .await
+        .unwrap();
+    let saved = app.automations().await.unwrap().pop().unwrap();
+    assert!(saved.next_at.is_some());
+    app.change_automation(&saved.change(Action::Delete))
+        .await
+        .unwrap();
+    assert!(app.automations().await.unwrap().is_empty());
+    assert_eq!(app.run(&new.id).await.unwrap().status, Status::Running);
+    no_launch(subject).await;
 }
 
 pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {

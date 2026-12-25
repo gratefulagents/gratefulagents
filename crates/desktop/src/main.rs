@@ -3,6 +3,7 @@
 
 mod accounts;
 mod app;
+mod automations;
 mod cloud;
 mod commands;
 mod copies;

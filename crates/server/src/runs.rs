@@ -186,13 +186,14 @@ pub(crate) async fn notify(connection: &mut PgConnection, kind: &str, run: Uuid)
 
 pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     let mut tx = begin(&server.0.pool).await?;
-    let run = create_in(&mut tx, new, String::new()).await?;
+    let (run, _) = create_in(&mut tx, new, String::new()).await?;
     commit(tx).await?;
     Ok(run)
 }
 
-/// Slack saves the link to the thread and consumes the delivery in this same change.
-pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> Result<Run> {
+/// The run and whether this transaction made it. An automation must not
+/// claim a run that already had the requested id, even in a race.
+pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> Result<(Run, bool)> {
     let id = run_id(&new.id)?;
     let prompt = new.message();
     let made = sqlx::query(
@@ -211,7 +212,7 @@ pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> R
     .await
     .map_err(db)?;
     let Some(made) = made else {
-        return Ok(read(&mut **tx, id).await?.run);
+        return Ok((read(&mut **tx, id).await?.run, false));
     };
     let state = read_state(&made)?;
     insert_images(tx, id, &prompt.images).await?;
@@ -220,7 +221,7 @@ pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> R
     reset_reply(tx, id).await?;
     notify(tx, "run", id).await?;
     notify(tx, "launch", id).await?;
-    Ok(state.run)
+    Ok((state.run, true))
 }
 
 pub(crate) async fn change(server: &PgServer, id: Uuid, change: ChangeRun) -> Result<Run> {

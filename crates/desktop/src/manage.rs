@@ -138,7 +138,7 @@ impl Menu {
     }
 
     /// What the user knows `model` by.
-    fn name(&self, model: &str) -> SharedString {
+    pub(crate) fn name(&self, model: &str) -> SharedString {
         let known = self.choice(model);
         known.map_or(model, |choice| &choice.name).to_owned().into()
     }

@@ -780,6 +780,86 @@ impl Window {
         Ok(())
     }
 
+    async fn automations(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        self.click("label:Automations").await?;
+        self.wait(r#""label:Morning change review""#).await?;
+        self.capture("automations").await?;
+        self.click(r#""label:Morning change review""#).await?;
+        self.wait("id:save-automation").await?;
+        self.send("resize 1120 825").await?;
+        self.send("wait 200").await?;
+        self.capture("editor").await?;
+        self.click("id:save-automation").await?;
+        self.click("label:Pause").await?;
+        self.wait("label:Resume").await?;
+        ensure!(service.automations().await?[0].next_at.is_none());
+
+        // A manual start should use only committed files and stay paused.
+        std::fs::write(folder.join("draft"), "not committed")?;
+        let mut runs = service.watch_runs();
+        self.click(r#""label:Run now""#).await?;
+        let run = listed(&mut runs, "Morning change review").await?;
+        finished(service, &run.id).await?;
+        let copy = Path::new(&run.workspace);
+        ensure!(copy.join("add.rs").is_file() && !copy.join("draft").exists());
+        let result = format!("id:result-{}", run.id);
+        self.wait(&result).await?;
+        self.send("wait 200").await?;
+        self.capture("paused").await?;
+        self.click("label:Edit").await?;
+        self.click("id:repeat").await?;
+        self.click(r#""label:Custom cron""#).await?;
+        self.click(r#""label:Cron expression""#).await?;
+        self.send("key secondary-a").await?;
+        self.send(r#"type "15 8 * * 1,3,5""#).await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 200").await?;
+        self.capture("small-editor").await?;
+        self.click("id:save-automation").await?;
+        self.click("label:Resume").await?;
+        self.wait("label:Pause").await?;
+        let saved = service.automations().await?.remove(0);
+        ensure!(saved.spec.cron == "15 8 * * 1,3,5" && saved.next_at.is_some());
+        self.capture("active").await?;
+        self.click(&result).await?;
+        self.wait("role:multilinetextinput").await?;
+        self.click("label:Automations").await?;
+        self.click("label:Delete").await?;
+        self.click(r#""label:Delete automation""#).await?;
+        self.wait(r#""label:Morning change review""#).await?;
+        ensure!(service.automations().await?.is_empty());
+        ensure!(copy.join("add.rs").is_file());
+        Ok(())
+    }
+
+    async fn cloud_automations(&mut self, server: &TestServer, service: &Service) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        self.click("id:look").await?;
+        self.click("label:Automations").await?;
+        self.click(r#""label:Automations: Cloud""#).await?;
+        self.click(r#""label:Weekly release notes""#).await?;
+        self.click("id:where-automation").await?;
+        self.click("label:Repository").await?;
+        self.click(r#""label:Repository address""#).await?;
+        let repo = "https://example.invalid/calculator";
+        self.send(&format!("type {repo:?}")).await?;
+        self.send("wait 200").await?;
+        self.capture("cloud-editor").await?;
+        self.click("id:save-automation").await?;
+        self.click(r#""label:Run now""#).await?;
+        let (_, run) = server.launches().next().await;
+        ensure!(run.repo == repo && run.branch == "main");
+        self.wait(&format!("id:result-{}", run.id)).await?;
+        self.send("wait 200").await?;
+        self.capture("cloud-list").await?;
+        self.click(r#""label:Automations: This Mac""#).await?;
+        self.wait(r#""label:Weekly release notes""#).await?;
+        ensure!(service.automations().await?.is_empty());
+        ensure!(server.client().automations().await?.len() == 1);
+        Ok(())
+    }
+
     /// Send `text` from the message box.
     async fn write(&mut self, text: &str) -> Result<()> {
         self.send(&format!("type {text:?}")).await?;
@@ -991,6 +1071,18 @@ async fn settings() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; edit a schedule and run it in a clean copy"]
+async fn automations() -> Result<()> {
+    drive(Exercise::Automations).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; schedule a run on the in-memory server"]
+async fn cloud_automations() -> Result<()> {
+    drive(Exercise::CloudAutomations).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; messages that wait while the agent works"]
 async fn queue() -> Result<()> {
     drive(Exercise::Queue).await
@@ -1034,6 +1126,8 @@ enum Exercise {
     Run,
     Skills,
     Settings,
+    Automations,
+    CloudAutomations,
     Queue,
     Panes,
     Plain,
@@ -1051,6 +1145,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Queue => holds(),
         Exercise::Panes => several(),
         Exercise::Plain => writes(),
+        Exercise::Automations => vec![testing::says("No new issues.")],
         _ => fixes(),
     };
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
@@ -1058,7 +1153,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         .context("Starting the fixture")??;
     // The prompt of a shell names the user and this Mac otherwise.
     std::fs::write(home.join(".profile"), "PS1='$ '\n")?;
-    let cloud = if matches!(exercise, Exercise::Settings) {
+    let cloud = if matches!(exercise, Exercise::Settings | Exercise::CloudAutomations) {
         let server = TestServer::start().await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -1143,7 +1238,13 @@ async fn drive(exercise: Exercise) -> Result<()> {
         .context("Starting the desktop")??;
     let result = timeout(WAIT, async {
         match &cloud {
+            Some(server) if matches!(exercise, Exercise::CloudAutomations) => {
+                window.cloud_automations(server, &service).await
+            }
             Some(server) => window.settings(server).await,
+            None if matches!(exercise, Exercise::Automations) => {
+                window.automations(&service, &folder).await
+            }
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
             None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
             None if matches!(exercise, Exercise::Panes) => window.panes(&service, &folder).await,
