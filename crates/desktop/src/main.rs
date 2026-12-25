@@ -222,7 +222,9 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
                 "The desktop test needs its own data folder and the stdin driver."
             );
             let model = rig_core::test_utils::RecordingHttpClient::new(
-                r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"}],
+                r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"},
+                    {"slug":"gpt-lab","display_name":"Lab","visibility":"list",
+                     "supported_reasoning_levels":[{"effort":"low"},{"effort":"very_high"}]}],
                     "rate_limit":{
                         "primary_window":{"used_percent":36,"limit_window_seconds":18000,"reset_after_seconds":7200},
                         "secondary_window":{"used_percent":12,"limit_window_seconds":604800,"reset_after_seconds":345600}

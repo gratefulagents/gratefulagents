@@ -542,7 +542,7 @@ impl Tokens for Client {
         provider: Provider,
         rejected: Option<RejectedToken>,
     ) -> anyhow::Result<AuthContext> {
-        Ok(context(self.access_after(provider, rejected).await?))
+        Ok(self.access_after(provider, rejected).await?.into())
     }
 }
 
@@ -869,23 +869,25 @@ impl Tokens for RunnerClient {
         provider: Provider,
         rejected: Option<RejectedToken>,
     ) -> anyhow::Result<AuthContext> {
-        Ok(context(
-            self.http
-                .token(
-                    routes::sign_in(provider).runner_token,
-                    Some(&self.run),
-                    rejected,
-                )
-                .await?,
-        ))
+        Ok(self
+            .http
+            .token(
+                routes::sign_in(provider).runner_token,
+                Some(&self.run),
+                rejected,
+            )
+            .await?
+            .into())
     }
 }
 
-fn context(token: AccessToken) -> AuthContext {
-    AuthContext {
-        api_key: token.access_token.into(),
-        account_id: token.account_id,
-        api_base: None,
+impl From<AccessToken> for AuthContext {
+    fn from(token: AccessToken) -> Self {
+        Self {
+            api_key: token.access_token.into(),
+            account_id: token.account_id,
+            api_base: None,
+        }
     }
 }
 

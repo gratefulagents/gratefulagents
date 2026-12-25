@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -10,7 +11,9 @@ use api::{ChangeRun, Client, Code, Limits, MoveIn, MovedOut, NewRun};
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
+use runner_core::model::{Catalog, ModelChoice};
 use runner_core::picture::{Message, Picture};
+use runner_core::{ByProvider, Tokens};
 use serde::{Deserialize, Serialize};
 use service::{Remote, Service, Shipping, Start, Status, Undoing, Update, Worktree};
 use tokio::sync::mpsc;
@@ -84,11 +87,36 @@ impl Listed {
 pub struct Runs {
     service: Service,
     cloud: Cloud,
+    cloud_models: Arc<Catalog>,
 }
 
 impl Runs {
     pub fn new(service: Service, cloud: Cloud) -> Self {
-        Self { service, cloud }
+        let cloud_models = Arc::new(service.separate_catalog());
+        Self {
+            service,
+            cloud,
+            cloud_models,
+        }
+    }
+
+    pub async fn models(
+        &self,
+        place: Place,
+        available: &ByProvider<bool>,
+        refresh: bool,
+    ) -> Result<Vec<ModelChoice>> {
+        match place {
+            Place::Here => self.service.list_models(refresh).await,
+            Place::Cloud => {
+                let client = self.client()?;
+                self.cloud_models
+                    .list(available, refresh, |p| {
+                        Tokens::access_token(&client, p, None)
+                    })
+                    .await
+            }
+        }
     }
 
     pub fn service(&self) -> &Service {
@@ -172,13 +200,16 @@ impl Runs {
     ) -> Result<NewRun> {
         let defaults = self.service.defaults()?;
         let Message { text, images } = message.into();
-        let model = self
-            .cloud
-            .state()
-            .borrow()
+        let state = self.cloud.state();
+        let state = state.borrow();
+        let model = state
             .model_for_cloud(defaults.model())
             .context("The server needs a sign-in before a run can start in the cloud.")?;
-        let effort = self.service.effort_for(model);
+        let effort = if state.separate_models() {
+            self.cloud_models.effort(model, defaults.effort.as_deref())
+        } else {
+            self.service.effort_for(model)
+        };
         Ok(NewRun {
             images,
             effort,

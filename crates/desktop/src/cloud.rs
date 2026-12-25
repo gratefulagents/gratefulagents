@@ -80,6 +80,15 @@ impl State {
         self.client.clone()
     }
 
+    /// Normally runs here and in the cloud use the same sign-in. While two
+    /// different accounts are kept, their model lists need not agree.
+    pub(crate) fn separate_models(&self) -> bool {
+        Provider::ALL.into_iter().any(|p| {
+            let account = &self.accounts[p];
+            account.on_server() && account.kept_here()
+        })
+    }
+
     /// Only for new runs. Keep a custom default if the server has its plan.
     pub fn model_for_cloud<'a>(&self, preferred: &'a str) -> Option<&'a str> {
         if self.accounts[Provider::for_model(preferred)].on_server() {
@@ -1144,6 +1153,40 @@ mod tests {
             state.accounts.chatgpt.sharing == Sharing::Other
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn each_picker_lists_its_own_account_and_can_refresh_before_the_cache_expires() {
+        use crate::runs::{Place, Runs};
+        use rig_core::test_utils::MockHttpResponse;
+
+        let offer = |id: &str| {
+            MockHttpResponse::success(
+                serde_json::json!({"models":[{
+                    "slug":id, "display_name":id, "visibility":"list",
+                    "supported_reasoning_levels":[{"effort":"ultra"}]
+                }]})
+                .to_string(),
+            )
+        };
+        let fixture = Fixture::new([models(), offer("gpt-cloud"), offer("gpt-new")]).await;
+        connect_another_account(&fixture).await;
+        assert!(fixture.cloud.state().borrow().separate_models());
+        let runs = Runs::new(fixture.service.clone(), fixture.cloud.clone());
+        let available = ByProvider::new(|p| p == Provider::ChatGpt);
+        let list = |place, refresh| runs.models(place, &available, refresh);
+        assert_eq!(list(Place::Here, false).await.unwrap()[0].id, "gpt-test");
+        let cloud = list(Place::Cloud, false).await.unwrap();
+        assert_eq!(cloud[0].id, "gpt-cloud");
+        assert!(cloud[0].has_effort("ultra"));
+        assert_eq!(list(Place::Cloud, false).await.unwrap(), cloud);
+        assert_eq!(list(Place::Cloud, true).await.unwrap()[0].id, "gpt-new");
+        assert_eq!(list(Place::Here, false).await.unwrap()[0].id, "gpt-test");
+        let requests = fixture.model.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].headers["chatgpt-account-id"], "acct_1");
+        assert_eq!(requests[1].headers["chatgpt-account-id"], "acct_2");
+        assert_eq!(requests[2].headers["chatgpt-account-id"], "acct_2");
     }
 
     #[tokio::test(flavor = "multi_thread")]

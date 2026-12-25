@@ -18,14 +18,20 @@ use runner_core::{ByProvider, Provider, claude};
 use service::{Status, Unsaved};
 
 use crate::app::{Abort, App};
-use crate::runs::{Listed, Place, RunId};
+use crate::runs::{Listed, Place, RunId, Runs};
 use crate::theme;
 
 gpui_kit::actions!([RenameRun, DeleteRun]);
 
-/// The models the user can choose from, as last read.
-#[derive(Default)]
+/// The composer and Slack settings observe the same menus.
 pub struct Models {
+    runs: Runs,
+    here: Menu,
+    cloud: Option<Menu>,
+}
+
+#[derive(Default)]
+pub(crate) struct Menu {
     list: Vec<ModelChoice>,
     /// Why they could not be read, if that failed last time.
     problem: Option<SharedString>,
@@ -33,6 +39,88 @@ pub struct Models {
 }
 
 impl Models {
+    pub(crate) fn new(runs: Runs) -> Self {
+        Self {
+            runs,
+            here: Menu::default(),
+            cloud: None,
+        }
+    }
+
+    pub(crate) fn at(&self, place: Place) -> &Menu {
+        match place {
+            Place::Here => &self.here,
+            Place::Cloud => self.cloud.as_ref().unwrap_or(&self.here),
+        }
+    }
+
+    pub(crate) fn reload(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        let state = self.runs.cloud().state().borrow().clone();
+        let here = ByProvider::new(|p| self.runs.service().signed_in(p));
+        self.load(Place::Here, here, refresh, cx);
+        if state.separate_models() {
+            let cloud = ByProvider::new(|p| state.accounts[p].on_server());
+            self.load(Place::Cloud, cloud, refresh, cx);
+        } else {
+            self.cloud = None;
+        }
+        cx.notify();
+    }
+
+    fn menu(&mut self, place: Place) -> &mut Menu {
+        match place {
+            Place::Here => &mut self.here,
+            Place::Cloud => self.cloud.get_or_insert_default(),
+        }
+    }
+
+    fn load(
+        &mut self,
+        place: Place,
+        accounts: ByProvider<bool>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let runs = self.runs.clone();
+        let menu = self.menu(place);
+        if !accounts.chatgpt && !accounts.claude {
+            *menu = Menu::default();
+            return;
+        }
+        if menu.reading.is_some() {
+            return;
+        }
+        if accounts.claude && !menu.has(Provider::Claude) {
+            menu.list.extend(claude::models());
+        }
+        let available = accounts.clone();
+        let read = tokio::spawn(async move { runs.models(place, &available, refresh).await });
+        let stop = Abort(read.abort_handle());
+        menu.reading = Some(cx.spawn(async move |this, cx| {
+            let _stop = stop;
+            let read = read.await.map_err(anyhow::Error::from).flatten();
+            this.update(cx, |this, cx| {
+                let menu = this.menu(place);
+                menu.reading = None;
+                menu.problem = match read {
+                    Ok(list) => {
+                        menu.list = list;
+                        // A partial list still works. Offer a retry for the missing plan.
+                        Provider::ALL
+                            .into_iter()
+                            .find(|&p| accounts[p] && !menu.has(p))
+                            .map(|p| format!("{}’s model list is unavailable.", p.name()).into())
+                    }
+                    Err(_) => Some("Could not refresh the model list.".into()),
+                };
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+}
+
+impl Menu {
     pub(crate) fn choice(&self, model: &str) -> Option<&ModelChoice> {
         self.list.iter().find(|choice| choice.id == model)
     }
@@ -68,6 +156,96 @@ impl Models {
     pub(crate) fn effort(&self, model: &str, wanted: Option<&str>) -> Option<String> {
         model::effort_for(&self.list, model, wanted)
     }
+}
+
+pub(crate) fn model_menu(
+    menu: PopupMenu,
+    models: &Entity<Models>,
+    place: Place,
+    available: &ByProvider<bool>,
+    now: &str,
+    cx: &gpui_kit::App,
+    choose: impl Fn(String, &mut Window, &mut gpui_kit::App) + Clone + 'static,
+) -> PopupMenu {
+    let listed = models.read(cx).at(place);
+    let mut menu = menu
+        .accessibility_label("Model")
+        .min_w(px(280.))
+        .max_w(px(560.))
+        .scrollable(true);
+    let mut last = None;
+    for choice in model::choices(&listed.list, available, now) {
+        let provider = Provider::for_model(&choice.id);
+        if last != Some(provider) {
+            menu = menu.label(provider.name());
+            last = Some(provider);
+        }
+        let choose = choose.clone();
+        menu = menu.item(
+            model_item(&choice)
+                .checked(choice.id == now)
+                .on_click(move |_, window, cx| choose(choice.id.clone(), window, cx)),
+        );
+    }
+    menu = menu.separator();
+    if !available.chatgpt && !available.claude {
+        return menu.label("Sign in to list models.");
+    }
+    if listed.reading.is_some() {
+        return menu.label("Checking for models…");
+    }
+    if let Some(problem) = &listed.problem {
+        menu = menu.label(problem.clone());
+    }
+    let models = models.clone();
+    menu.item(
+        PopupMenuItem::new("Refresh models").on_click(move |_, _, cx| {
+            models.update(cx, |models, cx| models.reload(true, cx));
+        }),
+    )
+}
+
+pub(crate) fn effort_menu(
+    mut menu: PopupMenu,
+    choice: Option<&ModelChoice>,
+    now: Option<&str>,
+    allow_default: bool,
+    choose: impl Fn(Option<String>, &mut Window, &mut gpui_kit::App) + Clone + 'static,
+) -> PopupMenu {
+    menu = menu
+        .accessibility_label("Reasoning effort")
+        .min_w(px(240.))
+        .max_w(px(480.))
+        .scrollable(true);
+    if allow_default {
+        let choose = choose.clone();
+        menu = menu.item(
+            PopupMenuItem::new("Model default")
+                .checked(now.is_none())
+                .on_click(move |_, window, cx| choose(None, window, cx)),
+        );
+    }
+    let Some(choice) = choice else {
+        return menu.label("Refresh the model list to check for levels.");
+    };
+    if choice.levels.is_empty() {
+        return menu.label("This model has no reasoning levels.");
+    }
+    let now = if allow_default {
+        now
+    } else {
+        now.or_else(|| choice.usual_effort())
+    };
+    for level in &choice.levels {
+        let choose = choose.clone();
+        let effort = level.effort.clone();
+        menu = menu.item(
+            level_item(level)
+                .checked(now == Some(&effort))
+                .on_click(move |_, window, cx| choose(Some(effort.clone()), window, cx)),
+        );
+    }
+    menu
 }
 
 /// What can be done with a run, as the menus on it offer it. A `plain` one
@@ -254,48 +432,14 @@ pub fn ask_text(
 impl App {
     /// Read which models there are to choose from.
     pub(crate) fn read_models(&mut self, cx: &mut Context<Self>) {
-        let accounts = self.accounts();
-        // Keep the last image and effort information when switching runs.
-        // A change of account clears it in accounts_changed.
-        if accounts.claude && !self.models.has(Provider::Claude) {
-            self.models.list.extend(claude::models());
-        }
-        if (!accounts.chatgpt && !accounts.claude) || self.models.reading.is_some() {
-            return;
-        }
-        let service = self.runs.service().clone();
-        let read = tokio::spawn(async move { service.models().await });
-        let stop = Abort(read.abort_handle());
-        self.models.reading = Some(cx.spawn(async move |this, cx| {
-            let _stop = stop;
-            let read = read.await.map_err(anyhow::Error::from).flatten();
-            this.update(cx, |this, cx| {
-                this.models.reading = None;
-                match read {
-                    Ok(list) => {
-                        this.models.list = list;
-                        // A partial list still works. Let the user retry the
-                        // missing plan without first signing out of the other.
-                        this.models.problem = Provider::ALL
-                            .into_iter()
-                            .find(|&p| accounts[p] && !this.models.has(p))
-                            .map(|p| format!("{}’s model list is unavailable.", p.name()).into());
-                    }
-                    Err(error) => {
-                        let problem = format!("The list is not here: {error:#}.");
-                        this.models.problem = Some(problem.into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        }));
+        self.models
+            .update(cx, |models, cx| models.reload(false, cx));
     }
 
     /// The name of the model in use, if it is known not to see images.
     pub(crate) fn blind_model(&self, cx: &gpui_kit::App) -> Option<SharedString> {
-        let (_, model) = self.selection(cx)?;
-        self.models.blind(model)
+        let (place, model) = self.selection(cx)?;
+        self.models.read(cx).at(place).blind(model)
     }
 
     /// The model in use, and the others to choose from: for the run that is
@@ -315,11 +459,10 @@ impl App {
             None => "The model new runs use",
         };
         let run = run.map(|run| run.id.clone());
-        let name = self.models.name(&now);
+        let models = self.models.clone();
+        let name = models.read(cx).at(place).name(&now);
         let app = cx.entity().downgrade();
         let available = ByProvider::new(|p| self.can_use(place, p));
-        let choices = model::choices(&self.models.list, &available, &now);
-        let problem = self.models.problem.clone();
         let button = Button::new("model")
             .ghost()
             .small()
@@ -328,41 +471,20 @@ impl App {
             .accessibility_label(format!("Model: {name}"))
             .dropdown_caret(true)
             .tooltip(tooltip)
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let menu = menu
-                    .accessibility_label("Model")
-                    .min_w(px(280.))
-                    .max_w(px(560.))
-                    .scrollable(true)
-                    .label(about);
-                let menu = choices.iter().fold(menu, |menu, choice| {
-                    let (app, run, id) = (app.clone(), run.clone(), choice.id.clone());
-                    menu.item(model_item(choice).checked(choice.id == now).on_click(
-                        move |_, _, cx| {
-                            app.update(cx, |this, cx| {
-                                this.choose_model(run.clone(), id.clone(), cx);
-                            })
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                let (app, run) = (app.clone(), run.clone());
+                model_menu(
+                    menu.label(about),
+                    &models,
+                    place,
+                    &available,
+                    &now,
+                    cx,
+                    move |id, _, cx| {
+                        app.update(cx, |this, cx| this.choose_model(run.clone(), id, cx))
                             .ok();
-                        },
-                    ))
-                });
-                let Some(problem) = problem.clone() else {
-                    return menu;
-                };
-                let app = app.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::element(move |_, cx| {
-                            theme::note(cx)
-                                .max_w(px(300.))
-                                .whitespace_normal()
-                                .child(problem.clone())
-                        })
-                        .disabled(true),
-                    )
-                    .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                        app.update(cx, |this, cx| this.read_models(cx)).ok();
-                    }))
+                    },
+                )
             });
         Some(div().flex_none().child(button).into_any_element())
     }
@@ -379,7 +501,11 @@ impl App {
         match run {
             Some(run) => {
                 let now = listed.and_then(|listed| listed.effort.clone());
-                let effort = self.models.effort(&model, now.as_deref());
+                let effort = self
+                    .models
+                    .read(cx)
+                    .at(run.place)
+                    .effort(&model, now.as_deref());
                 let effort = effort.filter(|effort| Some(effort) != now.as_ref());
                 let set = async move { runs.set_model(&run, &model, effort.as_deref()).await };
                 self.start(set, cx);
@@ -403,41 +529,25 @@ impl App {
     /// levels to choose from.
     pub(crate) fn render_effort(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.shown_run(cx);
-        let (model, now) = match run {
-            Some(run) => (
-                run.model.clone(),
-                self.models.effort(&run.model, run.effort.as_deref()),
-            ),
-            None if self.shown.is_none() => {
-                let model = self.new_model().to_string();
-                let now = self.models.effort(&model, self.effort.as_deref());
-                (model, now)
-            }
-            None => return None,
-        };
-        let choice = self.models.choice(&model);
+        let (place, model) = self.selection(cx)?;
+        let models = self.models.clone();
+        let listed = models.read(cx).at(place);
+        let wanted = run.map_or(&self.effort, |run| &run.effort);
+        let now = listed.effort(model, wanted.as_deref());
+        let choice = listed.choice(model);
         if choice.is_some_and(|choice| choice.levels.is_empty()) {
             return None;
         }
-        let levels: Vec<Level> = choice
-            .map(|choice| choice.levels.clone())
-            .unwrap_or_default();
         // With no explicit effort, show only a default the provider lists.
-        let shown = now.or_else(|| choice?.usual_effort().map(Into::into));
-        let label = shown.as_deref().map_or("Default".into(), level_name);
+        let shown = now.as_deref().or_else(|| choice?.usual_effort());
+        let label = shown.map_or("Default".into(), level_name);
         let about = match run.map(|run| run.status) {
             None => "How hard new runs think",
             Some(Status::Running) => "How hard this run thinks, after what it does now",
             Some(Status::Asking) => "How hard this run thinks, once you answer",
             Some(_) => "How hard this run thinks, from your next message",
         };
-        let problem = match choice {
-            Some(_) => None,
-            None => Some(match &self.models.problem {
-                Some(problem) => problem.clone(),
-                None => "The levels of this model are not known.".into(),
-            }),
-        };
+        let model = model.to_owned();
         let run = run.map(|run| run.id.clone());
         let app = cx.entity().downgrade();
         let button = Button::new("effort")
@@ -448,59 +558,52 @@ impl App {
             .accessibility_label(format!("Thinking: {label}"))
             .dropdown_caret(true)
             .tooltip("How hard the model thinks")
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                let menu = menu
-                    .accessibility_label("Thinking")
-                    .min_w(px(240.))
-                    .max_w(px(480.))
-                    .scrollable(true)
-                    .label(about);
-                let menu = levels.iter().fold(menu, |menu, level| {
-                    let (app, run) = (app.clone(), run.clone());
-                    let effort = level.effort.clone();
-                    let checked = shown.as_ref() == Some(&effort);
-                    menu.item(
-                        level_item(level)
-                            .checked(checked)
-                            .on_click(move |_, _, cx| {
-                                app.update(cx, |this, cx| {
-                                    this.choose_effort(run.clone(), effort.clone(), cx);
-                                })
-                                .ok();
-                            }),
-                    )
-                });
-                let Some(problem) = problem.clone() else {
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                let (app, run) = (app.clone(), run.clone());
+                let choice = models.read(cx).at(place).choice(&model);
+                let menu = effort_menu(
+                    menu.label(about),
+                    choice,
+                    now.as_deref(),
+                    run.is_none(),
+                    move |effort, _, cx| {
+                        app.update(cx, |this, cx| this.choose_effort(run.clone(), effort, cx))
+                            .ok();
+                    },
+                );
+                if choice.is_some() {
                     return menu;
-                };
-                let app = app.clone();
+                }
+                let models = models.clone();
                 menu.item(
-                    PopupMenuItem::element(move |_, cx| {
-                        theme::note(cx)
-                            .max_w(px(300.))
-                            .whitespace_normal()
-                            .child(problem.clone())
-                    })
-                    .disabled(true),
+                    PopupMenuItem::new("Refresh models").on_click(move |_, _, cx| {
+                        models.update(cx, |models, cx| models.reload(true, cx));
+                    }),
                 )
-                .item(PopupMenuItem::new("Try again").on_click(move |_, _, cx| {
-                    app.update(cx, |this, cx| this.read_models(cx)).ok();
-                }))
             });
         Some(div().flex_none().child(button).into_any_element())
     }
 
     /// Have the run, or new runs if there is none, think as hard as `effort`
     /// says.
-    fn choose_effort(&mut self, run: Option<RunId>, effort: String, cx: &mut Context<Self>) {
+    fn choose_effort(
+        &mut self,
+        run: Option<RunId>,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let runs = self.runs.clone();
         match run {
-            Some(run) => self.start(async move { runs.set_effort(&run, &effort).await }, cx),
+            Some(run) => {
+                if let Some(effort) = effort {
+                    self.start(async move { runs.set_effort(&run, &effort).await }, cx);
+                }
+            }
             None => {
-                let chosen = runs.service().defaults().map(|defaults| Defaults {
-                    effort: Some(effort),
-                    ..defaults
-                });
+                let chosen = runs
+                    .service()
+                    .defaults()
+                    .map(|defaults| Defaults { effort, ..defaults });
                 let saved = chosen.and_then(|chosen| runs.service().set_defaults(&chosen));
                 if self.done(saved, cx).is_some() {
                     self.read_model();
@@ -696,7 +799,13 @@ fn level_item(level: &Level) -> PopupMenuItem {
 /// A model in the menu: its name, and what it is for.
 fn model_item(choice: &ModelChoice) -> PopupMenuItem {
     let name = SharedString::from(choice.name.clone());
-    let about = SharedString::from(choice.about.clone());
+    let about = if choice.name != choice.id
+        && (choice.about.is_empty() || Provider::for_model(&choice.id) == Provider::Claude)
+    {
+        SharedString::from(choice.id.clone())
+    } else {
+        SharedString::from(choice.about.clone())
+    };
     let said = match about.is_empty() {
         true => name.clone(),
         false => format!("{name}. {about}").into(),
@@ -718,13 +827,13 @@ mod tests {
     use runner_core::claude;
     use service::{Unsaved, Worktree};
 
-    use super::{Choice, Listed, ModelChoice, Models, Place, RunId, Status, what_goes};
+    use super::{Choice, Listed, Menu, ModelChoice, Place, RunId, Status, what_goes};
 
     #[test]
     fn only_a_model_known_not_to_see_images_is_said_to_be_blind() {
-        let mut models = Models {
+        let mut models = Menu {
             list: claude::models(),
-            ..Models::default()
+            ..Menu::default()
         };
         assert_eq!(models.blind("gpt-test"), None, "not known yet");
         models.list.push(ModelChoice {
@@ -743,7 +852,7 @@ mod tests {
             model: "kite-1".into(),
             effort: Some("xhigh".into()),
         };
-        let mut models = Models::default();
+        let mut models = Menu::default();
         let (name, level, _) = models.subagent(&choice);
         assert_eq!(name.as_ref(), "kite-1");
         assert_eq!(level, "Extra high");

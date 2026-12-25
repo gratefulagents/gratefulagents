@@ -24,7 +24,7 @@ use runner_core::chatgpt::{SignInMethod, SignInPrompt};
 use runner_core::event::said;
 use runner_core::picture::{MAX_IMAGES, Message};
 use runner_core::sandbox;
-use runner_core::{ByProvider, Provider, claude};
+use runner_core::{Provider, claude};
 use service::{Start, Status};
 
 use crate::cloud::{self, Reach};
@@ -195,7 +195,7 @@ pub struct App {
     pub(crate) model: SharedString,
     /// How hard the model of new runs thinks, as last chosen.
     pub(crate) effort: Option<String>,
-    pub(crate) models: Models,
+    pub(crate) models: Entity<Models>,
     _changed: Option<Subscription>,
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
@@ -359,9 +359,11 @@ impl App {
             let cloud = runs.cloud().clone();
             Repository::new(home.clone(), cloud, repos.clone(), window, cx)
         });
+        let models = cx.new(|_| Models::new(runs.clone()));
         let subscriptions = vec![
             subscription,
             to_subagent,
+            cx.observe(&models, |_, _, cx| cx.notify()),
             cx.observe(&repos, |_, _, cx| cx.notify()),
             // The user may have been at work in the folder.
             cx.observe_window_activation(window, |this, window, cx| {
@@ -415,7 +417,7 @@ impl App {
             focus: cx.focus_handle(),
             model: SharedString::default(),
             effort: None,
-            models: Models::default(),
+            models,
             _changed: None,
             _answers: None,
             _undo: None,
@@ -1127,13 +1129,10 @@ impl App {
         .detach();
     }
 
-    pub(crate) fn accounts(&self) -> ByProvider<bool> {
-        ByProvider::new(|p| self.signed_in(p))
-    }
-
     pub(crate) fn accounts_changed(&mut self, cx: &mut Context<Self>) {
         self.plans = Plans::default();
-        self.models = Models::default();
+        self.models
+            .update(cx, |models, _| *models = Models::new(self.runs.clone()));
         self.read_limits(cx);
         self.read_models(cx);
         self.read_accounts(false, cx);

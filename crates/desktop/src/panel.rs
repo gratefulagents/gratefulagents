@@ -742,7 +742,7 @@ impl App {
             true => one.chosen()?,
             false => one.choice(&run.model, run.effort.as_deref())?,
         };
-        let (name, level, spoken) = self.models.subagent(choice);
+        let (name, level, spoken) = self.models.read(cx).at(run.id.place).subagent(choice);
         let line = theme::note(cx)
             .flex()
             .items_center()

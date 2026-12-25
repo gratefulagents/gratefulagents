@@ -1179,15 +1179,29 @@ async fn an_accepted_request_outlasts_a_network_failure() -> Result<()> {
 
 #[tokio::test]
 async fn a_channel_has_its_own_repository_and_the_owner_can_choose_a_model() -> Result<()> {
+    use rig_core::http_client::DynHttpClient;
+    use rig_core::test_utils::RecordingHttpClient;
+
     let mut test = Fixture::new().await?;
     let config = &mut test.settings.config;
     config.channel_repos.insert("C1".into(), "team/web".into());
     config.effort = Some("high".into());
-    let slack = test.connect().await?;
+    let mut slack = test.connect().await?;
+    let provider = RecordingHttpClient::new(json!({
+        "data":[{"id":"claude-opus-lab", "capabilities":{"effort":{"ultra":{"supported":true}}}}],
+        "models":[{"slug":"gpt-test", "display_name":"Test", "visibility":"list",
+            "supported_reasoning_levels":[{"effort":"high"},{"effort":"low"}]}]
+    }).to_string());
+    slack.models = runner_core::model::Catalog::new(DynHttpClient::new(provider.clone()));
     let mention = |user: &str, ts: &str, text: &str| json!({"type":"app_mention","user":user,"channel":"C1","ts":ts,"text":format!("<@UB> {text}")});
     for (user, ts, text, said) in [
-        ("U1", "10.1", "model=opus Fix login", "Sign in to Claude"),
-        ("U1", "10.2", "model=banana Fix login", "claude-opus-4-6"),
+        (
+            "U1",
+            "10.1",
+            "model=claude-new Fix login",
+            "Sign in to Claude",
+        ),
+        ("U2", "10.2", "effort=low Fix login", "Only the owner"),
         ("U2", "10.3", "model=opus Fix login", "Only the owner"),
     ] {
         accept(&slack, mention(user, ts, text)).await?;
@@ -1207,17 +1221,40 @@ async fn a_channel_has_its_own_repository_and_the_owner_can_choose_a_model() -> 
         expires_at: 4_102_444_800,
         account_id: None,
     };
+    assert!(provider.requests().is_empty());
+    test.server
+        .push_login(Provider::ChatGpt, login.clone())
+        .await?;
     test.server.push_login(Provider::Claude, login).await?;
+    accept(&slack, dm("11.1", "!models")).await?;
+    drain(&slack).await?;
+    let menu = test.calls("chat.postMessage").pop().unwrap();
+    let text = menu["text"].as_str().unwrap();
+    assert!(text.contains("`claude-opus-lab`: ultra") && text.contains("`gpt-test`: high, low"));
+    accept(&slack, mention("U1", "11.2", "model=banana Fix login")).await?;
+    drain(&slack).await?;
+    let error = test.calls("chat.postEphemeral").pop().unwrap();
+    assert!(
+        error["text"]
+            .as_str()
+            .unwrap()
+            .contains("gpt-test, claude-opus-lab")
+    );
     accept(&slack, mention("U1", "10.4", "model=opus Fix login")).await?;
     accept(&slack, mention("U1", "10.5", "repo=api Fix logout")).await?;
     accept(&slack, dm("10.6", "Fix signup")).await?;
+    accept(&slack, dm("11.3", "model=opus effort=ultra Fix tests")).await?;
+    accept(&slack, dm("11.4", "effort=low Fix typo")).await?;
     drain(&slack).await?;
+    assert_eq!(provider.requests().len(), 2);
     let runs = test.server.runs().await?;
-    assert_eq!(runs.len(), 3);
+    assert_eq!(runs.len(), 5);
     for (title, repo, model, effort) in [
-        ("Fix login", "team/web", "claude-opus-4-6", None),
+        ("Fix login", "team/web", "claude-opus-lab", None),
         ("Fix logout", "team/api", "gpt-test", Some("high")),
         ("Fix signup", "team/api", "gpt-test", Some("high")),
+        ("Fix tests", "team/api", "claude-opus-lab", Some("ultra")),
+        ("Fix typo", "team/api", "gpt-test", Some("low")),
     ] {
         let run = runs.iter().find(|run| run.title == title).unwrap();
         assert!(run.repo.ends_with(repo), "{title}: {}", run.repo);

@@ -21,7 +21,7 @@ Setup is a checklist with one step open at a time. **Change** reopens a finished
 4. **Choose yourself.** Pick your name from the workspace’s members. This person can operate the installation. In a large workspace the list isn’t complete: paste your member ID instead, from your Slack profile under **More → Copy member ID**. A server from before this version asks for the ID too.
 5. **Choose what it can work on.** On **This Mac**, tick a recent folder or choose the top folder of a Git repository with at least one commit. Give folders distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or type `owner/name`. With several, one is used by default.
    - **Also use it in channels** is optional. Without it the app answers in your DMs only. Invite the bot to a channel first, then **Refresh channels** and tick it, or type its ID. With more than one repository, each ticked channel shows the one its runs work in: choose another there. gratefulagents verifies membership and rejects externally shared channels on save. Answers in channels are drafts for your private review unless you choose otherwise. On Cloud, choose here which teammates can ask for work.
-   - **More options** has the branch, model, reasoning effort, thread timeout, Slack Code and the user token for `!search`. The line beside it says what new runs start with.
+   - **More options** has the branch, model, reasoning effort, thread timeout, Slack Code and the user token for `!search`. Choose a model from the accounts signed in at this destination, or type its ID. **Refresh models** checks the providers again. Choose a reasoning level for that model or **Model default** to leave it up to the provider.
 
 Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try and answers there from then on.
 
@@ -108,6 +108,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `!stop` or Slack's **Stop** | Interrupt the current run. Send another message when ready to continue. |
 | `!new repo=acme/web branch=release/v2 model=opus Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. The [options](#options-in-a-message) work only on new runs. |
 | `!aside …` or `(aside) …` | Leave a note for people. gratefulagents ignores it, including on later history reads. |
+| `!models` | Owner DM only. Refresh the models and reasoning levels available at this destination without starting a run. |
 | `!runs` → `!link RUN_ID` | Owner DM only. Find eligible runs at this destination and link an unlinked one in a new DM thread. On Mac, only separate worktrees of selected folders qualify, never runs in your original checkout. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
 | `!read #incidents What changed just before the timeout?` | Owner DM only. Choose a Slack channel mention or paste its ID. Include excerpts from up to 15 recent messages in an allowed channel as background **in the saved run**. Omit the question for a summary. |
 | `!search timeout after:2026-12-01` | Optional, owner DM only. Return up to 15 ephemeral links to matching public messages, newest first. Does not send the results to the model or create a run. |
@@ -122,6 +123,7 @@ Add these to the message that starts a run, in any order. Inside backticks they 
 | `repo=acme/web` | Work there instead of the channel's repository or the default. A bare name works when only one repository has it. |
 | `branch=release/v2` | Start from this branch. |
 | `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-` or `claude-` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
+| `effort=high` | Owner only. Set reasoning effort for this run, with or without `model=`. Use a level shown by `!models`, or `effort=default` to use the model’s own level. |
 
 ### What gets shared
 

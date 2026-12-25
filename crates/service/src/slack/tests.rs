@@ -574,7 +574,8 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
             "expires_at":4102444800_i64,"account_id":"acct_1"});
         fs::write(home.join("chatgpt.json"), login.to_string())?;
         let listed = ["gpt-test", "gpt-other"]
-            .map(|id| json!({"slug":id,"display_name":id,"visibility":"list"}));
+            .map(|id| json!({"slug":id,"display_name":id,"visibility":"list",
+                "supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"}]}));
         let model = Script::new([says("Fixed.")], &listed);
         let mut slack = Slack::new().await?;
         let (app, host) = start(&home, &slack, model.clone()).await?;
@@ -601,13 +602,19 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         closed(first).await?;
         let mut socket = slack.live(&app).await?;
 
+        deliver(&mut socket, "U1", "10.0", "!models").await?;
+        let menu = slack.posts.recv().await.context("no models")?;
+        assert!(menu["text"].as_str().unwrap().contains("`gpt-other`: low, ultra"));
         deliver(&mut socket, "U1", "10.1", "model=banana Fix login").await?;
         let choices = slack.posts.recv().await.context("no choices")?;
         let choices = choices["text"].as_str().context("no words")?;
         assert!(choices.ends_with("gpt-test, gpt-other"), "{choices}");
+        deliver(&mut socket, "U1", "10.2", "model=other effort=bad Fix login").await?;
+        let error = slack.posts.recv().await.context("no levels")?;
+        assert!(error["text"].as_str().unwrap().contains("low, ultra, default"));
         exchange(&mut socket, json!({"type":"events_api","envelope_id":"mention","payload":{
             "team_id":"T1","api_app_id":"A1","authorizations":[{"is_bot":true,"user_id":"UB"}],
-            "event":{"type":"app_mention","user":"U1","channel":"C1","ts":"20.1","text":"<@UB> model=other Fix login"}
+            "event":{"type":"app_mention","user":"U1","channel":"C1","ts":"20.1","text":"<@UB> model=other effort=ultra Fix login"}
         }})).await?;
         let draft = slack.posts.recv().await.context("no private draft")?;
         assert_eq!(draft["channel"], "D1");
@@ -616,8 +623,9 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         assert_eq!(runs[0].folder(), Some(&*api));
         assert_eq!(runs[0].title, "Fix login");
         assert_eq!(runs[0].model, "gpt-other");
-        // The saved level is for the saved model.
-        assert_eq!(runs[0].effort, None);
+        assert_eq!(runs[0].effort.as_deref(), Some("ultra"));
+        let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
+        assert_eq!(sent["reasoning"]["effort"], "ultra");
         drop(socket);
         app.delete_slack(changed.version).await?;
         drop(app);

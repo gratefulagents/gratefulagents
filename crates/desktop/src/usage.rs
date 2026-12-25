@@ -164,7 +164,7 @@ impl App {
         let tight = plan.limits.as_ref().is_some_and(|limits| {
             limits.reached || limits.windows.iter().any(|w| w.used_percent >= NEARLY)
         });
-        let compact_at = compact_at(model, self.models.choice(model));
+        let compact_at = compact_at(model, self.models.read(cx).at(place).choice(model));
         let full = context
             .zip(compact_at)
             .map(|(context, at)| fullness(context, at));

@@ -7851,6 +7851,7 @@ dependencies = [
  "nix",
  "operator",
  "reqwest 0.13.5",
+ "rig-core",
  "runner-core",
  "serde",
  "serde_json",

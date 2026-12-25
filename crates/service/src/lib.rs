@@ -28,13 +28,12 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
-use runner_core::claude;
 use runner_core::commands::{Commands, printed, stopped_by_user, stopped_one};
 use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
@@ -46,7 +45,7 @@ use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
 use runner_core::subagents::{self, Stops};
 use runner_core::tools::Tools;
-use runner_core::{ByProvider, Provider, RejectedToken};
+use runner_core::{ByProvider, Provider, RejectedToken, Tokens};
 use tokio::sync::{Notify, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -66,9 +65,6 @@ pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
 /// The name of our folder among those of other apps.
 const HOME: &str = "grateful-next";
-type ModelCache = tokio::sync::Mutex<Option<(Instant, RejectedToken, Vec<ModelChoice>)>>;
-/// How long to keep each subscription's model list.
-const MODELS_FOR: Duration = Duration::from_secs(300);
 /// How long a run that is being deleted has to stop.
 const STOP_TIME: Duration = Duration::from_secs(10);
 
@@ -134,7 +130,7 @@ struct Inner {
     /// Those started to see how they are.
     checks: Mutex<Vec<Weak<Servers>>>,
     /// Model lists are private to the account that requested them.
-    models: ByProvider<ModelCache>,
+    models: model::Catalog,
     signals: broadcast::Sender<Signal>,
     tasks: TaskTracker,
     /// Cancelled when the app ends.
@@ -216,12 +212,12 @@ impl Service {
             copies: worktree::copies_in(home),
             login: ByProvider::new(|provider| Login::open(provider, home, http.clone())),
             tokens: ByProvider::default(),
+            models: model::Catalog::new(http.clone()),
             http,
             running: Mutex::default(),
             servers: Mutex::default(),
             commands: Mutex::default(),
             checks: Mutex::default(),
-            models: ByProvider::default(),
             signals: broadcast::channel(4096).0,
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
@@ -250,43 +246,22 @@ impl Service {
         )
     }
 
-    /// A failed lookup must not hide the other subscription's choices.
     pub async fn models(&self) -> Result<Vec<ModelChoice>> {
-        let available = |provider| async move {
-            if !self.signed_in(provider) {
-                return Ok(Vec::new());
-            }
-            self.provider_models(provider).await
-        };
-        let (chatgpt, claude) =
-            tokio::join!(biased; available(Provider::ChatGpt), available(Provider::Claude));
-        let models = match (chatgpt, claude) {
-            (Ok(mut chatgpt), Ok(claude)) => {
-                chatgpt.extend(claude);
-                chatgpt
-            }
-            (Ok(list), Err(_)) | (Err(_), Ok(list)) if !list.is_empty() => list,
-            (Err(error), _) | (_, Err(error)) => return Err(error),
-        };
-        ensure!(!models.is_empty(), "sign in to list models");
-        Ok(models)
+        self.list_models(false).await
     }
 
-    async fn provider_models(&self, provider: Provider) -> Result<Vec<ModelChoice>> {
-        let mut listed = self.0.models[provider].lock().await;
-        let access =
-            runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None).await?;
-        let fingerprint = RejectedToken::of(access.api_key.expose());
-        if let Some((at, key, models)) = &*listed
-            && *key == fingerprint
-            && !models.is_empty()
-            && at.elapsed() < MODELS_FOR
-        {
-            return Ok(models.clone());
-        }
-        let models = model::models(provider, &access, &self.0.http).await?;
-        *listed = Some((Instant::now(), fingerprint, models.clone()));
-        Ok(models)
+    pub async fn list_models(&self, refresh: bool) -> Result<Vec<ModelChoice>> {
+        let available = ByProvider::new(|p| self.signed_in(p));
+        let tokens = RunTokens(self.0.clone());
+        self.0
+            .models
+            .list(&available, refresh, |p| tokens.access_token(p, None))
+            .await
+    }
+
+    /// For a server with a sign-in different from the one runs here use.
+    pub fn separate_catalog(&self) -> model::Catalog {
+        model::Catalog::new(self.0.http.clone())
     }
 
     /// Select a model for a new run, keeping a custom default whenever
@@ -316,15 +291,7 @@ impl Service {
 
     /// As [`Service::effort_for`], when `wanted` was the level last chosen.
     pub(crate) fn effort_with(&self, model: &str, wanted: Option<&str>) -> Option<String> {
-        let provider = Provider::for_model(model);
-        // Not while they are being listed, which can take long.
-        let listed = self.0.models[provider].try_lock().ok();
-        let models = listed.as_ref().and_then(|listed| listed.as_ref());
-        if models.is_none() && provider == Provider::Claude {
-            return model::effort_for(&claude::models(), model, wanted);
-        }
-        let models = models.map_or(&[][..], |(_, _, models)| models);
-        model::effort_for(models, model, wanted)
+        self.0.models.effort(model, wanted)
     }
 
     /// Start a run in the directory `workspace`.
@@ -1040,7 +1007,10 @@ struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
     async fn models(&self, provider: Provider, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
-        Service(self.0.clone()).provider_models(provider).await
+        self.0
+            .models
+            .provider(provider, false, self.access_token(provider, None))
+            .await
     }
 
     async fn access_token(

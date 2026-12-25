@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use api::slack::Config;
+use runner_core::model::{self, Catalog};
 use slack_kit::{
     code, context, field, identifier, probe, read, repository, sensitive, valid_branch, views,
 };
@@ -154,6 +155,7 @@ impl Settings {
         let identity = self.web.identity(&self.owner, &self.team).await?;
         Ok(Slack {
             server: server.clone(),
+            models: Catalog::new(model::http()?),
             settings: self,
             bot_id: identity.bot_id,
             app_id: identity.app_id,
@@ -166,6 +168,7 @@ impl Settings {
 
 struct Slack<'a> {
     server: PgServer,
+    models: Catalog,
     settings: &'a Settings,
     bot_id: String,
     app_id: String,

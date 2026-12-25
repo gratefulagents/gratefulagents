@@ -325,7 +325,7 @@ impl Slack<'_> {
                 ts: Some(&p.ts),
                 repo: &p.repo,
                 branch: &p.branch,
-                model: None,
+                choice: None,
                 message: task.into(),
             },
         )

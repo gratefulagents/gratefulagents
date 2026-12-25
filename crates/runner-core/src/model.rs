@@ -1,5 +1,6 @@
 //! The shared streaming, retry and cancellation loop for both providers.
 
+mod catalog;
 mod failure;
 
 use std::collections::BTreeMap;
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::event::{Browse, Call, Event, Live, Usage};
 use crate::{ByProvider, Provider, RejectedToken, Tokens, chatgpt, claude};
+pub use catalog::Catalog;
 pub(crate) use failure::Failure;
 
 /// `at`, in seconds since 1970, as the user reads a time.
@@ -132,7 +134,7 @@ pub struct ModelChoice {
 }
 
 impl ModelChoice {
-    pub(crate) fn has_effort(&self, effort: &str) -> bool {
+    pub fn has_effort(&self, effort: &str) -> bool {
         self.levels.iter().any(|level| level.effort == effort)
     }
 
@@ -199,7 +201,7 @@ pub fn choices(
     if missing(Provider::Claude) {
         choices.extend(claude::models());
     }
-    if !choices.iter().any(|choice| choice.id == now) {
+    if !now.is_empty() && !choices.iter().any(|choice| choice.id == now) {
         let unlisted = ModelChoice {
             id: now.into(),
             name: now.into(),
