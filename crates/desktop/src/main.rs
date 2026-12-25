@@ -24,6 +24,7 @@ mod panes;
 mod patch;
 mod picker;
 mod plugins;
+mod preview;
 mod question;
 mod queue;
 mod remote;
@@ -64,6 +65,7 @@ const APP_NAME: &str = env!("CARGO_BIN_NAME");
 gpui_kit::assets::icon_assets!(
     Icons,
     [
+        AppWindow,
         Ban,
         BellOff,
         BookOpen,
@@ -278,6 +280,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", accounts::CloseSettings, Some("Settings")),
     ]);
     terminal::bind_keys(cx);
+    preview::bind_keys(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 

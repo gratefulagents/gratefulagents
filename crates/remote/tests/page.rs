@@ -65,6 +65,31 @@ fn wait(&self) -> Duration {
 
 The details are in [the notes on retries](https://example.test/retries). Größe, naïve and 日本語 come through too. ✅";
 
+const MOCKUP: &str = "<!doctype html>
+<title>Sign in</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif }
+  body { min-height: 100vh; margin: 0; display: grid; place-items: center }
+  form { width: min(20rem, 86vw); display: grid; gap: 0.75rem }
+  h1, p { margin: 0 }
+  h1 { font-size: 1.4rem }
+  p { padding: 0.6rem 0.8rem; border-radius: 8px; background: #e2a64f33; font-size: 0.9rem }
+  input, button { padding: 0.6rem 0.8rem; border: 1px solid #8886; border-radius: 8px; font: inherit }
+  button { border: none; background: #3b6cf6; color: white; font-weight: 600 }
+</style>
+<form>
+  <h1>Sign in</h1>
+  <input type=\"email\" placeholder=\"Email\" required>
+  <button>Continue</button>
+  <p role=\"status\" hidden>This network is slow, so signing in can take a minute.</p>
+</form>
+<script>
+  document.querySelector('form').addEventListener('submit', (event) => {
+    event.preventDefault();
+    document.querySelector('p').hidden = false;
+  });
+</script>";
+
 fn now() -> i64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     now.as_millis() as i64
@@ -77,6 +102,7 @@ fn result(id: &str, status: ToolStatus, output: &str) -> Event {
         output: output.into(),
         images: Vec::new(),
         subagent: None,
+        page: None,
     }
 }
 
@@ -126,6 +152,15 @@ fn long(memory: &Memory) -> Vec<Event> {
         output: "The image is attached.".into(),
         images: vec![memory.image()],
         subagent: None,
+        page: None,
+    };
+    let showed = Event::ToolResult {
+        call_id: "g".into(),
+        status: ToolStatus::Ok,
+        output: "The user can see it now.".into(),
+        images: Vec::new(),
+        subagent: None,
+        page: Some(MOCKUP.into()),
     };
     let finished = |outcome| Event::Finished { outcome };
     let mut events: Vec<Event> = Vec::new();
@@ -167,6 +202,11 @@ fn long(memory: &Memory) -> Vec<Event> {
         reply("", vec![call("f", "subagent", json!({"description": "check the other clients", "task": "Look for the same mistake in the other clients."}))]),
         result("f", ToolStatus::Ok, "The **CLI** has the same timer. The others do not retry."),
         reply(ANSWER, vec![]),
+        finished(Outcome::Done),
+        Event::user("Mock up how we could tell people that the network is slow"),
+        reply("", vec![call("g", "show_page", json!({"path": "/tmp/slow.html", "title": "Sign-in screen with a notice for slow networks"}))]),
+        showed,
+        reply("The notice comes once you press Continue.", vec![]),
         finished(Outcome::Done),
     ]);
     events

@@ -578,6 +578,7 @@ mod tests {
             output: output.into(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         }
     }
 

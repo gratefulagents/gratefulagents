@@ -6,17 +6,18 @@ use std::time::Duration;
 
 use api::Status;
 use common::browser::{Browser, PAGE};
-use common::{Did, Memory, model, reply, run, shell};
+use common::{Did, Memory, call, model, reply, run, shell};
 use remote::{Folder, Models, NewRun, Run};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use runner_core::event::{Event, Outcome, ToolStatus};
 use serde_json::{Value, json};
 
 /// All that a phone needs a sign-in for.
-const ROUTES: [(&str, &str); 13] = [
+const ROUTES: [(&str, &str); 14] = [
     ("GET", "/remote/runs"),
     ("GET", "/remote/runs/a"),
     ("GET", "/remote/runs/a/calls/1.0"),
+    ("GET", "/remote/runs/a/pages/1.0"),
     ("GET", "/remote/runs/a/images/x"),
     ("GET", "/remote/models"),
     ("GET", "/remote/folders"),
@@ -499,6 +500,7 @@ async fn a_step_and_an_image_can_be_looked_at() {
         output: "two files".into(),
         images: vec![image.clone()],
         subagent: None,
+        page: None,
     };
     memory.add(run("a"), vec![reply("", vec![shell("x", "ls")]), looked]);
     let url = memory.serve(0).await;
@@ -515,14 +517,71 @@ async fn a_step_and_an_image_can_be_looked_at() {
 
     for missing in [
         "/remote/runs/a/calls/1.1",
+        "/remote/runs/a/pages/1.0",
         "/remote/runs/a/images/x",
         "/remote/runs/b/calls/1.0",
+        "/remote/runs/b/pages/1.0",
         "/remote/runs/b",
     ] {
         let (status, message) = wrong(phone.get(missing).await).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{missing}");
         assert!(!message.is_empty());
     }
+}
+
+#[tokio::test]
+async fn a_page_an_agent_made_opens_cut_off_from_all_else() {
+    let (memory, _did) = Memory::new();
+    let arguments = json!({"path": "/tmp/a.html", "title": "Sign-in screen"});
+    let show = reply("", vec![call("x", "show_page", arguments)]);
+    let page = "<h1>Größe</h1><script>fetch('/remote/runs')</script>";
+    let showed = Event::ToolResult {
+        call_id: "x".into(),
+        status: ToolStatus::Ok,
+        output: "The user can see it now.".into(),
+        images: Vec::new(),
+        subagent: None,
+        page: Some(page.into()),
+    };
+    memory.add(run("a"), vec![show, showed]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let rows = phone.follow("/remote/runs/a").await.next().await.unwrap()["rows"].take();
+    let row = &rows["now"][0];
+    assert_eq!((&row["shows"], &row["id"]), (&json!(true), &json!("1.0")));
+    assert!(
+        !rows.to_string().contains("<h1>"),
+        "it goes out once opened"
+    );
+
+    let opened = phone.get("/remote/runs/a/pages/1.0").await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let header = |name| opened.headers()[name].to_str().unwrap();
+    assert_eq!(header("content-type"), "text/html; charset=utf-8");
+    assert_eq!(header("cache-control"), "no-store");
+    let policy = header("content-security-policy");
+    let parts: Vec<&str> = policy.split("; ").collect();
+    // It has no origin of its own, so not ours either, and reaches nothing.
+    for part in [
+        "default-src 'none'",
+        "sandbox allow-scripts allow-forms",
+        "form-action 'none'",
+        "frame-ancestors 'self'",
+    ] {
+        assert!(parts.contains(&part), "{part}: {policy}");
+    }
+    for open in ["http", "'self';", "*", "connect-src", "frame-src"] {
+        assert!(!policy.contains(open), "{open}: {policy}");
+    }
+    let html = opened.text().await.unwrap();
+    assert!(html.starts_with("<!doctype html>"), "{html}");
+    assert!(html.ends_with(page), "{html}");
+
+    // Nothing else of ours can be shown in a frame, nor a frame show others.
+    let ours = phone.get("/").await;
+    let policy = ours.headers()["content-security-policy"].to_str().unwrap();
+    assert!(policy.contains("frame-src 'self'"), "{policy}");
+    assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
 }
 
 #[tokio::test]

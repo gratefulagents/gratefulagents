@@ -233,15 +233,21 @@ impl<'de> Deserialize<'de> for Picture {
 /// The file at `path`, if it may be an image: never a pipe or a device, which
 /// could keep us waiting for good.
 pub async fn read(path: &Path) -> Result<Vec<u8>> {
+    read_up_to(path, MAX_FILE).await
+}
+
+/// The file at `path`, never a pipe or a device, if it has at most `most`
+/// bytes.
+pub(crate) async fn read_up_to(path: &Path, most: u64) -> Result<Vec<u8>> {
     let found = tokio::fs::metadata(path).await?;
     ensure!(found.is_file(), "it is not a file");
-    let too_large = || format!("it is larger than {} MB", MAX_FILE >> 20);
-    ensure!(found.len() <= MAX_FILE, too_large());
+    let too_large = || format!("it is larger than {} MB", most >> 20);
+    ensure!(found.len() <= most, too_large());
     let mut bytes = Vec::new();
     let file = tokio::fs::File::open(path).await?;
     // It may have grown since.
-    file.take(MAX_FILE + 1).read_to_end(&mut bytes).await?;
-    ensure!(bytes.len() as u64 <= MAX_FILE, too_large());
+    file.take(most + 1).read_to_end(&mut bytes).await?;
+    ensure!(bytes.len() as u64 <= most, too_large());
     Ok(bytes)
 }
 

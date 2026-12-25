@@ -1230,6 +1230,7 @@ mod tests {
             output,
             images: Vec::new(),
             subagent: None,
+            page: None,
         };
         let mut events = vec![
             called("shell", json!({"command": "npm test"})),

@@ -55,6 +55,11 @@ pub enum Event {
         /// has to wait for a place. Older runs used the run's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         subagent: Option<Choice>,
+        /// The page the call opened for the user, as it was then: all of its
+        /// HTML ([`crate::page`]). It is only to show, and the model is never
+        /// sent it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
     },
     /// The model looked at the web while writing the reply that follows.
     /// The provider does that for it, and what it has to be sent again of it is in
@@ -1082,6 +1087,8 @@ mod tests {
             output: id.into(),
             images: Vec::new(),
             subagent: None,
+            // Only the user is shown it.
+            page: Some("<p>A page</p>".into()),
         };
         let mut turn = assistant("", false, Value::Null);
         if let Event::Assistant { calls, .. } = &mut turn {
@@ -1100,6 +1107,7 @@ mod tests {
         assert_eq!(messages(&events, &Pictures::new()).len(), 5, "{sent}");
         assert!(at("first") < at("second") && at("second") < at("\"ok\""));
         assert!(sent.rfind("\"b\"").unwrap() < at("second"), "{sent}");
+        assert!(!sent.contains("A page"), "{sent}");
     }
 
     #[tokio::test]
@@ -1132,6 +1140,7 @@ mod tests {
                 output: "a.png".into(),
                 images: vec![picture.image.clone(), gone],
                 subagent: None,
+                page: None,
             },
         ];
         let image = UserContent::image_base64(

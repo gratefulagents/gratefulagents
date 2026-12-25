@@ -1710,6 +1710,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "api",
+ "block2 0.6.2",
  "gpui-kit",
  "ignore",
  "nucleo-matcher",

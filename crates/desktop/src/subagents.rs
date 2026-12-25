@@ -667,6 +667,7 @@ mod tests {
             output: output.into(),
             images: Vec::new(),
             subagent: None,
+            page: None,
         }
     }
 
@@ -677,6 +678,7 @@ mod tests {
             output: "Started.".into(),
             images: Vec::new(),
             subagent: Some(choice),
+            page: None,
         }
     }
 

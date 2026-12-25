@@ -327,6 +327,50 @@ async fn a_run_edits_a_file_checks_it_and_answers() {
 }
 
 #[tokio::test]
+async fn a_page_the_agent_shows_is_kept_as_it_was_then_and_for_the_user_alone() {
+    let add = "*** Begin Patch\n*** Add File: mockup.html\n+<h1>First</h1>\n*** End Patch";
+    let change = "*** Begin Patch\n*** Update File: mockup.html\n@@\n-<h1>First</h1>\n+<h1>Second</h1>\n*** End Patch";
+    let show = |id, path: &str| {
+        let arguments = json!({"path": path, "title": "Sign-in screen"});
+        calls(id, "show_page", arguments)
+    };
+    let fixture = Fixture::new([
+        reply(&[
+            calls("add", "apply_patch", json!({"patch": add})),
+            show("one", "mockup.html"),
+            calls("change", "apply_patch", json!({"patch": change})),
+            show("two", "mockup.html"),
+            show("gone", "mockups.html"),
+        ]),
+        reply(&[says("Have a look.")]),
+    ])
+    .await;
+    let run = fixture.start("Mock up a sign-in screen").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let shown = saved(&updates).into_iter().filter_map(|event| match event {
+        Event::ToolResult {
+            call_id,
+            status,
+            page,
+            ..
+        } if call_id != "add" && call_id != "change" => Some((*status, page.as_deref())),
+        _ => None,
+    });
+    assert_eq!(
+        shown.collect::<Vec<_>>(),
+        [
+            (ToolStatus::Ok, Some("<h1>First</h1>")),
+            (ToolStatus::Ok, Some("<h1>Second</h1>")),
+            (ToolStatus::Error, None),
+        ]
+    );
+    // The model wrote it, and is told only that the user sees it.
+    let sent = body(&fixture.http.requests()[1])["input"].to_string();
+    assert!(sent.contains("The user can see it now"), "{sent}");
+    assert_eq!(sent.matches("<h1>Second</h1>").count(), 1, "{sent}");
+}
+
+#[tokio::test]
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_message_sent_while_tools_run_is_read_after_them() {
     let fixture = Fixture::new([
@@ -2472,6 +2516,7 @@ async fn claude_and_chatgpt_use_their_own_tokens_including_for_review() {
         "web_open",
         "subagent",
         "update_plan",
+        "show_page",
     ] {
         assert!(claude.contains(tool), "{tool} missing from {claude:?}");
     }

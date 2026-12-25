@@ -389,7 +389,8 @@ aside button {
   flex-direction: column;
 }
 
-#chosen > header {
+#chosen > header,
+#page > header {
   display: flex;
   align-items: center;
   gap: 0.25rem;
@@ -397,16 +398,20 @@ aside button {
   border-bottom: 1px solid var(--line);
 }
 
-#leave {
+#leave,
+#close {
   display: grid;
   place-items: center;
   flex: none;
   width: 2.75rem;
   height: 2.75rem;
+  padding: 0;
+  border-color: transparent;
   border-radius: 6px;
 }
 
-#leave .icon {
+#leave .icon,
+#close .icon {
   width: 1.4rem;
   height: 1.4rem;
 }
@@ -422,7 +427,8 @@ aside button {
 }
 
 #title,
-#about {
+#about,
+#page-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -781,6 +787,25 @@ pre.text .file {
   max-height: 11rem;
 }
 
+.showed {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  margin: 0.5rem 0;
+  color: var(--quiet);
+  font-size: 0.93rem;
+}
+
+.showed .what {
+  flex: 1;
+  overflow: hidden;
+  color: var(--ink);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .note {
   padding: 0.5rem 0;
   color: var(--quiet);
@@ -1102,6 +1127,29 @@ pre.text .file {
   max-width: 100vw;
   max-height: 100dvh;
   object-fit: contain;
+}
+
+#page {
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  border: none;
+  background: var(--ground);
+  color: var(--ink);
+}
+
+#page[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+#page iframe {
+  flex: 1;
+  border: none;
+  /* Behind one that sets none, as in any window. */
+  background: Canvas;
 }
 
 @media (min-width: 48rem) {

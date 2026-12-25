@@ -407,7 +407,7 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
         "wait_for_subagents",
         "stop_subagent",
     ];
-    for tool in ["subagent", "update_plan"] {
+    for tool in ["subagent", "update_plan", "show_page"] {
         assert!(agent[0].tools().contains(&tool), "{tool}");
     }
     for tool in &directs[1..] {
@@ -422,7 +422,7 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
             .unwrap()
             .contains("Use short notes.")
     );
-    for tool in directs.iter().chain(&["update_plan"]) {
+    for tool in directs.iter().chain(&["update_plan", "show_page"]) {
         assert!(!child.tools().contains(tool), "{tool} is the run's");
     }
     // Its conversation is its own, and only its report comes back.

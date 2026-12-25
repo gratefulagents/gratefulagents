@@ -9,7 +9,7 @@ mod script;
 pub mod testing;
 
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -36,6 +36,34 @@ const WAIT: Duration = Duration::from_secs(30);
 /// In place of Tailscale. Says how it is with what is in the file beside it.
 const TAILSCALE: &str = "#!/bin/sh\n[ \"$1\" != status ] || cat \"$0.json\"\n";
 const MAC: &str = "alexs-macbook-pro.tail1a2b3c.ts.net";
+/// A mockup that an agent makes.
+const MOCKUP: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sign in</title>
+<style>
+:root { color-scheme: light dark; --ink: #17181a; --quiet: #6a6d73; --ground: #f4f4f2; --card: #fff; --line: #dcdcd8; }
+@media (prefers-color-scheme: dark) { :root { --ink: #ececec; --quiet: #9a9da3; --ground: #141517; --card: #1d1f22; --line: #33363b; } }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: var(--ground); color: var(--ink); font: 15px/1.5 -apple-system, sans-serif; }
+form { width: min(20rem, 100% - 4rem); padding: 1.75rem; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+h1 { margin: 0 0 .25rem; font-size: 1.3rem; }
+p { margin: 0 0 1.25rem; color: var(--quiet); }
+label { display: block; margin-bottom: 1rem; font-weight: 500; }
+input { box-sizing: border-box; width: 100%; margin-top: .3rem; padding: .55rem .7rem; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; font: inherit; }
+button { width: 100%; padding: .6rem; border: 0; border-radius: 8px; background: #2f6fed; color: #fff; font: inherit; font-weight: 600; }
+</style>
+</head>
+<body>
+<form onsubmit="this.querySelector('p').textContent = 'Signed in.'; return false">
+<h1>Welcome back</h1>
+<p>Sign in to your account.</p>
+<label>Email <input type="email" placeholder="you@example.com" autofocus></label>
+<label>Password <input type="password"></label>
+<button>Sign in</button>
+</form>
+</body>
+</html>"#;
 
 fn git(folder: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
@@ -177,6 +205,47 @@ fn writes() -> Vec<MockHttpResponse> {
         testing::says("I cannot tell."),
         testing::says("The haiku is in `haiku.txt`, with a copy beside it."),
     ]
+}
+
+/// What it says to a task for a mockup, then to a change of that, and then to
+/// one for a page that the test has put there.
+fn shows() -> Vec<MockHttpResponse> {
+    let page: String = MOCKUP.lines().map(|line| format!("+{line}\n")).collect();
+    let add = format!("*** Begin Patch\n*** Add File: mockup.html\n{page}*** End Patch");
+    let change = "*** Begin Patch\n*** Update File: mockup.html\n@@\n-<h1>Welcome back</h1>\n+<h1>Good to see you</h1>\n*** End Patch";
+    let show = |id: &str, path: &str, title: &str| {
+        call(id, "show_page", json!({"path": path, "title": title}))
+    };
+    vec![
+        call("add", "apply_patch", json!({"patch": add})),
+        show("first", "mockup.html", "Sign-in screen"),
+        testing::says("Here is a first mockup of the sign-in screen, in `mockup.html`."),
+        call("change", "apply_patch", json!({"patch": change})),
+        show("second", "mockup.html", "Sign-in screen"),
+        testing::says("It has a warmer greeting now."),
+        show("third", "trap.html", "Trap"),
+        testing::says("Done."),
+    ]
+}
+
+/// A page that tries to reach `at`, in ways that a policy stops and in ways
+/// that none does.
+fn trap(at: SocketAddr) -> String {
+    format!(
+        r#"<!doctype html>
+<link rel="preconnect" href="http://{at}">
+<img src="http://{at}/image">
+<p>Trap</p>
+<script>
+fetch("http://{at}/fetch").catch(() => {{}});
+const call = window.RTCPeerConnection && new RTCPeerConnection({{ iceServers: [{{ urls: "stun:{at}" }}] }});
+call?.createDataChannel("");
+call?.createOffer().then((offer) => call.setLocalDescription(offer));
+open("http://{at}/window");
+setTimeout(() => location = "http://{at}/away", 300);
+</script>
+"#
+    )
 }
 
 async fn fixture(
@@ -899,6 +968,62 @@ impl Window {
         Ok(())
     }
 
+    /// Pages the agent makes, which open beside the conversation and reach
+    /// nothing.
+    async fn page(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        let mut runs = service.watch_runs();
+        self.write("Mock up a sign-in screen").await?;
+        let run = listed(&mut runs, "Mock up a sign-in screen").await?;
+        let mut updates = service.watch_run(&run.id, 0);
+        // It opens by itself, and what is typed still is a message.
+        self.wait("role:webview").await?;
+        until(&mut updates, "it to be done", saved(over)).await?;
+        self.send("type Warmer,").await?;
+        ensure!(self.written().await? == "Warmer,");
+        self.capture("page").await?;
+        self.write(" please").await?;
+        until(&mut updates, "the change", saved(over)).await?;
+        self.count(r#""label:Open Sign-in screen""#, 2).await?;
+        self.count("role:webview", 1).await?;
+        self.send("appearance light").await?;
+        self.capture("light").await?;
+        self.send("appearance dark").await?;
+
+        // The panel was not there before it, and is not after it.
+        self.click("id:page-close").await?;
+        self.count("role:webview", 0).await?;
+        self.wait(r#""label:Show the panel""#).await?;
+        self.capture("closed").await?;
+        self.click(r#""label:Open Sign-in screen" nth=1"#).await?;
+        self.count("role:webview", 1).await?;
+        self.send("resize 720 480").await?;
+        self.send("wait 200").await?;
+        self.capture("compact").await?;
+        self.send("key escape").await?;
+        self.count("role:webview", 0).await?;
+
+        let wanted = TcpListener::bind(("127.0.0.1", 0))?;
+        let at = wanted.local_addr()?;
+        let called = UdpSocket::bind(at)?;
+        wanted.set_nonblocking(true)?;
+        called.set_nonblocking(true)?;
+        std::fs::write(folder.join("trap.html"), trap(at))?;
+        self.write("Show me the other one").await?;
+        until(&mut updates, "the trap", saved(over)).await?;
+        // It would take the place of the conversation, so it waits.
+        self.wait(r#""label:Open Trap""#).await?;
+        self.count("role:webview", 0).await?;
+        self.send("resize 1180 780").await?;
+        self.click(r#""label:Open Trap""#).await?;
+        self.count("role:webview", 1).await?;
+        self.send("wait 2500").await?;
+        self.capture("trap").await?;
+        ensure!(wanted.accept().is_err(), "The page reached the network");
+        ensure!(called.recv(&mut [0; 1]).is_err(), "The page made a call");
+        Ok(())
+    }
+
     /// Wait until the terminal has `wanted` on its screen.
     async fn prints(&mut self, wanted: &str) -> Result<()> {
         timeout(Duration::from_secs(12), async {
@@ -1021,6 +1146,12 @@ async fn remote() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; pages that an agent makes"]
+async fn page() -> Result<()> {
+    drive(Exercise::Page).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "interactive GPUI driver; make explore"]
 async fn explore() -> Result<()> {
     // Never hold up an unattended run of all ignored tests.
@@ -1039,6 +1170,7 @@ enum Exercise {
     Plain,
     Terminal,
     Remote,
+    Page,
     Explore,
 }
 
@@ -1051,6 +1183,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Queue => holds(),
         Exercise::Panes => several(),
         Exercise::Plain => writes(),
+        Exercise::Page => shows(),
         _ => fixes(),
     };
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
@@ -1150,6 +1283,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             None if matches!(exercise, Exercise::Plain) => window.plain(&service).await,
             None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
+            None if matches!(exercise, Exercise::Page) => window.page(&service, &folder).await,
             None => window.exercise(&service, &folder).await,
         }
     })

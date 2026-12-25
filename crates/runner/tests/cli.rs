@@ -113,7 +113,7 @@ fn prompt_inspection_is_offline_redacted_and_role_specific() {
         fields["sandbox_permissions"]["enum"],
         serde_json::json!(["use_default", "require_escalated", "no_sandbox"])
     );
-    for name in ["change_setup", "subagent", "update_plan"] {
+    for name in ["change_setup", "subagent", "update_plan", "show_page"] {
         assert!(!tools.as_array().unwrap().iter().any(|t| t == name));
     }
     assert!(!home.join("grateful.db").exists());

@@ -264,6 +264,7 @@ mod postgres {
 
         // Live text past a mebibyte waits until it is saved.
         let mut watch = a.client().watch_run(&run.id, 3).await.unwrap();
+        assert_eq!(next(&mut watch).await, Update::Waiting(vec![]));
         let live = |text: String| LiveText {
             after: 3,
             live: vec![LiveItem(Live::Text(text))],

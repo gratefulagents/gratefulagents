@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::commands::{STOPPED_BY_USER, session_of};
 use crate::event::{Answer, Answerer, Browse, Call, Outcome, ToolStatus};
 use crate::model::is_web;
+use crate::page;
 use crate::plan::{self, Status};
 use crate::tools::visible;
 
@@ -37,6 +38,8 @@ pub enum Kind {
     See,
     Edit,
     Find,
+    /// Open a page it made for the user.
+    Show,
     /// A search of the web.
     Web,
     /// A page of the web.
@@ -91,7 +94,7 @@ pub enum State {
 }
 
 impl Kind {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Run,
         Self::Return,
         Self::End,
@@ -99,6 +102,7 @@ impl Kind {
         Self::See,
         Self::Edit,
         Self::Find,
+        Self::Show,
         Self::Web,
         Self::Page,
         Self::Look,
@@ -120,6 +124,7 @@ impl Kind {
             Self::See => ("Looking at", "Looked at", "look at"),
             Self::Edit => ("Editing", "Edited", "edit"),
             Self::Find => ("Looking for tools", "Looked for tools", "look for tools"),
+            Self::Show => ("Showing", "Showed", "show"),
             Self::Web => (
                 "Searching the web for",
                 "Searched the web for",
@@ -153,7 +158,7 @@ impl Kind {
     pub fn is_code(self) -> bool {
         !matches!(
             self,
-            Self::Hand | Self::Tell | Self::Wait | Self::Halt | Self::Plan
+            Self::Show | Self::Hand | Self::Tell | Self::Wait | Self::Halt | Self::Plan
         )
     }
 
@@ -172,6 +177,7 @@ impl Kind {
             Self::See => some("looked at", "image"),
             Self::Edit => some("made", "edit"),
             Self::Find => "looked for tools".into(),
+            Self::Show => some("showed", "page"),
             Self::Web if count == 1 => "searched the web".into(),
             Self::Web => format!("searched the web {count} times"),
             Self::Page => some("opened", "web page"),
@@ -289,6 +295,15 @@ impl Line {
                 }
             }
             "find_tools" => Self::new(Kind::Find, argument(call, "query"), None),
+            page::TOOL => {
+                let path = argument(call, "path");
+                let title = quoted(&argument(call, "title"));
+                let subject = match title.is_empty() {
+                    true => path.rsplit('/').next().unwrap_or_default().to_owned(),
+                    false => title,
+                };
+                Self::new(Kind::Show, subject, Some(path))
+            }
             plan::TOOL => {
                 let steps = plan::of(call).unwrap_or_default();
                 let done = steps.iter().filter(|step| step.status == Status::Completed);
@@ -745,6 +760,9 @@ mod tests {
     fn a_call_says_how_it_stands() {
         let shell = line("shell", json!({"command": "ls"}));
         let read = line("read_file", json!({"path": "a.txt"}));
+        let show = |title| line("show_page", json!({"path": "/tmp/a.html", "title": title}));
+        assert_eq!(show(" Sign-in\nscreen").doing(), "Showing Sign-in screen");
+        assert_eq!(show("").doing(), "Showing a.html");
         for (line, state, verb, note) in [
             (&shell, State::Next, "Up next: run", None),
             (&shell, State::Now, "Running", None),

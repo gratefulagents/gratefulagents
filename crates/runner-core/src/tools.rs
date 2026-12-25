@@ -1,6 +1,6 @@
 //! What the agent can do: run a command, read a file, look at an image, edit
-//! files, search the web, use the tools of MCP servers, and see and change
-//! the gratefulagents setup.
+//! files, show the user a page, search the web, use the tools of MCP servers,
+//! and see and change the gratefulagents setup.
 
 mod web;
 
@@ -27,6 +27,7 @@ use crate::commands::{
 use crate::event::{self, Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
+use crate::page;
 use crate::patch;
 use crate::picture::{self, Picture};
 use crate::plan;
@@ -952,6 +953,11 @@ struct ViewImage {
     path: String,
 }
 
+#[derive(Deserialize)]
+struct ShowPage {
+    path: String,
+}
+
 impl Tools {
     /// Where the file the model calls `path` is, if it may read it.
     fn readable(&self, path: &str) -> Result<PathBuf> {
@@ -988,6 +994,36 @@ impl Tools {
         output.push('.');
         pictures.push(picture);
         Ok((ToolStatus::Ok, output))
+    }
+
+    /// Open the page of `call` for the user. Returns what the model is told,
+    /// and the page as it is now, which the run keeps with that.
+    pub(crate) async fn show_page(
+        &self,
+        call: &Call,
+        halt: &Halt,
+    ) -> (ToolStatus, String, Option<String>) {
+        if halt.now.is_cancelled() {
+            let why = halt.not_started(false);
+            return (ToolStatus::Interrupted, why.into(), None);
+        }
+        let read = async {
+            let ShowPage { path } = arguments(call)?;
+            let path = self.readable(&path)?;
+            page::read(&path)
+                .await
+                .with_context(|| format!("could not show {}", path.display()))
+        };
+        match read.await {
+            Ok(page) => {
+                let page = self.hide(page);
+                (ToolStatus::Ok, page::told(&page), Some(page))
+            }
+            Err(error) => {
+                let why = self.hide(format!("{error:#}"));
+                (ToolStatus::Error, why, None)
+            }
+        }
     }
 
     async fn read_file(&self, call: &Call) -> Result<(ToolStatus, String)> {
@@ -1255,6 +1291,48 @@ mod tests {
         std::fs::write(dir.path().join("kept"), "t=github_pat_secret\n").unwrap();
         let (_, output) = call(dir.path(), "read_file", json!({"path": "kept"}), &cancel).await;
         assert!(output.contains("t=[GitHub token]"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_page_is_shown_as_its_file_is_but_no_secret_and_none_of_our_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, home) = (dir.path().join("project"), dir.path().join("home"));
+        for dir in [&project, &home] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        std::fs::write(home.join("ours.html"), "<p>Ours</p>").unwrap();
+        std::os::unix::fs::symlink(home.join("ours.html"), project.join("link.html")).unwrap();
+        let page = "<h1>Sign in</h1><script src=app.js></script><p>github_pat_secret</p>";
+        std::fs::write(project.join("a.html"), page).unwrap();
+        let mut tools = tools(&project);
+        tools.sandbox = Some(Sandbox::new(&project, &home, &home.join("outputs")).unwrap());
+        let cancel = CancellationToken::new();
+        let show = async |path: &str| {
+            let call = Call {
+                id: "c".into(),
+                name: page::TOOL.into(),
+                arguments: json!({"path": path, "title": "Sign in"}),
+            };
+            assert!(tools.question(&call).is_none(), "it changes nothing");
+            tools.show_page(&call, &Halt::on(&cancel)).await
+        };
+        let (status, output, page) = show("a.html").await;
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(output.contains("not in the page: app.js."), "{output}");
+        let page = page.unwrap();
+        assert!(page.ends_with("<p>[GitHub token]</p>"), "{page}");
+        for (path, why) in [
+            ("link.html", "may not read"),
+            ("../home/ours.html", "may not read"),
+            ("none.html", "could not show"),
+        ] {
+            let (status, output, page) = show(path).await;
+            assert_eq!((status, page), (ToolStatus::Error, None));
+            assert!(output.contains(why), "{output}");
+        }
+        cancel.cancel();
+        let (status, _, page) = show("a.html").await;
+        assert_eq!((status, page), (ToolStatus::Interrupted, None));
     }
 
     /// A secret of several lines, as a key file has.

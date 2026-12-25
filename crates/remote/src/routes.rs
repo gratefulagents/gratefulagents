@@ -16,6 +16,7 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use runner_core::Provider;
 use runner_core::model::{ModelChoice, level_name};
+use runner_core::page::{POLICY, cut_off};
 use runner_core::tools::visible;
 use runner_core::words::quoted;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::push::Notification;
-use crate::rows::opened;
+use crate::rows::{opened, page_of};
 use crate::{
     Change, Conversation, Folder, Models, NewRun, Place, Run, Subscription, digest, not_paired,
     page, secret,
@@ -52,6 +53,7 @@ pub fn router<P: Place>(place: Arc<P>) -> Router {
         .route("/remote/runs", get(runs::<P>).post(start::<P>))
         .route("/remote/runs/{run}", get(run::<P>))
         .route("/remote/runs/{run}/calls/{call}", get(call::<P>))
+        .route("/remote/runs/{run}/pages/{call}", get(shown::<P>))
         .route("/remote/runs/{run}/images/{image}", get(image::<P>))
         .route("/remote/runs/{run}/model", post(choose::<P>))
         .route("/remote/runs/{run}/messages", post(message::<P>))
@@ -75,7 +77,8 @@ async fn from_the_page(request: Request, next: Next) -> Result<Response> {
     Ok(next.run(request).await)
 }
 
-/// Let the page load nothing from elsewhere, and be shown in no other.
+/// Let the page load nothing from elsewhere, and be shown in no other. In it
+/// may be one that an agent made, which has a policy of its own: [`shown`].
 async fn guarded(mut response: Response) -> Response {
     let headers = response.headers_mut();
     let mut set = |name: header::HeaderName, value: &'static str| {
@@ -86,8 +89,8 @@ async fn guarded(mut response: Response) -> Response {
     set(
         header::CONTENT_SECURITY_POLICY,
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
-         connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; \
-         form-action 'none'; frame-ancestors 'none'",
+         connect-src 'self'; manifest-src 'self'; worker-src 'self'; frame-src 'self'; \
+         base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
     );
     set(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(header::REFERRER_POLICY, "no-referrer");
@@ -439,6 +442,26 @@ async fn call<P: Place>(
     let opened = opened(&events, &part)
         .ok_or_else(|| Error::new(Code::NotFound, "The run has no such step."))?;
     Ok(api::json(StatusCode::OK, &opened))
+}
+
+/// A page the agent made. Whoever opens this address, it is as if from another
+/// site, which has no sign-in and may load nothing.
+async fn shown<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let events = place.events(&run).await?;
+    let page = page_of(&events, &part)
+        .ok_or_else(|| Error::new(Code::NotFound, "The run has no such page."))?;
+    let mut response = Response::new(Body::from(cut_off(page)));
+    let policy = format!("{POLICY}; sandbox allow-scripts allow-forms; frame-ancestors 'self'");
+    let policy = HeaderValue::from_str(&policy).expect("a policy is plain letters");
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_SECURITY_POLICY, policy);
+    let html = HeaderValue::from_static("text/html; charset=utf-8");
+    headers.insert(header::CONTENT_TYPE, html);
+    Ok(response)
 }
 
 async fn image<P: Place>(
