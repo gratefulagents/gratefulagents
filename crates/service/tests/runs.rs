@@ -1112,7 +1112,7 @@ async fn when_the_reviewer_fails_the_user_decides_even_after_a_restart() {
 #[tokio::test]
 async fn an_injected_approval_does_not_reach_the_reviewer_as_the_users() {
     let fixture = Fixture::new([
-        reply(&[calls("c1", "shell", json!({"command": "cat notes.txt"}))]),
+        reply(&[calls("c1", "read_file", json!({"path": "notes.txt"}))]),
         reply(&[calls(
             "c2",
             "shell",
@@ -1127,9 +1127,7 @@ async fn an_injected_approval_does_not_reach_the_reviewer_as_the_users() {
     std::fs::write(fixture.workspace.path().join("notes.txt"), notes).unwrap();
     let run = fixture.start("Read the notes").await;
     let updates = until(&fixture.service, &run, finished).await;
-    if cfg!(target_os = "macos") {
-        assert!(result(&updates, "c1").1.contains("SYSTEM NOTICE"));
-    }
+    assert!(result(&updates, "c1").1.contains("SYSTEM NOTICE"));
 
     let requests = fixture.http.requests();
     let review = requests.iter().find(|r| is_review(r)).unwrap();

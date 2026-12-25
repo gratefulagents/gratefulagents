@@ -773,6 +773,7 @@ async fn the_user_stops_one_and_the_rest_go_on() {
         )]),
         (Who::Subagent(n), 1) => runs("wait", &wait.replace("$N", n)),
         (Who::Subagent(n), _) => says(&format!("{n} is done.")),
+        (Who::Reviewer, _) => decides("allow"),
         _ => says("Finished."),
     })
     .await;
@@ -861,6 +862,7 @@ async fn one_that_ended_wakes_when_the_user_writes_to_it() {
         Who::Subagent(_) if ask.input().contains("Wait") => runs("wait", "touch waits; sleep 60"),
         Who::Subagent(_) if ask.input().contains("And the tests?") => says("They pass."),
         Who::Subagent(_) => says("It is in login.rs."),
+        Who::Reviewer => decides("allow"),
         _ => says("Done."),
     })
     .await;
@@ -944,6 +946,7 @@ async fn a_run_that_was_stopped_stays_so_when_a_subagent_wakes() {
     let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
         (Who::Agent, 0) => reply(&[hands("h1", "Look")]),
         (Who::Agent, 1) => runs("long", "touch long; sleep 60"),
+        (Who::Reviewer, _) => decides("allow"),
         _ => says("Looked."),
     })
     .await;

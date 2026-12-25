@@ -987,10 +987,11 @@ mod tests {
     fn closing_it_ends_what_runs_in_it() {
         let folder = tempfile::tempdir().unwrap();
         let mark = folder.path().join("ended");
-        let started = Shell::start("/bin/sh".into(), folder.path(), SMALL);
+        // Bash forwards the hangup to its foreground job on both systems.
+        let started = Shell::start("/bin/bash".into(), folder.path(), SMALL);
         let (shell, _events) = started.unwrap();
         shell.send(
-            b"sh -c 'trap \"touch ended; exit\" HUP; echo up; while :; do sleep 0.1; done'\r",
+            b"bash -c 'trap \"touch ended; exit\" HUP; echo up; while :; do sleep 0.1; done'\r",
         );
         // Once as it is typed, and once as it is printed.
         wait_for(&shell, "\nup");

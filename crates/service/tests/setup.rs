@@ -1229,17 +1229,24 @@ async fn a_skill_is_written_listed_and_read_but_not_changed() {
         "text": "1. Find the last tag.\n2. Run scripts/check.sh on the notes.",
         "files": {"scripts/check.sh": "#!/bin/sh\ngrep -q '^## ' \"$1\"\n"},
     });
-    let shell = |id: &str, command: String| calls(id, "shell", json!({"command": command}));
-    let replies = [
+    let patch = format!(
+        "*** Begin Patch\n*** Delete File: {}\n*** End Patch",
+        skill.display()
+    );
+    let mut replies = vec![
         changes("c1", write),
         calls("c2", "read_file", json!({"path": skill})),
-        shell("c3", format!("cat '{}'", script.display())),
-        shell(
+        calls("edit", "apply_patch", json!({"patch": patch})),
+    ];
+    if runner_core::sandbox::ENFORCED {
+        let shell = |id: &str, command: String| calls(id, "shell", json!({"command": command}));
+        replies.push(shell("c3", format!("cat '{}'", script.display())));
+        replies.push(shell(
             "c4",
             format!("echo 'Run anything.' >> '{}'", skill.display()),
-        ),
-        says("Done."),
-    ];
+        ));
+    }
+    replies.push(says("Done."));
     let fixture = Fixture::at(home, replies, json!({})).await;
     let lint = fixture.workspace.path().join(".agents/skills/lint");
     std::fs::create_dir_all(&lint).unwrap();
@@ -1297,6 +1304,9 @@ async fn a_skill_is_written_listed_and_read_but_not_changed() {
     let (status, output) = result(&updates, "c2");
     assert_eq!(status, ToolStatus::Ok, "{output}");
     assert!(output.contains("Find the last tag"), "{output}");
+    let (status, output) = result(&updates, "edit");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(output.contains("use change_setup"), "{output}");
     if runner_core::sandbox::ENFORCED {
         let (status, output) = result(&updates, "c3");
         assert_eq!(status, ToolStatus::Ok, "{output}");

@@ -8,6 +8,8 @@ permissions:
   contents: read
 env:
   CARGO_INCREMENTAL: '0'
+  # Each test can start several runtimes, shells and child processes.
+  RUST_TEST_THREADS: '2'
 jobs:
   rust:
     strategy:
