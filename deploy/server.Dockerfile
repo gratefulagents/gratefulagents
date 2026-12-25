@@ -18,6 +18,7 @@ RUN cargo build --release --locked -p server --bin server \
 # glibc, CA certificates and a user that is not root, and little else.
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /server /usr/local/bin/server
+COPY LICENSE crates/runner-core/NOTICE crates/runner-core/Apache-2.0.txt /usr/share/doc/gratefulagents/
 USER nonroot:nonroot
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/server"]

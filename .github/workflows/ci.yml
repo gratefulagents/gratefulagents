@@ -29,10 +29,10 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Test the workspace including Postgres
         if: runner.os == 'Linux'
-        run: dev/postgres cargo test --locked --workspace
+        run: dev/postgres cargo test --locked --workspace --no-fail-fast
       - name: Test the workspace on macOS
         if: runner.os == 'macOS'
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast
       - name: Test installation and update signing with a disposable key
         if: runner.os == 'macOS'
         run: dev/mac

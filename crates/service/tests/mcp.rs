@@ -688,7 +688,8 @@ async fn servers_that_never_start_do_not_hold_up_the_run() {
     let fixture = Fixture::new(
         [says("I could not use them.")],
         json!({
-            "missing": {"command": "/nonexistent/gratefulagents-test-server"},
+            // macOS bash returns 126 for a missing absolute path, 127 for a missing name.
+            "missing": {"command": "gratefulagents-missing-test-server"},
             "silent": ours("silent", &dir.path().join("silent"), json!({"startup_timeout_seconds": 1})),
             "t": ours("plain", &dir.path().join("log"), json!({})),
         }),

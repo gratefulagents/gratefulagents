@@ -134,6 +134,7 @@ if [ ! -e "$RUSTUP_HOME/settings.toml" ] && [ -d /opt/rust/rustup/toolchains ]; 
 fi
 EOF
 COPY --from=build /runner /usr/local/bin/runner
+COPY LICENSE crates/runner-core/NOTICE crates/runner-core/Apache-2.0.txt /usr/share/doc/gratefulagents/
 USER 10001:10001
 ENV SHELL=/bin/bash LANG=C.UTF-8
 ENTRYPOINT ["/usr/local/bin/runner", "pod"]

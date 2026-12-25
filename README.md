@@ -16,4 +16,4 @@ Run it once. The app offers signed updates when they’re ready.
 ![Two runs side by side, one waiting for approval](docs/screenshots/panes.png)
 ![Reviewing a one-line fix before committing](docs/screenshots/review.png)
 
-[Releases](https://github.com/gratefulagents/gratefulagents/releases) · [Build from source](AGENTS.md#the-app) · [Self-host](deploy/chart) · [Apache 2.0](LICENSE)
+[Releases](https://github.com/gratefulagents/gratefulagents/releases) · [Build from source](AGENTS.md#the-app) · [Self-host](deploy/chart) · [GPL-3.0-only](LICENSE)

@@ -1,0 +1,3 @@
+The review policy in src/review.rs and the first part of src/seatbelt.sbpl
+are adapted from OpenAI Codex, copyright 2025 OpenAI, under the Apache
+License, Version 2.0. See Apache-2.0.txt for those terms.

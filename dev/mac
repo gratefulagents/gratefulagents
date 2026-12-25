@@ -6,9 +6,10 @@ root=$PWD
 mkdir -p target
 work=$(mktemp -d "$root/target/mac-test.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
-mkdir -p "$work"/{deploy,crates/desktop,target}
+mkdir -p "$work"/{deploy,crates/desktop,crates/runner-core,target}
 cp -R deploy/mac "$work/deploy/"
 cp crates/desktop/icon.png "$work/crates/desktop/"
+cp crates/runner-core/{NOTICE,Apache-2.0.txt} "$work/crates/runner-core/"
 cp LICENSE "$work/"
 for archive in target/Sparkle-*.tar.xz; do
   if [[ -f $archive ]]; then cp "$archive" "$work/target/"; fi
@@ -46,4 +47,7 @@ set -e
 [[ ! -e $app ]]
 (download=target/dist/gratefulagents.zip; source target/dist/install.sh)
 codesign --verify --deep --strict "$app"
+cmp LICENSE "$app/Contents/Resources/LICENSE"
+cmp crates/runner-core/NOTICE "$app/Contents/Resources/NOTICE"
+cmp crates/runner-core/Apache-2.0.txt "$app/Contents/Resources/Apache-2.0.txt"
 (download=/does-not-exist; source target/dist/install.sh)

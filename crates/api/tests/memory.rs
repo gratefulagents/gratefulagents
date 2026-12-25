@@ -682,21 +682,20 @@ async fn a_save_whose_reply_was_lost_is_saved_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stop_reaches_a_working_agent_quickly() {
-    let command = json!({"command": "echo started; sleep 30"});
+    let command = json!({"command": "echo started; touch ready; sleep 30"});
     let fixture = Fixture::new([reply(&[calls("c1", "shell", command)])]).await;
     let run = fixture.start("wait").await;
     let client = fixture.server.client();
-    until(&client, &run, |update| {
-        matches!(
-            update,
-            Update::Saved {
-                event: Event::Assistant { .. },
-                ..
-            }
-        )
-    })
-    .await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The tool call is saved before the shell has even started.
+    let ready = fixture.workspace.path().join("ready");
+    let started = Instant::now();
+    while !ready.exists() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "shell did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
     let pressed = Instant::now();
     client.cancel_run(&run.id).await.unwrap();
