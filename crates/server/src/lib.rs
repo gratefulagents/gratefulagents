@@ -442,8 +442,13 @@ impl api::Server for PgServer {
         let mut loaded = runs::load(&self.0.pool, runner).await?;
         loaded.github = self.0.github.lend(&self.0.pool).await?;
         loaded.setup = self.0.setup.loaded(&self.0.pool).await?;
-        let repo = loaded.run.repo.clone();
-        loaded.environment = self.0.environments.lend(&self.0.pool, &repo).await?;
+        if !loaded.run.repo.is_empty() {
+            loaded.environment = self
+                .0
+                .environments
+                .lend(&self.0.pool, &loaded.run.repo)
+                .await?;
+        }
         Ok(loaded)
     }
 

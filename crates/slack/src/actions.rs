@@ -64,10 +64,17 @@ pub fn interactive(
                 "new" => {
                     let repo = field(&values["repo"]["value"]["selected_option"], "value");
                     let branch = field(&values["branch"]["value"], "value").trim();
-                    if !repos.iter().any(|r| r == repo) {
+                    if config.repos.is_empty() {
+                        if !repo.is_empty() || !branch.is_empty() {
+                            return invalid(
+                                ack,
+                                "task",
+                                "Repositories have changed. Open New run again.",
+                            );
+                        }
+                    } else if !repos.iter().any(|r| r == repo) {
                         return invalid(ack, "repo", "Choose an available repository.");
-                    }
-                    if !valid_branch(branch) || sensitive(branch) {
+                    } else if !valid_branch(branch) || sensitive(branch) {
                         return invalid(
                             ack,
                             "branch",
@@ -160,6 +167,33 @@ mod tests {
             owner: "U1".into(),
             ..Config::default()
         }
+    }
+
+    #[test]
+    fn a_task_alone_starts_a_run_only_when_no_repositories_are_configured() {
+        let mut config = config();
+        let mut p = json!({
+            "type":"view_submission", "team":{"id":"T1"}, "user":{"id":"U1"},
+            "view":{"id":"V1", "callback_id":"new",
+                "state":{"values":{"task":{"value":{"value":"Clone the project"}}}}
+            }
+        });
+        let send = |config: &Config, p: &Value| {
+            interactive(config, &config.repos, "D1", p, &mut json!({}))
+        };
+        assert_eq!(
+            send(&config, &p),
+            Interaction::Job {
+                key: "view:V1".into(),
+                body: json!({"type":"new", "value":"", "repo":"", "branch":"", "task":"Clone the project"}),
+            }
+        );
+        config.repos.push("team/api".into());
+        assert_eq!(send(&config, &p), Interaction::Ignore);
+        config.repos.clear();
+        p["view"]["state"]["values"]["repo"]["value"]["selected_option"]["value"] =
+            json!("other/repo");
+        assert_eq!(send(&config, &p), Interaction::Ignore);
     }
 
     #[test]

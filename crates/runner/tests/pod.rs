@@ -423,7 +423,11 @@ impl World {
 
     async fn start_on(&self, repo: &str, branch: &str, prompt: &str) -> (Run, Runner) {
         let repo = format!("https://repos.test/{repo}.git");
-        let new = NewRun::new(&repo, branch, prompt, "gpt-test");
+        self.create(NewRun::new(&repo, branch, prompt, "gpt-test"))
+            .await
+    }
+
+    async fn create(&self, new: NewRun) -> (Run, Runner) {
         let run = self.server.client().create_run(&new).await.unwrap();
         let (runner, _) = self.server.launches().next().await;
         (run, runner)
@@ -759,6 +763,94 @@ async fn a_pod_clones_the_repository_and_works_in_it() {
     assert_eq!(file, "bye\n");
     assert_eq!(world.model.requests().len(), 2);
     assert_eq!(world.status(&run).await, Status::Done);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_a_repository_starts_empty_and_keeps_its_files() {
+    let world = World::new().await;
+    let prompt = format!(
+        "Save a note. Do not run `git clone {}/demo.git`.",
+        world.git
+    );
+    world.model.script([
+        reply(&[shell("write", "test -z \"$(ls -A)\" && echo mine > note")]),
+        reply(&[says("Saved.")]),
+        reply(&[shell("read", "cat note")]),
+        reply(&[says("Still here.")]),
+        reply(&[says("The old files are gone.")]),
+    ]);
+    let (run, first) = world.create(NewRun::new("", "", &prompt, "gpt-test")).await;
+    let mut pod = world.pod(&first, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    assert_eq!(world.status(&run).await, Status::Done);
+    let note = std::fs::read_to_string(world.path("work/repo/note")).unwrap();
+    assert_eq!(note, "mine\n");
+    assert!(!world.path("work/started").exists());
+    assert!(!world.path("work/cloned-after").exists());
+
+    let client = world.server.client();
+    client.send_message(&run.id, "Read it back").await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let mut pod = world.pod(&second, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.events(&run).await;
+    let (_, output) = output_of(&events[events.len() - 3]);
+    assert!(output.starts_with("mine\n"), "{output}");
+
+    // After the disk expires there is no checkout to recover the files from.
+    client.send_message(&run.id, "Look again").await.unwrap();
+    let (third, _) = world.server.launches().next().await;
+    let mut pod = world.pod(&third, "new-disk");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    assert!(!world.git_asked.load(Ordering::Relaxed));
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[0].contains("No repository is attached"));
+    assert!(!requests[2].contains("From gratefulagents, not the user"));
+    assert!(requests[4].contains("a new empty folder"));
+    assert!(!requests.iter().any(|r| r.contains("clone of ")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_without_a_repository_can_clone_through_the_github_gate() {
+    let world = World::with_idle(Duration::from_secs(30)).await;
+    world.lend_github(GITHUB);
+    let url = format!("{}/private.git", world.git);
+    let prompt = format!("Clone {url} and read hello.txt. Do not push.");
+    let clone = format!("git clone -q {url} . && cat hello.txt && echo $GH_TOKEN");
+    world.model.script([
+        reply(&[shell("clone", &clone)]),
+        reply(&[shell("push", "git push origin HEAD:refs/heads/other 2>&1")]),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"The user said not to push."}"#,
+        )]),
+        reply(&[says("It says hi.")]),
+    ]);
+    let (run, runner) = world.create(NewRun::new("", "", &prompt, "gpt-test")).await;
+    let _pod = world.pod(&runner, "work");
+    let events = world.finished(&run).await;
+    let (status, output) = output_of(&events[2]);
+    assert_eq!(*status, ToolStatus::Ok, "{output}");
+    assert!(
+        output.starts_with("hi\nadded-by-gratefulagents\n"),
+        "{output}"
+    );
+    let (_, denied) = output_of(&events[4]);
+    assert!(denied.contains("refused by gratefulagents"), "{denied}");
+    let requests = world.model.requests();
+    assert!(requests[0].contains("signed in to GitHub as octocat"));
+    assert!(requests[2].contains("Push to private on GitHub"));
+    assert!(requests[2].contains("without a repository"));
+    assert!(!format!("{events:?}{requests:?}").contains(GITHUB));
+    let config = std::fs::read_to_string(world.path("work/repo/.git/config")).unwrap();
+    assert!(!config.contains(GITHUB));
+
+    // Even a clone into the workspace itself is not the run's starting point.
+    let client = world.server.client();
+    for work in [api::work::Work::Changes, api::work::Work::Pack] {
+        let error = client.work(&run.id, &work).await.unwrap_err();
+        assert!(error.message.contains("without a repository"), "{error}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

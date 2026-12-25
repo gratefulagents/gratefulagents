@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 pub struct Config {
     pub team: String,
     pub owner: String,
+    /// Empty starts each run in its own folder without checking anything out.
     pub repos: Vec<String>,
     pub branch: String,
     pub channels: Vec<String>,

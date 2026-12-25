@@ -326,6 +326,7 @@ mod tests {
     fn channel() -> Link {
         Link {
             run_id: "run".into(),
+            installation: "here".into(),
             channel: "C1".into(),
             thread: "10.1".into(),
             requester: "U1".into(),

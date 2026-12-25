@@ -1403,6 +1403,7 @@ pub(crate) async fn wake(server: &PgServer, id: Uuid) -> Result<()> {
 pub(crate) async fn moved_out(server: &PgServer, id: Uuid, moved: MovedOut) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     let state = lock(&mut tx, id).await?;
+    state.run.check_move_out()?;
     let last = last_seq(&mut tx, id).await?;
     let ended = Event::Moved {
         to: Place::Mac,

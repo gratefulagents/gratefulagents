@@ -162,7 +162,7 @@ impl Slack<'_> {
         } else if status == Status::Running {
             if refresh {
                 self.session(&link, "processing", title).await;
-                if link.code() {
+                if link.code() && !run.repo.is_empty() {
                     let _ = code::properties(&self.web, &link.channel, &run).await;
                 }
             }
@@ -191,7 +191,7 @@ impl Slack<'_> {
                     Status::Interrupted => "The runner disconnected. Reply to restart it.",
                     Status::Stopped => "Stopped. Reply when you want me to continue.",
                     Status::Failed => {
-                        "The run failed. Check the sign-in and checkout in gratefulagents, then reply to retry."
+                        "The run failed. Check the run in gratefulagents, then reply to retry."
                     }
                     _ => "Finished without a written answer. Reply to continue.",
                 };
@@ -241,7 +241,7 @@ impl Slack<'_> {
         if changed || end.is_some() {
             let _ = self.home().await;
         }
-        if link.code() && end.is_some() {
+        if link.code() && end.is_some() && !run.repo.is_empty() {
             let _ = code::properties(&self.web, &link.channel, &run).await;
             let changes = self.changes(&run).await;
             let empty = runner_core::changes::Changes { files: vec![] };

@@ -69,6 +69,9 @@ impl MoveIn {
         if let Err(why) = self.pack.checked() {
             return Err(Error::new(Code::BadRequest, why));
         }
+        if self.repo.trim().is_empty() {
+            return bad("Only a run with a repository can move to the cloud.");
+        }
         let check = crate::NewRun::new(&self.repo, &self.branch, "moved", &self.model);
         check.checked()?;
         Ok(self)
@@ -81,6 +84,19 @@ pub struct MoveOut {
     pub run: Run,
     pub events: Vec<Event>,
     pub pack: Pack,
+}
+
+impl Run {
+    /// A repository cloned during a run has no starting commit to pack against.
+    pub fn check_move_out(&self) -> Result<()> {
+        if self.repo.is_empty() {
+            return Err(Error::new(
+                Code::BadRequest,
+                "Only a run with a repository can move to your Mac.",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// The Mac has the run: end it in the cloud, if it has `seq` events still,

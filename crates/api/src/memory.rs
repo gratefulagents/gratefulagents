@@ -865,6 +865,7 @@ impl Server for Memory {
 
     async fn moved_out(&self, run: &str, moved: MovedOut) -> Result<()> {
         self.change(run, |entry| {
+            entry.run.check_move_out()?;
             let ended = Event::Moved {
                 to: Place::Mac,
                 left: moved.left,

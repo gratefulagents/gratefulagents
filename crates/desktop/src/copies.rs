@@ -397,7 +397,7 @@ impl App {
                 let icon = Icon::new(Extra::GitBranch);
                 (label, icon, about, PathBuf::from(&copy.root))
             }
-            (None, Some(own)) if run.is_plain() => {
+            (None, Some(own)) if run.plain => {
                 let about = "The folder made for this run";
                 (run.source.clone(), folder_icon(None), about, own.clone())
             }
@@ -542,6 +542,7 @@ mod tests {
             },
             title: String::new(),
             source: folder.into(),
+            plain: false,
             folder: Some(folder.into()),
             workspace: None,
             worktree: copy.then(worktree),

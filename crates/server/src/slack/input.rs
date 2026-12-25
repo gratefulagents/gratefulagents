@@ -50,6 +50,21 @@ pub(super) struct Start<'a> {
 }
 
 impl Slack<'_> {
+    fn help(&self) -> String {
+        let start = if self.repos.is_empty() {
+            "Each new run starts in an empty folder. You can ask me to clone a repository in your message."
+        } else {
+            "Use `repo=team/api` or `branch=main` to choose a checkout. Use `!changes` to review changes or `!link RUN_ID` in a DM to connect a run."
+        };
+        format!(
+            "Send a task, then reply in its thread to steer the run. {start}\n\
+             • `!status` · `!stop` · `!aside` keeps a note out of the run.\n\
+             • `!new model=opus effort=high Fix the flaky test` starts fresh.\n\
+             • In a DM: `!models`, `!runs`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n\
+             • In Home, steer a run or start another. Permission requests go privately to the owner."
+        )
+    }
+
     async fn slash(&self, payload: &Value, ack: &mut Value) -> Result<bool> {
         let channel = field(payload, "channel_id");
         let trigger = field(payload, "trigger_id");
@@ -293,7 +308,7 @@ impl Slack<'_> {
         let reply = |s| self.private(channel, dest, user, s);
         match cmd {
             "!aside" | "(aside)" => return Ok(()),
-            "!help" => return reply(HELP).await,
+            "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {
                     return reply("No run in this thread. Send a task to start one.").await;
@@ -343,7 +358,7 @@ impl Slack<'_> {
             .as_array()
             .is_some_and(|files| !files.is_empty());
         if params.task.is_empty() && !has_files {
-            return reply(HELP).await;
+            return reply(&self.help()).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
@@ -352,10 +367,20 @@ impl Slack<'_> {
             return reply("Use !new to change repository, branch, model or reasoning effort.")
                 .await;
         }
-        let own = self.repo_for(channel).unwrap_or_default();
-        let Some(repo) = self.repo(params.repo.unwrap_or(own)) else {
-            return reply("I don’t recognize that repository. Use its full owner/name from Home.")
+        let (repo, branch) = if self.repos.is_empty() {
+            if params.repo.is_some() || params.branch.is_some() {
+                return reply("No repository is attached. Leave out repo= and branch= and ask me to clone the repository in your task.").await;
+            }
+            ("", "")
+        } else {
+            let repo = params.repo.or_else(|| self.repo_for(channel));
+            let Some(repo) = repo.and_then(|name| self.repo(name)) else {
+                return reply(
+                    "I don’t recognize that repository. Use its full owner/name from Home.",
+                )
                 .await;
+            };
+            (repo, params.branch.unwrap_or(&self.branch))
         };
         if let Some(link) = &link {
             let run = self.server.run(&link.run_id.to_string()).await?;
@@ -377,15 +402,7 @@ impl Slack<'_> {
                 return reply("Only the owner can choose a model or reasoning effort. Send the task without those options.").await;
             }
             return self
-                .propose(
-                    id,
-                    event,
-                    link.as_ref(),
-                    &params.task,
-                    repo,
-                    params.branch.unwrap_or(&self.branch),
-                    fresh,
-                )
+                .propose(id, event, link.as_ref(), &params.task, repo, branch, fresh)
                 .await;
         }
         let choice = if params.overrides() {
@@ -457,17 +474,18 @@ impl Slack<'_> {
                     requester: user,
                     ts: Some(ts),
                     repo,
-                    branch: params.branch.unwrap_or(&self.branch),
+                    branch,
                     choice,
                     message,
                 },
             )
             .await?;
             if cmd == "!code" {
-                reply(&format!(
-                    "I’m working in <#{channel}>. The Code tab will show the changes."
-                ))
-                .await?;
+                let mut text = format!("I’m working in <#{channel}>.");
+                if !repo.is_empty() {
+                    text.push_str(" The Code tab will show the changes.");
+                }
+                reply(&text).await?;
             }
         }
         Ok(())
@@ -488,14 +506,22 @@ impl Slack<'_> {
         Ok(listed.unwrap_or_default())
     }
 
+    /// Check a run already linked to this installation. Adding a repository
+    /// later doesn't change a thread that started without one.
     pub(super) fn permitted(&self, run: &api::Run) -> bool {
-        ![&run.title, &run.branch, &run.model]
+        if [&run.title, &run.branch, &run.model]
             .iter()
             .any(|text| super::sensitive(text))
-            && self.repos.iter().any(|repo| {
-                format!("https://github.com/{repo}")
-                    .eq_ignore_ascii_case(&api::repository(&run.repo))
-            })
+        {
+            return false;
+        }
+        if run.repo.is_empty() {
+            return run.branch.is_empty();
+        }
+        let url = api::repository(&run.repo);
+        self.repos
+            .iter()
+            .any(|repo| super::checkout_url(repo).eq_ignore_ascii_case(&url))
     }
 
     pub(super) async fn claim(&self, id: i64) -> Result<Tx> {
@@ -527,7 +553,7 @@ impl Slack<'_> {
             None => (self.model.clone(), self.effort.clone()),
         };
         let mut new = NewRun::new(
-            &format!("https://github.com/{repo}"),
+            &super::checkout_url(repo),
             branch,
             &message.request.text,
             &model,
@@ -589,8 +615,6 @@ impl Slack<'_> {
         Ok(())
     }
 }
-
-const HELP: &str = "Send a task, then reply in its thread to steer the run. Start a message with `!aside` to leave me out.\n• `!status` · `!changes` · `!stop`\n• `!new repo=team/api branch=main model=opus effort=high Fix the flaky test` starts fresh.\n• In a DM: `!models`, `!runs`, `!link RUN_ID`, `!read #channel` or `!search query`. Use `!code task` to work in a dedicated Slack Code channel if enabled.\n• In Home, review changes, steer a run, or start another. Permission requests go privately to the owner.";
 
 #[cfg(test)]
 mod tests {

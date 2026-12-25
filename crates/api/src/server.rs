@@ -871,6 +871,7 @@ async fn move_out<S: Server>(
         )
     };
     let found = server.run(&run).await?;
+    found.check_move_out()?;
     match found.status {
         Status::Running => return Err(at_work()),
         Status::Asking => return Err(Error::new(Code::Conflict, ANSWER_FIRST)),

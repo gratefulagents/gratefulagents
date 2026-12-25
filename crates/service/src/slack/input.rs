@@ -20,9 +20,20 @@ use uuid::Uuid;
 use super::{Link, Local, Start, alias};
 use crate::db::now;
 
-const HELP: &str = "Send a task to work in a separate Git worktree on your Mac. Reply here to steer it. Use `repo=folder`, `branch=main`, `model=opus` or `effort=high` when starting a run.\n`!new TASK` starts over · `!status` · `!changes` · `!stop` · `!aside` keeps a note out of the run.\nIn a DM: `!models` · `!runs` · `!link RUN_ID` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals.";
-
 impl Local {
+    fn help(&self) -> String {
+        let start = if self.repos.is_empty() {
+            "Each new run starts in its own empty folder on your Mac. You can ask me to clone a repository in your message."
+        } else {
+            "Each new run starts in a separate Git worktree on your Mac. Use `repo=folder` or `branch=main` to choose one. Use `!changes` to review it or `!link RUN_ID` in a DM to connect a worktree."
+        };
+        format!(
+            "{start} Reply in the thread to steer the run. Use `model=opus` or `effort=high` when starting a run.\n\
+             `!new TASK` starts over · `!status` · `!stop` · `!aside` keeps a note out of the run.\n\
+             In a DM: `!models` · `!runs` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals."
+        )
+    }
+
     pub(super) async fn listen(&self, connected: &AtomicBool) -> Result<()> {
         let mut delay = 1;
         loop {
@@ -207,7 +218,12 @@ impl Local {
                     .await?;
                 return Ok(());
             }
-            let _ = self.dm("I couldn’t complete that request on your Mac. Check the selected repository, local branch and run in Home before trying again.").await;
+            let note = if self.repos.is_empty() {
+                "I couldn’t complete that request on your Mac. Check the run in Home before trying again."
+            } else {
+                "I couldn’t complete that request on your Mac. Check the selected repository, local branch and run in Home before trying again."
+            };
+            let _ = self.dm(note).await;
         }
         sqlx::query("UPDATE slack_inbox SET body=NULL WHERE id=? AND body IS NOT NULL")
             .bind(id)
@@ -257,7 +273,7 @@ impl Local {
         let reply = |text| self.private(channel, dest, text);
         match cmd {
             "!aside" | "(aside)" => return Ok(()),
-            "!help" => return reply(HELP).await,
+            "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {
                     return reply("There’s no run in this thread. Send a task to start one.").await;
@@ -299,22 +315,22 @@ impl Local {
             Ok(p) => p,
             Err(why) => return reply(why).await,
         };
+        let repo = params
+            .repo
+            .or_else(|| self.repo_for(channel).and_then(alias))
+            .unwrap_or_default();
+        let checkout = match self.checkout(repo, params.branch.unwrap_or(self.base())) {
+            Ok(checkout) => checkout,
+            Err(why) => return reply(why).await,
+        };
         if params.task.is_empty() && !event["files"].as_array().is_some_and(|f| !f.is_empty()) {
-            return reply(HELP).await;
+            return reply(&self.help()).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
             && (params.repo.is_some() || params.branch.is_some() || params.overrides())
         {
             return reply("Use !new to change repository, branch, model or reasoning effort.")
-                .await;
-        }
-        let repo = params
-            .repo
-            .or_else(|| self.repo_for(channel).and_then(alias))
-            .context("No repository")?;
-        if self.folder(repo).is_none() {
-            return reply("Choose a repository from Home. Use the folder name, not the full path.")
                 .await;
         }
         if let Some(link) = &link {
@@ -327,9 +343,8 @@ impl Local {
             {
                 return reply("Stop this run first or start a different thread.").await;
             }
-            if !fresh && self.project(run).is_err() {
-                return reply("That local checkout is unavailable. Use !new for another run.")
-                    .await;
+            if !fresh && self.available(run, Some(link)).is_err() {
+                return reply("That local run is unavailable. Use !new for another run.").await;
             }
         }
         let choice = if params.overrides() {
@@ -392,8 +407,7 @@ impl Local {
                     channel,
                     thread,
                     ts: Some(ts),
-                    repo,
-                    branch: params.branch.unwrap_or(&self.branch),
+                    checkout,
                     choice,
                     message,
                 },

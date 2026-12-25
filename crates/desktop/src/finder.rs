@@ -208,6 +208,7 @@ mod tests {
             },
             title: title.into(),
             source: source.into(),
+            plain: false,
             folder: None,
             workspace: None,
             worktree: None,

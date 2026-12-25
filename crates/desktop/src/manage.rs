@@ -248,8 +248,7 @@ pub(crate) fn effort_menu(
     menu
 }
 
-/// What can be done with a run, as the menus on it offer it. A `plain` one
-/// stays here: it has no repository, which the cloud needs.
+/// Moving a run requires a repository at both ends.
 pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, plain: bool) -> PopupMenu {
     let ask = |ask: fn(&mut App, RunId, &mut Window, &mut Context<App>)| {
         let (app, run) = (app.clone(), run.clone());
@@ -259,7 +258,7 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, plain: bool
         }
     };
     let moving = match run.place {
-        Place::Here if plain => None,
+        _ if plain => None,
         Place::Here => Some("Move to the cloud…"),
         Place::Cloud => Some("Move to this Mac…"),
     };
@@ -294,7 +293,7 @@ fn what_goes(run: &Listed, unsaved: Option<&anyhow::Result<Unsaved>>) -> String 
                 run.title, run.source
             )
         }
-        Place::Here if run.is_plain() => {
+        Place::Here if run.plain => {
             let found = match unsaved {
                 None => "Looking for files that would be lost…".into(),
                 Some(Err(error)) => {
@@ -320,6 +319,10 @@ fn what_goes(run: &Listed, unsaved: Option<&anyhow::Result<Unsaved>>) -> String 
         Place::Here => format!(
             "“{}” and its conversation will be deleted for good. The files in {} stay as they are.",
             run.title, run.source
+        ),
+        Place::Cloud if run.plain => format!(
+            "“{}”, its conversation and all files in its cloud folder will be deleted for good.",
+            run.title
         ),
         Place::Cloud => format!(
             "“{}”, its conversation and its copy of the repository will be deleted for good. Work \
@@ -638,7 +641,7 @@ impl App {
         // What the user is told, and whether that is that work may be lost. If
         // not, it is looked at again, as the run can have gone on since.
         let told = Rc::new(RefCell::new((what_goes(listed, None), false)));
-        if listed.worktree.is_some() || listed.is_plain() {
+        if listed.worktree.is_some() || (listed.id.place == Place::Here && listed.plain) {
             let (listed, told) = (listed.clone(), told.clone());
             let (service, id) = (self.runs.service().clone(), run.id.clone());
             let unsaved = tokio::spawn(async move { service.unsaved(&id).await });
@@ -765,7 +768,7 @@ impl App {
 
     /// The menu beside the name of the run that is shown.
     pub(crate) fn render_run_menu(&self, run: &Listed, cx: &mut Context<Self>) -> AnyElement {
-        let (app, run, plain) = (cx.entity().downgrade(), run.id.clone(), run.is_plain());
+        let (app, run, plain) = (cx.entity().downgrade(), run.id.clone(), run.plain);
         let button = Button::new("run-menu")
             .ghost()
             .small()
@@ -880,6 +883,7 @@ mod tests {
             },
             title: "Fix it".into(),
             source: "~/web".into(),
+            plain: false,
             folder: Some("/code/web".into()),
             workspace: None,
             worktree: None,
@@ -931,6 +935,7 @@ mod tests {
         assert!(left.contains("commands it left running"), "{left}");
 
         run.folder = None;
+        run.plain = true;
         let mut unsaved = Unsaved::default();
         let none = what_goes(&run, Some(&Ok(unsaved.clone())));
         assert!(none.contains("no files that would be lost"), "{none}");
@@ -940,6 +945,8 @@ mod tests {
         assert!(lost.contains("Your own files stay"), "{lost}");
 
         run.id.place = Place::Cloud;
+        assert!(what_goes(&run, None).contains("all files in its cloud folder"));
+        run.plain = false;
         run.status = Status::Running;
         let cloud = what_goes(&run, None);
         assert!(cloud.contains("not pushed is lost"), "{cloud}");

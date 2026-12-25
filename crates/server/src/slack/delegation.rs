@@ -87,10 +87,14 @@ impl Proposal {
             Some(run) => format!("Continue run {run}"),
             None => "Start a new run".into(),
         };
-        let checkout = format!(
-            "{target}\nRepository: {}\nBranch: {}",
-            self.repo, self.branch
-        );
+        let checkout = if self.repo.is_empty() {
+            format!("{target}\nNo repository attached")
+        } else {
+            format!(
+                "{target}\nRepository: {}\nBranch: {}",
+                self.repo, self.branch
+            )
+        };
         let id = self.id.to_string();
         vec![
             json!({"type":"rich_text", "elements":[{"type":"rich_text_section", "elements":[
@@ -119,7 +123,10 @@ impl Slack<'_> {
             && self.can_use(user, channel)
     }
 
-    fn checkout(&self, repo: &str, branch: &str) -> bool {
+    fn checkout(&self, repo: &str, branch: &str, continuing: bool) -> bool {
+        if repo.is_empty() {
+            return branch.is_empty() && (continuing || self.repos.is_empty());
+        }
         repository(repo)
             && safe(repo)
             && self.repos.iter().any(|r| r.eq_ignore_ascii_case(repo))
@@ -177,7 +184,7 @@ impl Slack<'_> {
         } else {
             (repo.to_owned(), branch.to_owned())
         };
-        if !safe(task) || !self.checkout(&repo, &branch) {
+        if !safe(task) || !self.checkout(&repo, &branch, link.is_some() && !fresh) {
             return notice("I can’t show that request safely in full. Send a short, plain-text task without credentials or hidden characters.").await;
         }
 
@@ -287,7 +294,7 @@ impl Slack<'_> {
         ensure!(
             safe(&task)
                 && self.commander(&p.requester, &p.channel)
-                && self.checkout(&p.repo, &p.branch),
+                && self.checkout(&p.repo, &p.branch, p.run_id.is_some() && !p.fresh),
             Stale
         );
         self.web.internal(&p.channel).await?;
@@ -375,7 +382,7 @@ impl Slack<'_> {
                 run.status != Status::Moved
                     && self.permitted(&run)
                     && run.branch == p.branch
-                    && api::repository(&run.repo) == format!("https://github.com/{}", p.repo),
+                    && api::repository(&run.repo) == super::checkout_url(&p.repo),
                 Stale
             );
         }
@@ -399,6 +406,29 @@ mod tests {
                 .fetch_one(&slack.server.0.pool)
                 .await?,
         )
+    }
+
+    #[tokio::test]
+    async fn starting_without_a_repository_still_requires_approval() -> Result<()> {
+        let mut test = Fixture::new().await?;
+        test.settings.config.repos.clear();
+        let slack = test.connect().await?;
+        let event = json!({"type":"app_mention", "user":"U2", "channel":"C1", "ts":"10.1",
+            "text":"<@UB> Clone the project and review the docs"});
+        accept(&slack, event).await?;
+        drain(&slack).await?;
+        assert!(test.server.runs().await?.is_empty());
+        let card = test.calls("chat.postMessage")[0]["blocks"].to_string();
+        assert!(card.contains("No repository attached"));
+        let (id, ts): (i64, String) = sqlx::query_as("SELECT id,card_ts FROM slack_proposals")
+            .fetch_one(&test.server.0.pool)
+            .await?;
+        click(&slack, id, &ts, "accept_task").await?;
+        drain(&slack).await?;
+        let run = test.server.runs().await?.remove(0);
+        assert!(run.repo.is_empty() && run.branch.is_empty());
+        assert_eq!(run.title, "Clone the project and review the docs");
+        Ok(())
     }
 
     #[tokio::test]

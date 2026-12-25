@@ -493,6 +493,110 @@ async fn channels_hold_replies_for_the_owner_or_fall_back_to_markdown_when_opted
 }
 
 #[tokio::test]
+async fn without_a_checkout_the_prompt_and_follow_up_stay_in_the_same_run() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.repos.clear();
+    test.settings.config.effort = Some("high".into());
+    let slack = test.connect().await?;
+    for (ts, text) in [
+        ("1.1", "repo=other/app Fix it"),
+        ("1.2", "branch=other Fix it"),
+    ] {
+        accept(&slack, dm(ts, text)).await?;
+    }
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    let rejected = test.calls("chat.postMessage");
+    assert_eq!(rejected.len(), 2);
+    assert!(
+        rejected
+            .iter()
+            .all(|post| post["text"].as_str().unwrap().contains("clone"))
+    );
+
+    let task = "Clone <https://github.com/team/api> and find the tests";
+    accept(&slack, dm("2.1", task)).await?;
+    drain(&slack).await?;
+    let run = test.server.runs().await?.remove(0);
+    assert!(run.repo.is_empty() && run.branch.is_empty());
+    assert_eq!(run.effort.as_deref(), Some("high"));
+    let runner = Runner {
+        run: run.id.clone(),
+        attempt: 1,
+    };
+    assert!(test.server.load(&runner).await?.environment.is_none());
+    let mut next = dm("2.2", "Run them too");
+    next["thread_ts"] = json!("2.1");
+    accept(&slack, next).await?;
+    drain(&slack).await?;
+    let saved = test
+        .server
+        .save(
+            &runner,
+            Save {
+                after: 0,
+                change: Change::TAKE_INPUTS,
+            },
+        )
+        .await?;
+    let prompts: Vec<_> = saved
+        .inputs
+        .iter()
+        .filter_map(|e| match e {
+            Event::User { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(prompts, [task, "Run them too"]);
+    assert_eq!(test.server.runs().await?.len(), 1);
+    slack.home().await?;
+    let view = test.calls("views.publish").pop().unwrap()["view"].to_string();
+    assert!(view.contains(&run.id) && view.contains("No repository attached"));
+    assert!(!view.contains("Review changes"));
+    slack.list_runs().await?;
+    let list = test.calls("chat.postMessage").pop().unwrap();
+    let text = list["text"].as_str().unwrap();
+    assert!(text.contains(&run.id) && !text.contains("!link"));
+
+    let form = interaction(json!({"type":"view_submission", "view":{
+        "id":"V1", "callback_id":"new", "state":{"values":{
+            "task":{"value":{"value":"Start another task"}}
+        }}
+    }}));
+    slack.accept(&form, &mut json!({})).await?;
+    drain(&slack).await?;
+    let runs = test.server.runs().await?;
+    assert_eq!(runs.len(), 2);
+    assert!(
+        runs.iter()
+            .all(|r| r.repo.is_empty() && r.branch.is_empty())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn no_checkout_is_not_permission_to_link_other_runs() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.repos.clear();
+    let slack = test.connect().await?;
+    for (ts, repo, branch) in [
+        ("1.1", "", ""),
+        ("1.2", "https://github.com/team/api", "main"),
+    ] {
+        let other = test
+            .server
+            .create_run(NewRun::new(repo, branch, "Not for Slack", "gpt-test"))
+            .await?;
+        accept(&slack, dm(ts, &format!("!link {}", other.id))).await?;
+        drain(&slack).await?;
+        assert!(slack.link(other.id.parse()?).await?.is_none());
+    }
+    slack.list_runs().await?;
+    assert!(!format!("{:?}", test.calls("chat.postMessage")).contains("Not for Slack"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn forms_validate_before_ack_and_native_stop_targets_the_new_dm_thread() -> Result<()> {
     let test = Fixture::new().await?;
     let slack = test.connect().await?;
@@ -693,6 +797,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         assert_eq!(client.slack().await?, none);
         let mut update = test.update();
         update.tokens.user = "xoxp-fake".into();
+        update.config.repos.clear();
         let mut probe = Probe {
             version: update.version,
             owner: String::new(),
@@ -739,6 +844,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         }
 
         update.version = expected.version;
+        update.config.repos.clone_from(&test.settings.config.repos);
         update.config.branch = "release".into();
         update.tokens = Tokens::default();
         expected.version += 1;
@@ -762,7 +868,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
             anyhow::bail!("expected one welcome");
         };
         assert_eq!(hello["channel"], "D1");
-        assert!(hello["text"].as_str().unwrap().contains("*team/api*"));
+        assert!(hello["text"].as_str().unwrap().contains("empty folder"));
 
         let off = client.delete_slack(expected.version).await?;
         closed(last).await?;

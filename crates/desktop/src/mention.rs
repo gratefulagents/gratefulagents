@@ -19,7 +19,7 @@ use service::{Service, Start};
 
 use crate::app::{Abort, App};
 use crate::fuzzy;
-use crate::runs::{Listed, Place};
+use crate::runs::Place;
 use crate::theme;
 
 /// How many are shown at once: typing more finds the others.
@@ -324,7 +324,7 @@ impl App {
     /// skills directory, and a run without a folder is in no project. Never
     /// substitute the folder of a different chat.
     pub(crate) fn skill_workspace(&self, cx: &gpui_kit::App) -> Option<PathBuf> {
-        if self.shown_run(cx).is_some_and(Listed::is_plain) {
+        if self.shown_run(cx).is_some_and(|run| run.plain) {
             return None;
         }
         match self.file_source(cx) {

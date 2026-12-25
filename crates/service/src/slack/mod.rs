@@ -18,7 +18,7 @@ use std::path::Path;
 use anyhow::{Context, Result, ensure};
 use api::slack::Config;
 use aws_lc_rs::aead::RandomizedNonceKey;
-use slack_kit::{Web, code, context, sensitive};
+use slack_kit::{Web, code, context, sensitive, valid_branch};
 use tokio::sync::Notify;
 
 use crate::{Credentials, Service};
@@ -47,6 +47,7 @@ impl Deref for Local {
 #[derive(Clone, sqlx::FromRow)]
 struct Link {
     run_id: String,
+    installation: String,
     channel: String,
     thread: String,
     requester: String,
@@ -70,8 +71,7 @@ struct Start<'a> {
     channel: &'a str,
     thread: &'a str,
     ts: Option<&'a str>,
-    repo: &'a str,
-    branch: &'a str,
+    checkout: Option<(&'a Path, &'a str)>,
     choice: Option<slack_kit::input::Choice>,
     message: context::Task,
 }
@@ -98,6 +98,37 @@ impl Local {
             .iter()
             .find(|p| alias(p).is_some_and(|a| a.eq_ignore_ascii_case(repo)))
             .map(Path::new)
+    }
+
+    fn base(&self) -> &str {
+        if self.repos.is_empty() {
+            ""
+        } else {
+            &self.branch
+        }
+    }
+
+    // Recheck even a form that Slack accepted before the settings changed.
+    fn checkout<'a>(
+        &'a self,
+        repo: &str,
+        branch: &'a str,
+    ) -> Result<Option<(&'a Path, &'a str)>, &'static str> {
+        if self.repos.is_empty() {
+            if !repo.is_empty() || !branch.is_empty() {
+                return Err(
+                    "No repository is selected. Leave out `repo=` and `branch=` or choose a repository in Slack settings on your Mac.",
+                );
+            }
+            return Ok(None);
+        }
+        let folder = self
+            .folder(repo)
+            .ok_or("Choose a repository from Home. Use the folder name, not the full path.")?;
+        if !valid_branch(branch) || sensitive(branch) {
+            return Err("Choose HEAD or a valid local branch.");
+        }
+        Ok(Some((folder, branch)))
     }
 
     fn aliases(&self) -> Vec<String> {
@@ -149,7 +180,6 @@ impl Local {
 
     /// Also one that moved to the cloud, only to say so in its thread.
     async fn linked(&self, link: &Link) -> Result<api::Run> {
-        ensure!(link.requester == self.owner);
         let run = self
             .service
             .0
@@ -157,35 +187,48 @@ impl Local {
             .run(&link.run_id)
             .await?
             .context("No such run")?;
-        let run = self.describe(run)?;
+        let run = self.describe(run, Some(link))?;
         self.channel(&link.channel, link.code()).await?;
         Ok(run)
     }
 
-    fn project(&self, run: crate::Run) -> Result<api::Run> {
-        let run = self.describe(run)?;
+    fn available(&self, run: crate::Run, link: Option<&Link>) -> Result<api::Run> {
+        let run = self.describe(run, link)?;
         here(&run)?;
         Ok(run)
     }
 
-    // Both the original folder and the isolated copy matter. Selecting a
-    // new location with the same name must not give it the old one's runs.
-    fn describe(&self, run: crate::Run) -> Result<api::Run> {
-        let copy = run.worktree.context("Slack requires a separate worktree")?;
-        ensure!(self.repos.contains(&copy.folder));
+    fn describe(&self, run: crate::Run, link: Option<&Link>) -> Result<api::Run> {
+        if let Some(link) = link {
+            ensure!(
+                link.installation == self.key
+                    && link.requester == self.owner
+                    && link.run_id == run.id
+            );
+        }
+        ensure!(Path::new(&run.workspace).starts_with(&self.service.0.copies));
+        let (repo, branch) = if run.plain {
+            // A private folder alone never grants Slack access to a desktop run.
+            ensure!(link.is_some() && run.worktree.is_none());
+            (String::new(), String::new())
+        } else {
+            // Selecting a new location with the same name must not give it
+            // the old one's runs.
+            let copy = run.worktree.context("Slack requires a separate worktree")?;
+            ensure!(self.repos.contains(&copy.folder) && run.workspace == copy.root);
+            let repo = alias(&copy.folder).context("No repository name")?;
+            (repo.to_owned(), copy.from)
+        };
         ensure!(
-            run.workspace == copy.root && Path::new(&copy.root).starts_with(&self.service.0.copies)
-        );
-        ensure!(
-            ![&run.title, &run.model, &copy.from]
+            ![&run.title, &run.model, &branch]
                 .iter()
                 .any(|s| sensitive(s))
         );
         Ok(api::Run {
             id: run.id,
             title: run.title,
-            repo: alias(&copy.folder).context("No repository name")?.into(),
-            branch: copy.from,
+            repo,
+            branch,
             model: run.model,
             effort: run.effort,
             status: run.status.into(),

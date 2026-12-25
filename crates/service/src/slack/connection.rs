@@ -447,7 +447,9 @@ async fn validate(config: &mut Config) -> Result<()> {
     {
         return Err(invalid("Only the verified Slack owner can use this Mac."));
     }
-    if !valid_branch(&config.branch) || sensitive(&config.branch) {
+    if !(config.repos.is_empty() && config.branch.is_empty())
+        && (!valid_branch(&config.branch) || sensitive(&config.branch))
+    {
         return Err(invalid("Choose HEAD or a valid local branch."));
     }
     if !(1..=525600).contains(&config.idle_minutes) {
@@ -475,8 +477,8 @@ async fn validate(config: &mut Config) -> Result<()> {
             return Err(invalid("Check the model name and reasoning effort."));
         }
     }
-    if !(1..=100).contains(&config.repos.len()) {
-        return Err(invalid("Choose 1–100 local Git repositories."));
+    if config.repos.len() > 100 {
+        return Err(invalid("Choose up to 100 local Git repositories."));
     }
     if !config.channel_repos_chosen() {
         return Err(invalid(probe::CHANNEL_REPOS));

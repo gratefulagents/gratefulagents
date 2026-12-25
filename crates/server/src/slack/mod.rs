@@ -78,8 +78,8 @@ impl Settings {
         };
         let repos = list("REPOS")?;
         ensure!(
-            (1..=100).contains(&repos.len()) && repos.iter().all(|s| repository(s)),
-            "Set GRATEFUL_SLACK_REPOS to one to 100 GitHub repositories, owner/name separated by commas"
+            repos.len() <= 100 && repos.iter().all(|s| repository(s)),
+            "Use up to 100 GitHub repositories in GRATEFUL_SLACK_REPOS, owner/name separated by commas"
         );
         let team = need("TEAM")?;
         let owner = need("OWNER")?;
@@ -177,6 +177,14 @@ struct Slack<'a> {
     arrived: tokio::sync::Notify,
 }
 
+fn checkout_url(repo: &str) -> String {
+    if repo.is_empty() {
+        String::new()
+    } else {
+        format!("https://github.com/{repo}")
+    }
+}
+
 impl std::ops::Deref for Slack<'_> {
     type Target = Settings;
     fn deref(&self) -> &Settings {
@@ -217,9 +225,6 @@ impl Slack<'_> {
     }
 
     fn repo(&self, requested: &str) -> Option<&str> {
-        if requested.is_empty() {
-            return Some(&self.repos[0]);
-        }
         let mut matches = self.repos.iter().filter(|repo| {
             repo.eq_ignore_ascii_case(requested)
                 || repo

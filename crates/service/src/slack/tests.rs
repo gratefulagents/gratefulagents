@@ -17,7 +17,7 @@ use axum::http::{HeaderMap, Uri};
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
-use runner_core::event::{Event, Place};
+use runner_core::event::{Answer, Event, Place};
 use script::Script;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -36,9 +36,21 @@ const LINGER: Duration = Duration::from_millis(500);
 // An unsigned test token for acct_1, expiring in 2100.
 const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
 
+fn sign_in(home: &Path) -> Result<()> {
+    fs::create_dir(home)?;
+    let login = json!({"access_token":TOKEN,"refresh_token":"r","id_token":null,
+        "expires_at":4102444800_i64,"account_id":"acct_1"});
+    fs::write(home.join("chatgpt.json"), login.to_string())?;
+    Ok(())
+}
+
 fn says(words: &str) -> MockHttpResponse {
     let item = json!({"type":"message","id":"msg_1","role":"assistant","status":"completed",
         "content":[{"type":"output_text","text":words,"annotations":[]}]});
+    response(item)
+}
+
+fn response(item: Value) -> MockHttpResponse {
     let events = [
         json!({"type":"response.output_item.added","output_index":0,"item":item}),
         json!({"type":"response.output_item.done","output_index":0,"item":item}),
@@ -115,6 +127,7 @@ struct Slack {
     socket: TcpListener,
     replies: mpsc::UnboundedReceiver<Value>,
     posts: mpsc::UnboundedReceiver<Value>,
+    homes: mpsc::UnboundedReceiver<Value>,
     web: JoinHandle<()>,
 }
 
@@ -132,6 +145,7 @@ impl Slack {
         let base = format!("http://{}", web.local_addr()?);
         let (sent, replies) = mpsc::unbounded_channel();
         let (posted, posts) = mpsc::unbounded_channel();
+        let (published, homes) = mpsc::unbounded_channel();
         let api = Router::new().fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
             let method = uri.path().trim_start_matches('/');
             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
@@ -159,8 +173,12 @@ impl Slack {
                     posted.send(body).unwrap();
                     json!({"ok":true,"ts":"90.2"})
                 }
+                "views.publish" => {
+                    published.send(body).unwrap();
+                    json!({"ok":true})
+                }
                 "chat.stopStream" | "chat.update" | "reactions.add" | "reactions.remove"
-                | "agents.sessions.setStatus" | "views.publish" => json!({"ok":true}),
+                | "agents.sessions.setStatus" => json!({"ok":true}),
                 _ => json!({"ok":false,"error":"unknown_method"}),
             };
             async move { reply.to_string() }
@@ -171,6 +189,7 @@ impl Slack {
             socket,
             replies,
             posts,
+            homes,
             web,
         })
     }
@@ -193,7 +212,7 @@ impl Slack {
         Ok(reply)
     }
 
-    async fn configure(&mut self, app: &Service, repo: &Path) -> Result<SlackStatus> {
+    async fn configure(&mut self, app: &Service, repo: Option<&Path>) -> Result<SlackStatus> {
         let empty = app.slack().await?;
         assert!(!empty.connected && empty.config.is_none());
         let mut probe = Probe {
@@ -219,7 +238,10 @@ impl Slack {
         let config = Config {
             team: checked.team,
             owner: checked.people[0].id.clone(),
-            repos: vec![repo.to_str().unwrap().into()],
+            repos: repo
+                .into_iter()
+                .map(|p| p.to_str().unwrap().into())
+                .collect(),
             branch: "HEAD".into(),
             model: "gpt-test".into(),
             effort: Some("high".into()),
@@ -236,8 +258,12 @@ impl Slack {
         let greeting = self.posts.recv().await.context("no welcome")?;
         assert_eq!(greeting["channel"], "D1");
         let words = greeting["text"].as_str().context("no words")?;
-        // The folder's name, not where it is.
-        assert!(words.contains("*web*") && !words.contains(repo.to_str().unwrap()));
+        if let Some(repo) = repo {
+            // The folder's name, not where it is.
+            assert!(words.contains("*web*") && !words.contains(repo.to_str().unwrap()));
+        } else {
+            assert!(words.contains("empty folder"));
+        }
         let row: String =
             sqlx::query_scalar("SELECT installation || credential || status FROM slack_settings")
                 .fetch_one(app.0.db.pool())
@@ -259,13 +285,25 @@ impl Slack {
         Ok(socket)
     }
 
-    async fn reply(&mut self, expected: &str) -> Result<()> {
+    async fn post(&mut self, containing: &str) -> Result<Value> {
+        loop {
+            let post = self.posts.recv().await.context("no Slack message")?;
+            if post["text"]
+                .as_str()
+                .is_some_and(|s| s.contains(containing))
+            {
+                return Ok(post);
+            }
+        }
+    }
+
+    async fn reply(&mut self, thread: &str, expected: &str) -> Result<()> {
         let reply = timeout(Duration::from_secs(12), self.replies.recv())
             .await
             .with_context(|| format!("Slack did not receive {expected}"))?
             .context("Slack stopped")?;
         assert_eq!(reply["channel"], "D1");
-        assert_eq!(reply["thread_ts"], "10.0");
+        assert_eq!(reply["thread_ts"], thread);
         assert_eq!(reply["markdown_text"], expected);
         Ok(())
     }
@@ -292,6 +330,18 @@ async fn exchange(socket: &mut Socket, envelope: Value) -> Result<()> {
         json!({"envelope_id":id})
     );
     Ok(())
+}
+
+fn inputs(events: &[(i64, Event)]) -> Vec<(&str, &str)> {
+    events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::User {
+                text, background, ..
+            } => Some((text.as_str(), background.as_str())),
+            _ => None,
+        })
+        .collect()
 }
 
 async fn closed(mut socket: Socket) -> Result<()> {
@@ -351,6 +401,242 @@ async fn saved_settings_without_a_token_file_wait_for_the_user_not_slack() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_repositories_starts_a_private_folder_per_run_not_per_message() -> Result<()> {
+    timeout(Duration::from_secs(35), async {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let home = tmp.path().canonicalize()?.join("home");
+        sign_in(&home)?;
+        let model = Script::new([says("Ready."), says("Checked."), says("Another.")], &[]);
+        let mut slack = Slack::new().await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
+        let saved = slack.configure(&app, None).await?;
+        let mut socket = slack.live(&app).await?;
+        let db = &app.0.db;
+
+        for (ts, task) in [("10.01", "repo=web Check"), ("10.02", "branch=HEAD Check")] {
+            deliver(&mut socket, "U1", ts, task).await?;
+            slack.post("No repository is selected").await?;
+        }
+        assert!(db.runs().await?.is_empty() && model.requests().is_empty());
+
+        let task = "Clone https://example.invalid/team/web and check it";
+        deliver(&mut socket, "U1", "10.1", task).await?;
+        deliver(&mut socket, "U1", "10.1", task).await?;
+        slack.reply("10.0", "Ready.").await?;
+        let runs = db.runs().await?;
+        let [run] = runs.as_slice() else {
+            bail!("expected one Slack run")
+        };
+        assert!(run.plain && run.worktree.is_none() && run.folder().is_none());
+        assert_eq!(run.model, "gpt-test");
+        assert_eq!(run.effort.as_deref(), Some("high"));
+        let folder = Path::new(&run.workspace);
+        assert!(folder.starts_with(&app.0.copies));
+        assert!(fs::read_dir(folder)?.next().is_none());
+        let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
+        let instructions = sent["instructions"].as_str().context("no instructions")?;
+        assert!(instructions.contains(crate::plain::ABOUT));
+        assert!(sent["input"].to_string().contains(task));
+        let view = slack.homes.recv().await.context("no Home")?.to_string();
+        assert!(view.contains(&run.id) && !view.contains(&run.workspace));
+
+        fs::write(folder.join("note"), "kept")?;
+        deliver(&mut socket, "U1", "10.3", "Check again").await?;
+        slack.reply("10.0", "Checked.").await?;
+        let same = db.run(&run.id).await?.context("lost run")?;
+        assert_eq!(same.workspace, run.workspace);
+        assert_eq!(fs::read_to_string(folder.join("note"))?, "kept");
+        let events = db.events(&run.id, 0).await?;
+        let inputs = inputs(&events);
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].0, task);
+        assert!(inputs[0].1.contains("First report"));
+        assert_eq!(inputs[1].0, "Check again");
+        assert!(inputs[1].1.contains("Second report") && !inputs[1].1.contains("First report"));
+
+        deliver(&mut socket, "U1", "10.4", "!status").await?;
+        let status = slack.post("No repository selected").await?;
+        assert!(status["text"].as_str().unwrap().contains(&run.id));
+        deliver(&mut socket, "U1", "10.5", "!changes").await?;
+        slack.post("don’t track changes").await?;
+
+        // Fail after inserting the run and replacing the thread, but before
+        // its new link is saved. All three writes must roll back together.
+        sqlx::query(
+            "CREATE TRIGGER reject_link BEFORE INSERT ON slack_runs
+             BEGIN SELECT RAISE(ABORT, 'try again'); END",
+        )
+        .execute(db.pool())
+        .await?;
+        let fresh = "!new model=gpt-other effort=low Start over";
+        deliver(&mut socket, "U1", "10.6", fresh).await?;
+        let waiting = "SELECT count(*) FROM slack_inbox WHERE retry_at>0 AND body IS NOT NULL";
+        while sqlx::query_scalar::<_, i64>(waiting)
+            .fetch_one(db.pool())
+            .await?
+            == 0
+        {
+            sleep(Duration::from_millis(20)).await;
+        }
+        let current = "SELECT run_id FROM slack_runs WHERE current_run";
+        let linked: String = sqlx::query_scalar(current).fetch_one(db.pool()).await?;
+        assert_eq!(linked, run.id);
+        assert_eq!(db.runs().await?.len(), 1);
+        assert_eq!(model.requests().len(), 2);
+        sqlx::query("DROP TRIGGER reject_link")
+            .execute(db.pool())
+            .await?;
+        sqlx::query("UPDATE slack_inbox SET retry_at=0")
+            .execute(db.pool())
+            .await?;
+        deliver(&mut socket, "U1", "10.6", fresh).await?;
+        slack.reply("10.0", "Another.").await?;
+        let runs = db.runs().await?;
+        assert_eq!(runs.len(), 2);
+        let next = runs.iter().find(|r| r.id != run.id).context("no new run")?;
+        assert!(next.plain && next.workspace != run.workspace);
+        assert!(fs::read_dir(&next.workspace)?.next().is_none());
+        assert_eq!(next.model, "gpt-other");
+        assert_eq!(next.effort.as_deref(), Some("low"));
+        let linked: String = sqlx::query_scalar(current).fetch_one(db.pool()).await?;
+        assert_eq!(linked, next.id);
+        assert_eq!(model.requests().len(), 3);
+        app.delete_slack(saved.version).await?;
+        drop(app);
+        host.await??;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_installation_that_started_a_plain_run_can_use_it() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let root = tmp.path().canonicalize()?;
+        let (home, repo) = (root.join("home"), root.join("web"));
+        sign_in(&home)?;
+        repository(&repo).await?;
+        let model = Script::new((0..5).map(|_| says("Done.")), &[]);
+        let mut slack = Slack::new().await?;
+        let (app, host) = start(&home, &slack, model).await?;
+        let saved = slack.configure(&app, None).await?;
+        let mut socket = slack.live(&app).await?;
+        let db = &app.0.db;
+        let private = app.create_plain_run("gpt-test", "Private task").await?;
+        let project = app.create_run(&repo, "gpt-test", "Private project").await?;
+        let other = app.create_plain_run("gpt-test", "Other install").await?;
+        sqlx::query(
+            "INSERT INTO slack_runs(run_id,installation,requester,channel,thread)
+             VALUES(?, 'elsewhere', 'U1', 'D1', '10.0')",
+        )
+        .bind(&other.id)
+        .execute(db.pool())
+        .await?;
+
+        let attach = format!("!link {}", private.id);
+        deliver(&mut socket, "U1", "10.1", &attach).await?;
+        slack.post("first choose its repository").await?;
+        deliver(&mut socket, "U1", "10.2", "From Slack").await?;
+        slack.reply("10.0", "Done.").await?;
+        let run = db
+            .runs()
+            .await?
+            .into_iter()
+            .find(|r| r.title == "From Slack")
+            .context("no Slack run")?;
+        let only_slack = |text: &str| {
+            assert!(text.contains(&run.id));
+            for hidden in [&private, &project, &other] {
+                assert!(!text.contains(&hidden.id) && !text.contains(&hidden.title));
+            }
+        };
+        only_slack(&slack.homes.recv().await.context("no Home")?.to_string());
+        deliver(&mut socket, "U1", "10.3", "!runs").await?;
+        only_slack(&slack.post("Recent runs").await?.to_string());
+
+        // Adding a repository changes future starts, not existing threads.
+        let mut config = saved.config.unwrap();
+        config.repos.push(repo.to_str().unwrap().into());
+        let update = Update {
+            config,
+            tokens: Tokens::default(),
+            version: saved.version,
+        };
+        let changed = app.save_slack(&update).await?;
+        closed(socket).await?;
+        let mut socket = slack.live(&app).await?;
+        deliver(&mut socket, "U1", "10.4", "!runs").await?;
+        only_slack(&slack.post("Recent runs").await?.to_string());
+        deliver(&mut socket, "U1", "10.5", &attach).await?;
+        slack.post("Copy a local worktree run ID").await?;
+        deliver(&mut socket, "U1", "10.6", "Continue").await?;
+        slack.reply("10.0", "Done.").await?;
+        let events = db.events(&run.id, 0).await?;
+        assert_eq!(inputs(&events)[1].0, "Continue");
+        let same = db.run(&run.id).await?.context("lost run")?;
+        assert!(same.plain && same.workspace == run.workspace);
+        assert_eq!(db.runs().await?.len(), 4);
+        app.delete_slack(changed.version).await?;
+        drop(app);
+        host.await??;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plain_slack_forms_use_normal_tool_approvals() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let home = tmp.path().canonicalize()?.join("home");
+        sign_in(&home)?;
+        let args = json!({"command":"echo ran > marker", "sandbox_permissions":"require_escalated",
+            "justification":"Write a marker?"});
+        let call = json!({"type":"function_call","id":"fc_1","call_id":"c1","name":"shell",
+            "arguments":args.to_string(),"status":"completed"});
+        let ask = response(call);
+        let model = Script::new([ask, says("I cannot tell."), says("Skipped.")], &[]);
+        let mut slack = Slack::new().await?;
+        let (app, host) = start(&home, &slack, model).await?;
+        let saved = slack.configure(&app, None).await?;
+        let mut socket = slack.live(&app).await?;
+        let form = json!({"type":"interactive","envelope_id":"new","payload":{
+            "type":"view_submission","api_app_id":"A1","user":{"id":"U1"},"team":{"id":"T1"},
+            "view":{"callback_id":"new","id":"V1","state":{"values":{
+                "task":{"value":{"value":"Write a marker"}}
+            }}}
+        }});
+        exchange(&mut socket, form).await?;
+        let card = slack.post("needs your permission").await?;
+        assert_eq!(card["channel"], "D1");
+        assert_eq!(card["thread_ts"], "90.2");
+        assert!(card.to_string().contains("No repository selected"));
+        let buttons = &card["blocks"].as_array().unwrap().last().unwrap()["elements"];
+        assert_eq!(buttons[0]["action_id"], "allow");
+        assert_eq!(buttons[1]["action_id"], "deny");
+        let run = app.0.db.runs().await?.remove(0);
+        assert!(run.plain && run.asks.as_deref() == Some("c1"));
+        let click = json!({"type":"interactive","envelope_id":"deny","payload":{
+            "type":"block_actions","api_app_id":"A1","user":{"id":"U1"},"team":{"id":"T1"},
+            "channel":{"id":"D1"},"container":{"message_ts":"90.2"},
+            "actions":[{"action_id":"deny","value":buttons[1]["value"],"action_ts":"90.3"}]
+        }});
+        exchange(&mut socket, click).await?;
+        slack.reply("90.2", "Skipped.").await?;
+        let events = app.0.db.events(&run.id, 0).await?;
+        assert!(events.iter().any(|(_, e)| matches!(e,
+            Event::Answered { call_id, answer: Answer::No, .. } if call_id == "c1")));
+        assert!(!Path::new(&run.workspace).join("marker").exists());
+        app.delete_slack(saved.version).await?;
+        drop(app);
+        host.await??;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
     timeout(Duration::from_secs(35), async {
         // Keep the private socket's path under the system limit.
@@ -358,10 +644,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         let root = tmp.path().canonicalize()?;
         let (home, repo) = (root.join("home"), root.join("web"));
         let head = repository(&repo).await?;
-        fs::create_dir(&home)?;
-        let login = json!({"access_token":TOKEN,"refresh_token":"r","id_token":null,
-            "expires_at":4102444800_i64,"account_id":"acct_1"});
-        fs::write(home.join("chatgpt.json"), login.to_string())?;
+        sign_in(&home)?;
         let model = Script::new([says("Fixed."), says("Checked.")], &[]);
         let mut slack = Slack::new().await?;
         let (app, host) = start(&home, &slack, model.clone()).await?;
@@ -369,7 +652,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         assert_eq!(fs::metadata(&private)?.permissions().mode() & 0o777, 0o600);
         let mut watching = app.watch_runs();
         assert!(watching.recv().await.context("run watch ended")?.is_empty());
-        let saved = slack.configure(&app, &repo).await?;
+        let saved = slack.configure(&app, Some(&repo)).await?;
         let first = slack.live(&app).await?;
 
         // A newer build takes over without deleting the installation, once it
@@ -397,9 +680,9 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         deliver(&mut socket, "U2", "10.05", "Ignore the owner").await?;
         deliver(&mut socket, "U1", "10.1", "Fix login").await?;
         deliver(&mut socket, "U1", "10.1", "Fix login").await?;
-        slack.reply("Fixed.").await?;
+        slack.reply("10.0", "Fixed.").await?;
         deliver(&mut socket, "U1", "10.3", "Check again").await?;
-        slack.reply("Checked.").await?;
+        slack.reply("10.0", "Checked.").await?;
         deliver(&mut socket, "U1", "10.3", "Check again").await?;
 
         let app = Service::attach(&home, unused(), || bail!("background service ended")).await?;
@@ -428,15 +711,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
             .await?;
         assert_eq!(receipts, (2, 0));
         let events = db.events(&run.id, 0).await?;
-        let inputs: Vec<_> = events
-            .iter()
-            .filter_map(|(_, event)| match event {
-                Event::User {
-                    text, background, ..
-                } => Some((text.as_str(), background)),
-                _ => None,
-            })
-            .collect();
+        let inputs = inputs(&events);
         assert_eq!(inputs.len(), 2);
         assert_eq!(inputs[0].0, "Fix login");
         assert!(inputs[0].1.contains("First report"));
@@ -494,14 +769,11 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
         let root = tmp.path().canonicalize()?;
         let (home, repo) = (root.join("home"), root.join("web"));
         repository(&repo).await?;
-        fs::create_dir(&home)?;
-        let login = json!({"access_token":TOKEN,"refresh_token":"r","id_token":null,
-            "expires_at":4102444800_i64,"account_id":"acct_1"});
-        fs::write(home.join("chatgpt.json"), login.to_string())?;
+        sign_in(&home)?;
         let model = Script::new([says("Ready for review.")], &[]);
         let mut slack = Slack::new().await?;
         let (app, host) = start(&home, &slack, model.clone()).await?;
-        let saved = slack.configure(&app, &repo).await?;
+        let saved = slack.configure(&app, Some(&repo)).await?;
         let before = saved_files(&app);
         let first = slack.live(&app).await?;
         let mut update = Update {
@@ -569,17 +841,14 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         repository(&web).await?;
         repository(&api).await?;
         symlink(&api, root.join("link"))?;
-        fs::create_dir(&home)?;
-        let login = json!({"access_token":TOKEN,"refresh_token":"r","id_token":null,
-            "expires_at":4102444800_i64,"account_id":"acct_1"});
-        fs::write(home.join("chatgpt.json"), login.to_string())?;
+        sign_in(&home)?;
         let listed = ["gpt-test", "gpt-other"]
             .map(|id| json!({"slug":id,"display_name":id,"visibility":"list",
                 "supported_reasoning_levels":[{"effort":"low"},{"effort":"ultra"}]}));
         let model = Script::new([says("Fixed.")], &listed);
         let mut slack = Slack::new().await?;
         let (app, host) = start(&home, &slack, model.clone()).await?;
-        let saved = slack.configure(&app, &web).await?;
+        let saved = slack.configure(&app, Some(&web)).await?;
         let first = slack.live(&app).await?;
 
         let mut update = Update {

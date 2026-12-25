@@ -6,8 +6,8 @@
 {{- if not (and $slack.team $slack.owner) }}
 {{- fail "Set slack.team to the Slack workspace ID and slack.owner to the owner's user ID." }}
 {{- end }}
-{{- if or (not (kindIs "slice" $slack.repos)) (not $slack.repos) (gt (len $slack.repos) 100) }}
-{{- fail "Set slack.repos to a list of one to 100 GitHub repositories as owner/name." }}
+{{- if or (not (kindIs "slice" $slack.repos)) (gt (len $slack.repos) 100) }}
+{{- fail "Set slack.repos to a list of up to 100 GitHub repositories as owner/name." }}
 {{- end }}
 {{- if not (and (kindIs "slice" $slack.channels) (kindIs "slice" $slack.commanders)) }}
 {{- fail "Use lists of Slack IDs for slack.channels and slack.commanders." }}
@@ -118,8 +118,10 @@ spec:
               value: {{ $slack.team | quote }}
             - name: GRATEFUL_SLACK_OWNER
               value: {{ $slack.owner | quote }}
+            {{- with $slack.repos }}
             - name: GRATEFUL_SLACK_REPOS
-              value: {{ join "," $slack.repos | quote }}
+              value: {{ join "," . | quote }}
+            {{- end }}
             {{- with $slack.channels }}
             - name: GRATEFUL_SLACK_CHANNELS
               value: {{ join "," . | quote }}

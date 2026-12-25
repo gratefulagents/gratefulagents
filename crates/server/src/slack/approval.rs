@@ -177,7 +177,11 @@ impl Card {
         let repo = repo
             .strip_prefix("https://github.com/")
             .filter(|s| super::repository(s) && safe(s, 140))
-            .unwrap_or("GitHub");
+            .unwrap_or(if run.repo.is_empty() {
+                "No repository attached"
+            } else {
+                "GitHub"
+            });
         let mut blocks = vec![section(&format!(
             "Task: {title}\n{repo} · Run {}\nRequested by {} from {origin}",
             run.id, link.requester

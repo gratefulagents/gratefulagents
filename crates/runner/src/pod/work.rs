@@ -3,8 +3,8 @@
 //! The pod does it for as long as it lives, between turns as
 //! well, as only it can reach the files. See `api::work`.
 //!
-//! The run started from the commit the clone was made at. Nobody but the
-//! agent works in the clone, so all of what changed since is the run's.
+//! For runs with a repository, the clone's first commit here is the starting
+//! point. Nobody but the agent works in it, so all changes since are the run's.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -101,6 +101,15 @@ pub async fn serve(client: RunnerClient, clone: &Path, work: &Path, beside: Arc<
 }
 
 async fn done(work: &Work, clone: &Path, folder: &Path, beside: &Beside) -> Result<Worked> {
+    // The pod may have been started just to pack the files, without a turn.
+    if matches!(work, Work::Changes | Work::TakeBack { .. } | Work::Pack)
+        && folder.join(super::repo::PLAIN).is_file()
+    {
+        bail!(
+            "This run started without a repository, so gratefulagents cannot track its changes \
+             or move it to your Mac."
+        );
+    }
     let busy = beside.busy.load(Ordering::Relaxed);
     match work {
         Work::Pack => {

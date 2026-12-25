@@ -97,14 +97,13 @@ async fn it_will_not_start_without_what_it_needs() {
                 ("GRATEFUL_TOKEN_KEY", key),
                 ("GRATEFUL_SLACK_BOT_TOKEN", "xoxb-fake-secret"),
             ],
-            "GRATEFUL_SLACK_REPOS",
+            "GRATEFUL_SLACK_TEAM",
         ),
         (
             &[
                 ("GRATEFUL_INSTALL_TOKEN", token),
                 ("DATABASE_URL", "postgres://x/y"),
                 ("GRATEFUL_TOKEN_KEY", key),
-                ("GRATEFUL_SLACK_REPOS", "org/site,org/api"),
                 ("GRATEFUL_SLACK_TEAM", "T1"),
                 ("GRATEFUL_SLACK_OWNER", "U1"),
                 ("GRATEFUL_SLACK_APP_TOKEN", "xapp-fake-secret"),

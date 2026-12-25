@@ -258,7 +258,7 @@ impl App {
             None => run.title.clone(),
         };
         let marked = run.clone();
-        let (app, managed, plain) = (cx.entity().downgrade(), run.id.clone(), run.is_plain());
+        let (app, managed, plain) = (cx.entity().downgrade(), run.id.clone(), run.plain);
         let theme = cx.theme();
         let several = self.panes.on;
         // A thin line marks those in a pane.
@@ -610,6 +610,7 @@ mod tests {
             },
             title: id.into(),
             source: source.into(),
+            plain: source == NO_FOLDER,
             folder: (place == Place::Here && source != NO_FOLDER).then_some(folder),
             workspace: None,
             worktree: None,

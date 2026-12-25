@@ -2,17 +2,17 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use runner_core::event::{Answer, Event};
 use slack_kit::context::Task;
 use sqlx::{Sqlite, Transaction};
 use tokio_util::sync::CancellationToken;
 
 use super::{Link, Local, Start};
-use crate::Run;
 use crate::db::{Db, NewRun};
 use crate::git::Repo;
 use crate::worktree::{Source, head_at_root};
+use crate::{Run, Service, Worktree};
 
 pub(super) async fn validate_folder(folder: &Path) -> bool {
     let Ok(repo) = Repo::of(folder).await else {
@@ -52,10 +52,8 @@ impl Local {
             Path::new(&run_id).file_name() == Some(std::ffi::OsStr::new(&run_id)),
             "Invalid run ID."
         );
-        let folder = self
-            .folder(start.repo)
-            .context("No such selected repository.")?;
-        let prompt = crate::checked(Some(folder), start.message.request)?;
+        let folder = start.checkout.map(|(folder, _)| folder);
+        let prompt = crate::checked(folder, start.message.request)?;
         let (model, effort) = match start.choice {
             Some(choice) => (choice.model, choice.effort),
             None => (
@@ -69,57 +67,68 @@ impl Local {
             "choose how hard the model thinks"
         );
 
-        // The task making the copy owns its cleanup even if the listener stops.
         let key = self.key.clone();
         let owner = self.config.owner.clone();
         let channel = start.channel.to_owned();
         let thread = start.thread.to_owned();
         let ts = start.ts.map(str::to_owned);
         let background = start.message.background;
-        self.service
-            .run_in_copy(
-                folder,
-                Source::Committed(start.branch.to_owned()),
-                |_| {},
-                move |service, workspace, worktree| async move {
-                    let mut tx = claim(&service.0.db, &key, id).await?;
-                    let new = NewRun {
-                        id: run_id,
-                        workspace: &workspace,
-                        worktree: Some(&worktree),
-                        plain: false,
-                        model: &model,
-                        effort: effort.as_deref(),
-                        prompt: &prompt,
-                        background,
-                    };
-                    let run = Db::create_in(&mut tx, new).await?;
-                    sqlx::query(
-                        "UPDATE slack_runs SET current_run=0
-                         WHERE installation=? AND channel=? AND thread=? AND current_run=1",
-                    )
-                    .bind(&key)
-                    .bind(&channel)
-                    .bind(&thread)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "INSERT INTO slack_runs(run_id,installation,channel,thread,last_message,requester)
-                         VALUES(?,?,?,?,?,?)",
-                    )
-                    .bind(&run.id)
-                    .bind(&key)
-                    .bind(channel)
-                    .bind(thread)
-                    .bind(ts)
-                    .bind(owner)
-                    .execute(&mut *tx)
-                    .await?;
-                    tx.commit().await?;
-                    Ok(run)
-                },
+        let create = move |service: Service, workspace: String, worktree: Option<Worktree>| async move {
+            let mut tx = claim(&service.0.db, &key, id).await?;
+            let new = NewRun {
+                id: run_id,
+                workspace: &workspace,
+                worktree: worktree.as_ref(),
+                plain: worktree.is_none(),
+                model: &model,
+                effort: effort.as_deref(),
+                prompt: &prompt,
+                background,
+            };
+            let run = Db::create_in(&mut tx, new).await?;
+            sqlx::query(
+                "UPDATE slack_runs SET current_run=0
+                 WHERE installation=? AND channel=? AND thread=? AND current_run=1",
             )
+            .bind(&key)
+            .bind(&channel)
+            .bind(&thread)
+            .execute(&mut *tx)
             .await?;
+            sqlx::query(
+                "INSERT INTO slack_runs(run_id,installation,channel,thread,last_message,requester)
+                 VALUES(?,?,?,?,?,?)",
+            )
+            .bind(&run.id)
+            .bind(&key)
+            .bind(channel)
+            .bind(thread)
+            .bind(ts)
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(run)
+        };
+        if let Some((folder, branch)) = start.checkout {
+            let create = |service, workspace, copy| create(service, workspace, Some(copy));
+            let source = Source::Committed(branch.to_owned());
+            self.service
+                .run_in_copy(folder, source, |_| {}, create)
+                .await?;
+        } else {
+            // Like run_in_copy, finish the commit and launch or clean up even
+            // if the listener stops while SQLite is writing.
+            let service = self.service.clone();
+            self.service
+                .0
+                .tasks
+                .spawn(async move {
+                    let create = |workspace| create(service.clone(), workspace, None);
+                    service.run_without_folder(create).await
+                })
+                .await??;
+        }
         Ok(())
     }
 
@@ -158,7 +167,7 @@ impl Local {
              WHERE installation=? AND run_id=? AND current_run=1
                AND channel=? AND thread=? AND requester=?
                AND EXISTS (SELECT 1 FROM runs WHERE id=slack_runs.run_id
-                           AND worktree IS NOT NULL AND status<>'moved')",
+                           AND (worktree IS NOT NULL OR plain) AND status<>'moved')",
         )
         .bind(ts)
         .bind(&self.key)
@@ -204,7 +213,7 @@ impl Local {
              JOIN runs r ON r.id=s.run_id
              WHERE s.installation=? AND s.run_id=? AND s.current_run=1
                AND s.channel=? AND s.thread=? AND s.requester=?
-               AND r.asks=? AND r.worktree IS NOT NULL AND r.status<>'moved'
+               AND r.asks=? AND (r.worktree IS NOT NULL OR r.plain) AND r.status<>'moved'
                AND json_extract(e.body,'$.type') IS NOT 'subagent'
              ORDER BY e.seq DESC LIMIT 1",
         )

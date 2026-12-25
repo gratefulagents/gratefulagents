@@ -96,14 +96,14 @@ impl Integrations {
                 Place::Here,
                 "slack-mac",
                 "This Mac",
-                "Works in your folders while this Mac is awake. Only you can use it.",
+                "Works while this Mac is awake. Only you can use it.",
             ))
             .child(div().h_px().bg(cx.theme().border))
             .child(row(
                 Place::Cloud,
                 "slack-cloud",
                 "Cloud",
-                "Works on GitHub repositories, also while this Mac sleeps. Teammates can ask, and you approve.",
+                "Works even while this Mac sleeps. Teammates can ask, and you approve.",
             ))
     }
 
@@ -138,18 +138,14 @@ impl Integrations {
     }
 
     fn unconnected(&self, cx: &Cx) -> Div {
-        let what = match self.place() {
-            Place::Here => "a folder",
-            Place::Cloud => "a repository",
-        };
         v_flex()
             .gap(px(22.))
             .child(
                 v_flex()
                     .gap_3()
-                    .child(words(format!(
-                        "You make a Slack app of your own from a link, paste its two tokens here, and choose {what} for it to work on. No public address is needed."
-                    )))
+                    .child(words(
+                        "Create a Slack app from a link and paste its two tokens here. You don’t need a public address or a repository."
+                    ))
                     .child(
                         h_flex().child(
                             Button::new("setup-slack")
@@ -464,9 +460,10 @@ fn facts(place: Place, status: &Status, config: &Config, cx: &App) -> Div {
         1 => Some("1 person can ask for work".to_owned()),
         n => Some(format!("{n} people can ask for work")),
     };
-    let from = match config.branch.as_str() {
-        "HEAD" if place == Place::Here => "your current commit",
-        branch => branch,
+    let start = match config.branch.as_str() {
+        _ if repos.is_empty() => "Start in an empty folder".into(),
+        "HEAD" if place == Place::Here => "Start from your current commit".into(),
+        branch => format!("Start from {branch}"),
     };
     v_flex()
         .border_t_1()
@@ -481,14 +478,16 @@ fn facts(place: Place, status: &Status, config: &Config, cx: &App) -> Div {
             vec![or(&status.owner_name, &config.owner)],
             cx,
         ))
-        .child(fact(
-            match place {
-                Place::Here => "Folders",
-                Place::Cloud => "Repositories",
-            },
-            repos,
-            cx,
-        ))
+        .children((!repos.is_empty()).then(|| {
+            fact(
+                match place {
+                    Place::Here => "Folders",
+                    Place::Cloud => "Repositories",
+                },
+                repos,
+                cx,
+            )
+        }))
         .child(fact(
             "Answers in",
             if config.channels.is_empty() {
@@ -513,7 +512,7 @@ fn facts(place: Place, status: &Status, config: &Config, cx: &App) -> Div {
         .children(teammates.map(|who| fact("Teammates", vec![who], cx)))
         .child(fact(
             "New runs",
-            vec![format!("Start from {from} with {}", config.model)],
+            vec![format!("{start} with {}", config.model)],
             cx,
         ))
 }

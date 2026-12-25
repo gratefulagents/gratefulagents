@@ -14,9 +14,16 @@ pub async fn welcome(web: &Web, owner: &str, place: &str, repo: &str) -> anyhow:
         .await?;
     let dm = field(&dm["channel"], "id");
     anyhow::ensure!(identifier(dm, "D"), "Could not open the owner's Slack DM");
+    let start = if repo.is_empty() {
+        "Send me a task here. Each run starts in an empty folder. To work on a repository, ask me to clone it and include the URL.".into()
+    } else {
+        format!(
+            "Send me a task here and I’ll work on *{}*. To look around first, try: `Explain the main parts of this repository. Don't change any files.`",
+            escaped(repo)
+        )
+    };
     let text = format!(
-        "gratefulagents is connected to your {place}. Send me a task here and I’ll work on *{}*. Reply in its thread to steer it.\nTo look around first, try: `Explain the main parts of this repository. Don't change any files.`\nSend `!help` to see what else I can do.",
-        escaped(repo)
+        "gratefulagents is connected to your {place}. {start}\nReply in its thread to steer it. Send `!help` to see what else I can do."
     );
     web.post(dm, "", &text, vec![]).await?;
     Ok(())
@@ -47,7 +54,9 @@ pub fn feedback(run: &Run, seq: i64, private: bool) -> Vec<Value> {
         "positive_button":{"text":literal("Helpful"),"value":format!("{}:{seq}:yes",run.id)},
         "negative_button":{"text":literal("Not helpful"),"value":format!("{}:{seq}:no",run.id)}}]}),
     ];
-    if private {
+    if private && run.repo.is_empty() {
+        blocks.push(json!({"type":"actions","elements":[button("resume","Follow up",&run.id)]}));
+    } else if private {
         blocks.push(json!({"type":"actions","elements":[button("changes","Review changes",&run.id),button("resume","Follow up",&run.id),button("test","Run tests",&run.id),button("pr","Draft PR",&run.id)]}));
     }
     blocks
@@ -84,7 +93,7 @@ pub fn card(
         Status::Failed => "Failed",
         _ => "Stopped",
     };
-    let heading = if private {
+    let heading = if private && !run.repo.is_empty() {
         format!(
             "{label}  ·  {} on {}",
             run.repo.trim_start_matches("https://github.com/"),
@@ -145,7 +154,14 @@ pub fn card(
         json!({"type":"plan","title":heading,"tasks":steps})
     }];
     if private && (asking || status == Status::Running) {
-        blocks.push(json!({"type":"actions","elements":[button("stop","Stop",&run.id),button("resume","Steer",&run.id),button("changes","Review changes",&run.id)]}));
+        let mut buttons = vec![
+            button("stop", "Stop", &run.id),
+            button("resume", "Steer", &run.id),
+        ];
+        if !run.repo.is_empty() {
+            buttons.push(button("changes", "Review changes", &run.id));
+        }
+        blocks.push(json!({"type":"actions","elements":buttons}));
     }
     (heading, blocks)
 }
@@ -153,6 +169,28 @@ pub fn card(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_cards_without_a_repository_keep_only_the_run_controls() {
+        let run: Run = serde_json::from_value(json!({
+            "id":"run", "title":"Clone the project", "repo":"", "branch":"",
+            "model":"gpt-test", "status":"running", "updated_at":0
+        }))
+        .unwrap();
+        let (heading, blocks) = card(&run, &[], true, false, run.status);
+        assert_eq!(heading, "gratefulagents  ·  Working");
+        assert_eq!(
+            blocks[1]["elements"],
+            json!([
+                button("stop", "Stop", "run"),
+                button("resume", "Steer", "run")
+            ])
+        );
+        assert_eq!(
+            feedback(&run, 1, true)[1]["elements"],
+            json!([button("resume", "Follow up", "run")])
+        );
+    }
 
     #[test]
     fn a_paused_provider_turn_is_not_a_final_answer() {

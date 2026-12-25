@@ -19,7 +19,8 @@ Setup is a checklist with one step open at a time. **Change** reopens a finished
 2. **Copy its app token.** On the app’s **Basic Information** page, under **App-Level Tokens**, generate a token with `connections:write` and `authorizations:read`. It starts with `xapp-`. Paste tokens in Settings, never in a chat.
 3. **Install it and copy the bot token.** **Open OAuth & Permissions** goes to the app’s page. Choose **Install to Workspace**, allow it and copy the **Bot User OAuth Token**, which starts with `xoxb-`. **Check tokens** tries both with Slack, including Socket Mode, and shows the workspace.
 4. **Choose yourself.** Pick your name from the workspace’s members. This person can operate the installation. In a large workspace the list isn’t complete: paste your member ID instead, from your Slack profile under **More → Copy member ID**. A server from before this version asks for the ID too.
-5. **Choose what it can work on.** On **This Mac**, tick a recent folder or choose the top folder of a Git repository with at least one commit. Give folders distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or type `owner/name`. With several, one is used by default.
+5. **Choose what it can work on.** Repositories are optional. Leave the list empty to start each new run in its own empty folder. To work on a project, ask the agent to clone it in your Slack message.
+   - For automatic checkout on **This Mac**, tick a recent folder or choose the top folder of a Git repository with at least one commit. Give folders distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or type `owner/name`. With several, one is used by default.
    - **Also use it in channels** is optional. Without it the app answers in your DMs only. Invite the bot to a channel first, then **Refresh channels** and tick it, or type its ID. With more than one repository, each ticked channel shows the one its runs work in: choose another there. gratefulagents verifies membership and rejects externally shared channels on save. Answers in channels are drafts for your private review unless you choose otherwise. On Cloud, choose here which teammates can ask for work.
    - **More options** has the branch, model, reasoning effort, thread timeout, Slack Code and the user token for `!search`. Choose a model from the accounts signed in at this destination, or type its ID. **Refresh models** checks the providers again. Choose a reasoning level for that model or **Model default** to leave it up to the provider.
 
@@ -35,6 +36,10 @@ If Settings says **Managed by your server deployment**, the deployment controls 
 
 ## Try a task
 
+**Without a repository:** DM `Clone https://github.com/acme/api and explain how to run its tests.` Replace the example URL with your own. Reply in the same thread to keep working in that folder. The clone belongs to that run, not the Slack settings. It doesn't automatically load repository-specific setup or secrets, enable the built-in diff or track PRs. Ask for a diff in the thread if you need one. The usual permissions apply. Never paste a token into a prompt.
+
+**With a default repository:**
+
 1. DM gratefulagents: `Reproduce the sign-in timeout. Add a regression test and fix it. Don't push yet.` This uses the default repository. To choose another, add `repo=api branch=main` for a local folder named `api`, or `repo=acme/api branch=main` for Cloud. Use **New run** in Home for folder names with spaces. Attach a screenshot or a small log if useful.
 2. Reply **in that thread**: `It only happens after the reset link expires.` The runner picks up the correction at the next opportunity. You can stop it without losing the run.
 3. Open **Review changes**. Add a follow-up in the diff, or use **Run tests**. gratefulagents sends permission requests privately when the normal reviewer needs you.
@@ -44,7 +49,7 @@ If Settings says **Managed by your server deployment**, the deployment controls 
 
 ## Alternative: manage Slack in the deployment
 
-1. First verify a cloud run can check out the intended GitHub repository in gratefulagents. Configure the [cloud sign-in for the selected model](../PROVIDERS.md), GitHub token, repository environment and tools there. Use the narrowest GitHub permissions you need.
+1. Configure the [cloud sign-in for the selected model](../PROVIDERS.md). For automatic checkout, verify a cloud run can check out the intended GitHub repository. Configure any GitHub token, repository environment and tools there. Use the narrowest GitHub permissions you need.
 2. In [Slack app management](https://api.slack.com/apps), create an internal app **From a manifest** using [deploy/slack-manifest.yaml](../deploy/slack-manifest.yaml). Pick the owner's workspace. The manifest enables Agent view, Home, two shortcuts, events, interactivity and Socket Mode. No public callback, signing secret or global slash command is needed. If not using Slack Code, you can remove `features.code_channels` and the `code_channels:manage` bot scope before installing.
 3. Under **Basic Information → App-Level Tokens**, generate an app token with **both** `connections:write` and `authorizations:read`. Under **OAuth & Permissions**, install the app and obtain the bot token. Reinstall after changing scopes. Use the same app for both tokens. Don't share its Socket Mode connection with another deployment.
 4. Store the tokens through your secret manager in a Kubernetes Secret **in the server's release namespace**, not the runner namespace. Use the keys below. Don't put tokens in shell arguments, Helm values, Git, chat or a run.
@@ -55,7 +60,7 @@ slack:
   existingSecret: gratefulagents-slack
   team: T0123456789
   owner: U0123456789
-  repos: [acme/api, acme/web]
+  repos: []  # Optional. For automatic checkout: [acme/api, acme/web]
   branch: main
   # Start DM-only. To add a channel, invite the app there and list its ID.
   channels: []
@@ -82,7 +87,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | Helm `slack.` field | Environment suffix | Meaning |
 | --- | --- | --- |
 | `team`, `owner` | `TEAM`, `OWNER` | Required workspace and owner IDs. Verify the owner carefully: this person can operate the installation. |
-| `repos` | `REPOS` | Required, 1–100 GitHub `owner/name` pairs. The first is the default checkout. |
+| `repos` | `REPOS` | Optional, up to 100 GitHub `owner/name` pairs. The first is the default checkout. Leave the list empty or omit the variable to start in an empty folder. |
 | `branch` | `BRANCH` | Default base branch, `main` unless set. Must exist in the selected repo. |
 | `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` model needs a shared Claude sign-in on the server. |
 | `channels` | `CHANNELS` | Internal channel IDs (`C…` or `G…`) where the app may work. Invite the bot as well. No Slack Connect or group DMs. |
@@ -94,9 +99,9 @@ The chart injects these into the **server only**. Without Helm, use the environm
 
 ## In Slack
 
-**Start or continue.** A new top-level DM or `@gratefulagents` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current checkout. Use a separate thread for parallel work.
+**Start or continue.** A new top-level DM or `@gratefulagents` mention in a connected channel starts a run. Mention the app inside an existing thread to start there. Reply in that thread without mentioning it again. After the idle window, a fresh DM request or a new mention starts another run; a running or waiting run stays connected. Each thread has one current workspace. Use a separate thread for parallel work.
 
-**Home.** The owner sees up to ten Slack runs, active ones first, with thread links, repository, branch, status, PRs and a draft count. Choose **New run** to pick the repository and base branch, **Steer** or **Resume** to send instructions, **Stop** to interrupt, or **DM me an update** to recover a pending decision. Resuming a run displaced by a newer one opens a fresh private thread. Check the destination shown on follow-up forms for channel runs.
+**Home.** The owner sees up to ten Slack runs, active ones first, with thread links, status, a draft count and any attached repository, branch and PRs. Choose **New run** to enter a task and, if configured, pick the repository and base branch. Use **Steer** or **Resume** to send instructions, **Stop** to interrupt, or **DM me an update** to recover a pending decision. Resuming a run displaced by a newer one opens a fresh private thread. Check the destination shown on follow-up forms for channel runs.
 
 **Shortcuts.** **New gratefulagents run** opens the same form anywhere in Slack. **Work on this privately** on a message in an allowed channel opens a task form with the message in a separate, editable background field. Check both fields before submitting. The new run goes to your DM, not the original channel.
 
@@ -109,7 +114,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `!new repo=acme/web branch=release/v2 model=opus Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. The [options](#options-in-a-message) work only on new runs. |
 | `!aside …` or `(aside) …` | Leave a note for people. gratefulagents ignores it, including on later history reads. |
 | `!models` | Owner DM only. Refresh the models and reasoning levels available at this destination without starting a run. |
-| `!runs` → `!link RUN_ID` | Owner DM only. Find eligible runs at this destination and link an unlinked one in a new DM thread. On Mac, only separate worktrees of selected folders qualify, never runs in your original checkout. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
+| `!runs` → `!link RUN_ID` | Owner DM only. Find recent runs and link an unlinked one in a new DM thread. Only runs in configured repositories can be linked. On Mac, they must be separate worktrees, never your original checkout. Runs without a repository appear only if they started through this Slack connection. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
 | `!read #incidents What changed just before the timeout?` | Owner DM only. Choose a Slack channel mention or paste its ID. Include excerpts from up to 15 recent messages in an allowed channel as background **in the saved run**. Omit the question for a summary. |
 | `!search timeout after:2026-12-01` | Optional, owner DM only. Return up to 15 ephemeral links to matching public messages, newest first. Does not send the results to the model or create a run. |
 | `!code repo=acme/api Fix the timeout` | Optional, owner DM only. Start a dedicated private Slack Code channel. Use `!archive` there when idle. |
@@ -120,8 +125,8 @@ Add these to the message that starts a run, in any order. Inside backticks they 
 
 | Option | What it does |
 | --- | --- |
-| `repo=acme/web` | Work there instead of the channel's repository or the default. A bare name works when only one repository has it. |
-| `branch=release/v2` | Start from this branch. |
+| `repo=acme/web` | Pick a configured repository instead of the channel's repository or the default. A bare name works when only one repository has it. To clone a different project, ask in the task instead. |
+| `branch=release/v2` | Start from this branch of a configured repository. |
 | `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-` or `claude-` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
 | `effort=high` | Owner only. Set reasoning effort for this run, with or without `model=`. Use a level shown by `!models`, or `effort=default` to use the model’s own level. |
 

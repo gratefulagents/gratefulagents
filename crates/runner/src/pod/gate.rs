@@ -84,7 +84,7 @@ pub struct Turn {
     /// The reviewer's.
     pub model: RunModel<RunnerClient>,
     pub workspace: PathBuf,
-    /// The repository and branch the run started from.
+    /// The repository and branch the run started from, if any.
     pub repo: String,
     pub branch: String,
     pub said: Said,
@@ -527,6 +527,15 @@ impl Shared {
 impl Turn {
     /// What gratefulagents tells the reviewer of where the run works.
     fn about(&self) -> String {
+        if self.repo.is_empty() && self.branch.is_empty() {
+            return "This run started without a repository, on a cloud machine of its own. A \
+                    command is trying to write to GitHub with the user's token. Asking to clone \
+                    or read a repository is not permission to write to it. Allow a push to a \
+                    new branch for changes the user asked for in that repository unless they \
+                    or their instructions said otherwise. Every other change on GitHub needs \
+                    the user's own word."
+                .into();
+        }
         format!(
             "This run works in the cloud, in a clone of {repo} made from its branch {branch}, on \
              a machine of its own where commands run without a sandbox. They cannot write to \
@@ -698,6 +707,10 @@ fn short(id: &str) -> &str {
 /// Whether `new` keeps all of `old`'s history, as the clone in `workspace`
 /// knows it. None if it does not have both.
 async fn kept(workspace: &Path, old: &str, new: &str) -> Option<bool> {
+    // A command may be pushing from a clone in a subfolder.
+    if !workspace.join(".git").exists() {
+        return None;
+    }
     let status = tokio::process::Command::new("git")
         .args([
             "-c",

@@ -91,9 +91,6 @@ fn folder(text: &str) -> bool {
 /// Check again when building the update. A saved or discovered selection
 /// hasn't necessarily gone through the manual entry field.
 pub(super) fn validate(place: Place, repos: &[String]) -> Result<(), &'static str> {
-    if repos.is_empty() {
-        return Err("Choose at least one repository.");
-    }
     match place {
         Place::Cloud if !repos.iter().all(|id| repository(id)) => {
             Err("Enter each GitHub repository as owner/repo.")
@@ -545,7 +542,7 @@ impl Chooser {
                     Some("Reading your repositories…")
                 } else if github.problem.is_some() {
                     Some("Couldn’t list your GitHub repositories. Type owner/repo instead.")
-                } else if github.token == Some(false) {
+                } else if github.token == Some(false) && !self.selected.is_empty() {
                     Some(
                         "Type a public repository as owner/repo. To list yours, add a GitHub token under Cloud.",
                     )
@@ -705,6 +702,14 @@ mod tests {
         assert!(validate(Place::Cloud, &mixed).is_err());
         assert!(validate(Place::Here, &mixed[1..]).is_ok());
         assert!(validate(Place::Cloud, &mixed[..1]).is_ok());
+    }
+
+    #[test]
+    fn a_connection_can_start_without_a_checkout() {
+        for place in [Place::Here, Place::Cloud] {
+            assert!(validate(place, &[]).is_ok());
+            assert!(validate(place, &[String::new()]).is_err());
+        }
     }
 
     #[test]

@@ -1,15 +1,17 @@
 //! Slack Home, owner DMs, shortcuts and the controls they open.
 
+use std::collections::HashMap;
+
 use anyhow::{Context, Result, ensure};
 use api::{Run, Status};
 use serde_json::{Value, json};
 use slack_kit::actions::{self, Interaction};
-use slack_kit::{
-    button, code, context, escaped, field, identifier, literal, sensitive, valid_branch, views,
-};
+use slack_kit::{button, code, context, escaped, field, identifier, literal, sensitive, views};
 use uuid::Uuid;
 
 use super::{Link, Local, Start, run};
+
+const NO_CHANGES: &str = "This run started without a repository, so I don’t track changes. Ask me to review the files in this thread instead.";
 
 impl Local {
     pub(super) async fn slash(&self, p: &Value, ack: &mut Value) -> Result<()> {
@@ -74,8 +76,8 @@ impl Local {
         let run = if link.current_run {
             self.checked(&link).await?
         } else {
-            ensure!(link.requester == self.owner);
-            self.project(self.service.0.db.run(id).await?.context("No such run")?)?
+            let run = self.service.0.db.run(id).await?.context("No such run")?;
+            self.available(run, Some(&link))?
         };
         Ok((link, run))
     }
@@ -89,6 +91,9 @@ impl Local {
             "resume" | "changes" | "test" | "pr" => {
                 let (link, run) = self.owned(value).await?;
                 if a["action_id"] == "changes" {
+                    if run.repo.is_empty() {
+                        return self.dm(NO_CHANGES).await;
+                    }
                     let loading = json!({"type":"modal","title":literal("Review changes"),"close":literal("Close"),
                         "blocks":[{"type":"section","text":literal("Reading changes from the worktree on your Mac…")}]});
                     let opened = self
@@ -129,7 +134,7 @@ impl Local {
                 let repo = self
                     .repo_for(field(&p["channel"], "id"))
                     .and_then(super::alias);
-                let mut view = views::new_run(&self.aliases(), repo, &self.branch);
+                let mut view = views::new_run(&self.aliases(), repo, self.base());
                 if p["type"] == "message_action" {
                     let channel = field(&p["channel"], "id");
                     self.channel(channel, false).await?;
@@ -173,7 +178,7 @@ impl Local {
             "new" => {
                 let repo = field(job, "repo");
                 let branch = field(job, "branch");
-                ensure!(self.folder(repo).is_some() && valid_branch(branch) && !sensitive(branch));
+                let checkout = self.checkout(repo, branch).map_err(anyhow::Error::msg)?;
                 let mut message = context::Task::from(task);
                 let source = field(job, "source");
                 if !source.is_empty() {
@@ -191,8 +196,7 @@ impl Local {
                         channel: &self.im,
                         thread: &thread,
                         ts: None,
-                        repo,
-                        branch,
+                        checkout,
                         choice: None,
                         message,
                     },
@@ -256,7 +260,7 @@ impl Local {
         let mut runs = Vec::new();
         for link in links {
             if let Some(run) = self.service.0.db.run(&link.run_id).await?
-                && let Ok(run) = self.project(run)
+                && let Ok(run) = self.available(run, Some(&link))
             {
                 let prs = self.summary(&link.run_id).await?;
                 runs.push(views::Entry {
@@ -274,7 +278,7 @@ impl Local {
         let drafts:i64=sqlx::query_scalar("SELECT count(*) FROM slack_drafts d JOIN slack_runs s USING(run_id)
             WHERE s.installation=? AND d.resolved IS NULL AND s.channel=d.channel AND s.thread=d.thread")
             .bind(&self.key).fetch_one(self.pool()).await?;
-        let view = views::home(&self.aliases(), &self.branch, &runs, drafts);
+        let view = views::home(&self.aliases(), self.base(), &runs, drafts);
         self.web
             .call("views.publish", json!({"user_id":self.owner,"view":view}))
             .await?;
@@ -331,6 +335,7 @@ impl Local {
                 self.dm("This only works in an idle Slack Code channel.")
                     .await
             }
+            "!changes" if run.repo.is_empty() => self.private(&self.im, thread, NO_CHANGES).await,
             "!changes" => {
                 let block = json!({"type":"section","text":literal(&run.title),"accessory":button("changes","Review changes",&run.id)});
                 self.web
@@ -345,11 +350,14 @@ impl Local {
                     format!("{:?}", run.status)
                 };
                 let prs = self.summary(&run.id).await?;
+                let target = if run.repo.is_empty() {
+                    "No repository selected".into()
+                } else {
+                    format!("{} · {}", escaped(&run.repo), escaped(&run.branch))
+                };
                 let text = format!(
-                    "*{}* · {status}\nThis Mac · {} · {} · {}\n`{}`{prs}",
+                    "*{}* · {status}\nThis Mac · {target} · {}\n`{}`{prs}",
                     escaped(&run.title),
-                    escaped(&run.repo),
-                    escaped(&run.branch),
                     escaped(&run.model),
                     run.id
                 );
@@ -361,9 +369,19 @@ impl Local {
     }
 
     pub(super) async fn list_runs(&self) -> Result<()> {
-        let mut text = String::from(
-            "*Recent runs on this Mac* · Send `!link RUN_ID` in a new DM to connect an unlinked worktree.",
-        );
+        let mut text = String::from("*Recent runs on this Mac*");
+        if !self.repos.is_empty() {
+            text.push_str(" · Send `!link RUN_ID` in a new DM to connect an unlinked worktree.");
+        }
+        let plain: Vec<Link> = sqlx::query_as(
+            "SELECT s.* FROM slack_runs s JOIN runs r ON r.id=s.run_id
+             WHERE s.installation=? AND s.requester=? AND r.plain",
+        )
+        .bind(&self.key)
+        .bind(&self.owner)
+        .fetch_all(self.pool())
+        .await?;
+        let links: HashMap<_, _> = plain.iter().map(|l| (l.run_id.as_str(), l)).collect();
         for run in self
             .service
             .0
@@ -371,7 +389,10 @@ impl Local {
             .runs()
             .await?
             .into_iter()
-            .filter_map(|r| self.project(r).ok())
+            .filter_map(|r| {
+                let link = links.get(r.id.as_str()).copied();
+                self.available(r, link).ok()
+            })
             .take(10)
         {
             text.push_str(&format!(
@@ -385,6 +406,9 @@ impl Local {
     }
 
     pub(super) async fn attach(&self, id: i64, thread: &str, target: &str) -> Result<()> {
+        if self.repos.is_empty() {
+            return self.dm("To link a worktree, first choose its repository in Slack settings on your Mac.").await;
+        }
         let target = target.trim_matches('`');
         if Uuid::parse_str(target).is_err()
             || !self
@@ -393,14 +417,14 @@ impl Local {
                 .db
                 .run(target)
                 .await?
-                .is_some_and(|r| self.project(r).is_ok())
+                .is_some_and(|r| self.available(r, None).is_ok())
         {
             return self.dm("Copy a local worktree run ID from !runs.").await;
         }
         let mut tx = run::claim(&self.service.0.db, &self.key, id).await?;
         let linked=sqlx::query("INSERT INTO slack_runs(run_id,installation,requester,channel,thread,seen)
              SELECT id,?,?,?, ?,coalesce((SELECT max(seq) FROM events WHERE run_id=r.id),0)
-             FROM runs r WHERE id=? AND status<>'moved' AND worktree IS NOT NULL ON CONFLICT DO NOTHING")
+             FROM runs r WHERE id=? AND status<>'moved' AND worktree IS NOT NULL AND NOT plain ON CONFLICT DO NOTHING")
             .bind(&self.key).bind(&self.owner).bind(&self.im).bind(thread).bind(target).execute(&mut *tx).await?;
         tx.commit().await?;
         let note = if linked.rows_affected() == 1 {

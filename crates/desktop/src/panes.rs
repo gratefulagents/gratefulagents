@@ -973,7 +973,7 @@ impl App {
                     .child(close),
             );
         let (app, managed) = (cx.entity().downgrade(), run.clone());
-        let plain = listed.is_some_and(Listed::is_plain);
+        let plain = listed.is_some_and(|run| run.plain);
         h_flex()
             .id("head")
             .group("head")

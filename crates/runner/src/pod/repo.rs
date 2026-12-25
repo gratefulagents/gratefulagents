@@ -1,4 +1,5 @@
-//! The run's repository, cloned once into the work folder, the run's disk.
+//! The run's workspace on its own disk. It starts empty, or with one clone
+//! of the repository the user chose.
 //!
 //! The address comes from the user and the repository from anyone, so the
 //! clone takes nothing from either but files: https to a public address only,
@@ -35,15 +36,21 @@ const SIZE: u64 = 4 << 30;
 /// Waits before trying again after a failure that may pass.
 const AGAIN: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
 
-/// The clone the agent works in.
-pub struct Workspace {
-    pub path: PathBuf,
-    /// How many of the run's events were saved before the clone was made.
-    /// Any work they record was done in another copy.
-    pub cloned_after: usize,
+/// Like `cloned-after`, but for a run that started without a repository.
+pub const PLAIN: &str = "plain-after";
+
+pub fn plain(run: &Run) -> bool {
+    run.repo.is_empty() && run.branch.is_empty()
 }
 
-/// Where the clone is in `work`.
+/// The folder the agent works in.
+pub struct Workspace {
+    pub path: PathBuf,
+    /// How many events were saved before this workspace was made.
+    pub made_after: usize,
+}
+
+/// Where the workspace is in `work`, apart from the runner's own files.
 pub fn path(work: &Path) -> PathBuf {
     work.join("repo")
 }
@@ -53,7 +60,7 @@ pub fn prepared(work: &Path) -> bool {
     work.join("cloned-after").is_file() && path(work).is_dir()
 }
 
-/// The clone in `work`, made now if there is none yet, when the run has
+/// The workspace in `work`, made now if there is none yet, when the run has
 /// `events` saved, with the files of `pack` if the run moved here with them.
 /// A failure says what the user can do about it.
 pub async fn prepare(
@@ -65,12 +72,24 @@ pub async fn prepare(
     pack: Option<&Pack>,
 ) -> Result<Workspace, String> {
     let path = path(work);
-    let marker = work.join("cloned-after");
+    let plain = plain(run);
+    let marker = work.join(if plain { PLAIN } else { "cloned-after" });
+    if plain && (path.is_symlink() || marker.is_symlink()) {
+        return Err("The run's folder or its record on disk was replaced with a link.".into());
+    }
     let made = std::fs::read_to_string(&marker)
         .ok()
         .and_then(|after| after.trim().parse().ok());
-    if let Some(cloned_after) = made.filter(|_| path.is_dir()) {
-        return Ok(Workspace { path, cloned_after });
+    if let Some(made_after) = made.filter(|_| path.is_dir()) {
+        return Ok(Workspace { path, made_after });
+    }
+    if plain {
+        // Even without the marker, keep any files or clones the agent made.
+        let made_after = if path.is_dir() { 0 } else { events };
+        std::fs::write(&marker, made_after.to_string())
+            .and_then(|()| std::fs::create_dir_all(&path))
+            .map_err(|error| format!("The pod could not prepare the run's folder: {error}"))?;
+        return Ok(Workspace { path, made_after });
     }
     let source = Source::new(&run.repo, &run.branch, test)?;
     let partial = work.join("repo.partial");
@@ -104,7 +123,7 @@ pub async fn prepare(
     written.map_err(|error| local(&error))?;
     Ok(Workspace {
         path,
-        cloned_after: events,
+        made_after: events,
     })
 }
 
@@ -637,7 +656,7 @@ mod tests {
         let made = prepare(&run(public, "master"), 3, work.path(), None, None, None).await;
         let made = made.unwrap_or_else(|why| panic!("{why}"));
         assert!(made.path.join("README").is_file());
-        assert_eq!(made.cloned_after, 3);
+        assert_eq!(made.made_after, 3);
 
         for (repo, branch, why) in [
             (public, "no-such-branch", "has no branch named"),

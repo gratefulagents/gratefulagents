@@ -1,5 +1,7 @@
 //! Open Slack views and process actions through the server inbox.
 
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, ensure};
 use api::work::{Work, Worked};
 use api::{Run, Server, Status};
@@ -125,7 +127,7 @@ impl Slack<'_> {
 
     pub(super) async fn changes(&self, run: &Run) -> Result<Changes> {
         ensure!(
-            self.permitted(run) && run.status != Status::Moved,
+            !run.repo.is_empty() && self.permitted(run) && run.status != Status::Moved,
             "Run unavailable"
         );
         let Worked::Changes { changes } = self.server.ask_work(&run.id, Work::Changes).await?
@@ -174,10 +176,12 @@ impl Slack<'_> {
             "new" => {
                 let repo = field(job, "repo");
                 let branch = field(job, "branch");
-                ensure!(
-                    self.repos.iter().any(|r| r == repo) && valid_branch(branch),
-                    "Checkout unavailable"
-                );
+                let available = if self.repos.is_empty() {
+                    repo.is_empty() && branch.is_empty()
+                } else {
+                    self.repos.iter().any(|r| r == repo) && valid_branch(branch)
+                };
+                ensure!(available, "Checkout unavailable");
                 let mut message = context::Task::from(task);
                 let source = field(job, "source");
                 if !source.is_empty() {
@@ -372,6 +376,9 @@ impl Slack<'_> {
                     .await
             }
             "!archive" => say("This only works in an idle Slack Code channel.").await,
+            "!changes" if owner && run.repo.is_empty() => {
+                say("This run started without a repository. Ask me to show the changes in the folder you cloned.").await
+            }
             "!changes" if owner => {
                 let thread = if link.channel == self.im {
                     &link.thread
@@ -396,12 +403,15 @@ impl Slack<'_> {
                     return say(&status).await;
                 }
                 let prs = pulls::summary(self, link.run_id).await?;
-                let repo = run.repo.trim_start_matches("https://github.com/");
+                let target = if run.repo.is_empty() {
+                    "No repository attached".to_owned()
+                } else {
+                    let repo = run.repo.trim_start_matches("https://github.com/");
+                    format!("{} · {}", escaped(repo), escaped(&run.branch))
+                };
                 let text = format!(
-                    "*{}* · {status}\n{} · {} · {}\n`{}`{prs}",
+                    "*{}* · {status}\n{target} · {}\n`{}`{prs}",
                     escaped(&run.title),
-                    escaped(repo),
-                    escaped(&run.branch),
                     escaped(&run.model),
                     run.id
                 );
@@ -419,14 +429,30 @@ impl Slack<'_> {
     }
 
     pub(super) async fn list_runs(&self) -> Result<()> {
-        let mut text = String::from(
-            "*Recent cloud runs* · Send `!link RUN_ID` in a new DM to connect an unlinked run.",
-        );
+        let mut text = String::from("*Recent cloud runs*");
+        if !self.repos.is_empty() {
+            text.push_str(
+                " · Send `!link RUN_ID` in a new DM to connect an unlinked repository run.",
+            );
+        }
+        // No checkout means there is no repository allowlist to match against.
+        let linked: HashSet<String> = sqlx::query_scalar(
+            "SELECT s.run_id::text FROM slack_runs s JOIN runs r ON r.id=s.run_id
+             WHERE s.team=$1 AND s.bot=$2 AND s.owner=$3 AND r.repo=''",
+        )
+        .bind(&self.team)
+        .bind(&self.bot_id)
+        .bind(&self.owner)
+        .fetch_all(&self.server.0.pool)
+        .await?
+        .into_iter()
+        .collect();
         for run in self
             .server
             .runs()
             .await?
             .iter()
+            .filter(|r| !r.repo.is_empty() || linked.contains(&r.id))
             .filter(|r| self.permitted(r) && r.status != Status::Moved)
             .take(10)
         {
@@ -441,13 +467,20 @@ impl Slack<'_> {
     }
 
     pub(super) async fn attach(&self, id: i64, thread: &str, target: &str) -> Result<()> {
+        if self.repos.is_empty() {
+            return self
+                .dm("To link a cloud run, first choose its repository in Slack settings.")
+                .await;
+        }
         let Ok(run) = Uuid::parse_str(target.trim_matches('`')) else {
             return self.dm("Copy a run ID from !runs.").await;
         };
         let mut tx = self.claim(id).await?;
         let state = runs::lock(&mut tx, run).await?;
         ensure!(
-            self.permitted(&state.run) && state.run.status != Status::Moved,
+            !state.run.repo.is_empty()
+                && self.permitted(&state.run)
+                && state.run.status != Status::Moved,
             "Checkout unavailable"
         );
         let seq = runs::last_seq(&mut tx, run).await?;

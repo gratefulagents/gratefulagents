@@ -20,8 +20,7 @@
 //! The work folder is the run's own disk. A container that starts again, and
 //! a later pod of the same run, find the agent's files as they were left.
 //! Once the run has been unused for long its disk is deleted: the next pod
-//! clones afresh, and the agent is told that earlier changes are gone
-//! ([`note`]).
+//! starts afresh, and the agent is told that earlier changes are gone ([`note`]).
 
 mod confine;
 mod gate;
@@ -431,8 +430,8 @@ struct Ours<'a> {
     bearer: &'a Bearer,
 }
 
-/// Clone the run's repository, if its disk has no clone yet, and let the
-/// agent work in it. An error is the code to exit with.
+/// Prepare the run's workspace and let the agent work in it. An error is
+/// the code to exit with.
 async fn run(
     settings: &Settings,
     client: &RunnerClient,
@@ -452,8 +451,9 @@ async fn run(
             return Err(AGAIN);
         }
     };
+    let plain = repo::plain(&loaded.run);
     // The files a run that moved here came with, for its first clone.
-    let pack = match loaded.moved && !repo::prepared(&settings.work) {
+    let pack = match !plain && loaded.moved && !repo::prepared(&settings.work) {
         true => match client.pack().await {
             Ok(pack) => pack,
             Err(error) if error.code == Code::Replaced => return Ok(()),
@@ -496,10 +496,14 @@ async fn run(
         effort: loaded.run.effort.clone(),
         log: None,
     };
-    let cloned = workspace.is_some();
+    let cloned = !plain && workspace.is_some();
     let workspace = workspace.map_or_else(|| repo::path(&settings.work), |w| w.path);
     let said = Said::default();
-    let environment = loaded.environment.clone().unwrap_or_default();
+    // A clone the agent makes does not get a repository's setup or secrets.
+    let environment = match plain {
+        true => Environment::default(),
+        false => loaded.environment.clone().unwrap_or_default(),
+    };
     let about = about(&loaded, &workspace, &environment, &settings.work);
     let setup = PodSetup::new(
         client.clone(),
@@ -605,16 +609,33 @@ async fn failed(client: &RunnerClient, why: String) -> Result<(), u8> {
 /// What the agent and the reviewer are told of where a run in the cloud
 /// works.
 fn about(loaded: &Loaded, workspace: &Path, environment: &Environment, work: &Path) -> String {
+    let plain = repo::plain(&loaded.run);
+    let start = if plain {
+        "started as an empty folder on a machine of its own. No repository is attached. \
+         Use the folder for files you need. If the user asks you to clone a repository, use \
+         `git clone` in the shell."
+            .to_owned()
+    } else {
+        format!(
+            "is a clone of {}, made from its branch {}, on a machine of its own.",
+            runner_core::tools::visible(&loaded.run.repo),
+            runner_core::tools::visible(&loaded.run.branch),
+        )
+    };
     let mut about = format!(
-        "This run works in the cloud: {} is a clone of {}, made from its branch {}, on a \
-         machine of its own. Commands run there without a sandbox, and nothing they do reaches \
+        "This run works in the cloud: {} {start} \
+         Commands run there without a sandbox, and nothing they do reaches \
          the user's computer. A command you leave running when you finish is stopped with the \
          machine once the run has been idle for a while: wait with write_stdin for any whose \
          result matters, such as a rollout, for up to an hour at a time.",
         workspace.display(),
-        runner_core::tools::visible(&loaded.run.repo),
-        runner_core::tools::visible(&loaded.run.branch),
     );
+    if plain && loaded.github.is_some() {
+        about.push_str(
+            " The GitHub default to commit and push to a new branch applies only to changes \
+             the user asked you to make in a specific repository.",
+        );
+    }
     if !environment.script.trim().is_empty() {
         let log = work.join("outputs").join("setup.log");
         about.push_str(&format!(
@@ -626,12 +647,12 @@ fn about(loaded: &Loaded, workspace: &Path, environment: &Environment, work: &Pa
     about
 }
 
-/// What the agent is told when its workspace is a new clone, while the run's
+/// What the agent is told when its workspace is new, while the run's
 /// events show work done before in a copy that is gone. It is not saved, as
 /// only the agent's own events are, and it changes nothing that was: a
 /// command cut off is still never run again unless the model decides to.
 fn note(loaded: &Loaded, workspace: &repo::Workspace) -> Option<(usize, Event)> {
-    let before = loaded.events.get(..workspace.cloned_after)?;
+    let before = loaded.events.get(..workspace.made_after)?;
     // What was done on the Mac came with the run's files, which every new
     // clone of a run that moved here starts with.
     let moved = before.iter().rposition(|event| {
@@ -647,21 +668,29 @@ fn note(loaded: &Loaded, workspace: &repo::Workspace) -> Option<(usize, Event)> 
     let worked = before
         .iter()
         .any(|event| matches!(event, Event::Assistant { calls, .. } if !calls.is_empty()));
+    if !worked {
+        return None;
+    }
+    let fresh = if repo::plain(&loaded.run) {
+        "a new empty folder. The files from before this point are no longer here.".to_owned()
+    } else {
+        format!(
+            "a fresh clone of {} at branch {}. Files changed before this point were changed in \
+             a copy that no longer exists, so unless that work was pushed, it is not here.",
+            loaded.run.repo, loaded.run.branch,
+        )
+    };
     let text = format!(
-        "[From gratefulagents, not the user] The work goes on in a new place: {} is a fresh clone \
-         of {} at branch {}. Files changed before this point were changed in a copy that no \
-         longer exists, so unless that work was pushed, it is not here. Check the files \
-         before relying on anything done earlier, and redo what is missing if it is still \
-         wanted.",
+        "[From gratefulagents, not the user] The work goes on in a new place: {} is {fresh} \
+         Check the files before relying on anything done earlier, and redo what is missing \
+         if it is still wanted.",
         workspace.path.display(),
-        loaded.run.repo,
-        loaded.run.branch,
     );
-    worked.then_some((workspace.cloned_after, Event::user(text)))
+    Some((workspace.made_after, Event::user(text)))
 }
 
-/// The run's events through the server, with the note about a new clone put
-/// where the clone was made. What the user says is told to the gate too.
+/// The run's events through the server, with the note about a new workspace
+/// put where it was made. What the user says is told to the gate too.
 struct PodStore {
     client: RunnerClient,
     note: Option<(usize, Event)>,

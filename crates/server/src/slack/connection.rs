@@ -114,12 +114,12 @@ fn validate(config: &Config) -> Result<()> {
             "Test the connection with your Slack member ID first.",
         ));
     }
-    if !(1..=100).contains(&config.repos.len())
+    if config.repos.len() > 100
         || !unique(&config.repos)
         || !config.repos.iter().all(|s| repository(s) && !sensitive(s))
     {
         return Err(invalid(
-            "Choose 1–100 different GitHub repositories in owner/name format.",
+            "Choose up to 100 different GitHub repositories in owner/name format.",
         ));
     }
     if !valid_branch(&config.branch) || sensitive(&config.branch) {
@@ -553,9 +553,16 @@ mod tests {
             ..Config::default()
         };
         assert!(validate(&start).is_ok());
+        assert!(
+            validate(&Config {
+                repos: vec![],
+                ..start.clone()
+            })
+            .is_ok()
+        );
         for invalid in [
             Config {
-                repos: vec![],
+                repos: vec![String::new()],
                 ..start.clone()
             },
             Config {

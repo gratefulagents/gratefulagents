@@ -552,7 +552,7 @@ impl App {
             }
             let names = run.map(|run| run.subagent_names.clone());
             let left = run.map(|run| run.commands.clone()).unwrap_or_default();
-            let place = run.map(|run| (SharedString::from(run.place()), run.is_plain()));
+            let place = run.map(|run| (SharedString::from(run.place()), run.plain));
             shown.update(cx, |shown, cx| {
                 shown.subagents.name(&names.unwrap_or_default());
                 let place = place.unwrap_or_else(|| (shown.place.clone(), shown.plain));
@@ -1669,8 +1669,8 @@ impl App {
             None => home && self.copies.chosen().is_some(),
         };
         let plain = match run {
-            Some(run) => run.is_plain(),
-            None => home && self.folder.is_none(),
+            Some(run) => run.plain,
+            None => home && !in_cloud && self.folder.is_none(),
         };
         let doing = run
             .filter(|_| working)
@@ -1771,6 +1771,7 @@ impl App {
                     .when(home, |this| this.pl_2())
                     .line_height(px(17.))
                     .child(match in_copy {
+                        _ if in_cloud && plain => "gratefulagents works in a folder of its own in the cloud. It cannot touch this Mac.",
                         _ if in_cloud => IN_CLOUD,
                         true => IN_A_COPY,
                         false if plain => WITHOUT_FOLDER,
@@ -2004,7 +2005,7 @@ impl App {
         let run = self.shown_run(cx).filter(|_| self.page.is_none() && !split);
         let title = run.map(|run| {
             // Nobody keeps track of them without a folder.
-            let changes = (!run.is_plain()).then(|| self.render_changes_button(cx));
+            let changes = (!run.plain).then(|| self.render_changes_button(cx));
             let changes = changes.flatten();
             let alone = changes.is_none();
             let place = SharedString::from(run.source.clone());
@@ -2030,7 +2031,7 @@ impl App {
                         .child(run.title.clone()),
                 )
                 .child(self.render_run_menu(run, cx))
-                .children((!run.is_plain()).then(|| {
+                .children((!run.plain).then(|| {
                     h_flex()
                         .id("place")
                         // Gives way before the title does, down to its end.

@@ -136,8 +136,8 @@ pub const HEARTBEAT: Duration = Duration::from_secs(10);
 pub struct Run {
     pub id: String,
     pub title: String,
-    /// A Git repository, by its https URL: a public one, or one on GitHub
-    /// that the user's token reaches.
+    /// A Git repository by its https URL, or empty with `branch` when the
+    /// run starts in an empty workspace.
     pub repo: String,
     pub branch: String,
     pub model: String,
@@ -231,6 +231,7 @@ pub fn news(before: (Status, bool), now: (Status, bool)) -> Option<&'static str>
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewRun {
     pub id: String,
+    /// Leave both `repo` and `branch` empty to start without a checkout.
     pub repo: String,
     pub branch: String,
     pub prompt: String,
@@ -271,14 +272,16 @@ impl NewRun {
         if uuid::Uuid::parse_str(&self.id).is_err() {
             return bad("The run's id must be a UUID.");
         }
-        let host = repo
-            .strip_prefix("https://")
-            .and_then(|rest| rest.split('/').next());
-        if !plain(repo) || host.is_none_or(str::is_empty) || repo.len() > 2048 {
-            return bad("The repository must be a Git address starting with https://.");
-        }
-        if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
-            return bad("That is not a branch name.");
+        if !repo.is_empty() || !branch.is_empty() {
+            let host = repo
+                .strip_prefix("https://")
+                .and_then(|rest| rest.split('/').next());
+            if !plain(repo) || host.is_none_or(str::is_empty) || repo.len() > 2048 {
+                return bad("The repository must be a Git address starting with https://.");
+            }
+            if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
+                return bad("That is not a branch name.");
+            }
         }
         if self.prompt.trim().is_empty() && self.images.is_empty() {
             return bad("Say what you want done.");
@@ -990,7 +993,17 @@ mod tests {
     fn a_new_run_is_checked() {
         let good = NewRun::new("https://github.com/o/r", "main", " Fix it ", "gpt-5");
         assert_eq!(good.clone().checked().unwrap().prompt, "Fix it");
+        let empty = NewRun::new("", "", "Clone the project", "gpt-test");
+        assert_eq!(empty.clone().checked().unwrap(), empty);
         for bad in [
+            NewRun {
+                repo: String::new(),
+                ..good.clone()
+            },
+            NewRun {
+                branch: String::new(),
+                ..good.clone()
+            },
             NewRun {
                 id: "1".into(),
                 ..good.clone()

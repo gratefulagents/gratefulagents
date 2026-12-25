@@ -23,7 +23,8 @@ slack:
   # The Slack workspace ID and the owner's user ID. Both are required.
   team: ""
   owner: ""
-  # One to 100 GitHub repositories as owner/name. The first is the default.
+  # Up to 100 GitHub repositories as owner/name. The first is the default.
+  # With none, each run starts in an empty folder.
   repos: []
   branch: main
   # Empty uses the gratefulagents default model and the model's default effort.

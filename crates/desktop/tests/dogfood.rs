@@ -402,6 +402,8 @@ impl Window {
         self.click(r#""label:Choose Alex Kim""#).await?;
         self.capture("yourself").await?;
         self.click("id:next-slack").await?;
+        self.wait(r#""label:Find a repository""#).await?;
+        self.capture("no-repository").await?;
         self.click(r#""label:Find a repository""#).await?;
         self.send("type acme/api").await?;
         self.click("id:add-typed").await?;
@@ -468,6 +470,20 @@ impl Window {
         let saved = saved.context("No Slack settings saved")?;
         ensure!(saved.repo_for("C1") == Some("acme/web") && saved.repos[0] == "acme/api");
         ensure!(saved.model == "gpt-test" && saved.effort.is_none());
+        self.click("id:setup-slack").await?;
+        self.click(r#""label:Remove acme/web""#).await?;
+        self.click(r#""label:Remove acme/api""#).await?;
+        self.click("id:next-slack").await?;
+        self.wait("id:test-slack").await?;
+        let saved = server
+            .client()
+            .slack()
+            .await?
+            .config
+            .context("No Slack settings saved")?;
+        ensure!(saved.repos.is_empty() && saved.channel_repos.is_empty());
+        ensure!(saved.channels == ["C1"]);
+        self.capture("connected-no-repository").await?;
         self.click("id:ask-disconnect-slack").await?;
         self.send("wait 150").await?;
         self.capture("disconnect").await?;

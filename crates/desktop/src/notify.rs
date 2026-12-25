@@ -259,6 +259,7 @@ mod tests {
             },
             title: id.into(),
             source: String::new(),
+            plain: false,
             folder: None,
             workspace: None,
             worktree: None,

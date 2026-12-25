@@ -146,14 +146,14 @@ impl Local {
         } else if status == Status::Running {
             if refresh {
                 self.session(link, "processing", title).await;
-                if link.code() && link.shown.is_empty() {
+                if link.code() && link.shown.is_empty() && !run.repo.is_empty() {
                     let _ = self.code_properties(link, &run).await;
                 }
             }
         } else if changed || ended {
             if let Some((seq, text)) = answer {
                 let secret = sensitive(text);
-                if !secret && text.contains("/pull/") {
+                if !run.repo.is_empty() && !secret && text.contains("/pull/") {
                     self.remember(&run, text).await?;
                 }
                 if held {
@@ -221,7 +221,7 @@ impl Local {
         .execute(self.pool())
         .await?;
         if saved.rows_affected() == 1 {
-            if link.code() && ended {
+            if link.code() && ended && !run.repo.is_empty() {
                 self.code_tabs(link, &run, answer.map(|(_, text)| text))
                     .await;
             }
@@ -422,9 +422,7 @@ fn finish_note(status: Status) -> &'static str {
         Status::Limit => "Reached the turn limit. Send another message to continue.",
         Status::Interrupted => "The run was interrupted. Reply to restart it.",
         Status::Stopped => "Stopped. Reply when you want me to continue.",
-        Status::Failed => {
-            "The run failed. Check the sign-in and checkout in gratefulagents, then reply to retry."
-        }
+        Status::Failed => "The run failed. Check the run in gratefulagents, then reply to retry.",
         _ => "Finished without a written answer. Reply to continue.",
     }
 }

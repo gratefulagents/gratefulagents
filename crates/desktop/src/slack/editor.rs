@@ -371,7 +371,10 @@ impl Editor {
             ..Config::default()
         };
         validate(self.place, &config.repos)?;
-        if config.branch.is_empty() {
+        if config.repos.is_empty() {
+            // Discard any unfinished branch edit when the last repo is removed.
+            config.branch = initial(status, self.place).branch;
+        } else if config.branch.is_empty() {
             return Err("Enter the branch that runs start from.".into());
         }
         if !config.channels.is_empty() {
@@ -778,6 +781,7 @@ impl Editor {
 
     fn option_fields(&self, status: &Status, page: &Integrations, cx: &Cx) -> Div {
         let busy = page.busy;
+        let checkout = !self.repos.read(cx).selected.is_empty();
         let note = |text: &'static str| theme::note(cx).line_height(px(18.)).child(text);
         v_flex()
             .gap_4()
@@ -788,10 +792,11 @@ impl Editor {
                         h_flex()
                             .gap_3()
                             .items_end()
-                            .child(field("Default branch", &self.branch, busy).flex_1())
-                            .child(self.model_field(page).flex_1()),
+                            .when(checkout, |row| row.child(field("Default branch", &self.branch, busy).flex_1()))
+                            .child(self.model_field(page).flex_1())
+                            .when(!checkout, |row| row.child(self.effort_field(page).flex_1())),
                     )
-                    .children((self.place == Place::Here).then(|| {
+                    .children((checkout && self.place == Place::Here).then(|| {
                         note("HEAD is the commit you have checked out, without uncommitted changes. Each run gets its own worktree.")
                     })),
             )
@@ -803,7 +808,7 @@ impl Editor {
                             .gap_3()
                             .items_end()
                             .child(field("Thread timeout (minutes)", &self.idle, busy).flex_1())
-                            .child(self.effort_field(page).flex_1()),
+                            .when(checkout, |row| row.child(self.effort_field(page).flex_1())),
                     )
                     .child(note(
                         "A thread that has been quiet for this long starts a new run with the next request.",
@@ -866,6 +871,15 @@ impl Editor {
         })
     }
 
+    fn repositories(&self, cx: &Cx) -> Div {
+        v_flex()
+            .gap_2()
+            .when(self.repos.read(cx).selected.is_empty(), |part| {
+                part.child(guide("Repositories are optional. Each run starts in an empty folder. You can ask it to clone a repository in your Slack message.", cx))
+            })
+            .child(self.repos.clone())
+    }
+
     fn work(&self, page: &Integrations, status: &Status, cx: &Cx) -> Div {
         let channels = self.channels.read(cx);
         let in_channels = match channels.selected.as_slice() {
@@ -874,22 +888,20 @@ impl Editor {
             more => format!("{} channels", more.len()).into(),
         };
         let branch = text(&self.branch, cx);
-        let from = match self.place {
-            Place::Here if branch == "HEAD" => "your current commit",
-            _ => &branch,
+        let start = match self.place {
+            _ if self.repos.read(cx).selected.is_empty() => "Runs start".into(),
+            Place::Here if branch == "HEAD" => "Runs start from your current commit".into(),
+            _ => format!("Runs start from {branch}"),
         };
         let effort = text(&self.effort, cx);
         let model = text(&self.model, cx);
         let defaults = match effort.is_empty() {
-            true => format!("Runs start from {from} with {model}."),
-            false => format!(
-                "Runs start from {from} with {model} ({}).",
-                level_name(&effort)
-            ),
+            true => format!("{start} with {model}."),
+            false => format!("{start} with {model} ({}).", level_name(&effort)),
         };
         v_flex()
             .gap_4()
-            .child(self.repos.clone())
+            .child(self.repositories(cx))
             .children(self.sign_in(page, cx))
             .child(
                 v_flex()
@@ -931,7 +943,7 @@ impl Editor {
         };
         let about = format!("{about}, in the {} workspace.", status.workspace);
         settings::pane("Slack settings", about, None, cx)
-            .child(section(work).child(self.repos.clone()))
+            .child(section(work).child(self.repositories(cx)))
             .child(section("Channels").child(self.channel_fields(page, cx)))
             .child(
                 section("New runs")

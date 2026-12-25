@@ -600,7 +600,7 @@ impl App {
             .hover(|this| this.bg(cx.theme().list_hover))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_review(cx)))
             .child(counts);
-        let sign = match run.is_plain() {
+        let sign = match run.plain {
             true => folder_icon(None),
             false => Icon::new(IconName::Folder),
         };
@@ -609,7 +609,7 @@ impl App {
             .child(item(theme::icon(sign, cx), folder, cx))
             .children(branch.map(|branch| item(theme::icon(Extra::GitBranch, cx), branch, cx)))
             // Nobody keeps track of them without a folder.
-            .children((!run.is_plain()).then_some(changes))
+            .children((!run.plain).then_some(changes))
     }
 
     fn render_plan_section(&self, cx: &mut Context<Self>) -> Option<Div> {

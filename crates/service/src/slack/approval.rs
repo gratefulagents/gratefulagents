@@ -172,7 +172,9 @@ impl Card {
         };
         // checked() supplies the configured alias, not the Mac workspace.
         let repo = run.repo.trim_start_matches("https://github.com/");
-        let repo = if safe(repo, 140) && !repo.starts_with('/') && !repo.contains('\n') {
+        let repo = if run.repo.is_empty() {
+            "No repository selected"
+        } else if safe(repo, 140) && !repo.starts_with('/') && !repo.contains('\n') {
             repo
         } else {
             "Local repository"
@@ -241,6 +243,7 @@ mod tests {
         .unwrap();
         let link = Link {
             run_id: run.id.clone(),
+            installation: "here".into(),
             channel: "C1".into(),
             thread: "10.1".into(),
             requester: "U1".into(),

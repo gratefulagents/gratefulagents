@@ -2311,6 +2311,12 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
         ..moved.clone()
     };
     assert_eq!(code(app.move_in(&wrong).await), Code::BadRequest);
+    let without_repo = MoveIn {
+        repo: String::new(),
+        branch: String::new(),
+        ..moved.clone()
+    };
+    assert_eq!(code(app.move_in(&without_repo).await), Code::BadRequest);
     let mut asking = events[..1].to_vec();
     asking.extend([asked("c1"), events[2].clone()]);
     let asking = MoveIn {
@@ -2429,6 +2435,27 @@ pub async fn a_run_moves_between_the_mac_and_the_cloud(subject: &impl Subject) {
         "{refused:?}"
     );
     assert_eq!(status(subject, &waiting).await, Status::Asking);
+
+    // No checkout to pack, even if the agent cloned something in its folder.
+    let empty = NewRun::new("", "", "Clone the project", "gpt-test");
+    let run = app.create_run(&empty).await.unwrap();
+    let (first, _) = subject.launches().next().await;
+    let pod = runner(subject, &first);
+    save(&pod, 0, Change::TAKE_INPUTS).await.unwrap();
+    save(
+        &pod,
+        1,
+        Change::Finish {
+            outcome: Outcome::Done,
+        },
+    )
+    .await
+    .unwrap();
+    subject.ended(&first, "It is gone.").await;
+    assert_eq!(code(app.move_out(&run.id).await), Code::BadRequest);
+    assert_eq!(code(app.moved_out(&run.id, &out).await), Code::BadRequest);
+    assert_eq!(status(subject, &run).await, Status::Done);
+    no_launch(subject).await;
 }
 
 pub async fn a_repositorys_environment_goes_to_its_runs_alone(subject: &impl Subject) {

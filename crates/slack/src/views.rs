@@ -41,6 +41,9 @@ fn name(text: &str, max: usize) -> String {
 }
 
 fn target(repo: &str, branch: &str) -> String {
+    if repo.is_empty() {
+        return "No repository attached".into();
+    }
     // Run.repo is a clone URL. Never show its authority or query string.
     let repo = repo.split(['?', '#']).next().unwrap_or_default();
     let path = match repo.split_once("://") {
@@ -112,7 +115,9 @@ fn controls(run: &Run) -> Value {
     if run.status != Status::Moved {
         let label = if active(run) { "Steer" } else { "Resume" };
         buttons.push(control("resume", label));
-        buttons.push(control("changes", "Review changes"));
+        if !run.repo.is_empty() {
+            buttons.push(control("changes", "Review changes"));
+        }
     }
     if active(run) {
         let mut stop = control("stop", "Stop");
@@ -123,14 +128,15 @@ fn controls(run: &Run) -> Value {
             "confirm": plain("Stop run"), "deny": plain("Cancel"), "style": "danger"
         });
         buttons.push(stop);
-    } else if run.status != Status::Moved {
+    } else if run.status != Status::Moved && !run.repo.is_empty() {
         buttons.push(control("test", "Run tests"));
         buttons.push(control("pr", "Draft PR"));
     }
     json!({"type": "actions", "elements": buttons})
 }
 
-const NO_REPOS: &str = "Add a repository to gratefulagents to start a run from Slack.";
+const NO_REPOS: &str =
+    "Each run starts in an empty folder. To work on a repository, ask me to clone it in your task.";
 
 pub struct Entry {
     pub run: Run,
@@ -142,20 +148,18 @@ pub struct Entry {
 
 pub fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Value {
     let mut blocks = vec![json!({"type": "header", "text": plain("Your Slack runs")})];
-    let mut buttons = Vec::new();
+    let mut new = button("new", "New run", "new");
+    new["style"] = json!("primary");
     if let Some(repo) = repos.first() {
-        let mut new = button("new", "New run", "new");
-        new["style"] = json!("primary");
-        buttons.push(new);
         let mut defaults = format!("Default: {}", target(repo, branch));
         if repos.len() > 1 {
             defaults.push_str(&format!("  ·  {} repositories available", repos.len()));
         }
         blocks.push(context(&defaults));
     } else {
-        blocks.push(section(NO_REPOS));
+        blocks.push(context(NO_REPOS));
     }
-    buttons.push(button("refresh", "Refresh", "refresh"));
+    let buttons = [new, button("refresh", "Refresh", "refresh")];
     blocks.push(json!({"type": "actions", "elements": buttons}));
     if drafts > 0 {
         let noun = if drafts == 1 { "reply" } else { "replies" };
@@ -163,7 +167,7 @@ pub fn home(repos: &[String], branch: &str, runs: &[Entry], drafts: i64) -> Valu
             "Review {drafts} draft {noun} in your DMs with gratefulagents."
         )));
     }
-    if runs.is_empty() && !repos.is_empty() {
+    if runs.is_empty() {
         blocks.push(json!({"type": "divider"}));
         blocks.push(section(
             "No runs yet. Choose New run to describe a task. gratefulagents will send updates by DM.",
@@ -205,7 +209,8 @@ fn task(label: &str, example: &str, optional: bool) -> Value {
 /// Starts on `repo`, or else on the first one.
 pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
     let mut view = json!({
-        "type": "modal", "callback_id": "new", "title": plain("New run"), "close": plain("Cancel")
+        "type": "modal", "callback_id": "new", "title": plain("New run"), "close": plain("Cancel"),
+        "submit": plain("Start run")
     });
     let options: Vec<_> = repos
         .iter()
@@ -216,7 +221,14 @@ pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
         .iter()
         .find(|option| option["value"].as_str() == repo);
     let Some(first) = own.or(options.first()) else {
-        view["blocks"] = json!([section(NO_REPOS)]);
+        view["blocks"] = json!([
+            context(NO_REPOS),
+            task(
+                "Task",
+                "Clone https://github.com/owner/repo and explain how to run its tests.",
+                false
+            )
+        ]);
         return view;
     };
     let mut base = json!({
@@ -227,7 +239,6 @@ pub fn new_run(repos: &[String], repo: Option<&str>, branch: &str) -> Value {
     if !branch.is_empty() && branch.chars().count() <= 255 {
         base["initial_value"] = json!(branch);
     }
-    view["submit"] = plain("Start run");
     view["blocks"] = json!([
         {
             "type": "input", "block_id": "repo", "label": plain("Repository"),
@@ -253,7 +264,7 @@ pub fn source(view: &mut Value, channel: &str, text: &str) {
         ));
         return;
     }
-    blocks[2]["element"]["initial_value"] =
+    blocks.last_mut().expect("new run task")["element"]["initial_value"] =
         json!("Investigate the selected Slack message. Don't make changes yet.");
     let text = visible(text);
     let label = if text.chars().count() > 3000 {
@@ -470,9 +481,21 @@ mod tests {
         assert!(text.contains("No runs yet"));
 
         let empty = home(&[], "", &[], 0);
-        assert!(!empty.to_string().contains("New run"));
-        assert_eq!(blocks(&empty)[2]["elements"][0]["action_id"], "refresh");
-        assert!(new_run(&[], None, "").get("submit").is_none());
+        assert!(empty.to_string().contains("empty folder"));
+        assert_eq!(blocks(&empty)[2]["elements"][0]["action_id"], "new");
+        let mut view = new_run(&[], None, "main");
+        check_task(&view, false);
+        assert_eq!(blocks(&view).len(), 2);
+        source(&mut view, "C1", "Quoted message");
+        let fields = blocks(&view);
+        assert_eq!(fields[1]["block_id"], "task");
+        assert!(
+            fields[1]["element"]["initial_value"]
+                .as_str()
+                .unwrap()
+                .contains("Investigate")
+        );
+        assert_eq!(fields[2]["block_id"], "source");
     }
 
     #[test]

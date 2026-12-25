@@ -26,7 +26,7 @@ use crate::folders::NO_FOLDER;
 pub enum Place {
     /// On this Mac, in a folder.
     Here,
-    /// On the server, in a clone of a public repository.
+    /// On the server, in the run's own workspace.
     Cloud,
 }
 
@@ -43,6 +43,8 @@ pub struct Listed {
     pub title: String,
     /// The folder, or the repository and branch, as shown.
     pub source: String,
+    /// The run started in its own empty folder, without an attached project.
+    pub plain: bool,
     /// The folder of a run here. None if the user chose none.
     pub folder: Option<PathBuf>,
     /// Where its agent works, which is in a copy of that folder if it has one,
@@ -68,16 +70,11 @@ pub struct Listed {
 }
 
 impl Listed {
-    /// Whether it works here without a folder of the user's.
-    pub fn is_plain(&self) -> bool {
-        self.id.place == Place::Here && self.folder.is_none()
-    }
-
     /// Where its agent works, as its questions say it.
     pub fn place(&self) -> String {
         match self.worktree {
             Some(_) => format!("a copy of {}", self.source),
-            None if self.is_plain() => "a folder of its own".into(),
+            None if self.plain => "a folder of its own".into(),
             None => self.source.clone(),
         }
     }
@@ -659,6 +656,7 @@ fn listed_here(run: &service::Run) -> Listed {
         id: here(run.id.clone()),
         title: run.title.clone(),
         source: folder.map_or(NO_FOLDER.into(), crate::app::short),
+        plain: run.plain,
         folder: folder.map(Path::to_owned),
         workspace: Some(run.workspace.clone().into()),
         worktree: run.worktree.clone(),
@@ -695,7 +693,12 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
     Listed {
         id: in_cloud(run.id.clone()),
         title: run.title.clone(),
-        source: format!("{repo} · {}", run.branch),
+        source: if run.repo.is_empty() {
+            "No repository".into()
+        } else {
+            format!("{repo} · {}", run.branch)
+        },
+        plain: run.repo.is_empty(),
         folder: None,
         workspace: None,
         worktree: None,
@@ -1024,13 +1027,20 @@ mod tests {
         let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Fix it there");
         runs.create_in_cloud(&new.unwrap()).await.unwrap();
         let all = next(&mut runs.watch(), |runs| runs.len() == 3).await;
-        let plain: Vec<_> = all.iter().filter(|run| run.is_plain()).collect();
+        let plain: Vec<_> = all.iter().filter(|run| run.plain).collect();
         let [plain] = plain[..] else {
             panic!("{all:?}")
         };
         assert_eq!((&*plain.title, &*plain.source), ("Look it up", "No folder"));
         assert_eq!(plain.place(), "a folder of its own");
         assert!(plain.workspace.as_ref().is_some_and(|own| own.is_dir()));
+
+        let new = NewRun::new("", "", "Clone a project", "gpt-test");
+        let id = runs.create_in_cloud(&new).await.unwrap();
+        let all = next(&mut runs.watch(), |runs| runs.len() == 4).await;
+        let cloud = all.iter().find(|run| run.id == id).unwrap();
+        assert!(cloud.plain && cloud.workspace.is_none());
+        assert_eq!(cloud.source, "No repository");
     }
 
     #[tokio::test(flavor = "multi_thread")]
