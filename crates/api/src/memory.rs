@@ -1106,6 +1106,13 @@ impl Server for Memory {
         })
     }
 
+    async fn leads(&self, runner: &Runner) -> Result<Run> {
+        let mut state = self.shared.lock();
+        let entry = state.entry(&runner.run)?;
+        entry.leads(runner)?;
+        Ok(entry.run())
+    }
+
     async fn save(&self, runner: &Runner, save: Save) -> Result<Saved> {
         self.change(&runner.run, |entry| Ok((entry.save(runner, save)?, None)))
     }

@@ -443,6 +443,12 @@ impl api::Server for PgServer {
         Ok(loaded)
     }
 
+    async fn leads(&self, runner: &Runner) -> Result<Run> {
+        let state = runs::read(&self.0.pool, run_id(&runner.run)?).await?;
+        state.leads(runner)?;
+        Ok(state.run)
+    }
+
     async fn save(&self, runner: &Runner, save: Save) -> Result<Saved> {
         save.change.check()?;
         runs::save(self, runner, save).await

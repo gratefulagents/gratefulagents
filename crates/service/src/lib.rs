@@ -13,6 +13,7 @@ mod db;
 mod git;
 mod mcp;
 mod moving;
+mod past;
 mod rules;
 mod setup;
 mod ship;
@@ -843,6 +844,11 @@ impl Service {
         let commands = self.run_commands(&run.id);
         // If they cannot be read, the agent asks as if there were none.
         let rules = self.rules(&folder).unwrap_or_default();
+        let past: runner_core::past::Shared = Arc::new(past::Others {
+            service: self.clone(),
+            run: run.id.clone(),
+            folder: folder.clone(),
+        });
         let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
             service: self.clone(),
             workspace: workspace.clone(),
@@ -862,6 +868,7 @@ impl Service {
                     rules,
                     mcp,
                     setup: Some(setup),
+                    past: Some(past),
                     // Commands here use the user's own sign-in.
                     github: None,
                     env: Vec::new(),

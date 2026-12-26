@@ -18,6 +18,7 @@ use runner_core::changes::{Changed, Changes};
 use runner_core::event::{
     Answer, Answerer, Call, Event, Image, Live, Outcome, Place, Sender, ToolStatus,
 };
+use runner_core::past::Look;
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -108,6 +109,7 @@ macro_rules! contract_tests {
             a_run_changes_the_setup_only_as_the_user_allowed,
             a_pods_call_to_a_web_server_is_signed_in_on_the_way,
             a_repositorys_environment_goes_to_its_runs_alone,
+            a_run_looks_back_only_in_those_on_its_repository,
             a_run_moves_between_the_mac_and_the_cloud,
             work_on_the_files_goes_to_the_runner_and_back,
         );
@@ -2427,6 +2429,66 @@ pub async fn a_repositorys_environment_goes_to_its_runs_alone(subject: &impl Sub
     assert!(app.environments().await.unwrap().is_empty());
     assert_eq!(pod.load().await.unwrap().environment, None);
     let _ = run;
+}
+
+pub async fn a_run_looks_back_only_in_those_on_its_repository(subject: &impl Subject) {
+    let app = app(subject);
+    // The same one, however its address is written.
+    let before = NewRun {
+        repo: "https://Example.com/team/repo/".into(),
+        ..new_run("Paint the teapot")
+    };
+    app.create_run(&before).await.unwrap();
+    let one = runner(subject, &subject.launches().next().await.0);
+    save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
+    let painted = append([reply("The teapot is red.")]);
+    save(&one, 1, painted).await.unwrap();
+    let done = Change::Finish {
+        outcome: Outcome::Done,
+    };
+    save(&one, 2, done).await.unwrap();
+    let other = NewRun {
+        repo: "https://example.com/team/other".into(),
+        ..new_run("Another teapot")
+    };
+    app.create_run(&other).await.unwrap();
+    let elsewhere = subject.launches().next().await.0;
+
+    let (run, second) = start(subject, "Which colour is the teapot?").await;
+    let pod = runner(subject, &second);
+    let search = Look::Search {
+        query: "teapot".into(),
+    };
+    let found = pod.look_back(&search).await.unwrap();
+    assert!(
+        found.contains(&format!("{} \"Paint the teapot\" (done, ", before.id)),
+        "{found}"
+    );
+    assert!(found.contains("#2 agent: The teapot is red."), "{found}");
+    let read = |run: &str| Look::Read {
+        run: Some(run.into()),
+        from: 1,
+    };
+    let told = pod.look_back(&read(&before.id)).await.unwrap();
+    let all = "#1 user: Paint the teapot\n#2 agent: The teapot is red.\n";
+    assert!(told.contains(all), "{told}");
+    for not in [&other.id, &run.id] {
+        assert!(!found.contains(not), "{found}");
+        let told = pod.look_back(&read(not)).await.unwrap();
+        assert!(told.contains("no other run with that id"), "{told}");
+    }
+
+    // Only while it is in charge of its own run.
+    assert_eq!(code(one.look_back(&search).await), Code::Replaced);
+    let tokens = [subject.install_token(), subject.runner_token(&elsewhere)];
+    for token in tokens {
+        let not = RunnerClient::new(&subject.url(), &run.id, &token).unwrap();
+        assert_eq!(code(not.look_back(&search).await), Code::Forbidden);
+    }
+
+    app.delete_run(&before.id).await.unwrap();
+    let found = pod.look_back(&search).await.unwrap();
+    assert!(!found.contains(&before.id), "{found}");
 }
 
 fn picture(base64: &str) -> Picture {

@@ -17,6 +17,7 @@ pub mod login;
 pub mod mcp;
 pub mod model;
 pub mod pack;
+pub mod past;
 pub mod patch;
 pub mod picture;
 pub mod plan;

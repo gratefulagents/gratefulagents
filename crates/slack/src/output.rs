@@ -124,6 +124,7 @@ pub fn card(
                 "subagent" => "Delegate work",
                 "update_plan" => "Update plan",
                 "view_image" => "Inspect image",
+                "search_runs" | "read_run" => "Look up earlier runs",
                 _ => "Use tool",
             };
             let desc = field(&call.arguments, "description");

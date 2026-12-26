@@ -15,6 +15,7 @@ use axum::{Extension, Router};
 use futures_util::stream;
 use runner_core::event::{Event, Place, Sender, kept};
 use runner_core::github::GitHub;
+use runner_core::past::{self, About, Look};
 use runner_core::picture::Picture;
 use runner_core::{Provider, RejectedToken};
 use serde::Serialize;
@@ -25,11 +26,11 @@ use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
     ANSWER_FIRST, AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error,
     ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
-    LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut, MovedOut,
-    NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
-    Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus,
-    Status, Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from, moved_away, routes, setup,
-    slack,
+    LiveText, Loaded, LoginStatus, LookedBack, MakeChange, Message, MessageSubagent, MoveIn,
+    MoveOut, MovedOut, NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin,
+    PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved,
+    SetupChange, SetupStatus, Status, Stop, StopSubagent, Update, WAKE_TIME, checked, gone_from,
+    moved_away, repository, routes, setup, slack,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -226,6 +227,8 @@ pub trait Server: Send + Sync + 'static {
     // any runner of its run may see it, and the router asks `image` for it.
 
     fn load(&self, runner: &Runner) -> impl Future<Output = Result<Loaded>> + Send;
+    /// The run that `runner` is in charge of.
+    fn leads(&self, runner: &Runner) -> impl Future<Output = Result<Run>> + Send;
     /// Apply `save`, already checked, by the rule in the crate's comment.
     fn save(&self, runner: &Runner, save: Save) -> impl Future<Output = Result<Saved>> + Send;
     /// Show `live` to watchers if it follows the run's last event. It may be
@@ -399,6 +402,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::COMMANDS, post(left_running::<S>))
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
+        .route(routes::LOOK_BACK, post(look_back::<S>))
         .route(routes::SETUP, get(setup::<S>).put(push_setup::<S>))
         .route(
             routes::SETUP_CHANGES,
@@ -724,6 +728,32 @@ async fn next<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<R
         Err(_) => false,
     };
     Ok(ok(&NextWork { work }))
+}
+
+/// Look back for the runner's agent in the other runs on its repository.
+async fn look_back<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(look): Json<Look>,
+) -> Result<Response> {
+    let own = server.leads(&runner).await.map_err(deleted)?;
+    let repo = repository(&own.repo);
+    let runs = server.runs().await?.into_iter();
+    let others = runs.filter(|run| run.id != own.id && repository(&run.repo) == repo);
+    let others: Vec<About> = others
+        .map(|run| About {
+            id: run.id,
+            title: run.title,
+            status: format!("{:?}", run.status).to_lowercase(),
+            updated_at: run.updated_at,
+        })
+        .collect();
+    let load = |id: String| {
+        let server = server.clone();
+        async move { server.events(&id).await }
+    };
+    let text = past::find(&look, &others, load).await?;
+    Ok(ok(&LookedBack { text }))
 }
 
 async fn runner_token<S: Server>(

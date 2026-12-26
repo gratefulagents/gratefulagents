@@ -87,6 +87,7 @@ gpui_kit::assets::icon_assets!(
         MessageSquareText,
         Pencil,
         Plug,
+        RotateCcwClock,
         ShieldAlert,
         ShieldCheck,
         SquarePen,

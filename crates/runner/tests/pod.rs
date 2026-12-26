@@ -2261,6 +2261,27 @@ async fn a_pod_reviews_the_search_before_sending_it() {
     assert!(tools.iter().any(|tool| tool["name"] == "web_open"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_looks_back_in_the_other_runs_on_its_repository() {
+    let world = World::new().await;
+    world.model.script([
+        reply(&[says("The teapot is red.")]),
+        reply(&[call("c1", "search_runs", json!({"query": "teapot"}))]),
+        reply(&[says("Red.")]),
+    ]);
+    let (before, runner) = world.start("demo", "Paint the teapot").await;
+    let mut pod = world.pod(&runner, "before");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let (run, runner) = world.start("demo", "Which colour is it?").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    let (status, found) = output_of(&events[2]);
+    assert_eq!(*status, ToolStatus::Ok, "{found}");
+    assert!(found.contains(&before.id), "{found}");
+    assert!(found.contains("#2 agent: The teapot is red."), "{found}");
+}
+
 /// Stop ends the processes themselves, children and all, not only the run: at
 /// once those the agent waits for, and once the run rests, those it left
 /// running.

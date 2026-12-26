@@ -111,6 +111,9 @@ pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";
 pub const RUNNER_WORK: &str = "/v1/runner/runs/{run}/work";
 /// POST [`crate::work::Did`]: pass it on to the user.
 pub const RUNNER_DID: &str = "/v1/runner/runs/{run}/did";
+/// POST [`runner_core::past::Look`]: [`crate::LookedBack`], from the other
+/// runs on its repository.
+pub const LOOK_BACK: &str = "/v1/runner/runs/{run}/look-back";
 
 /// POST [`crate::MoveIn`]: the [`crate::Run`] a run of the Mac goes on as.
 pub const MOVED_IN: &str = "/v1/runs/moved";

@@ -342,6 +342,22 @@ async fn several_runs_on_one_repository_do_not_meet() {
 }
 
 #[tokio::test]
+async fn a_run_in_a_copy_looks_back_in_the_runs_of_the_folder() {
+    let latest = json!({"type": "function_call", "id": "fc_c", "call_id": "c",
+                        "name": "search_runs", "arguments": "{}", "status": "completed"});
+    let fixture = Fixture::new([says("One."), says("Two."), reply(latest)]).await;
+    let web = fixture.web();
+    let there = fixture.service.create_run(&web, "gpt-test", "First").await;
+    let there = there.unwrap();
+    fixture.over(&there).await;
+    let (copied, _) = fixture.start().await;
+    let (run, _) = fixture.start().await;
+    let (_, found) = fixture.last_output(&run).await;
+    assert!(found.contains(&there.id), "{found}");
+    assert!(found.contains(&copied.id), "{found}");
+}
+
+#[tokio::test]
 async fn a_copy_starts_from_any_branch_without_what_is_not_committed() {
     let fixture = Fixture::new([]).await;
     let web = fixture.web();

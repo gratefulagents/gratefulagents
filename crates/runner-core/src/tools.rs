@@ -1,6 +1,6 @@
 //! What the agent can do: run a command, read a file, look at an image, edit
-//! files, search the web, use the tools of MCP servers, and see and change
-//! the gratefulagents setup.
+//! files, search the web and earlier runs, use the tools of MCP servers, and
+//! see and change the gratefulagents setup.
 
 mod web;
 
@@ -27,6 +27,7 @@ use crate::commands::{
 use crate::event::{self, Call, Event, ToolStatus};
 use crate::github::GitHub;
 use crate::mcp::{self, Servers};
+use crate::past;
 use crate::patch;
 use crate::picture::{self, Picture};
 use crate::plan;
@@ -108,6 +109,8 @@ pub struct Tools {
     pub mcp: Arc<Servers>,
     /// The gratefulagents setup, where the agent may change it.
     pub setup: Option<setup::Shared>,
+    /// The project's other runs, where there can be any.
+    pub past: Option<past::Shared>,
     /// The user's access to GitHub, where nothing of theirs signs commands
     /// in: in a pod. No output shows its token.
     pub github: Option<GitHub>,
@@ -359,7 +362,7 @@ impl Tools {
 
     /// `output` without the GitHub token or the secrets, which a command can
     /// print.
-    fn hide(&self, output: String) -> String {
+    pub(crate) fn hide(&self, output: String) -> String {
         crate::commands::hide(&output, &self.hidden())
     }
 
@@ -416,7 +419,7 @@ impl Tools {
                 "description": "With either: a short question asking to allow this, saying what it is for and how it serves what the user asked.",
             });
         }
-        vec![
+        let mut tools = vec![
             tool(
                 "shell",
                 "Run a command with the user's shell in the workspace and return its output and exit \
@@ -515,7 +518,9 @@ impl Tools {
                     "additionalProperties": false,
                 }),
             ),
-        ]
+        ];
+        tools.extend(past::definitions());
+        tools
     }
 }
 
@@ -537,7 +542,7 @@ pub fn visible(text: &str) -> String {
     shown
 }
 
-fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
+pub(crate) fn arguments<T: DeserializeOwned>(call: &Call) -> Result<T> {
     serde_json::from_value(call.arguments.clone())
         .with_context(|| format!("invalid arguments for {}", call.name))
 }
@@ -1120,6 +1125,7 @@ mod tests {
             rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
+            past: None,
             github: Some(GitHub {
                 token: "github_pat_secret".into(),
                 login: "octocat".into(),

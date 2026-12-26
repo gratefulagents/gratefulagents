@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::commands::{STOPPED_BY_USER, says_over};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::model::{Heard, ModelChoice, Reply, RunModel};
+use crate::past::{self, Look};
 use crate::picture::{self, Picture, Pictures};
 use crate::review::Review;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
@@ -435,6 +436,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 self.save(run, new, &[]).await?;
                 continue;
             }
+            if let Some(look) = past::of(&call, &self.store.id()) {
+                let result = self.look_back(run, look, halt).await;
+                self.save_result(run, call.id, result).await?;
+                continue;
+            }
             // Review the exact request we'll send, even in a pod. Only the
             // active agent's model can supply the subscription for it.
             let web = self.tools.web(&call);
@@ -484,6 +490,46 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 .collect(),
         };
         self.save(run, vec![result], &pictures).await
+    }
+
+    /// What `look` finds in the run's own conversation and in the project's
+    /// other runs.
+    async fn look_back(
+        &self,
+        run: &Shared,
+        look: Result<Look>,
+        halt: &Halt,
+    ) -> (ToolStatus, String, Vec<Picture>) {
+        let looked = async {
+            let look = look?;
+            let own = run
+                .read(|events| past::own(&look, events, event::history(events, &self.model.model)));
+            let others = match (&look, &self.tools.past) {
+                (Look::Read { run: None, .. }, _) => return Ok(own.unwrap_or_default()),
+                (_, Some(past)) => past.look(&look).await,
+                (_, None) => Ok("There are no other runs to look in.".into()),
+            };
+            match (own, others) {
+                (Some(own), Ok(others)) => Ok(format!("{own}\n\n{others}")),
+                (Some(own), Err(error)) => Ok(format!(
+                    "{own}\n\n[This project's other runs could not be searched: {error:#}]"
+                )),
+                (None, others) => others,
+            }
+        };
+        let looked: Result<String> = tokio::select! {
+            biased;
+            () = halt.now.cancelled() => {
+                let why = halt.not_started(self.store.works_for().is_some());
+                return (ToolStatus::Interrupted, why.into(), Vec::new());
+            }
+            looked = looked => looked,
+        };
+        let (status, output) = match looked {
+            Ok(found) => (ToolStatus::Ok, found),
+            Err(error) => (ToolStatus::Error, format!("{error:#}")),
+        };
+        (status, self.tools.hide(output), Vec::new())
     }
 
     /// Do what `call` asks of the subagents, and return its result. `new` is

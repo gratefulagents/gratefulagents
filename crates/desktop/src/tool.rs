@@ -14,6 +14,7 @@ use gpui_kit::*;
 use runner_core::commands::{STOPPED_BY_USER, session_of};
 use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
 use runner_core::model::is_web;
+use runner_core::past;
 use runner_core::plan::{self, Status};
 use runner_core::tools::visible;
 
@@ -69,6 +70,8 @@ pub enum Kind {
     Web,
     /// A page of the web.
     Page,
+    /// Look back in earlier runs, or in this one.
+    Past,
     Look,
     Set,
     Use,
@@ -96,7 +99,7 @@ struct Line {
 }
 
 impl Kind {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::Run,
         Self::Return,
         Self::End,
@@ -106,6 +109,7 @@ impl Kind {
         Self::Find,
         Self::Web,
         Self::Page,
+        Self::Past,
         Self::Look,
         Self::Set,
         Self::Use,
@@ -124,6 +128,7 @@ impl Kind {
             Self::Edit => Icon::new(Extra::Pencil),
             Self::Find => Icon::new(IconName::Search),
             Self::Web | Self::Page => Icon::new(Extra::Globe),
+            Self::Past => Icon::new(Extra::RotateCcwClock),
             Self::Look | Self::Set => Icon::new(IconName::Settings2),
             Self::Use => Icon::new(Extra::Plug),
             Self::Hand => Icon::new(Extra::Bot),
@@ -149,6 +154,11 @@ impl Kind {
                 "search the web for",
             ),
             Self::Page => ("Opening", "Opened", "open"),
+            Self::Past => (
+                "Searching earlier runs for",
+                "Searched earlier runs for",
+                "search earlier runs for",
+            ),
             Self::Look => (
                 "Looking at the setup",
                 "Looked at the setup",
@@ -190,6 +200,7 @@ impl Kind {
             Self::Web if count == 1 => "searched the web".into(),
             Self::Web => format!("searched the web {count} times"),
             Self::Page => some("opened", "web page"),
+            Self::Past => "looked back at earlier work".into(),
             Self::Look => "looked at the setup".into(),
             Self::Set => "changed the setup".into(),
             Self::Use => some("made", "tool call"),
@@ -570,7 +581,7 @@ impl Tool {
                                         .map(|(_, output)| {
                                             let from_end = !matches!(
                                                 kind,
-                                                Kind::Read | Kind::Web | Kind::Page
+                                                Kind::Read | Kind::Web | Kind::Page | Kind::Past
                                             );
                                             output_box(&self.call.id, output, from_end, whole, cx)
                                         }),
@@ -934,6 +945,31 @@ fn describe(call: &Call) -> Line {
             }
         }
         "find_tools" => line(Kind::Find, argument(call, "query"), None),
+        past::SEARCH | past::READ => {
+            let (query, run) = (argument(call, "query"), argument(call, "run"));
+            let verbs = match call.name == past::READ {
+                true if run.trim().is_empty() => (
+                    "Looking back in this run",
+                    "Looked back in this run",
+                    "look back in this run",
+                ),
+                true => (
+                    "Reading an earlier run",
+                    "Read an earlier run",
+                    "read an earlier run",
+                ),
+                false if query.trim().is_empty() => (
+                    "Looking at the latest runs",
+                    "Looked at the latest runs",
+                    "look at the latest runs",
+                ),
+                false => return line(Kind::Past, theme::quoted(&query), Some(query)),
+            };
+            Line {
+                verbs,
+                ..line(Kind::Past, String::new(), None)
+            }
+        }
         plan::TOOL => {
             let steps = plan::of(call).unwrap_or_default();
             let done = steps.iter().filter(|step| step.status == Status::Completed);
@@ -1111,6 +1147,28 @@ mod tests {
         assert!(tools.iter().all(Tool::is_quiet));
         let (text, _) = summary(tools.iter());
         assert_eq!(text, "Searched the web, opened 2 web pages");
+    }
+
+    #[test]
+    fn a_look_back_says_where() {
+        let looks = [
+            ("search_runs", json!({"query": "login\ntimeout"})),
+            ("search_runs", json!({})),
+            ("read_run", json!({"run": "7a", "from": 4})),
+            ("read_run", json!({"from": 4})),
+        ]
+        .map(|(name, arguments)| Tool::new(call(name, arguments)));
+        let doing = looks.each_ref().map(|tool| tool.doing().trim().to_owned());
+        assert_eq!(
+            doing,
+            [
+                "Searching earlier runs for login timeout",
+                "Looking at the latest runs",
+                "Reading an earlier run",
+                "Looking back in this run",
+            ]
+        );
+        assert_eq!(summary(looks.iter()).0, "Looked back at earlier work");
     }
 
     #[test]

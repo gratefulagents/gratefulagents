@@ -42,6 +42,7 @@ impl Fixture {
             rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
+            past: None,
             github: None,
             env: Vec::new(),
             secrets: Vec::new(),
