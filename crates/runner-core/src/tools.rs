@@ -648,6 +648,11 @@ impl Tools {
             .envs(self.env.iter().cloned())
             .envs(self.secrets.iter().cloned());
         let output = output_file(&self.outputs, call, "log");
+        ensure!(
+            reach == Reach::Sandbox || !self.commands.connection.lost(),
+            "This command did not start. The background process lost its connection to macOS. \
+             It will restart once runs and commands finish. Don't retry during this turn."
+        );
         let session = Session::start(shell, &command, tty == Some(true), reach, output)
             .with_context(|| format!("in {}", self.workspace.display()))?;
         let session = Arc::new(session);
@@ -1293,6 +1298,35 @@ mod tests {
         let (status, output) = call(dir.path(), "shell", arguments, &cancel).await;
         assert_eq!(status, ToolStatus::Error);
         assert!(output.contains("out\nerr\n[exit status: 3]"), "{output}");
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_helper_does_not_start_an_approved_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tools = tools(dir.path());
+        let connection = crate::commands::Connection::default();
+        let commands = Commands::local(connection.clone());
+        let subagent = commands.of("child");
+        let call = Call {
+            id: "c".into(),
+            name: "shell".into(),
+            arguments: json!({"command": "touch started"}),
+        };
+        let halt = Halt::on(&CancellationToken::new());
+        connection.watch(|| true);
+        for commands in [commands, subagent] {
+            tools.commands = Arc::new(commands);
+            for reach in [Reach::Reviewed, Reach::Full] {
+                let (status, output, _) = tools.run(&call, reach, &halt).await;
+                assert_eq!(status, ToolStatus::Error, "{output}");
+                assert!(output.contains("connection to macOS"), "{output}");
+                assert!(!dir.path().join("started").exists());
+            }
+        }
+        // Local work can still finish.
+        let (status, output, _) = tools.run(&call, Reach::Sandbox, &halt).await;
+        assert_eq!(status, ToolStatus::Ok, "{output}");
+        assert!(dir.path().join("started").exists());
     }
 
     #[tokio::test]

@@ -2,7 +2,7 @@
 //! own, which an app starts when there is none and talks to through a socket
 //! in the data folder. It ends once idle and no app has been open for a
 //! while, unless an automation, Slack or a phone may start a run. It also
-//! retires when idle if a newer app is there to start it again.
+//! retires when idle for a newer build or if it lost its macOS session.
 //!
 //! The app's [`Service`] still reads and writes the database itself. Only
 //! what lives in the agents' process goes through the socket: starting and
@@ -13,6 +13,10 @@
 //!
 //! Only this user's programs outside a sandbox may connect. A command the
 //! agent runs could otherwise answer the run's own questions.
+
+mod bootstrap;
+#[cfg(test)]
+mod tests;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -68,6 +72,10 @@ const SETTLED: Duration = Duration::from_secs(1);
 /// What one that is older than the app says to what is new in it, so this
 /// stays as it is.
 const UNKNOWN: &str = "The gratefulagents background process does not know that request.";
+/// Only this answer means the agent definitely did not start. Never retry a
+/// launch just because the connection went away.
+const RESTARTING: &str = "The background process lost its connection to macOS. It needs to restart \
+                          before starting this run.";
 
 /// A server set up in the app, which keeps the sign-ins. Runs in the
 /// background ask it for access tokens, as runs in the app do.
@@ -94,6 +102,9 @@ enum Request {
     /// The app is the build made at `built`: a newer one takes over.
     Hello {
         built: u64,
+        /// A replacement would inherit a working connection to macOS.
+        #[serde(default)]
+        can_restart: bool,
     },
     /// Start an agent for a run the app marked running.
     Launch {
@@ -171,6 +182,10 @@ enum Sent {
 /// its own, so that neither rebuilding the app nor stopping it by name stops
 /// the runs, and outside the terminal's session, which may close.
 pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
+    ensure!(
+        !bootstrap::lost(),
+        "gratefulagents lost its connection to macOS. Quit and reopen the app from Finder."
+    );
     let own = std::env::current_exe()?;
     let built = std::fs::metadata(&own)?.modified()?;
     let bin = home.join("bin");
@@ -224,7 +239,8 @@ pub async fn serve(
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
     door: Door,
 ) -> Result<()> {
-    serve_inner(home, http, linger, Box::new(tokens), None, door).await
+    let tokens = Box::new(tokens);
+    serve_inner(home, http, linger, tokens, None, door, bootstrap::lost).await
 }
 
 /// Only the process that holds the service lock may run the Slack listener.
@@ -237,7 +253,17 @@ pub async fn serve_with_slack(
     store: crate::Credentials,
 ) -> Result<()> {
     let door = Door::default();
-    serve_inner(home, http, linger, Box::new(tokens), Some(store), door).await
+    let tokens = Box::new(tokens);
+    serve_inner(
+        home,
+        http,
+        linger,
+        tokens,
+        Some(store),
+        door,
+        bootstrap::lost,
+    )
+    .await
 }
 
 async fn serve_inner(
@@ -247,6 +273,7 @@ async fn serve_inner(
     tokens: Box<ServerTokens>,
     store: Option<crate::Credentials>,
     door: Door,
+    lost: fn() -> bool,
 ) -> Result<()> {
     // From the start, so that it never ends without clearing up.
     let mut ended = signal(SignalKind::terminate())?;
@@ -260,6 +287,9 @@ async fn serve_inner(
             opened => break opened?,
         }
     };
+    if !lost() {
+        service.0.connection.watch(lost);
+    }
     let socket = home.join(SOCKET);
     // Left by one that was killed, as the lock says no other is here.
     match std::fs::remove_file(&socket) {
@@ -280,6 +310,8 @@ async fn serve_inner(
         slack,
         built: built(),
         retire: AtomicBool::new(false),
+        lost,
+        pending: AtomicUsize::new(0),
         apps: AtomicUsize::new(0),
     });
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -293,6 +325,7 @@ async fn serve_inner(
                 if let Ok((stream, _)) = accepted
                     && allowed(&stream)
                 {
+                    host.pending.fetch_add(1, Ordering::Relaxed);
                     connections.spawn(host.clone().answer(stream));
                 }
             }
@@ -300,6 +333,7 @@ async fn serve_inner(
             _ = interrupted.recv() => break,
             _ = tick.tick() => {
                 while connections.try_join_next().is_some() {}
+                let pending = host.pending.load(Ordering::Acquire) > 0;
                 let app = host.apps.load(Ordering::Relaxed) > 0;
                 let others = host.slack.as_ref().is_some_and(|s| s.enabled())
                     || host.phones.enabled();
@@ -307,13 +341,22 @@ async fn serve_inner(
                 if busy {
                     worked = Instant::now();
                 }
-                if busy || app || others {
+                if busy || pending || app || others {
                     alone = Instant::now();
                 }
+                // Let a request finish, especially one starting an agent.
+                if busy || pending {
+                    continue;
+                }
+                let lost = service.0.connection.lost();
+                let retire = (lost || host.retire.load(Ordering::Relaxed))
+                    && worked.elapsed() >= SETTLED;
                 // With no app open, nobody would start the next one.
-                let retire = host.retire.load(Ordering::Relaxed) && worked.elapsed() >= SETTLED;
-                if !busy && (retire && (app || !others) || alone.elapsed() >= linger) {
+                if retire && (app || !others) || alone.elapsed() >= linger {
                     if app || matches!(service.next_automation().await, Ok(None)) {
+                        if lost {
+                            eprintln!("Stopping after losing the connection to macOS.");
+                        }
                         break;
                     }
                     alone = Instant::now();
@@ -384,7 +427,10 @@ struct Host {
     built: u64,
     /// A newer build is there to take over once nothing works.
     retire: AtomicBool,
-    /// Connections open now.
+    /// Checks the bootstrap port, not whether the internet is reachable.
+    lost: fn() -> bool,
+    /// Connections with a request still to answer, and all open connections.
+    pending: AtomicUsize,
     apps: AtomicUsize,
 }
 
@@ -393,12 +439,13 @@ struct Open<'a>(&'a AtomicUsize);
 
 impl Drop for Open<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
 impl Host {
     async fn answer(self: Arc<Self>, stream: UnixStream) {
+        let pending = Open(&self.pending);
         self.apps.fetch_add(1, Ordering::Relaxed);
         let _open = Open(&self.apps);
         let (read, mut write) = stream.into_split();
@@ -416,21 +463,38 @@ impl Host {
         let (watched, after) = match request {
             Request::WatchRuns => (None, 0),
             Request::WatchRun { run, after } => (Some(run), after),
+            Request::Launch { stopped: false, .. } if self.service.0.connection.lost() => {
+                // This app is waiting to start our replacement. Keep the
+                // connection open until the listening socket is gone.
+                if write_line(&mut write, &Err::<Value, _>(RESTARTING))
+                    .await
+                    .is_ok()
+                {
+                    drop(pending);
+                    let _ = lines.next_line().await;
+                }
+                return;
+            }
             request => {
                 let answer = self.handle(request).await;
                 let _ = write_line(&mut write, &answer.map_err(|error| format!("{error:#}"))).await;
                 return;
             }
         };
+        drop(pending);
         let _ = self.watch(watched, after, lines, write).await;
     }
 
     async fn handle(&self, request: Request) -> Result<Value> {
         let service = &self.service;
         match request {
-            Request::Hello { built } => {
+            Request::Hello { built, can_restart } => {
                 if built > self.built {
                     self.retire.store(true, Ordering::Relaxed);
+                }
+                // Even a helper that began disconnected can now be replaced.
+                if can_restart {
+                    service.0.connection.watch(self.lost);
                 }
             }
             Request::Launch { run, stopped } => {
@@ -594,8 +658,7 @@ impl Service {
         });
         tokio::spawn(in_order(Arc::downgrade(&link), queued));
         // Say which build this is, whether or not this app started it.
-        let hello = Request::Hello { built: link.built };
-        exchange(link.connect().await?, &hello).await?;
+        exchange(link.connect().await?, &link.hello()).await?;
         Ok(Self::with(home, http, db, None, Some(Background(link))))
     }
 
@@ -814,10 +877,7 @@ impl Background {
 async fn in_order(link: Weak<Link>, mut queued: mpsc::UnboundedReceiver<Queued>) {
     while let Some((request, reply)) = queued.recv().await {
         let Some(link) = link.upgrade() else { return };
-        let answer = match link.connect().await {
-            Ok(stream) => exchange(stream, &request).await,
-            Err(error) => Err(error),
-        };
+        let answer = link.send(&request).await;
         drop(link);
         if let Some(reply) = reply {
             let _ = reply.send(answer);
@@ -834,17 +894,44 @@ async fn exchange(stream: UnixStream, request: &Request) -> Result<Value> {
         .await
         .context("The gratefulagents background process did not answer")??
         .context("The gratefulagents background process ended before it answered")?;
-    serde_json::from_str::<Result<Value, String>>(&line)?.map_err(|error| anyhow!(error))
+    let answer = serde_json::from_str::<Result<Value, String>>(&line)?;
+    if matches!(request, Request::Launch { .. }) && answer.as_ref().is_err_and(|e| e == RESTARTING)
+    {
+        tokio::time::timeout(STARTING, lines.next_line())
+            .await
+            .context("The background process is waiting for other runs or commands to finish. Try again once they stop.")??;
+    }
+    answer.map_err(|error| anyhow!(error))
 }
 
 impl Link {
+    fn hello(&self) -> Request {
+        Request::Hello {
+            built: self.built,
+            can_restart: !bootstrap::lost(),
+        }
+    }
+
+    async fn send(&self, request: &Request) -> Result<Value> {
+        let answer = exchange(self.connect().await?, request).await;
+        if matches!(request, Request::Launch { .. })
+            && answer
+                .as_ref()
+                .is_err_and(|error| error.to_string() == RESTARTING)
+        {
+            return exchange(self.connect().await?, request).await;
+        }
+        answer
+    }
+
     /// A connection to the background process, started first if it is not
     /// there.
     async fn connect(&self) -> Result<UnixStream> {
+        // No launch may get ahead of the greeting and the shared server.
+        let _one = self.starting.lock().await;
         if let Ok(stream) = UnixStream::connect(&self.socket).await {
             return Ok(stream);
         }
-        let _one = self.starting.lock().await;
         let since = Instant::now();
         let mut started: Option<Instant> = None;
         loop {
@@ -869,8 +956,7 @@ impl Link {
     }
 
     async fn greet(&self) -> Result<()> {
-        let hello = Request::Hello { built: self.built };
-        exchange(UnixStream::connect(&self.socket).await?, &hello).await?;
+        exchange(UnixStream::connect(&self.socket).await?, &self.hello()).await?;
         let server = lock(&self.server).clone();
         if server.is_some() {
             let handed = Request::Server { server };
