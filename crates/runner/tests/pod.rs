@@ -1062,6 +1062,7 @@ async fn a_push_the_user_did_not_allow_never_reaches_github() {
         );
     }
 
+    world.server.waits(&run.id).await;
     client
         .send_message(&run.id, "Push the branch leak now.")
         .await
@@ -2086,7 +2087,9 @@ async fn a_pod_waits_for_the_next_message() {
         let seen = std::sync::atomic::AtomicUsize::new(0);
         let ended =
             |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
-        saved(&until(&client, &run, ended).await)
+        let events = saved(&until(&client, &run, ended).await);
+        world.server.waits(&run.id).await;
+        events
     };
     turns(1).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2107,9 +2110,7 @@ async fn a_pod_waits_for_the_next_message() {
     let (_, output) = output_of(&events[events.len() - 3]);
     assert!(output.starts_with("changed\n"), "{output}");
 
-    // Stop ends a later turn like the first, and not the pod. A message sent
-    // before the pod asks again for what is next would go to a new one.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Stop ends a later turn like the first, and not the pod.
     client.send_message(&run.id, "Now wait").await.unwrap();
     let started = lines(&pids, 1).await;
     client.cancel_run(&run.id).await.unwrap();
@@ -2119,7 +2120,6 @@ async fn a_pod_waits_for_the_next_message() {
     };
     assert_eq!(events.last(), Some(&stopped));
     assert!(gone(&started, Duration::from_secs(1)).await);
-    tokio::time::sleep(Duration::from_millis(500)).await;
     client
         .send_message(&run.id, "Are you there?")
         .await
@@ -2218,7 +2218,8 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
         let seen = std::sync::atomic::AtomicUsize::new(0);
         let ended =
             |update: &Update| finished(update) && seen.fetch_add(1, Ordering::Relaxed) + 1 == count;
-        until(&client, run, ended).await
+        until(&client, run, ended).await;
+        world.server.waits(&run.id).await;
     };
     world
         .model

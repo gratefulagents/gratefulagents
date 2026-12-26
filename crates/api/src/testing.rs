@@ -101,6 +101,18 @@ impl TestServer {
         told.expect("a run the server knows");
     }
 
+    /// Return once the runner of `run` waits for what the user does next. What
+    /// they do before that goes to a new one.
+    pub async fn waits(&self, run: &str) {
+        let waits = async {
+            while !self.0.memory.waits(run) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let waits = tokio::time::timeout(Duration::from_secs(20), waits).await;
+        waits.expect("the runner did not wait within 20 seconds");
+    }
+
     pub fn faults(&self) -> &Faults {
         &self.0.faults
     }

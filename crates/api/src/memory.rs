@@ -197,6 +197,13 @@ impl Memory {
         self.shared.lock().limits[provider] = Some(limits);
     }
 
+    /// Whether the runner of `run` waits for what the user does next.
+    pub(crate) fn waits(&self, run: &str) -> bool {
+        let mut state = self.shared.lock();
+        let entry = state.entry(run).expect("a run the server knows");
+        entry.run.status != Status::Running && matches!(entry.waits, Waits::Until(_))
+    }
+
     /// Apply `change` to `run`, then tell watchers and start what it needs.
     fn change<T>(
         &self,

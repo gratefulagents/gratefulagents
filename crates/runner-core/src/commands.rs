@@ -42,8 +42,9 @@ pub(crate) const TAIL: usize = 12 * 1024;
 /// How long something typed into a command may take to arrive.
 const TYPING: Duration = Duration::from_secs(5);
 /// How long what a command started may take to end with it, so that it does
-/// not count as left behind.
-const ENDING: Duration = Duration::from_millis(100);
+/// not count as left behind. On a busy computer even `sleep 0.02` can take
+/// far longer than it says.
+const ENDING: Duration = Duration::from_secs(1);
 /// How much of a command's output the user sees at once: its end.
 const SHOWN: u64 = 64 * 1024;
 
