@@ -13,7 +13,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -60,6 +60,22 @@ pub struct Commands {
     all: Arc<All>,
     /// The subagent that has these.
     subagent: Option<String>,
+    pub(crate) connection: Connection,
+}
+
+/// Check what a new command will inherit, even if macOS disconnected the
+/// helper since its last check. Only a local helper has a session to lose.
+#[derive(Clone, Default)]
+pub struct Connection(Arc<OnceLock<fn() -> bool>>);
+
+impl Connection {
+    pub fn watch(&self, lost: fn() -> bool) {
+        let _ = self.0.set(lost);
+    }
+
+    pub fn lost(&self) -> bool {
+        self.0.get().is_some_and(|lost| lost())
+    }
 }
 
 struct All {
@@ -98,6 +114,13 @@ impl Default for All {
 }
 
 impl Commands {
+    pub fn local(connection: Connection) -> Self {
+        Self {
+            connection,
+            ..Self::default()
+        }
+    }
+
     /// Those still running, each in a line for the user, now and as it changes.
     pub fn watch(&self) -> watch::Receiver<Vec<String>> {
         self.all.running.subscribe()
@@ -113,6 +136,7 @@ impl Commands {
         Self {
             all: self.all.clone(),
             subagent: Some(id.to_owned()),
+            connection: self.connection.clone(),
         }
     }
 

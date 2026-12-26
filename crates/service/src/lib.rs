@@ -36,7 +36,7 @@ use anyhow::{Context, Result, ensure};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
-use runner_core::commands::{Commands, printed, stopped_by_user, stopped_one};
+use runner_core::commands::{Commands, Connection, printed, stopped_by_user, stopped_one};
 use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
 };
@@ -138,6 +138,8 @@ struct Inner {
     tasks: TaskTracker,
     /// Cancelled when the app ends.
     closing: CancellationToken,
+    /// A helper that lost its macOS session must not pass it to new commands.
+    connection: Connection,
     /// How a page the user has to see opens.
     opener: Mutex<Opener>,
     /// The process agents work in, if not this one. Then what is theirs
@@ -225,6 +227,7 @@ impl Service {
             schedule_changed: Notify::new(),
             tasks: TaskTracker::new(),
             closing: CancellationToken::new(),
+            connection: Connection::default(),
             opener: Mutex::new(Arc::new(setup::browse)),
             background,
             _lock: lock,
@@ -763,7 +766,7 @@ impl Service {
         if let Some(commands) = all.get(run) {
             return commands.clone();
         }
-        let commands = Arc::new(Commands::default());
+        let commands = Arc::new(Commands::local(self.0.connection.clone()));
         all.insert(run.to_owned(), commands.clone());
         // They also end while no agent works. This ends as they are dropped.
         let mut running = commands.watch();
