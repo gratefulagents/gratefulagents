@@ -3,7 +3,7 @@
 Run coding agents side by side on your Mac or in your own Kubernetes cluster.
 Sign in with ChatGPT or Claude Code, give each run a task, then review the diff and commit.
 
-## Install on macOS 12 or later
+## Install on a Mac with Apple silicon and macOS 12 or later
 
 ```sh
 curl -fsSL https://github.com/gratefulagents/gratefulagents/releases/latest/download/install.sh | bash

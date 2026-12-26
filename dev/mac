@@ -25,7 +25,9 @@ swift -module-cache-path "$work/modules" -e '
   try key.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: "key"))
   print(key.publicKey.rawRepresentation.base64EncodedString())
 ' | (read -r public; plutil -replace SUPublicEDKey -string "$public" deploy/mac/Info.plist)
-deploy/mac/package 0.1.42 /usr/bin/true
+lipo /usr/bin/true -thin arm64e -output target/silicon
+chmod 644 target/silicon # As downloaded from GitHub Actions.
+deploy/mac/package 0.1.42 target/silicon
 SPARKLE_PRIVATE_KEY=$(cat key) deploy/mac/sign 0.1.42
 grep -Fq '<sparkle:version>0.1.42</sparkle:version>' target/dist/appcast.xml
 grep -Fq '<sparkle:bundleIdentifier>com.gratefulagents.gratefulagents</sparkle:bundleIdentifier>' target/dist/appcast.xml
@@ -39,6 +41,10 @@ open() { test -x "$1/Contents/MacOS/gratefulagents"; }
 app=$HOME/Applications/gratefulagents.app
 # The developer may already have the app installed system-wide.
 sed -i '' 's|"/Applications/|"$HOME/system/|' target/dist/install.sh
+# Reject an Intel Mac before downloading anything.
+said=$(sysctl() { return 1; }; download=/does-not-exist; source target/dist/install.sh 2>&1) && exit 1
+[[ $said == *'Apple silicon.' ]]
+[[ ! -d $HOME/Applications ]]
 set +e
 (download=/dev/null; source target/dist/install.sh)
 rejected=$?
@@ -51,15 +57,3 @@ cmp LICENSE "$app/Contents/Resources/LICENSE"
 cmp crates/runner-core/NOTICE "$app/Contents/Resources/NOTICE"
 cmp crates/runner-core/Apache-2.0.txt "$app/Contents/Resources/Apache-2.0.txt"
 (download=/does-not-exist; source target/dist/install.sh)
-
-# An app for Apple silicon alone, as deploy/release makes it, is neither
-# offered to Intel Macs nor installed on them.
-rm -rf target/dist "$app"
-lipo /usr/bin/true -thin arm64e -output target/silicon
-deploy/mac/package 0.1.42 target/silicon
-SPARKLE_PRIVATE_KEY=$(cat key) deploy/mac/sign 0.1.42
-grep -Fq '<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>' target/dist/appcast.xml
-sed -i '' 's|"/Applications/|"$HOME/system/|' target/dist/install.sh
-said=$(sysctl() { return 1; }; download=target/dist/gratefulagents.zip; source target/dist/install.sh 2>&1) && exit 1
-[[ $said == *'Apple silicon.' ]]
-[[ ! -e $app ]]

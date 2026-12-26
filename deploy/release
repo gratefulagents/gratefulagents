@@ -1,9 +1,8 @@
 #!/bin/bash
 # Publish the newest commit on main from this Mac, for when GitHub has none
-# free. The steps are those of .github/workflows/ci.yml and release.yml, but
-# the app is for Apple silicon alone. Only the tests on Linux are left to
-# GitHub, where they have to have passed. The release itself comes last, once
-# all else has passed too.
+# free. The steps are those of .github/workflows/ci.yml and release.yml.
+# Only the tests on Linux are left to GitHub, where they have to have passed.
+# The release itself comes last, once all else has passed too.
 #
 # It needs Docker, Postgres, 30 GB of room, `gh` with write:packages, and the
 # key that signs updates: from the Keychain, unless SPARKLE_PRIVATE_KEY has it.

@@ -10,3 +10,4 @@ feed=target/dist/appcast.xml
 printf '%s' "$key" | target/sign_update --ed-key-file - --verify "$feed"
 grep -Fq "url=\"${url}gratefulagents.zip\"" "$feed"
 grep -Fq 'sparkle:edSignature=' "$feed"
+grep -Fq '<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>' "$feed"

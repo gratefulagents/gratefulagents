@@ -10,7 +10,8 @@ trap 'rm -rf "$stage"' EXIT
 app=$stage/gratefulagents.app
 contents=$app/Contents
 mkdir -p "$contents"/{MacOS,Frameworks,Resources}
-cp "$binary" "$contents/MacOS/gratefulagents"
+# GitHub artifacts lose the executable bit.
+install -m 755 "$binary" "$contents/MacOS/gratefulagents"
 cp LICENSE crates/runner-core/{NOTICE,Apache-2.0.txt} "$contents/Resources/"
 cp deploy/mac/Info.plist "$contents/Info.plist"
 plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
