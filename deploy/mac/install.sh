@@ -27,6 +27,11 @@ install_gratefulagents() {
   app=$work/$name
   codesign --verify --deep --strict "$app"
   [[ $(plutil -extract CFBundleIdentifier raw "$app/Contents/Info.plist") == com.gratefulagents.gratefulagents ]]
+  # A release from deploy/release has nothing for Intel Macs.
+  if [[ $(sysctl -n hw.optional.arm64 2>/dev/null) != 1 && $(file -b "$app/Contents/MacOS/gratefulagents") != *x86_64* ]]; then
+    echo 'This release needs a Mac with Apple silicon.' >&2
+    exit 1
+  fi
   xattr -dr com.apple.quarantine "$app"
   mv -n "$app" "$apps/"
   open "$apps/$name"

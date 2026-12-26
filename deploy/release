@@ -1,0 +1,141 @@
+#!/bin/bash
+# Publish the newest commit on main from this Mac, for when GitHub has none
+# free. The steps are those of .github/workflows/ci.yml and release.yml, but
+# the app is for Apple silicon alone. Only the tests on Linux are left to
+# GitHub, where they have to have passed. The release itself comes last, once
+# all else has passed too.
+#
+# It needs Docker, Postgres, 30 GB of room, `gh` with write:packages, and the
+# key that signs updates: from the Keychain, unless SPARKLE_PRIVATE_KEY has it.
+set -euo pipefail
+stop() { echo "deploy/release: $*" >&2; exit 1; }
+step() { printf '\n== %s\n' "$*"; }
+[[ $# == 0 ]] || stop 'It takes no arguments, and publishes a release.'
+
+# Keep the key out of all builds, even if the shell exports a `key`.
+declare +x key=${SPARKLE_PRIVATE_KEY:-}
+unset SPARKLE_PRIVATE_KEY
+cd "$(dirname "$0")/.."
+root=$(pwd -P)
+repo=gratefulagents/gratefulagents
+images=ghcr.io/gratefulagents/grateful
+export CARGO_INCREMENTAL=0
+
+for tool in cargo swift initdb docker gh; do
+  command -v "$tool" >/dev/null || stop "$tool is not installed."
+done
+docker info >/dev/null 2>&1 || stop 'Start Docker first.'
+# A try that failed has taken some of the room already.
+room=$(df -g . | awk 'END { print $4 }')
+[[ -d target/main ]] || (( room >= 30 )) || stop "It needs 30 GB of room, and this disk has $room."
+account=$(gh api -i user)
+grep -qi '^x-oauth-scopes:.*write:packages' <<<"$account" ||
+  stop 'gh may not publish images yet. Run: gh auth refresh -h github.com -s write:packages'
+user=$(gh api user --jq .login)
+
+# Build what is on GitHub, whatever is changed here. The clone is kept if this
+# fails, so that the next try is quicker. In a broken one git would find the
+# folder around it, and check out over that.
+if [[ $(git -C target/main rev-parse --show-toplevel 2>/dev/null) != "$root/target/main" ]]; then
+  rm -rf target/main
+  git clone -q --no-checkout "https://github.com/$repo.git" target/main
+fi
+cd target/main
+git fetch -q origin main
+git checkout -qf --detach FETCH_HEAD
+git clean -fdq
+sha=$(git rev-parse HEAD)
+version=0.1.$(git rev-list --first-parent --count HEAD)
+tag=v$version
+
+unpublished() {
+  local there
+  there=$(gh release list --repo "$repo" --limit 100 --json tagName \
+    --jq "any(.[]; .tagName == \"$tag\")")
+  [[ $there == false ]] ||
+    stop "$version is published already, or has a draft to finish or discard."
+}
+unpublished
+linux=$(gh api "repos/$repo/commits/$sha/check-runs" --jq \
+  'any(.check_runs[]; .name == "rust (ubuntu-latest)" and .conclusion == "success")')
+[[ $linux == true ]] || stop "GitHub's tests on Linux have not passed for ${sha:0:7}."
+
+# Installed apps refuse an update that another key signed. Sparkle's own tool
+# put this one in the Keychain.
+if [[ -z $key ]]; then
+  echo 'If macOS asks, allow it to use the key that signs updates.'
+  key=$(security find-generic-password -s https://sparkle-project.org \
+    -a gratefulagents.github.releases -w) || stop 'It needs the key that signs updates.'
+fi
+public=$(printf '%s\n' "$key" | swift -module-cache-path target/swift -e '
+  import CryptoKit
+  import Foundation
+  if let seed = Data(base64Encoded: readLine() ?? ""),
+     let key = try? Curve25519.Signing.PrivateKey(rawRepresentation: seed) {
+    print(key.publicKey.rawRepresentation.base64EncodedString())
+  }')
+[[ $public == "$(plutil -extract SUPublicEDKey raw deploy/mac/Info.plist)" ]] ||
+  stop 'Installed apps do not trust this key.'
+
+step "Releasing $version from ${sha:0:7}. It asks nothing more."
+# Without this the Mac sleeps once nobody uses it.
+caffeinate -i -w $$ &
+
+if [[ ! -e target/checked-$sha ]]; then
+  step 'Checking it as CI does'
+  cargo fmt --check
+  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+  RUST_TEST_THREADS=2 dev/postgres cargo test --locked --workspace --no-fail-fast
+  dev/mac
+  # Several gigabytes that the release does not use.
+  rm -rf target/debug
+  touch "target/checked-$sha"
+fi
+
+step 'Building the Mac app'
+MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --locked --release -p desktop \
+  --target aarch64-apple-darwin
+rm -rf target/dist
+deploy/mac/package "$version" target/aarch64-apple-darwin/release/gratefulagents
+SPARKLE_PRIVATE_KEY=$key deploy/mac/sign "$version"
+
+# A builder of its own, as on GitHub, so that its gigabytes go with it.
+docker buildx inspect grateful-release >/dev/null 2>&1 ||
+  docker buildx create --name grateful-release
+# Sign in for one command at a time, so that Docker saves nothing.
+registry() {
+  local auth
+  auth=$(printf '%s:%s' "$user" "$(gh auth token)" | base64 | tr -d '\n')
+  DOCKER_AUTH_CONFIG="{\"auths\":{\"ghcr.io\":{\"auth\":\"$auth\"}}}" docker buildx "$@"
+}
+for name in server runner; do
+  for arch in amd64 arm64; do
+    step "Building the $name image for $arch"
+    registry build --builder grateful-release --push --platform "linux/$arch" \
+      -f "deploy/$name.Dockerfile" -t "$images-$name:sha-$sha-$arch" \
+      --label "org.opencontainers.image.source=https://github.com/$repo" \
+      --label "org.opencontainers.image.revision=$sha" \
+      --label org.opencontainers.image.licenses=GPL-3.0-only .
+  done
+done
+
+step "Publishing $version"
+# GitHub may have found a Mac meanwhile.
+unpublished
+# Nor may this move the update feed or the latest images back.
+current=$(gh release list --repo "$repo" --exclude-drafts --exclude-pre-releases --limit 100 \
+  --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')
+latest=true
+if [[ $current =~ ^v0\.1\.([0-9]+)$ && ${BASH_REMATCH[1]} -gt ${tag##*.} ]]; then latest=false; fi
+for name in server runner; do
+  tags=(-t "$images-$name:$tag" -t "$images-$name:sha-$sha")
+  if [[ $latest == true ]]; then tags+=(-t "$images-$name:latest"); fi
+  registry imagetools create "${tags[@]}" \
+    "$images-$name:sha-$sha-amd64" "$images-$name:sha-$sha-arm64"
+done
+(cd target/dist && gh release create "$tag" --repo "$repo" --target "$sha" --latest="$latest" \
+  --title "gratefulagents $version" --generate-notes \
+  gratefulagents.zip appcast.xml install.sh)
+docker buildx rm grateful-release
+cd "$root"
+rm -rf target/main

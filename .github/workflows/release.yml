@@ -1,3 +1,4 @@
+# deploy/release does the same from a Mac, but not for Intel Macs. Change both.
 name: Release
 on:
   workflow_call:

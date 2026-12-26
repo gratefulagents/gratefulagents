@@ -51,3 +51,15 @@ cmp LICENSE "$app/Contents/Resources/LICENSE"
 cmp crates/runner-core/NOTICE "$app/Contents/Resources/NOTICE"
 cmp crates/runner-core/Apache-2.0.txt "$app/Contents/Resources/Apache-2.0.txt"
 (download=/does-not-exist; source target/dist/install.sh)
+
+# An app for Apple silicon alone, as deploy/release makes it, is neither
+# offered to Intel Macs nor installed on them.
+rm -rf target/dist "$app"
+lipo /usr/bin/true -thin arm64e -output target/silicon
+deploy/mac/package 0.1.42 target/silicon
+SPARKLE_PRIVATE_KEY=$(cat key) deploy/mac/sign 0.1.42
+grep -Fq '<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>' target/dist/appcast.xml
+sed -i '' 's|"/Applications/|"$HOME/system/|' target/dist/install.sh
+said=$(sysctl() { return 1; }; download=target/dist/gratefulagents.zip; source target/dist/install.sh 2>&1) && exit 1
+[[ $said == *'Apple silicon.' ]]
+[[ ! -e $app ]]
