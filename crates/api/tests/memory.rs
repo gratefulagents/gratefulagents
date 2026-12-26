@@ -144,6 +144,7 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, ru
             rules: Vec::new(),
             mcp: Default::default(),
             setup: None,
+            past: None,
             github: None,
             env: Vec::new(),
             secrets: Vec::new(),

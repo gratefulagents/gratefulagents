@@ -9,6 +9,8 @@
 //!   act only while it is its run's latest [`Runner`] and the run is running:
 //!   the server checks this in the same step as each change and otherwise
 //!   answers [`Code::Replaced`], after which the runner must stop.
+//! - **Looking back.** Of other runs, a runner learns only what its agent looks
+//!   for in those on the same repository ([`RunnerClient::look_back`]).
 //! - **Waiting.** A runner whose run is no longer running may ask for what is
 //!   next ([`RunnerClient::next`]) instead of going away. From then on the
 //!   user's next message, answer or Stop is for that same runner. The server
@@ -840,6 +842,13 @@ pub struct Stop {
     /// What that was when the user last wanted what they wrote read now.
     #[serde(default)]
     pub read_now: i64,
+}
+
+/// The reply to a runner whose agent looks back in other runs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookedBack {
+    /// What it found, as its model reads it.
+    pub text: String,
 }
 
 /// The reply to a runner asking what is next.

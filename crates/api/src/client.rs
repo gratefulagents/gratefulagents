@@ -8,6 +8,7 @@ use rig_core::providers::auth::AuthContext;
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, Image, Live, Outcome, last_own, to_subagent};
 use runner_core::github::GitHub;
+use runner_core::past::Look;
 use runner_core::picture::Picture;
 use runner_core::subagents::Stops;
 use runner_core::{Provider, RejectedToken, Store, Tokens};
@@ -19,10 +20,10 @@ use tokio::time::Instant;
 use crate::{
     AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, EnvironmentStatus, Error,
     ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
-    LiveItem, LiveText, Loaded, LoginStatus, MakeChange, Message, MessageSubagent, MoveIn, MoveOut,
-    MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup, PushSignIn,
-    Result, Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop, StopSubagent,
-    SubagentName, Unsend, Update, routes, slack,
+    LiveItem, LiveText, Loaded, LoginStatus, LookedBack, MakeChange, Message, MessageSubagent,
+    MoveIn, MoveOut, MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup,
+    PushSignIn, Result, Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop,
+    StopSubagent, SubagentName, Unsend, Update, routes, slack,
 };
 
 use crate::server::{NO_METHOD, NO_ROUTE};
@@ -740,6 +741,17 @@ impl RunnerClient {
         let url = self.http.url(routes::RUNNER_DID, Some(&self.run));
         let sent = self.http.send(Method::POST, url, Some(did), Repeat::Safe);
         sent.await.map(|Empty {}| ())
+    }
+
+    /// What `look` finds in the other runs on the run's repository, as the
+    /// model reads it.
+    pub async fn look_back(&self, look: &Look) -> Result<String> {
+        let url = self.http.url(routes::LOOK_BACK, Some(&self.run));
+        let found: LookedBack = self
+            .http
+            .send(Method::POST, url, Some(look), Repeat::Safe)
+            .await?;
+        Ok(found.text)
     }
 
     /// A ChatGPT access token, while this runner is in charge of its run.

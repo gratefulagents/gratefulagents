@@ -801,7 +801,7 @@ pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
     Some(Opened {
         page: line.page().map(|page| page.to_string()),
         patch: line.kind == Kind::Edit,
-        from_end: !matches!(line.kind, Kind::Read | Kind::Web | Kind::Page),
+        from_end: !matches!(line.kind, Kind::Read | Kind::Web | Kind::Page | Kind::Past),
         detail: line.detail.as_deref().map(str::to_owned),
         ..opened
     })

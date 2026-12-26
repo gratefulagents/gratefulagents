@@ -134,6 +134,7 @@ pub fn card(
                 "update_plan" => "Update plan",
                 "view_image" => "Inspect image",
                 "show_page" => "Show page",
+                "search_runs" | "read_run" => "Look up earlier runs",
                 _ => "Use tool",
             };
             let desc = field(&call.arguments, "description");

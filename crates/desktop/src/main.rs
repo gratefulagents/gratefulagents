@@ -101,6 +101,7 @@ gpui_kit::assets::icon_assets!(
         Minimize2,
         Pencil,
         Plug,
+        RotateCcwClock,
         ShieldAlert,
         ShieldCheck,
         Smartphone,

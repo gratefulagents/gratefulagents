@@ -57,6 +57,7 @@ fn icon(kind: Kind) -> Icon {
         Kind::Find => Icon::new(IconName::Search),
         Kind::Show => Icon::new(Extra::AppWindow),
         Kind::Web | Kind::Page => Icon::new(Extra::Globe),
+        Kind::Past => Icon::new(Extra::RotateCcwClock),
         Kind::Look | Kind::Set => Icon::new(IconName::Settings2),
         Kind::Use => Icon::new(Extra::Plug),
         Kind::Hand => Icon::new(Extra::Bot),
@@ -336,7 +337,7 @@ impl Tool {
                                         .map(|(_, output)| {
                                             let from_end = !matches!(
                                                 kind,
-                                                Kind::Read | Kind::Web | Kind::Page
+                                                Kind::Read | Kind::Web | Kind::Page | Kind::Past
                                             );
                                             output_box(&self.call.id, output, from_end, whole, cx)
                                         }),

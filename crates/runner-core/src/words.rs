@@ -12,6 +12,7 @@ use crate::commands::{STOPPED_BY_USER, session_of};
 use crate::event::{Answer, Answerer, Browse, Call, Outcome, ToolStatus};
 use crate::model::is_web;
 use crate::page;
+use crate::past;
 use crate::plan::{self, Status};
 use crate::tools::visible;
 
@@ -44,6 +45,8 @@ pub enum Kind {
     Web,
     /// A page of the web.
     Page,
+    /// Look back in earlier runs, or in this one.
+    Past,
     Look,
     Set,
     Use,
@@ -94,7 +97,7 @@ pub enum State {
 }
 
 impl Kind {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Run,
         Self::Return,
         Self::End,
@@ -105,6 +108,7 @@ impl Kind {
         Self::Show,
         Self::Web,
         Self::Page,
+        Self::Past,
         Self::Look,
         Self::Set,
         Self::Use,
@@ -131,6 +135,11 @@ impl Kind {
                 "search the web for",
             ),
             Self::Page => ("Opening", "Opened", "open"),
+            Self::Past => (
+                "Searching earlier runs for",
+                "Searched earlier runs for",
+                "search earlier runs for",
+            ),
             Self::Look => (
                 "Looking at the setup",
                 "Looked at the setup",
@@ -181,6 +190,7 @@ impl Kind {
             Self::Web if count == 1 => "searched the web".into(),
             Self::Web => format!("searched the web {count} times"),
             Self::Page => some("opened", "web page"),
+            Self::Past => "looked back at earlier work".into(),
             Self::Look => "looked at the setup".into(),
             Self::Set => "changed the setup".into(),
             Self::Use => some("made", "tool call"),
@@ -295,6 +305,31 @@ impl Line {
                 }
             }
             "find_tools" => Self::new(Kind::Find, argument(call, "query"), None),
+            past::SEARCH | past::READ => {
+                let (query, run) = (argument(call, "query"), argument(call, "run"));
+                let verbs = match call.name == past::READ {
+                    true if run.trim().is_empty() => (
+                        "Looking back in this run",
+                        "Looked back in this run",
+                        "look back in this run",
+                    ),
+                    true => (
+                        "Reading an earlier run",
+                        "Read an earlier run",
+                        "read an earlier run",
+                    ),
+                    false if query.trim().is_empty() => (
+                        "Looking at the latest runs",
+                        "Looked at the latest runs",
+                        "look at the latest runs",
+                    ),
+                    false => return Self::new(Kind::Past, quoted(&query), Some(query)),
+                };
+                Self {
+                    verbs,
+                    ..Self::new(Kind::Past, "", None)
+                }
+            }
             page::TOOL => {
                 let path = argument(call, "path");
                 let title = quoted(&argument(call, "title"));
@@ -735,6 +770,28 @@ mod tests {
         assert!(lines[1].page().is_some());
         assert!(lines[0].page().is_none() && lines[2].page().is_none());
         assert_eq!(sum(&lines), "Searched the web, opened 2 web pages");
+    }
+
+    #[test]
+    fn a_look_back_says_where() {
+        let looks = [
+            ("search_runs", json!({"query": "login\ntimeout"})),
+            ("search_runs", json!({})),
+            ("read_run", json!({"run": "7a", "from": 4})),
+            ("read_run", json!({"from": 4})),
+        ]
+        .map(|(name, arguments)| line(name, arguments));
+        let doing = looks.each_ref().map(|look| look.doing().trim().to_owned());
+        assert_eq!(
+            doing,
+            [
+                "Searching earlier runs for login timeout",
+                "Looking at the latest runs",
+                "Reading an earlier run",
+                "Looking back in this run",
+            ]
+        );
+        assert_eq!(sum(&looks), "Looked back at earlier work");
     }
 
     #[test]

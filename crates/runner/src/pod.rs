@@ -41,6 +41,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use api::{Code, Environment, LeftRunning, Loaded, RunnerClient, Told};
+use async_trait::async_trait;
 use gate::{Gate, Said};
 use nix::unistd::{ForkResult, fork};
 use rig_core::http_client::DynHttpClient;
@@ -50,6 +51,7 @@ use runner_core::commands::Commands;
 use runner_core::event::{Event, Image, Live, Outcome};
 use runner_core::mcp::{Bearer, Servers};
 use runner_core::model::{self, RunModel};
+use runner_core::past::{Look, Past};
 use runner_core::picture::Picture;
 use runner_core::tools::Tools;
 use setup::PodSetup;
@@ -569,6 +571,8 @@ async fn run(
                 true => Servers::default(),
             }),
             setup: Some(setup as runner_core::setup::Shared),
+            past: (!repo::plain(&loaded.run))
+                .then(|| Arc::new(Others(client.clone())) as runner_core::past::Shared),
             // As the server has it now, so a new token works from the user's
             // next message on.
             github: loaded.github.clone(),
@@ -764,6 +768,16 @@ impl Store for PodStore {
 
     async fn subagent_stopped(&self, call_id: &str) {
         self.client.subagent_stopped(call_id).await;
+    }
+}
+
+/// The other runs on the run's repository, which the server looks in.
+struct Others(RunnerClient);
+
+#[async_trait]
+impl Past for Others {
+    async fn look(&self, look: &Look) -> Result<String> {
+        Ok(self.0.look_back(look).await?)
     }
 }
 
