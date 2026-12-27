@@ -1308,6 +1308,7 @@ impl App {
 
     pub(crate) fn start_sign_in(&mut self, method: SignInMethod, cx: &mut Context<Self>) {
         self.page = None;
+        self.settings.problem[Provider::ChatGpt] = None;
         let login = self.runs.service().login(Provider::ChatGpt).clone();
         let (sender, prompts) = tokio::sync::mpsc::unbounded_channel();
         let work = tokio::spawn(async move {
@@ -2226,8 +2227,9 @@ impl Render for App {
                             this.attach(files.map(Given::File).collect(), cx);
                         }))
                 })
-                // The keys for panes work without the message box too.
-                .when(self.panes.on && self.page.is_none() && !writing, |this| {
+                // The app's keys work without the message box too, such as the
+                // one for Settings while signed out.
+                .when(self.page.is_none() && !writing, |this| {
                     this.track_focus(&self.composer.focus_handle(cx))
                 })
                 .child(v_flex().flex_1().min_h_0().justify_center().child(main))

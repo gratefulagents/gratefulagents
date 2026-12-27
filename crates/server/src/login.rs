@@ -14,11 +14,8 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::{AccessToken, Code, Error, LoginStatus, PushLogin, Result};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use runner_core::{Provider, RejectedToken, claude};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use runner_core::login::Credential;
+use runner_core::{Provider, RejectedToken, chatgpt, claude};
 use sqlx::{PgExecutor, PgPool};
 use tracing::{error, info, warn};
 
@@ -29,8 +26,6 @@ use crate::{cause, db, digest};
 /// Refresh once fewer seconds than this are left, so that a token handed
 /// out works for at least another minute, whatever the clocks say.
 const FRESH_FOR: i64 = 300;
-/// Codex's, which the desktop signs in as.
-const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub(crate) const REFRESH_TIME: Duration = Duration::from_secs(30);
 /// How long after a refresh fails before this copy tries the same token
 /// again.
@@ -126,8 +121,8 @@ impl Login {
         let account_id = match self.provider {
             Provider::ChatGpt => login
                 .account_id
-                .or_else(|| account_of(login.id_token.as_deref()))
-                .or_else(|| account_of(Some(&login.access_token))),
+                .or_else(|| chatgpt::account_of(login.id_token.as_deref()))
+                .or_else(|| chatgpt::account_of(Some(&login.access_token))),
             Provider::Claude => login.account_id,
         };
         let tokens = Tokens {
@@ -266,23 +261,19 @@ impl Login {
                         self.provider.name()
                     );
                 }
-                if self.provider == Provider::Claude {
-                    if rejected.is_some_and(|bad| bad.matches(&tokens.access)) {
-                        // A 401 invalidates this token on every copy, even
-                        // when the issuer cannot refresh it just now.
-                        sqlx::query(
-                            "UPDATE provider_logins SET expires_at = 0 WHERE provider = $1",
-                        )
+                if rejected.is_some_and(|bad| bad.matches(&tokens.access)) {
+                    // A 401 invalidates this token on every copy, even
+                    // when the issuer cannot refresh it just now.
+                    sqlx::query("UPDATE provider_logins SET expires_at = 0 WHERE provider = $1")
                         .bind(self.provider.key())
                         .execute(&mut *tx)
                         .await
                         .map_err(db)?;
-                        commit(tx).await?;
-                    } else if tokens.expires_at > now() + 60 {
-                        // Allow a proactive refresh to fail while there is
-                        // still a minute of usable access for the caller.
-                        return Ok(tokens.access_token());
-                    }
+                    commit(tx).await?;
+                } else if tokens.expires_at > now() + 60 {
+                    // Allow a proactive refresh to fail while there is
+                    // still a minute of usable access for the caller.
+                    return Ok(tokens.access_token());
                 }
                 let message = format!(
                     "Could not refresh the {} sign-in just now: {why}",
@@ -360,11 +351,7 @@ impl Login {
     /// Exchange the refresh token with its issuer.
     async fn refresh(&self, tokens: &Tokens) -> Result<Tokens, Refresh> {
         let body = match self.provider {
-            Provider::ChatGpt => json!({
-                "client_id": CLIENT_ID,
-                "grant_type": "refresh_token",
-                "refresh_token": tokens.refresh,
-            }),
+            Provider::ChatGpt => chatgpt::refresh_body(&tokens.refresh),
             Provider::Claude => claude::refresh_body(&tokens.refresh),
         };
         let reply = self
@@ -406,41 +393,32 @@ impl Login {
                 account_id: fresh.account_id,
             });
         }
-        let fresh: Refreshed = reply
-            .json()
+        let fresh = reply
+            .json::<chatgpt::TokenResponse>()
             .await
-            .map_err(|_| Refresh::Failed("OpenAI's answer could not be read".into()))?;
-        let expires_at = claims(&fresh.access_token)
-            .and_then(|claims| claims.get("exp")?.as_i64())
-            .or_else(|| fresh.expires_in.map(|seconds| now() + seconds))
-            // Every token OpenAI gives says when it expires; keep one that
-            // does not for an hour.
-            .unwrap_or_else(|| now() + 3600);
-        let account_id = account_of(fresh.id_token.as_deref())
-            .or_else(|| account_of(Some(&fresh.access_token)))
-            .or_else(|| tokens.account_id.clone());
+            .map_err(|_| Refresh::Failed("OpenAI's answer could not be read".into()))?
+            .credential(Credential {
+                access_token: tokens.access.clone(),
+                refresh_token: tokens.refresh.clone(),
+                id_token: None,
+                expires_at: tokens.expires_at,
+                account_id: tokens.account_id.clone(),
+            });
         Ok(Tokens {
-            refresh: fresh
-                .refresh_token
-                .unwrap_or_else(|| tokens.refresh.clone()),
             access: fresh.access_token,
-            expires_at,
-            account_id,
+            refresh: fresh.refresh_token,
+            expires_at: fresh.expires_at,
+            account_id: fresh.account_id,
         })
     }
 
     /// Ask OpenAI to revoke `refresh`, as Codex does when signing out. Its
     /// failing does not keep the sign-in.
     async fn revoke(&self, refresh: &str) {
-        let body = json!({
-            "token": refresh,
-            "token_type_hint": "refresh_token",
-            "client_id": CLIENT_ID,
-        });
         let sent = self
             .http
             .post(&self.revoke_url)
-            .json(&body)
+            .json(&chatgpt::revoke_body(refresh))
             .timeout(REVOKE_TIME)
             .send()
             .await;
@@ -461,30 +439,8 @@ impl Login {
 const ACCESS: &str = "login.access_token";
 const REFRESH: &str = "login.refresh_token";
 
-/// OpenAI's answer to a refresh. No `Debug`: it holds tokens.
-#[derive(Deserialize)]
-struct Refreshed {
-    access_token: String,
-    refresh_token: Option<String>,
-    id_token: Option<String>,
-    expires_in: Option<i64>,
-}
-
 fn signed_out(message: &str) -> Error {
     Error::new(Code::SignedOut, message)
-}
-
-/// What a JWT says of itself, unchecked.
-fn claims(token: &str) -> Option<Value> {
-    let payload = token.split('.').nth(1)?;
-    serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
-}
-
-/// The ChatGPT account a token is for.
-fn account_of(token: Option<&str>) -> Option<String> {
-    let claims = claims(token?)?;
-    let account = claims["https://api.openai.com/auth"]["chatgpt_account_id"].as_str()?;
-    Some(account.to_owned())
 }
 
 fn now() -> i64 {

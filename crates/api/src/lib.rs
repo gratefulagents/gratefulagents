@@ -116,7 +116,7 @@ pub use moving::{
     ANSWER_FIRST, MoveIn, MoveOut, MovedOut, Packed, WAKE_TIME, gone_from, moved_away,
     waits_for_answer,
 };
-pub use runner_core::model::Limits;
+pub use runner_core::model::{Allowance, Limits};
 pub use runner_core::pack::Pack;
 pub use runner_core::picture::Message;
 pub use server::{Caller, Ended, Json, Launcher, NoRoom, Server, json, lines, message_to, router};

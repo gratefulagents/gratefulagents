@@ -277,10 +277,7 @@ impl<'a> Action<'a> {
                     };
                     Failure::new(&error).log(model, operation).await;
                     let status = error.provider_response_status();
-                    if provider == Provider::Claude
-                        && rejected.is_none()
-                        && status == Some(http::StatusCode::UNAUTHORIZED)
-                    {
+                    if rejected.is_none() && status == Some(http::StatusCode::UNAUTHORIZED) {
                         rejected = Some(RejectedToken::of(access.api_key.expose()));
                         continue;
                     }

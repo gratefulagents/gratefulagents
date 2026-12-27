@@ -122,7 +122,10 @@ pub trait Tokens: Send + Sync {
         provider: Provider,
         http: &DynHttpClient,
     ) -> impl Future<Output = Result<Vec<model::ModelChoice>>> + Send {
-        async move { model::models(provider, &self.access_token(provider, None).await?, http).await }
+        model::asked(
+            move |rejected| self.access_token(provider, rejected),
+            move |access| async move { model::models(provider, &access, http).await },
+        )
     }
 }
 

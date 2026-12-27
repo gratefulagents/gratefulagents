@@ -1,6 +1,6 @@
 # ChatGPT and Claude in gratefulagents
 
-Open **Settings → Accounts** in the sidebar or press **⌘,** to sign in to either account or both. Each row shows where the sign-in works, an email or shortened account ID when available, and the usage windows and reset times the provider reports. **Refresh** checks both subscriptions without sending a prompt. Sign-out asks for confirmation and names the places it affects. A shared server sign-in appears once.
+Open **Settings → Accounts** in the sidebar or press **⌘,** to sign in to either account or both. Each row shows where the sign-in works, an email or shortened account ID when available, and the usage windows and reset times the provider reports. ChatGPT's row also shows its credits, a monthly cap and the limits of single models, if the plan has them. **Refresh** checks both subscriptions without sending a prompt. Sign-out asks for confirmation and names the places it affects. A shared server sign-in appears once.
 
 **Claude Code:** Choose **Sign in**, approve access in your browser, then paste the complete `code#state` into the masked field and choose **Complete sign-in**. In a terminal, run `runner login claude`, open the link and paste the code at the hidden prompt. Both accept the full callback URL instead if it includes `code` and `state`. The app reads the URL without opening it. Finish within ten minutes. No Claude executable or API key is needed.
 
@@ -16,13 +16,15 @@ The saved model selects the provider: `claude-` IDs use Claude Code; existing Ch
 
 The app keeps local sign-ins, the cloud install token, any local GitHub token and [Slack credentials](docs/slack.md) in separate files in `~/Library/Application Support/grateful-next` (or `GRATEFUL_HOME`). It creates these files with owner-only permissions (`0600`) and replaces them atomically. The files are not encrypted by the app. Other programs running as you may be able to read them. Keep this folder outside your projects and don't share it or its backups.
 
-**Upgrading from Keychain:** The app doesn't read or delete old Keychain entries. In **Settings → Cloud**, enter the install token again to reconnect a server, or add your local GitHub token again if you use one without a server. Server-side credentials and the ChatGPT and Claude sign-ins already saved in files are unchanged.
+**Upgrading from Keychain:** The app doesn't read or delete old Keychain entries. In **Settings → Cloud**, enter the install token again to reconnect a server, or add your local GitHub token again if you use one without a server. Server-side credentials and the ChatGPT and Claude sign-ins already saved in files are unchanged. If your server keeps the ChatGPT sign-in, this Mac can use it without the server only until the last access token it got runs out. Then reconnect the server, or sign in to ChatGPT again in **Settings → Accounts**.
 
 ## Check a failed request
 
 For a run on this Mac, look in `~/Library/Application Support/grateful-next/providers.log` (or `$GRATEFUL_HOME/providers.log`). The first failed model request creates the file for your account only. Each line is one failed attempt, including retries, reviews and web tool calls. Match the time and run ID to the run. You can delete the file without affecting your runs.
 
 The log includes the provider, HTTP status when available, and recognized model, request ID, error codes and fields. For a Claude Code version error, it also records the client version sent and the version required when given. It doesn't copy prompts, credentials, raw response bodies or arbitrary error messages. The log stays on this Mac and isn't part of the conversation.
+
+A run that stops on a failed ChatGPT request shows the HTTP status, and what ChatGPT said if that is one short line. It never shows a whole error page.
 
 ## Inspect the prompt
 
@@ -43,17 +45,17 @@ Local runs and cloud pods use the same provider clients. [Claude OAuth](crates/r
 | Feature | ChatGPT | Claude Code |
 | --- | --- | --- |
 | Sign-in | Rig's ChatGPT OAuth browser flow or `--device-code`; exchange at `/oauth/token`. | Browser approval and a pasted `code#state` or callback URL; exchange at `/v1/oauth/token`. |
-| Refresh and sign-out | Rig refreshes the stored grant. Sign-out attempts revocation and forgets it. | One refresh at a time. A rejected access token gets one refresh and retry. Sign-out forgets the grant. |
-| Models and effort menu | `GET /backend-api/codex/models?client_version=…` supplies visible models, supported effort levels, defaults and image support. | `GET /v1/models` lists models and capabilities. Built-in choices remain available when discovery fails. |
+| Refresh and sign-out | One refresh at a time, five minutes early. A rejected access token gets one refresh and retry. A refused refresh ends the sign-in. Sign-out forgets the grant, then attempts revocation. | One refresh at a time. A rejected access token gets one refresh and retry. Sign-out forgets the grant. |
+| Models and effort menu | `GET /backend-api/codex/models?client_version=…` supplies visible models, supported effort levels, defaults and image support. `persistent` is left out: it is how Codex keeps working for hours, not an effort level. | `GET /v1/models` lists models and capabilities. Built-in choices remain available when discovery fails. |
 | Streaming replies | `POST /backend-api/codex/responses` with `input`. Reads Responses events. | `POST /v1/messages?beta=true` with `system`, `messages` and `tools`. Reads Messages deltas and resumes `pause_turn` replies. |
-| Reasoning | `reasoning.summary: auto` and optional `reasoning.effort`; replays encrypted reasoning on compatible turns. | Adaptive `thinking` with `output_config.effort`, or `thinking.budget_tokens` for budget-based models. |
+| Reasoning | `reasoning.summary: auto` and optional `reasoning.effort`; replays encrypted reasoning on compatible turns. The API refuses `ultra`, so the model's hardest other level is sent for it. | Adaptive `thinking` with `output_config.effort`, or `thinking.budget_tokens` for budget-based models. |
 | Tools, plans, MCP and subagents | Function definitions use `parameters`; calls and results use `function_call` and `function_call_output`. | Function definitions use `input_schema`; calls and results use `tool_use` and `tool_result`. |
 | Approval review | Strict JSON schema in `text.format`. | The same schema in `output_config.format`. Both accept `allow`, `deny` or `ask`. A failed review cannot approve a command. |
 | Images | `input_image` with image data. | `image` blocks with a base64 source. Both describe missing images in text and retry without images if rejected. |
 | Web search and pages | Reviewed `web_search` and `web_open` functions use Codex's `alpha/search`, then a separate Responses request with `web_search` if needed. | The same functions use a separate Messages request with `web_search` or `web_fetch`. |
 | Session and prompt cache | `prompt_cache_key` and `session-id`. | `x-claude-code-session-id` uses the run or subagent ID. Rig sets prompt cache points. |
 | Long conversations | `context_management` requests compaction at 240,000 input tokens. | On supported models, `compact_20260112` starts at 400,000 input tokens for windows of 1M or more, or 150,000 for smaller or unknown windows. |
-| Plan usage and retries | `GET /backend-api/wham/usage` reads primary and secondary windows. Plan-limit errors stop the turn. | `GET /api/oauth/usage` reads the five-hour and seven-day windows. A rejected subscription stops the turn; temporary throttles follow the provider’s retry advice. |
+| Plan usage and retries | `GET /backend-api/wham/usage` reads primary and secondary windows, limits of single models, credits and monthly caps. While credits are left, a full window is not a reached limit. Plan-limit errors stop the turn. | `GET /api/oauth/usage` reads the five-hour and seven-day windows. A rejected subscription stops the turn; temporary throttles follow the provider’s retry advice. |
 
 Claude agent replies use the `max_tokens` limit from `/v1/models`, then Rig’s built-in model catalog if the limit is missing. Reviews and models with no known limit use 16,384 tokens. This is separate from the conversation gauge. If a reply ends mid-edit, the incomplete call does not run and the agent is asked to use smaller patches.
 
@@ -66,7 +68,7 @@ The [shared model loop](crates/runner-core/src/model.rs) handles streaming, canc
 - **Work and permissions:** The same agent runs file edits, shell commands, background processes, plans, MCP, setup, skills, Git and subagent controls. Both use the same sandbox, reviewer policy and user prompts. Subagents can choose models and effort from the run's subscription. To resume a saved child after switching providers, switch the run back to that child's provider.
 - **Earlier runs:** The agent can [search and read](crates/runner-core/src/past.rs) what was said, done and printed in the project's other runs: on the Mac those of the same folder, in the cloud those on the same repository, which the server looks in (`/v1/runner/runs/{run}/look-back`). It finds what either provider condensed of its own conversation the same way, as the saved events keep all of it. What it finds goes to its own run's provider, even if the earlier run used the other one.
 - **Runs:** Local runs use the service and SQLite. Cloud runs use `/v1/runs` and `/v1/runs/{run}` with the same `messages`, `watch`, `images`, `answer`, `cancel`, `read-now`, `work` and `subagents` routes. Moving a run changes where it works, not which account it uses.
-- **Cloud sign-in:** ChatGPT keeps `/v1/login`, `/v1/login/token` and `/v1/limits`. Claude uses `/v1/claude/login`, `/v1/claude/login/token` and `/v1/claude/limits`. The server owns refresh after handover. A pod can get only the access token for its active turn via `/v1/runner/runs/{run}/token` or `/v1/runner/runs/{run}/claude-token`. Claude can POST a rejected-token fingerprint to request a refresh.
+- **Cloud sign-in:** ChatGPT keeps `/v1/login`, `/v1/login/token` and `/v1/limits`. Claude uses `/v1/claude/login`, `/v1/claude/login/token` and `/v1/claude/limits`. The server owns refresh after handover. A pod can get only the access token for its active turn via `/v1/runner/runs/{run}/token` or `/v1/runner/runs/{run}/claude-token`. Either can POST a rejected-token fingerprint to request a refresh; an older server accepts that only for Claude.
 - **Upgrade:** Deploy the matching server and runner with [migration 0038](crates/server/migrations/0038_provider_logins.sql) before using Claude in the cloud. The original ChatGPT logins remain in place. The client checks for Claude support before sending a Claude run to an older server.
 
-See the [scripted runs](crates/service/tests/runs.rs), [sign-in tests](crates/runner-core/tests/claude.rs), [pod tests](crates/runner/tests/pod.rs) and [shared server contract](crates/api/src/contract.rs) for executable examples.
+See the [scripted runs](crates/service/tests/runs.rs), sign-in tests for [ChatGPT](crates/runner-core/tests/chatgpt.rs) and [Claude](crates/runner-core/tests/claude.rs), [pod tests](crates/runner/tests/pod.rs) and [shared server contract](crates/api/src/contract.rs) for executable examples.

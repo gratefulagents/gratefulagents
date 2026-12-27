@@ -499,8 +499,8 @@ impl Slack<'_> {
         // An explicit ID still works if discovery is down.
         let listed = self
             .models
-            .list(&available, refresh, |p| async move {
-                Ok(self.server.access_token(p).await?.into())
+            .list(&available, refresh, |p, rejected| async move {
+                Ok(self.server.access_after(p, rejected).await?.into())
             })
             .await;
         Ok(listed.unwrap_or_default())

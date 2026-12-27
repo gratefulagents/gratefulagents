@@ -19,7 +19,7 @@ use tokio::time::Instant;
 
 use crate::memory::Memory;
 use crate::server::LINES;
-use crate::{Client, Ended, Launcher, Limits, NoRoom, Run, Runner, RunnerClient, router};
+use crate::{Allowance, Client, Ended, Launcher, NoRoom, Run, Runner, RunnerClient, router};
 
 /// The in-memory server, serving on 127.0.0.1 until the last clone is dropped.
 #[derive(Clone)]
@@ -86,7 +86,7 @@ impl TestServer {
     }
 
     /// Say `limits` is what is left of the ChatGPT plan.
-    pub fn set_limits(&self, provider: runner_core::Provider, limits: Limits) {
+    pub fn set_limits(&self, provider: runner_core::Provider, limits: Allowance) {
         self.0.memory.set_limits(provider, limits);
     }
 

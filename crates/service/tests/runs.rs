@@ -647,6 +647,101 @@ async fn a_failed_model_call_is_retried_then_reported() {
     }
 }
 
+/// What a page of an error can hold is neither shown nor kept with the run.
+#[tokio::test]
+async fn a_page_in_place_of_a_reply_is_told_in_a_few_words() {
+    let page = "<html><body>private-page</body></html>";
+    let status = http_client::StatusCode::FORBIDDEN;
+    let fixture = Fixture::new([MockHttpResponse::error(status, page)]).await;
+    let run = fixture.start("hi").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let Some(Event::Finished {
+        outcome: Outcome::Failed { error },
+    }) = saved(&updates).last().copied()
+    else {
+        panic!("{updates:#?}");
+    };
+    assert_eq!(error, "ChatGPT request failed (403 Forbidden).");
+}
+
+fn signed_in_with_a_refused_token(home: &Path) {
+    let record = json!({"access_token": "rejected", "refresh_token": "refresh-once",
+                        "expires_at": 4102444800_i64, "account_id": "acct_1"});
+    std::fs::write(home.join("chatgpt.json"), record.to_string()).unwrap();
+}
+
+fn refreshed() -> MockHttpResponse {
+    let new = json!({"access_token": TOKEN, "refresh_token": "rotated"});
+    MockHttpResponse::success(new.to_string())
+}
+
+/// Such as when the user signed out everywhere, or left the workspace.
+#[tokio::test]
+async fn a_chatgpt_token_refused_early_is_replaced_and_tried_only_once_more() {
+    let denied =
+        || MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "rejected-secret");
+    for works in [true, false] {
+        let last = match works {
+            true => reply(&[says("Back.")]),
+            false => denied(),
+        };
+        let fixture = Fixture::new([denied(), refreshed(), last]).await;
+        signed_in_with_a_refused_token(fixture.home.path());
+        let run = fixture.start("hi").await;
+        let updates = until(&fixture.service, &run, finished).await;
+        assert!(!format!("{updates:?}").contains("rejected-secret"));
+        match saved(&updates).last() {
+            Some(Event::Finished {
+                outcome: Outcome::Done,
+            }) => assert!(works),
+            Some(Event::Finished {
+                outcome: Outcome::Failed { error },
+            }) => {
+                assert!(!works && error.contains("Sign in again"), "{error}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let requests = fixture.http.requests();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].headers["authorization"], "Bearer rejected");
+        assert_eq!(requests[1].uri, "https://auth.openai.com/oauth/token");
+        assert_eq!(body(&requests[1])["refresh_token"], "refresh-once");
+        assert_eq!(
+            requests[2].headers["authorization"],
+            format!("Bearer {TOKEN}")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_web_search_replaces_a_chatgpt_token_refused_early() {
+    let denied = || MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "");
+    let found = json!({"output": "Search hits", "results": []});
+    let fixture = Fixture::new([
+        reply(&[calls("c1", "web_search", json!({"query": "public fact"}))]),
+        reviewed("allow", "Public."),
+        // Codex's own search, then the one a model does instead.
+        denied(),
+        denied(),
+        refreshed(),
+        MockHttpResponse::success(found.to_string()),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    signed_in_with_a_refused_token(fixture.home.path());
+    let run = fixture.start("Look it up.").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let (status, output) = result(&updates, "c1");
+    assert_eq!(status, ToolStatus::Ok, "{output}");
+    assert!(output.contains("Search hits"), "{output}");
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 7);
+    assert_eq!(
+        requests[5].headers["authorization"],
+        format!("Bearer {TOKEN}")
+    );
+}
+
 #[tokio::test]
 async fn live_text_is_never_shown_after_it_is_saved() {
     let long: String = "word ".repeat(50);
@@ -3560,7 +3655,7 @@ async fn claude_usage_stays_with_its_own_subscription() {
         MockHttpResponse::error(http_client::StatusCode::FORBIDDEN,"private-error")
     ]).await;
     signed_in_to_claude(fixture.home.path());
-    let limits = fixture.service.limits(Claude).await.unwrap();
+    let limits = fixture.service.limits(Claude).await.unwrap().limits;
     assert!(limits.reached);
     assert_eq!(limits.windows[0].used_percent, 31.5);
     assert_eq!(limits.windows[0].resets_at, Some(1893456000));

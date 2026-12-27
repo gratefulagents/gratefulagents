@@ -4,10 +4,8 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::{AuthContext, FileTokenStore, TokenStore};
-use rig_core::providers::chatgpt::auth::Authenticator;
 use serde::{Deserialize, Serialize};
 
 use crate::chatgpt::{SignInMethod, SignInPrompt, SignedOut};
@@ -16,20 +14,15 @@ use crate::{Provider, RejectedToken, chatgpt, claude};
 #[derive(Clone)]
 pub struct Login {
     provider: Provider,
-    chatgpt: Option<Authenticator>,
     store: FileTokenStore,
     http: DynHttpClient,
 }
 
 impl Login {
     pub fn open(provider: Provider, dir: impl Into<PathBuf>, http: DynHttpClient) -> Self {
-        let store = FileTokenStore::new(dir);
-        let chatgpt =
-            (provider == Provider::ChatGpt).then(|| chatgpt::authenticator(store.clone()));
         Self {
             provider,
-            chatgpt,
-            store,
+            store: FileTokenStore::new(dir),
             http,
         }
     }
@@ -54,11 +47,11 @@ impl Login {
         method: SignInMethod,
         prompt: impl Fn(SignInPrompt) + Send + Sync + 'static,
     ) -> Result<()> {
-        let auth = self
-            .chatgpt
-            .as_ref()
-            .context("Use a Claude sign-in code for this account.")?;
-        Ok(chatgpt::sign_in(auth, &self.http, method, prompt).await?)
+        ensure!(
+            self.provider == Provider::ChatGpt,
+            "Use a Claude sign-in code for this account."
+        );
+        chatgpt::sign_in(self.store.clone(), &self.http, method, prompt).await
     }
 
     /// A label for the settings window, never a credential or an auth decision.
@@ -98,8 +91,11 @@ impl Login {
     }
 
     pub async fn access_after(&self, rejected: Option<RejectedToken>) -> Result<AuthContext> {
-        if let Some(auth) = &self.chatgpt {
-            return Ok(auth.auth_context(&self.http).await?);
+        if self.provider == Provider::ChatGpt {
+            // A refresh spends the refresh token, so it goes on to the end
+            // even if the caller gives up, or the new one would be lost.
+            let login = self.clone();
+            return tokio::spawn(async move { login.chatgpt_access(rejected).await }).await?;
         }
         let _held = self.store.lock(self.key()).await.map_err(store)?;
         let mut record = self
@@ -156,14 +152,84 @@ impl Login {
         }
     }
 
+    /// As Codex does it (codex-rs/login/src/auth/manager.rs): refresh a few
+    /// minutes early, and use what is left of a token if that fails.
+    async fn chatgpt_access(&self, rejected: Option<RejectedToken>) -> Result<AuthContext> {
+        const EARLY: i64 = 5 * 60;
+        let _held = self.store.lock(self.key()).await.map_err(store)?;
+        let mut record = self
+            .read(self.key())
+            .await?
+            .context("Sign in to ChatGPT first.")?;
+        let token = record.access_token.clone().unwrap_or_default();
+        if rejected.is_some_and(|bad| bad.matches(&token)) {
+            // Nothing here uses it again, even if no new one can be had now.
+            record.expires_at = Some(0);
+            self.save(&record).await?;
+        }
+        let left = record.expires_at.unwrap_or_default() - chatgpt::now();
+        let account_id = record
+            .account_id
+            .clone()
+            .or_else(|| chatgpt::account_of(record.id_token.as_deref()))
+            .or_else(|| chatgpt::account_of(Some(&token)));
+        let kept = AuthContext {
+            api_key: token.into(),
+            account_id,
+            api_base: None,
+        };
+        let whole = record.whole();
+        // One from a server cannot be refreshed here, and works to its end.
+        if left > EARLY || (left > 0 && whole.is_none()) {
+            return Ok(kept);
+        }
+        match chatgpt::refresh(&self.http, whole.context(chatgpt::Refused)?).await {
+            Ok(new) => {
+                self.save(&new).await?;
+                Ok(AuthContext {
+                    api_key: new.access_token.into(),
+                    account_id: new.account_id,
+                    api_base: None,
+                })
+            }
+            Err(error) if error.is::<chatgpt::Refused>() => {
+                self.store.delete(self.key()).await.map_err(store)?;
+                Err(error)
+            }
+            Err(_) if left > 0 => Ok(kept),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// `record`, whole or not, in place of the sign-in here.
+    async fn save(&self, record: &impl Serialize) -> Result<()> {
+        let text = serde_json::to_string(record)?;
+        self.store.save(self.key(), &text).await.map_err(store)
+    }
+
+    /// Whether there is a sign-in here that works.
     pub fn is_signed_in(&self) -> bool {
+        if self.provider == Provider::Claude {
+            return self.is_kept();
+        }
+        std::fs::read(self.store.path(self.key()))
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Record>(&text).ok())
+            .is_some_and(|record| {
+                record.expires_at.unwrap_or_default() > chatgpt::now() || record.whole().is_some()
+            })
+    }
+
+    /// Whether anything of a sign-in is here, if only an access token from a
+    /// server that has run out. That helps no one once the server is gone.
+    pub fn is_kept(&self) -> bool {
         self.store.path(self.key()).exists()
     }
 
     /// Only ChatGPT also attempts revocation.
     pub async fn sign_out(&self) -> Result<SignedOut> {
-        if let Some(auth) = &self.chatgpt {
-            return Ok(auth.sign_out(&self.http).await?);
+        if self.provider == Provider::ChatGpt {
+            return self.chatgpt_sign_out().await;
         }
         let present = self.is_signed_in();
         self.forget().await?;
@@ -171,6 +237,26 @@ impl Login {
             SignedOut::Forgotten { revoked: Ok(()) }
         } else {
             SignedOut::NotSignedIn
+        })
+    }
+
+    /// Forgotten here first, so that it is gone even if OpenAI does not
+    /// answer. A server's access token is not revoked: runs there use it.
+    async fn chatgpt_sign_out(&self) -> Result<SignedOut> {
+        let held = self.store.lock(self.key()).await.map_err(store)?;
+        if !self.is_kept() {
+            return Ok(SignedOut::NotSignedIn);
+        }
+        // One that cannot be read is forgotten all the same.
+        let whole = self.whole().await.ok().flatten();
+        self.forget_held().await?;
+        drop(held);
+        let revoked = match whole {
+            Some(whole) => chatgpt::revoke(&self.http, &whole.refresh_token).await,
+            None => Ok(()),
+        };
+        Ok(SignedOut::Forgotten {
+            revoked: revoked.map_err(|error| error.to_string()),
         })
     }
 
@@ -248,12 +334,12 @@ impl Login {
     /// without revoking them: a server may be using them.
     pub async fn forget(&self) -> Result<()> {
         let _held = self.store.lock(self.key()).await.map_err(store)?;
+        self.forget_held().await
+    }
+
+    async fn forget_held(&self) -> Result<()> {
         self.store.delete(self.key()).await.map_err(store)?;
-        self.store.delete(self.pending_key()).await.map_err(store)?;
-        if let Some(auth) = &self.chatgpt {
-            auth.forget();
-        }
-        Ok(())
+        self.store.delete(self.pending_key()).await.map_err(store)
     }
 
     async fn read(&self, key: &str) -> Result<Option<Record>> {
@@ -282,14 +368,9 @@ fn safe_email(text: &str) -> bool {
 }
 
 fn id_email(token: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Claims {
-        email: String,
-    }
-    let payload = token.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let Claims { email } = serde_json::from_slice(&bytes).ok()?;
-    safe_email(&email).then_some(email)
+    let claims = chatgpt::claims(token)?;
+    let email = claims["email"].as_str()?;
+    safe_email(email).then(|| email.to_owned())
 }
 
 /// Shared logins may only report an opaque account ID. Show its suffix.
@@ -389,6 +470,7 @@ pub fn refresh_refused(status: http::StatusCode, body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use rig_core::test_utils::SequencedHttpClient;
 
     #[tokio::test]

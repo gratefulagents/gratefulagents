@@ -56,6 +56,32 @@ pub struct Window {
     pub resets_at: Option<i64>,
 }
 
+/// [`Limits`], and what only ChatGPT has besides them. An older server or app
+/// leaves the rest out.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Allowance {
+    #[serde(flatten)]
+    pub limits: Limits,
+    /// Windows with a name: those of one model, or of a month's credits.
+    #[serde(default)]
+    pub named: Vec<(String, Window)>,
+    /// How many credits are left, which pay for use past the limits.
+    #[serde(default)]
+    pub credits: Option<String>,
+    /// Why nothing more can be asked for, if that does not pass by itself.
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+impl From<Limits> for Allowance {
+    fn from(limits: Limits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+}
+
 /// `text` with links to the web pages cited for it that it does not link to
 /// itself. Only to show: the model is sent its own words again.
 fn with_sources(mut text: String, choice: &[AssistantContent]) -> String {
@@ -154,7 +180,7 @@ impl ModelChoice {
 }
 
 /// How hard a model thinks, as the provider lists it. The name is sent as it is,
-/// so a new level needs nothing new here.
+/// but for ChatGPT's `ultra`, so a new level needs nothing new here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct Level {
     /// Such as `high`.
@@ -228,6 +254,24 @@ pub fn effort_for(models: &[ModelChoice], model: &str, wanted: Option<&str>) -> 
     }
 }
 
+/// What `ask` learns with an access token that `access` gives. If ChatGPT no
+/// longer takes that token, it asks once more with a new one.
+pub(crate) async fn asked<T, A, F>(
+    access: impl Fn(Option<RejectedToken>) -> A,
+    ask: impl Fn(AuthContext) -> F,
+) -> Result<T>
+where
+    A: Future<Output = Result<AuthContext>>,
+    F: Future<Output = Result<T>>,
+{
+    let first = access(None).await?;
+    let token = RejectedToken::of(first.api_key.expose());
+    match ask(first).await {
+        Err(error) if chatgpt::unauthorized(&error) => ask(access(Some(token)).await?).await,
+        learned => learned,
+    }
+}
+
 /// The picker and the agent must agree on what each model can see.
 pub async fn models(
     provider: Provider,
@@ -292,7 +336,9 @@ impl<T> RunModel<T> {
         match self.provider() {
             Provider::ChatGpt => {
                 let effort = effort_for(models, &self.model, self.effort.as_deref());
-                chatgpt::configure(request, effort.as_deref())
+                let listed = models.iter().find(|m| m.id == self.model);
+                let levels = listed.map_or(&[][..], |choice| &choice.levels);
+                chatgpt::configure(request, effort.as_deref(), levels)
             }
             Provider::Claude => {
                 let fallback;
@@ -351,12 +397,14 @@ impl<T: Tokens> RunModel<T> {
             };
             let failure = Failure::new(&error);
             failure.log(self, "model").await;
-            if provider == Provider::Claude
-                && error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED)
-            {
+            if error.provider_response_status() == Some(http::StatusCode::UNAUTHORIZED) {
                 anyhow::ensure!(
                     !refreshed,
-                    "Claude rejected the refreshed sign-in. Sign in again."
+                    "{} rejected the refreshed sign-in. Sign in again.",
+                    match provider {
+                        Provider::ChatGpt => "ChatGPT",
+                        Provider::Claude => "Claude",
+                    }
                 );
                 rejected = Some(RejectedToken::of(access.api_key.expose()));
                 refreshed = true;
@@ -395,7 +443,7 @@ impl<T: Tokens> RunModel<T> {
                     }
                     anyhow::bail!("Claude Code did not return a complete response.");
                 }
-                return Err(error).context("the model call failed");
+                anyhow::bail!(chatgpt::failed(&error));
             };
             retries += 1;
             heard(Heard::Live(Live::Restart));
@@ -514,17 +562,18 @@ pub fn http() -> Result<DynHttpClient> {
     Ok(DynHttpClient::new(rig_reqwest::ReqwestClient::from(client)))
 }
 
-/// Read the allowance from the issuer of the selected subscription.
-pub async fn limits(
+/// Read the allowance from the issuer of the selected subscription, with the
+/// access tokens that `access` gives.
+pub async fn limits<F: Future<Output = Result<AuthContext>>>(
     provider: Provider,
-    access: &str,
-    account: Option<&str>,
+    access: impl Fn(Option<RejectedToken>) -> F,
     http: &DynHttpClient,
-) -> Result<Limits> {
-    match provider {
-        Provider::ChatGpt => chatgpt::limits(access, account, http).await,
-        Provider::Claude => claude::limits(access, http).await,
-    }
+) -> Result<Allowance> {
+    asked(access, async |access| match provider {
+        Provider::ChatGpt => chatgpt::limits(&access, http).await,
+        Provider::Claude => Ok(claude::limits(access.api_key.expose(), http).await?.into()),
+    })
+    .await
 }
 
 #[cfg(test)]

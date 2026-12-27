@@ -627,7 +627,11 @@ mod tests {
         let missing = run_model(&service, Some("gpt-test".into())).unwrap_err();
         assert!(missing.to_string().contains("runner login chatgpt"));
 
-        std::fs::write(home.path().join("chatgpt.json"), "{}")?;
+        // One that has run out for good is no sign-in.
+        let chatgpt = home.path().join("chatgpt.json");
+        std::fs::write(&chatgpt, r#"{"access_token":"a","expires_at":1}"#)?;
+        assert!(run_model(&service, Some("gpt-test".into())).is_err());
+        std::fs::write(&chatgpt, r#"{"access_token":"a","expires_at":4102444800}"#)?;
         for model in ["gpt-test", "claude-test"] {
             assert_eq!(run_model(&service, Some(model.into()))?, model);
         }

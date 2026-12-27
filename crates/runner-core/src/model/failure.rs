@@ -19,6 +19,11 @@ pub(crate) struct Failure<'a> {
 impl<'a> Failure<'a> {
     pub fn new(error: &'a ProviderError) -> Self {
         let body = error.provider_response_json().ok().flatten();
+        // A ChatGPT reply that fails partway has the error one level deeper.
+        let body = body.map(|mut body| match body["response"]["error"].is_object() {
+            true => body["response"].take(),
+            false => body,
+        });
         let why = match &body {
             Some(body) => body["error"]["message"]
                 .as_str()
@@ -178,6 +183,13 @@ fn known_code(code: &str) -> bool {
             | "server_error"
             | "invalid_api_key"
             | "insufficient_quota"
+            | "invalid_prompt"
+            | "server_is_overloaded"
+            | "slow_down"
+            | "usage_not_included"
+            | "credit_balance_exhausted"
+            | "organization_usage_limit_exceeded"
+            | "spend_limit_reached"
     )
 }
 

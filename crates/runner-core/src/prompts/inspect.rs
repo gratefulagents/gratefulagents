@@ -70,7 +70,7 @@ pub async fn inspect(
         Provider::ChatGpt => {
             let dialect = &rig_core::providers::chatgpt::DIALECT;
             let wire = OpenAiWire::new(OpenAIConfig::with_key(dialect, "offline"), model);
-            let request = chatgpt::configure(request, effort);
+            let request = chatgpt::configure(request, effort, &[]);
             let body = encode(wire, chatgpt::stream_request(request))?;
             (
                 "ChatGPT Responses",

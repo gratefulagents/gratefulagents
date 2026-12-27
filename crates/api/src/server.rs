@@ -25,8 +25,8 @@ use tokio::sync::mpsc;
 use crate::automation;
 use crate::work::{Asked, Did, NextAsked, Work, Worked};
 use crate::{
-    ANSWER_FIRST, AccessToken, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus, Error,
-    ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
+    ANSWER_FIRST, AccessToken, Allowance, AnswerTo, ChangeRun, Code, Empty, EnvironmentStatus,
+    Error, ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub,
     LiveText, Loaded, LoginStatus, LookedBack, MakeChange, Message, MessageSubagent, MoveIn,
     MoveOut, MovedOut, NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin,
     PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved,
@@ -95,7 +95,7 @@ pub trait Server: Send + Sync + 'static {
     ) -> impl Future<Output = Result<AccessToken>> + Send;
     /// What is left of the plan the sign-in is on, or [`Code::Unavailable`]
     /// if the provider could not say.
-    fn limits(&self, provider: Provider) -> impl Future<Output = Result<Limits>> + Send;
+    fn limits(&self, provider: Provider) -> impl Future<Output = Result<Allowance>> + Send;
 
     fn github(&self) -> impl Future<Output = Result<GitHubStatus>> + Send;
     /// The access to GitHub it is, if there is any.
@@ -362,12 +362,6 @@ const MOVE_LIMIT: usize = 96 << 20;
 pub fn router<S: Server>(server: Arc<S>) -> Router {
     let sign_in = |provider| {
         let paths = routes::sign_in(provider);
-        let mut token = get(access_token::<S>);
-        let mut runner = get(runner_token::<S>);
-        if provider == Provider::Claude {
-            token = token.post(rejected_token::<S>);
-            runner = runner.post(rejected_runner_token::<S>);
-        }
         Router::new()
             .route(
                 paths.login,
@@ -376,8 +370,14 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                     .delete(delete_login::<S>),
             )
             .route(paths.limits, get(limits::<S>))
-            .route(paths.token, token)
-            .route(paths.runner_token, runner)
+            .route(
+                paths.token,
+                get(access_token::<S>).post(rejected_token::<S>),
+            )
+            .route(
+                paths.runner_token,
+                get(runner_token::<S>).post(rejected_runner_token::<S>),
+            )
             .layer(Extension(provider))
     };
     Router::new()
@@ -498,22 +498,22 @@ async fn access_token<S: Server>(
 }
 
 async fn rejected_token<S: Server>(
+    Extension(provider): Extension<Provider>,
     State(server): Shared<S>,
     _: User,
     Json(bad): Json<RejectedToken>,
 ) -> Result<Response> {
-    Ok(ok(&server
-        .access_after(Provider::Claude, Some(bad))
-        .await?))
+    Ok(ok(&server.access_after(provider, Some(bad)).await?))
 }
 
 async fn rejected_runner_token<S: Server>(
+    Extension(provider): Extension<Provider>,
     State(server): Shared<S>,
     Own(runner): Own,
     Json(bad): Json<RejectedToken>,
 ) -> Result<Response> {
     Ok(ok(&server
-        .runner_token(Provider::Claude, &runner, Some(bad))
+        .runner_token(provider, &runner, Some(bad))
         .await
         .map_err(deleted)?))
 }

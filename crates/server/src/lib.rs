@@ -38,10 +38,10 @@ use anyhow::Context;
 use api::automation;
 use api::work::{Asked, Did, Work, Worked};
 use api::{
-    AccessToken, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error, GitHubStatus,
-    Launcher, LeftRunning, Limits, LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn,
-    MovedOut, NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run,
-    Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Unsend, Update,
+    AccessToken, Allowance, AnswerTo, Caller, ChangeRun, Code, Ended, EnvironmentStatus, Error,
+    GitHubStatus, Launcher, LeftRunning, LiveText, Loaded, LoginStatus, Message, MessageSubagent,
+    MoveIn, MovedOut, NewRun, Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay,
+    Result, Run, Runner, RunnerSetup, Save, Saved, SetupChange, SetupStatus, Stop, Unsend, Update,
 };
 use axum::Router;
 use axum::extract::State;
@@ -331,13 +331,18 @@ impl api::Server for PgServer {
         .await
     }
 
-    async fn limits(&self, provider: Provider) -> Result<Limits> {
-        let token = self.access_token(provider).await?;
-        let account = token.account_id.as_deref();
-
-        let unknown = |error: anyhow::Error| Error::new(Code::Unavailable, format!("{error:#}"));
+    async fn limits(&self, provider: Provider) -> Result<Allowance> {
+        let access = |rejected| async move {
+            let token = self.access_after(provider, rejected).await?;
+            anyhow::Ok(token.into())
+        };
+        // What was wrong with the sign-in is said as it is.
+        let unknown = |error: anyhow::Error| match error.downcast::<Error>() {
+            Ok(error) => error,
+            Err(error) => Error::new(Code::Unavailable, format!("{error:#}")),
+        };
         let http = runner_core::model::http().map_err(unknown)?;
-        runner_core::model::limits(provider, &token.access_token, account, &http)
+        runner_core::model::limits(provider, access, &http)
             .await
             .map_err(unknown)
     }

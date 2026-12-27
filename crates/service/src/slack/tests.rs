@@ -894,7 +894,8 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         assert_eq!(runs[0].model, "gpt-other");
         assert_eq!(runs[0].effort.as_deref(), Some("ultra"));
         let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
-        assert_eq!(sent["reasoning"]["effort"], "ultra");
+        // The hardest of the others, as the API refuses it.
+        assert_eq!(sent["reasoning"]["effort"], "low");
         drop(socket);
         app.delete_slack(changed.version).await?;
         drop(app);

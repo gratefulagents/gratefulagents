@@ -12,12 +12,12 @@ use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::Provider::ChatGpt;
-use runner_core::Tokens;
-use runner_core::chatgpt::{self, DEFAULT_MODEL, SignInMethod, SignInPrompt};
+use runner_core::chatgpt::{self, DEFAULT_MODEL, SignInMethod, SignInPrompt, SignedOut};
 use runner_core::event::{self, Event, Live};
 use runner_core::login::Login;
-use runner_core::model::{Heard, Reply, RunModel};
+use runner_core::model::{self, Catalog, Heard, Reply, RunModel};
 use runner_core::model::{Level, ModelChoice, effort_for};
+use runner_core::{RejectedToken, Tokens};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -95,7 +95,13 @@ async fn an_expired_login_refreshes_once_and_the_model_sees_only_the_access_toke
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 2, "one refresh, one model call");
-    assert!(String::from_utf8_lossy(&requests[0].body).contains("refresh-1"));
+    // As Codex asks for it (codex-rs/login/src/auth/manager.rs).
+    assert_eq!(requests[0].uri, "https://auth.openai.com/oauth/token");
+    assert_eq!(
+        sent(&requests[0]),
+        json!({"client_id": "app_EMoamEEZ73f0CkXaXp7hrann", "grant_type": "refresh_token",
+               "refresh_token": "refresh-1"})
+    );
     let call = &requests[1];
     assert_eq!(call.headers["authorization"], format!("Bearer {FRESH}"));
     assert_eq!(call.headers["chatgpt-account-id"], "acct_1");
@@ -106,6 +112,205 @@ async fn an_expired_login_refreshes_once_and_the_model_sees_only_the_access_toke
     assert!(
         stored.contains("refresh-2"),
         "the new refresh token is kept"
+    );
+}
+
+fn sent(request: &rig_core::test_utils::CapturedHttpRequest) -> Value {
+    serde_json::from_slice(&request.body).unwrap()
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_second()
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_what_openai_leaves_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let record = json!({"access_token": "stale", "refresh_token": "refresh-1", "id_token": "who",
+                        "expires_at": 1, "account_id": "acct_9"});
+    std::fs::write(dir.path().join("chatgpt.json"), record.to_string()).unwrap();
+    let mock = SequencedHttpClient::new([MockHttpResponse::success(
+        r#"{"access_token": "opaque", "expires_in": 7200}"#,
+    )]);
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
+
+    let access = login.access_token().await.unwrap();
+    assert_eq!(access.api_key.expose(), "opaque");
+    assert_eq!(access.account_id.as_deref(), Some("acct_9"));
+    let kept = login.whole().await.unwrap().unwrap();
+    assert_eq!(kept.refresh_token, "refresh-1");
+    assert_eq!(kept.id_token.as_deref(), Some("who"));
+    assert!((now() + 7000..=now() + 7200).contains(&kept.expires_at));
+    // Good for two hours, so nothing asks again.
+    assert_eq!(login.access_token().await.unwrap(), access);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_refused_refresh_ends_the_sign_in_and_is_not_tried_again() {
+    // As OpenAI answers one that was used already or ended elsewhere.
+    for (status, body) in [
+        (
+            401,
+            r#"{"error": {"code": "refresh_token_reused", "message": "rt private"}}"#,
+        ),
+        (
+            401,
+            r#"{"error": {"code": "refresh_token_invalidated", "message": "rt private"}}"#,
+        ),
+        (
+            400,
+            r#"{"error": "invalid_grant", "error_description": "rt private"}"#,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        keep(dir.path(), "stale", "refresh-1", 1);
+        let status = http_client::StatusCode::from_u16(status).unwrap();
+        let mock = SequencedHttpClient::new([MockHttpResponse::error(status, body)]);
+        let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
+        assert!(login.is_signed_in());
+
+        let error = format!("{:#}", login.access_token().await.unwrap_err());
+        assert_eq!(error, "Your ChatGPT sign-in has ended. Sign in again.");
+        assert!(!login.is_signed_in() && !login.is_kept());
+        assert!(login.access_token().await.is_err());
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_refresh_that_fails_for_now_uses_what_is_left_of_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    keep(dir.path(), "last-minutes", "refresh-1", now() + 120);
+    let down = || {
+        MockHttpResponse::error(
+            http_client::StatusCode::SERVICE_UNAVAILABLE,
+            "<html>refresh-1</html>",
+        )
+    };
+    let mock = SequencedHttpClient::new([down(), down()]);
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
+
+    let access = login.access_token().await.unwrap();
+    assert_eq!(access.api_key.expose(), "last-minutes");
+    keep(dir.path(), "last-minutes", "refresh-1", now() - 1);
+    let error = format!("{:#}", login.access_token().await.unwrap_err());
+    assert_eq!(error, "OpenAI answered 503 Service Unavailable.");
+    // It may work later, so the user is still signed in.
+    assert!(login.is_signed_in());
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_token_that_chatgpt_refused_is_replaced_once_for_all_who_had_it() {
+    let dir = tempfile::tempdir().unwrap();
+    keep(dir.path(), "refused", "refresh-1", 4_102_444_800);
+    let mock = SequencedHttpClient::new([
+        MockHttpResponse::error(http_client::StatusCode::BAD_GATEWAY, "later"),
+        MockHttpResponse::success(
+            json!({"access_token": FRESH, "refresh_token": "refresh-2"}).to_string(),
+        ),
+    ]);
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
+    let bad = Some(RejectedToken::of("refused"));
+
+    // Nothing goes back to it, even while no other can be had.
+    assert!(login.access_after(bad).await.is_err());
+    let (first, second) = tokio::join!(login.access_token(), login.access_after(bad));
+    assert_eq!(first.unwrap().api_key.expose(), FRESH);
+    assert_eq!(second.unwrap().api_key.expose(), FRESH);
+    let late = login.access_after(bad).await.unwrap();
+    assert_eq!(late.api_key.expose(), FRESH);
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn a_servers_token_left_here_counts_only_while_it_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = SequencedHttpClient::default();
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock.clone()));
+    let left = async |minutes: i64| {
+        let expires_at = now() + minutes * 60;
+        login.keep_access(&access(), expires_at).await.unwrap();
+    };
+
+    left(2).await;
+    assert!(login.is_signed_in() && login.is_kept());
+    assert_eq!(login.access_token().await.unwrap(), access());
+
+    // Nothing here can refresh it, so once it has run out or is refused only
+    // signing in again helps, and the app has to offer that.
+    let refused = login.access_after(Some(RejectedToken::of("access"))).await;
+    let ended = "Your ChatGPT sign-in has ended. Sign in again.";
+    assert_eq!(refused.unwrap_err().to_string(), ended);
+    assert!(!login.is_signed_in() && login.is_kept());
+    left(-1).await;
+    assert_eq!(login.access_token().await.unwrap_err().to_string(), ended);
+    assert!(!login.is_signed_in() && login.is_kept());
+
+    // The server's runs may still use it, so it is not revoked.
+    let forgotten = SignedOut::Forgotten { revoked: Ok(()) };
+    assert_eq!(login.sign_out().await.unwrap(), forgotten);
+    assert!(!login.is_kept());
+    assert_eq!(login.sign_out().await.unwrap(), SignedOut::NotSignedIn);
+    assert!(mock.requests().is_empty());
+
+    std::fs::write(dir.path().join("chatgpt.json"), "not a record").unwrap();
+    assert!(!login.is_signed_in());
+    assert_eq!(login.sign_out().await.unwrap(), forgotten);
+    assert!(!login.is_kept());
+}
+
+/// Notes whether the sign-in is still in the file when a request is sent.
+#[derive(Clone)]
+struct Watching {
+    file: std::path::PathBuf,
+    seen: Arc<AtomicBool>,
+}
+
+impl HttpMiddleware for Watching {
+    fn before_request_body<'a>(
+        &'a self,
+        _: Exchange<'a>,
+        _: &'a HeaderMap,
+        body: Bytes,
+    ) -> WasmBoxedFuture<'a, http_client::Result<Bytes>> {
+        self.seen.fetch_or(self.file.exists(), Ordering::SeqCst);
+        Box::pin(async move { Ok(body) })
+    }
+}
+
+#[tokio::test]
+async fn signing_out_forgets_the_sign_in_before_asking_openai_to_revoke_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = SequencedHttpClient::new([
+        MockHttpResponse::success("{}"),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST, "refresh-1 is bad"),
+    ]);
+    let watching = Watching {
+        file: dir.path().join("chatgpt.json"),
+        seen: Arc::default(),
+    };
+    let http = DynHttpClient::new(mock.clone()).with_middleware(watching.clone());
+    let login = Login::open(ChatGpt, dir.path(), http);
+
+    keep(dir.path(), "stale", "refresh-1", 1);
+    let done = login.sign_out().await.unwrap();
+    assert_eq!(done, SignedOut::Forgotten { revoked: Ok(()) });
+    keep(dir.path(), "stale", "refresh-1", 1);
+    let revoked = Err("OpenAI answered 400 Bad Request.".into());
+    let done = login.sign_out().await.unwrap();
+    assert_eq!(done, SignedOut::Forgotten { revoked });
+    assert!(!login.is_kept() && !watching.seen.load(Ordering::SeqCst));
+
+    // As Codex asks for it (codex-rs/login/src/auth/revoke.rs).
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].uri, "https://auth.openai.com/oauth/revoke");
+    assert_eq!(
+        sent(&requests[0]),
+        json!({"token": "refresh-1", "token_type_hint": "refresh_token",
+               "client_id": "app_EMoamEEZ73f0CkXaXp7hrann"})
     );
 }
 
@@ -168,6 +373,20 @@ async fn signing_in_with_a_code_shows_the_code_and_keeps_the_login() {
     );
     assert!(login.is_signed_in());
     assert_eq!(login.access_token().await.unwrap().api_key.expose(), FRESH);
+}
+
+#[tokio::test]
+async fn a_sign_in_that_openai_does_not_finish_says_so_without_its_page() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = SequencedHttpClient::new([MockHttpResponse::error(
+        http_client::StatusCode::FORBIDDEN,
+        "<html>a whole page</html>",
+    )]);
+    let login = Login::open(ChatGpt, dir.path(), DynHttpClient::new(mock));
+    let failed = login.sign_in(SignInMethod::DeviceCode, |_| {}).await;
+    let error = format!("{:#}", failed.unwrap_err());
+    assert_eq!(error, "OpenAI answered 403 Forbidden. Try again.");
+    assert!(!login.is_signed_in());
 }
 
 fn keep(dir: &Path, access: &str, refresh: &str, expires_at: i64) {
@@ -298,6 +517,37 @@ async fn a_refresh_under_way_finishes_before_the_login_is_handed_over() {
     assert_eq!(handed.access_token, FRESH);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn giving_up_on_a_refresh_does_not_lose_the_new_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    keep(dir.path(), "stale", "refresh-1", 1);
+    let mock = SequencedHttpClient::new([MockHttpResponse::success(
+        json!({"access_token": FRESH, "refresh_token": "refresh-2"}).to_string(),
+    )]);
+    let slow = SlowRefresh::default();
+    let http = DynHttpClient::new(mock.clone()).with_middleware(slow.clone());
+    let login = Login::open(ChatGpt, dir.path(), http);
+
+    // As when the user stops the run, or the window that asked closes.
+    let refreshing = tokio::spawn({
+        let login = login.clone();
+        async move { login.access_token().await }
+    });
+    while !slow.started.load(Ordering::SeqCst) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    refreshing.abort();
+    assert!(refreshing.await.unwrap_err().is_cancelled());
+    slow.go_on.notify_one();
+    // OpenAI took the old refresh token, so the new one has to be kept.
+    assert_eq!(login.access_token().await.unwrap().api_key.expose(), FRESH);
+    assert_eq!(
+        login.whole().await.unwrap().unwrap().refresh_token,
+        "refresh-2"
+    );
+    assert_eq!(mock.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn the_models_to_choose_from_are_those_the_plan_lists() {
     let model = |id: &str, visibility: &str, priority: i64, window: i64| {
@@ -321,6 +571,7 @@ async fn the_models_to_choose_from_are_those_the_plan_lists() {
              {"effort": 3},
              {"effort": "medium", "description": "Balanced"},
              {"effort": "ultra", "description": "A level not known here"},
+             {"effort": "persistent", "description": "Keep working on long-running tasks"},
          ]},
         blind,
     ]});
@@ -414,9 +665,93 @@ impl Tokens for Fixed {
     async fn access_token(
         &self,
         _: runner_core::Provider,
-        _: Option<runner_core::RejectedToken>,
+        _: Option<RejectedToken>,
     ) -> anyhow::Result<AuthContext> {
         Ok(access())
+    }
+}
+
+/// Gives another token in place of `access`, which ChatGPT refused.
+async fn renewed(rejected: Option<RejectedToken>) -> anyhow::Result<AuthContext> {
+    Ok(match rejected {
+        None => access(),
+        Some(bad) => {
+            assert!(bad.matches("access"));
+            AuthContext {
+                api_key: "another".to_owned().into(),
+                ..access()
+            }
+        }
+    })
+}
+
+struct Renewed;
+
+impl Tokens for Renewed {
+    async fn access_token(
+        &self,
+        _: runner_core::Provider,
+        rejected: Option<RejectedToken>,
+    ) -> anyhow::Result<AuthContext> {
+        renewed(rejected).await
+    }
+}
+
+#[tokio::test]
+async fn a_token_taken_back_early_is_replaced_and_everything_asked_once_more() {
+    let refused =
+        || MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "access is bad");
+    let list = r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"}]}"#;
+    let left = r#"{"rate_limit":{"primary_window":{"used_percent":7}}}"#;
+    let mock = SequencedHttpClient::new([
+        refused(),
+        sse(&reply("pong")),
+        refused(),
+        MockHttpResponse::success(left),
+        refused(),
+        MockHttpResponse::success(list),
+        refused(),
+        MockHttpResponse::success(list),
+        // And never a third time.
+        refused(),
+        refused(),
+        refused(),
+        refused(),
+    ]);
+    let http = DynHttpClient::new(mock.clone());
+    let model = RunModel {
+        tokens: Renewed,
+        run_id: "test".into(),
+        http: http.clone(),
+        model: "gpt-test".into(),
+        effort: None,
+        log: None,
+    };
+    let cancel = CancellationToken::new();
+    let ask = || model.ask(CompletionRequest::new("ping"), &cancel, |_| {});
+    assert!(matches!(ask().await.unwrap(), Reply::Whole { .. }));
+    let left = model::limits(ChatGpt, renewed, &http).await.unwrap();
+    assert_eq!(left.limits.windows[0].used_percent, 7.0);
+    let models = Renewed.models(ChatGpt, &http).await.unwrap();
+    assert_eq!(models[0].id, "gpt-test");
+    let catalog = Catalog::new(http.clone());
+    let models = catalog.provider(ChatGpt, false, renewed).await.unwrap();
+    assert_eq!(models[0].id, "gpt-test");
+
+    let error = format!("{:#}", ask().await.err().unwrap());
+    assert_eq!(
+        error,
+        "ChatGPT rejected the refreshed sign-in. Sign in again."
+    );
+    let error = model::limits(ChatGpt, renewed, &http).await.unwrap_err();
+    assert!(format!("{error:#}").ends_with("it answered 401 Unauthorized"));
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 12);
+    for pair in requests.chunks(2) {
+        assert_eq!(pair[0].uri, pair[1].uri);
+        assert_eq!(pair[0].headers["authorization"], "Bearer access");
+        assert_eq!(pair[1].headers["authorization"], "Bearer another");
     }
 }
 
@@ -547,6 +882,33 @@ async fn the_agent_asks_for_its_level_and_sees_the_model_think() {
         request.additional_params.unwrap()["reasoning"],
         json!({"summary": "auto"})
     );
+    // The API refuses `ultra`, so the hardest of the model's others is sent.
+    let ultra = RunModel {
+        effort: Some("ultra".into()),
+        ..plain
+    };
+    let has = |levels: &[&str]| {
+        let level = |effort: &&str| Level {
+            effort: (*effort).into(),
+            about: String::new(),
+        };
+        vec![ModelChoice {
+            id: "gpt-test".into(),
+            levels: levels.iter().map(level).collect(),
+            ..ModelChoice::default()
+        }]
+    };
+    for (models, sent) in [
+        (has(&["high", "xhigh", "ultra"]), "xhigh"),
+        (has(&["high", "xhigh", "max", "ultra"]), "max"),
+        (Vec::new(), "max"),
+    ] {
+        let request = ultra.configure(CompletionRequest::new("hi"), &models);
+        assert_eq!(
+            request.additional_params.unwrap()["reasoning"],
+            json!({"effort": sent, "summary": "auto"})
+        );
+    }
 }
 
 #[tokio::test]
@@ -593,16 +955,14 @@ async fn what_is_left_of_the_plan_is_asked_where_codex_asks() {
         MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "<html>no</html>"),
     ]);
     let http = DynHttpClient::new(mock.clone());
-    let limits = chatgpt::limits("access", Some("acct_1"), &http)
-        .await
-        .unwrap();
+    let limits = chatgpt::limits(&access(), &http).await.unwrap().limits;
     assert_eq!(limits.windows.len(), 1);
     assert_eq!(limits.windows[0].used_percent, 23.0);
     let asked = &mock.requests()[0];
     assert_eq!(asked.uri, "https://chatgpt.com/backend-api/wham/usage");
     assert_eq!(asked.headers["authorization"], "Bearer access");
     assert_eq!(asked.headers["chatgpt-account-id"], "acct_1");
-    let error = chatgpt::limits("access", Some("acct_1"), &http).await;
+    let error = chatgpt::limits(&access(), &http).await;
     let error = format!("{:#}", error.unwrap_err());
     assert!(error.ends_with("it answered 401 Unauthorized"), "{error}");
 }

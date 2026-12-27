@@ -15,7 +15,7 @@ use gpui_kit::*;
 use runner_core::Provider;
 use runner_core::chatgpt::COMPACT_AT;
 use runner_core::event::Usage;
-use runner_core::model::{Limits, ModelChoice, Window, when};
+use runner_core::model::{Allowance, ModelChoice, Window, when};
 
 use crate::app::{Abort, App};
 use crate::runs::Place;
@@ -37,7 +37,7 @@ pub struct Plans {
 
 #[derive(Default)]
 struct Known {
-    limits: Option<Limits>,
+    limits: Option<Allowance>,
     /// Why it could not be found out last time.
     problem: Option<SharedString>,
     asked: Option<Instant>,
@@ -63,13 +63,42 @@ pub fn window_name(minutes: Option<i64>) -> String {
         1 => format!("1 {one}"),
         _ => format!("{n} {one}s"),
     };
+    // ChatGPT's can be a few minutes off, which Codex allows for too.
+    let about = |length: i64| (minutes - length).abs() * 20 <= length;
     match minutes {
-        10_080 => "Week".into(),
-        1_440 => "Day".into(),
+        _ if about(300) => "5 hours".into(),
+        _ if about(1_440) => "Day".into(),
+        _ if about(10_080) => "Week".into(),
+        _ if about(43_200) => "Month".into(),
+        _ if about(525_600) => "Year".into(),
         _ if minutes % 1_440 == 0 => count(minutes / 1_440, "day"),
         _ if minutes % 60 == 0 => count(minutes / 60, "hour"),
         _ => count(minutes, "minute"),
     }
+}
+
+/// Each window over which use is counted, with what it is called.
+fn windows(left: &Allowance) -> impl Iterator<Item = (String, &Window)> {
+    let plan = left.limits.windows.iter();
+    let plan = plan.map(|window| (window_name(window.minutes), window));
+    let named = left.named.iter().map(|(name, window)| {
+        let name = match window.minutes {
+            Some(_) => format!("{name} · {}", window_name(window.minutes)),
+            None => name.clone(),
+        };
+        (name, window)
+    });
+    plan.chain(named)
+}
+
+/// What is left of the credits, and whether they are being used now.
+fn credits(left: &Allowance) -> Option<String> {
+    let credits = left.credits.clone()?;
+    let used_up = left.limits.windows.iter().any(|w| w.used_percent >= 100.0);
+    Some(match used_up && !left.limits.reached {
+        true => format!("{credits} Runs use them until the limit resets."),
+        false => credits,
+    })
 }
 
 /// How full the conversation is, from 0 to 100, compared with where it is
@@ -161,9 +190,12 @@ impl App {
             Some(shown) => (Some(shown.spent), shown.context),
             None => (None, None),
         };
-        let tight = plan.limits.as_ref().is_some_and(|limits| {
-            limits.reached || limits.windows.iter().any(|w| w.used_percent >= NEARLY)
-        });
+        let tight = plan
+            .limits
+            .as_ref()
+            .is_some_and(|Allowance { limits, .. }| {
+                limits.reached || limits.windows.iter().any(|w| w.used_percent >= NEARLY)
+            });
         let compact_at = compact_at(model, self.models.read(cx).at(place).choice(model));
         let full = context
             .zip(compact_at)
@@ -223,7 +255,7 @@ struct Details {
 
 #[derive(Clone)]
 pub(crate) struct Plan {
-    limits: Option<Limits>,
+    limits: Option<Allowance>,
     problem: Option<SharedString>,
     pub reading: bool,
 }
@@ -300,22 +332,26 @@ impl Plan {
     pub(crate) fn render(&self, mut plan: Div, cx: &gpui_kit::App) -> Div {
         let theme = cx.theme();
         match (&self.limits, &self.problem) {
-            (Some(limits), _) => {
+            (Some(left), _) => {
+                let limits = &left.limits;
                 if limits.reached {
                     let next = limits.windows.iter().filter(|w| w.used_percent >= 100.0);
                     let resets = next.filter_map(|w| w.resets_at).max();
-                    let said = match resets.and_then(when) {
-                        Some(at) => format!("The limit is reached. It resets at {at}."),
-                        None => "The limit is reached.".into(),
+                    let said = match (&left.why, resets.and_then(when)) {
+                        (Some(why), _) => why.clone(),
+                        (None, Some(at)) => format!("The limit is reached. It resets at {at}."),
+                        (None, None) => "The limit is reached.".into(),
                     };
                     plan = plan.child(div().text_color(theme.warning).child(said));
                 }
-                for window in &limits.windows {
-                    plan = plan.child(self.render_window(window, cx));
+                for (name, window) in windows(left) {
+                    plan = plan.child(self.render_window(name, window, cx));
                 }
-                if limits.windows.is_empty() && !limits.reached {
+                let credits = credits(left);
+                if windows(left).next().is_none() && credits.is_none() && !limits.reached {
                     plan = plan.child(theme::note(cx).child("No limit reported."));
                 }
+                plan = plan.children(credits.map(|credits| theme::note(cx).child(credits)));
                 if self.problem.is_some() {
                     plan = plan.child(theme::note(cx).child("Could not refresh usage."));
                 }
@@ -340,7 +376,7 @@ impl Plan {
         plan
     }
 
-    fn render_window(&self, window: &Window, cx: &gpui_kit::App) -> Div {
+    fn render_window(&self, name: String, window: &Window, cx: &gpui_kit::App) -> Div {
         let used = window.used_percent;
         let resets = window.resets_at.and_then(when);
         v_flex()
@@ -349,8 +385,12 @@ impl Plan {
                 h_flex()
                     .justify_between()
                     .gap_2()
-                    .child(div().flex_none().child(window_name(window.minutes)))
-                    .child(theme::note(cx).child(format!("{}% used", used.round()))),
+                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        theme::note(cx)
+                            .flex_none()
+                            .child(format!("{}% used", used.round())),
+                    ),
             )
             .child(bar(used, used >= NEARLY, cx))
             .children(resets.map(|at| theme::note(cx).child(format!("Resets at {at}."))))
@@ -380,7 +420,9 @@ fn bar(percent: f64, warn: bool, cx: &gpui_kit::App) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{compact_at, fullness, tokens, window_name};
+    use runner_core::model::Limits;
+
+    use super::{Allowance, Window, compact_at, credits, fullness, tokens, window_name, windows};
 
     #[test]
     fn the_gauge_follows_the_model_not_the_other_subscription() {
@@ -404,22 +446,56 @@ mod tests {
     fn counts_and_windows_are_short_and_plain() {
         let counts = [812, 4_520, 45_300, 1_234_567].map(tokens);
         assert_eq!(counts, ["812", "4.5k", "45k", "1.2M"]);
-        let names = [
-            Some(300),
-            Some(10_080),
-            Some(1_440),
-            Some(4_320),
-            Some(90),
-            None,
-        ]
-        .map(window_name);
-        assert_eq!(
-            names,
-            ["5 hours", "Week", "Day", "3 days", "90 minutes", "Plan"]
-        );
+        for (minutes, name) in [
+            (Some(300), "5 hours"),
+            (Some(299), "5 hours"),
+            (Some(10_080), "Week"),
+            (Some(10_081), "Week"),
+            (Some(1_440), "Day"),
+            (Some(4_320), "3 days"),
+            (Some(43_800), "Month"),
+            (Some(525_600), "Year"),
+            (Some(120), "2 hours"),
+            (Some(90), "90 minutes"),
+            (None, "Plan"),
+        ] {
+            assert_eq!(window_name(minutes), name);
+        }
         assert_eq!(
             [0, 120_000, 240_000, 300_000].map(|c| fullness(c, super::COMPACT_AT)),
             [0, 50, 100, 100]
         );
+    }
+
+    #[test]
+    fn what_is_left_names_each_limit_and_says_when_credits_are_used() {
+        let window = |minutes, used_percent| Window {
+            minutes,
+            used_percent,
+            resets_at: None,
+        };
+        let mut left = Allowance {
+            limits: Limits {
+                windows: vec![window(Some(300), 40.0)],
+                ..Limits::default()
+            },
+            named: vec![
+                ("Fast model".into(), window(Some(10_080), 5.0)),
+                ("Monthly credits".into(), window(None, 32.0)),
+            ],
+            credits: Some("12 credits left.".into()),
+            why: None,
+        };
+        let names: Vec<String> = windows(&left).map(|(name, _)| name).collect();
+        assert_eq!(names, ["5 hours", "Fast model · Week", "Monthly credits"]);
+        assert_eq!(credits(&left).unwrap(), "12 credits left.");
+        left.limits.windows[0].used_percent = 100.0;
+        assert_eq!(
+            credits(&left).unwrap(),
+            "12 credits left. Runs use them until the limit resets."
+        );
+        // Not if something else holds everything up.
+        left.limits.reached = true;
+        assert_eq!(credits(&left).unwrap(), "12 credits left.");
     }
 }

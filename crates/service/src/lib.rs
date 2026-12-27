@@ -42,7 +42,7 @@ use runner_core::event::{
 };
 use runner_core::login::Login;
 use runner_core::mcp::Servers;
-use runner_core::model::{self, Limits, ModelChoice, RunModel};
+use runner_core::model::{self, Allowance, ModelChoice, RunModel};
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
 use runner_core::subagents::{self, Stops};
@@ -262,7 +262,9 @@ impl Service {
         let tokens = RunTokens(self.0.clone());
         self.0
             .models
-            .list(&available, refresh, |p| tokens.access_token(p, None))
+            .list(&available, refresh, |p, rejected| {
+                tokens.access_token(p, rejected)
+            })
             .await
     }
 
@@ -283,11 +285,10 @@ impl Service {
     }
 
     /// What is left of the selected subscription.
-    pub async fn limits(&self, provider: Provider) -> Result<Limits> {
-        let access =
-            runner_core::Tokens::access_token(&RunTokens(self.0.clone()), provider, None).await?;
-        let (token, account) = (access.api_key.expose(), access.account_id.as_deref());
-        model::limits(provider, token, account, &self.0.http).await
+    pub async fn limits(&self, provider: Provider) -> Result<Allowance> {
+        let tokens = RunTokens(self.0.clone());
+        let access = |rejected| tokens.access_token(provider, rejected);
+        model::limits(provider, access, &self.0.http).await
     }
 
     /// How hard a new run with `model` thinks: the level last chosen, if the
@@ -1018,10 +1019,8 @@ struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
     async fn models(&self, provider: Provider, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
-        self.0
-            .models
-            .provider(provider, false, self.access_token(provider, None))
-            .await
+        let access = |rejected| self.access_token(provider, rejected);
+        self.0.models.provider(provider, false, access).await
     }
 
     async fn access_token(

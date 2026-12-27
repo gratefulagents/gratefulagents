@@ -18,10 +18,10 @@ use tokio::sync::{Notify, mpsc};
 use tokio::time::Instant;
 
 use crate::{
-    AccessToken, AnswerTo, Change, ChangeRun, Code, Empty, EnvironmentStatus, Error,
-    ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, Limits,
-    LiveItem, LiveText, Loaded, LoginStatus, LookedBack, MakeChange, Message, MessageSubagent,
-    MoveIn, MoveOut, MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup,
+    AccessToken, Allowance, AnswerTo, Change, ChangeRun, Code, Empty, EnvironmentStatus, Error,
+    ForgetEnvironment, ForgetSignIn, GitHubStatus, HEARTBEAT, LeftRunning, LentGitHub, LiveItem,
+    LiveText, Loaded, LoginStatus, LookedBack, MakeChange, Message, MessageSubagent, MoveIn,
+    MoveOut, MovedOut, NewRun, NextWork, PushEnvironment, PushGitHub, PushLogin, PushSetup,
     PushSignIn, Result, Run, RunnerSetup, STOP_POLL, Save, Saved, SetupChange, SetupStatus, Stop,
     StopSubagent, SubagentName, Unsend, Update, routes, slack,
 };
@@ -112,7 +112,7 @@ impl Client {
     }
 
     /// What is left of the selected subscription on the server.
-    pub async fn limits(&self, provider: Provider) -> Result<Limits> {
+    pub async fn limits(&self, provider: Provider) -> Result<Allowance> {
         self.http.get(routes::sign_in(provider).limits, None).await
     }
 

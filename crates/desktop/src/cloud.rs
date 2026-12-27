@@ -118,9 +118,9 @@ impl Account {
         matches!(self.sharing, Sharing::Other | Sharing::Kept(_))
     }
 
-    fn local(service: &Service) -> ByProvider<Self> {
+    fn local(service: &Service, signed_in: fn(&Login) -> bool) -> ByProvider<Self> {
         ByProvider::new(|provider| Self {
-            signed_in: service.login(provider).is_signed_in(),
+            signed_in: signed_in(service.login(provider)),
             ..Self::default()
         })
     }
@@ -188,7 +188,7 @@ impl Cloud {
         cloud.0.state.send_replace(State {
             server: Some(server),
             reach: Reach::Refused(why),
-            accounts: Account::local(&cloud.0.service),
+            accounts: Account::local(&cloud.0.service, Login::is_signed_in),
             ..State::default()
         });
         cloud
@@ -296,10 +296,14 @@ impl Cloud {
         let login = self.settled_login(provider).await?;
         {
             let whole = login.whole().await?.is_some();
-            let account = &self.0.state.borrow().accounts[provider];
+            let state = self.0.state.borrow();
+            let account = &state.accounts[provider];
+            // With no server to ask, a copy it left is all there is to sign out of.
+            let left = provider == Provider::ChatGpt && state.client.is_none();
             ensure!(
-                whole && (!account.on_server() || account.kept_here()),
-                "There is no separate sign-in on this Mac. Check the shared sign-in in Cloud settings."
+                left || (whole && (!account.on_server() || account.kept_here())),
+                "Your server keeps this sign-in, so this Mac cannot sign out alone. Check the \
+                 server under Cloud, or disconnect it there."
             );
         }
         if self.0.state.borrow().server.is_none() {
@@ -482,7 +486,8 @@ impl Cloud {
         self.0.state.send_replace(State {
             server: Some(server),
             client: Some(client.clone()),
-            accounts: Account::local(&self.0.service),
+            // Its sign-in may well work, even if the copy here has run out.
+            accounts: Account::local(&self.0.service, Login::is_kept),
             ..State::default()
         });
         // Runs here ask the server for tokens from now on.
@@ -657,6 +662,9 @@ async fn check_account(
                 || account.sharing == Sharing::Unsupported
             {
                 has_login(login).await
+            } else if error.code.is_transient() {
+                // The server has it still, even if the copy here has run out.
+                login.is_kept()
             } else {
                 login.is_signed_in()
             };
@@ -758,7 +766,7 @@ impl ServerTokens {
 impl TokenSource for ServerTokens {
     fn signed_in(&self) -> bool {
         self.state.as_ref().map_or_else(
-            || self.login.is_signed_in(),
+            || self.login.is_kept(),
             |state| state.borrow().accounts[self.login.provider()].signed_in,
         )
     }
@@ -1077,6 +1085,77 @@ mod tests {
             .unwrap();
         assert_eq!(fixture.run_here("three").await, None);
         assert_eq!(fixture.model.requests().len(), 3, "the list and two turns");
+    }
+
+    /// The access token of a server, kept here until `expires_at`.
+    async fn keep(login: &Login, expires_at: i64) {
+        let access = AuthContext {
+            api_key: "from-the-server".to_owned().into(),
+            account_id: Some("acct_1".into()),
+            api_base: None,
+        };
+        login.keep_access(&access, expires_at).await.unwrap();
+    }
+
+    /// As when an update lost the install token: nothing here can renew what
+    /// the server left, and it must not pass for a sign-in for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn what_a_lost_server_left_is_signed_out_of_or_replaced() {
+        let fixture = Fixture::new([models(), says("Back.")]).await;
+        fixture.connect().await;
+        std::fs::remove_file(fixture.home.path().join("cloud-token.json")).unwrap();
+        let provider = Provider::ChatGpt;
+        let service = &fixture.service;
+        let login = service.login(provider);
+        service.set_tokens(provider, None);
+        let open = || Cloud::open(fixture.home.path(), service.clone());
+
+        // While it works it can be used, and signed out of here alone.
+        keep(login, FAR_OFF).await;
+        let lost = open().await;
+        assert!(lost.client().is_none() && service.signed_in(provider));
+        lost.sign_out_local(provider).await.unwrap();
+        assert!(!service.signed_in(provider) && !login.is_kept());
+        let client = fixture.server.client();
+        assert!(client.login(provider).await.unwrap().signed_in);
+
+        // Once it has run out, the app asks to sign in again.
+        keep(login, 1).await;
+        let lost = open().await;
+        assert!(!lost.state().borrow().accounts.chatgpt.signed_in);
+        assert!(!service.signed_in(provider));
+        sign_in(fixture.home.path(), "refresh-again");
+        assert!(service.signed_in(provider));
+        lost.sign_out_local(provider).await.unwrap();
+        assert!(!login.is_kept());
+        // Nothing was revoked: the server's runs may use it.
+        assert!(fixture.model.requests().is_empty());
+
+        // Or the server is set up again, and gives this Mac one that works.
+        keep(login, 1).await;
+        let (url, token) = (fixture.server.url(), fixture.server.install_token());
+        lost.connect(url, token).await.unwrap();
+        assert_eq!(fixture.run_here("go on").await.as_deref(), Some(TOKEN));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_that_ran_out_counts_only_while_the_server_may_come_back() {
+        let fixture = Fixture::new([]).await;
+        let login = fixture.service.login(Provider::ChatGpt);
+        login.forget().await.unwrap();
+        keep(login, 1).await;
+        let away =
+            "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        let refused = "HTTP/1.1 401 Unauthorized\r\ncontent-length: 38\r\nconnection: close\r\n\r\n\
+                       {\"code\":\"unauthorized\",\"message\":\"No\"}";
+        for (reply, signed_in) in [(away, true), (refused, false)] {
+            let client = Client::new(&odd_server(Some(reply)).await, "t").unwrap();
+            let client = client.with_patience(Duration::ZERO);
+            let mut account = Account::default();
+            let asked = check_account(login, &client, &client, &mut account, &mut false).await;
+            assert_eq!(asked.unwrap_err().code.is_transient(), signed_in);
+            assert_eq!(account.signed_in, signed_in);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

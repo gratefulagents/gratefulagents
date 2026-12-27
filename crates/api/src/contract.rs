@@ -1492,15 +1492,20 @@ pub async fn runs_only_receive_their_own_providers_token(subject: &impl Subject)
     // A rejection reported after a token was replaced gets the new access
     // token. The caller still cannot ask for another run's subscription.
     let old = Some(runner_core::RejectedToken::of("stale"));
-    let access = runner_core::Tokens::access_token(&claude, Claude, old)
-        .await
-        .unwrap();
-    assert_eq!(access.api_key.expose(), "claude");
-    assert!(
-        runner_core::Tokens::access_token(&gpt, Claude, old)
-            .await
-            .is_err()
-    );
+    for (own, other, provider, token) in [
+        (&claude, &gpt, Claude, "claude"),
+        (&gpt, &claude, ChatGpt, "chatgpt"),
+    ] {
+        let access = runner_core::Tokens::access_token(own, provider, old);
+        assert_eq!(access.await.unwrap().api_key.expose(), token);
+        let access = client.access_after(provider, old).await.unwrap();
+        assert_eq!(access.access_token, token);
+        assert!(
+            runner_core::Tokens::access_token(other, provider, old)
+                .await
+                .is_err()
+        );
+    }
 
     client.delete_login(Claude).await.unwrap();
     assert!(!client.login(Claude).await.unwrap().signed_in);
@@ -1560,14 +1565,23 @@ pub async fn the_refresh_token_never_comes_out(subject: &impl Subject) {
     let at = |route: &str| route.replace("{run}", &run.id);
     let pushed = serde_json::to_value(&pushed).unwrap();
     let wrong = json!({"access_token": SECRET, "refresh_token": SECRET, "expires_at": SECRET});
+    let refused = serde_json::to_value(runner_core::RejectedToken::of("stale")).unwrap();
     use reqwest::Method as M;
     let requests = [
         (M::PUT, at(routes::LOGIN), &install, Some(pushed.clone())),
-        (M::PUT, at(routes::LOGIN), &install, Some(wrong)),
+        (M::PUT, at(routes::LOGIN), &install, Some(wrong.clone())),
         (M::PUT, at(routes::LOGIN), &pod, Some(pushed)),
         (M::GET, at(routes::LOGIN), &install, None),
         (M::GET, at(routes::LOGIN_TOKEN), &install, None),
+        (
+            M::POST,
+            at(routes::LOGIN_TOKEN),
+            &install,
+            Some(refused.clone()),
+        ),
+        (M::POST, at(routes::LOGIN_TOKEN), &install, Some(wrong)),
         (M::GET, at(routes::RUNNER_TOKEN), &pod, None),
+        (M::POST, at(routes::RUNNER_TOKEN), &pod, Some(refused)),
         (M::GET, at(routes::RUNNER), &pod, None),
         (M::GET, at(routes::RUNS), &install, None),
     ];

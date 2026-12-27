@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use api::{ChangeRun, Client, Code, Limits, MoveIn, MovedOut, NewRun};
+use api::{Allowance, ChangeRun, Client, Code, MoveIn, MovedOut, NewRun};
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
@@ -108,8 +108,8 @@ impl Runs {
             Place::Cloud => {
                 let client = self.client()?;
                 self.cloud_models
-                    .list(available, refresh, |p| {
-                        Tokens::access_token(&client, p, None)
+                    .list(available, refresh, |p, rejected| {
+                        Tokens::access_token(&client, p, rejected)
                     })
                     .await
             }
@@ -408,7 +408,7 @@ impl Runs {
 
     /// What is left of the plan that runs in `place` use, as their
     /// own sign-in there has it.
-    pub async fn limits(&self, place: Place, provider: runner_core::Provider) -> Result<Limits> {
+    pub async fn limits(&self, place: Place, provider: runner_core::Provider) -> Result<Allowance> {
         match place {
             Place::Here => self.service.limits(provider).await,
             Place::Cloud => Ok(self.client()?.limits(provider).await?),
@@ -796,14 +796,20 @@ mod tests {
             used_percent: 23.0,
             resets_at: Some(1_798_700_000),
         };
-        let limits = Limits {
+        let limits = api::Limits {
             windows: vec![window],
             reached: false,
             at: 1_798_699_000,
         };
-        server.set_limits(ChatGpt, limits.clone());
         let mut second = limits.clone();
         second.windows[0].used_percent = 57.0;
+        let second = Allowance::from(second);
+        let limits = Allowance {
+            named: vec![("Fast model".into(), limits.windows[0].clone())],
+            credits: Some("12 credits left.".into()),
+            ..limits.into()
+        };
+        server.set_limits(ChatGpt, limits.clone());
         server.set_limits(Claude, second.clone());
         assert_eq!(runs.limits(Place::Cloud, Claude).await.unwrap(), second);
         assert_eq!(runs.limits(Place::Cloud, ChatGpt).await.unwrap(), limits);

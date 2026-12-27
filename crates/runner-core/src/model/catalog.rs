@@ -9,7 +9,7 @@ use rig_core::providers::auth::AuthContext;
 use tokio::sync::Mutex;
 
 use super::{ModelChoice, effort_for, models};
-use crate::{ByProvider, Provider, RejectedToken, claude};
+use crate::{ByProvider, Provider, RejectedToken, chatgpt, claude};
 
 const FRESH: Duration = Duration::from_secs(300);
 
@@ -38,7 +38,7 @@ impl Catalog {
         &self,
         available: &ByProvider<bool>,
         refresh: bool,
-        access: impl Fn(Provider) -> F,
+        access: impl Fn(Provider, Option<RejectedToken>) -> F,
     ) -> Result<Vec<ModelChoice>> {
         ensure!(
             available.chatgpt || available.claude,
@@ -48,7 +48,8 @@ impl Catalog {
             if !available[provider] {
                 return Ok(Vec::new());
             }
-            self.provider(provider, refresh, access(provider)).await
+            let access = |rejected| access(provider, rejected);
+            self.provider(provider, refresh, access).await
         };
         let (chatgpt, claude) =
             tokio::join!(biased; read(Provider::ChatGpt), read(Provider::Claude));
@@ -64,15 +65,15 @@ impl Catalog {
         Ok(choices)
     }
 
-    pub async fn provider(
+    pub async fn provider<F: Future<Output = Result<AuthContext>>>(
         &self,
         provider: Provider,
         refresh: bool,
-        access: impl Future<Output = Result<AuthContext>>,
+        tokens: impl Fn(Option<RejectedToken>) -> F,
     ) -> Result<Vec<ModelChoice>> {
         let mut listed = self.lists[provider].lock().await;
-        let access = access.await?;
-        let key = RejectedToken::of(access.api_key.expose());
+        let mut access = tokens(None).await?;
+        let mut key = RejectedToken::of(access.api_key.expose());
         // A ChatGPT token can be used with different account headers.
         if listed
             .as_ref()
@@ -87,7 +88,13 @@ impl Catalog {
         {
             return Ok(list.choices.clone());
         }
-        let choices = models(provider, &access, &self.http).await?;
+        let mut choices = models(provider, &access, &self.http).await;
+        if choices.as_ref().is_err_and(chatgpt::unauthorized) {
+            access = tokens(Some(key)).await?;
+            key = RejectedToken::of(access.api_key.expose());
+            choices = models(provider, &access, &self.http).await;
+        }
+        let choices = choices?;
         *listed = Some(List {
             at: Instant::now(),
             key,

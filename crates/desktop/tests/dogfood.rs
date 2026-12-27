@@ -1304,7 +1304,8 @@ async fn drive(exercise: Exercise) -> Result<()> {
                     })
                     .collect(),
                 ..Default::default()
-            },
+            }
+            .into(),
         );
         std::fs::write(
             home.join("cloud.json"),

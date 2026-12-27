@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::chatgpt::SignInMethod;
 use runner_core::login::account_label;
+use runner_core::words::sentence;
 use runner_core::{ByProvider, Provider};
 
 use crate::app::{Abort, App as Main};
@@ -33,7 +34,7 @@ pub(crate) struct Settings {
     reading: ByProvider<Option<Task<()>>>,
     confirming: Option<(Provider, Scope)>,
     signing_out: ByProvider<bool>,
-    problem: ByProvider<Option<SharedString>>,
+    pub(crate) problem: ByProvider<Option<SharedString>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,12 +245,13 @@ impl Main {
             let result = work.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
                 this.settings.signing_out[provider] = false;
-                this.settings.problem[provider] = result.err().map(|_| {
-                    format!(
-                        "Could not sign out of {}. Check the connection and try again.",
-                        provider.name()
-                    )
-                    .into()
+                this.settings.problem[provider] = result.err().map(|error| {
+                    let why = match provider {
+                        // Trying again may not be what helps, so say what does.
+                        Provider::ChatGpt => sentence(&format!("{error:#}")),
+                        Provider::Claude => "Check the connection and try again.".into(),
+                    };
+                    format!("Could not sign out of {}. {why}", provider.name()).into()
                 });
                 this.accounts_changed(cx);
             })
@@ -442,7 +444,17 @@ impl Main {
         let mut details = v_flex().flex_1().min_w_0().gap(px(12.));
         let scopes = self.scopes(provider);
         if scopes.is_empty() {
+            // What a server gave this Mac has run out, and it does not answer
+            // for more.
+            let left = provider == Provider::ChatGpt
+                && self.cloud.server.is_some()
+                && self.cloud.accounts[provider].login.is_none()
+                && self.runs.service().login(provider).is_kept();
             let about = match (provider, self.cloud.server.is_some()) {
+                _ if left => {
+                    "This Mac cannot use the sign-in on your server now. Check the server under \
+                     Cloud, or sign in here."
+                }
                 (Provider::Claude, false) => {
                     "Approve access in your browser, then paste the code from Claude."
                 }

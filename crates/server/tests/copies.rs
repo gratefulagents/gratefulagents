@@ -484,6 +484,41 @@ mod postgres {
         assert!(c.server.login(ChatGpt).await.unwrap().signed_in);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_token_chatgpt_refused_is_replaced_once_and_never_handed_out_again() {
+        let (database, openai) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &openai).await;
+        let b = Replica::start(&database, &openai).await;
+        let bad = Some(runner_core::RejectedToken::of("refused"));
+
+        // With OpenAI down, what is left of a token goes on working until
+        // ChatGPT refuses it, and then on no copy.
+        let last_minutes = login("refused", "r1", now() + 180);
+        a.server.push_login(ChatGpt, last_minutes).await.unwrap();
+        openai.answer(Answer::Status(503, "{}"));
+        let token = a.server.access_token(ChatGpt).await.unwrap();
+        assert_eq!(token.access_token, "refused");
+        let error = b.client().access_after(ChatGpt, bad).await.unwrap_err();
+        assert_eq!(error.code, Code::Unavailable);
+        let error = a.server.access_token(ChatGpt).await.unwrap_err();
+        assert_eq!(error.code, Code::Unavailable);
+        assert!(a.server.login(ChatGpt).await.unwrap().signed_in);
+
+        // All who report the same refusal get the one that took its place.
+        let hours = login("refused", "r2", now() + 7200);
+        a.server.push_login(ChatGpt, hours).await.unwrap();
+        let fresh = jwt(now() + 3600, "acct_1", "fresh");
+        openai.answer(Answer::Tokens {
+            access: fresh.clone(),
+            refresh: "r3".into(),
+        });
+        for copy in [&a, &b, &a] {
+            let token = copy.client().access_after(ChatGpt, bad).await.unwrap();
+            assert_eq!(token.access_token, fresh);
+        }
+        assert_eq!(openai.refreshes(), ["r1", "r1", "r2"]);
+    }
+
     /// OpenAI spends the old refresh token as it answers, so a refresh cut
     /// short there would sign the user out.
     #[tokio::test(flavor = "multi_thread")]

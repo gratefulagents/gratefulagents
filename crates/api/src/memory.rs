@@ -21,12 +21,12 @@ use tokio::time::Instant;
 use crate::automation::{self, Action, Automation, Occurrence};
 use crate::work::{Asked, Did, Relay as Desks, Work, Worked};
 use crate::{
-    ANSWER_FIRST, AccessToken, AnswerTo, Caller, Change, ChangeRun, Code, Ended, Environment,
-    EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning, Limits, LiveItem,
-    LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun, Pack,
-    PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup,
-    Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName, Unsend,
-    Update, approved, catch_up, gone_from, message_to, moved_away, no_server, reachable,
+    ANSWER_FIRST, AccessToken, Allowance, AnswerTo, Caller, Change, ChangeRun, Code, Ended,
+    Environment, EnvironmentStatus, Error, GitHubAccount, GitHubStatus, Launcher, LeftRunning,
+    LiveItem, LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun,
+    Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
+    RunnerSetup, Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName,
+    Unsend, Update, approved, catch_up, gone_from, message_to, moved_away, no_server, reachable,
     repository, slack, title,
 };
 
@@ -53,7 +53,7 @@ struct State {
     login: ByProvider<Option<PushLogin>>,
     github: Option<GitHub>,
     slack: slack::Status,
-    limits: ByProvider<Option<Limits>>,
+    limits: ByProvider<Option<Allowance>>,
     runs: HashMap<String, Entry>,
     automations: BTreeMap<String, Automation>,
     /// Each runner's token.
@@ -193,7 +193,7 @@ impl Memory {
         self.shared.lock().github = Some(github);
     }
 
-    pub(crate) fn set_limits(&self, provider: Provider, limits: Limits) {
+    pub(crate) fn set_limits(&self, provider: Provider, limits: Allowance) {
         self.shared.lock().limits[provider] = Some(limits);
     }
 
@@ -682,7 +682,7 @@ impl Server for Memory {
     }
 
     /// As it was given, for no provider is asked here.
-    async fn limits(&self, provider: Provider) -> Result<Limits> {
+    async fn limits(&self, provider: Provider) -> Result<Allowance> {
         let state = self.shared.lock();
         state.access_token(provider, None)?;
         let limits = state.limits[provider].clone();

@@ -11,7 +11,9 @@ use runner_core::Provider;
 /// GET: [`crate::LoginStatus`]. PUT [`crate::PushLogin`]: the same. DELETE:
 /// revoke the sign-in and forget it.
 pub const LOGIN: &str = "/v1/login";
-/// GET: an [`crate::AccessToken`], for runs on the desktop.
+/// GET: an [`crate::AccessToken`], for runs on the desktop. POST with a
+/// [`runner_core::RejectedToken`]: another one, if the provider refused the
+/// one the server still has.
 pub const LOGIN_TOKEN: &str = "/v1/login/token";
 /// GET: [`crate::GitHubStatus`]. PUT [`crate::PushGitHub`]: the same, once
 /// GitHub says whose token it is. DELETE: forget the token.
@@ -24,7 +26,7 @@ pub const SLACK_CHECK: &str = "/v1/slack/check";
 /// GET: the user's [`crate::automation::Automation`]s. POST a versioned
 /// [`crate::automation::Change`] to save, pause, resume, delete or run one.
 pub const AUTOMATIONS: &str = "/v1/automations";
-/// GET: [`crate::Limits`], what is left of the ChatGPT plan the server's
+/// GET: [`crate::Allowance`], what is left of the ChatGPT plan the server's
 /// sign-in is on, as ChatGPT says now.
 pub const LIMITS: &str = "/v1/limits";
 /// GET: [`crate::LentGitHub`], for the app on the desktop.
@@ -104,7 +106,7 @@ pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 /// after [`crate::STOP_POLL`] if it has none. Asking is what keeps the run's
 /// next message for this runner.
 pub const NEXT: &str = "/v1/runner/runs/{run}/next";
-/// GET: an [`crate::AccessToken`].
+/// As [`LOGIN_TOKEN`], limited to a pod running a ChatGPT model.
 pub const RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/token";
 /// POST [`crate::MakeChange`]: [`crate::SetupStatus`], once the change the
 /// user allowed is made. Making it again changes nothing.
@@ -138,7 +140,7 @@ pub const CLAUDE_LOGIN: &str = "/v1/claude/login";
 /// GET returns the desktop's Claude access token. POST with a
 /// [`runner_core::RejectedToken`] refreshes it only if it still matches.
 pub const CLAUDE_LOGIN_TOKEN: &str = "/v1/claude/login/token";
-/// GET: [`crate::Limits`] for the Claude Code subscription.
+/// GET: [`crate::Allowance`] for the Claude Code subscription.
 pub const CLAUDE_LIMITS: &str = "/v1/claude/limits";
 /// As [`CLAUDE_LOGIN_TOKEN`], limited to a pod running a Claude model.
 pub const CLAUDE_RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/claude-token";
