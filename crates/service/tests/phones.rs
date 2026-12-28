@@ -12,6 +12,7 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -51,7 +52,8 @@ echo "$@" >> "$0.log"
 "#;
 
 /// A Mac with a data folder, Tailscale, and a background process for the runs,
-/// which apps start as often as they need. The user's work is in `web`.
+/// which apps start as often as they need, and which may hand over to the
+/// next by itself. The user's work is in `web`.
 struct Mac {
     _root: TempDir,
     home: PathBuf,
@@ -60,6 +62,8 @@ struct Mac {
     door: Door,
     /// Each background process started, in order.
     started: Arc<Mutex<Vec<JoinHandle<anyhow::Result<()>>>>>,
+    /// How many handed over.
+    handed: Arc<AtomicUsize>,
     turn: OnceCell<SemaphorePermit<'static>>,
 }
 
@@ -87,6 +91,7 @@ impl Mac {
                 push: vec!["http://127.0.0.1:*".into()],
             },
             started: Arc::default(),
+            handed: Arc::default(),
             turn: OnceCell::new(),
         };
         mac.tailscale_says(json!({"BackendState": "Running", "CertDomains": [NAME],
@@ -112,11 +117,17 @@ impl Mac {
         self.turn.get_or_init(turn).await;
         let (home, brain) = (self.home.clone(), self.brain.clone());
         let (door, started) = (self.door.clone(), self.started.clone());
+        let handed = self.handed.clone();
         let start = move || {
             let (home, door) = (home.clone(), door.clone());
-            let http = DynHttpClient::new(brain.clone());
-            let serving =
-                async move { service::serve(&home, http, LINGER, |_, _| None, door).await };
+            let (brain, handed) = (brain.clone(), handed.clone());
+            let serving = async move {
+                let http = || DynHttpClient::new(brain.clone());
+                while service::serve(&home, http(), LINGER, |_, _| None, door.clone()).await? {
+                    handed.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            };
             started.lock().unwrap().push(tokio::spawn(serving));
             Ok(())
         };
@@ -145,6 +156,15 @@ impl Mac {
         socket.write_all(hello.as_bytes()).await.unwrap();
         let answer = BufReader::new(socket).lines().next_line().await;
         assert_eq!(answer.unwrap().unwrap(), r#"{"Ok":null}"#);
+    }
+
+    /// Have that build put in place, as it is once it was opened.
+    fn place_newer(&self) {
+        let bin = self.home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let program = std::fs::File::create(bin.join("gratefulagents-background")).unwrap();
+        let made = SystemTime::now() + Duration::from_secs(3600);
+        program.set_modified(made).unwrap();
     }
 
     /// A phone called `name` that opens `link`, or what it hears instead.
@@ -852,7 +872,8 @@ async fn a_phone_is_notified_with_no_app_open_and_as_the_app_is_updated() {
     let works = |line: &Value| Some(line["live"]["now"][0].as_str()?.to_owned());
     phone.follow(&path).await.until(works).await;
 
-    // With no app open nobody would start the next process, so this one stays.
+    // No newer build is in place, and no app is open to start one, so this
+    // one stays.
     mac.update().await;
     drop(app);
     mac.brain.goes_on.notify_one();
@@ -874,6 +895,47 @@ async fn a_phone_is_notified_with_no_app_open_and_as_the_app_is_updated() {
     mac.brain.goes_on.notify_one();
     assert_eq!(browser.told().await, done("Ship it"));
     mac.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_build_takes_over_for_phones_with_no_app_open() {
+    let mac = Mac::new(|_| types("All ", "done."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let mut browser = phone.notified().await;
+    let key = read(phone.get("/remote/push").await).await;
+    let run = app.create_run(&mac.web, "gpt-test", "Ship it");
+    let path = format!("/remote/runs/{}", run.await.unwrap().id);
+    let works = |line: &Value| Some(line["live"]["now"][0].as_str()?.to_owned());
+    phone.follow(&path).await.until(works).await;
+
+    // The app is updated, opened and quit while the run is at work.
+    mac.place_newer();
+    mac.update().await;
+    drop(app);
+    sleep(Duration::from_secs(2)).await;
+    let handed = || mac.handed.load(Ordering::Relaxed);
+    assert_eq!(handed(), 0, "the run is not cut off");
+    mac.brain.goes_on.notify_one();
+    assert_eq!(browser.told().await, done("Ship it"));
+    let next = async {
+        let get = || phone.ask(Method::GET, "/remote/push", String::new());
+        while handed() == 0 || get().await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    timeout(WAIT, next).await.expect("the next one is there");
+    assert_eq!(mac.starts(), 1, "no app started it");
+
+    // It is the same to the phone, and stays.
+    assert_eq!(read(phone.get("/remote/push").await).await, key);
+    let again = json!({"text": "Again"});
+    phone.post(&format!("{path}/messages"), again).await;
+    phone.follow(&path).await.until(works).await;
+    mac.brain.goes_on.notify_one();
+    assert_eq!(browser.told().await, done("Ship it"));
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(handed(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

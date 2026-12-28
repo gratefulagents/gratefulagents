@@ -1,6 +1,61 @@
 use super::*;
 use rig_core::test_utils::SequencedHttpClient;
 
+/// With no app open, nobody else says which server has the sign-in.
+#[tokio::test]
+async fn the_server_set_up_is_asked_for_tokens_before_any_app_hands_it_over() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = crate::Credentials::new(home.path());
+    let server = Server {
+        address: "https://cloud.example".into(),
+        install_token: "test-install".into(),
+    };
+    store.save_server(Some(&server)).await?;
+    let (asked, mut asks) = mpsc::unbounded_channel();
+    let tokens = move |server: &Server, _: &Login| {
+        let _ = asked.send((server.address.clone(), server.install_token.clone()));
+        None
+    };
+    let dir = home.path().to_owned();
+    let serving = tokio::spawn(async move {
+        let http = DynHttpClient::new(SequencedHttpClient::default());
+        let (linger, tokens) = (Duration::ZERO, Box::new(tokens));
+        let door = Door::default();
+        serve_inner(&dir, http, linger, tokens, Some(store), door, || false).await
+    });
+    assert!(!tokio::time::timeout(Duration::from_secs(10), serving).await???);
+    for _ in runner_core::Provider::ALL {
+        let asked = asks.recv().await.context("nobody was asked")?;
+        assert_eq!(
+            asked,
+            (server.address.clone(), server.install_token.clone())
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_newer_build_is_put_in_place() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let program = program(home.path());
+    std::fs::create_dir(home.path().join("bin"))?;
+    let put = |made: std::time::SystemTime| {
+        std::fs::write(&program, "another build")?;
+        let file = std::fs::File::options().write(true).open(&program)?;
+        file.set_modified(made)
+    };
+    put(std::time::SystemTime::now() + Duration::from_secs(3600))?;
+    offer_background(home.path())?;
+    assert_eq!(std::fs::read(&program)?, b"another build");
+
+    put(UNIX_EPOCH)?;
+    offer_background(home.path())?;
+    assert_eq!(made(&program), built());
+    let mode = std::fs::metadata(&program)?.permissions().mode();
+    assert_ne!(mode & 0o100, 0, "it can be started");
+    Ok(())
+}
+
 /// The same build takes over, including a launch sent just as the old
 /// helper discovers the loss. The test process itself may have no bootstrap.
 #[tokio::test]

@@ -54,7 +54,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use background::Background;
-pub use background::{LINGER, Server, serve, serve_with_slack, start_background};
+pub use background::{
+    LINGER, Server, hand_over, offer_background, serve, serve_with_slack, start_background,
+};
 pub use claude_import::ClaudeSession;
 pub use credentials::Credentials;
 use db::Db;
