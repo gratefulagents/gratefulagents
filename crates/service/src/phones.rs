@@ -4,7 +4,7 @@
 //! Tailscale leads there from the user's own devices, wherever those are.
 //!
 //! Phones that want to be are told what the runs did, unless the user sees it
-//! at the app ([`AtApp`]).
+//! at the app ([`AtApp`]) or on a phone already.
 
 mod place;
 mod tailscale;
@@ -22,6 +22,7 @@ use runner_core::sandbox::REMOTE_PORT;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sqlx::sqlite::SqlitePool;
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -113,6 +114,24 @@ pub struct AtApp {
     pub touched_at: i64,
 }
 
+impl AtApp {
+    /// How long they may touch nothing, with the app in front, and still be
+    /// there, in milliseconds.
+    const THERE: i64 = 60_000;
+
+    /// For how many milliseconds they are taken to be there yet, or 0.
+    fn left(&self) -> i64 {
+        match self.in_front {
+            true => (self.touched_at + Self::THERE - now()).clamp(0, Self::THERE),
+            false => 0,
+        }
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.left() > 0
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Request {
@@ -169,6 +188,13 @@ impl Service {
             background.at_app(now);
         }
     }
+
+    /// What a run does now, or did or said last, in a line as phones show it.
+    pub async fn says(&self, run: &str) -> Option<String> {
+        let db = &self.0.db;
+        let run = db.run(run).await.ok()??;
+        place::gist(&run, db).await
+    }
 }
 
 #[derive(Default)]
@@ -182,6 +208,16 @@ struct State {
     /// Sent whenever a phone is removed.
     removed: watch::Sender<()>,
     at_app: watch::Sender<AtApp>,
+}
+
+impl State {
+    /// Let the phone `id` in no more, and end what it has open.
+    async fn forget(&self, id: &str, phones: &SqlitePool) -> Result<()> {
+        let gone = sqlx::query("DELETE FROM phones WHERE id = $1").bind(id);
+        gone.execute(phones).await?;
+        self.removed.send_replace(());
+        Ok(())
+    }
 }
 
 struct Code {
@@ -272,13 +308,7 @@ impl Manager {
             Request::Switch(on) => self.switch(on).await?,
             Request::Pair => return Ok(serde_json::to_value(self.pair().await?)?),
             Request::Cancel => *lock(&self.state.code) = None,
-            Request::Remove(id) => {
-                sqlx::query("DELETE FROM phones WHERE id = $1")
-                    .bind(id)
-                    .execute(self.service.0.db.pool())
-                    .await?;
-                self.state.removed.send_replace(());
-            }
+            Request::Remove(id) => self.state.forget(&id, self.service.0.db.pool()).await?,
             Request::AtApp(now) => {
                 self.state.at_app.send_replace(now);
                 return Ok(Value::Null);
@@ -371,6 +401,7 @@ impl Manager {
             push: self.push.clone(),
             name: computer_name().await,
             stop: stop.clone(),
+            gists: Arc::default(),
         });
         Listening {
             stop,
@@ -446,6 +477,7 @@ mod tests {
             push: Arc::new(Push::new(&Push::new_key(), Vec::new()).unwrap()),
             name: String::new(),
             stop: CancellationToken::new(),
+            gists: Arc::default(),
         };
         let code = remote::secret();
         for (ends_at, good) in [(now(), false), (now() + 60_000, true)] {

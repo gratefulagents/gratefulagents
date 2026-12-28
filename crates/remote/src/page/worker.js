@@ -1,11 +1,34 @@
 // Keeps the page itself on the phone, so that it opens and says what is wrong
 // when the Mac cannot be reached, and takes notifications while it is closed.
-// Of a run it never keeps more than its id.
+// Of the runs it keeps nothing.
 
-const FILES = ["/", "/app.css", "/app.js", "/app.webmanifest", "/favicon.ico", "/icon.png"];
+const FILES = [
+  "/",
+  "/app.css",
+  "/app.js",
+  "/begin.js",
+  "/changes.js",
+  "/code.js",
+  "/compose.js",
+  "/dom.js",
+  "/home.js",
+  "/models.js",
+  "/net.js",
+  "/news.js",
+  "/phone.js",
+  "/route.js",
+  "/run.js",
+  "/sheet.js",
+  "/app.webmanifest",
+  "/favicon.ico",
+  "/icon.png",
+];
 
 // How long a Mac that may be asleep gets to answer.
 const PATIENCE = 4000;
+// For how long it then counts as away, so that not each file waits for it.
+const AWAY = 10_000;
+let awayAt = -Infinity;
 
 addEventListener("install", (event) => {
   const keep = caches.open("page").then((kept) => kept.addAll(FILES));
@@ -23,6 +46,8 @@ addEventListener("fetch", (event) => {
 
 async function newest(pathname) {
   const kept = await caches.open("page");
+  const old = async () => (await kept.match(pathname)) ?? Response.error();
+  if (Date.now() - awayAt < AWAY) return old();
   try {
     const response = await fetch(pathname, { signal: AbortSignal.timeout(PATIENCE) });
     if (response.ok) {
@@ -32,26 +57,27 @@ async function newest(pathname) {
   } catch {
     // It is out of reach.
   }
-  return (await kept.match(pathname)) ?? Response.error();
+  awayAt = Date.now();
+  return old();
 }
 
-// Each is about the run that is its `tag`.
+// Each is about the run that is its `tag`. A newer Safari made one already, and
+// shows that and the count on the icon by itself, once this is through.
 addEventListener("push", (event) => {
-  // A newer Safari made one already, and shows that by itself.
-  const made = event.notification;
-  if (made) return event.waitUntil(note(made.tag));
-  const { title, body, tag } = event.data.json().notification;
-  const options = { body, tag, icon: "/icon.png", renotify: !!tag };
-  event.waitUntil(registration.showNotification(title, options));
+  event.waitUntil(event.notification ? clear(event.notification) : show(event.data.json().notification));
 });
 
-/** Safari does not put it in the place of the last one about `run`. Nor does it
-    say that one was tapped while the page is only out of sight, which `app.js`
-    finds out by what is noted here. */
-async function note(run) {
-  if (!run) return;
-  for (const last of await registration.getNotifications({ tag: run })) last.close();
-  await (await caches.open("news")).put(`/${run}`, new Response());
+/** Take away what was said before about the run `tag`, which Safari does not do
+    by itself, and about those that have no `news` any more. */
+async function clear({ tag, data }) {
+  const isOver = (run) => run === tag || (data?.news && !data.news.includes(run));
+  for (const one of await registration.getNotifications()) if (isOver(one.tag)) one.close();
+}
+
+async function show({ title, body, tag, data, app_badge: count }) {
+  await clear({ tag, data });
+  if (count) await navigator.setAppBadge?.(Number(count)).catch(() => {});
+  await registration.showNotification(title, { body, tag, icon: "/icon.png", renotify: !!tag });
 }
 
 addEventListener("notificationclick", (event) => {

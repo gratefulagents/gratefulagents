@@ -339,7 +339,7 @@ impl App {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let tick = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
-                    this.at_app(window);
+                    this.at_app(window, cx);
                     this.tick(cx);
                 };
                 if this.update_in(cx, tick).is_err() {
@@ -380,7 +380,7 @@ impl App {
                     this.review_changed(true, cx);
                 }
                 this.looked(window, cx);
-                this.at_app(window);
+                this.at_app(window, cx);
             }),
             cx.subscribe_in(
                 &repository,

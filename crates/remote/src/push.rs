@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use api::{Code, Error, Result};
+use api::{Code, Error, News, Result};
 use aws_lc_rs::aead::{AES_128_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{ECDH_P256, PrivateKey, UnparsedPublicKey, agree};
 use aws_lc_rs::error::Unspecified;
@@ -21,6 +21,8 @@ use runner_core::tools::visible;
 use runner_core::words::quoted;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+use crate::news::Heard;
 
 /// The push services that browsers use. Nothing goes anywhere else.
 pub const SERVICES: [&str; 4] = [
@@ -39,8 +41,10 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// none that is good for more than a day, or that is new each time.
 const GOOD_FOR: u64 = 12 * 60 * 60;
 const USED_FOR: u64 = 6 * 60 * 60;
-/// The most there may be in one, sealed.
+/// The most there may be in one, sealed, and how many runs it names besides
+/// its own so that it stays below that.
 const RECORD: u32 = 4096;
+const NAMED: usize = 20;
 
 /// How to reach one browser, as it says itself.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +54,43 @@ pub struct Subscription {
     keys: Keys,
     /// Where the page is, as `https://my-mac.example.ts.net:47319`.
     page: String,
+    #[serde(default)]
+    pub(crate) wants: Wants,
+}
+
+/// What the user wants to hear there: when a run asks them something, is done,
+/// or ended any other way that is not their doing.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Wants {
+    asks: bool,
+    done: bool,
+    failed: bool,
+    /// And with it what the run says, which a locked phone may show too.
+    says: bool,
+}
+
+impl Default for Wants {
+    fn default() -> Self {
+        Self {
+            asks: true,
+            done: true,
+            failed: true,
+            says: true,
+        }
+    }
+}
+
+impl Wants {
+    /// What to tell of a run that `says` this, if anything.
+    pub fn told(&self, news: News, says: Option<&str>) -> Option<String> {
+        let wanted = match news {
+            News::Asks => self.asks,
+            News::Done => self.done,
+            News::Failed | News::Interrupted | News::Limit => self.failed,
+        };
+        wanted.then(|| news.told(says.filter(|_| self.says)))
+    }
 }
 
 /// What only it can open is sealed with, in base64.
@@ -71,19 +112,30 @@ pub(crate) struct Notification<'a> {
 impl Notification<'_> {
     /// As a newer Safari shows it by itself, opening `navigate` once it is
     /// tapped. Elsewhere, and because it is `mutable`, it gets to `worker.js`.
-    fn message(&self, page: &str) -> String {
+    /// With it goes which runs have `news`, to count them on the app's icon and
+    /// to take away what was said of the others.
+    fn message(&self, page: &str, news: &[String]) -> String {
         let run = self.run.unwrap_or_default();
-        json!({
-            "web_push": 8030,
-            "notification": {
-                "title": visible(self.title),
-                "body": self.body,
-                "navigate": format!("{page}/#/{run}"),
-                "tag": run,
-            },
-            "mutable": true,
-        })
-        .to_string()
+        let mut shown = json!({
+            "title": visible(self.title),
+            "body": self.body,
+            "navigate": format!("{page}/#/{run}"),
+            "tag": run,
+        });
+        let mut message = json!({"web_push": 8030});
+        // Newer Safaris read these two out here and older ones in there, where
+        // the count has to be text.
+        for place in [&mut shown, &mut message] {
+            place["mutable"] = true.into();
+            if self.run.is_some() {
+                place["app_badge"] = news.len().to_string().into();
+            }
+        }
+        if self.run.is_some() && news.len() <= NAMED {
+            shown["data"] = json!({ "news": news });
+        }
+        message["notification"] = shown;
+        message.to_string()
     }
 }
 
@@ -97,6 +149,7 @@ pub struct Push {
     signed: Mutex<HashMap<String, (u64, String)>>,
     /// Shared with all that is being told for the first time.
     telling: Arc<()>,
+    pub(crate) heard: Heard,
 }
 
 impl Push {
@@ -121,6 +174,7 @@ impl Push {
             services,
             signed: Mutex::default(),
             telling: Arc::default(),
+            heard: Heard::default(),
         })
     }
 
@@ -145,7 +199,8 @@ impl Push {
     pub(crate) async fn send(&self, to: &Subscription, what: &Notification<'_>) -> Result<()> {
         let url = self.known(&to.endpoint)?;
         let host = url.host_str().unwrap_or_default().to_owned();
-        let sealed = seal(&what.message(&to.page), &to.keys).map_err(|_| {
+        let message = what.message(&to.page, &self.heard.news());
+        let sealed = seal(&message, &to.keys).map_err(|_| {
             let message = "This browser’s keys for notifications are not valid.";
             Error::new(Code::BadRequest, message)
         })?;
@@ -305,6 +360,46 @@ mod tests {
              mYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNW\
              QexSgSxsj_Qulcy4a-fN"
         );
+    }
+
+    #[test]
+    fn the_longest_message_fits() {
+        let run = "0199f3a4-7c1e-7b52-9d0a-5e8f1c2b3a4d";
+        let what = Notification {
+            title: &"\u{202e}".repeat(80),
+            body: &"\u{1f600}".repeat(260),
+            run: Some(run),
+        };
+        let page = format!("https://{}.ts.net:47319", "a".repeat(120));
+        for count in [NAMED, 1000] {
+            let message = what.message(&page, &vec![run.into(); count]);
+            let ours = PrivateKey::generate(&ECDH_P256).unwrap();
+            let keys = Keys {
+                p256dh: BASE64.encode(ours.compute_public_key().unwrap()),
+                auth: BASE64.encode([0; 16]),
+            };
+            let sealed = seal(&message, &keys).unwrap();
+            assert!(sealed.len() < RECORD as usize, "{}", sealed.len());
+        }
+    }
+
+    #[test]
+    fn a_phone_hears_what_its_user_chose() {
+        let wants = |json: Value| serde_json::from_value::<Wants>(json).unwrap();
+        let says = Some("No network");
+        // One that was let in before there was a choice has said nothing.
+        let all = wants(json!({}));
+        let told = |news: News| Some(news.told(says));
+        for news in [News::Asks, News::Done, News::Failed, News::Limit] {
+            assert_eq!(all.told(news, says), told(news));
+        }
+        let some = wants(json!({"done": false, "says": false}));
+        assert_eq!(some.told(News::Done, says), None);
+        assert_eq!(some.told(News::Failed, says), Some("Failed.".into()));
+        let some = wants(json!({"asks": false, "failed": false}));
+        assert_eq!(some.told(News::Asks, says), None);
+        assert_eq!(some.told(News::Interrupted, says), None);
+        assert_eq!(some.told(News::Done, says), told(News::Done));
     }
 
     #[test]

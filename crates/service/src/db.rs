@@ -42,6 +42,9 @@ pub struct Run {
     pub commands: Vec<String>,
     /// What the user calls its subagents, by the calls that started them.
     pub subagent_names: BTreeMap<String, String>,
+    /// Whether it ended by itself and the user has not looked at it since.
+    #[serde(default)]
+    pub unread: bool,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -162,10 +165,21 @@ impl Db {
     }
 
     pub async fn interrupt_running(&self) -> Result<()> {
-        sqlx::query("UPDATE runs SET status = 'interrupted' WHERE status = 'running'")
+        sqlx::query(
+            "UPDATE runs SET status = 'interrupted', unread = TRUE WHERE status = 'running'",
+        )
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    /// Note that the user looked at `run`. Whether that is new.
+    pub(crate) async fn saw(&self, run: &str) -> Result<bool> {
+        let saw = sqlx::query("UPDATE runs SET unread = FALSE WHERE id = $1 AND unread")
+            .bind(run)
             .execute(&self.0)
             .await?;
-        Ok(())
+        Ok(saw.rows_affected() == 1)
     }
 
     /// `run` again, marked running if it was interrupted meanwhile: an app
@@ -246,6 +260,7 @@ impl Db {
             asks: None,
             commands: Vec::new(),
             subagent_names: BTreeMap::new(),
+            unread: false,
             updated_at: now(),
         };
         sqlx::query(
@@ -289,6 +304,7 @@ impl Db {
             asks: None,
             commands: Vec::new(),
             subagent_names: arriving.subagent_names.clone(),
+            unread: false,
             updated_at: now(),
         };
         let mut tx = self.0.begin().await?;
@@ -667,6 +683,12 @@ impl Db {
             return Ok((last, more));
         }
         set_status(&mut tx, run, Status::from(&outcome)).await?;
+        // Who stopped it was there.
+        sqlx::query("UPDATE runs SET unread = $2 WHERE id = $1")
+            .bind(run)
+            .bind(outcome != Outcome::Stopped)
+            .execute(&mut *tx)
+            .await?;
         let last = insert_events(&mut tx, run, &[Event::Finished { outcome }], Some(now())).await?;
         tx.commit().await?;
         Ok((last, Vec::new()))
@@ -881,6 +903,7 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
         commands: Vec::new(),
         subagent_names: serde_json::from_str(row.try_get("subagent_names")?)
             .context("could not read what its subagents are called")?,
+        unread: row.try_get("unread")?,
         updated_at: row.try_get("updated_at")?,
     })
 }
@@ -989,6 +1012,38 @@ mod tests {
 
     fn picture(base64: &str) -> Picture {
         serde_json::from_value(base64.into()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn what_ended_by_itself_is_unread_until_the_user_looks() {
+        let home = tempfile::tempdir().unwrap();
+        let db = Db::open(&home.path().join("data.db")).await.unwrap();
+        let prompt = "go".into();
+        let run = db.create_run("/", "gpt-test", None, &prompt, None).await;
+        let run = run.unwrap().id;
+        let unread = async || db.run(&run).await.unwrap().unwrap().unread;
+        assert!(!unread().await, "it is at work");
+        let failed = Outcome::Failed {
+            error: "no route".into(),
+        };
+        for (outcome, new) in [
+            (Outcome::Done, true),
+            (failed, true),
+            (Outcome::Limit, true),
+            (Outcome::Stopped, false),
+        ] {
+            db.take_inputs(&run, false).await.unwrap();
+            db.finish(&run, outcome).await.unwrap();
+            assert_eq!(unread().await, new);
+            assert_eq!(db.saw(&run).await.unwrap(), new);
+            assert!(!unread().await && !db.saw(&run).await.unwrap());
+            db.add_input(&run, &Event::user("again"), &[])
+                .await
+                .unwrap();
+        }
+        db.interrupt_running().await.unwrap();
+        assert!(unread().await);
+        assert!(!db.saw("none").await.unwrap());
     }
 
     #[tokio::test]

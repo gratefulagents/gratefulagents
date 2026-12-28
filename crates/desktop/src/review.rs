@@ -22,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::changes::{self, Changed, Changes};
+use runner_core::changes::{self, Changed, Changes, Lines};
 use service::Shipping;
 
 use crate::app::{App, at_work};
@@ -227,7 +227,13 @@ impl Review {
 
     /// The message that sends the comments, with what the user typed.
     pub fn message(&self, typed: &str) -> String {
-        message(&self.comments, typed)
+        let comments = self.comments.iter().map(|comment| changes::Comment {
+            path: comment.range.path().to_string(),
+            lines: lines(&comment.range),
+            quoted: comment.quoted.clone(),
+            text: comment.text.to_string(),
+        });
+        changes::commented(&comments.collect::<Vec<_>>(), typed)
     }
 
     /// Ask whether to take back `file`, or `part` of it, and do so.
@@ -520,30 +526,6 @@ impl Render for Review {
     }
 }
 
-/// A message with `comments`, each saying exactly where it belongs, and then
-/// what the user `typed`.
-fn message(comments: &[Comment], typed: &str) -> String {
-    if comments.is_empty() {
-        return typed.to_owned();
-    }
-    let mut message = String::from("Comments on the changes:\n");
-    for (number, comment) in comments.iter().enumerate() {
-        let fence = fence(&comment.quoted);
-        message.push_str(&format!(
-            "\n{}. `{}`, {}:\n{fence}\n{}\n{fence}\n{}\n",
-            number + 1,
-            comment.range.path(),
-            lines(&comment.range),
-            comment.quoted,
-            comment.text,
-        ));
-    }
-    if !typed.trim().is_empty() {
-        message.push_str(&format!("\n{}", typed.trim()));
-    }
-    message
-}
-
 /// The box a comment is written in.
 fn writing_box(
     review: &WeakEntity<Review>,
@@ -668,32 +650,16 @@ fn quoted(diff: &DiffState, range: &DiffLineRange) -> String {
     shown.collect::<Vec<_>>().join("\n")
 }
 
-/// Which lines `range` is, as the user and the agent count them.
-fn lines(range: &DiffLineRange) -> String {
-    let (from, to) = (
-        range.start().min(range.end()),
-        range.start().max(range.end()),
-    );
-    let before = match range.side() {
-        DiffSide::Original => " as they were before",
-        DiffSide::Modified => "",
+/// Which lines `range` is.
+fn lines(range: &DiffLineRange) -> Lines {
+    let at = |side, line| match side {
+        DiffSide::Original => changes::Side::Was(line),
+        DiffSide::Modified => changes::Side::Is(line),
     };
-    match (range.side() == range.end_side(), from == to) {
-        (true, true) if before.is_empty() => format!("line {from}"),
-        (true, true) => format!("line {from} as it was before"),
-        (true, false) => format!("lines {from}–{to}{before}"),
-        (false, _) => format!("around line {}", range.end()),
+    Lines {
+        from: at(range.side(), range.start()),
+        to: at(range.end_side(), range.end()),
     }
-}
-
-/// A fence for code that holds `text`: longer than any run of backticks in it.
-fn fence(text: &str) -> String {
-    let longest = text
-        .split(|letter| letter != '`')
-        .map(str::len)
-        .max()
-        .unwrap_or(0);
-    "`".repeat(longest.max(2) + 1)
 }
 
 /// What the user is asked before taking back `file`, or `part` of it.
@@ -836,57 +802,14 @@ mod tests {
     use gpui_kit::component::diff::{DiffLineRange, DiffSide};
     use runner_core::changes::Changed;
 
-    use super::{Comment, fence, lines, message, what_goes};
-
-    fn range(side: DiffSide, start: usize, end: usize) -> DiffLineRange {
-        DiffLineRange::new("src/a.rs", side, start, end)
-    }
+    use super::{lines, what_goes};
 
     #[test]
-    fn a_comment_says_which_lines_it_is_about() {
-        assert_eq!(lines(&range(DiffSide::Modified, 12, 12)), "line 12");
-        assert_eq!(lines(&range(DiffSide::Modified, 14, 12)), "lines 12–14");
-        assert_eq!(
-            lines(&range(DiffSide::Original, 3, 4)),
-            "lines 3–4 as they were before"
-        );
-        let across = range(DiffSide::Original, 3, 5).with_end_side(DiffSide::Modified);
-        assert_eq!(lines(&across), "around line 5");
-        assert_eq!(fence("let a = `b`;"), "```");
-        assert_eq!(fence("````"), "`````");
-    }
-
-    #[test]
-    fn comments_go_as_one_message_that_says_where_each_belongs() {
-        let comment = |id, range, quoted: &str, text: &str| Comment {
-            id,
-            range,
-            quoted: quoted.into(),
-            text: text.into(),
-        };
-        let comments = [
-            comment(
-                0,
-                range(DiffSide::Modified, 8, 9),
-                " 2 if is_leap(year) => 29,\n 2 => 28,",
-                "Keep it short.",
-            ),
-            comment(
-                1,
-                range(DiffSide::Original, 3, 3),
-                "-Dates.",
-                "Why did this go?",
-            ),
-        ];
-        let sent = message(&comments, "  And run the tests. ");
-        assert_eq!(
-            sent,
-            "Comments on the changes:\n\n\
-             1. `src/a.rs`, lines 8–9:\n```\n 2 if is_leap(year) => 29,\n 2 => 28,\n```\nKeep it short.\n\n\
-             2. `src/a.rs`, line 3 as it was before:\n```\n-Dates.\n```\nWhy did this go?\n\n\
-             And run the tests."
-        );
-        assert_eq!(message(&[], "Just this."), "Just this.");
+    fn a_comment_is_about_the_lines_that_were_marked() {
+        let range = DiffLineRange::new("src/a.rs", DiffSide::Original, 3, 5);
+        assert_eq!(lines(&range).told(), "lines 3–5 as they were before");
+        let across = range.with_end_side(DiffSide::Modified);
+        assert_eq!(lines(&across).told(), "around line 5");
     }
 
     #[test]

@@ -65,6 +65,9 @@ pub struct Listed {
     pub commands: Vec<String>,
     /// The names the user gave its subagents, by the calls that started them.
     pub subagent_names: BTreeMap<String, String>,
+    /// Whether their phone shows it as new, as they have not looked at it
+    /// since it ended.
+    pub unread: bool,
     /// Milliseconds since 1970.
     pub updated_at: i64,
 }
@@ -667,6 +670,7 @@ fn listed_here(run: &service::Run) -> Listed {
         problem: None,
         commands: run.commands.clone(),
         subagent_names: run.subagent_names.clone(),
+        unread: run.unread,
         updated_at: run.updated_at,
     }
 }
@@ -709,6 +713,7 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
         problem: run.problem.clone(),
         commands: run.commands.clone(),
         subagent_names: run.subagent_names.clone(),
+        unread: false,
         updated_at: run.updated_at,
     }
 }

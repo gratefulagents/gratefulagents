@@ -5,15 +5,18 @@
 pub mod browser;
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use api::{Code, Error, Result, Status, Update};
 use remote::{
-    Folder, Models, NewRun, Place, Push, Run, SERVICES, Subscription, not_paired, only_in_app,
+    Commit, Folder, Gist, Models, NewRun, Place, Push, Run, SERVICES, Shipping, Subscription,
+    not_paired, only_in_app,
 };
-use runner_core::event::{self, Call, Event, Live};
-use runner_core::model::{Level, ModelChoice};
-use runner_core::picture::Picture;
+use runner_core::Provider;
+use runner_core::changes::Changes;
+use runner_core::event::{self, Call, Event, Live, said};
+use runner_core::model::{Allowance, Level, ModelChoice};
+use runner_core::picture::{Message, Picture};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -26,6 +29,8 @@ pub fn run(id: &str) -> Run {
         folder: "~/calculator".into(),
         status: Status::Running,
         asks: false,
+        unread: false,
+        says: None,
         model: "gpt-test".into(),
         effort: Some("medium".into()),
         updated_at: 1_800_000_000_000,
@@ -75,9 +80,15 @@ pub enum Did {
     Start(NewRun),
     /// Use this model, and think as hard as this.
     Choose(Option<String>, Option<String>),
-    Send(String),
+    Send(Message),
+    ReadNow,
+    Unsend(usize, String),
     Answer(i64, bool),
     Stop,
+    Rename(String),
+    Saw,
+    Commit(Commit),
+    Push(String),
 }
 
 #[derive(Clone)]
@@ -106,21 +117,29 @@ struct Kept {
     subscribed: Vec<(String, Subscription)>,
     /// Whether the user sees all that happens.
     seen: bool,
+    used: Vec<(Provider, Result<Allowance>)>,
+    /// What phones sent along.
+    pictures: Vec<Picture>,
 }
 
 struct Whole {
     run: Run,
-    events: Vec<Event>,
-    waiting: Vec<String>,
+    /// Each with when it was saved, if that is known.
+    events: Vec<(Event, Option<i64>)>,
+    waiting: Vec<Message>,
+    changes: Changes,
+    shipping: Shipping,
     watched: Vec<mpsc::Sender<Update>>,
 }
 
 impl Whole {
-    fn new(run: Run, events: Vec<Event>) -> Self {
+    fn new(run: Run, events: Vec<(Event, Option<i64>)>) -> Self {
         Self {
             run,
             events,
             waiting: Vec::new(),
+            changes: Changes::default(),
+            shipping: Shipping::default(),
             watched: Vec::new(),
         }
     }
@@ -129,6 +148,28 @@ impl Whole {
         self.watched
             .retain(|watcher| watcher.try_send(update.clone()).is_ok());
     }
+
+    fn waits(&self) -> Update {
+        let said = |message: &Message| said(&message.text, message.images.len());
+        Update::Waiting(self.waiting.iter().map(said).collect())
+    }
+
+    /// The run, with what it does or said last.
+    fn listed(&self) -> Run {
+        let at_work = matches!(self.run.status, Status::Running | Status::Asking);
+        let mut gist = Gist::new(at_work);
+        let mut last = self.events.iter().rev();
+        Run {
+            says: last.find_map(|(event, _)| gist.take(event)),
+            ..self.run.clone()
+        }
+    }
+}
+
+/// In milliseconds since 1970.
+pub fn now() -> i64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since.as_millis() as i64
 }
 
 impl Memory {
@@ -178,8 +219,23 @@ impl Memory {
     }
 
     pub fn add(&self, run: Run, events: Vec<Event>) {
+        self.add_timed(run, events.into_iter().map(|event| (event, None)).collect());
+    }
+
+    /// With when each event was saved.
+    pub fn add_timed(&self, run: Run, events: Vec<(Event, Option<i64>)>) {
         self.kept().runs.push(Whole::new(run, events));
         self.0.changed.send_replace(());
+    }
+
+    /// What the run changed, and where that stands.
+    pub fn worked(&self, run: &str, changes: Changes, shipping: Shipping) {
+        let worked = |whole: &mut Whole| (whole.changes, whole.shipping) = (changes, shipping);
+        self.with(run, worked).unwrap();
+    }
+
+    pub fn used(&self, used: Vec<(Provider, Result<Allowance>)>) {
+        self.kept().used = used;
     }
 
     pub fn set(&self, run: &str, change: impl FnOnce(&mut Run)) {
@@ -187,16 +243,33 @@ impl Memory {
         self.0.changed.send_replace(());
     }
 
+    /// Have a run end by itself, which the user is yet to see.
+    pub fn end(&self, run: &str, status: Status) {
+        self.set(run, |run| {
+            (run.status, run.asks, run.unread) = (status, false, true)
+        });
+    }
+
     pub fn save(&self, run: &str, event: Event) {
+        self.save_at(run, event, None);
+    }
+
+    pub fn save_at(&self, run: &str, event: Event, at: Option<i64>) {
         let save = |whole: &mut Whole| {
-            whole.events.push(event.clone());
+            whole.events.push((event.clone(), at));
             whole.tell(Update::Saved {
                 seq: whole.events.len() as i64,
                 event,
-                at: None,
+                at,
             });
         };
         self.with(run, save).unwrap();
+        self.0.changed.send_replace(());
+    }
+
+    pub fn think(&self, run: &str, text: &str) {
+        let live = Update::Live(Live::Thinking(text.into()));
+        self.with(run, |whole| whole.tell(live)).unwrap();
     }
 
     pub fn live(&self, run: &str, text: &str) {
@@ -204,12 +277,26 @@ impl Memory {
         self.with(run, |whole| whole.tell(live)).unwrap();
     }
 
-    pub fn wait(&self, run: &str, texts: &[&str]) {
+    pub fn wait(&self, run: &str, messages: Vec<Message>) {
         let wait = |whole: &mut Whole| {
-            whole.waiting = texts.iter().map(|text| text.to_string()).collect();
-            whole.tell(Update::Waiting(whole.waiting.clone()));
+            whole.waiting = messages;
+            whole.tell(whole.waits());
         };
         self.with(run, wait).unwrap();
+    }
+
+    /// What waits for the agent of a run, which now has it.
+    pub fn waited(&self, run: &str) -> Vec<Message> {
+        let waited = |whole: &mut Whole| {
+            let waited = std::mem::take(&mut whole.waiting);
+            whole.tell(whole.waits());
+            waited
+        };
+        self.with(run, waited).unwrap_or_default()
+    }
+
+    pub fn listed(&self, run: &str) -> Run {
+        self.with(run, |whole| whole.listed()).unwrap()
     }
 
     /// What new runs can be started with.
@@ -273,7 +360,7 @@ impl Memory {
 
     fn runs(&self) -> Vec<Run> {
         let kept = self.kept();
-        kept.runs.iter().map(|whole| whole.run.clone()).collect()
+        kept.runs.iter().map(Whole::listed).collect()
     }
 }
 
@@ -301,12 +388,9 @@ impl Place for Memory {
         self.with(run, |whole| {
             let (sender, receiver) = mpsc::channel(whole.events.len() + 10_000);
             let events = whole.events.iter().cloned();
-            let saved = (1..).zip(events).map(|(seq, event)| Update::Saved {
-                seq,
-                event,
-                at: None,
-            });
-            for update in saved.chain([Update::Waiting(whole.waiting.clone())]) {
+            let saved = (1..).zip(events);
+            let saved = saved.map(|(seq, (event, at))| Update::Saved { seq, event, at });
+            for update in saved.chain([whole.waits()]) {
                 sender.try_send(update).unwrap();
             }
             whole.watched.push(sender);
@@ -315,16 +399,18 @@ impl Place for Memory {
     }
 
     async fn events(&self, run: &str) -> Result<Vec<Event>> {
-        self.with(run, |whole| whole.events.clone())
+        self.with(run, |whole| {
+            let events = whole.events.iter().map(|(event, _)| event.clone());
+            events.collect()
+        })
     }
 
     async fn image(&self, run: &str, id: &str) -> Result<Picture> {
         self.with(run, |_| ())?;
-        let picture = &self.0.picture;
-        match picture.image.id == id {
-            true => Ok(picture.clone()),
-            false => Err(Error::new(Code::NotFound, "The run has no such image.")),
-        }
+        let kept = self.kept();
+        let mut all = kept.pictures.iter().chain([&self.0.picture]);
+        let found = all.find(|picture| picture.image.id == id).cloned();
+        found.ok_or_else(|| Error::new(Code::NotFound, "The run has no such image."))
     }
 
     async fn models(&self) -> Result<Models> {
@@ -352,14 +438,17 @@ impl Place for Memory {
             None => (String::new(), "~/.grateful/worktrees/1a2b3c/files".into()),
         };
         let started = Run {
-            title: new.text.clone(),
+            title: new.prompt.title(),
             project,
             folder,
             model: new.model.clone(),
             effort: new.effort.clone(),
             ..run(&new.id)
         };
-        self.kept().runs.insert(0, Whole::new(started, Vec::new()));
+        let mut kept = self.kept();
+        kept.runs.insert(0, Whole::new(started, Vec::new()));
+        kept.pictures.extend(new.prompt.images.iter().cloned());
+        drop(kept);
         self.0.changed.send_replace(());
         let id = new.id.clone();
         self.did(&id, Did::Start(new))
@@ -370,8 +459,26 @@ impl Place for Memory {
         self.did(run, Did::Choose(own(model), own(effort)))
     }
 
-    async fn send(&self, run: &str, text: &str) -> Result<()> {
-        self.did(run, Did::Send(text.into()))
+    async fn send(&self, run: &str, message: Message) -> Result<()> {
+        let images = message.images.iter().cloned();
+        self.kept().pictures.extend(images);
+        self.did(run, Did::Send(message))
+    }
+
+    async fn read_now(&self, run: &str) -> Result<()> {
+        self.did(run, Did::ReadNow)
+    }
+
+    async fn unsend(&self, run: &str, at: usize, text: &str) -> Result<Option<Message>> {
+        let back = self.with(run, |whole| {
+            let there = whole.waiting.get(at);
+            let there = there.is_some_and(|there| said(&there.text, there.images.len()) == text);
+            let back = there.then(|| whole.waiting.remove(at));
+            whole.tell(whole.waits());
+            back
+        })?;
+        self.did(run, Did::Unsend(at, text.into()))?;
+        Ok(back)
     }
 
     async fn answer(&self, run: &str, event: i64, yes: bool) -> Result<()> {
@@ -391,6 +498,37 @@ impl Place for Memory {
         self.did(run, Did::Stop)
     }
 
+    async fn rename(&self, run: &str, name: &str) -> Result<()> {
+        self.set(run, |run| run.title = name.into());
+        self.did(run, Did::Rename(name.into()))
+    }
+
+    async fn saw(&self, run: &str) -> Result<()> {
+        self.with(run, |whole| whole.run.unread = false)?;
+        self.0.changed.send_replace(());
+        self.did(run, Did::Saw)
+    }
+
+    async fn changes(&self, run: &str) -> Result<Changes> {
+        self.with(run, |whole| whole.changes.clone())
+    }
+
+    async fn shipping(&self, run: &str) -> Result<Shipping> {
+        self.with(run, |whole| whole.shipping.clone())
+    }
+
+    async fn commit(&self, run: &str, commit: Commit) -> Result<()> {
+        self.did(run, Did::Commit(commit))
+    }
+
+    async fn push_work(&self, run: &str, shown: &str) -> Result<()> {
+        self.did(run, Did::Push(shown.into()))
+    }
+
+    async fn usage(&self) -> Vec<(Provider, Result<Allowance>)> {
+        self.kept().used.clone()
+    }
+
     async fn pair(&self, code: &str, name: &str, digest: &str) -> Result<()> {
         let mut kept = self.kept();
         if kept.code.take_if(|good| good == code).is_none() {
@@ -404,6 +542,11 @@ impl Place for Memory {
         let kept = self.kept();
         let phone = kept.phones.iter().find(|(_, other)| other == digest);
         phone.map(|(name, _)| name.clone()).ok_or_else(not_paired)
+    }
+
+    async fn forget(&self, phone: &str) -> Result<()> {
+        self.remove(phone);
+        Ok(())
     }
 
     async fn gone(&self, phone: &str) {

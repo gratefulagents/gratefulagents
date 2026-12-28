@@ -21,7 +21,7 @@ use runner_core::mcp::Status;
 use runner_core::model::is_web;
 use runner_core::picture::Picture;
 use runner_core::plan;
-use runner_core::words::{self, folds};
+use runner_core::words::{self, folds, heading};
 use service::Update;
 
 use crate::commands::{Commands, Ran};
@@ -1662,16 +1662,6 @@ fn said_id(at: usize) -> String {
 
 fn thought_id(at: usize) -> String {
     format!("thought {at}")
-}
-
-/// What thinking is about now: the title of its latest part, as the model
-/// writes it in bold on a line of its own.
-fn heading(thinking: &str) -> Option<String> {
-    thinking.lines().rev().find_map(|line| {
-        let line = line.trim();
-        let title = line.strip_prefix("**")?.strip_suffix("**")?.trim();
-        (!title.is_empty()).then(|| title.to_owned())
-    })
 }
 
 /// The latest words of thinking, without its titles, on one line.

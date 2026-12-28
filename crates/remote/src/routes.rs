@@ -5,7 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use api::{Code, Error, Json, Result, Status, lines};
+use api::{Code, Error, Json, News, Result, Status, lines};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State};
@@ -14,9 +14,13 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use axum::routing::{get, post};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use runner_core::Provider;
-use runner_core::model::{ModelChoice, level_name};
+use runner_core::changes::{self, Comment};
+use runner_core::model::{Allowance, ModelChoice, level_name};
 use runner_core::page::{POLICY, cut_off};
+use runner_core::picture::{Message, Picture};
 use runner_core::tools::visible;
 use runner_core::words::quoted;
 use serde::{Deserialize, Serialize};
@@ -24,10 +28,10 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::push::Notification;
-use crate::rows::{opened, page_of};
+use crate::rows::{self, opened, page_of};
 use crate::{
-    Change, Conversation, Folder, Models, NewRun, Place, Run, Subscription, digest, not_paired,
-    page, secret,
+    Change, Commit, Conversation, Folder, Models, NewRun, Place, Row, Run, Subscription, digest,
+    not_paired, page, secret,
 };
 
 /// The cookie with a phone's sign-in. Browsers keep one of such a name only
@@ -39,26 +43,53 @@ const KEPT: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 const EVERY: Duration = Duration::from_millis(120);
 /// How many runs are listed.
 const RUNS: usize = 100;
-/// More than anyone writes on a phone.
+/// More than anyone writes on a phone, and with as many images as a message
+/// takes, which the page makes small before it sends them.
 const LONGEST: usize = 1 << 20;
+const WITH_IMAGES: usize = 32 << 20;
+/// How many bytes of a file's diff are sent with the others, and of all of
+/// them. What is longer goes out by itself, once it is opened.
+const DIFF: usize = 64 << 10;
+const DIFFS: usize = 512 << 10;
 
 /// The page and its routes, for the runs of `place`. It has to be reached over
 /// HTTPS, or a browser neither keeps the sign-in nor says who asks.
 pub fn router<P: Place>(place: Arc<P>) -> Router {
+    let more = || DefaultBodyLimit::max(WITH_IMAGES);
     let phone = Router::new()
         .route("/remote/pair", post(pair::<P>))
+        .route("/remote/leave", post(leave::<P>))
         .route("/remote/push", get(push_key::<P>).post(subscribe::<P>))
+        .route("/remote/push/gone", post(gone::<P>))
         .route("/remote/models", get(models::<P>))
+        .route("/remote/usage", get(usage::<P>))
         .route("/remote/folders", get(folders::<P>))
-        .route("/remote/runs", get(runs::<P>).post(start::<P>))
+        .route(
+            "/remote/runs",
+            get(runs::<P>).post(start::<P>).layer(more()),
+        )
         .route("/remote/runs/{run}", get(run::<P>))
+        .route("/remote/runs/{run}/turns/{turn}", get(turn::<P>))
         .route("/remote/runs/{run}/calls/{call}", get(call::<P>))
         .route("/remote/runs/{run}/pages/{call}", get(shown::<P>))
         .route("/remote/runs/{run}/images/{image}", get(image::<P>))
+        .route("/remote/runs/{run}/seen", post(saw::<P>))
+        .route("/remote/runs/{run}/shown", post(shows::<P>))
+        .route("/remote/runs/{run}/name", post(rename::<P>))
         .route("/remote/runs/{run}/model", post(choose::<P>))
-        .route("/remote/runs/{run}/messages", post(message::<P>))
+        .route(
+            "/remote/runs/{run}/messages",
+            post(message::<P>).layer(more()),
+        )
+        .route("/remote/runs/{run}/hurry", post(hurry::<P>))
+        .route("/remote/runs/{run}/unsend", post(unsend::<P>))
         .route("/remote/runs/{run}/answer", post(answer::<P>))
         .route("/remote/runs/{run}/stop", post(stop::<P>))
+        .route("/remote/runs/{run}/changes", get(changed::<P>))
+        .route("/remote/runs/{run}/changes/{file}", get(diff::<P>))
+        .route("/remote/runs/{run}/shipping", get(shipping::<P>))
+        .route("/remote/runs/{run}/commit", post(commit::<P>))
+        .route("/remote/runs/{run}/push", post(push::<P>))
         .layer(DefaultBodyLimit::max(LONGEST))
         .layer(middleware::from_fn(from_the_page))
         .with_state(place);
@@ -120,11 +151,11 @@ impl<P: Place> FromRequestParts<Arc<P>> for Phone {
     }
 }
 
-/// Has the browser keep `sign_in`, from now on.
-fn keep(sign_in: &str, response: &mut Response) {
+/// Has the browser keep `sign_in` for that long, from now on.
+fn keep(sign_in: &str, long: Duration, response: &mut Response) {
     let cookie = format!(
         "{COOKIE}={sign_in}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
-        KEPT.as_secs()
+        long.as_secs()
     );
     let cookie = HeaderValue::from_str(&cookie).expect("a sign-in is plain letters");
     response.headers_mut().insert(header::SET_COOKIE, cookie);
@@ -149,7 +180,14 @@ async fn pair<P: Place>(
     let sign_in = secret();
     place.pair(&code, name, &digest(&sign_in)).await?;
     let mut response = done();
-    keep(&sign_in, &mut response);
+    keep(&sign_in, KEPT, &mut response);
+    Ok(response)
+}
+
+async fn leave<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Response> {
+    place.forget(&phone.id).await?;
+    let mut response = done();
+    keep("", Duration::ZERO, &mut response);
     Ok(response)
 }
 
@@ -180,10 +218,9 @@ async fn subscribe<P: Place>(
 ) -> Result<Response> {
     // The user sees at once whether they arrive.
     if let Some(to) = to.as_ref().filter(|_| first) {
-        let what = "You hear when a run is done, fails or needs your answer.";
         let hello = Notification {
             title: "Notifications are on",
-            body: what,
+            body: "This is how you hear of your runs, also while this is closed.",
             run: None,
         };
         place.push().send(to, &hello).await?;
@@ -192,14 +229,49 @@ async fn subscribe<P: Place>(
     Ok(done())
 }
 
-/// What the list of runs is told by.
-#[derive(Clone, PartialEq, Serialize)]
+/// The runs whose notifications the phone shows.
+#[derive(Deserialize)]
+struct There {
+    runs: Vec<String>,
+}
+
+/// Which it shows no more. That is how the page finds out what was tapped, as
+/// Safari does not say it to one that was only out of sight.
+async fn gone<P: Place>(
+    State(place): State<Arc<P>>,
+    phone: Phone,
+    Json(there): Json<There>,
+) -> Response {
+    let gone = place.push().heard.gone(&phone.id, &there.runs);
+    api::json(StatusCode::OK, &gone)
+}
+
+/// What the list of runs is told by: with the first one all of it, and then
+/// what changed.
+#[derive(Serialize)]
 struct Listed {
+    #[serde(flatten)]
+    at: Option<At>,
+    /// Those that are new or changed.
+    runs: Vec<ListedRun>,
+    /// The ids of those that are listed no more.
+    gone: Vec<String>,
+    /// What the user is to hear of any, if they are at the page.
+    news: Vec<Told>,
+}
+
+#[derive(Serialize)]
+struct Told {
+    run: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct At {
     /// Where they are, as the user calls it.
     place: String,
     /// Which build of the page fits this one.
     page: &'static str,
-    runs: Vec<ListedRun>,
 }
 
 #[derive(Clone, PartialEq, Serialize)]
@@ -220,27 +292,52 @@ impl ListedRun {
         let words = run.status.words(run.asks);
         Self { run, words }
     }
+
+    /// What there is to hear of it, which was as `before`.
+    fn news(&self, before: &Self) -> Option<Told> {
+        let how = |run: &Self| (run.run.status, run.run.asks);
+        let news = News::of(how(before), how(self))?;
+        Some(Told {
+            run: self.run.id.clone(),
+            text: news.told(self.run.says.as_deref()),
+        })
+    }
 }
 
 async fn runs<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Response> {
     let mut runs = place.watch_runs().await?;
     let (sender, receiver) = mpsc::channel(1);
-    let name = place.name();
+    let mut at = Some(At {
+        place: place.name(),
+        page: page::build(),
+    });
     let list = {
         let sender = sender.clone();
+        let open = place.push().heard.open();
         async move {
-            let mut sent = None;
+            let _open = open;
+            let mut known: HashMap<String, ListedRun> = HashMap::new();
             while let Some(runs) = runs.recv().await {
-                let now = Listed {
-                    place: name.clone(),
-                    page: page::build(),
-                    runs: runs.into_iter().take(RUNS).map(ListedRun::new).collect(),
+                let runs = runs.into_iter().take(RUNS).map(ListedRun::new);
+                let now: HashMap<String, ListedRun> =
+                    runs.map(|run| (run.run.id.clone(), run)).collect();
+                let new = now.iter().filter(|(id, run)| known.get(*id) != Some(*run));
+                let new: Vec<ListedRun> = new.map(|(_, run)| run.clone()).collect();
+                let gone = known.keys().filter(|id| !now.contains_key(*id));
+                let news = new
+                    .iter()
+                    .filter_map(|now| now.news(known.get(&now.run.id)?));
+                let listed = Listed {
+                    at: at.take(),
+                    gone: gone.cloned().collect(),
+                    news: news.collect(),
+                    runs: new,
                 };
-                if sent.as_ref() != Some(&now) {
-                    sent = Some(now.clone());
-                    if sender.send(now).await.is_err() {
-                        return;
-                    }
+                known = now;
+                let changed =
+                    listed.at.is_some() || !listed.runs.is_empty() || !listed.gone.is_empty();
+                if changed && sender.send(listed).await.is_err() {
+                    return;
                 }
             }
         }
@@ -248,7 +345,7 @@ async fn runs<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Res
     follow(place, phone.id, sender, list);
     let mut response = lines(receiver);
     // A phone that is used stays signed in.
-    keep(&phone.sign_in, &mut response);
+    keep(&phone.sign_in, KEPT, &mut response);
     Ok(response)
 }
 
@@ -284,9 +381,11 @@ async fn run<P: Place>(
                     listed = runs.recv() => {
                         // It is gone with the rest, or was deleted.
                         let now = listed.into_iter().flatten().find(|listed| listed.id == run);
-                        let Some(now) = now.map(ListedRun::new) else {
+                        let Some(mut now) = now.map(ListedRun::new) else {
                             return;
                         };
+                        // Its rows say that.
+                        now.run.says = None;
                         let status = now.run.status;
                         shown.set_at_work(matches!(status, Status::Running | Status::Asking));
                         news |= known.as_ref() != Some(&now);
@@ -386,16 +485,120 @@ async fn folders<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Result<Resp
     Ok(api::json(StatusCode::OK, &Folders { folders }))
 }
 
+/// What the user wrote, with their images as files in base64.
+#[derive(Deserialize)]
+struct Written {
+    text: String,
+    #[serde(default)]
+    images: Vec<String>,
+    /// What they say about the run's changes.
+    #[serde(default)]
+    comments: Vec<Comment>,
+}
+
+impl Written {
+    async fn read(self) -> Result<Message> {
+        let mut images = Vec::new();
+        for image in self.images {
+            let made = async { Picture::make(STANDARD.decode(image)?).await };
+            let (image, _) = made.await.map_err(|error| {
+                let message = format!("An image can’t be sent: {error:#}.");
+                Error::new(Code::BadRequest, message)
+            })?;
+            images.push(image);
+        }
+        let text = changes::commented(&self.comments, &self.text);
+        Ok(Message { text, images })
+    }
+}
+
+/// A run to start, as [`NewRun`].
+#[derive(Deserialize)]
+struct Wish {
+    id: String,
+    folder: Option<String>,
+    copy: bool,
+    model: String,
+    effort: Option<String>,
+    #[serde(flatten)]
+    prompt: Written,
+}
+
 async fn start<P: Place>(
     State(place): State<Arc<P>>,
     _: Phone,
-    Json(new): Json<NewRun>,
+    Json(wish): Json<Wish>,
 ) -> Result<Response> {
     // By itself, as this is dropped once the phone goes away.
-    let starting = tokio::spawn(async move { place.start(new).await });
+    let starting = tokio::spawn(async move {
+        let new = NewRun {
+            id: wish.id,
+            folder: wish.folder,
+            copy: wish.copy,
+            model: wish.model,
+            effort: wish.effort,
+            prompt: wish.prompt.read().await?,
+        };
+        place.start(new).await
+    });
     let crashed = |_| Error::new(Code::Internal, "The run could not be started.");
     starting.await.map_err(crashed)??;
     Ok(done())
+}
+
+/// How much is used of a subscription.
+#[derive(Serialize)]
+struct Plan {
+    name: &'static str,
+    windows: Vec<Window>,
+    /// Why nothing more can be asked for now, if so.
+    reached: Option<String>,
+    credits: Option<String>,
+    /// Why this is not known.
+    problem: Option<String>,
+}
+
+/// A window of time over which use is counted.
+#[derive(Serialize)]
+struct Window {
+    name: String,
+    /// From 0 to 100.
+    used: f64,
+    /// When it starts over, in milliseconds since 1970, if known.
+    resets_at: Option<i64>,
+}
+
+impl Plan {
+    fn new(provider: Provider, left: Result<Allowance>) -> Self {
+        let (left, problem) = match left {
+            Ok(left) => (left, None),
+            Err(error) => (Allowance::default(), Some(error.message)),
+        };
+        let windows = left.windows().map(|(name, window)| Window {
+            name,
+            used: window.used_percent.clamp(0.0, 100.0),
+            resets_at: window.resets_at.map(|at| at * 1000),
+        });
+        Self {
+            name: provider.name(),
+            windows: windows.collect(),
+            reached: left.reached(),
+            credits: left.credits_left(),
+            problem,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Usage {
+    plans: Vec<Plan>,
+}
+
+async fn usage<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Response {
+    let used = place.usage().await.into_iter();
+    let plans = used.map(|(provider, left)| Plan::new(provider, left));
+    let plans = plans.collect();
+    api::json(StatusCode::OK, &Usage { plans })
 }
 
 /// What to change about a run. What is left out stays as it is.
@@ -431,6 +634,23 @@ fn follow<P: Place, T: Send + 'static>(
             () = place.gone(&phone) => {}
         }
     });
+}
+
+/// What was done in a turn that is over.
+#[derive(Serialize)]
+struct Turn {
+    rows: Vec<Row>,
+}
+
+async fn turn<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let events = place.events(&run).await?;
+    let rows = rows::work(events, &part)
+        .ok_or_else(|| Error::new(Code::NotFound, "The run has no such turn."))?;
+    Ok(api::json(StatusCode::OK, &Turn { rows }))
 }
 
 async fn call<P: Place>(
@@ -483,19 +703,41 @@ async fn image<P: Place>(
     Ok(response)
 }
 
-#[derive(Deserialize)]
-struct Message {
-    text: String,
-}
-
 async fn message<P: Place>(
     State(place): State<Arc<P>>,
     _: Phone,
     Named { run, .. }: Named,
-    Json(Message { text }): Json<Message>,
+    Json(written): Json<Written>,
 ) -> Result<Response> {
-    place.send(&run, &text).await?;
+    place.send(&run, written.read().await?).await?;
     Ok(done())
+}
+
+async fn hurry<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    place.read_now(&run).await?;
+    Ok(done())
+}
+
+/// One of the messages that wait for the agent.
+#[derive(Deserialize)]
+struct Waits {
+    at: usize,
+    text: String,
+}
+
+async fn unsend<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Waits { at, text }): Json<Waits>,
+) -> Result<Response> {
+    let message = place.unsend(&run, at, &text).await?;
+    let read = || Error::new(Code::Conflict, "The agent has read this already.");
+    Ok(api::json(StatusCode::OK, &message.ok_or_else(read)?))
 }
 
 #[derive(Deserialize)]
@@ -523,11 +765,158 @@ async fn stop<P: Place>(
     Ok(done())
 }
 
+/// The user has the run before them.
+async fn saw<P: Place>(
+    State(place): State<Arc<P>>,
+    phone: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    let heard = &place.push().heard;
+    heard.opened(&phone.id, &run);
+    heard.show(run.clone(), true);
+    place.saw(&run).await?;
+    Ok(done())
+}
+
+/// Whether the user saw what the page shows of a run that is not open.
+#[derive(Deserialize)]
+struct Shown {
+    seen: bool,
+}
+
+async fn shows<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Shown { seen }): Json<Shown>,
+) -> Response {
+    place.push().heard.show(run, seen);
+    done()
+}
+
+#[derive(Deserialize)]
+struct Name {
+    name: String,
+}
+
+async fn rename<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Name { name }): Json<Name>,
+) -> Result<Response> {
+    place.rename(&run, &name).await?;
+    Ok(done())
+}
+
+/// A file that a run changed.
+#[derive(Serialize)]
+struct Changed {
+    path: String,
+    /// Lines added and removed, unless it is no text.
+    lines: Option<(usize, usize)>,
+    /// Whether it was there when the run started, and is there now.
+    was: bool,
+    is: bool,
+    /// Whether someone else changed it too.
+    others: bool,
+    /// Its diff as Git writes it, unless it is too long to show.
+    diff: Option<String>,
+    /// Whether that is left out, to be asked for by itself.
+    long: bool,
+}
+
+impl Changed {
+    /// With its diff if there are at most `most` bytes of that.
+    fn new(file: changes::Changed, most: usize) -> Self {
+        let diff = file.patch;
+        let long = diff.as_ref().is_some_and(|diff| diff.len() > most);
+        Self {
+            path: visible(&file.path),
+            lines: file.lines,
+            was: file.was,
+            is: file.is,
+            others: file.others,
+            diff: diff.filter(|_| !long).map(|diff| visible(&diff)),
+            long,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AllChanged {
+    files: Vec<Changed>,
+}
+
+async fn changed<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    let changes = place.changes(&run).await?;
+    let mut left = DIFFS;
+    let files = changes.files.into_iter().map(|file| {
+        let file = Changed::new(file, left.min(DIFF));
+        left -= file.diff.as_ref().map_or(0, |diff| diff.len().min(left));
+        file
+    });
+    let files = files.collect();
+    Ok(api::json(StatusCode::OK, &AllChanged { files }))
+}
+
+/// All of one of the files, by its place among them.
+async fn diff<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let mut changes = place.changes(&run).await?;
+    let at = part.parse().ok().filter(|at| *at < changes.files.len());
+    let at = at.ok_or_else(|| Error::new(Code::NotFound, "The run changed no such file."))?;
+    let file = Changed::new(changes.files.swap_remove(at), usize::MAX);
+    Ok(api::json(StatusCode::OK, &file))
+}
+
+async fn shipping<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    Ok(api::json(StatusCode::OK, &place.shipping(&run).await?))
+}
+
+async fn commit<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(commit): Json<Commit>,
+) -> Result<Response> {
+    place.commit(&run, commit).await?;
+    Ok(done())
+}
+
+/// What to push: just what the user was shown.
+#[derive(Deserialize)]
+struct Pushed {
+    shown: String,
+}
+
+async fn push<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Pushed { shown }): Json<Pushed>,
+) -> Result<Response> {
+    place.push_work(&run, &shown).await?;
+    Ok(done())
+}
+
 fn done() -> Response {
     api::json(StatusCode::OK, &api::Empty {})
 }
 
-/// The run a route is about, and which of its calls or images, if any.
+/// The run a route is about, and which of its turns, calls, images or files,
+/// if any.
 struct Named {
     run: String,
     part: String,
@@ -540,10 +929,9 @@ impl<S: Send + Sync> FromRequestParts<S> for Named {
         let named = Path::<HashMap<String, String>>::from_request_parts(parts, state).await;
         let Path(mut named) =
             named.map_err(|_| Error::new(Code::BadRequest, "That is not an address here."))?;
-        let part = named.remove("call").or_else(|| named.remove("image"));
         Ok(Self {
             run: named.remove("run").unwrap_or_default(),
-            part: part.unwrap_or_default(),
+            part: named.into_values().next().unwrap_or_default(),
         })
     }
 }

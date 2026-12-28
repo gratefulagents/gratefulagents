@@ -1,6 +1,6 @@
 # Plan: runs on a phone or iPad
 
-December 24, 2026 · Step 1 is in use. Of step 2, starting runs and choosing their model is built. So are the notifications of step 3. Neither was tried on a real iPhone yet: see [Try it](#try-it).
+December 28, 2026 · Steps 1 to 3 are built, and step 1 is in use. The page and its [notifications](#notifications) were made anew since then, after [a look at what others have](#the-page). Neither that nor steps 2 and 3 were tried on a real iPhone yet: see [Try it](#try-it).
 
 A web app to follow, steer and start runs from an iPhone, an iPad or any browser. **This Mac** and **Cloud** each serve it for their own runs, and neither needs the other.
 
@@ -40,27 +40,46 @@ Left out, and why:
 
 | From the phone | Only in the Mac app |
 | --- | --- |
-| Follow runs and read conversations | Always allow, which on the Mac saves a lasting rule |
-| Write to a run, later also with pictures | Type in secrets |
+| Follow runs, read conversations, and see which are unread | Always allow, which on the Mac saves a lasting rule |
+| Write to a run, also with images, and take that back or have it read at once | Type in secrets |
 | Allow once, or deny | Accounts, tokens, settings and pairing |
-| Stop a run | Delete a run, take changes back, move a run |
+| Stop or rename a run | Delete a run, take changes back, move a run |
 | Start a run in a folder used before, or without one | Start the first run in a folder |
 | Choose a run's model and how hard it thinks | Choose what the Mac starts new runs with |
-| Later, see what a run changed | |
+| See what a run changed, and comment on its lines | |
+| Commit and push that, and open GitHub's page for a pull request | Write the pull request in the app |
+| See how much of each subscription is used | |
+| Disconnect itself | Remove other phones |
 
 On the Mac a new run starts only in a folder that had one before, or in none. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. Without a folder it works in an empty one of its own, which is deleted with it. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
 
+A commit has only the files the phone was shown, and a push only the commits it was told of. If either changed since, it does nothing and says so. Both wait until the run is done, as in the app.
+
 The phone chooses the new run's id. If the answer gets lost on the way, sending the same again finds that run rather than making a second one. A copy of a big folder can take a while, and is finished even if the phone is locked meanwhile.
+
+## The page
+
+- **The list** is parted by what it takes from the user: **Needs you**, **Working**, **Unread**, and then by day. A run is its title and one line of what it does or said last. It can be searched, also by folder.
+- **Each run is one of the robots in the logo**, whose eyes tell how it is: wide open and amber as it asks, looking around as it works, glad and blue with something new to read, closed once that was read, crossed out if it failed. Words say the same. Amber means that something needs the user, and nothing else.
+- **A conversation** has the user's words on the right and the agent's plain. All it did before an answer is one line, such as **Worked for 2m 10s**, which opens. A run with something new opens at the start of its answer.
+- **At the bottom**, where a thumb is, are the message box, whose button stops the run while nothing is written, and above it what else there is: a question, a way to have a failed run go on, the plan, and what changed.
+- **Changes** come file by file. A tap on a line picks it, and another one all up to there. What the user says about them goes along with their next message. Below them is what comes next: commit, push, a pull request.
+- **What to choose from** comes up from the bottom, and can be pulled down again. On a larger screen the list stays beside the run, and on an iPad held sideways the changes do too.
+- **Type:** what the app says is in rounded letters, and what people and agents wrote in the system's own. It follows the text size set on the phone, and its light or dark theme.
+
+It takes after what works in the apps of [Cursor](https://cursor.com/blog/ios-mobile-app), [Codex](https://openai.com/index/work-with-codex-from-anywhere), [Claude](https://code.claude.com/docs/en/mobile), [Grok](https://docs.grok.com/build/agents-window/cloud-agent/mobile), [Happy](https://happy.engineering/mobile) and [Orca](https://orca.dev/docs/mobile): lists grouped by need, questions within reach, work folded away, and going from an answer to a commit on the phone. Left out are voice, as the iPhone's keyboard has that, widgets and live activities, which only an app from the App Store can have, and a terminal.
 
 ## Notifications
 
-- **On** is up to each phone, with the bell above its list. The Mac sends a first one right away, so the user sees that they arrive, or reads why they do not.
-- **What** is told is what the app itself tells: a run is done, failed, stopped by itself or needs an answer. What the user stopped or moved themselves is no news.
-- **When:** at once, unless the app is in front on the Mac. Then the phone stays quiet if the user goes on there, and hears of it once nobody touched the Mac for a minute. The app tells the background process both, and nothing more.
-- **Late ones:** if the push service cannot be reached, the Mac tries again for up to a day. It gives up once the run goes on, as the news is old then.
-- **A tap** opens the run. Reading a run on the phone clears what was said of it there.
+- **What** is told: a run needs an answer, is done, failed, or stopped by itself. With that goes what it says: what it wants to do, what it answered, or why it failed. What the user stopped or moved themselves is no news. The app on the Mac tells the same.
+- **Each phone chooses** in its settings whether it is told at all, about which of these, and whether that includes what the run says, as it may show that while it is locked. The Mac sends a first one right away, and another whenever the user asks for one, so they see that they arrive, or read why they do not.
+- **Nobody is told what they see anyway.** While the user is at the app on the Mac, the phone stays quiet, and hears of it once nobody touched the Mac for a minute. The app tells the background process both, and nothing more. The page counts the same way: if one is open and touched within 20 seconds, no phone is notified. One that is open but says nothing, as on a phone that was just locked, holds it up for 2 seconds.
+- **In the page** a banner at the top says it of a run that is not in view, and opens it. The way back to the list says how many other runs need the user.
+- **They stay true.** The app's icon counts the runs that ask or are unread. A notification takes the place of the last one about its run, and takes those of runs along that were answered or read meanwhile, as opening the page does.
+- **Late ones:** if the push service cannot be reached, the Mac tries again for up to a day. It gives up once the run goes on, or was answered or read, as the news is old then.
+- **A tap** opens the run. There are no buttons to answer with: iOS shows none for a web app, and a question that is cut short is not one to say yes to.
 
-For an iPhone they are [Declarative Web Push](https://webkit.org/blog/16535/meet-declarative-web-push/) messages. iOS 18.4 and later shows these by itself and opens the run, and any other browser hands the same message to the page's worker. If the page was still open out of sight, iOS [only brings it forward](https://bugs.webkit.org/show_bug.cgi?id=268797) and does not say which one was tapped. The page then opens the run whose notification is gone, if there is only one.
+For an iPhone they are [Declarative Web Push](https://webkit.org/blog/16535/meet-declarative-web-push/) messages. iOS 18.4 and later shows these by itself and opens the run, and any other browser hands the same message to the page's worker. If the page was still open out of sight, iOS [only brings it forward](https://bugs.webkit.org/show_bug.cgi?id=268797) and does not say which one was tapped. So the Mac keeps in mind what it told each phone. The page asks which of those the phone shows no more, and opens the run if that is only one. An iPhone also keeps a notification for its first 30 seconds, whatever the page or its worker does, as [others measured](https://github.com/rexdotsh/declarative-web-push/blob/main/docs/findings/2026-10-27-ios.md).
 
 ## Safety
 
@@ -70,22 +89,22 @@ For an iPhone they are [Declarative Web Push](https://webkit.org/blog/16535/meet
 - **An answer names its question** by the number of its event, as Slack's buttons do, because a later question can reuse a call's id. A question that asks for secrets, or cannot be shown exactly and in full, can only be denied from the phone.
 - **What an agent writes is not trusted.** Replies are made into HTML by the `markdown` crate, which shows raw HTML as text and drops unsafe links. Everything else is set as text. The page may load scripts, pictures and data only from its own address, so a reply cannot send anything elsewhere by itself.
 - **Other sites cannot act for the phone.** The cookie is `SameSite=Strict`, and any request the browser does not say comes from the page itself (`Sec-Fetch-Site`) is refused.
-- **Notifications** say the run's title and what happened, never a command or code. Each is sealed for the one browser that asked for it ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)), so the service in between cannot read it. The Mac sends them to the push services of Apple, Google, Mozilla and Microsoft only, whatever address a phone names, and to a phone that was removed no more.
+- **Notifications** say the run's title and what happened, and the start of what the run says unless the user turned that off: it can be a command or part of an answer, and a phone may show it while it is locked. Each is sealed for the one browser that asked for it ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)), so the service in between cannot read it. The Mac sends them to the push services of Apple, Google, Mozilla and Microsoft only, whatever address a phone names, and to a phone that was removed no more.
 
 ## What gets built
 
 | Where | What |
 | --- | --- |
 | `crates/remote`, new | The page, the phone's routes, pairing, notifications, and the tests both places have to pass |
-| `crates/api` | What counts as news of a run (`news`), so that the app, the Mac and the cloud agree |
+| `crates/api` | What counts as news of a run, and how it is told (`News`), so that the app, the Mac and the cloud agree |
 | `crates/service` | The Mac's side (`phones`), over SQLite, and the listener in the background process beside Slack's |
 | `crates/server` | The cloud's side, over Postgres, and `/v1/remote` for the app's settings |
-| `crates/runner-core` | The sandbox rule for the port. The words for tool calls (`words`) and which models there are to choose from (`model`) moved here from `crates/desktop`, so that app and phone agree |
+| `crates/runner-core` | The sandbox rule for the port. The words for tool calls (`words`), which models there are to choose from (`model`) and what is said about changes (`changes`) moved here from `crates/desktop`, so that app and phone agree |
 | `crates/desktop` | Settings → Remote, with the QR code |
 | `deploy/chart` | An optional ingress for the phone's routes |
 
 - **One small trait for both places:** watch the runs, watch one, write, answer, stop, start, and so on. `api::Server` has 56 methods, most of them for pods, accounts and settings, so the Mac does not take it on.
-- **The phone gets rows, not events.** Saved events carry the provider's own copy of each reply, and long outputs. Rust folds them into what is shown: a message, a reply, one line for a tool call, a question, how a turn ended. The rules are then tested with the rest, and little goes over a mobile connection. A long output comes when it is opened.
+- **The phone gets rows, not events.** Saved events carry the provider's own copy of each reply, and long outputs. Rust folds them into what is shown: a message, a reply, one line for a tool call, one for all that was done in a turn that is over, a question, how a turn ended. The rules are then tested with the rest, and little goes over a mobile connection. A long output or a turn's work comes when it is opened, and an image is made smaller before it is sent.
 - **The page is plain HTML, CSS and JavaScript**, compiled into the program, with no npm and no build step. GPUI runs in browsers too, but the app's screens call SQLite, files and processes themselves and are laid out for windows at least 720 points wide. The phone's screens would have to be written either way.
 - **Dependencies:** `markdown`, which is in `Cargo.lock` through GPUI's components, and `qrcodegen`, a small new one for the QR code. Notifications need nothing new: `aws-lc-rs` has the cryptography, `reqwest` sends them.
 
@@ -94,7 +113,7 @@ For an iPhone they are [Declarative Web Push](https://webkit.org/blog/16535/meet
 Each step can be used by itself. It ends with the checks in `AGENTS.md` and a look at the page in a browser, at the sizes of an iPhone and an iPad.
 
 1. **Follow and steer runs on this Mac.** Built: pairing, the list of runs, the live conversation, writing, allow once or deny, and stop.
-2. **Start and review runs.** Built: new runs, and the model and thinking of any run. To come: pictures, and what a run changed, file by file.
+2. **Start and review runs.** Built: new runs, the model and thinking of any run, images, and what a run changed, file by file, with comments, commit and push.
 3. **Notifications.** Built, as [above](#notifications).
 4. **Cloud.** The same page from the server, its tab in Settings, and the ingress. With several copies of the server, one sends the notifications, as one listens to Slack now.
 5. **Comfort.** Keep the Mac awake while a run works, and start at login.
@@ -105,6 +124,8 @@ Each step can be used by itself. It ends with the checks in `AGENTS.md` and a lo
 - After a restart the app has to be opened once, as for Slack, until step 5.
 - It needs iOS or iPadOS 17.2 or later. Notifications need the page to be on the Home Screen, and before 18.4 a tap may open the page rather than the run.
 - When a notification was swiped away, the page may open that run the next time it is opened. To a web app on iOS that looks the same as a tap.
+- One that is tapped while the page is in front leads nowhere, as iOS does not say it to the page. The banner in the page does.
+- The count on the icon changes with the next notification or as the page is opened, not as a run is read on the Mac. iOS takes no message that shows nothing.
 - HTTPS certificates are on public record, so the Mac's name in Tailscale can be looked up. Its address stays closed to anyone else.
 
 ## Try it
@@ -112,16 +133,20 @@ Each step can be used by itself. It ends with the checks in `AGENTS.md` and a lo
 1. Install Tailscale on the Mac, the iPhone and the iPad, and sign in to the same account on each. In its admin page, turn on MagicDNS and HTTPS certificates.
 2. In gratefulagents, open Settings (⌘,) → **Remote** and turn it on. If something is missing, it says what, with a link.
 3. Choose **Connect a device** and scan the code with the iPhone's camera. In Safari, use Share → **Add to Home Screen**.
-4. Tap **New run**, choose a folder or none, a model and how hard it thinks, and say what should get done.
-5. Open the page from the Home Screen and choose **Turn on**, or tap the bell. The iPhone asks once whether to allow notifications, and a first one arrives.
+4. Tap **What should get done?**, choose a folder or none, a model and how hard it thinks, and write it.
+5. Open the page from the Home Screen and choose **Turn on**, or do so in its settings. The iPhone asks once whether to allow notifications, and a first one arrives.
 
 Then check what only a real iPhone can show:
 
 - The page opened from the Home Screen is still signed in.
 - A reply appears word by word, not all at once at the end.
 - The page catches up by itself after the phone was locked for a while.
-- The keyboard leaves the message box in view.
-- The folder, the model and the thinking open the iPhone's own menus.
+- The keyboard leaves the message box in view, and a comment's box too.
+- A sheet, such as the models, can be pulled down to close it, and its list still scrolls.
+- A photo from the library, and one just taken, goes along with a message.
+- Swiping from the left edge leads from the changes to the run, and from there to the list.
 - A run that was starting as the phone was locked is open when it is unlocked.
-- With the phone locked and the app on the Mac not in front, a notification arrives as a run is done. A tap opens that run, both after the page was swiped out of the app switcher and while it was only out of sight.
+- With the phone locked and the app on the Mac not in front, a notification arrives as a run is done, with what it answered. A tap opens that run, both after the page was swiped out of the app switcher and while it was only out of sight.
+- The icon says how many runs need you or are unread, and no longer once you read them there.
+- With one run open on the phone, a banner in the page tells of another, and no notification comes on top of it.
 - With the app in front on the Mac, the phone stays quiet while you use it, and hears of a run a minute after you leave.

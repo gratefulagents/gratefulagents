@@ -281,6 +281,84 @@ pub fn unchanged(file: Option<&Changed>, seen: &Changed) -> bool {
     })
 }
 
+/// What the user says about some lines of a file's diff, for the agent.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Comment {
+    pub path: String,
+    pub lines: Lines,
+    /// The lines, as the diff shows them.
+    pub quoted: String,
+    pub text: String,
+}
+
+/// The lines from one to another, in the order the diff shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Lines {
+    pub from: Side,
+    pub to: Side,
+}
+
+/// Where a line is, counted from 1: in the file as it was before, or as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Was(usize),
+    Is(usize),
+}
+
+impl Lines {
+    /// Which they are, as the user and the agent count them.
+    pub fn told(&self) -> String {
+        let (from, to, before) = match (self.from, self.to) {
+            (Side::Is(from), Side::Is(to)) => (from, to, false),
+            (Side::Was(from), Side::Was(to)) => (from, to, true),
+            (_, Side::Is(to) | Side::Was(to)) => return format!("around line {to}"),
+        };
+        match (from == to, before) {
+            (true, false) => format!("line {from}"),
+            (true, true) => format!("line {from} as it was before"),
+            (false, _) => {
+                let before = if before { " as they were before" } else { "" };
+                format!("lines {}–{}{before}", from.min(to), from.max(to))
+            }
+        }
+    }
+}
+
+/// A message with `comments`, each saying exactly where it belongs, and then
+/// what the user `typed`.
+pub fn commented(comments: &[Comment], typed: &str) -> String {
+    if comments.is_empty() {
+        return typed.to_owned();
+    }
+    let mut message = String::from("Comments on the changes:\n");
+    for (number, comment) in comments.iter().enumerate() {
+        let fence = fence(&comment.quoted);
+        message.push_str(&format!(
+            "\n{}. `{}`, {}:\n{fence}\n{}\n{fence}\n{}\n",
+            number + 1,
+            comment.path,
+            comment.lines.told(),
+            comment.quoted,
+            comment.text,
+        ));
+    }
+    if !typed.trim().is_empty() {
+        message.push_str(&format!("\n{}", typed.trim()));
+    }
+    message
+}
+
+/// A fence for code that holds `text`: longer than any run of backticks in it.
+fn fence(text: &str) -> String {
+    let longest = text
+        .split(|letter| letter != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or(0);
+    "`".repeat(longest.max(2) + 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -372,5 +450,43 @@ mod tests {
             without_part("1\n2\nnew\n3\n", patch, 0).unwrap(),
             "1\n2\n3\n"
         );
+    }
+
+    #[test]
+    fn a_comment_says_which_lines_it_is_about() {
+        let told = |from, to| Lines { from, to }.told();
+        assert_eq!(told(Side::Is(12), Side::Is(12)), "line 12");
+        assert_eq!(told(Side::Is(14), Side::Is(12)), "lines 12–14");
+        assert_eq!(
+            told(Side::Was(3), Side::Was(4)),
+            "lines 3–4 as they were before"
+        );
+        assert_eq!(told(Side::Was(3), Side::Is(5)), "around line 5");
+        assert_eq!(fence("let a = `b`;"), "```");
+        assert_eq!(fence("````"), "`````");
+    }
+
+    #[test]
+    fn comments_go_as_one_message_that_says_where_each_belongs() {
+        let comment = |from, to, quoted: &str, text: &str| Comment {
+            path: "src/a.rs".into(),
+            lines: Lines { from, to },
+            quoted: quoted.into(),
+            text: text.into(),
+        };
+        let quoted = " 2 if is_leap(year) => 29,\n 2 => 28,";
+        let comments = [
+            comment(Side::Is(8), Side::Is(9), quoted, "Keep it short."),
+            comment(Side::Was(3), Side::Was(3), "-Dates.", "Why did this go?"),
+        ];
+        let sent = commented(&comments, "  And run the tests. ");
+        assert_eq!(
+            sent,
+            "Comments on the changes:\n\n\
+             1. `src/a.rs`, lines 8–9:\n```\n 2 if is_leap(year) => 29,\n 2 => 28,\n```\nKeep it short.\n\n\
+             2. `src/a.rs`, line 3 as it was before:\n```\n-Dates.\n```\nWhy did this go?\n\n\
+             And run the tests."
+        );
+        assert_eq!(commented(&[], "Just this."), "Just this.");
     }
 }
