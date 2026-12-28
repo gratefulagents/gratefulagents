@@ -13,35 +13,33 @@ use crate::hex;
 
 const HTML: &str = include_str!("page/index.html");
 /// The rest of it, by the address and the type of each.
-const FILES: [(&str, &str, &[u8]); 8] = [
-    ("/app.css", "text/css", include_bytes!("page/app.css")),
-    ("/app.js", "text/javascript", include_bytes!("page/app.js")),
-    (
-        "/worker.js",
-        "text/javascript",
-        include_bytes!("page/worker.js"),
-    ),
-    (
-        "/app.webmanifest",
-        "application/manifest+json",
-        include_bytes!("page/app.webmanifest"),
-    ),
-    (
-        "/favicon.ico",
-        "image/x-icon",
-        include_bytes!("page/favicon.ico"),
-    ),
-    ("/icon.png", "image/png", include_bytes!("page/icon.png")),
-    (
-        "/icon-192.png",
-        "image/png",
-        include_bytes!("page/icon-192.png"),
-    ),
-    (
-        "/icon-large.png",
-        "image/png",
-        include_bytes!("page/icon-large.png"),
-    ),
+macro_rules! files {
+    ($($name:literal: $kind:literal),* $(,)?) => {
+        [$((concat!("/", $name), $kind, include_bytes!(concat!("page/", $name)))),*]
+    };
+}
+const FILES: [(&str, &str, &[u8]); 21] = files![
+    "app.css": "text/css",
+    "app.js": "text/javascript",
+    "begin.js": "text/javascript",
+    "changes.js": "text/javascript",
+    "code.js": "text/javascript",
+    "compose.js": "text/javascript",
+    "dom.js": "text/javascript",
+    "home.js": "text/javascript",
+    "models.js": "text/javascript",
+    "net.js": "text/javascript",
+    "news.js": "text/javascript",
+    "phone.js": "text/javascript",
+    "route.js": "text/javascript",
+    "run.js": "text/javascript",
+    "sheet.js": "text/javascript",
+    "worker.js": "text/javascript",
+    "app.webmanifest": "application/manifest+json",
+    "favicon.ico": "image/x-icon",
+    "icon.png": "image/png",
+    "icon-192.png": "image/png",
+    "icon-large.png": "image/png",
 ];
 
 /// Which build of the page this is. One can stay open on a phone for days, so

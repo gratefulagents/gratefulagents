@@ -2,32 +2,52 @@
 
 mod common;
 
+use std::collections::HashSet;
 use std::time::Duration;
 
-use api::Status;
+use api::{Code, Error, Status};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use common::browser::{Browser, PAGE};
 use common::{Did, Memory, call, model, reply, run, shell};
-use remote::{Folder, Models, NewRun, Run};
+use remote::{Commit, Folder, Models, NewRun, Run, Shipping, ToPush};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
+use runner_core::Provider;
+use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::model::{Allowance, Limits, Window};
 use serde_json::{Value, json};
 
 /// All that a phone needs a sign-in for.
-const ROUTES: [(&str, &str); 14] = [
+const ROUTES: [(&str, &str); 28] = [
     ("GET", "/remote/runs"),
     ("GET", "/remote/runs/a"),
+    ("GET", "/remote/runs/a/turns/1"),
     ("GET", "/remote/runs/a/calls/1.0"),
     ("GET", "/remote/runs/a/pages/1.0"),
     ("GET", "/remote/runs/a/images/x"),
+    ("GET", "/remote/runs/a/changes"),
+    ("GET", "/remote/runs/a/changes/0"),
+    ("GET", "/remote/runs/a/shipping"),
     ("GET", "/remote/models"),
+    ("GET", "/remote/usage"),
     ("GET", "/remote/folders"),
     ("GET", "/remote/push"),
     ("POST", "/remote/push"),
+    ("POST", "/remote/push/gone"),
+    ("POST", "/remote/leave"),
     ("POST", "/remote/runs"),
+    ("POST", "/remote/runs/a/seen"),
+    ("POST", "/remote/runs/a/shown"),
+    ("POST", "/remote/runs/a/name"),
     ("POST", "/remote/runs/a/model"),
     ("POST", "/remote/runs/a/messages"),
+    ("POST", "/remote/runs/a/hurry"),
+    ("POST", "/remote/runs/a/unsend"),
     ("POST", "/remote/runs/a/answer"),
     ("POST", "/remote/runs/a/stop"),
+    ("POST", "/remote/runs/a/commit"),
+    ("POST", "/remote/runs/a/push"),
 ];
 
 fn asked(id: &str, scope: &str) -> Event {
@@ -253,6 +273,18 @@ async fn the_page_loads_nothing_from_elsewhere() {
         ("/", "text/html; charset=utf-8", "no-cache"),
         ("/app.css", "text/css", "no-cache"),
         ("/app.js", "text/javascript", "no-cache"),
+        ("/begin.js", "text/javascript", "no-cache"),
+        ("/changes.js", "text/javascript", "no-cache"),
+        ("/code.js", "text/javascript", "no-cache"),
+        ("/compose.js", "text/javascript", "no-cache"),
+        ("/dom.js", "text/javascript", "no-cache"),
+        ("/home.js", "text/javascript", "no-cache"),
+        ("/models.js", "text/javascript", "no-cache"),
+        ("/net.js", "text/javascript", "no-cache"),
+        ("/phone.js", "text/javascript", "no-cache"),
+        ("/route.js", "text/javascript", "no-cache"),
+        ("/run.js", "text/javascript", "no-cache"),
+        ("/sheet.js", "text/javascript", "no-cache"),
         ("/worker.js", "text/javascript", "no-cache"),
         ("/app.webmanifest", "application/manifest+json", "no-cache"),
         ("/favicon.ico", "image/x-icon", "no-cache"),
@@ -280,6 +312,30 @@ async fn the_page_loads_nothing_from_elsewhere() {
     for inline in ["<style", "style=", "onclick", "<script>", "{build}"] {
         assert!(!html.contains(inline), "{inline}");
     }
+    // Each part is asked for at once, and kept for when the place is away.
+    let worker = phone.get("/worker.js").await.text().await.unwrap();
+    let app = phone.get("/app.js").await.text().await.unwrap();
+    let mut scripts = vec![app.clone()];
+    for part in app.split("from \".").skip(1) {
+        let part = part.split('"').next().unwrap();
+        let link = format!("<link rel=\"modulepreload\" href=\"{part}\" />");
+        assert!(html.contains(&link), "{part}");
+        assert!(worker.contains(&format!("\"{part}\"")), "{part}");
+        scripts.push(phone.get(part).await.text().await.unwrap());
+    }
+    // They find what they fill and draw by its id, which only one can have.
+    let first = |text: &str| text.split('"').next().unwrap().to_owned();
+    let mut ids = HashSet::new();
+    for id in html.split(" id=\"").skip(1).map(first) {
+        assert!(ids.insert(id.clone()), "{id} is there twice");
+    }
+    for script in scripts {
+        for named in ["$(\"", " icon(\"", "(icon(\"", "sign: \""] {
+            for id in script.split(named).skip(1).map(first) {
+                assert!(ids.contains(&id), "{id} is not there");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -294,8 +350,8 @@ async fn a_phone_sees_the_runs_as_they_change() {
     assert_eq!(
         first["runs"][0],
         json!({"id": "a", "title": "Run a", "project": "calculator", "folder": "~/calculator",
-               "status": "running", "asks": false, "words": "working",
-               "model": "gpt-test", "effort": "medium",
+               "status": "running", "asks": false, "unread": false, "says": null,
+               "words": "working", "model": "gpt-test", "effort": "medium",
                "updated_at": 1_800_000_000_000_i64})
     );
     // The page can tell that there is a newer one of it.
@@ -310,8 +366,11 @@ async fn a_phone_sees_the_runs_as_they_change() {
     let next = runs.next().await.unwrap();
     assert_eq!(next["runs"][0]["words"], "needs your answer");
     assert_eq!(next["runs"][0]["updated_at"], 1_800_000_000_000_i64);
+    let news = json!([{"run": "a", "text": "Needs your answer."}]);
+    assert_eq!((&first["news"], &next["news"]), (&json!([]), &news));
 
-    // Nothing in a title may hide or reorder what is around it.
+    // Nothing in a title may hide or reorder what is around it. Only what is
+    // new is sent.
     memory.add(
         Run {
             title: "x\u{202e}y".into(),
@@ -320,7 +379,16 @@ async fn a_phone_sees_the_runs_as_they_change() {
         vec![],
     );
     let next = runs.next().await.unwrap();
-    assert_eq!(next["runs"][1]["title"], "x\\u{202e}y");
+    assert_eq!(next["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(next["runs"][0]["title"], "x\\u{202e}y");
+    assert_eq!((&next["place"], &next["gone"]), (&Value::Null, &json!([])));
+    memory.save("b", reply("", vec![shell("x", "make")]));
+    let next = runs.next().await.unwrap();
+    assert_eq!(next["runs"][0]["says"], "Running make");
+    assert_eq!(next["news"], json!([]));
+    memory.delete("a");
+    let next = runs.next().await.unwrap();
+    assert_eq!((&next["runs"], &next["gone"]), (&json!([]), &json!(["a"])));
 }
 
 #[tokio::test]
@@ -334,9 +402,10 @@ async fn a_phone_follows_a_run_and_steers_it() {
     assert_eq!(first["run"]["title"], "Run a");
     assert_eq!(
         first["rows"],
-        json!({"at": 0, "now": [{"is": "said", "text": "Ship it", "images": []}]})
+        json!({"at": 0, "now": [{"is": "said", "text": "Ship it", "images": [], "at": null}]})
     );
     assert_eq!(first["waiting"], json!([]));
+    assert_eq!(first["now"], json!({"since": null, "thinks": null}));
 
     memory.live("a", "On *it*");
     let live = lines.next().await.unwrap();
@@ -379,9 +448,27 @@ async fn a_phone_follows_a_run_and_steers_it() {
         assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
     }
 
-    memory.wait("a", &["Then tell me"]);
+    memory.think("a", "**Reading the log**\n\nIt says");
+    let thinks = lines.until(|line| !line["now"].is_null()).await;
+    assert_eq!(thinks["now"]["thinks"], "Reading the log");
+
+    memory.wait("a", vec!["Then tell me".into()]);
     let waits = lines.until(|line| !line["waiting"].is_null()).await;
     assert_eq!(waits["waiting"], json!(["Then tell me"]));
+    let hurried = phone.post("/remote/runs/a/hurry", json!({})).await;
+    assert_eq!(hurried.status(), StatusCode::OK);
+    let back = json!({"at": 0, "text": "Then tell me"});
+    let unsend = || phone.post("/remote/runs/a/unsend", back.clone());
+    assert_eq!(read(unsend().await).await, json!({"text": "Then tell me"}));
+    let (status, why) = wrong(unsend().await).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(why, "The agent has read this already.");
+    let named = phone.post("/remote/runs/a/name", json!({"name": "Ship"}));
+    assert_eq!(named.await.status(), StatusCode::OK);
+    let unsent = || Did::Unsend(0, "Then tell me".into());
+    for expected in [Did::ReadNow, unsent(), unsent(), Did::Rename("Ship".into())] {
+        assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
+    }
     memory.delete("a");
     while lines.next().await.is_some() {}
     let gone = phone.get("/remote/runs/a").await;
@@ -444,33 +531,252 @@ async fn a_run_starts_once_even_if_its_phone_goes_away() {
     memory.copying_takes(Duration::from_millis(400));
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
-    let new = |id: &str, folder: Option<&str>| NewRun {
-        id: id.into(),
-        folder: folder.map(Into::into),
-        copy: folder.is_some(),
-        model: "claude-test".into(),
-        effort: None,
-        text: "Ship it".into(),
+    let new = |id: &str, folder: Option<&str>| {
+        json!({"id": id, "folder": folder, "copy": folder.is_some(), "model": "claude-test",
+               "effort": null, "text": "Ship it"})
+    };
+    let started = |id: &str, folder: Option<&str>| {
+        let new = NewRun {
+            id: id.into(),
+            folder: folder.map(Into::into),
+            copy: folder.is_some(),
+            model: "claude-test".into(),
+            effort: None,
+            prompt: "Ship it".into(),
+        };
+        Some((id.into(), Did::Start(new)))
     };
     let one = new("a", Some("~/calculator"));
     let locked = Duration::from_millis(100);
-    let heard = tokio::time::timeout(locked, phone.post("/remote/runs", json!(one)));
+    let heard = tokio::time::timeout(locked, phone.post("/remote/runs", one.clone()));
     assert!(heard.await.is_err(), "it was locked before that");
     let limit = Duration::from_secs(5);
-    let started = tokio::time::timeout(limit, did.recv()).await.unwrap();
-    assert_eq!(started, Some(("a".into(), Did::Start(one.clone()))));
+    let first = tokio::time::timeout(limit, did.recv()).await.unwrap();
+    assert_eq!(first, started("a", Some("~/calculator")));
 
-    let again = phone.post("/remote/runs", json!(one)).await;
+    let again = phone.post("/remote/runs", one).await;
     assert_eq!(again.status(), StatusCode::OK);
-    let elsewhere = json!(new("b", Some("/")));
+    let elsewhere = new("b", Some("/"));
     let elsewhere = phone.post("/remote/runs", elsewhere).await;
     assert_eq!(elsewhere.status(), StatusCode::FORBIDDEN);
     assert!(did.try_recv().is_err());
 
-    let plain = new("c", None);
-    let started = phone.post("/remote/runs", json!(plain)).await;
-    assert_eq!(started.status(), StatusCode::OK);
-    assert_eq!(did.recv().await, Some(("c".into(), Did::Start(plain))));
+    let plain = phone.post("/remote/runs", new("c", None)).await;
+    assert_eq!(plain.status(), StatusCode::OK);
+    assert_eq!(did.recv().await, started("c", None));
+}
+
+#[tokio::test]
+async fn images_and_comments_go_with_a_message() {
+    let (memory, mut did) = Memory::new();
+    memory.add(run("a"), vec![]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let send = |what: Value| phone.post("/remote/runs/a/messages", what);
+    let icon = include_bytes!("../src/page/icon-large.png");
+    let file = STANDARD.encode(icon);
+    let comment = json!({"path": "src/lib.rs", "lines": {"from": {"is": 2}, "to": {"is": 3}},
+                         "quoted": " a\n b", "text": "Why?"});
+    let sent = json!({"text": "See", "images": [file, file], "comments": [comment]});
+    let sent = send(sent).await;
+    assert_eq!(sent.status(), StatusCode::OK);
+    let (_, Did::Send(message)) = did.recv().await.unwrap() else {
+        panic!("something else was done");
+    };
+    assert_eq!(message.images.len(), 2);
+    assert_eq!(message.images[0].image.width, 512);
+    assert!(
+        message.text.contains("1. `src/lib.rs`, lines 2–3:"),
+        "{}",
+        message.text
+    );
+    assert!(message.text.ends_with("\n\nSee"), "{}", message.text);
+
+    for (image, why) in [("AAAA", "PNG"), ("no base64!", "An image can’t be sent")] {
+        let (status, said) = wrong(send(json!({"text": "x", "images": [image]})).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(said.contains(why), "{said}");
+    }
+    let long = "x".repeat(33 << 20);
+    let too_much = send(json!({"text": long})).await;
+    assert_eq!(too_much.status(), StatusCode::BAD_REQUEST);
+    assert!(did.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_turn_that_is_over_opens_to_what_was_done_in_it() {
+    let (memory, _did) = Memory::new();
+    let done = |id: &str| Event::ToolResult {
+        call_id: id.into(),
+        status: ToolStatus::Ok,
+        output: String::new(),
+        images: Vec::new(),
+        subagent: None,
+        page: None,
+    };
+    let outcome = Outcome::Done;
+    let events = [
+        Event::user("Go"),
+        reply("Let me see.", vec![shell("x", "ls")]),
+        done("x"),
+        reply("Two files.", vec![]),
+        Event::Finished { outcome },
+    ];
+    let timed = (0..)
+        .zip(events)
+        .map(|(at, event)| (event, Some(at * 10_000)));
+    memory.add_timed(run("a"), timed.collect());
+    memory.set("a", |run| (run.status, run.unread) = (Status::Done, true));
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let rows = phone.follow("/remote/runs/a").await.next().await.unwrap()["rows"].take();
+    let work = &rows["now"][1];
+    assert_eq!(
+        *work,
+        json!({"is": "work", "id": "4", "took": 30_000, "did": "Ran 1 command", "failed": 0,
+               "refused": 0})
+    );
+    let opened = read(phone.get("/remote/runs/a/turns/4").await).await;
+    assert_eq!(opened["rows"][0]["html"], "<p>Let me see.</p>");
+    assert_eq!(opened["rows"][1]["what"], "ls");
+    assert_eq!(opened["rows"][1]["kind"], "run");
+    let missing = phone.get("/remote/runs/a/turns/2").await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    // Looking at it is known at once on every device.
+    let mut list = phone.follow("/remote/runs").await;
+    assert_eq!(list.next().await.unwrap()["runs"][0]["unread"], true);
+    let seen = phone.post("/remote/runs/a/seen", json!({})).await;
+    assert_eq!(seen.status(), StatusCode::OK);
+    assert_eq!(list.next().await.unwrap()["runs"][0]["unread"], false);
+}
+
+#[tokio::test]
+async fn what_a_run_changed_can_be_read_and_sent_on() {
+    let (memory, mut did) = Memory::new();
+    memory.add(run("a"), vec![]);
+    let file = |path: &str, patch: Option<String>| Changed {
+        path: path.into(),
+        lines: patch.as_ref().map(|_| (1, 0)),
+        was: true,
+        is: true,
+        now: "abc".into(),
+        others: false,
+        patch,
+    };
+    let long = format!("@@ -1 +1 @@\n+{}\n", "x".repeat(100_000));
+    let files = vec![
+        file("a.rs", Some("@@ -1 +1 @@\n-a\n+\u{202e}b\n".into())),
+        file("Cargo.lock", Some(long.clone())),
+        file("icon.png", None),
+    ];
+    let shipping = Shipping {
+        told: "On main, 1 commit not pushed to origin".into(),
+        push: Some(ToPush {
+            about: "Sends 1 commit on main".into(),
+            branch: "main".into(),
+            shown: "1a2b".into(),
+        }),
+        ..Shipping::default()
+    };
+    memory.worked("a", Changes { files }, shipping);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let files = read(phone.get("/remote/runs/a/changes").await).await["files"].take();
+    assert_eq!(
+        files[0],
+        json!({"path": "a.rs", "lines": [1, 0], "was": true, "is": true, "others": false,
+               "diff": "@@ -1 +1 @@\n-a\n+\\u{202e}b\n", "long": false})
+    );
+    // What is long comes by itself.
+    assert_eq!(
+        (&files[1]["diff"], &files[1]["long"]),
+        (&Value::Null, &json!(true))
+    );
+    let whole = read(phone.get("/remote/runs/a/changes/1").await).await;
+    assert_eq!(
+        (&whole["path"], &whole["diff"]),
+        (&json!("Cargo.lock"), &json!(long))
+    );
+    assert_eq!(
+        (&files[2]["lines"], &files[2]["long"]),
+        (&Value::Null, &json!(false))
+    );
+    for none in ["3", "x"] {
+        let none = phone.get(&format!("/remote/runs/a/changes/{none}")).await;
+        assert_eq!(none.status(), StatusCode::NOT_FOUND);
+    }
+
+    let shipping = read(phone.get("/remote/runs/a/shipping").await).await;
+    assert_eq!(shipping["told"], "On main, 1 commit not pushed to origin");
+    assert_eq!(
+        (&shipping["commit"], &shipping["pull"]),
+        (&Value::Null, &Value::Null)
+    );
+    let commit = json!({"message": "Fix it", "branch": null, "files": ["a.rs"]});
+    let committed = phone.post("/remote/runs/a/commit", commit).await;
+    assert_eq!(committed.status(), StatusCode::OK);
+    let shown = json!({"shown": shipping["push"]["shown"]});
+    let pushed = phone.post("/remote/runs/a/push", shown).await;
+    assert_eq!(pushed.status(), StatusCode::OK);
+    let commit = Commit {
+        message: "Fix it".into(),
+        branch: None,
+        files: vec!["a.rs".into()],
+    };
+    for expected in [Did::Commit(commit), Did::Push("1a2b".into())] {
+        assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
+    }
+}
+
+#[tokio::test]
+async fn a_phone_shows_how_much_of_each_plan_is_used() {
+    let (memory, _did) = Memory::new();
+    let window = Window {
+        minutes: Some(300),
+        used_percent: 104.0,
+        resets_at: Some(1_800_000_000),
+    };
+    let limits = Limits {
+        windows: vec![window],
+        reached: true,
+        at: 0,
+    };
+    let left = Allowance {
+        limits,
+        why: Some("Your plan ended.".into()),
+        ..Allowance::default()
+    };
+    let unknown = Error::new(Code::BadRequest, "No route to Claude.");
+    memory.used(vec![
+        (Provider::ChatGpt, Ok(left)),
+        (Provider::Claude, Err(unknown)),
+    ]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let plans = read(phone.get("/remote/usage").await).await["plans"].take();
+    assert_eq!(
+        plans[0],
+        json!({"name": "ChatGPT", "reached": "Your plan ended.", "credits": null, "problem": null,
+               "windows": [{"name": "5 hours", "used": 100.0,
+                            "resets_at": 1_800_000_000_000_i64}]})
+    );
+    assert_eq!(plans[1]["problem"], "No route to Claude.");
+}
+
+#[tokio::test]
+async fn a_phone_can_leave_by_itself() {
+    let (memory, _did) = Memory::new();
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let left = phone.post("/remote/leave", json!({})).await;
+    assert_eq!(left.status(), StatusCode::OK);
+    let cookie = cookie(&left);
+    assert!(cookie.starts_with("__Host-phone=; Path=/;"), "{cookie}");
+    assert!(cookie.ends_with("Max-Age=0"), "{cookie}");
+    assert!(memory.phones().is_empty());
+    let runs = phone.get("/remote/runs").await;
+    assert_eq!(runs.status(), StatusCode::UNAUTHORIZED);
 }
 
 #[tokio::test]
@@ -611,7 +917,7 @@ async fn a_phone_that_was_removed_hears_nothing_more() {
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
     assert!(did.try_recv().is_err());
-    memory.set("a", |run| run.status = Status::Failed);
+    memory.end("a", Status::Failed);
     browser.quiet().await;
     // The other one goes on.
     let outcome = Outcome::Stopped;
@@ -637,16 +943,23 @@ async fn a_phone_that_asks_for_it_is_notified() {
     let on = json!({"to": browser.subscription(), "first": true});
     let on = phone.post("/remote/push", on).await;
     assert_eq!(on.status(), StatusCode::OK);
-    assert_eq!(browser.told().await.0, "Notifications are on");
+    let (_, hello) = browser.next().await;
+    assert_eq!(hello["notification"]["title"], "Notifications are on");
+    assert_eq!(hello["app_badge"], Value::Null, "it is about no run");
     assert_eq!(memory.notified(), ["iPhone"]);
 
+    memory.save("a", reply("", vec![shell("x", "make deploy")]));
+    memory.save("a", asked("x", "make deploy"));
     memory.set("a", |run| run.asks = true);
     let (headers, message) = browser.next().await;
     let expected = json!({
         "web_push": 8030,
-        "notification": {"title": "Run a", "body": "It needs your answer.",
-                         "navigate": format!("{PAGE}/#/a"), "tag": "a"},
-        "mutable": true,
+        "notification": {
+            "title": "Run a", "body": "Needs your answer. Wants to run make deploy",
+            "navigate": format!("{PAGE}/#/a"), "tag": "a", "data": {"news": ["a"]},
+            "mutable": true, "app_badge": "1",
+        },
+        "mutable": true, "app_badge": "1",
     });
     assert_eq!(message, expected);
     let key = read(phone.get("/remote/push").await).await["key"].take();
@@ -669,8 +982,9 @@ async fn a_phone_that_asks_for_it_is_notified() {
     browser.quiet().await;
     memory.set("a", |run| (run.status, run.asks) = (Status::Running, false));
     browser.quiet().await;
-    memory.set("a", |run| run.status = Status::Done);
-    let done = ("Run a".to_owned(), "It is done.".to_owned());
+    memory.save("a", reply("It is out.", vec![]));
+    memory.end("a", Status::Done);
+    let done = ("Run a".to_owned(), "Done. It is out.".to_owned());
     assert_eq!(browser.told().await, done);
 
     // Nor what they saw themselves.
@@ -680,22 +994,96 @@ async fn a_phone_that_asks_for_it_is_notified() {
     memory.see(false);
     memory.set("c-d", |run| run.asks = false);
     seen().await;
-    memory.set("c-d", |run| run.status = Status::Limit);
-    let (headers, _) = browser.next().await;
+    memory.end("c-d", Status::Limit);
+    let (headers, message) = browser.next().await;
     assert_eq!(headers["topic"], "cd", "it takes no more than 32 letters");
+    assert_eq!(message["app_badge"], "2");
 
     let off = phone.post("/remote/push", json!({"to": null})).await;
     assert_eq!(off.status(), StatusCode::OK);
     memory.set("b", |run| run.status = Status::Running);
     seen().await;
-    memory.set("b", |run| run.status = Status::Done);
+    memory.end("b", Status::Done);
     browser.quiet().await;
+}
+
+#[tokio::test]
+async fn a_phone_is_told_what_its_user_wants_to_hear() {
+    let (memory, _did) = Memory::new();
+    for id in ["a", "b"] {
+        memory.add(run(id), vec![reply("The key is wrong.", vec![])]);
+    }
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut browser = Browser::open().await;
+    let mut to = browser.subscription();
+    to["wants"] = json!({"asks": true, "done": false, "failed": true, "says": false});
+    let on = phone.post("/remote/push", json!({ "to": to })).await;
+    assert_eq!(on.status(), StatusCode::OK);
+    seen().await;
+    memory.end("a", Status::Done);
+    browser.quiet().await;
+    memory.end("b", Status::Failed);
+    let failed = ("Run b".to_owned(), "Failed.".to_owned());
+    assert_eq!(browser.told().await, failed);
+}
+
+#[tokio::test]
+async fn nobody_is_told_what_they_see_on_a_page() {
+    let (memory, _did) = Memory::new();
+    for id in ["a", "b", "c", "d"] {
+        memory.add(run(id), vec![]);
+    }
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let tablet = Phone::paired(&memory, &url, "iPad").await;
+    let mut browser = Browser::open().await;
+    let on = json!({"to": browser.subscription()});
+    phone.post("/remote/push", on).await;
+    let mut page = tablet.follow("/remote/runs").await;
+    page.next().await.unwrap();
+
+    let shown = async |run: &str, seen: bool| {
+        let path = format!("/remote/runs/{run}/shown");
+        let shown = tablet.post(&path, json!({ "seen": seen })).await;
+        assert_eq!(shown.status(), StatusCode::OK);
+    };
+    // It is there before the user is.
+    memory.end("a", Status::Done);
+    assert_eq!(page.next().await.unwrap()["news"][0]["run"], "a");
+    shown("a", false).await;
+    browser.quiet().await;
+    shown("a", true).await;
+    // Or they have the run itself open.
+    memory.set("b", |run| run.asks = true);
+    page.next().await.unwrap();
+    let saw = tablet.post("/remote/runs/b/seen", json!({})).await;
+    assert_eq!(saw.status(), StatusCode::OK);
+    // The next one is out of sight, as the tablet was locked.
+    memory.end("c", Status::Done);
+    assert_eq!(browser.told().await.0, "Run c", "and nothing of the others");
+    drop(page);
+    seen().await;
+    memory.end("d", Status::Done);
+    assert_eq!(browser.told().await.0, "Run d");
+
+    // Its notification was tapped or swiped away, unless it is on its way.
+    let gone = async |there: Value| {
+        let gone = phone.post("/remote/push/gone", json!({ "runs": there }));
+        read(gone.await).await
+    };
+    let nothing = json!({"runs": [], "more": true});
+    assert_eq!(gone(json!(["c"])).await, nothing);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let expected = json!({"runs": ["d"], "more": false});
+    assert_eq!(gone(json!(["c"])).await, expected);
 }
 
 #[tokio::test]
 async fn a_phone_is_told_once_that_is_possible_if_it_is_still_true() {
     let (memory, _did) = Memory::new();
     memory.add(run("a"), vec![]);
+    memory.add(run("b"), vec![]);
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
     let mut browser = Browser::open().await;
@@ -705,7 +1093,7 @@ async fn a_phone_is_told_once_that_is_possible_if_it_is_still_true() {
 
     browser.answers(503);
     memory.set("a", |run| run.asks = true);
-    let asks = ("Run a".to_owned(), "It needs your answer.".to_owned());
+    let asks = ("Run a".to_owned(), "Needs your answer.".to_owned());
     assert_eq!(browser.told().await, asks);
     browser.answers(429);
     assert_eq!(browser.told().await, asks);
@@ -715,9 +1103,18 @@ async fn a_phone_is_told_once_that_is_possible_if_it_is_still_true() {
     tokio::time::sleep(Duration::from_secs(4)).await;
     browser.quiet().await;
 
+    // Or was read meanwhile.
+    browser.answers(503);
+    memory.end("b", Status::Done);
+    browser.next().await;
+    phone.post("/remote/runs/b/seen", json!({})).await;
+    browser.answers(201);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    browser.quiet().await;
+
     // The user forbade it, which only the push service knows.
     browser.answers(410);
-    memory.set("a", |run| run.status = Status::Failed);
+    memory.end("a", Status::Failed);
     browser.next().await;
     seen().await;
     assert!(memory.notified().is_empty());

@@ -16,17 +16,29 @@
 //! - **New runs** start only in folders that runs worked in before, or in none,
 //!   so it takes the app to open a new one to them. One that is starting goes
 //!   on when its phone goes away, as they do when they are locked.
+//! - **Images** are made anew where the runs are, as those from the app, so
+//!   that none keeps where a photo was taken or is larger than a run can use.
 //! - **Rows.** A phone is sent what is shown of a run ([`Conversation`]), not
 //!   its events, which carry the provider's own copy of each reply and long
-//!   outputs. What a call came to goes out when it is opened.
+//!   outputs. What a call came to, and what was done in a turn that is over,
+//!   go out when they are opened.
+//! - **Commits and pushes** happen only as the user was shown them, at their
+//!   own tap: the phone says what it showed, and nothing is done if that is no
+//!   longer so.
 //! - **Pages** that an agent made open in a frame that is cut off from all
 //!   else, as if they came from another site: they have no sign-in, load
 //!   nothing, and cannot lead anywhere.
-//! - **Notifications** say what a run is called and what became of it, and
-//!   never what it does. They go to a phone that asked for them, by the way of
-//!   its browser's own push service and no other ([`SERVICES`]), until it is
-//!   let in no more.
+//! - **Notifications** say what a run is called and what became of it. What it
+//!   said, wants or failed of goes with that, unless the user would rather not
+//!   have it on a locked screen. They go to a phone that asked for them, about
+//!   what it asked for, by the way of its browser's own push service and no
+//!   other ([`SERVICES`]), until it is let in no more. Only that browser can
+//!   open them.
+//! - **Once.** Nobody is told what they see anyway: at the app
+//!   ([`Place::seen`]) or on a page that is open and touched. What was answered
+//!   or read before a phone could be told is not told any more.
 
+mod gist;
 mod news;
 mod page;
 mod push;
@@ -37,17 +49,20 @@ use std::future::Future;
 
 use api::{Code, Error, Result, Status, Update};
 use aws_lc_rs::{digest::SHA256, rand};
+use runner_core::Provider;
+use runner_core::changes::Changes;
 use runner_core::event::Event;
-use runner_core::model::ModelChoice;
-use runner_core::picture::Picture;
+use runner_core::model::{Allowance, ModelChoice};
+use runner_core::picture::{Message, Picture};
 use runner_core::setup;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use gist::Gist;
 pub use news::tell;
 pub use push::{Push, SERVICES, Subscription};
 pub use routes::router;
-pub use rows::{Change, Conversation, Row, Tail};
+pub use rows::{Change, Conversation, Now, Row, Tail};
 
 /// Where runs are, as far as a phone may reach into it.
 pub trait Place: Send + Sync + 'static {
@@ -76,13 +91,38 @@ pub trait Place: Send + Sync + 'static {
         effort: Option<&str>,
     ) -> impl Future<Output = Result<()>> + Send;
 
-    /// Leave `text` for the agent, setting the run going again if it is idle.
-    fn send(&self, run: &str, text: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Leave `message` for the agent, setting the run going again if it is idle.
+    fn send(&self, run: &str, message: Message) -> impl Future<Output = Result<()>> + Send;
+    /// Have the agent read what waits for it now, rather than once it is done
+    /// with what it does.
+    fn read_now(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Give back the message that waits for the agent as `text`, at `at` of
+    /// those that do. None if the agent has it by now.
+    fn unsend(
+        &self,
+        run: &str,
+        at: usize,
+        text: &str,
+    ) -> impl Future<Output = Result<Option<Message>>> + Send;
     /// Allow once what the run asks in its event number `event`, or deny it.
     /// [`Code::Conflict`] if that is not what it waits for now, and
     /// [`Code::Forbidden`] for a yes that only the app can give.
     fn answer(&self, run: &str, event: i64, yes: bool) -> impl Future<Output = Result<()>> + Send;
     fn stop(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+    fn rename(&self, run: &str, name: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Note that the user looked at a run, which then is no longer unread.
+    fn saw(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// What a run changed in its folder.
+    fn changes(&self, run: &str) -> impl Future<Output = Result<Changes>> + Send;
+    fn shipping(&self, run: &str) -> impl Future<Output = Result<Shipping>> + Send;
+    /// Commit a run's work, as the user and as they were shown it.
+    fn commit(&self, run: &str, commit: Commit) -> impl Future<Output = Result<()>> + Send;
+    /// Push what was `shown` as [`ToPush::shown`].
+    fn push_work(&self, run: &str, shown: &str) -> impl Future<Output = Result<()>> + Send;
+
+    /// How much is used of each subscription the user is signed in to.
+    fn usage(&self) -> impl Future<Output = Vec<(Provider, Result<Allowance>)>> + Send;
 
     /// Use up the pairing `code`, and let in a phone called `name` that has the
     /// sign-in with this `digest`. [`Code::Unauthorized`] if the code is not good.
@@ -91,6 +131,8 @@ pub trait Place: Send + Sync + 'static {
     /// The id of the phone that has the sign-in with this `digest`, noting that
     /// it was seen, or [`Code::Unauthorized`].
     fn phone(&self, digest: &str) -> impl Future<Output = Result<String>> + Send;
+    /// Let the phone `id` in no more, as its user asked.
+    fn forget(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     /// Returns once the phone `id` is not let in any more.
     fn gone(&self, id: &str) -> impl Future<Output = ()> + Send;
 
@@ -104,8 +146,8 @@ pub trait Place: Send + Sync + 'static {
     ) -> impl Future<Output = Result<()>> + Send;
     /// The ids of the phones to notify, and how.
     fn subscribed(&self) -> impl Future<Output = Result<Vec<(String, Subscription)>>> + Send;
-    /// Whether the user saw for themselves what a run did just now. Returns
-    /// once that is known, which it may not be at first.
+    /// Whether the user saw at the app what a run did just now. Returns once
+    /// that is known, which it may not be at first.
     fn seen(&self) -> impl Future<Output = bool> + Send;
 }
 
@@ -121,6 +163,10 @@ pub struct Run {
     pub status: Status,
     /// Whether it asks the user something, which it may do while it runs.
     pub asks: bool,
+    /// Whether it ended by itself and the user has not looked at it since.
+    pub unread: bool,
+    /// What it does now, or did or said last: [`Gist`].
+    pub says: Option<String>,
     pub model: String,
     /// How hard its model thinks, or None for as it does by default.
     pub effort: Option<String>,
@@ -167,7 +213,7 @@ impl Folder {
 
 /// A run to start. The phone chooses its id, so that sending it again makes
 /// no second run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewRun {
     pub id: String,
     /// The [`Folder::path`]. None if it is to have no folder.
@@ -175,7 +221,43 @@ pub struct NewRun {
     pub copy: bool,
     pub model: String,
     pub effort: Option<String>,
-    pub text: String,
+    pub prompt: Message,
+}
+
+/// Where a run's work stands, and what the user can do with it, each with what
+/// they are told before.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Shipping {
+    /// In a line.
+    pub told: String,
+    pub commit: Option<ToCommit>,
+    pub push: Option<ToPush>,
+    /// The page to open a pull request on.
+    pub pull: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ToCommit {
+    pub about: String,
+    pub files: Vec<String>,
+    /// A name for the branch it goes on, if that is one the user names.
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ToPush {
+    pub about: String,
+    pub branch: String,
+    /// Stands for all that this says.
+    pub shown: String,
+}
+
+/// What to commit: exactly the [`ToCommit::files`] that were shown.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Commit {
+    pub message: String,
+    pub branch: Option<String>,
+    pub files: Vec<String>,
 }
 
 /// Why a phone may only deny a question about `tool`, if so.

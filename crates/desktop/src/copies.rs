@@ -553,6 +553,7 @@ mod tests {
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),
+            unread: false,
             updated_at: 0,
         };
         // The one last written to is first, whenever it was started.

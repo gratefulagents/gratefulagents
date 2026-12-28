@@ -559,6 +559,14 @@ impl Service {
         Ok(())
     }
 
+    /// Note that the user looked at `run`, here or on their phone.
+    pub async fn saw(&self, run: &str) -> Result<()> {
+        if self.0.db.saw(run).await? {
+            self.0.changed(run);
+        }
+        Ok(())
+    }
+
     /// Have a run use `model`. An agent at work goes on with the one it has
     /// until it is done.
     pub async fn set_run_model(&self, run: &str, model: &str) -> Result<()> {

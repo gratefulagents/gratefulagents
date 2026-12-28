@@ -27,7 +27,8 @@ const LATEST: usize = 4;
 pub const COMMAND: &str = "Run this command with your full permissions?";
 
 /// What kind of thing a call does.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     Run,
     /// It came back to a command left running.
@@ -618,6 +619,16 @@ pub fn sentence(text: &str) -> String {
     let mut rest = text.chars();
     let first = rest.next().into_iter().flat_map(char::to_uppercase);
     first.chain(rest).collect()
+}
+
+/// What thinking is about now: the title of its latest part, as the model
+/// writes it in bold on a line of its own.
+pub fn heading(thinking: &str) -> Option<String> {
+    thinking.lines().rev().find_map(|line| {
+        let line = line.trim();
+        let title = line.strip_prefix("**")?.strip_suffix("**")?.trim();
+        (!title.is_empty()).then(|| title.to_owned())
+    })
 }
 
 /// A question's reason, taken apart: the agent may write anything to be

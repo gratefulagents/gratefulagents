@@ -1,27 +1,37 @@
 //! The runs on this Mac, as far as a phone may reach into them.
 
+use std::collections::HashMap;
+use std::future::{Future, ready};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use api::{Code, Error, Result, Update};
+use futures_util::TryStreamExt as _;
 use futures_util::future::join_all;
-use remote::{Folder, Models, NewRun, Place, Push, Subscription, digest, not_paired, only_in_app};
-use runner_core::ByProvider;
+use remote::{
+    Commit, Folder, Gist, Models, NewRun, Place, Push, Shipping, Subscription, ToCommit, ToPush,
+    digest, not_paired, only_in_app,
+};
+use runner_core::changes::Changes;
 use runner_core::event::{Answer, Event};
-use runner_core::model;
-use runner_core::picture::Picture;
+use runner_core::github::SITE;
+use runner_core::model::{self, Allowance};
+use runner_core::picture::{Message, Picture};
 use runner_core::tools::visible;
+use runner_core::words::sentence;
+use runner_core::{ByProvider, Provider};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use super::{AtApp, State};
+use super::State;
 use crate::db::{self, Db, now};
+use crate::ship::CHANGED;
 use crate::worktree::{Source, can_copy, soon};
-use crate::{Run, Service, Start, Status, Worktree, checked, lock};
+use crate::{Run, Service, Start, Status, Worktree, checked, committed, lock};
 
 /// How often it is noted that a phone is still there.
 const NOTED: Duration = Duration::from_secs(60);
@@ -29,9 +39,8 @@ const NOTED: Duration = Duration::from_secs(60);
 const LISTING: Duration = Duration::from_secs(5);
 /// How many folders a phone can choose from.
 const FOLDERS: usize = 20;
-/// For how many milliseconds the user may touch nothing, with the app in
-/// front, and still be there.
-const THERE: i64 = 60_000;
+/// Of how many runs, the latest, it is told what each does or said last.
+const SAY: usize = 100;
 
 pub(super) struct Runs {
     pub service: Service,
@@ -40,11 +49,68 @@ pub(super) struct Runs {
     pub name: String,
     /// Cancelled once no phone is let in any more.
     pub stop: CancellationToken,
+    pub gists: Arc<Gists>,
+}
+
+/// What each run does or said last.
+#[derive(Default)]
+pub(super) struct Gists(Mutex<HashMap<String, Known>>);
+
+#[derive(Clone)]
+struct Known {
+    /// When the run had changed by then, and whether it was at work.
+    was: (i64, bool),
+    says: Option<String>,
+}
+
+impl Gists {
+    async fn of(&self, run: &Run, db: &Db) -> Option<String> {
+        let now = (run.updated_at, at_work(run));
+        let known = lock(&self.0).get(&run.id).cloned();
+        if let Some(known) = known.as_ref().filter(|known| known.was == now) {
+            return known.says.clone();
+        }
+        let says = gist(run, db).await;
+        let says = says.or(known.and_then(|known| known.says));
+        let known = Known {
+            was: now,
+            says: says.clone(),
+        };
+        lock(&self.0).insert(run.id.clone(), known);
+        says
+    }
+}
+
+/// What `run` does now, or did or said last.
+pub(super) async fn gist(run: &Run, db: &Db) -> Option<String> {
+    // Subagents can save a lot while the run's own agent waits for them.
+    let mut last = sqlx::query_scalar(
+        "SELECT body FROM events
+         WHERE run_id = $1 AND body NOT LIKE '{\"type\":\"subagent\",%'
+            AND seq > (SELECT MAX(seq) FROM events WHERE run_id = $1) - 500
+         ORDER BY seq DESC LIMIT 50",
+    )
+    .bind(&run.id)
+    .fetch(db.pool());
+    let mut gist = Gist::new(at_work(run));
+    while let Ok(Some(body)) = last.try_next().await {
+        let body: String = body;
+        let event = serde_json::from_str(&body).ok();
+        if let Some(says) = event.and_then(|event| gist.take(&event)) {
+            return Some(says);
+        }
+    }
+    None
 }
 
 fn failed(error: impl std::fmt::Display) -> Error {
     let message = format!("Your Mac could not do that: {error:#}");
     Error::new(Code::Internal, message)
+}
+
+/// For what says by itself what the user can do about it.
+fn refused(error: anyhow::Error) -> Error {
+    Error::new(Code::BadRequest, sentence(&format!("{error:#}")))
 }
 
 impl Runs {
@@ -59,7 +125,7 @@ impl Runs {
 
     /// Start `new` in `folder`, in a copy of that as it is now, or in none.
     async fn begin(&self, folder: Option<&Path>, new: NewRun) -> anyhow::Result<()> {
-        let prompt = checked(folder, new.text.into())?;
+        let prompt = checked(folder, new.prompt)?;
         let model = new.model.trim().to_owned();
         ensure!(!model.is_empty(), "choose a model");
         let effort = self.service.effort_with(&model, new.effort.as_deref());
@@ -113,13 +179,28 @@ impl Place for Runs {
     }
 
     async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<remote::Run>>> {
-        let runs = self.service.watch_runs();
-        Ok(made(runs, |runs| runs.into_iter().map(listed).collect()))
+        let (service, gists) = (self.service.clone(), self.gists.clone());
+        let listed = move |runs: Vec<Run>| {
+            let (service, gists) = (service.clone(), gists.clone());
+            async move {
+                let mut listed = Vec::new();
+                for (at, run) in runs.into_iter().enumerate() {
+                    let says = match at < SAY {
+                        true => gists.of(&run, &service.0.db).await,
+                        false => None,
+                    };
+                    listed.push(told(run, says));
+                }
+                listed
+            }
+        };
+        Ok(made(self.service.watch_runs(), listed))
     }
 
     async fn watch_run(&self, run: &str) -> Result<mpsc::Receiver<Update>> {
         self.run(run).await?;
-        Ok(made(self.service.watch_run(run, 0), Update::from))
+        let updates = self.service.watch_run(run, 0);
+        Ok(made(updates, |update| ready(Update::from(update))))
     }
 
     async fn events(&self, run: &str) -> Result<Vec<Event>> {
@@ -203,13 +284,23 @@ impl Place for Runs {
                 self.service.set_run_effort(run, effort).await
             }
         };
-        chosen.map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))
+        chosen.map_err(refused)
     }
 
-    async fn send(&self, run: &str, text: &str) -> Result<()> {
+    async fn send(&self, run: &str, message: Message) -> Result<()> {
         self.run(run).await?;
-        let sent = self.service.send_message(run, text).await;
-        sent.map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))
+        let sent = self.service.send_message(run, message).await;
+        sent.map_err(refused)
+    }
+
+    async fn read_now(&self, run: &str) -> Result<()> {
+        self.run(run).await?;
+        self.service.read_now(run).await.map_err(failed)
+    }
+
+    async fn unsend(&self, run: &str, at: usize, text: &str) -> Result<Option<Message>> {
+        self.run(run).await?;
+        self.service.unsend(run, at, text).await.map_err(failed)
     }
 
     async fn answer(&self, run: &str, event: i64, yes: bool) -> Result<()> {
@@ -264,6 +355,75 @@ impl Place for Runs {
         Ok(())
     }
 
+    async fn rename(&self, run: &str, name: &str) -> Result<()> {
+        self.run(run).await?;
+        self.service.rename_run(run, name).await.map_err(refused)
+    }
+
+    async fn saw(&self, run: &str) -> Result<()> {
+        self.service.saw(run).await.map_err(failed)
+    }
+
+    async fn changes(&self, run: &str) -> Result<Changes> {
+        self.run(run).await?;
+        self.service.changes(run).await.map_err(refused)
+    }
+
+    async fn shipping(&self, run: &str) -> Result<Shipping> {
+        self.run(run).await?;
+        let shipping = self.service.shipping(run).await.map_err(refused)?;
+        let push = shipping.what_pushes().filter(|_| shipping.can_push());
+        let push = push.zip(shipping.branch.clone());
+        Ok(Shipping {
+            told: visible(&shipping.told()),
+            commit: shipping.can_commit().then(|| ToCommit {
+                about: visible(&shipping.what_commits()),
+                files: committed(&shipping).into_iter().cloned().collect(),
+                branch: shipping.branch_name.clone().filter(|_| shipping.copy),
+            }),
+            push: push.map(|(about, branch)| ToPush {
+                about: visible(&about),
+                branch: visible(&branch),
+                shown: pushed(&shipping),
+            }),
+            pull: compare(&shipping),
+        })
+    }
+
+    async fn commit(&self, run: &str, commit: Commit) -> Result<()> {
+        self.run(run).await?;
+        let Commit {
+            message,
+            branch,
+            files,
+        } = commit;
+        let committed = self
+            .service
+            .commit(run, &message, branch.as_deref(), &files);
+        committed.await.map(drop).map_err(refused)
+    }
+
+    async fn push_work(&self, run: &str, shown: &str) -> Result<()> {
+        self.run(run).await?;
+        let shipping = self.service.shipping(run).await.map_err(refused)?;
+        if pushed(&shipping) != shown {
+            return Err(Error::new(Code::Conflict, CHANGED));
+        }
+        // It looks once more itself.
+        let pushed = self.service.push(run, &shipping).await;
+        pushed.map(drop).map_err(refused)
+    }
+
+    async fn usage(&self) -> Vec<(Provider, Result<Allowance>)> {
+        let mine = Provider::ALL.into_iter();
+        let mine = mine.filter(|provider| self.service.signed_in(*provider));
+        let used = mine.map(async |provider| {
+            let used = self.service.limits(provider).await;
+            (provider, used.map_err(refused))
+        });
+        join_all(used).await
+    }
+
     async fn pair(&self, code: &str, name: &str, sign_in: &str) -> Result<()> {
         let code = digest(code);
         let good = lock(&self.state.code)
@@ -301,6 +461,10 @@ impl Place for Runs {
         Ok(id)
     }
 
+    async fn forget(&self, id: &str) -> Result<()> {
+        self.state.forget(id, self.pool()).await.map_err(failed)
+    }
+
     async fn gone(&self, id: &str) {
         let mut removed = self.state.removed.subscribe();
         // It comes back by itself if it was the database that failed.
@@ -320,8 +484,8 @@ impl Place for Runs {
     async fn subscribe(&self, id: &str, to: Option<&Subscription>) -> Result<()> {
         let to = to.map(serde_json::to_string).transpose().map_err(failed)?;
         // A browser that was let in anew is not told twice.
-        let kept =
-            "UPDATE phones SET push = CASE id WHEN $1 THEN $2 END WHERE id = $1 OR push = $2";
+        let kept = "UPDATE phones SET push = CASE id WHEN $1 THEN $2 END WHERE id = $1
+                    OR json_extract(push, '$.endpoint') = json_extract($2, '$.endpoint')";
         let kept = sqlx::query(kept).bind(id).bind(to);
         kept.execute(self.pool()).await.map_err(failed)?;
         Ok(())
@@ -338,17 +502,10 @@ impl Place for Runs {
         let at = now();
         let mut said = self.state.at_app.subscribe();
         loop {
-            let AtApp {
-                in_front,
-                touched_at,
-            } = *said.borrow_and_update();
-            if !in_front {
-                return false;
-            }
             // They may have left it like that.
-            let left = (touched_at + THERE - now()).clamp(0, THERE);
+            let left = said.borrow_and_update().left();
             let more = timeout(Duration::from_millis(left as u64), said.changed());
-            if more.await.is_err() {
+            if left == 0 || more.await.is_err() {
                 return false;
             }
             if said.borrow().touched_at > at {
@@ -358,12 +515,15 @@ impl Place for Runs {
     }
 }
 
-fn listed(run: Run) -> remote::Run {
+/// `run` as a phone is told of it, which `says` this.
+fn told(run: Run, says: Option<String>) -> remote::Run {
     remote::Run {
         project: run.folder().map(name).unwrap_or_default(),
         folder: short(Path::new(&run.workspace)),
         status: run.status.into(),
         asks: run.status == Status::Asking || run.status == Status::Running && run.asks.is_some(),
+        unread: run.unread && !at_work(&run),
+        says,
         id: run.id,
         title: run.title,
         model: run.model,
@@ -374,6 +534,25 @@ fn listed(run: Run) -> remote::Run {
 
 fn at_work(run: &Run) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
+}
+
+/// What pushing `shipping` would send where.
+fn pushed(shipping: &crate::Shipping) -> String {
+    digest(&format!(
+        "{:?}",
+        (&shipping.branch, &shipping.remote, &shipping.head)
+    ))
+}
+
+/// The page on GitHub to open a pull request of the work on.
+fn compare(shipping: &crate::Shipping) -> Option<String> {
+    let name = shipping.github().filter(|_| shipping.can_pull())?;
+    let (base, branch) = (shipping.base.as_ref()?, shipping.branch.as_ref()?);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    let there = [&name, base, branch]
+        .into_iter()
+        .all(|part| part.chars().all(plain));
+    there.then(|| format!("{SITE}/{name}/compare/{base}...{branch}?expand=1"))
 }
 
 /// The folders that `runs` worked in, each once, in their order. None stands
@@ -429,9 +608,9 @@ fn short(path: &Path) -> String {
 }
 
 /// What `make` makes of each that `from` gives, until either end goes.
-fn made<A: Send + 'static, B: Send + 'static>(
+fn made<A: Send + 'static, B: Send + 'static, F: Future<Output = B> + Send>(
     mut from: mpsc::Receiver<A>,
-    make: impl Fn(A) -> B + Send + 'static,
+    make: impl Fn(A) -> F + Send + 'static,
 ) -> mpsc::Receiver<B> {
     let (sender, receiver) = mpsc::channel(1);
     tokio::spawn(async move {
@@ -441,7 +620,8 @@ fn made<A: Send + 'static, B: Send + 'static>(
                 next = from.recv() => next,
             };
             let Some(next) = next else { return };
-            if sender.send(make(next)).await.is_err() {
+            let made = make(next).await;
+            if sender.send(made).await.is_err() {
                 return;
             }
         }

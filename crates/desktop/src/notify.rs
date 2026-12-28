@@ -9,13 +9,14 @@
 //! Their phone hears it from the background process, which is told here
 //! whether they are at the app, as they need not hear it twice.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gpui_kit::{App, Context, SharedString, SystemNotification, Window};
-use service::Status;
+use api::News;
+use gpui_kit::{App, Context, SystemNotification, Window};
 use service::phones::AtApp;
+use service::{Service, Status};
 
 use crate::runs::{Listed, Place, RunId};
 use crate::sidebar::now;
@@ -33,6 +34,8 @@ pub struct Notices {
     seen: HashMap<RunId, (api::Status, bool)>,
     /// The runs with news the user has not looked at, oldest first.
     unseen: Vec<RunId>,
+    /// Those their phone shows as new.
+    unread: HashSet<RunId>,
     /// Whether they are at the app, as last said.
     said: AtApp,
 }
@@ -46,22 +49,21 @@ impl Notices {
             on: !off,
             seen: HashMap::new(),
             unseen: Vec::new(),
+            unread: HashSet::new(),
             said: AtApp::default(),
         }
     }
 
     /// The runs in `list` that the user is to hear about now, if they are
     /// `away` from the app, and what of each.
-    pub fn listed<'a>(
-        &mut self,
-        list: &'a [Listed],
-        away: bool,
-    ) -> Vec<(&'a Listed, &'static str)> {
+    pub fn listed<'a>(&mut self, list: &'a [Listed], away: bool) -> Vec<(&'a Listed, News)> {
+        let unread = list.iter().filter(|run| run.unread);
+        self.unread = unread.map(|run| run.id.clone()).collect();
         let mut news = Vec::new();
         for run in list {
             let now = (run.status.into(), run.asks);
             let before = self.seen.insert(run.id.clone(), now);
-            let what = before.and_then(|before| api::news(before, now));
+            let what = before.and_then(|before| News::of(before, now));
             if let Some(what) = what.filter(|_| self.on && away) {
                 self.unseen.retain(|id| *id != run.id);
                 self.unseen.push(run.id.clone());
@@ -121,7 +123,8 @@ impl crate::app::App {
     pub(crate) fn notice(&mut self, list: &[Listed], window: &Window, cx: &mut App) {
         let away = !window.is_window_active();
         for (run, news) in self.notices.listed(list, away) {
-            tell(run, news, window, cx);
+            window.request_attention();
+            tell(run, news, self.runs.service(), cx);
         }
         self.looked(window, cx);
     }
@@ -129,22 +132,24 @@ impl crate::app::App {
     /// The user sees the run shown, and those in panes beside it, if they
     /// look at the app at all.
     pub(crate) fn looked(&mut self, window: &Window, cx: &App) {
-        if window.is_window_active()
-            && let Some(shown) = &self.shown
-        {
-            let run = shown.read(cx).run.clone();
-            self.notices.looked_at(&run);
-        }
-        if window.is_window_active() && self.split() {
-            for run in self.panes.layout.runs().flatten() {
-                self.notices.looked_at(run);
+        if window.is_window_active() {
+            for run in self.shown_runs(cx) {
+                self.notices.looked_at(&run);
             }
         }
         badge(self.notices.count());
     }
 
-    /// Say whether the user is at the app, if that is new.
-    pub(crate) fn at_app(&mut self, window: &Window) {
+    /// The run shown, and those in panes beside it.
+    fn shown_runs(&self, cx: &App) -> Vec<RunId> {
+        let shown = self.shown.iter().map(|shown| shown.read(cx).run.clone());
+        let beside = self.panes.layout.runs().flatten().cloned();
+        shown.chain(beside.filter(|_| self.split())).collect()
+    }
+
+    /// Say whether the user is at the app, if that is new, and what they see
+    /// there that their phone shows as new.
+    pub(crate) fn at_app(&mut self, window: &Window, cx: &App) {
         let in_front = window.is_window_active();
         let said = &mut self.notices.said;
         // What they do elsewhere is of no use to anyone.
@@ -158,6 +163,14 @@ impl crate::app::App {
         if differs(*said, now) {
             *said = now;
             self.runs.service().at_app(now);
+        }
+        if now.is_there() {
+            for run in self.shown_runs(cx) {
+                if self.notices.unread.remove(&run) {
+                    let service = self.runs.service().clone();
+                    tokio::spawn(async move { service.saw(&run.id).await });
+                }
+            }
         }
     }
 
@@ -176,15 +189,28 @@ impl crate::app::App {
     }
 }
 
-/// Tell the user `news` of `run`, as far as this app can.
-pub fn tell(run: &Listed, news: &'static str, window: &Window, cx: &mut App) {
-    window.request_attention();
-    cx.show_system_notification(SystemNotification {
-        tag: tag_of(&run.id).into(),
-        title: SharedString::from(run.title.clone()),
-        body: news.into(),
-        actions: Vec::new(),
+/// Tell the user `news` of `run`, with what it says to that if it is here.
+fn tell(run: &Listed, news: News, service: &Service, cx: &App) {
+    let (id, title, service) = (run.id.clone(), run.title.clone(), service.clone());
+    let tag = tag_of(&id);
+    let says = tokio::spawn(async move {
+        match id.place {
+            Place::Here => service.says(&id.id).await,
+            Place::Cloud => None,
+        }
     });
+    cx.spawn(async move |cx| {
+        let says = says.await.ok().flatten();
+        cx.update(|cx| {
+            cx.show_system_notification(SystemNotification {
+                tag: tag.into(),
+                title: title.into(),
+                body: news.told(says.as_deref()).into(),
+                actions: Vec::new(),
+            });
+        });
+    })
+    .detach();
 }
 
 /// Even when started without an app bundle, as with `cargo run`.
@@ -261,11 +287,12 @@ mod tests {
             problem: None,
             commands: Vec::new(),
             subagent_names: Default::default(),
+            unread: false,
             updated_at: 0,
         }
     }
 
-    fn told(notices: &mut Notices, list: &[Listed], away: bool) -> Vec<(String, &'static str)> {
+    fn told(notices: &mut Notices, list: &[Listed], away: bool) -> Vec<(String, News)> {
         let news = notices.listed(list, away);
         news.into_iter()
             .map(|(run, news)| (run.title.clone(), news))
@@ -294,9 +321,9 @@ mod tests {
         ];
         let news = told(&mut notices, &ended, true);
         let expected = [
-            ("a".to_owned(), "It is done."),
-            ("b".to_owned(), "It needs your answer."),
-            ("c".to_owned(), "It failed."),
+            ("a".to_owned(), News::Done),
+            ("b".to_owned(), News::Asks),
+            ("c".to_owned(), News::Failed),
         ];
         assert_eq!(news, expected);
         assert_eq!(notices.count(), 3);
@@ -319,7 +346,7 @@ mod tests {
             ..run("b", Place::Cloud, Status::Running)
         };
         let asks = [asks, again[1].clone()];
-        let expected = [("b".to_owned(), "It needs your answer.")];
+        let expected = [("b".to_owned(), News::Asks)];
         assert_eq!(told(&mut notices, &asks, true), expected);
         assert_eq!(notices.count(), 2);
         let idle = [run("b", Place::Cloud, Status::Asking), again[1].clone()];

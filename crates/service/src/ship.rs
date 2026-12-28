@@ -12,11 +12,13 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use runner_core::github::SITE;
 use runner_core::tools::visible;
 
 use crate::Service;
 use crate::changes::{keep, names, repo_of, whose};
 use crate::git::{self, Repo, Scratch, git, output, text};
+use crate::moving::https_of;
 
 /// How long a push may take.
 const PUSH_TIME: Duration = Duration::from_secs(120);
@@ -67,7 +69,113 @@ pub struct Remote {
 }
 
 /// What the user is told when what they were shown is no longer so.
-const CHANGED: &str = "This has changed since you looked. Look at it again.";
+pub(crate) const CHANGED: &str = "This has changed since you looked. Look at it again.";
+
+impl Shipping {
+    /// Where the work is, in a line.
+    pub fn told(&self) -> String {
+        let Some(branch) = &self.branch else {
+            return "On no branch yet".into();
+        };
+        let Some(remote) = &self.remote else {
+            return format!("On {branch}");
+        };
+        let name = &remote.name;
+        match self.ahead {
+            Some(0) => format!("On {branch}, all pushed to {name}"),
+            Some(1) => format!("On {branch}, 1 commit not pushed to {name}"),
+            Some(many) => format!("On {branch}, {many} commits not pushed to {name}"),
+            None => format!("On {branch}, not pushed to {name} yet"),
+        }
+    }
+
+    /// Whether there is something to commit, which comes before the rest.
+    pub fn can_commit(&self) -> bool {
+        self.changed.len() > self.left.len()
+    }
+
+    pub fn can_push(&self) -> bool {
+        let there = self.branch.is_some() && self.remote.is_some();
+        there && self.ahead != Some(0) && !self.can_commit()
+    }
+
+    /// Whether a pull request can be made of the branch, on [`Self::github`].
+    pub fn can_pull(&self) -> bool {
+        // Not from a fork, where it would be opened in the fork.
+        let follows = self.remote.as_ref().is_some_and(|remote| remote.follows);
+        follows
+            && self.ahead == Some(0)
+            && self.branch != self.base
+            && !self.can_commit()
+            && self.github().is_some()
+    }
+
+    /// The repository on GitHub the work is pushed to, such as `acme/web`.
+    pub fn github(&self) -> Option<String> {
+        let url = https_of(self.remote.as_ref()?.urls.first()?)?;
+        let name = url.strip_prefix(SITE)?.strip_prefix('/')?;
+        Some(name.to_owned())
+    }
+
+    /// What the user is told before committing.
+    pub fn what_commits(&self) -> String {
+        let who = match &self.author {
+            Some(author) => format!("as {author}"),
+            None => "as you, once Git knows your name and email".into(),
+        };
+        let mut words = match self.copy {
+            true => format!(
+                "Commits all of the copy’s work to the branch below, {who}. Your own folder \
+                 stays as it is."
+            ),
+            false => {
+                let files = match committed(self).len() {
+                    1 => "1 file".to_owned(),
+                    many => format!("{many} files"),
+                };
+                let branch = self.branch.as_deref().unwrap_or("what is checked out");
+                format!("Commits {files} the run changed to {branch} in your folder, {who}.")
+            }
+        };
+        if !self.left.is_empty() {
+            words.push_str(&format!(
+                " {} also had changes that are not the run's alone, yours or another run's, so \
+                 they are left for you to commit.",
+                self.left.join(", ")
+            ));
+        }
+        words.push_str(
+            " Your Git hooks do not run, as they could start what the agent changed outside its \
+             limits.",
+        );
+        if self.signs {
+            words.push_str(" You have Git sign your commits, but this one is not signed.");
+        }
+        words
+    }
+
+    /// What the user is told before pushing, if there is something to push.
+    pub fn what_pushes(&self) -> Option<String> {
+        let (branch, remote) = (self.branch.as_ref()?, self.remote.as_ref()?);
+        let commits = match self.ahead {
+            Some(1) => "1 commit on ".to_owned(),
+            Some(many) => format!("{many} commits on "),
+            None => String::new(),
+        };
+        let at = match &remote.urls[..] {
+            [one] => format!("at {one}"),
+            all => format!("at each of {}", all.join(", ")),
+        };
+        let head = self.head.as_deref().unwrap_or_default();
+        let head = &head[..head.len().min(8)];
+        Some(format!(
+            "Sends {commits}{branch}, as at commit {head}, to the branch {} on {}, {at}. It uses \
+             your own Git sign-in, but your Git hooks do not run, so a pre-push hook does not \
+             either.",
+            remote.branch, remote.name
+        ))
+    }
+}
 
 impl Service {
     /// Where the work of `run` stands now.
@@ -489,7 +597,7 @@ async fn entries(repo: &Repo, tree: &str, files: &[&String]) -> Result<Vec<u8>> 
 
 #[cfg(test)]
 mod tests {
-    use super::hidden;
+    use super::{Remote, Shipping, hidden};
 
     #[test]
     fn an_address_is_shown_without_its_password() {
@@ -500,5 +608,86 @@ mod tests {
         assert_eq!(hidden("git@github.com:a/b.git"), "git@github.com:a/b.git");
         assert_eq!(hidden("ssh://git@host:22/a"), "ssh://host:22/a");
         assert_eq!(hidden("/srv/git/web.git"), "/srv/git/web.git");
+    }
+
+    #[test]
+    fn what_goes_where_is_said_before_committing() {
+        let mut shipping = Shipping {
+            branch: Some("feature".into()),
+            author: Some("Ada <ada@example.com>".into()),
+            changed: vec!["README.md".into(), "a.rs".into(), "b.rs".into()],
+            left: vec!["README.md".into()],
+            ..Shipping::default()
+        };
+        let words = shipping.what_commits();
+        assert!(
+            words.starts_with("Commits 2 files the run changed to feature"),
+            "{words}"
+        );
+        assert!(words.contains("as Ada <ada@example.com>"), "{words}");
+        assert!(
+            words.contains("README.md also had changes that are not the run's alone"),
+            "{words}"
+        );
+        assert!(words.contains("hooks do not run"), "{words}");
+        shipping.copy = true;
+        shipping.left.clear();
+        assert!(
+            shipping
+                .what_commits()
+                .contains("all of the copy’s work to the branch below")
+        );
+        shipping.signs = true;
+        assert!(shipping.what_commits().contains("this one is not signed"));
+    }
+
+    #[test]
+    fn what_goes_where_is_said_before_pushing() {
+        let mut shipping = Shipping {
+            branch: Some("feature".into()),
+            head: Some("0123456789abcdef".into()),
+            base: Some("main".into()),
+            ahead: Some(1),
+            ..Shipping::default()
+        };
+        assert_eq!(
+            (shipping.told(), shipping.can_push()),
+            ("On feature".into(), false)
+        );
+        assert_eq!(shipping.what_pushes(), None);
+        shipping.remote = Some(Remote {
+            name: "origin".into(),
+            urls: vec!["git@github.com:acme/web.git".into()],
+            branch: "feature".into(),
+            follows: true,
+        });
+        assert!(shipping.can_push() && !shipping.can_pull());
+        assert_eq!(shipping.told(), "On feature, 1 commit not pushed to origin");
+        assert_eq!(shipping.github().as_deref(), Some("acme/web"));
+        let words = shipping.what_pushes().unwrap();
+        assert!(words.starts_with("Sends 1 commit on feature, as at commit 01234567, to the branch feature on origin, at git@github.com:acme/web.git"), "{words}");
+        assert!(words.contains("pre-push hook does not"), "{words}");
+
+        // What is not committed yet comes first.
+        shipping.changed = vec!["a.rs".into()];
+        assert!(shipping.can_commit() && !shipping.can_push());
+        shipping.changed.clear();
+        shipping.ahead = Some(0);
+        assert!(shipping.can_pull() && !shipping.can_push());
+        assert_eq!(shipping.told(), "On feature, all pushed to origin");
+        shipping.base = Some("feature".into());
+        assert!(
+            !shipping.can_pull(),
+            "it would be from the branch to itself"
+        );
+
+        let urls = &mut shipping.remote.as_mut().unwrap().urls;
+        urls.push("https://gitlab.com/acme/web".into());
+        let words = shipping.what_pushes().unwrap();
+        assert!(
+            words.contains("at each of git@github.com:acme/web.git, https://gitlab.com/acme/web")
+        );
+        shipping.remote.as_mut().unwrap().urls.remove(0);
+        assert_eq!(shipping.github(), None);
     }
 }

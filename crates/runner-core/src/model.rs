@@ -82,6 +82,75 @@ impl From<Limits> for Allowance {
     }
 }
 
+impl Allowance {
+    /// Each window over which use is counted, with what it is called.
+    pub fn windows(&self) -> impl Iterator<Item = (String, &Window)> {
+        let plan = self.limits.windows.iter();
+        let plan = plan.map(|window| (window_name(window.minutes), window));
+        let named = self.named.iter().map(|(name, window)| {
+            let name = match window.minutes {
+                Some(_) => format!("{name} · {}", window_name(window.minutes)),
+                None => name.clone(),
+            };
+            (name, window)
+        });
+        plan.chain(named)
+    }
+
+    /// Why nothing more can be asked for now, if so.
+    pub fn reached(&self) -> Option<String> {
+        if !self.limits.reached {
+            return None;
+        }
+        let full = self.limits.windows.iter().filter(|w| w.is_full());
+        let resets = full.filter_map(|window| window.resets_at).max();
+        Some(match (&self.why, resets.and_then(when)) {
+            (Some(why), _) => why.clone(),
+            (None, Some(at)) => format!("The limit is reached. It resets at {at}."),
+            (None, None) => "The limit is reached.".into(),
+        })
+    }
+
+    /// What is left of the credits, and whether they are being used now.
+    pub fn credits_left(&self) -> Option<String> {
+        let credits = self.credits.clone()?;
+        let used_up = self.limits.windows.iter().any(Window::is_full);
+        Some(match used_up && !self.limits.reached {
+            true => format!("{credits} Runs use them until the limit resets."),
+            false => credits,
+        })
+    }
+}
+
+impl Window {
+    fn is_full(&self) -> bool {
+        self.used_percent >= 100.0
+    }
+}
+
+/// What a window of `minutes` is called.
+fn window_name(minutes: Option<i64>) -> String {
+    let Some(minutes) = minutes.filter(|minutes| *minutes > 0) else {
+        return "Plan".into();
+    };
+    let count = |n: i64, one: &str| match n {
+        1 => format!("1 {one}"),
+        _ => format!("{n} {one}s"),
+    };
+    // ChatGPT's can be a few minutes off, which Codex allows for too.
+    let about = |length: i64| (minutes - length).abs() * 20 <= length;
+    match minutes {
+        _ if about(300) => "5 hours".into(),
+        _ if about(1_440) => "Day".into(),
+        _ if about(10_080) => "Week".into(),
+        _ if about(43_200) => "Month".into(),
+        _ if about(525_600) => "Year".into(),
+        _ if minutes % 1_440 == 0 => count(minutes / 1_440, "day"),
+        _ if minutes % 60 == 0 => count(minutes / 60, "hour"),
+        _ => count(minutes, "minute"),
+    }
+}
+
 /// `text` with links to the web pages cited for it that it does not link to
 /// itself. Only to show: the model is sent its own words again.
 fn with_sources(mut text: String, choice: &[AssistantContent]) -> String {
@@ -579,6 +648,63 @@ pub async fn limits<F: Future<Output = Result<AuthContext>>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_called_by_how_long_it_is() {
+        for (minutes, name) in [
+            (Some(300), "5 hours"),
+            (Some(299), "5 hours"),
+            (Some(10_080), "Week"),
+            (Some(10_081), "Week"),
+            (Some(1_440), "Day"),
+            (Some(4_320), "3 days"),
+            (Some(43_800), "Month"),
+            (Some(525_600), "Year"),
+            (Some(120), "2 hours"),
+            (Some(90), "90 minutes"),
+            (None, "Plan"),
+        ] {
+            assert_eq!(window_name(minutes), name);
+        }
+    }
+
+    #[test]
+    fn what_is_left_names_each_limit_and_says_when_credits_are_used() {
+        let window = |minutes, used_percent| Window {
+            minutes,
+            used_percent,
+            resets_at: None,
+        };
+        let mut left = Allowance {
+            limits: Limits {
+                windows: vec![window(Some(300), 40.0)],
+                ..Limits::default()
+            },
+            named: vec![
+                ("Fast model".into(), window(Some(10_080), 5.0)),
+                ("Monthly credits".into(), window(None, 32.0)),
+            ],
+            credits: Some("12 credits left.".into()),
+            why: None,
+        };
+        let names: Vec<String> = left.windows().map(|(name, _)| name).collect();
+        assert_eq!(names, ["5 hours", "Fast model · Week", "Monthly credits"]);
+        assert_eq!(left.credits_left().unwrap(), "12 credits left.");
+        assert_eq!(left.reached(), None);
+        left.limits.windows[0].used_percent = 100.0;
+        assert_eq!(
+            left.credits_left().unwrap(),
+            "12 credits left. Runs use them until the limit resets."
+        );
+        // Not if something else holds everything up.
+        left.limits.reached = true;
+        assert_eq!(left.credits_left().unwrap(), "12 credits left.");
+        assert_eq!(left.reached().unwrap(), "The limit is reached.");
+        left.limits.windows[0].resets_at = Some(1_700_000_000);
+        assert!(left.reached().unwrap().contains("It resets at "));
+        left.why = Some("Your plan ended.".into());
+        assert_eq!(left.reached().unwrap(), "Your plan ended.");
+    }
 
     #[test]
     fn there_is_a_way_back_to_an_account_whose_list_did_not_come_through() {

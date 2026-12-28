@@ -210,22 +210,56 @@ impl Status {
     }
 }
 
-/// What the user is to hear of a run, if anything: `before` and `now` say how
-/// it was and is, and whether it asks them something. It has to have been at
-/// work, and then to end by itself or to ask what it did not ask already.
-pub fn news(before: (Status, bool), now: (Status, bool)) -> Option<&'static str> {
-    let ((Status::Running, asked), (status, asks)) = (before, now) else {
-        return None;
-    };
-    match status {
-        // Told when it asked, while its subagents went on.
-        _ if asks => (!asked).then_some("It needs your answer."),
-        Status::Done => Some("It is done."),
-        Status::Failed => Some("It failed."),
-        Status::Interrupted => Some("It stopped unexpectedly."),
-        Status::Limit => Some("It stopped, as it kept repeating the same step."),
-        // The user stopped or moved it, or it is still at work.
-        Status::Asking | Status::Stopped | Status::Moved | Status::Running => None,
+/// What the user is to hear of a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum News {
+    Asks,
+    Done,
+    Failed,
+    Interrupted,
+    Limit,
+}
+
+impl News {
+    /// What there is to hear, if anything: `before` and `now` say how it was
+    /// and is, and whether it asks the user something. It has to have been at
+    /// work, and then to end by itself or to ask what it did not ask already.
+    pub fn of(before: (Status, bool), now: (Status, bool)) -> Option<Self> {
+        let ((Status::Running, asked), (status, asks)) = (before, now) else {
+            return None;
+        };
+        match status {
+            // Told when it asked, while its subagents went on.
+            _ if asks => (!asked).then_some(Self::Asks),
+            Status::Done => Some(Self::Done),
+            Status::Failed => Some(Self::Failed),
+            Status::Interrupted => Some(Self::Interrupted),
+            Status::Limit => Some(Self::Limit),
+            // The user stopped or moved it, or it is still at work.
+            Status::Asking | Status::Stopped | Status::Moved | Status::Running => None,
+        }
+    }
+
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Asks => "Needs your answer.",
+            Self::Done => "Done.",
+            Self::Failed => "Failed.",
+            Self::Interrupted => "Stopped unexpectedly.",
+            Self::Limit => "Stopped, as it kept repeating the same step.",
+        }
+    }
+
+    /// The same with what the run `says`: what it wants to do, what it answered
+    /// or why it ended. One that was cut off has said nothing to that.
+    pub fn told(self, says: Option<&str>) -> String {
+        let words = self.words();
+        match says.filter(|_| self != Self::Interrupted) {
+            // It often starts with the same words.
+            Some(says) if says.starts_with(words.trim_end_matches('.')) => says.into(),
+            Some(says) => format!("{words} {says}"),
+            None => words.into(),
+        }
     }
 }
 
@@ -999,6 +1033,46 @@ mod tests {
         }
         let json = serde_json::to_string(&Update::Live(Live::Text("x".into()))).unwrap();
         assert_eq!(json, r#"{"live":{"type":"text","text":"x"}}"#);
+    }
+
+    #[test]
+    fn the_user_hears_what_became_of_a_run_and_what_it_says() {
+        let works = (Status::Running, false);
+        let asks = (Status::Running, true);
+        for (before, now, news) in [
+            (works, asks, Some(News::Asks)),
+            (works, (Status::Asking, true), Some(News::Asks)),
+            (works, (Status::Done, false), Some(News::Done)),
+            (works, (Status::Limit, false), Some(News::Limit)),
+            // It asked that before, or was stopped by the user.
+            (asks, (Status::Asking, true), None),
+            (works, (Status::Stopped, false), None),
+            (works, works, None),
+            // It was at rest.
+            ((Status::Failed, false), (Status::Done, false), None),
+        ] {
+            assert_eq!(News::of(before, now), news, "{before:?} {now:?}");
+        }
+        for (news, says, told) in [
+            (News::Done, None, "Done."),
+            (
+                News::Done,
+                Some("Round is right now."),
+                "Done. Round is right now.",
+            ),
+            (News::Done, Some("Done: it is right."), "Done: it is right."),
+            (
+                News::Asks,
+                Some("Wants to run make"),
+                "Needs your answer. Wants to run make",
+            ),
+            (News::Failed, Some("No network"), "Failed. No network"),
+            (News::Interrupted, Some("Ran make"), "Stopped unexpectedly."),
+        ] {
+            assert_eq!(news.told(says), told);
+        }
+        let limit = runner_core::words::over(&Outcome::Limit);
+        assert_eq!(News::Limit.told(Some(&limit)), limit);
     }
 
     #[test]
