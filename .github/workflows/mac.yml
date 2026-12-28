@@ -1,0 +1,29 @@
+# Apart from ci, so that ci can pass when GitHub has no Mac free. It then gives
+# up on this after 15 minutes. A release waits for that, and goes out unless the
+# tests ran and failed.
+name: mac
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: '0'
+  # Each test can start several runtimes, shells and child processes.
+  RUST_TEST_THREADS: '2'
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --no-fail-fast
+      - name: Test installation and update signing with a key for tests
+        run: dev/mac

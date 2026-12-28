@@ -34,7 +34,8 @@ Run these before you say that something is done, and report what they said:
 - The tests start sandboxes of their own, which no sandbox allows inside it. In gratefulagents, run `cargo test` with `sandbox_permissions` set to `no_sandbox`. The reviewer decides, and the user can allow it for good.
 - Without `TEST_DATABASE_URL` the database suites are ignored. `dev/postgres cargo test --locked -p server` runs them on a fresh, private Postgres and removes it afterward.
 - In tests import only what is needed from `gpui_kit`, as its `test` macro hides Rust's.
-- CI runs on branch pushes, pull requests and by hand. Only a passing push to `main` in `gratefulagents/gratefulagents` publishes a tag, the Mac app and the container images. If GitHub has no Mac free, the user can publish from their own with `deploy/release`, for Apple silicon only.
+- CI runs on branch pushes, pull requests and by hand. Only a passing push to `main` in `gratefulagents/gratefulagents` publishes a tag, the Mac app and the container images. All of it is built on Linux, as GitHub often has no Mac free. The tests on a Mac run apart, in `mac.yml`: a release waits for them and stops if they fail, but goes out if GitHub finds no Mac. The user can also publish from their own Mac with `deploy/release`.
+- `deploy/mac/build` builds the Mac app on Linux without Apple's SDK, which may only be used on Macs. An Apple framework that the app didn't use before needs a line there, and a new version of GPUI a new header (see `deploy/mac/rustc`). CI's `desktop` job fails until then.
 
 ## Working on gratefulagents from gratefulagents
 `make help` lists the local checks. `make dogfood` runs them together on a graphical Mac. For the exact commands to run separately in the harness, debugging, and how to inspect the app without touching the user's data, see [the dogfood skill](.agents/skills/dogfood/SKILL.md).
