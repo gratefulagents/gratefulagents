@@ -753,6 +753,7 @@ fn by_runner(event: &Event) -> bool {
             | Event::Browsed { .. }
             | Event::ToolResult { .. }
             | Event::Reported { .. }
+            | Event::CommandOutput { .. }
             | Event::CommandEnded { .. }
             | Event::Answered {
                 by: Answerer::Reviewer,
@@ -807,8 +808,8 @@ pub struct LiveItem(#[serde(with = "LiveForm")] pub Live);
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeftRunning {
     pub commands: Vec<String>,
-    /// One ended by itself that the run's agent does not know of: if its turn
-    /// is done, the run is set going again for this runner.
+    /// A command exited or a monitor has new output. If the turn is done,
+    /// set it going again for this runner. Keep the original wire name.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ended: bool,
 }

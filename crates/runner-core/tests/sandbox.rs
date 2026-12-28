@@ -290,6 +290,41 @@ async fn our_data_stays_shut_in_a_project_that_contains_it() {
 }
 
 #[tokio::test]
+async fn monitors_follow_the_same_rules_as_shell() {
+    let mut fixture = Fixture::new();
+    for permissions in ["require_escalated", "no_sandbox"] {
+        let args = json!({"command": "cargo test", "sandbox_permissions": permissions, "justification": "May I?"});
+        let shell = call("shell", args.clone());
+        let monitor = call("monitor", args);
+        let asked = fixture.tools.question(&shell).unwrap();
+        let watch = fixture.tools.question(&monitor).unwrap();
+        assert_eq!((asked.scope, asked.reason), (watch.scope, watch.reason));
+        assert_eq!(
+            runner_core::rules::always(&shell),
+            runner_core::rules::always(&monitor)
+        );
+    }
+    fixture.tools.rules = runner_core::rules::offer("cargo test", true).unwrap();
+    let covered = call(
+        "monitor",
+        json!({"command":"cargo test -p api", "sandbox_permissions":"no_sandbox"}),
+    );
+    assert!(fixture.tools.question(&covered).is_none());
+    if ENFORCED {
+        let args = json!({"command":"echo x > ../other/new.txt"});
+        let (status, output) = fixture.run("monitor", args, Reach::Sandbox).await;
+        assert_eq!(status, ToolStatus::Running, "{output}");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.tools.commands.news(),
+        )
+        .await
+        .unwrap();
+        assert!(!fixture.path("other/new.txt").exists());
+    }
+}
+
+#[tokio::test]
 async fn an_allowed_command_runs_with_the_users_permissions() {
     let fixture = Fixture::new();
     let arguments = json!({

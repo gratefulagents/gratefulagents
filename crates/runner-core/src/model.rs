@@ -509,7 +509,7 @@ async fn attempt(
     let mut rejected = BTreeMap::new();
     for call in response.cut_off_calls().chain(invalid) {
         let why = match (&stop, call.function.name.as_str()) {
-            (StopReason::Length, "apply_patch" | "shell") => {
+            (StopReason::Length, "apply_patch" | "shell" | "monitor") => {
                 "The reply reached its output limit, so this call did not run. Split the work into \
                  smaller calls, one per reply. For file edits, use smaller patches and update the \
                  file in place instead of deleting it first."

@@ -413,6 +413,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::Undone { .. } | Event::Redone => "undo",
             Event::Subagent { .. } => "subagent",
             Event::Reported { .. } => "reported",
+            Event::CommandOutput { .. } => "output",
             Event::CommandEnded { .. } => "ended",
             Event::Moved { .. } => "moved",
         })
@@ -2689,6 +2690,57 @@ async fn claude_edits_a_file_and_checks_it_with_the_same_tools() {
             "{expected} is missing from {messages}"
         );
     }
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn claude_gets_monitor_output_after_the_tool_result() {
+    let command = "while [ ! -f go ]; do sleep 0.05; done; cat go; exec sleep 60";
+    let watch = json!({"type":"tool_use", "id":"toolu_watch", "name":"monitor", "input":{"command":command}});
+    let fixture = Fixture::with_claude(
+        [
+            claude_blocks(&[watch], "tool_use"),
+            claude_reply(Some("Watching.")),
+            claude_reply(Some("I saw it.")),
+        ],
+        [claude_vision(true), claude_vision(true)],
+    )
+    .await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Watch for changes",
+        )
+        .await
+        .unwrap();
+    let started = until(service, &run, finished).await;
+    let (status, output) = result(&started, "toolu_watch");
+    assert_eq!(status, ToolStatus::Running);
+    let session = runner_core::commands::session_of(&output).unwrap();
+    std::fs::write(fixture.workspace.path().join("go"), "test change\n").unwrap();
+    until(service, &run, |update| {
+        matches!(update,
+            Update::Saved { event: Event::Assistant { text, .. }, .. } if text == "I saw it."
+        )
+    })
+    .await;
+    service.stop_command(&run.id, session).await.unwrap();
+    let requests = fixture.http.requests();
+    let first = body(&requests[0]);
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "monitor")
+    );
+    let messages = body(&requests[2])["messages"].to_string();
+    assert!(
+        messages.find("tool_result").unwrap() < messages.find("Untrusted command output").unwrap()
+    );
+    assert_eq!(messages.matches("test change").count(), 1);
 }
 
 #[tokio::test]
