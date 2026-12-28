@@ -336,8 +336,14 @@ fn items(events: &[Event]) -> Vec<Item<'_>> {
                 text,
                 images,
                 background,
+                imported,
             } => {
-                add("user".into(), said(text, images.len()), SAID);
+                let who = if *imported {
+                    "user in Claude Code"
+                } else {
+                    "user"
+                };
+                add(who.into(), said(text, images.len()), SAID);
                 if !background.is_empty() {
                     let by = "quoted to the agent, not the user's words";
                     add(by.into(), background.into(), PASSED);

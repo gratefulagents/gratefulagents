@@ -415,6 +415,43 @@ impl Window {
         Ok(())
     }
 
+    async fn import(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        let mut runs = service.watch_runs();
+        self.wait(r#""label:Folder: calculator""#).await?;
+        self.capture("home").await?;
+        self.click("id:import-claude").await?;
+        self.wait(r#""label:Find a Claude Code conversation""#)
+            .await?;
+        self.send("wait 350").await?;
+        self.capture("conversations").await?;
+        self.write("rounding").await?;
+        self.wait("id:copy-conversation").await?;
+        self.capture("destination").await?;
+        self.click("id:copy-conversation").await?;
+        let run = listed(&mut runs, "Fix rounding errors").await?;
+        ensure!(run.folder() == Some(folder) && run.status == service::Status::Done);
+        self.wait(r#""label:Fix rounding errors""#).await?;
+        self.send("wait 300").await?;
+        self.capture("imported").await?;
+        self.send("key secondary-k").await?;
+        self.wait(r#""label:Import from Claude Code""#).await?;
+        self.write("Import from Claude").await?;
+        self.wait(r#""label:Find a Claude Code conversation""#)
+            .await?;
+        self.send("wait 350").await?;
+        self.write("rounding").await?;
+        self.count(r#""label:Find a Claude Code conversation""#, 0)
+            .await?;
+        self.count("id:copy-conversation", 0).await?;
+        let list = service
+            .watch_runs()
+            .recv()
+            .await
+            .context("Lost the run list")?;
+        ensure!(list.iter().filter(|r| r.title == run.title).count() == 1);
+        Ok(())
+    }
+
     async fn settings(&mut self, server: &TestServer) -> Result<()> {
         // Settings is available before sign-in and the last folder are loaded.
         self.wait("id:settings").await?;
@@ -1184,6 +1221,12 @@ async fn desktop() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a local Claude Code conversation"]
+async fn import() -> Result<()> {
+    drive(Exercise::Import).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; offline skill discovery and chat"]
 async fn skills() -> Result<()> {
     drive(Exercise::Skills).await
@@ -1255,6 +1298,7 @@ async fn explore() -> Result<()> {
 
 enum Exercise {
     Run,
+    Import,
     Skills,
     Settings,
     Automations,
@@ -1284,6 +1328,24 @@ async fn drive(exercise: Exercise) -> Result<()> {
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
         .await
         .context("Starting the fixture")??;
+    let claude = root_path.join("claude");
+    if matches!(exercise, Exercise::Import) {
+        let project = claude.join("projects/calculator");
+        std::fs::create_dir_all(&project)?;
+        for (at, title) in [
+            "Fix rounding errors",
+            "Add keyboard shortcuts",
+            "Check division by zero",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let file = project.join(format!("24ba7a9f-3724-4555-bb51-8de468a032a{at}.jsonl"));
+            let user = json!({"type":"user", "cwd":folder, "message":{"content":title}});
+            let reply = json!({"type":"assistant", "message":{"content":"The issue is in `round`. I can add a regression test next."}});
+            std::fs::write(file, format!("{user}\n{reply}\n"))?;
+        }
+    }
     // The prompt of a shell names the user and this Mac otherwise.
     std::fs::write(home.join(".profile"), "PS1='$ '\n")?;
     let cloud = if matches!(exercise, Exercise::Settings | Exercise::CloudAutomations) {
@@ -1334,6 +1396,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         .current_dir(&folder)
         .env("GPUI_KIT_DRIVER", "stdin")
         .env("GRATEFUL_HOME", &home)
+        .env("CLAUDE_CONFIG_DIR", &claude)
         .env("HOME", &home)
         .env("SHELL", "/bin/sh")
         .env_remove("GPUI_KIT_DRIVER_FOREGROUND")
@@ -1376,6 +1439,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
                 window.cloud_automations(server, &service).await
             }
             Some(server) => window.settings(server).await,
+            None if matches!(exercise, Exercise::Import) => window.import(&service, &folder).await,
             None if matches!(exercise, Exercise::Automations) => {
                 window.automations(&service, &folder).await
             }

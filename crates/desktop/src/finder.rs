@@ -21,6 +21,7 @@ pub struct Chosen(pub Option<Goal>);
 #[derive(Clone, Debug, PartialEq)]
 pub enum Goal {
     New,
+    Claude,
     Plugins,
     Cloud,
     Run(RunId),
@@ -56,6 +57,7 @@ fn found<'a>(runs: &'a [Listed], query: &str) -> (Vec<&'a Listed>, Vec<(Goal, &'
     });
     let places = [
         (Goal::New, "New run"),
+        (Goal::Claude, crate::import::LABEL),
         (Goal::Plugins, "Plugins"),
         (Goal::Cloud, "Cloud"),
     ];
@@ -127,6 +129,7 @@ impl Render for Finder {
                             .map(|hint| hint.appearance(false));
                         CommandItem::new().label(name).child(move |_, cx| {
                             let icon = match goal {
+                                Goal::Claude => Icon::new(Extra::FileInput),
                                 Goal::Plugins => Icon::new(Extra::Plug),
                                 Goal::Cloud => settings::cloud_icon(),
                                 _ => Icon::new(Extra::SquarePen),

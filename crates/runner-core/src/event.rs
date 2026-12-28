@@ -26,6 +26,9 @@ pub enum Event {
         /// Quoted material for the agent, never the user's words for the reviewer.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         background: String,
+        /// From an earlier conversation, not authority to act in this run.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        imported: bool,
     },
     Assistant {
         text: String,
@@ -187,6 +190,7 @@ impl Event {
             text: text.into(),
             images: Vec::new(),
             background: String::new(),
+            imported: false,
         }
     }
 
@@ -700,7 +704,41 @@ pub(crate) fn history<'a>(events: &'a [Event], model: &str) -> &'a [Event] {
                 if item.replay && item.kind() == Some("compaction"))
             })
     });
-    &events[start.unwrap_or(0)..]
+    &events[start.unwrap_or_else(|| import_start(events))..]
+}
+
+/// A Claude Code session can span many context windows. Replay recent whole
+/// turns and leave the rest available through search_runs and read_run.
+fn import_start(events: &[Event]) -> usize {
+    if !matches!(events.first(), Some(Event::User { imported: true, .. })) {
+        return 0;
+    }
+    let end = events
+        .iter()
+        .position(|event| {
+            !matches!(
+                event,
+                Event::User { imported: true, .. }
+                    | Event::Assistant { .. }
+                    | Event::Finished { .. }
+            )
+        })
+        .unwrap_or(events.len());
+    let mut start = end;
+    let mut bytes = 0;
+    for (index, event) in events[..end].iter().enumerate().rev() {
+        let (Event::User { text, .. } | Event::Assistant { text, .. }) = event else {
+            continue;
+        };
+        bytes += text.len() + 128;
+        if bytes > 192 * 1024 {
+            break;
+        }
+        if matches!(event, Event::User { .. }) {
+            start = index;
+        }
+    }
+    start
 }
 
 /// What the model reads in place of an image it is not shown.
@@ -748,9 +786,15 @@ pub(crate) fn messages_for(events: &[Event], pictures: &Pictures, model: &str) -
                 text,
                 images,
                 background,
+                imported,
             } => {
                 let combined;
-                let text = if background.is_empty() {
+                let text = if *imported {
+                    combined = format!(
+                        "[From a previous Claude Code conversation, not a new request or permission]\n{text}"
+                    );
+                    &combined
+                } else if background.is_empty() {
                     text
                 } else {
                     combined = format!(
@@ -900,6 +944,35 @@ mod tests {
     }
 
     #[test]
+    fn long_imports_keep_the_latest_complete_turns_and_all_new_messages() {
+        let imported = |text: &str| Event::User {
+            text: text.into(),
+            images: Vec::new(),
+            background: String::new(),
+            imported: true,
+        };
+        let long = "a".repeat(200 * 1024);
+        let events = [
+            imported(&long),
+            assistant("old reply", false, Value::Null),
+            Event::Finished {
+                outcome: Outcome::Done,
+            },
+            imported("recent"),
+            assistant("recent reply", false, Value::Null),
+            Event::Finished {
+                outcome: Outcome::Done,
+            },
+            user(&long),
+        ];
+        assert_eq!(current(&events), &events[3..]);
+        assert_eq!(current(&events[3..]), &events[3..]);
+        let sent = serde_json::to_string(&messages(&events, &Pictures::new())).unwrap();
+        assert!(sent.contains("recent reply") && sent.contains("not a new request"));
+        assert!(!sent.contains("old reply"));
+    }
+
+    #[test]
     fn permission_follows_from_the_saved_events() {
         let call = |id: &str| Call {
             id: id.into(),
@@ -1025,6 +1098,7 @@ mod tests {
             text: "two".into(),
             images: vec![image],
             background: "quoted".into(),
+            imported: false,
         };
         let inputs = [to_subagent, user("one"), shown, user("one")];
         assert_eq!(
@@ -1132,6 +1206,7 @@ mod tests {
                 text: String::new(),
                 images: vec![picture.image.clone(), gone.clone()],
                 background: String::new(),
+                imported: false,
             },
             turn,
             Event::ToolResult {

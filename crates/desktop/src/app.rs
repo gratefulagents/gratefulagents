@@ -1103,6 +1103,7 @@ impl App {
             window,
             |this, _, Chosen(goal): &Chosen, window, cx| match goal {
                 Some(Goal::New) => this.new_run(window, cx),
+                Some(Goal::Claude) => this.import_claude(window, cx),
                 Some(Goal::Run(run)) => this.show(Some(run.clone()), window, cx),
                 Some(Goal::Plugins) => this.show_plugins(window, cx),
                 Some(Goal::Cloud) => this.show_cloud(window, cx),
@@ -1681,6 +1682,19 @@ impl App {
             .gap_1()
             .child(places)
             .children(here)
+            .when(place == Place::Here, |this| {
+                this.child(div().flex_1()).child(
+                    Button::new("import-claude")
+                        .ghost()
+                        .small()
+                        .icon(Extra::FileInput)
+                        .label(crate::import::LABEL)
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.import_claude(window, cx)),
+                        ),
+                )
+            })
             .when(place == Place::Cloud, |this| {
                 this.child(div().flex_1().min_w_0().child(self.repository.clone()))
             })

@@ -1415,6 +1415,7 @@ async fn an_image_stays_with_its_run_until_that_is_deleted() {
         text: String::new(),
         images: vec![red().image],
         background: String::new(),
+        imported: false,
     };
     assert_eq!(saved(&updates)[3], &sent);
     assert_eq!(fixture.http.models.requests().len(), 1);
@@ -2855,6 +2856,116 @@ fn signed_in_to_claude(home: &Path) {
         .to_string(),
     )
     .unwrap();
+}
+
+#[tokio::test]
+async fn claude_import_copies_history_once_and_waits_for_a_new_message() {
+    let mut fixture = Fixture::new([claude_reply(Some("Still green."))]).await;
+    signed_in_to_claude(fixture.home.path());
+    let projects = tempfile::tempdir().unwrap();
+    let dir = projects.path().join("-project");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("02e298f2-2916-4c8b-a5a6-f485d14560e8.jsonl");
+    let log = [
+        json!({"type":"user", "cwd":fixture.workspace.path(), "timestamp":"2025-01-01T00:00:00Z",
+               "message":{"role":"user", "content":"Remember green"}}),
+        json!({"type":"assistant", "message":{"role":"assistant", "model":"claude-retired", "content":[
+            {"type":"thinking", "thinking":"not for replay"}, {"type":"text", "text":"Green it is."},
+            {"type":"tool_use", "id":"left-open", "name":"shell", "input":{"command":"not for replay"}}
+        ]}}),
+        json!({"type":"custom-title", "customTitle":"My colours"}),
+    ].map(|row| row.to_string()).join("\n");
+    std::fs::write(&path, &log).unwrap();
+    let service = &fixture.service;
+    let mut list = service.watch_runs();
+    assert!(list.recv().await.unwrap().is_empty());
+    let session = service
+        .claude_sessions(projects.path())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(session.folder.as_deref(), Some(fixture.workspace.path()));
+    assert!(session.imported.is_none());
+    let run = service
+        .import_claude(&session, session.folder.as_deref())
+        .await
+        .unwrap();
+    assert_eq!(run.title, "My colours");
+    assert_eq!(run.model, runner_core::claude::DEFAULT_MODEL);
+    assert_eq!(run.folder(), session.folder.as_deref());
+    assert_eq!(run.status, Status::Done);
+    assert_eq!(list.recv().await.unwrap(), std::slice::from_ref(&run));
+    drop(list);
+    let updates = until(service, &run, |u| matches!(u, Update::Waiting(_))).await;
+    assert!(matches!(
+        updates[0],
+        Update::Saved {
+            at: Some(1_735_689_600_000),
+            ..
+        }
+    ));
+    assert!(matches!(updates.last(), Some(Update::Waiting(w)) if w.is_empty()));
+    assert!(matches!(saved(&updates).as_slice(), [
+        Event::User {imported: true, ..}, Event::Assistant {calls, native, ..},
+        Event::Finished { outcome: Outcome::Done }
+    ] if calls.is_empty() && native.is_null()));
+    assert!(fixture.http.requests().is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), log);
+    restart(&mut fixture).await;
+    let service = &fixture.service;
+    let listed = service.claude_sessions(projects.path()).await.unwrap();
+    assert_eq!(listed[0].imported.as_ref(), Some(&run.id));
+    std::fs::remove_file(path).unwrap();
+    service.send_message(&run.id, "What colour?").await.unwrap();
+    until(service, &run, |u| ended(u, 6)).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 1);
+    let history = body(&requests[0])["messages"].to_string();
+    assert!(
+        history.contains("Remember green") && history.contains("Green it is."),
+        "{history}"
+    );
+    assert!(history.contains("What colour?") && !history.contains("not for replay"));
+    let same = service.import_claude(&session, None).await.unwrap();
+    assert_eq!(same.id, run.id);
+    assert_eq!(service.watch_runs().recv().await.unwrap().len(), 1);
+    assert_eq!(status(service, &run).await, Status::Done);
+}
+
+#[tokio::test]
+async fn claude_import_can_continue_without_the_old_project() {
+    let fixture = Fixture::new([]).await;
+    let service = &fixture.service;
+    let projects = fixture.workspace.path();
+    let dir = projects.join("-gone");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("721409f0-12fc-4822-9129-17affb95a32e.jsonl");
+    std::fs::write(
+        &path,
+        r#"{"type":"user","message":{"content":"Unanswered"}}"#,
+    )
+    .unwrap();
+    let session = service.claude_sessions(projects).await.unwrap().remove(0);
+    assert!(
+        service
+            .import_claude(&session, Some(&dir.join("missing")))
+            .await
+            .is_err()
+    );
+    let run = service.import_claude(&session, None).await.unwrap();
+    assert!(run.plain && Path::new(&run.workspace).is_dir());
+    assert_eq!(status(service, &run).await, Status::Done);
+    assert!(fixture.http.requests().is_empty());
+    service.delete_run(&run.id, false).await.unwrap();
+    assert!(path.is_file() && !Path::new(&run.workspace).exists());
+    assert_ne!(
+        service
+            .import_claude(&session, Some(projects))
+            .await
+            .unwrap()
+            .id,
+        run.id
+    );
 }
 
 #[tokio::test]

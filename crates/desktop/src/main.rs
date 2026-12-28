@@ -15,6 +15,7 @@ mod fuzzy;
 mod git;
 mod github;
 mod images;
+mod import;
 mod layout;
 mod light;
 mod manage;
@@ -84,6 +85,7 @@ gpui_kit::assets::icon_assets!(
         Columns2,
         Compass,
         FileDiff,
+        FileInput,
         FolderGit2,
         FlaskConical,
         GitBranch,

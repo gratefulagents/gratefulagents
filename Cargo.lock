@@ -7897,6 +7897,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs 7.0.0",
  "futures-util",
+ "jiff 1.1.1",
  "nix",
  "remote",
  "reqwest 0.13.5",

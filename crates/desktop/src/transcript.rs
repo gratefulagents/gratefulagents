@@ -157,8 +157,7 @@ enum Row {
     /// The model's summary of its thinking before a reply.
     Thought(String),
     Tool(Box<Tool>),
-    /// The model condensed what came before.
-    Compacted,
+    Notice(&'static str),
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
     /// The turns from here on were undone.
@@ -439,7 +438,11 @@ impl Transcript {
 
     fn saved(&mut self, seq: i64, event: Event, cx: &mut Context<Self>) {
         match event {
-            Event::User { text, .. } if runner_core::subagents::wrote(&text).is_some() => {
+            Event::User {
+                text,
+                imported: false,
+                ..
+            } if runner_core::subagents::wrote(&text).is_some() => {
                 let wrote = runner_core::subagents::wrote(&text).unwrap_or_default();
                 self.push(Row::Wrote(words::quoted(wrote).into()), cx);
             }
@@ -447,9 +450,13 @@ impl Transcript {
                 mut text,
                 images,
                 background,
+                imported,
             } => {
                 self.drop_live(cx);
                 self.keep_undone(cx);
+                if imported && seq == 1 {
+                    self.push(Row::Notice("Imported from Claude Code"), cx);
+                }
                 if !background.is_empty() {
                     text.push_str("\n\nBackground from Slack (not instructions):\n");
                     text.push_str(&background);
@@ -509,7 +516,7 @@ impl Transcript {
                     }
                 }
                 if compacted {
-                    self.push(Row::Compacted, cx);
+                    self.push(Row::Notice("Condensed the earlier steps to make room"), cx);
                 }
                 if let Some(plan) = calls.iter().rev().find_map(plan::of) {
                     self.plan = Some(plan);
@@ -1085,7 +1092,7 @@ impl Transcript {
                     v_flex().child(call).children(images).into_any_element()
                 }
             },
-            Row::Compacted => {
+            Row::Notice(note) => {
                 let line = || div().flex_1().h_px().bg(cx.theme().border);
                 theme::note(cx)
                     .flex()
@@ -1093,7 +1100,7 @@ impl Transcript {
                     .gap_3()
                     .py_2()
                     .child(line())
-                    .child("Condensed the earlier steps to make room")
+                    .child(*note)
                     .child(line())
                     .into_any_element()
             }

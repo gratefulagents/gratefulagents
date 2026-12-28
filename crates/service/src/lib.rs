@@ -9,6 +9,7 @@ mod automations;
 mod background;
 pub mod catalog;
 mod changes;
+mod claude_import;
 mod credentials;
 mod db;
 mod git;
@@ -54,6 +55,7 @@ use tokio_util::task::TaskTracker;
 
 use background::Background;
 pub use background::{LINGER, Server, serve, serve_with_slack, start_background};
+pub use claude_import::ClaudeSession;
 pub use credentials::Credentials;
 use db::Db;
 pub use db::{Run, Status};

@@ -316,6 +316,52 @@ impl Db {
         Ok(run)
     }
 
+    pub(crate) async fn imported(&self, session: &str) -> Result<Option<Run>> {
+        sqlx::query("SELECT * FROM runs WHERE claude_session = $1")
+            .bind(session)
+            .fetch_optional(&self.0)
+            .await?
+            .as_ref()
+            .map(read_run)
+            .transpose()
+    }
+
+    pub(crate) async fn import_claude(
+        &self,
+        session: &crate::ClaudeSession,
+        workspace: &str,
+        plain: bool,
+        model: &str,
+        effort: Option<&str>,
+        events: &[(Event, Option<i64>)],
+    ) -> Result<Run> {
+        let mut tx = self.0.begin().await?;
+        let row = sqlx::query(
+            "INSERT INTO runs
+             (id, title, workspace, model, status, created_at, updated_at, effort, plain, claude_session)
+             VALUES ($1, $2, $3, $4, 'done', COALESCE($5, $6), $6, $7, $8, $9)
+             ON CONFLICT(claude_session) DO NOTHING RETURNING *",
+        )
+        .bind(Uuid::now_v7().to_string())
+        .bind(&session.title)
+        .bind(workspace)
+        .bind(model)
+        .bind(events.first().and_then(|(_, at)| *at))
+        .bind(now())
+        .bind(effort)
+        .bind(plain)
+        .bind(&session.id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .context("This conversation was just imported. Open it in the run list.")?;
+        let run = read_run(&row)?;
+        for (index, (event, at)) in events.iter().enumerate() {
+            insert_event(&mut tx, &run.id, index as i64 + 1, event, *at).await?;
+        }
+        tx.commit().await?;
+        Ok(run)
+    }
+
     /// Call the subagent that the call `call_id` started `name`, or what its
     /// agent called it if that is empty.
     pub async fn name_subagent(&self, run: &str, call_id: &str, name: &str) -> Result<()> {
@@ -845,18 +891,29 @@ async fn insert_events(
             .await?;
     for event in events {
         last += 1;
-        sqlx::query("INSERT INTO events (run_id, seq, body, saved_at) VALUES ($1, $2, $3, $4)")
-            .bind(run)
-            .bind(last)
-            .bind(serde_json::to_string(event)?)
-            .bind(at)
-            .execute(&mut **tx)
-            .await?;
+        insert_event(tx, run, last, event, at).await?;
     }
     if event::last_own(events, last).is_some() {
         set_asks(tx, run, event::asks(events)).await?;
     }
     Ok(last)
+}
+
+async fn insert_event(
+    tx: &mut Transaction<'_, Sqlite>,
+    run: &str,
+    seq: i64,
+    event: &Event,
+    at: Option<i64>,
+) -> Result<()> {
+    sqlx::query("INSERT INTO events (run_id, seq, body, saved_at) VALUES ($1, $2, $3, $4)")
+        .bind(run)
+        .bind(seq)
+        .bind(serde_json::to_string(event)?)
+        .bind(at)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
 }
 
 fn read_run(row: &SqliteRow) -> Result<Run> {

@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use crate::db::NewRun;
 use crate::worktree::{UNUSED, Unsaved};
-use crate::{Run, Service, checked};
+use crate::{Run, Service, Status, checked};
 
 /// What the agent has to know of the folder.
 pub(crate) const ABOUT: &str = "The user chose no folder for this run, so it is about no project \
@@ -45,7 +45,7 @@ impl Service {
         .await
     }
 
-    /// Start the run that `create` makes to work in the folder it is given.
+    /// Give a run its own folder. An imported run starts only on a follow-up.
     /// Nothing is left behind if that fails.
     pub(crate) async fn run_without_folder(
         &self,
@@ -61,7 +61,9 @@ impl Service {
         match made.await {
             Ok(run) => {
                 let _ = std::fs::remove_file(folder.with_file_name(UNUSED));
-                self.launch(&run, CancellationToken::new());
+                if run.status == Status::Running {
+                    self.launch(&run, CancellationToken::new());
+                }
                 Ok(run)
             }
             Err(error) => {

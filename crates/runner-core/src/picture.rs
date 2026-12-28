@@ -103,6 +103,7 @@ impl Message {
             text: self.text.clone(),
             images: images.collect(),
             background,
+            imported: false,
         }
     }
 
@@ -568,6 +569,7 @@ mod tests {
                     text: String::new(),
                     images: vec![image(id, bytes)],
                     background: String::new(),
+                    imported: false,
                 })
                 .collect()
         };
