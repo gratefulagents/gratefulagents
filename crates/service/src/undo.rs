@@ -294,7 +294,7 @@ fn runs_commands(event: &Event) -> bool {
     match event {
         Event::Assistant { calls, .. } => calls
             .iter()
-            .any(|call| ["shell", "write_stdin"].contains(&&*call.name)),
+            .any(|call| matches!(call.name.as_str(), "shell" | "monitor" | "write_stdin")),
         Event::Subagent { event, .. } => runs_commands(event),
         _ => false,
     }

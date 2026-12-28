@@ -128,6 +128,7 @@ pub fn card(
             };
             let label = match call.name.as_str() {
                 "shell" | "write_stdin" => "Run command",
+                "monitor" => "Monitor command",
                 "read_file" => "Read file",
                 "apply_patch" => "Edit files",
                 "subagent" => "Delegate work",

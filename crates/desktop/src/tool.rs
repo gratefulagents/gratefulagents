@@ -118,9 +118,22 @@ impl Tool {
     /// `text` the agent was told, in the event numbered `seq`.
     pub fn ended(seq: i64, command: &str, status: ToolStatus, how: &str, text: &str) -> Self {
         let (line, status, output) = Line::ended(command, status, how, text);
+        Self::notice(format!("ended-{seq}"), line, status, output)
+    }
+
+    pub fn output(seq: i64, session: u32, command: &str, output: String) -> Self {
+        Self::notice(
+            format!("output-{seq}"),
+            Line::output(session, command),
+            ToolStatus::Ok,
+            output,
+        )
+    }
+
+    fn notice(id: String, line: Line, status: ToolStatus, output: String) -> Self {
         Self {
             call: Call {
-                id: format!("ended-{seq}"),
+                id,
                 name: "write_stdin".into(),
                 arguments: Default::default(),
             },

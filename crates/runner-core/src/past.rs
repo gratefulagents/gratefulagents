@@ -379,6 +379,15 @@ fn items(events: &[Event]) -> Vec<Item<'_>> {
                 let by = format!("{} {how}", call.name);
                 add(by.into(), said(output, images.len()), worth(call, RETURNED));
             }
+            Event::CommandOutput {
+                session, output, ..
+            } => {
+                add(
+                    format!("monitor {session} printed").into(),
+                    output.into(),
+                    RETURNED,
+                );
+            }
             Event::Reported { text, .. } | Event::CommandEnded { text, .. } => {
                 add("told to the agent".into(), text.into(), RETURNED);
             }
