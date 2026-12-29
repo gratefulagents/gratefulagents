@@ -342,11 +342,13 @@ async fn the_page_loads_nothing_from_elsewhere() {
 async fn a_phone_sees_the_runs_as_they_change() {
     let (memory, _did) = Memory::new();
     memory.add(run("a"), vec![]);
+    memory.is_of("Alex");
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
     let mut runs = phone.follow("/remote/runs").await;
     let first = runs.next().await.unwrap();
     assert_eq!(first["place"], "Sample Mac");
+    assert_eq!(first["user"], "Alex");
     assert_eq!(
         first["runs"][0],
         json!({"id": "a", "title": "Run a", "project": "calculator", "folder": "~/calculator",

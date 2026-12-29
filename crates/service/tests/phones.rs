@@ -1,7 +1,7 @@
 //! The user's phone, let in by the background process: what it sees of a run,
 //! what it has the run do, which runs it starts, what it is notified of, and
-//! until when. A script stands in for Tailscale, and the phone asks the port
-//! that would lead it to.
+//! until when. Another user of the same Mac may let it in too. A script stands
+//! in for Tailscale, and the phone asks the port that would lead it to.
 
 #![cfg(unix)]
 
@@ -37,7 +37,6 @@ use uuid::Uuid;
 const LINGER: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_secs(20);
 const NAME: &str = "my-mac.example.ts.net";
-const ADDRESS: &str = "https://my-mac.example.ts.net:47319";
 
 /// How many Macs there are at once. Each has dozens of files open, and macOS
 /// lets a process have 256.
@@ -49,6 +48,12 @@ const TAILSCALE: &str = r#"#!/bin/sh
 echo "$@" >> "$0.log"
 [ "$1" != status ] || cat "$0.json"
 "#;
+
+/// A port that nothing listens on now.
+fn free() -> u16 {
+    let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    free.local_addr().unwrap().port()
+}
 
 /// A Mac with a data folder, Tailscale, and a background process for the runs,
 /// which apps start as often as they need. The user's work is in `web`.
@@ -74,15 +79,13 @@ impl Mac {
         let program = home.join("tailscale");
         std::fs::write(&program, TAILSCALE).unwrap();
         std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
-        // One that nothing listens on now.
-        let free = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let mac = Self {
             _root: root,
             home,
             web,
             brain: Brain::new(move |ask| (Duration::ZERO, answers(ask))),
             door: Door {
-                port: free.local_addr().unwrap().port(),
+                ports: vec![free()],
                 tailscale: vec![PathBuf::from("/nonexistent/tailscale"), program],
                 push: vec!["http://127.0.0.1:*".into()],
             },
@@ -92,6 +95,20 @@ impl Mac {
         mac.tailscale_says(json!({"BackendState": "Running", "CertDomains": [NAME],
                                   "Self": {"DNSName": format!("{NAME}.")}}));
         mac
+    }
+
+    /// The same Mac, as another user has it who is signed in as well.
+    fn other_user(&self) -> Self {
+        let other = Self::new(|_| says("Hello."));
+        Self {
+            door: self.door.clone(),
+            ..other
+        }
+    }
+
+    /// Where phones find it through Tailscale, by the port it is at.
+    fn address(&self, port: usize) -> String {
+        format!("https://{NAME}:{}", self.door.ports[port])
     }
 
     fn tailscale_says(&self, status: Value) {
@@ -149,12 +166,13 @@ impl Mac {
 
     /// A phone called `name` that opens `link`, or what it hears instead.
     async fn open(&self, link: &str, name: &str) -> Result<Phone, StatusCode> {
+        let at = link.strip_prefix(&format!("https://{NAME}:")).unwrap();
+        let (port, code) = at.split_once("/#pair=").unwrap();
         let mut phone = Phone {
             http: Client::new(),
-            url: format!("http://127.0.0.1:{}", self.door.port),
+            url: format!("http://127.0.0.1:{port}"),
             cookie: String::new(),
         };
-        let code = link.strip_prefix(&format!("{ADDRESS}/#pair=")).unwrap();
         let pair = json!({"code": code, "name": name});
         let let_in = phone.post("/remote/pair", pair).await;
         if let_in.status() != StatusCode::OK {
@@ -757,12 +775,10 @@ async fn a_link_lets_one_phone_in_once() {
     let app = mac.app().await;
     assert!(app.pair_phone().await.is_err(), "none are let in");
     let on = app.switch_phones(true).await.unwrap();
-    assert_eq!(on.address.as_deref(), Some(ADDRESS));
+    assert_eq!(on.address, Some(mac.address(0)));
     assert_eq!((on.on, on.problem, on.phones), (true, None, vec![]));
-    let lead = format!(
-        "serve --bg --yes --https=47319 http://127.0.0.1:{}",
-        mac.door.port
-    );
+    let port = mac.door.ports[0];
+    let lead = format!("serve --bg --yes --https={port} http://127.0.0.1:{port}");
     assert_eq!(mac.asked_tailscale()[0], lead);
 
     let old = app.pair_phone().await.unwrap().link;
@@ -815,7 +831,7 @@ async fn phones_are_let_in_until_they_are_removed_or_it_is_off() {
     let page = tablet.ask(Method::GET, "/", String::new()).await;
     assert!(page.is_err(), "nothing listens any more");
     let asked = mac.asked_tailscale();
-    assert!(asked.contains(&"serve --https=47319 off".to_owned()));
+    assert!(asked.contains(&format!("serve --https={} off", mac.door.ports[0])));
     drop(app);
     mac.ended().await;
 
@@ -832,7 +848,128 @@ async fn phones_are_let_in_until_they_are_removed_or_it_is_off() {
     let on = app.phones().await.unwrap();
     assert_eq!((on.on, on.address), (true, None), "nobody asked Tailscale");
     let on = app.check_phones().await.unwrap();
-    assert_eq!(on.address.as_deref(), Some(ADDRESS));
+    assert_eq!(on.address, Some(mac.address(0)));
+}
+
+/// Both have this on at once, and the Mac has one name for both.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_phone_is_let_in_by_two_users_of_a_mac() {
+    let mut mac = Mac::new(|_| says("Hello."));
+    mac.door.ports.push(free());
+    let other = mac.other_user();
+    let (app, other_app) = (mac.app().await, other.app().await);
+    let own = mac.paired(&app, "iPhone").await;
+    let theirs = other.paired(&other_app, "iPhone").await;
+    for (at, app) in [&app, &other_app].into_iter().enumerate() {
+        let on = app.phones().await.unwrap();
+        assert_eq!((on.address, on.problem), (Some(mac.address(at)), None));
+    }
+
+    // Its browser keeps one cookie of a name, and sends each to both.
+    let name = |phone: &Phone| phone.cookie.split_once('=').unwrap().0.to_owned();
+    assert_ne!(name(&own), name(&theirs));
+    let cookie = format!("{}; {}", own.cookie, theirs.cookie);
+    let [own, theirs] = [own, theirs].map(|phone| Phone {
+        cookie: cookie.clone(),
+        ..phone
+    });
+    let run = app.create_run(&mac.web, "gpt-test", "Water the plants");
+    run.await.unwrap();
+    let run = other_app.create_run(&other.web, "gpt-test", "Ship the release");
+    run.await.unwrap();
+    for (phone, title) in [(&own, "Water the plants"), (&theirs, "Ship the release")] {
+        let mut list = phone.follow("/remote/runs").await;
+        let runs = |line: &Value| {
+            line["runs"]
+                .as_array()
+                .filter(|runs| !runs.is_empty())
+                .cloned()
+        };
+        let runs = list.until(runs).await;
+        assert_eq!((runs.len(), &runs[0]["title"]), (1, &json!(title)));
+    }
+
+    // What one turns off or disconnects is still there for the other.
+    other_app.switch_phones(false).await.unwrap();
+    let left = own.post("/remote/leave", json!({})).await;
+    assert_eq!(left.status(), StatusCode::OK);
+    let off = format!("serve --https={} off", mac.door.ports[1]);
+    let asked = mac.asked_tailscale();
+    let turned_off = asked.iter().filter(|asked| asked.ends_with(" off"));
+    assert_eq!(turned_off.collect::<Vec<_>>(), [&off]);
+    assert_eq!(app.phones().await.unwrap().address, Some(mac.address(0)));
+    let on = other_app.switch_phones(true).await.unwrap();
+    assert_eq!(on.address, Some(mac.address(1)));
+    let runs = theirs.get("/remote/runs").await;
+    assert_eq!(runs.status(), StatusCode::OK);
+}
+
+/// Phones know it by its port, which someone else may have by now: another user
+/// who came first, or a program.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mac_stays_at_its_port_unless_the_user_turns_it_on_anew() {
+    let mut mac = Mac::new(|_| says("Hello."));
+    mac.door.ports.push(free());
+    let app = mac.app().await;
+    mac.paired(&app, "iPhone").await;
+    app.switch_phones(false).await.unwrap();
+    drop(app);
+    mac.ended().await;
+    let asked = mac.asked_tailscale();
+    let first = mac.door.ports[0];
+    let other = std::net::TcpListener::bind(("127.0.0.1", first)).unwrap();
+    // As if this had been on when the Mac was turned off.
+    let db = format!("sqlite:{}", mac.home.join("grateful.db").display());
+    let db = sqlx::SqlitePool::connect(&db).await.unwrap();
+    let on = sqlx::query("UPDATE phone_settings SET is_on = 1");
+    on.execute(&db).await.unwrap();
+    db.close().await;
+
+    let app = mac.app().await;
+    let taken = app.check_phones().await.unwrap();
+    let problem = taken.problem.unwrap().text;
+    assert!(problem.contains(&format!("port {first}")), "{problem}");
+    assert_eq!((taken.on, taken.address), (true, None));
+    app.switch_phones(false).await.unwrap();
+    assert_eq!(mac.asked_tailscale(), asked, "that leads to someone else");
+    let phone = mac.paired(&app, "iPhone").await;
+    let on = app.phones().await.unwrap();
+    assert_eq!((on.address, on.problem), (Some(mac.address(1)), None));
+
+    // The next process is where phones know this one to be.
+    drop(other);
+    let _open = app.watch_runs();
+    mac.update().await;
+    mac.ended().await;
+    let app = mac.app().await;
+    let on = app.check_phones().await.unwrap();
+    assert_eq!(on.address, Some(mac.address(1)));
+    let runs = phone.get("/remote/runs").await;
+    assert_eq!(runs.status(), StatusCode::OK);
+}
+
+/// Those that were let in when all users of a Mac had the same port find it
+/// there. If none was, the user gets one of their own.
+#[tokio::test]
+async fn phones_from_before_an_update_find_it_at_the_same_port() {
+    for (phones, port) in [(0, None), (1, Some(47319))] {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        // Each connection has a database of its own there.
+        let mut db = pool.acquire().await.unwrap();
+        let all = sqlx::migrate!();
+        let mut before = sqlx::migrate!();
+        let migrations = all.migrations.iter().filter(|one| one.version < 23);
+        before.migrations = migrations.cloned().collect();
+        before.run(&mut *db).await.unwrap();
+        for id in 0..phones {
+            let phone = sqlx::query("INSERT INTO phones VALUES ($1, 'iPhone', $1, 1, NULL)");
+            phone.bind(id.to_string()).execute(&mut *db).await.unwrap();
+        }
+        all.run(&mut *db).await.unwrap();
+        let kept = sqlx::query_scalar("SELECT port FROM phone_settings");
+        let kept: Option<u16> = kept.fetch_one(&mut *db).await.unwrap();
+        assert_eq!(kept, port);
+    }
 }
 
 /// What a phone hears once the run `title` is done, which said "All done."
@@ -955,7 +1092,7 @@ async fn a_browser_is_notified_once_and_no_more_once_its_phone_is_removed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_keeps_phones_out_is_said() {
     let mac = Mac::new(|_| says("Hello."));
-    let port = mac.door.port;
+    let port = mac.door.ports[0];
     let other = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     let app = mac.app().await;
     let status = app.switch_phones(true).await.unwrap();
@@ -970,6 +1107,7 @@ async fn what_keeps_phones_out_is_said() {
         }
     };
     timeout(WAIT, free).await.expect("the port is free");
+    app.check_phones().await.unwrap();
     assert!(app.pair_phone().await.is_ok());
 
     mac.tailscale_says(json!({"BackendState": "NeedsLogin", "CertDomains": null}));

@@ -100,7 +100,7 @@ async function turnOn() {
 
 const blocked = () =>
   navigator.standalone
-    ? `This ${device()} does not allow notifications from here. To change that, open its Settings, then Notifications, then gratefulagents.`
+    ? `This ${device()} does not allow notifications from here. To change that, open its Settings, then Notifications, then ${$("icon-name").content}.`
     : "This browser does not allow notifications from here. To change that, open its settings for this page.";
 
 async function turnOff() {

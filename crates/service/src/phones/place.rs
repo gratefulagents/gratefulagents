@@ -11,14 +11,15 @@ use api::{Code, Error, Result, Update};
 use futures_util::TryStreamExt as _;
 use futures_util::future::join_all;
 use remote::{
-    Commit, Folder, Gist, Models, NewRun, Place, Push, Shipping, Subscription, ToCommit, ToPush,
-    digest, not_paired, only_in_app,
+    COOKIE, Commit, Folder, Gist, Models, NewRun, Place, Push, Shipping, Subscription, ToCommit,
+    ToPush, digest, not_paired, only_in_app,
 };
 use runner_core::changes::Changes;
 use runner_core::event::{Answer, Event};
 use runner_core::github::SITE;
 use runner_core::model::{self, Allowance};
 use runner_core::picture::{Message, Picture};
+use runner_core::sandbox::REMOTE_PORTS;
 use runner_core::tools::visible;
 use runner_core::words::sentence;
 use runner_core::{ByProvider, Provider};
@@ -47,6 +48,9 @@ pub(super) struct Runs {
     pub state: Arc<State>,
     pub push: Arc<Push>,
     pub name: String,
+    pub user: Option<String>,
+    /// Where phones come in.
+    pub port: u16,
     /// Cancelled once no phone is let in any more.
     pub stop: CancellationToken,
     pub gists: Arc<Gists>,
@@ -176,6 +180,18 @@ impl Runs {
 impl Place for Runs {
     fn name(&self) -> String {
         self.name.clone()
+    }
+
+    fn user(&self) -> Option<String> {
+        self.user.clone()
+    }
+
+    fn cookie(&self) -> String {
+        match self.port {
+            // Phones have it by that name from when there was only this port.
+            port if port == *REMOTE_PORTS.start() => COOKIE.into(),
+            port => format!("{COOKIE}-{port}"),
+        }
     }
 
     async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<remote::Run>>> {
