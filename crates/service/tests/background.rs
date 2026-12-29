@@ -98,8 +98,11 @@ impl Fixture {
         let start = move || {
             let (home, http) = (home.clone(), DynHttpClient::new(http.clone()));
             let door = Door::default();
-            let serving =
-                async move { service::serve(&home, http, linger, |_, _| None, door).await };
+            let serving = async move {
+                let handed = service::serve(&home, http, linger, |_, _| None, door).await?;
+                assert!(!handed, "no newer build is in place");
+                Ok(())
+            };
             started.lock().unwrap().push(tokio::spawn(serving));
             Ok(())
         };

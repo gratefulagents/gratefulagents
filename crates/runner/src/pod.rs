@@ -255,12 +255,12 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     };
     let _serving = AbortOnDropHandle::new(serving);
     let code = async {
-        // Whether the run was to go on already, as a command ended.
+        // Whether we already asked to resume for output or an exit.
         let mut woken = false;
         loop {
             let next = tokio::select! {
                 next = client.next() => next,
-                () = commands.ended(), if !woken => {
+                () = commands.news(), if !woken => {
                     woken = true;
                     wake(&client, &commands).await;
                     continue;
@@ -294,8 +294,8 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     code
 }
 
-/// Have the run go on if its turn is done, as one of `commands` ended by itself
-/// since. If that fails, the agent hears of it with the user's next message.
+/// Resume a finished run for monitor output or an exit. If that fails, the
+/// agent hears of it with the user's next message.
 async fn wake(client: &RunnerClient, commands: &Commands) {
     let left = LeftRunning {
         commands: commands.watch().borrow().clone(),

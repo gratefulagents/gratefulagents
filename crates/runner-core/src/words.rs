@@ -234,7 +234,7 @@ impl Line {
     pub fn of(call: &Call) -> Self {
         let arguments = || visible(&format!("{:#}", call.arguments));
         match call.name.as_str() {
-            "shell" => {
+            "shell" | "monitor" => {
                 let command = argument(call, "command");
                 let mut lines = command.trim().lines();
                 let mut first = lines.next().unwrap_or_default().to_owned();
@@ -243,7 +243,11 @@ impl Line {
                     first.push_str(" …");
                 }
                 let whole = more || command.chars().count() > SHORT;
-                Self::new(Kind::Run, first, whole.then_some(command))
+                let mut line = Self::new(Kind::Run, first, whole.then_some(command));
+                if call.name == "monitor" {
+                    line.verbs = ("Monitoring", "Monitored", "monitor");
+                }
+                line
             }
             "write_stdin" => {
                 let session = &call.arguments["session_id"];
@@ -439,6 +443,15 @@ impl Line {
                 ..line
             },
             _ => line,
+        }
+    }
+
+    /// One batch of output, not the end of the command.
+    pub fn output(session: u32, command: &str) -> Self {
+        Self {
+            verbs: ("Output from", "Output from", "read output from"),
+            session: Some(session),
+            ..Self::new(Kind::Return, visible(command), None)
         }
     }
 
@@ -647,7 +660,7 @@ impl<'a> Reason<'a> {
     /// For a command, the `reason` starts with the agent's own words, if it
     /// gave any.
     pub fn of(call: &Call, reason: &'a str) -> Self {
-        if call.name != "shell" {
+        if !matches!(call.name.as_str(), "shell" | "monitor") {
             return Self {
                 asks: reason,
                 agent: None,

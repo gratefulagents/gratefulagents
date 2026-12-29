@@ -1,0 +1,82 @@
+#!/bin/bash
+# Build the Mac app on Linux, as GitHub often has no Mac free. Apple allows its
+# SDK on Macs only, so this puts what the app needs of one together without it.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+target=aarch64-apple-darwin
+sdk=$PWD/target/mac-sdk
+rm -rf "$sdk"
+mkdir -p "$sdk/usr/lib"
+
+# Zig has Apple's open-source C headers, and the names in its system library.
+git clone -q --depth 1 --branch 0.15.2 --filter=blob:none --sparse --no-checkout \
+  https://github.com/ziglang/zig "$sdk/zig"
+git -C "$sdk/zig" sparse-checkout set lib/libc/darwin lib/libc/include/any-macos-any
+git -C "$sdk/zig" checkout -q e4cbd752c8c05f131051f8c873cff7823177d7d3
+ln -s ../zig/lib/libc/include/any-macos-any "$sdk/usr/include"
+for name in System c m; do
+  ln -s ../../zig/lib/libc/darwin/libSystem.tbd "$sdk/usr/lib/lib$name.tbd"
+done
+
+# Of the other libraries, the linker has to know where a Mac keeps them. These
+# are as `otool -L` lists them for an app that was built on one.
+while read -r library compatible current; do
+  stub=$sdk${library%%.*}.tbd
+  if [[ $library == *.framework/* ]]; then
+    stub=$sdk${library%/Versions/*}/${library##*/}.tbd
+  fi
+  mkdir -p "${stub%/*}"
+  cat >"$stub" <<E
+--- !tapi-tbd
+tbd-version: 4
+targets: [ arm64-macos ]
+install-name: $library
+compatibility-version: $compatible
+current-version: $current
+...
+E
+done <<'E'
+/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit 45.0.0 2685.60.104
+/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices 1.0.0 66.0.0
+/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon 2.0.0 170.0.0
+/System/Library/Frameworks/CloudKit.framework/Versions/A/CloudKit 1.0.0 2360.120.2
+/System/Library/Frameworks/CoreData.framework/Versions/A/CoreData 1.0.0 1526.0.0
+/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation 150.0.0 5026.5.4
+/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics 64.0.0 1965.5.1
+/System/Library/Frameworks/CoreImage.framework/Versions/A/CoreImage 1.0.1 7.0.0
+/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices 1.0.0 1226.0.0
+/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText 1.0.0 877.4.0
+/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo 1.2.0 734.4.0
+/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation 300.0.0 5026.5.4
+/System/Library/Frameworks/Metal.framework/Versions/A/Metal 1.0.0 373.2.0
+/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore 1.2.0 1195.14.4
+/System/Library/Frameworks/Security.framework/Versions/A/Security 1.0.0 61901.120.67
+/System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration 1.0.0 1405.120.5
+/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers 1.0.0 709.0.0
+/System/Library/Frameworks/UserNotifications.framework/Versions/A/UserNotifications 1.0.0 1.0.0
+/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit 1.0.0 624.2.5
+/usr/lib/libiconv.2.dylib 7.0.0 7.0.0
+/usr/lib/libobjc.A.dylib 1.0.0 228.0.0
+E
+# Without this header aws-lc leaves out one of its two sources of randomness,
+# though it uses nothing in it.
+mkdir "$sdk/System/Library/Frameworks/CoreServices.framework/Headers"
+touch "$sdk/System/Library/Frameworks/CoreServices.framework/Headers/CoreServices.h"
+
+rustup target add "$target"
+cargo fetch --locked --target "$target"
+{
+  # macOS draws an app in the style of the SDK that it says it was built with.
+  echo '-platform_version macos 12.0 26.5'
+  # A Mac looks for what is in those libraries when the app starts. Allow only
+  # names that these crates declare, so that a wrong one stops the build instead.
+  LC_ALL=C grep -rhoE --include='*.rs' '(static|static mut|fn) [A-Za-z_][A-Za-z0-9_]*' \
+    "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/{objc,core-,security-framework-sys-,system-configuration-sys-,gpui_platform_macos-}* |
+    sed 's/.* /-U _/' | sort -u
+} >"$sdk/link"
+
+export SDKROOT=$sdk MACOSX_DEPLOYMENT_TARGET=12.0 CC_aarch64_apple_darwin=clang
+export RUSTC_WRAPPER=$PWD/deploy/mac/rustc
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER=rust-lld
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS="-Clinker-flavor=ld64.lld -Clink-arg=@$sdk/link"
+cargo build --locked --release -p desktop --target "$target"

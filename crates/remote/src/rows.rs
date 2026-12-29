@@ -758,6 +758,12 @@ impl Conversation {
                 self.items
                     .push(item(over(seq, line, ToolStatus::Ok, false)));
             }
+            Event::CommandOutput {
+                session, command, ..
+            } => {
+                let line = Line::output(session, &command);
+                self.items.push(item(over(seq, line, ToolStatus::Ok, true)));
+            }
             Event::CommandEnded {
                 command,
                 status,
@@ -1054,6 +1060,17 @@ pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
             (line, opened)
         }
         Event::Browsed { step } => (Line::browsed(step), Opened::default()),
+        Event::CommandOutput {
+            session,
+            command,
+            output,
+        } => (
+            Line::output(*session, command),
+            Opened {
+                output: written(output),
+                ..Opened::default()
+            },
+        ),
         Event::CommandEnded {
             command,
             status,
@@ -1717,6 +1734,24 @@ mod tests {
         );
         let report = opened(&events, "1.0").unwrap().report;
         assert_eq!(report.unwrap(), "<p>It is <strong>there</strong>.</p>");
+    }
+
+    #[test]
+    fn a_monitor_update_opens_as_output() {
+        let events = [
+            reply("", vec![call("a", "monitor", json!({"command":"watch"}))]),
+            result("a", ToolStatus::Running, "[still running, session_id 3]"),
+            Event::CommandOutput {
+                session: 3,
+                command: "watch".into(),
+                output: "new line".into(),
+            },
+        ];
+        assert_eq!(
+            told(&shown(&events)),
+            ["Started watch", "Output from watch"]
+        );
+        assert_eq!(opened(&events, "3").unwrap().output.unwrap(), "new line");
     }
 
     #[test]

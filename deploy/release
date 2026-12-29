@@ -1,11 +1,12 @@
 #!/bin/bash
-# Publish the newest commit on main from this Mac, for when GitHub has none
-# free. The steps are those of .github/workflows/ci.yml and release.yml.
-# Only the tests on Linux are left to GitHub, where they have to have passed.
-# The release itself comes last, once all else has passed too.
+# Publish the newest commit on main from this Mac, for when GitHub can't. The
+# steps are those of ci.yml, mac.yml and release.yml in .github/workflows. Only
+# the tests on Linux are left to GitHub, where they have to have passed. The
+# release itself comes last, once all else has passed too.
 #
-# It needs Docker, Postgres, 30 GB of room, `gh` with write:packages, and the
-# key that signs updates: from the Keychain, unless SPARKLE_PRIVATE_KEY has it.
+# It needs Docker, Postgres, Homebrew's openssl@3, 30 GB of room, `gh` with
+# write:packages, and the key that signs updates: from the Keychain, unless
+# SPARKLE_PRIVATE_KEY has it.
 set -euo pipefail
 stop() { echo "deploy/release: $*" >&2; exit 1; }
 step() { printf '\n== %s\n' "$*"; }
@@ -23,6 +24,8 @@ export CARGO_INCREMENTAL=0
 for tool in cargo swift initdb docker gh; do
   command -v "$tool" >/dev/null || stop "$tool is not installed."
 done
+[[ -x /opt/homebrew/opt/openssl@3/bin/openssl ]] ||
+  stop 'openssl@3 is not installed. Run: brew install openssl@3'
 docker info >/dev/null 2>&1 || stop 'Start Docker first.'
 # A try that failed has taken some of the room already.
 room=$(df -g . | awk 'END { print $4 }')
@@ -56,7 +59,7 @@ unpublished() {
 }
 unpublished
 linux=$(gh api "repos/$repo/commits/$sha/check-runs" --jq \
-  'any(.check_runs[]; .name == "rust (ubuntu-latest)" and .conclusion == "success")')
+  'any(.check_runs[]; .name == "rust" and .conclusion == "success")')
 [[ $linux == true ]] || stop "GitHub's tests on Linux have not passed for ${sha:0:7}."
 
 # Installed apps refuse an update that another key signed. Sparkle's own tool
@@ -119,7 +122,7 @@ for name in server runner; do
 done
 
 step "Publishing $version"
-# GitHub may have found a Mac meanwhile.
+# GitHub may have done so meanwhile.
 unpublished
 # Nor may this move the update feed or the latest images back.
 current=$(gh release list --repo "$repo" --exclude-drafts --exclude-pre-releases --limit 100 \

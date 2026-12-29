@@ -29,10 +29,15 @@ impl Credentials {
     /// Never send a saved token to a different address from cloud.json.
     pub async fn install_token(&self, address: &str) -> Result<Option<String>> {
         Ok(self
-            .read::<Server>("cloud-token")
+            .server()
             .await?
             .filter(|server| server.address == address)
             .map(|server| server.install_token))
+    }
+
+    /// The server set up, with the address its token is for.
+    pub(crate) async fn server(&self) -> Result<Option<Server>> {
+        self.read("cloud-token").await
     }
 
     pub async fn save_server(&self, server: Option<&Server>) -> Result<()> {

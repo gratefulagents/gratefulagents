@@ -54,7 +54,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use background::Background;
-pub use background::{LINGER, Server, serve, serve_with_slack, start_background};
+pub use background::{
+    LINGER, Server, hand_over, offer_background, serve, serve_with_slack, start_background,
+};
 pub use claude_import::ClaudeSession;
 pub use credentials::Credentials;
 use db::Db;
@@ -779,24 +781,32 @@ impl Service {
         }
         let commands = Arc::new(Commands::local(self.0.connection.clone()));
         all.insert(run.to_owned(), commands.clone());
-        // They also end while no agent works. This ends as they are dropped.
+        // A monitor can print between turns. Both channels close on drop.
         let mut running = commands.watch();
+        let mut news = commands.notifications();
         let (inner, run) = (Arc::downgrade(&self.0), run.to_owned());
         tokio::spawn(async move {
-            while running.changed().await.is_ok() {
+            loop {
+                let wake = tokio::select! {
+                    Ok(()) = running.changed() => false,
+                    Ok(()) = news.changed() => true,
+                    else => return,
+                };
                 let Some(inner) = inner.upgrade() else { return };
-                inner.changed(&run);
-                Self(inner).wake(&run).await;
+                if wake {
+                    Self(inner).wake(&run).await;
+                } else {
+                    inner.changed(&run);
+                }
             }
         });
         commands
     }
 
-    /// Have the agent of `run` go on if its turn is done and a command that was
-    /// left running ended since, which it does not know.
+    /// Resume a finished run for new monitor output or a command's exit.
     async fn wake(&self, run: &str) {
         let commands = lock(&self.0.commands).get(run).cloned();
-        let Some(commands) = commands.filter(|commands| commands.any_ended()) else {
+        let Some(commands) = commands.filter(|commands| commands.has_news()) else {
             return;
         };
         let woken = async {
@@ -805,7 +815,7 @@ impl Service {
                 return Ok(None);
             }
             commands.forget_undone(&kept(&self.all_events(run).await?));
-            if !commands.any_ended() || self.0.closing.is_cancelled() {
+            if !commands.has_news() || self.0.closing.is_cancelled() {
                 return Ok(None);
             }
             self.0.db.wake(run).await

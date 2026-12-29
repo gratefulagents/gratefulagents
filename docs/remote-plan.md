@@ -18,7 +18,7 @@ The page and its rules are the same code in both, as Slack already is (`crates/s
 
 Something has to give the Mac an address. A phone cannot open a laptop from outside the home network by itself, and iOS allows notifications only for pages served over HTTPS. [Tailscale](https://tailscale.com/pricing) solves both and is free for personal use.
 
-1. `gratefulagents-background` listens on one port of `127.0.0.1`, such as 47319, and nowhere else. It already outlasts the app, and stays while remote is on, as it does for Slack.
+1. `gratefulagents-background` listens on one port of `127.0.0.1`, such as 47319, and nowhere else. It already outlasts the app, and stays while remote is on, as it does for Slack. After an update it hands over to the new build once no run is at work, even with no app open.
 2. [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) gives that port an address such as `https://my-mac.example.ts.net:47319`. Only devices in the user's own Tailscale network can open it, from anywhere. Turning remote on in Settings runs the command, and Settings shows what Tailscale says if something is missing. The number is the same outside, so it replaces nothing else served there, and Tailscale cannot open it to the public: it does that [on ports 443, 8443 and 10000 only](https://tailscale.com/docs/features/tailscale-funnel).
 3. Notifications go from the Mac straight to the push service of the phone's browser, which is Apple's for an iPhone. They arrive even while Tailscale is off on the phone. Opening the run needs it.
 

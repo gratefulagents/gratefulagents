@@ -22,7 +22,7 @@ use nix::libc;
 use nix::pty::{Winsize, openpty};
 use nix::sys::signal::{SigHandler, Signal, signal};
 use tokio::io::unix::AsyncFd;
-use tokio::process::{Child, Command};
+use tokio::process::{Child, ChildStdout, Command};
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -47,14 +47,17 @@ const TYPING: Duration = Duration::from_secs(5);
 const ENDING: Duration = Duration::from_secs(1);
 /// How much of a command's output the user sees at once: its end.
 const SHOWN: u64 = 64 * 1024;
+/// Collect a burst before waking the agent, then leave time between batches.
+const BATCH: Duration = Duration::from_millis(500);
+const QUIET: Duration = Duration::from_secs(5);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The commands of one run that its agents left running, and those that ended
-/// without one having read how. One that ends by itself after its agent's turn
-/// has the run's agent go on ([`Event::CommandEnded`]). The run's own agent has them all, and a
+/// without one having read how. An exit or a monitor's output can wake the
+/// agent between turns. The run's own agent has them all, and a
 /// subagent those it left itself, though it can reach any.
 #[derive(Default)]
 pub struct Commands {
@@ -82,6 +85,7 @@ impl Connection {
 struct All {
     left: Mutex<Vec<Left>>,
     running: watch::Sender<Vec<String>>,
+    news: watch::Sender<()>,
 }
 
 struct Left {
@@ -90,13 +94,21 @@ struct Left {
     subagent: Option<String>,
     /// Whether its agent was told that it ended.
     told: bool,
+    /// End of the last complete line in a batch awaiting delivery.
+    through: Option<u64>,
+}
+
+pub(crate) enum News {
+    Output(Arc<Session>, u64),
+    Ended(Arc<Session>),
 }
 
 impl Left {
-    /// Whether it ended by itself and its agent does not know.
+    /// A stop never wakes the agent, even if a batch is waiting.
     fn is_news(&self) -> bool {
-        let stopped = self.session.stop.is_cancelled();
-        !self.told && !stopped && self.session.ending().is_some()
+        !self.told
+            && !self.session.was_stopped()
+            && (self.through.is_some() || self.session.ending().is_some())
     }
 
     /// Whether the user stopped it alone and its agent does not know.
@@ -110,6 +122,7 @@ impl Default for All {
         Self {
             left: Mutex::default(),
             running: watch::channel(Vec::new()).0,
+            news: watch::channel(()).0,
         }
     }
 }
@@ -177,45 +190,64 @@ impl Commands {
             .collect()
     }
 
-    /// Return once a command ended by itself that the run's agent has not
-    /// been told of, which may be never.
-    pub async fn ended(&self) {
-        let mut running = self.watch();
-        while !self.any_ended() {
-            // It lasts as long as this.
-            let _ = running.changed().await;
+    /// Separate from the list shown to the user: new lines don't change it.
+    pub fn notifications(&self) -> watch::Receiver<()> {
+        self.all.news.subscribe()
+    }
+
+    /// Wait for an exit or monitor output that hasn't been delivered yet.
+    pub async fn news(&self) {
+        let mut news = self.notifications();
+        while !self.has_news() {
+            let _ = news.changed().await;
         }
     }
 
-    /// Whether there is such a command now.
-    pub fn any_ended(&self) -> bool {
+    /// Let this agent end a passive wait, not another agent's wait or review.
+    pub(crate) async fn monitor_news(&self) {
+        let mut news = self.notifications();
+        let ours =
+            |one: &Left| one.subagent == self.subagent && one.session.is_monitor() && one.is_news();
+        while !lock(&self.all.left).iter().any(ours) {
+            let _ = news.changed().await;
+        }
+    }
+
+    pub fn has_news(&self) -> bool {
         lock(&self.all.left).iter().any(Left::is_news)
     }
 
     /// Wake nobody for those that `events` no longer tell of, as the user undid
     /// that.
     pub fn forget_undone(&self, events: &[Event]) {
-        let known = left_running(events);
+        let known: Vec<_> = left_by_all(events).map(|(id, _)| id).collect();
         let mut left = lock(&self.all.left);
-        let unknown = left.iter_mut().filter(|left| {
-            left.subagent.is_none() && !known.iter().any(|(id, _)| *id == left.session.id)
-        });
+        let unknown = left
+            .iter_mut()
+            .filter(|left| !known.contains(&left.session.id));
         unknown.for_each(|left| left.told = true);
     }
 
-    /// Take those that ended by themselves, or that the user stopped alone, and
-    /// whose agent does not know. The run's own agent is also told of one that a
-    /// subagent left which is not `at_work` any more.
-    pub(crate) fn take_ended(&self, at_work: impl Fn(&str) -> bool) -> Vec<Arc<Session>> {
-        let mut left = lock(&self.all.left);
-        let (news, rest) = std::mem::take(&mut *left).into_iter().partition(|left| {
+    /// The run's own agent also hears of a subagent's commands once that
+    /// subagent is no longer at work. An exit takes any pending batch with it.
+    pub(crate) fn take_news(&self, at_work: impl Fn(&str) -> bool) -> Vec<News> {
+        let mut news = Vec::new();
+        lock(&self.all.left).retain_mut(|left| {
             let ours = left.subagent == self.subagent
                 || self.subagent.is_none() && !left.subagent.as_deref().is_some_and(&at_work);
-            ours && (left.is_news() || left.is_the_users())
+            if !ours || !(left.is_news() || left.is_the_users()) {
+                return true;
+            }
+            if left.session.ending().is_some() {
+                news.push(News::Ended(left.session.clone()));
+                return false;
+            }
+            if let Some(end) = left.through.take() {
+                news.push(News::Output(left.session.clone(), end));
+            }
+            true
         });
-        *left = rest;
-        let news: Vec<Left> = news;
-        news.into_iter().map(|left| left.session).collect()
+        news
     }
 
     pub(crate) fn get(&self, id: u32) -> Option<Arc<Session>> {
@@ -227,6 +259,8 @@ impl Commands {
     /// Let `session` go on by itself. False if too many do already.
     pub(crate) fn leave(&self, session: Arc<Session>) -> bool {
         let mut ended = session.ended.clone();
+        let id = session.id;
+        let lines = session.lines.clone();
         {
             let mut left = lock(&self.all.left);
             let going = left.iter().filter(|left| left.session.ending().is_none());
@@ -243,14 +277,32 @@ impl Commands {
                 session,
                 subagent: self.subagent.clone(),
                 told: false,
+                through: None,
             });
         }
         self.all.look();
         let all = Arc::downgrade(&self.all);
         tokio::spawn(async move {
+            if let Some(mut lines) = lines {
+                let batches = async {
+                    while lines.changed().await.is_ok() {
+                        tokio::time::sleep(BATCH).await;
+                        let end = *lines.borrow_and_update();
+                        let Some(all) = all.upgrade() else { return };
+                        all.batch(id, end);
+                        drop(all);
+                        tokio::time::sleep(QUIET).await;
+                    }
+                };
+                tokio::select! {
+                    _ = ended.wait_for(Option::is_some) => {}
+                    () = batches => {}
+                }
+            }
             let _ = ended.wait_for(Option::is_some).await;
             if let Some(all) = all.upgrade() {
                 all.look();
+                all.news.send_replace(());
             }
         });
         true
@@ -274,7 +326,13 @@ impl Commands {
         let over: Vec<String> = left_running(events)
             .into_iter()
             .filter_map(|(id, command)| {
-                let what = match self.get(id).map(|session| session.ending()) {
+                let session = self.get(id);
+                // The monitor's exit carries its last output. Don't acknowledge
+                // it here if it ended during preparation of this request.
+                if session.as_ref().is_some_and(|one| one.is_monitor()) {
+                    return None;
+                }
+                let what = match session.map(|session| session.ending()) {
                     Some(None) => return None,
                     Some(Some(ending)) => {
                         self.told(id);
@@ -295,6 +353,17 @@ impl Commands {
 }
 
 impl All {
+    fn batch(&self, id: u32, end: u64) {
+        let mut left = lock(&self.left);
+        if let Some(one) = left.iter_mut().find(|one| one.session.id == id)
+            && !one.told
+            && !one.session.was_stopped()
+            && one.through.replace(end).is_none()
+        {
+            self.news.send_replace(());
+        }
+    }
+
     /// Tell those who watch what is running now.
     fn look(&self) {
         let left = lock(&self.left);
@@ -359,26 +428,28 @@ pub fn stopped_one(events: &[Event], session: u32) -> Vec<Event> {
         return Vec::new();
     }
     let kept = event::kept(events);
-    let of = |subagent: &str| {
+    let found = left_by_all(&kept).find(|(id, _)| *id == session);
+    let told = found.map(|(id, command)| stopped(Some(id), line(&command)));
+    told.into_iter().collect()
+}
+
+/// Commands in the run's own conversation and those of its subagents.
+fn left_by_all(kept: &[Event]) -> impl Iterator<Item = (u32, String)> {
+    let of = move |subagent: &str| {
         let inner = kept.iter().filter_map(|event| match event {
-            Event::Subagent { call_id, event, .. } if call_id == subagent => {
-                Some((**event).clone())
-            }
+            Event::Subagent { call_id, event, .. } if call_id == subagent => Some(event.as_ref()),
             _ => None,
         });
-        left_running(&inner.collect::<Vec<_>>())
+        left_running(inner)
     };
     let calls = kept.iter().filter_map(|event| match event {
         Event::Subagent { call_id, .. } => Some(call_id.as_str()),
         _ => None,
     });
     let subagents: std::collections::BTreeSet<&str> = calls.collect();
-    let mut all = left_running(&kept)
+    left_running(kept)
         .into_iter()
-        .chain(subagents.into_iter().flat_map(of));
-    let found = all.find(|(id, _)| *id == session);
-    let told = found.map(|(id, command)| stopped(Some(id), line(&command)));
-    told.into_iter().collect()
+        .chain(subagents.into_iter().flat_map(of))
 }
 
 /// The user stopped `command`, a line of it, which went on as `session`.
@@ -434,12 +505,12 @@ pub fn ended_in(text: &str) -> Option<(u32, &str)> {
 }
 
 /// The commands that are running as far as `events` tell, by their sessions.
-pub(crate) fn left_running(events: &[Event]) -> Vec<(u32, String)> {
+pub(crate) fn left_running<'a>(events: impl IntoIterator<Item = &'a Event>) -> Vec<(u32, String)> {
     let mut left: Vec<(u32, String)> = Vec::new();
-    let mut calls = Vec::new();
+    let mut calls = &[][..];
     for event in events {
         match event {
-            Event::Assistant { calls: new, .. } => calls.clone_from(new),
+            Event::Assistant { calls: new, .. } => calls = new,
             Event::ToolResult {
                 call_id,
                 status,
@@ -451,7 +522,7 @@ pub(crate) fn left_running(events: &[Event]) -> Vec<(u32, String)> {
                 };
                 let about = &call.arguments;
                 match (call.name.as_str(), status) {
-                    ("shell", ToolStatus::Running) => {
+                    ("shell" | "monitor", ToolStatus::Running) => {
                         let command = about["command"].as_str().unwrap_or_default();
                         left.extend(session_of(output).map(|id| (id, command.to_owned())));
                     }
@@ -489,6 +560,13 @@ impl Ending {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Mode {
+    Plain,
+    Terminal,
+    Monitor(Duration),
+}
+
 /// A command, running or ended. Dropping it stops all it started.
 pub(crate) struct Session {
     pub(crate) id: u32,
@@ -499,6 +577,10 @@ pub(crate) struct Session {
     output: PathBuf,
     /// How much of that the model has seen.
     seen: Mutex<u64>,
+    /// A later turn may have different secrets from those the command inherited.
+    hidden: Vec<(String, String)>,
+    /// Only monitors report complete stdout lines while still running.
+    lines: Option<watch::Receiver<u64>>,
     /// The terminal it runs in, if it asked for one.
     terminal: Option<Arc<AsyncFd<OwnedFd>>>,
     process: Arc<Process>,
@@ -509,19 +591,31 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    /// Start `shell`, which runs `command`, in a terminal if `tty`.
+    /// Start `shell`, which runs `command`.
     pub(crate) fn start(
         mut shell: Command,
         command: &str,
-        tty: bool,
+        mode: Mode,
         reach: Reach,
         output: PathBuf,
+        hidden: Vec<(String, String)>,
     ) -> Result<Self> {
         let file = File::create(&output)?;
         shell.kill_on_drop(true);
-        let terminal = match tty {
-            true => Some(Arc::new(in_terminal(&mut shell)?)),
-            false => {
+        let mut monitor = None;
+        let terminal = match mode {
+            Mode::Terminal => Some(Arc::new(in_terminal(&mut shell)?)),
+            Mode::Monitor(limit) => {
+                let errors = output.with_extension("stderr");
+                shell
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(File::create(&errors)?)
+                    .process_group(0);
+                monitor = Some((limit, errors));
+                None
+            }
+            Mode::Plain => {
                 // Straight to the file. That keeps all of it, and a process
                 // left behind cannot hold us up by keeping a pipe open.
                 shell
@@ -532,27 +626,38 @@ impl Session {
                 None
             }
         };
-        let child = shell.spawn().context("could not start a shell")?;
+        let mut child = shell.spawn().context("could not start a shell")?;
         // It holds the command's end of the terminal open.
         drop(shell);
         let process = Arc::new(Process::of(&child)?);
+        let mut lines = None;
+        let copied = if let Some(stdout) = child.stdout.take() {
+            let (tell, read) = watch::channel(0);
+            lines = Some(read);
+            Some(tokio::spawn(copy_lines(stdout, file, tell)))
+        } else {
+            terminal
+                .clone()
+                .map(|terminal| tokio::spawn(copy(terminal, file)))
+        };
         let (tell, ended) = watch::channel(None);
         let session = Self {
             id: new_id(),
             command: command.into(),
             reach,
             seen: Mutex::default(),
+            hidden,
+            lines,
             process: process.clone(),
             stop: CancellationToken::new(),
             by_user: AtomicBool::new(false),
             ended,
             output: output.clone(),
-            terminal: terminal.clone(),
+            terminal,
         };
         let stop = session.stop.clone();
         tokio::spawn(async move {
-            let copied = terminal.map(|terminal| tokio::spawn(copy(terminal, file)));
-            let mut ending = follow(child, &process, &stop, &output).await;
+            let mut ending = follow(child, &process, &stop, &output, monitor).await;
             // Also what it left in the background.
             ending.cut = process.clear().await;
             if let Some(mut copied) = copied
@@ -597,6 +702,10 @@ impl Session {
         self.terminal.is_some()
     }
 
+    pub(crate) fn is_monitor(&self) -> bool {
+        self.lines.is_some()
+    }
+
     /// Stop it and all it started.
     pub(crate) async fn stop(&self) -> Option<Ending> {
         self.stop.cancel();
@@ -625,13 +734,21 @@ impl Session {
         Ok(())
     }
 
-    /// What it printed since the model last looked, shortened, and without
-    /// any of the values in `hidden`.
-    pub(crate) fn news(&self, hidden: &[(String, String)]) -> Result<String> {
-        let over = self.ending().is_some();
+    /// What it printed since the model last looked, through a monitor's last
+    /// complete line or, on exit, to the end including diagnostics.
+    pub(crate) fn news(&self, through: Option<u64>) -> Result<String> {
+        let over = through.is_none() && self.ending().is_some();
         let mut seen = lock(&self.seen);
         let mut file = File::open(&self.output)?;
-        let (text, end) = excerpt(&mut file, *seen, over, hidden, &self.output)?;
+        let (mut text, end) = excerpt(&mut file, *seen, through, over, &self.hidden, &self.output)?;
+        if over && self.is_monitor() {
+            let path = self.output.with_extension("stderr");
+            let mut file = File::open(&path)?;
+            let (errors, _) = excerpt(&mut file, 0, None, true, &self.hidden, &path)?;
+            if !errors.is_empty() {
+                text.push_str(&format!("\n[stderr]\n{errors}"));
+            }
+        }
         *seen = end;
         Ok(match self.has_terminal() {
             true => text.replace("\r\n", "\n"),
@@ -666,9 +783,18 @@ async fn follow(
     process: &Process,
     stop: &CancellationToken,
     output: &Path,
+    monitor: Option<(Duration, PathBuf)>,
 ) -> Ending {
+    let deadline = async {
+        match &monitor {
+            Some((limit, _)) => tokio::time::sleep(*limit).await,
+            None => std::future::pending().await,
+        }
+    };
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |file| file.len());
     let too_much = async {
-        while !std::fs::metadata(output).is_ok_and(|file| file.len() > MAX_OUTPUT) {
+        let errors = || monitor.as_ref().map_or(0, |(_, path)| size(path));
+        while size(output).saturating_add(errors()) <= MAX_OUTPUT {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     };
@@ -684,10 +810,21 @@ async fn follow(
             let _ = tokio::time::timeout(STOPPED, child.wait()).await;
             (ToolStatus::Ok, "stopped".into())
         }
+        () = deadline => {
+            // Not a user stop: the agent needs one final notice.
+            let _ = process.stop().await;
+            let _ = tokio::time::timeout(STOPPED, child.wait()).await;
+            (ToolStatus::Ok, "monitor reached its time limit".into())
+        }
         () = too_much => {
             let _ = process.stop().await;
-            if let Ok(file) = File::options().write(true).open(output) {
-                let _ = file.set_len(MAX_OUTPUT);
+            let mut room = MAX_OUTPUT;
+            for path in std::iter::once(output).chain(monitor.iter().map(|(_, path)| path.as_path())) {
+                let len = size(path);
+                if len > room && let Ok(file) = File::options().write(true).open(path) {
+                    let _ = file.set_len(room);
+                }
+                room = room.saturating_sub(len);
             }
             (ToolStatus::Error, "stopped, as it printed more than 1 GB".into())
         }
@@ -826,6 +963,23 @@ fn in_terminal(shell: &mut Command) -> Result<AsyncFd<OwnedFd>> {
     Ok(unsafe { AsyncFd::register(ends.master) }?)
 }
 
+/// Keep only a byte offset in memory, even for a line that never ends.
+async fn copy_lines(mut stdout: ChildStdout, mut file: File, lines: watch::Sender<u64>) {
+    use tokio::io::AsyncReadExt;
+
+    let mut written = 0;
+    let mut buffer = [0; 8192];
+    while let Ok(n) = stdout.read(&mut buffer).await {
+        if n == 0 || file.write_all(&buffer[..n]).is_err() {
+            return;
+        }
+        if let Some(last) = buffer[..n].iter().rposition(|&byte| byte == b'\n') {
+            lines.send_replace(written + last as u64 + 1);
+        }
+        written += n as u64;
+    }
+}
+
 /// Copy what comes out of `terminal` to `file` until all who had it are gone.
 async fn copy(terminal: Arc<AsyncFd<OwnedFd>>, mut file: File) {
     let mut buffer = [0; 8192];
@@ -885,6 +1039,7 @@ pub fn hide(text: &str, hidden: &[(String, String)]) -> String {
 fn excerpt(
     file: &mut File,
     from: u64,
+    through: Option<u64>,
     over: bool,
     hidden: &[(String, String)],
     path: &Path,
@@ -897,7 +1052,8 @@ fn excerpt(
         (&mut *file).take(to - from).read_to_end(&mut part)?;
         Ok(part)
     };
-    let mut end = std::fs::metadata(path)?.len().max(from);
+    let length = std::fs::metadata(path)?.len();
+    let mut end = through.unwrap_or(length).min(length).max(from);
     if !over {
         let last = end.saturating_sub(longest.max(4) as u64).max(from);
         let tail = read(last, end)?;
@@ -910,12 +1066,12 @@ fn excerpt(
         return Ok((text(&read(from, end)?).trim_end().to_owned(), end));
     }
     // A little more than is shown, to see a value that lies across the cut.
-    let more = longest;
-    let head = read(from, from + (HEAD + more) as u64)?;
+    let head = read(from, (from + (HEAD + longest) as u64).min(end))?;
     let starts = secrets
         .iter()
         .filter_map(|secret| across(&head, HEAD, secret));
     let head = &head[..starts.map(|(start, _)| start).min().unwrap_or(HEAD)];
+    let more = longest.min((length - TAIL as u64) as usize);
     let tail = read(end - (TAIL + more) as u64, end)?;
     let ends = secrets
         .iter()
@@ -1011,14 +1167,15 @@ mod tests {
         let mut shell = Command::new("/bin/sh");
         shell.args(["-c", command]).current_dir(dir);
         let output = dir.join(format!("{}.log", new_id()));
-        Arc::new(Session::start(shell, command, tty, Reach::Sandbox, output).unwrap())
+        let mode = if tty { Mode::Terminal } else { Mode::Plain };
+        Arc::new(Session::start(shell, command, mode, Reach::Sandbox, output, hidden()).unwrap())
     }
 
     /// What `session` printed, once it has printed `what`.
     async fn until(session: &Session, what: &str) -> String {
         let mut all = String::new();
         for _ in 0..100 {
-            all.push_str(&session.news(&hidden()).unwrap());
+            all.push_str(&session.news(None).unwrap());
             if all.contains(what) {
                 return all;
             }
@@ -1041,7 +1198,7 @@ mod tests {
             }
             std::fs::write(&path, &text).unwrap();
             let mut file = File::open(&path).unwrap();
-            let (shown, end) = excerpt(&mut file, 0, true, &hidden(), &path).unwrap();
+            let (shown, end) = excerpt(&mut file, 0, None, true, &hidden(), &path).unwrap();
             assert_eq!(end, text.len() as u64);
             assert!(shown.len() < HEAD + TAIL + 200);
             let shown = shown.replace("[GitHub token]", "").replace('x', "");
@@ -1052,13 +1209,29 @@ mod tests {
     }
 
     #[test]
+    fn a_long_secret_across_both_cuts_stays_inside_the_monitor_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let key = "s".repeat(HEAD + TAIL);
+        let batch = format!("first\n{key}\nlast\n");
+        let end = batch.len() as u64;
+        std::fs::write(&path, batch + "not yet").unwrap();
+        let mut file = File::open(&path).unwrap();
+        let hidden = [("key".into(), key)];
+        let (shown, seen) = excerpt(&mut file, 0, Some(end), false, &hidden, &path).unwrap();
+        assert_eq!(seen, end);
+        assert!(shown.starts_with("first\n") && shown.ends_with("\nlast"));
+        assert!(!shown.contains("ssss"));
+    }
+
+    #[test]
     fn half_a_token_waits_for_the_rest() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("out");
         let look = |text: &str, from, over| {
             std::fs::write(&path, text).unwrap();
             let mut file = File::open(&path).unwrap();
-            excerpt(&mut file, from, over, &hidden(), &path).unwrap()
+            excerpt(&mut file, from, None, over, &hidden(), &path).unwrap()
         };
         let (shown, seen) = look("is github_pat_se", 0, false);
         assert_eq!((shown.as_str(), seen), ("is", 3));
@@ -1102,7 +1275,7 @@ mod tests {
         );
         until(&polite, "up").await;
         assert_eq!(polite.stop().await.unwrap().how, "stopped");
-        assert!(polite.news(&[]).unwrap().ends_with("bye"));
+        assert!(polite.news(None).unwrap().ends_with("bye"));
 
         for tty in [false, true] {
             let deaf = start(dir.path(), DEAF, tty);
@@ -1124,7 +1297,7 @@ mod tests {
         let mut all = String::new();
         while all.split_whitespace().count() < 3 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            all.push_str(&session.news(&[]).unwrap());
+            all.push_str(&session.news(None).unwrap());
             all.push(' ');
         }
         let all = all.split_whitespace();
@@ -1194,12 +1367,45 @@ mod tests {
         assert!(!commands.stop_one(one.id).await, "it is over");
         assert!(!commands.stop_one(1).await, "there is none");
         // No reason for its agent to go on, but it is to know.
-        assert!(!commands.any_ended());
-        let told = commands.take_ended(|_| false);
-        assert_eq!(told.len(), 1);
-        assert!(told[0].is_the_users());
-        assert_eq!(told[0].ending().unwrap().how, STOPPED_BY_USER);
+        assert!(!commands.has_news());
+        let told = commands.take_news(|_| false);
+        let [News::Ended(stopped)] = &told[..] else {
+            panic!("expected one exit")
+        };
+        assert!(stopped.is_the_users());
+        assert_eq!(stopped.ending().unwrap().how, STOPPED_BY_USER);
         assert!(commands.stop_one(two.id).await, "a subagent's too");
+    }
+
+    #[tokio::test]
+    async fn monitor_updates_go_to_the_subagent_until_it_rests() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = Commands::default();
+        let helper = commands.of("helper");
+        let mut shell = Command::new("sleep");
+        shell.arg("60");
+        let mode = Mode::Monitor(Duration::from_secs(30));
+        let path = dir.path().join("watch.log");
+        let session =
+            Session::start(shell, "sleep 60", mode, Reach::Sandbox, path, vec![]).unwrap();
+        let id = session.id;
+        assert!(helper.leave(Arc::new(session)));
+        commands.all.batch(id, 12);
+        assert!(commands.take_news(|one| one == "helper").is_empty());
+        assert!(matches!(
+            &helper.take_news(|_| false)[..],
+            [News::Output(_, 12)]
+        ));
+        commands.all.batch(id, 18);
+        assert!(matches!(
+            &commands.take_news(|_| false)[..],
+            [News::Output(_, 18)]
+        ));
+        assert!(!commands.has_news());
+        commands.forget_undone(&[]);
+        commands.all.batch(id, 24);
+        assert!(!commands.has_news());
+        commands.stop().await;
     }
 
     #[test]

@@ -1,6 +1,9 @@
 #!/bin/bash
-# Exercise the release scripts with a disposable key. Never open the app or
-# install anything on the Mac running this test.
+# Exercise the release scripts with a key for tests. Never open the app or
+# install anything on the Mac running this test. On Linux, give it the app that
+# deploy/mac/build made there.
+#
+# Check with `test`: the bash of macOS goes on after a [[ ]] that fails.
 set -euo pipefail
 root=$PWD
 mkdir -p target
@@ -11,29 +14,40 @@ cp -R deploy/mac "$work/deploy/"
 cp crates/desktop/icon.png "$work/crates/desktop/"
 cp crates/runner-core/{NOTICE,Apache-2.0.txt} "$work/crates/runner-core/"
 cp LICENSE "$work/"
-for archive in target/Sparkle-*.tar.xz; do
+for archive in target/{Sparkle,apple-codesign}-*.tar.*; do
   if [[ -f $archive ]]; then cp "$archive" "$work/target/"; fi
 done
+if [[ $# == 0 ]]; then
+  lipo /usr/bin/true -thin arm64e -output "$work/target/app"
+else
+  cp "$1" "$work/target/app"
+fi
 cd "$work"
 export HOME=$work/home
 mkdir -p "$HOME"
 umask 077
-swift -module-cache-path "$work/modules" -e '
-  import CryptoKit
-  import Foundation
-  let key = Curve25519.Signing.PrivateKey()
-  try key.rawRepresentation.base64EncodedData().write(to: URL(fileURLWithPath: "key"))
-  print(key.publicKey.rawRepresentation.base64EncodedString())
-' | (read -r public; plutil -replace SUPublicEDKey -string "$public" deploy/mac/Info.plist)
-lipo /usr/bin/true -thin arm64e -output target/silicon
-chmod 644 target/silicon # As downloaded from GitHub Actions.
-deploy/mac/package 0.1.42 target/silicon
-SPARKLE_PRIVATE_KEY=$(cat key) deploy/mac/sign 0.1.42
-grep -Fq '<sparkle:version>0.1.42</sparkle:version>' target/dist/appcast.xml
-grep -Fq '<sparkle:bundleIdentifier>com.gratefulagents.gratefulagents</sparkle:bundleIdentifier>' target/dist/appcast.xml
+chmod 644 target/app # As downloaded from GitHub Actions.
+started=$(date +%s)
+deploy/mac/package 0.1.42 target/app
+
+# The first key of RFC 8032. An installed app trusts another, so signing has to
+# fail until this one takes its place.
+key=nWGxne/9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A=
+public=11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=
+if SPARKLE_PRIVATE_KEY=$key deploy/mac/sign 0.1.42; then exit 1; fi
+sed -i.old "/SUPublicEDKey/{n;s|>.*<|>$public<|;}" deploy/mac/Info.plist
+SPARKLE_PRIVATE_KEY=$key deploy/mac/sign 0.1.42
+if [[ $(uname) != Darwin ]]; then exit; fi
+
+# Sparkle's own tool has to agree.
+feed=target/dist/appcast.xml
+tar -xJf target/Sparkle-*.tar.xz -C target ./bin/sign_update
+agrees() { printf '%s' "$key" | target/bin/sign_update --ed-key-file - --verify "$@"; }
+agrees "$feed"
+agrees target/dist/gratefulagents.zip "$(xmllint --xpath 'string(//enclosure/@*[local-name()="edSignature"])' "$feed")"
 
 curl() {
-  [[ ${!#} == https://github.com/gratefulagents/gratefulagents/releases/download/v0.1.42/gratefulagents.zip ]]
+  test "${!#}" = https://github.com/gratefulagents/gratefulagents/releases/download/v0.1.42/gratefulagents.zip
   while [[ $1 != -o ]]; do shift; done
   cp "$download" "$2"
 }
@@ -43,16 +57,19 @@ app=$HOME/Applications/gratefulagents.app
 sed -i '' 's|"/Applications/|"$HOME/system/|' target/dist/install.sh
 # Reject an Intel Mac before downloading anything.
 said=$(sysctl() { return 1; }; download=/does-not-exist; source target/dist/install.sh 2>&1) && exit 1
-[[ $said == *'Apple silicon.' ]]
-[[ ! -d $HOME/Applications ]]
+grep -q 'Apple silicon\.$' <<<"$said"
+test ! -d "$HOME/Applications"
 set +e
 (download=/dev/null; source target/dist/install.sh)
 rejected=$?
 set -e
-[[ $rejected != 0 ]]
-[[ ! -e $app ]]
+test "$rejected" != 0
+test ! -e "$app"
+# It is packed in one time zone and unpacked in another.
+export TZ=Asia/Tokyo
 (download=target/dist/gratefulagents.zip; source target/dist/install.sh)
 codesign --verify --deep --strict "$app"
+test "$(stat -f %m "$app/Contents/MacOS/gratefulagents")" -ge "$started"
 cmp LICENSE "$app/Contents/Resources/LICENSE"
 cmp crates/runner-core/NOTICE "$app/Contents/Resources/NOTICE"
 cmp crates/runner-core/Apache-2.0.txt "$app/Contents/Resources/Apache-2.0.txt"

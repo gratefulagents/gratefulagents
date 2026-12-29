@@ -103,7 +103,7 @@ impl Commands {
             Event::Assistant { calls, .. } => {
                 for call in calls {
                     let doing = match call.name.as_str() {
-                        "shell" => {
+                        "shell" | "monitor" => {
                             let command = call.arguments["command"].as_str();
                             let command = command.unwrap_or_default().to_owned();
                             let name = call.arguments["description"].as_str().and_then(named);
@@ -176,6 +176,13 @@ impl Commands {
                 }
             },
             Event::Finished { .. } => self.work_beside(by),
+            Event::CommandOutput {
+                session, output, ..
+            } => {
+                if let Some(ran) = self.going(|ran| ran.session == *session) {
+                    ran.see(output);
+                }
+            }
             Event::CommandEnded {
                 command,
                 status,
@@ -620,6 +627,27 @@ mod tests {
         names
             .map(|(ran, state)| (ran.line.to_string(), state))
             .collect()
+    }
+
+    #[test]
+    fn monitor_updates_are_saved_without_ending_the_session() {
+        let events = [
+            (calls("a", "monitor", json!({"command":"watch"})), 1),
+            (left("a", 7), 1),
+            (finished(), 1),
+            (
+                Event::CommandOutput {
+                    session: 7,
+                    command: "watch".into(),
+                    output: "changed".into(),
+                },
+                2,
+            ),
+        ];
+        let commands = fed(&events);
+        let (ran, state) = commands.get("a", &["watch".into()], LATER).unwrap();
+        assert_eq!(state, State::Working);
+        assert_eq!(ran.seen, "up\nchanged");
     }
 
     #[test]
