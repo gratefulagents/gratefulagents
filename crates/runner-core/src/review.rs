@@ -299,8 +299,9 @@ mod tests {
 
     #[test]
     fn the_reviewer_guards_what_no_sandbox_does() {
-        let port = crate::sandbox::REMOTE_PORT.to_string();
-        for guarded in ["gratefulagents_data", "no_sandbox", "write_stdin", &port] {
+        let ports = crate::sandbox::REMOTE_PORTS;
+        let ports = format!("Ports {} to {}", ports.start(), ports.end());
+        for guarded in ["gratefulagents_data", "no_sandbox", "write_stdin", &ports] {
             assert!(POLICY.contains(guarded), "{guarded}");
         }
     }

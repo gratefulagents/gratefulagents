@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use runner_core::sandbox::REMOTE_PORT;
 use runner_core::tools::visible;
 use runner_core::words::quoted;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 
@@ -52,7 +52,8 @@ struct Node {
 }
 
 /// Have it lead the user's devices to `port` of this Mac. Returns the address
-/// that does. It remembers that by itself, also after a restart.
+/// that does, with the same port. It remembers that by itself, also after a
+/// restart.
 pub(super) async fn lead(programs: &[PathBuf], port: u16) -> Result<String, Problem> {
     let mut wrong = None;
     for program in programs.iter().filter(|program| program.exists()) {
@@ -69,9 +70,9 @@ pub(super) async fn lead(programs: &[PathBuf], port: u16) -> Result<String, Prob
     }))
 }
 
-/// Have it lead here no more.
-pub(super) async fn close(programs: &[PathBuf]) {
-    let ours = format!("--https={REMOTE_PORT}");
+/// Have it lead to `port` no more.
+pub(super) async fn close(programs: &[PathBuf], port: u16) {
+    let ours = format!("--https={port}");
     for program in programs.iter().filter(|program| program.exists()) {
         // It complains if it led nowhere, and nothing listens in any case.
         let _ = ask(program, &["serve", &ours, "off"], PATIENCE).await;
@@ -82,16 +83,23 @@ async fn lead_with(program: &Path, port: u16) -> Result<String, Problem> {
     let said = ask(program, &["status", "--json", "--peers=false"], PATIENCE).await;
     let status = said.and_then(|said| serde_json::from_str(&said).map_err(|_| said));
     let status: Status = status.map_err(|said| {
-        let text = "Tailscale isn’t running on this Mac. Open it, then check again.";
+        let text = match is_denied(&said) {
+            // As it did for a while in 2026.
+            true => {
+                "This version of Tailscale answers only administrators of this Mac, and you are \
+                 not one here. Update it, then check again."
+            }
+            false => "Tailscale isn’t running on this Mac. Open it, then check again.",
+        };
         problem(&with(text, &said), None)
     })?;
     ready(&status.backend_state)?;
     let name = status.this.map(|this| this.name).unwrap_or_default();
     let name = name.trim_end_matches('.').to_owned();
     let certified = status.cert_domains.is_some_and(|all| all.contains(&name));
-    // The port is ours alone, so this takes nothing else's place. Tailscale
-    // cannot open it to the public either, as it can a few others.
-    let ours = format!("--https={REMOTE_PORT}");
+    // The port is this user's alone, so this takes nothing else's place.
+    // Tailscale cannot open it to the public either, as it can a few others.
+    let ours = format!("--https={port}");
     let here = format!("http://127.0.0.1:{port}");
     let patience = if certified { PATIENCE } else { NAMED };
     let led = ask(program, &["serve", "--bg", "--yes", &ours, &here], patience).await;
@@ -107,9 +115,18 @@ async fn lead_with(program: &Path, port: u16) -> Result<String, Problem> {
                     the DNS settings of your Tailscale network, then check again.";
         return Err(problem(text, Some(DNS)));
     }
-    if led.is_err() {
+    if led.is_err() && !is_denied(said) {
         let text = "Tailscale did not make an address for this Mac.";
         return Err(problem(&with(text, said), None));
+    }
+    // Who may not have it lead anywhere can still see where it does.
+    if led.is_err() && !leads(program, &format!("{name}:{port}"), &here).await {
+        let text = "Only administrators of this Mac can have Tailscale make an address, and you \
+                    are not one here. Have one run this in Terminal, once. Then check again.";
+        return Err(Problem {
+            command: Some(format!("{} serve --bg {ours} {here}", program.display())),
+            ..problem(text, None)
+        });
     }
     // It gets the certificate only as the first phone comes, which then waits
     // for it. This has it do that now.
@@ -117,7 +134,20 @@ async fn lead_with(program: &Path, port: u16) -> Result<String, Problem> {
     tokio::spawn(async move {
         let _ = ask(&program, &["cert", "--cert-file=-", &of], CERTIFIED).await;
     });
-    Ok(format!("https://{name}:{REMOTE_PORT}"))
+    Ok(format!("https://{name}:{port}"))
+}
+
+/// Whether `said` is that it does not take that from this user, for which each
+/// version has other words.
+fn is_denied(said: &str) -> bool {
+    said.to_lowercase().contains("denied")
+}
+
+/// Whether it leads from `address` to `here` by now.
+async fn leads(program: &Path, address: &str, here: &str) -> bool {
+    let said = ask(program, &["serve", "status", "--json"], PATIENCE).await;
+    let told: Option<Value> = said.ok().and_then(|said| serde_json::from_str(&said).ok());
+    told.is_some_and(|told| told["Web"][address]["Handlers"]["/"]["Proxy"] == here)
 }
 
 /// What it needs before it can lead anywhere, by the `state` it is in.
@@ -143,6 +173,7 @@ fn problem(text: &str, link: Option<&str>) -> Problem {
     Problem {
         text: text.into(),
         link: link.map(Into::into),
+        command: None,
     }
 }
 
@@ -237,6 +268,43 @@ esac"#
         let said = "It said: error: port in use\\u{1b}[2J";
         assert!(problem.text.ends_with(said), "{}", problem.text);
         assert_eq!(problem.link, None);
+    }
+
+    /// Each user of a Mac may ask it how it is, but only some what to do.
+    #[tokio::test]
+    async fn an_administrator_can_do_it_for_another_user() {
+        let names = r#"["my-mac.example.ts.net"]"#;
+        let serve = |led: &str| {
+            let web = format!(
+                r#"{{"Web":{{"my-mac.example.ts.net:{led}":{{"Handlers":
+                    {{"/":{{"Proxy":"http://127.0.0.1:{led}"}}}}}}}}}}"#
+            );
+            format!(
+                "[ \"$2\" = status ] && echo '{web}' && exit
+                 echo 'Access denied: serve config denied' >&2; exit 1"
+            )
+        };
+        // It leads to another user so far.
+        let (_dir, program) = stand_in(names, &serve("2"));
+        let problem = lead_with(&program, 1).await.unwrap_err();
+        assert!(problem.text.contains("administrators"), "{}", problem.text);
+        let run = "serve --bg --https=1 http://127.0.0.1:1";
+        let run = format!("{} {run}", program.display());
+        assert_eq!((problem.command, problem.link), (Some(run), None));
+
+        let (_dir, program) = stand_in(names, &serve("1"));
+        let address = lead_with(&program, 1).await;
+        assert_eq!(address.unwrap(), "https://my-mac.example.ts.net:1");
+    }
+
+    #[tokio::test]
+    async fn a_version_that_answers_administrators_alone_is_to_be_updated() {
+        let (_dir, program) = stand_in("[]", "true");
+        let said = "Permission denied: the Tailscale CLI is only available to users in the \
+                    \"admin\" group.";
+        std::fs::write(&program, format!("#!/bin/sh\necho '{said}' >&2; exit 1")).unwrap();
+        let problem = lead_with(&program, 1).await.unwrap_err();
+        assert!(problem.text.contains("Update it"), "{}", problem.text);
     }
 
     #[test]

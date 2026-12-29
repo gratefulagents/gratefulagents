@@ -150,7 +150,7 @@ impl crate::app::App {
     /// Say whether the user is at the app, if that is new, and what they see
     /// there that their phone shows as new.
     pub(crate) fn at_app(&mut self, window: &Window, cx: &App) {
-        let in_front = window.is_window_active();
+        let in_front = window.is_window_active() && has_screen();
         let said = &mut self.notices.said;
         // What they do elsewhere is of no use to anyone.
         if !in_front && !said.in_front {
@@ -244,6 +244,26 @@ pub fn badge(count: usize) {
 
 #[cfg(not(target_os = "macos"))]
 pub fn badge(_count: usize) {}
+
+/// Whether this Mac's screen and keys are this user's now, rather than those of
+/// another who is signed in as well.
+#[cfg(target_os = "macos")]
+fn has_screen() -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid cannot fail.
+    let own = unsafe { getuid() };
+    // The system gives this to whoever that is.
+    std::fs::metadata("/dev/console").is_ok_and(|console| console.uid() == own)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_screen() -> bool {
+    true
+}
 
 /// For how long the user has touched neither keys, mouse nor trackpad.
 #[cfg(target_os = "macos")]

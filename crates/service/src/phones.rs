@@ -3,6 +3,9 @@
 //! the service lock listens, on a port that no other machine reaches.
 //! Tailscale leads there from the user's own devices, wherever those are.
 //!
+//! Several users of a Mac can have this on at once. They share its name in
+//! Tailscale, so each has a port and with it an address of their own.
+//!
 //! Phones that want to be are told what the runs did, unless the user sees it
 //! at the app ([`AtApp`]) or on a phone already.
 
@@ -10,6 +13,7 @@ mod place;
 mod tailscale;
 
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,7 +22,8 @@ use std::time::Duration;
 use anyhow::{Context as _, Result};
 use axum::serve::ListenerExt as _;
 use remote::Push;
-use runner_core::sandbox::REMOTE_PORT;
+use runner_core::sandbox::REMOTE_PORTS;
+use rustix::process::getuid;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,6 +43,8 @@ const GOOD_FOR: Duration = Duration::from_secs(10 * 60);
 const AGAIN: Duration = Duration::from_secs(2);
 /// How long a phone in the middle of something may hold up closing.
 const CLOSING: Duration = Duration::from_secs(2);
+/// The id of the first user of a Mac. The next ones count on from it.
+const FIRST_USER: u32 = 501;
 
 /// How it is with phones on this Mac.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,11 +66,14 @@ impl Status {
 }
 
 /// What the user has to see to.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Problem {
     pub text: String,
     /// The page to do it on, if there is one.
     pub link: Option<String>,
+    /// What to run in Terminal for it, if that is how.
+    #[serde(default)]
+    pub command: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, sqlx::FromRow)]
@@ -86,8 +96,8 @@ pub struct Pairing {
 /// Where phones come in.
 #[derive(Clone, Debug)]
 pub struct Door {
-    /// The port on this Mac.
-    pub port: u16,
+    /// The ports on this Mac it can be at, the one to try first at the front.
+    pub ports: Vec<u16>,
     /// Where Tailscale's program may be.
     pub tailscale: Vec<PathBuf>,
     /// The push services they may be notified through, as
@@ -98,11 +108,20 @@ pub struct Door {
 impl Default for Door {
     fn default() -> Self {
         Self {
-            port: REMOTE_PORT,
+            ports: ports_for(getuid().as_raw()),
             tailscale: tailscale::PROGRAMS.map(PathBuf::from).into(),
             push: remote::SERVICES.map(str::to_owned).into(),
         }
     }
+}
+
+/// The ports to try for the user with this `id`. Each begins at another, so that
+/// nobody takes that of someone who is not signed in just now.
+fn ports_for(id: u32) -> Vec<u16> {
+    let mut ports: Vec<u16> = REMOTE_PORTS.collect();
+    let first = id.saturating_sub(FIRST_USER) as usize % ports.len();
+    ports.rotate_left(first);
+    ports
 }
 
 /// Whether the user is at the app, as the app says every now and then.
@@ -200,6 +219,9 @@ impl Service {
 #[derive(Default)]
 struct State {
     on: AtomicBool,
+    /// The port phones come in through, while nobody else has it. It is known
+    /// until Tailscale was told, once this is off.
+    port: Mutex<Option<u16>>,
     /// Why nothing listens, though it is on.
     shut: Mutex<Option<Problem>>,
     /// The address, or why there is none. None until Tailscale was asked.
@@ -280,7 +302,7 @@ impl Manager {
         };
         // Tailscale remembers where it leads by itself.
         if on {
-            *manager.listening.lock().await = Some(manager.listen().await);
+            *manager.listening.lock().await = Some(manager.listen(false).await?);
         }
         Ok(manager)
     }
@@ -350,7 +372,7 @@ impl Manager {
                     open.stop().await;
                 }
             } else if listening.is_none() {
-                *listening = Some(self.listen().await);
+                *listening = Some(self.listen(true).await?);
             }
         }
         self.lead().await;
@@ -360,14 +382,23 @@ impl Manager {
     /// Have Tailscale lead here, or no longer, as this is on or off.
     async fn lead(&self) {
         let _one = self.leading.lock().await;
-        let Door {
-            port, tailscale, ..
-        } = &self.door;
-        let address = if self.enabled() {
-            Some(tailscale::lead(tailscale, *port).await)
-        } else {
-            tailscale::close(tailscale).await;
-            None
+        let tailscale = &self.door.tailscale;
+        let (on, port) = {
+            let mut port = lock(&self.state.port);
+            match self.enabled() {
+                true => (true, *port),
+                false => (false, port.take()),
+            }
+        };
+        let address = match port {
+            Some(port) if on => Some(tailscale::lead(tailscale, port).await),
+            Some(port) => {
+                tailscale::close(tailscale, port).await;
+                None
+            }
+            // Where it leads is for whoever has the port, such as another user
+            // of this Mac, whose phones would no longer get to them.
+            None => None,
         };
         *lock(&self.state.address) = address;
     }
@@ -389,10 +420,39 @@ impl Manager {
         })
     }
 
+    /// Take the port that phones know, so that they still get here. If there is
+    /// none yet, or something else has it as the user `turned_on` this, it is
+    /// the first one that is free.
+    async fn take_port(&self, turned_on: bool) -> Result<(u16, io::Result<TcpListener>)> {
+        let pool = self.service.0.db.pool();
+        let kept = sqlx::query_scalar("SELECT port FROM phone_settings");
+        let kept: Option<u16> = kept.fetch_one(pool).await?;
+        let others = self.door.ports.iter().copied();
+        let others = others.filter(|port| kept != Some(*port) && (kept.is_none() || turned_on));
+        let mut found = None;
+        for port in kept.into_iter().chain(others) {
+            let bound = TcpListener::bind(("127.0.0.1", port)).await;
+            let is_free = bound.is_ok();
+            // With none free, the first is waited for.
+            if is_free || found.is_none() {
+                found = Some((port, bound));
+            }
+            if is_free {
+                break;
+            }
+        }
+        let (port, bound) = found.context("there is no port to let phones in through")?;
+        if kept != Some(port) {
+            let keep = sqlx::query("UPDATE phone_settings SET port = $1").bind(port);
+            keep.execute(pool).await?;
+        }
+        Ok((port, bound))
+    }
+
     /// Let phones in from now on, and notify them.
-    async fn listen(&self) -> Listening {
-        let port = self.door.port;
-        let bound = TcpListener::bind(("127.0.0.1", port)).await;
+    async fn listen(&self, turned_on: bool) -> Result<Listening> {
+        let (port, bound) = self.take_port(turned_on).await?;
+        *lock(&self.state.port) = bound.is_ok().then_some(port);
         *lock(&self.state.shut) = bound.as_ref().err().map(|error| taken(port, error));
         let stop = CancellationToken::new();
         let place = Arc::new(place::Runs {
@@ -400,24 +460,26 @@ impl Manager {
             state: self.state.clone(),
             push: self.push.clone(),
             name: computer_name().await,
+            user: user_name().await,
+            port,
             stop: stop.clone(),
             gists: Arc::default(),
         });
-        Listening {
+        Ok(Listening {
             stop,
             task: tokio::spawn(async move {
                 tokio::select! {
-                    () = let_in(place.clone(), port, bound) => {}
+                    () = let_in(place.clone(), bound) => {}
                     () = remote::tell(place) => {}
                 }
             }),
-        }
+        })
     }
 }
 
-/// Serve the web app until `place` is to stop, once `port` is free.
-async fn let_in(place: Arc<place::Runs>, port: u16, mut bound: io::Result<TcpListener>) {
-    let stop = place.stop.clone();
+/// Serve the web app until `place` is to stop, once its port is free.
+async fn let_in(place: Arc<place::Runs>, mut bound: io::Result<TcpListener>) {
+    let (stop, port) = (place.stop.clone(), place.port);
     let listener = loop {
         if let Ok(listener) = bound {
             break listener;
@@ -428,6 +490,7 @@ async fn let_in(place: Arc<place::Runs>, port: u16, mut bound: io::Result<TcpLis
         }
         bound = TcpListener::bind(("127.0.0.1", port)).await;
     };
+    *lock(&place.state.port) = Some(port);
     *lock(&place.state.shut) = None;
     // What an agent writes goes out word by word.
     let listener = listener.tap_io(|phone| drop(phone.set_nodelay(true)));
@@ -439,12 +502,16 @@ async fn let_in(place: Arc<place::Runs>, port: u16, mut bound: io::Result<TcpLis
 fn taken(port: u16, error: &io::Error) -> Problem {
     let text = match error.kind() {
         io::ErrorKind::AddrInUse => format!(
-            "Your devices come in through port {port} of this Mac, which another program uses. If \
-             that is another copy of gratefulagents, turn Remote off there."
+            "Your devices come in through port {port} of this Mac, which something else uses, \
+             such as gratefulagents of another user. To use another port, turn Remote off and on \
+             again. Then connect your devices again, as their address changes."
         ),
         _ => format!("Your devices can’t come in through port {port} of this Mac: {error}"),
     };
-    Problem { text, link: None }
+    Problem {
+        text,
+        ..Problem::default()
+    }
 }
 
 /// What the user calls this Mac.
@@ -459,6 +526,18 @@ async fn computer_name() -> String {
     }
 }
 
+/// What the user is called on this Mac, if others have a home there too.
+async fn user_name() -> Option<String> {
+    let homes = std::fs::read_dir("/Users").ok()?.flatten();
+    let mut owners = homes.filter_map(|home| Some(home.metadata().ok()?.uid()));
+    let own = getuid().as_raw();
+    owners.find(|owner| *owner >= FIRST_USER && *owner != own)?;
+    let mut ask = Command::new("/usr/bin/id");
+    let named = ask.arg("-F").output().await.ok()?;
+    let name = String::from_utf8_lossy(&named.stdout).trim().to_owned();
+    (!name.is_empty()).then_some(name)
+}
+
 #[cfg(test)]
 mod tests {
     use remote::Place as _;
@@ -466,6 +545,24 @@ mod tests {
     use rig_core::test_utils::SequencedHttpClient;
 
     use super::*;
+
+    #[test]
+    fn each_user_of_a_mac_begins_at_another_port() {
+        for (id, first) in [
+            (501, 47319),
+            (502, 47320),
+            (510, 47328),
+            (511, 47319),
+            // The administrator, and one from a company's directory.
+            (0, 47319),
+            (1_894_512_377, 47325),
+        ] {
+            let mut ports = ports_for(id);
+            assert_eq!(ports[0], first, "{id}");
+            ports.sort();
+            assert_eq!(ports, REMOTE_PORTS.collect::<Vec<_>>(), "{id}");
+        }
+    }
 
     #[tokio::test]
     async fn a_code_is_no_longer_good_once_its_time_is_over() {
@@ -476,6 +573,8 @@ mod tests {
             state: Arc::default(),
             push: Arc::new(Push::new(&Push::new_key(), Vec::new()).unwrap()),
             name: String::new(),
+            user: None,
+            port: 0,
             stop: CancellationToken::new(),
             gists: Arc::default(),
         };
