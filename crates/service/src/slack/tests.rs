@@ -370,7 +370,10 @@ async fn start(
             store.clone(),
             DynHttpClient::new(model.clone()),
         );
-        let serve = async move { serve_with_slack(&dir, http, LINGER, |_, _| None, store).await };
+        let serve = async move {
+            let served = serve_with_slack(&dir, http, LINGER, |_, _| None, store).await;
+            served.map(drop)
+        };
         started.send(tokio::spawn(serve)).unwrap();
         Ok(())
     })

@@ -1,9 +1,10 @@
 #!/bin/bash
-# Run from the repository root. Only the app bundle needs Sparkle.
+# Run from the repository root, on Linux or a Mac. Only the app bundle needs
+# Sparkle.
 set -euo pipefail
 version=${1:?expected a version and a desktop binary}
 binary=${2:?expected a desktop binary}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
 mkdir -p target
 stage=$(mktemp -d target/mac.XXXXXXXX)
 trap 'rm -rf "$stage"' EXIT
@@ -13,36 +14,65 @@ mkdir -p "$contents"/{MacOS,Frameworks,Resources}
 # GitHub artifacts lose the executable bit.
 install -m 755 "$binary" "$contents/MacOS/gratefulagents"
 cp LICENSE crates/runner-core/{NOTICE,Apache-2.0.txt} "$contents/Resources/"
-cp deploy/mac/Info.plist "$contents/Info.plist"
-plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
-plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+sed "s/@VERSION@/$version/g" deploy/mac/Info.plist >"$contents/Info.plist"
 
-icons=$stage/gratefulagents.iconset
-mkdir "$icons"
-for size in 16 32 128 256 512; do
-  sips -Z "$size" crates/desktop/icon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
-  sips -Z "$((size * 2))" crates/desktop/icon.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
-done
-iconutil -c icns "$icons" -o "$contents/Resources/gratefulagents.icns"
+# A Mac's icon file is a PNG after these 16 bytes. ic09 is one of 512 pixels.
+python3 - crates/desktop/icon.png >"$contents/Resources/gratefulagents.icns" <<'E'
+import struct, sys
+icon = open(sys.argv[1], "rb").read()
+head = struct.pack(">4sI4sI", b"icns", len(icon) + 16, b"ic09", len(icon) + 8)
+sys.stdout.buffer.write(head + icon)
+E
 
-sparkle=2.11.1
-sum=d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
-archive=target/Sparkle-$sparkle.tar.xz
-if [[ ! -e $archive ]]; then
-  curl -q -fsSL --proto '=https' --retry 3 -o "$stage/download" \
-    "https://github.com/sparkle-project/Sparkle/releases/download/$sparkle/Sparkle-$sparkle.tar.xz"
-  mv "$stage/download" "$archive"
+fetch() {
+  file=target/${1##*/}
+  if [[ ! -e $file ]]; then
+    curl -q -fsSL --proto '=https' --retry 3 -o "$file.part" "$1"
+    mv "$file.part" "$file"
+  fi
+  echo "$2  $file" | shasum -a 256 -c -
+}
+fetch https://github.com/sparkle-project/Sparkle/releases/download/2.11.1/Sparkle-2.11.1.tar.xz \
+  d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98
+tar -xJf "$file" -C "$contents/Frameworks" ./Sparkle.framework
+tar -xJOf "$file" ./LICENSE >"$contents/Resources/Sparkle-LICENSE"
+
+# An ad hoc signature seals the bundle, but isn't Apple notarization. Apple's
+# own tool for it is only on Macs.
+signer=apple-codesign-0.29.0-x86_64-unknown-linux-musl
+sum=dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+if [[ $(uname) == Darwin ]]; then
+  signer=apple-codesign-0.29.0-macos-universal
+  sum=d98372d5524226ccf9dc0eda03d4e4f5826182dabb2fc3f2bd303ed9113a748d
 fi
-echo "$sum  $archive" | shasum -a 256 -c -
-tar -xJf "$archive" -C "$stage" Sparkle.framework LICENSE bin
-mv "$stage/Sparkle.framework" "$contents/Frameworks/"
-mv "$stage/LICENSE" "$contents/Resources/Sparkle-LICENSE"
-cp "$stage/bin/generate_appcast" "$stage/bin/sign_update" target/
+fetch "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/$signer.tar.gz" "$sum"
+tar -xzf "$file" -C target "$signer/rcodesign"
+"target/$signer/rcodesign" sign --shallow "$app"
 
-# An ad hoc signature seals the bundle, but isn't Apple notarization.
-codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app"
 mkdir target/dist
-ditto -c -k --sequesterRsrc --keepParent "$app" target/dist/gratefulagents.zip
+# An app replaces the background process of one that was made before it, so its
+# time has to be right. Macs find that only in this old field, which `zip`
+# leaves out, and otherwise take the time to be in their own time zone.
+python3 - "$stage" target/dist/gratefulagents.zip <<'E'
+import os, struct, sys, time, zipfile
+stage, out = sys.argv[1:]
+with zipfile.ZipFile(out, "w") as pack:
+    for folder, folders, files in os.walk(stage):
+        for name in sorted(folders + files):
+            path = os.path.join(folder, name)
+            stat = os.lstat(path)
+            made = int(stat.st_mtime)
+            entry = zipfile.ZipInfo(os.path.relpath(path, stage), time.gmtime(made)[:6])
+            entry.external_attr = stat.st_mode << 16
+            entry.extra = struct.pack("<HHII", 0x5855, 8, made, made)
+            if os.path.islink(path):
+                pack.writestr(entry, os.readlink(path))
+            elif os.path.isdir(path):
+                entry.filename += "/"
+                pack.writestr(entry, b"")
+            else:
+                with open(path, "rb") as file:
+                    pack.writestr(entry, file.read(), zipfile.ZIP_DEFLATED)
+E
 hash=$(shasum -a 256 target/dist/gratefulagents.zip)
 sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/${hash%% *}/g" deploy/mac/install.sh >target/dist/install.sh

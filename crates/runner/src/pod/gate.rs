@@ -504,7 +504,7 @@ impl Shared {
                 Ok(Some(reason))
             }
             // Git waits here, so the agent asks in its answer instead.
-            Ok(Review::Ask) => {
+            Ok(Review::Ask(_)) => {
                 memory.refused += usize::from(fresh);
                 Err(
                     "This is the user's to decide. Ask them whether to go ahead, and do it once \

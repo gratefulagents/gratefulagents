@@ -483,7 +483,7 @@ export function converse(id) {
 
   // What it waits for the user to allow.
 
-  function ask({ event, asks, agent, warning, here, scope, patch, only }) {
+  function ask({ event, asks, agent, reviewer, warning, here, scope, patch, only }) {
     const wrong = el("p", { className: "problem", hidden: true, role: "alert" });
     const buttons = [
       button("", () => answer(false), "Don’t allow"),
@@ -531,6 +531,7 @@ export function converse(id) {
         "div",
         { className: "inside scrolls" },
         agent && el("blockquote", {}, el("span", {}, "The agent says"), agent),
+        reviewer && el("blockquote", {}, el("span", {}, "The reviewer says"), reviewer),
         here && el("p", { className: "where" }, isSaid ? `In ${run.folder}:` : where),
         !isSaid && boxed(scope),
         patch && patched(patch),

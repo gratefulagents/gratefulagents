@@ -1,0 +1,15 @@
+#!/bin/bash
+# deploy/mac/build has Cargo run the compiler through this. GPUI puts its shaders
+# together only when it is built on a Mac, so do that here, with the header it
+# made on one (from Zed Industries, under the Apache License 2.0). A new GPUI
+# needs a new header, from a build on a Mac:
+# target/debug/build/gpui_platform_apple/*/out/scene.h
+set -euo pipefail
+if [[ ${CARGO_CRATE_NAME-} == gpui_platform_apple ]]; then
+  {
+    cat "${0%/*}/gpui-$CARGO_PKG_VERSION.h"
+    echo
+    cat "$CARGO_MANIFEST_DIR/src/shaders.metal"
+  } >"$OUT_DIR/stitched_shaders.metal"
+fi
+exec "$@"

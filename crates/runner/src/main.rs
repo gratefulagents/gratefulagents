@@ -542,6 +542,15 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                 | Event::Redone
                 | Event::Moved { .. } => {}
                 Event::Subagent { .. } => {}
+                Event::CommandOutput {
+                    command, output, ..
+                } => {
+                    writeln!(
+                        out,
+                        "[output from {command}]\n{}",
+                        runner_core::tools::visible(&output)
+                    )?;
+                }
                 Event::CommandEnded { command, how, .. } => {
                     writeln!(out, "[ended: {command}: {how}]")?;
                 }

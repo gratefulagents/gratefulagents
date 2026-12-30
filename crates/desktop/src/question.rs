@@ -146,8 +146,19 @@ pub fn question(
     let Reason {
         asks,
         agent,
+        reviewer,
         warning: warned,
     } = Reason::of(call, &question.reason);
+    let quote = |who: &'static str, text: &str| {
+        v_flex()
+            .w_full()
+            .gap_1()
+            .pl_3()
+            .border_l_2()
+            .border_color(theme.border)
+            .child(theme::note(cx).child(who))
+            .child(div().text_sm().child(text.to_owned()))
+    };
     // Exactly what the service saves for "always", which is for a project.
     let rules = rules::always(call).filter(|_| !plain);
     let icon = Icon::new(match is_tool {
@@ -160,6 +171,7 @@ pub fn question(
         None => "Always allow in this run",
     };
     card(sign(icon, cx), asks.to_owned(), cx)
+        .children(reviewer.map(|text| quote("The reviewer says", text)))
         .when(!is_tool && !place.is_empty(), |this| {
             let place = visible(place);
             let place = match is_patch {
@@ -174,16 +186,7 @@ pub fn question(
             let written = || Some(exactly(call, tool.detail()?).into_any_element());
             this.children(tool.changes(cx).or_else(written))
         })
-        .children(agent.map(|agent| {
-            v_flex()
-                .w_full()
-                .gap_1()
-                .pl_3()
-                .border_l_2()
-                .border_color(theme.border)
-                .child(theme::note(cx).child("The agent says"))
-                .child(div().text_sm().child(agent.to_owned()))
-        }))
+        .children(agent.map(|text| quote("The agent says", text)))
         .when(!warned.is_empty(), |this| {
             this.child(warning(warned.to_owned(), cx))
         })

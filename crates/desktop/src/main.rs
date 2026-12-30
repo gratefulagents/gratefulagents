@@ -143,7 +143,7 @@ impl AssetSource for Assets {
 }
 
 /// What starts this program as the process the runs work in, followed by the
-/// data folder.
+/// data folder. An older build starts a newer one so too, so this stays.
 const BACKGROUND: &str = "--background";
 
 fn main() -> Result<()> {
@@ -252,6 +252,10 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
         #[cfg(not(all(feature = "driver", debug_assertions)))]
         anyhow::bail!("The desktop test needs a debug build with the driver feature.");
     }
+    // The app works without it: it starts the next process itself while open.
+    if let Err(error) = service::offer_background(home) {
+        eprintln!("Could not put the new background process in place: {error:#}");
+    }
     let background = home.to_owned();
     let start = move || {
         let args = [OsStr::new(BACKGROUND), background.as_os_str()];
@@ -267,20 +271,29 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
 
 /// Work on the runs in `home`, with no window, while there is anything to do.
 fn background(home: &Path) -> Result<()> {
-    let runtime = tokio::runtime::Runtime::new()?;
-    let http = runner_core::model::http()?;
-    let serving = service::serve_with_slack(
-        home,
-        http,
-        service::LINGER,
-        cloud::tokens_from,
-        service::Credentials::new(home),
-    );
-    let served = runtime.block_on(serving);
-    if let Err(error) = &served {
-        eprintln!("{error:#}");
+    loop {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let http = runner_core::model::http()?;
+        let serving = service::serve_with_slack(
+            home,
+            http,
+            service::LINGER,
+            cloud::tokens_from,
+            service::Credentials::new(home),
+        );
+        let served = runtime.block_on(serving);
+        if let Ok(true) = served {
+            let args = [OsStr::new(BACKGROUND), home.as_os_str()];
+            // Go on as this build if it cannot, rather than leave Slack and
+            // phones with nobody.
+            eprintln!("{:#}", service::hand_over(home, &args));
+            continue;
+        }
+        if let Err(error) = &served {
+            eprintln!("{error:#}");
+        }
+        return served.map(drop);
     }
-    served
 }
 
 gpui_kit::actions!([Quit]);

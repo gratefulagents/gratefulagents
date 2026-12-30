@@ -10,6 +10,7 @@
 //! This is for the user's own computer. In a pod, the pod is the limit.
 
 use std::ffi::OsString;
+use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -19,9 +20,10 @@ use tokio::process::Command;
 /// every command needs permission.
 pub const ENFORCED: bool = cfg!(target_os = "macos");
 
-/// Where this Mac's web app for phones listens. No command gets to it: it
-/// could answer its own run's question there, or pose as the web app.
-pub const REMOTE_PORT: u16 = 47319;
+/// Where this Mac's web apps for phones listen, each user's at one of these.
+/// No command gets to any: it could answer its own run's question there, or
+/// pose as the web app.
+pub const REMOTE_PORTS: RangeInclusive<u16> = 47319..=47328;
 
 const POLICY: &str = include_str!("seatbelt.sbpl");
 const REVIEWED: &str = include_str!("seatbelt-reviewed.sbpl");
@@ -93,17 +95,20 @@ impl Sandbox {
         if self.inside.is_none() {
             settings.push(("EVERY".into(), &self.workspace));
         }
-        self.with(&policy, settings, shell)
+        self.with(policy, settings, shell)
     }
 
     /// `shell` free of the limits, except that our own data stays shut.
     pub fn reviewed(&self, shell: &Path) -> Command {
-        self.with(REVIEWED, Vec::new(), shell)
+        self.with(REVIEWED.to_owned(), Vec::new(), shell)
     }
 
-    fn with(&self, policy: &str, more: Vec<(String, &PathBuf)>, shell: &Path) -> Command {
+    fn with(&self, mut policy: String, more: Vec<(String, &PathBuf)>, shell: &Path) -> Command {
+        for port in REMOTE_PORTS {
+            policy.push_str(&format!("(shut \"{port}\")\n"));
+        }
         let mut command = Command::new("/usr/bin/sandbox-exec");
-        command.args(["-p", policy]);
+        command.args(["-p", &policy]);
         let settings = [
             ("WORKSPACE", &self.workspace),
             ("REPOSITORY", &self.repository),
@@ -121,7 +126,6 @@ impl Sandbox {
             command.arg("-D").arg(setting);
         }
         command
-            .args(["-D", &format!("REMOTE={REMOTE_PORT}")])
             .arg(shell)
             // Go cannot build without a cache it can write to, and the user's
             // own is out of reach.

@@ -2349,6 +2349,48 @@ async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_wakes_the_same_pod_for_output_and_then_for_exit() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let client = world.server.client();
+    let (go, end) = (world.path("go"), world.path("end"));
+    let command = format!(
+        "while [ ! -f {} ]; do sleep 0.05; done; cat {}; while [ ! -f {} ]; do sleep 0.05; done",
+        go.display(),
+        go.display(),
+        end.display()
+    );
+    world.model.script([
+        reply(&[call("watch", "monitor", json!({"command":command}))]),
+        reply(&[says("Watching.")]),
+        reply(&[says("I saw the change.")]),
+        reply(&[says("It ended.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Watch for changes").await;
+    let _pod = world.pod(&runner, "work");
+    world.finished(&run).await;
+    std::fs::write(go, "changed in the pod\n").unwrap();
+    let said = |what: &'static str| {
+        move |update: &Update| {
+            matches!(update,
+        Update::Saved { event: Event::Assistant { text, .. }, .. } if text == what)
+        }
+    };
+    let events = saved(&until(&client, &run, said("I saw the change.")).await);
+    assert!(events.iter().any(|event| matches!(event, Event::CommandOutput { output, .. } if output == "changed in the pod")));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::CommandEnded { .. }))
+    );
+    assert!(world.model.requests()[2].contains("changed in the pod"));
+    std::fs::write(end, "").unwrap();
+    until(&client, &run, said("It ended.")).await;
+    let last = &world.model.requests()[3];
+    assert_eq!(last.matches("changed in the pod").count(), 1);
+    assert!(last.contains("is over: exit status: 0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pod_reviews_the_search_before_sending_it() {
     let world = World::new().await;
     world.model.script([

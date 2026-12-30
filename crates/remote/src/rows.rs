@@ -103,10 +103,10 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Question {
     pub event: i64,
-    /// What gratefulagents asks, what the agent says about it, and what
-    /// gratefulagents warns of: the agent's words must not pass for ours.
+    /// Keep what gratefulagents asks and warns of apart from the models' words.
     pub asks: String,
     pub agent: Option<String>,
+    pub reviewer: Option<String>,
     pub warning: Option<String>,
     /// Whether it happens in the run's folder, rather than at a server.
     pub here: bool,
@@ -758,6 +758,12 @@ impl Conversation {
                 self.items
                     .push(item(over(seq, line, ToolStatus::Ok, false)));
             }
+            Event::CommandOutput {
+                session, command, ..
+            } => {
+                let line = Line::output(session, &command);
+                self.items.push(item(over(seq, line, ToolStatus::Ok, true)));
+            }
             Event::CommandEnded {
                 command,
                 status,
@@ -800,6 +806,7 @@ impl Conversation {
                         event: seq,
                         asks: apart.asks.to_owned(),
                         agent: apart.agent.map(str::to_owned),
+                        reviewer: apart.reviewer.map(str::to_owned),
                         warning: (!apart.warning.is_empty()).then(|| apart.warning.to_owned()),
                         here: !is_tool(&tool) && tool != setup::CHANGE,
                         scope,
@@ -1054,6 +1061,17 @@ pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
             (line, opened)
         }
         Event::Browsed { step } => (Line::browsed(step), Opened::default()),
+        Event::CommandOutput {
+            session,
+            command,
+            output,
+        } => (
+            Line::output(*session, command),
+            Opened {
+                output: written(output),
+                ..Opened::default()
+            },
+        ),
         Event::CommandEnded {
             command,
             status,
@@ -1595,6 +1613,7 @@ mod tests {
             event: 2,
             asks: words::COMMAND.into(),
             agent: Some(said.into()),
+            reviewer: None,
             warning: Some(warning.into()),
             here: true,
             scope: "make deploy".into(),
@@ -1717,6 +1736,24 @@ mod tests {
         );
         let report = opened(&events, "1.0").unwrap().report;
         assert_eq!(report.unwrap(), "<p>It is <strong>there</strong>.</p>");
+    }
+
+    #[test]
+    fn a_monitor_update_opens_as_output() {
+        let events = [
+            reply("", vec![call("a", "monitor", json!({"command":"watch"}))]),
+            result("a", ToolStatus::Running, "[still running, session_id 3]"),
+            Event::CommandOutput {
+                session: 3,
+                command: "watch".into(),
+                output: "new line".into(),
+            },
+        ];
+        assert_eq!(
+            told(&shown(&events)),
+            ["Started watch", "Output from watch"]
+        );
+        assert_eq!(opened(&events, "3").unwrap().output.unwrap(), "new line");
     }
 
     #[test]

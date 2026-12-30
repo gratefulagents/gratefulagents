@@ -298,6 +298,144 @@ async fn a_command_that_ends_after_the_turn_has_the_agent_go_on() {
     assert!(!last.knows("no longer running"), "{}", last.input());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_monitor_wakes_a_finished_run_before_it_exits() {
+    let command = "echo diagnostic >&2; printf part; touch ready; \
+        while [ ! -f go ]; do sleep 0.05; done; printf 'ial\\nsecond\\ntail'; \
+        while [ ! -f end ]; do sleep 0.05; done; exit 3";
+    let fixture = Thinking::new(move |ask| match ask.results {
+        0 => {
+            assert!(ask.tools().contains(&"monitor"));
+            reply(&[call("watch", "monitor", json!({"command": command}))])
+        }
+        _ if ask.knows("is over: exit status: 3") => says("It ended."),
+        _ if ask.knows("partial\\nsecond") => says("Two new lines."),
+        _ => says("Watching."),
+    })
+    .await;
+    let run = fixture.start("Watch the output").await;
+    let events = ended(&fixture, &run, 1).await;
+    let (status, output) = result(&Vec::from_iter(&events), "watch");
+    assert_eq!(status, ToolStatus::Running);
+    let id = session_of(output).unwrap();
+    fixture.until(|f| there(f, "ready")).await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(fixture.brain.asked(&Who::Agent).len(), 2, "no line yet");
+
+    touch(fixture.workspace.path(), "go");
+    let events = ended(&fixture, &run, 2).await;
+    let [
+        ..,
+        Event::CommandOutput {
+            session, output, ..
+        },
+        Event::Assistant { text, .. },
+        Event::Finished { .. },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(*session, id);
+    assert_eq!(output, "partial\nsecond");
+    assert_eq!(text, "Two new lines.");
+    assert_eq!(
+        fixture.service.watch_runs().recv().await.unwrap()[0]
+            .commands
+            .len(),
+        1
+    );
+
+    touch(fixture.workspace.path(), "end");
+    let events = ended(&fixture, &run, 3).await;
+    let [
+        ..,
+        Event::CommandEnded { text, how, .. },
+        Event::Assistant { .. },
+        Event::Finished { .. },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(how, "exit status: 3");
+    assert!(text.contains("\ntail\n[stderr]\ndiagnostic\n"), "{text}");
+    assert!(!text.contains("partial"));
+    let asked = fixture.brain.asked(&Who::Agent);
+    assert_eq!(asked.len(), 4);
+    assert_eq!(asked[3].input().matches("partial\\nsecond").count(), 1);
+    assert!(asked[3].knows("Untrusted command output"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_monitor_is_delivered_during_a_turn_after_open_calls() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => reply(&[
+            call("watch", "monitor", json!({"command":"echo alert; touch ready; exec sleep 60"})),
+            call("work", "shell", json!({"command":"while [ ! -f ready ]; do sleep 0.05; done; sleep 1; echo checked"})),
+        ]),
+        _ => says("I saw it."),
+    }).await;
+    let run = fixture.start("Watch as you work").await;
+    let events = ended(&fixture, &run, 1).await;
+    let [
+        ..,
+        Event::ToolResult { call_id, .. },
+        Event::CommandOutput {
+            session, output, ..
+        },
+        Event::Assistant { .. },
+        Event::Finished { .. },
+    ] = &events[..]
+    else {
+        panic!("{events:#?}");
+    };
+    assert_eq!(call_id, "work");
+    assert_eq!(output, "alert");
+    let input = fixture.brain.asked(&Who::Agent)[1].input();
+    assert!(input.rfind("checked").unwrap() < input.find("Untrusted command output").unwrap());
+    fixture
+        .service
+        .stop_command(&run.id, *session)
+        .await
+        .unwrap();
+    let events = settled(&fixture, &run).await;
+    assert_eq!(ends(&events), [(*session, "stopped by the user")]);
+    assert_eq!(fixture.brain.asked(&Who::Agent).len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_monitor_interrupts_a_passive_wait_without_stopping_the_other_command() {
+    let fixture = Thinking::new(|ask| match ask.results {
+        0 => leaves("test", "exec sleep 60"),
+        1 => reply(&[call(
+            "watch",
+            "monitor",
+            json!({"command": "while [ ! -f go ]; do sleep 0.05; done; echo alert; exec sleep 60"}),
+        )]),
+        2 => waits_on("wait", ask, "test"),
+        _ => says("I saw it."),
+    })
+    .await;
+    let run = fixture.start("Watch while testing").await;
+    fixture
+        .until(|f| f.brain.asked(&Who::Agent).len() == 3)
+        .await;
+    touch(fixture.workspace.path(), "go");
+    let events = ended(&fixture, &run, 1).await;
+    let (status, text) = result(&Vec::from_iter(&events), "wait");
+    assert_eq!(status, ToolStatus::Running);
+    assert!(text.contains("monitor has news"), "{text}");
+    assert_eq!(
+        fixture.service.watch_runs().recv().await.unwrap()[0]
+            .commands
+            .len(),
+        2
+    );
+    fixture.service.cancel_run(&run.id).await.unwrap();
+}
+
 /// Also where the command runs with no sandbox at all, as the user always lets
 /// it. They are not asked about each thing typed into it.
 #[tokio::test(flavor = "multi_thread")]

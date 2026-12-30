@@ -1,13 +1,55 @@
 #!/bin/bash
-# Keep the signing key out of build steps, arguments, files and logs.
+# Keep the signing key out of build steps, arguments, files and logs. This does
+# what Sparkle's own tools do, which are only for Macs.
 set -euo pipefail
 key=${SPARKLE_PRIVATE_KEY:?Set the Sparkle signing secret}
 unset SPARKLE_PRIVATE_KEY
 version=${1:?expected a version}
-url=https://github.com/gratefulagents/gratefulagents/releases/download/v$version/
-printf '%s' "$key" | target/generate_appcast --ed-key-file - --download-url-prefix "$url" target/dist
+# The one that comes with macOS is too old for this.
+PATH=/opt/homebrew/opt/openssl@3/bin:$PATH
+zip=target/dist/gratefulagents.zip
 feed=target/dist/appcast.xml
-printf '%s' "$key" | target/sign_update --ed-key-file - --verify "$feed"
-grep -Fq "url=\"${url}gratefulagents.zip\"" "$feed"
-grep -Fq 'sparkle:edSignature=' "$feed"
-grep -Fq '<sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>' "$feed"
+public=$(sed -n '/SUPublicEDKey/{n;s/.*>\(.*\)<.*/\1/p;}' deploy/mac/Info.plist)
+
+# The keys are 32 bare bytes. OpenSSL wants to read what they are before them.
+sign() {
+  openssl pkeyutl -sign -rawin -in "$1" -keyform DER -inkey <(
+    printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20'
+    printf '%s' "$key" | openssl base64 -d -A
+  ) | openssl base64 -A
+}
+# Installed apps refuse an update that another key signed.
+check() {
+  openssl pkeyutl -verify -rawin -in "$1" -sigfile <(printf '%s' "$2" | openssl base64 -d -A) \
+    -keyform DER -pubin -inkey <(printf '%s' "MCowBQYDK2VwAyEA$public" | openssl base64 -d -A)
+}
+
+signature=$(sign "$zip")
+check "$zip" "$signature"
+cat >"$feed" <<E
+<?xml version="1.0" encoding="UTF-8"?>
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>gratefulagents</title>
+        <sparkle:bundleIdentifier>com.gratefulagents.gratefulagents</sparkle:bundleIdentifier>
+        <item>
+            <title>$version</title>
+            <pubDate>$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')</pubDate>
+            <sparkle:version>$version</sparkle:version>
+            <sparkle:shortVersionString>$version</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.0</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <enclosure url="https://github.com/gratefulagents/gratefulagents/releases/download/v$version/gratefulagents.zip" length="$(($(wc -c <"$zip")))" type="application/octet-stream" sparkle:edSignature="$signature"/>
+        </item>
+    </channel>
+</rss>
+E
+signature=$(sign "$feed")
+check "$feed" "$signature"
+length=$(($(wc -c <"$feed")))
+cat >>"$feed" <<E
+<!-- sparkle-signatures:
+edSignature: $signature
+length: $length
+-->
+E

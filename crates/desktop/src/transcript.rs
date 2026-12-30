@@ -615,6 +615,14 @@ impl Transcript {
                     self.spend(usage);
                 }
             }
+            Event::CommandOutput {
+                session,
+                command,
+                output,
+            } => {
+                let update = Tool::output(self.after, session, &command, output);
+                self.push(Row::Tool(Box::new(update)), cx);
+            }
             Event::CommandEnded {
                 command,
                 status,

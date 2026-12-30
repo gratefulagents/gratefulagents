@@ -15,7 +15,7 @@ use rig_core::completion::{CompletionRequest, GenerationOptions, Message};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::{STOPPED_BY_USER, says_over};
+use crate::commands::{News, STOPPED_BY_USER, says_over};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::model::{Heard, ModelChoice, Reply, RunModel};
 use crate::past::{self, Look};
@@ -24,7 +24,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Store, Tokens, computer, page, plan, prompts, review};
+use crate::{Store, Tokens, computer, mcp, page, plan, prompts, review, words};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -97,6 +97,7 @@ fn next(events: &[Event]) -> Step {
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Reported { .. }
+            | Event::CommandOutput { .. }
             | Event::CommandEnded { .. },
         ) => match repeats(events) < MAX_REPEATS {
             true => Step::Ask,
@@ -131,6 +132,7 @@ fn repeats(events: &[Event]) -> usize {
             }
             | Event::User { .. }
             | Event::Reported { .. }
+            | Event::CommandOutput { .. }
             | Event::CommandEnded { .. } => break,
             Event::ToolResult { output, .. } => results.push(output.as_str()),
             Event::Assistant { calls, .. } => {
@@ -190,7 +192,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         models: Models,
     ) -> Result<()> {
         // What the user undid is as if it never was.
-        let run = Arc::new(Shared::new(event::kept(&self.store.load().await?), models));
+        let events = self.store.load().await?;
+        let kept = event::kept(&events);
+        if kept.len() != events.len() && !self.tools.commands.are_a_subagents() {
+            self.tools.commands.forget_undone(&kept);
+        }
+        drop(events);
+        let run = Arc::new(Shared::new(kept, models));
         let (saves, mut asked) = mpsc::unbounded_channel();
         // Given out in the order they were started.
         let places = Semaphore::new(subagents::AT_ONCE);
@@ -276,7 +284,15 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 }
                 Step::Ask => {
                     self.tell(run).await?;
-                    self.tell_ended(run, false).await?;
+                    // Don't insert output between a paused server tool and its continuation.
+                    if !run.read(|events| {
+                        matches!(
+                            last_own(events),
+                            Some(Event::Assistant { paused: true, .. })
+                        )
+                    }) {
+                        self.tell_commands(run, false).await?;
+                    }
                     match self.ask(run, &mut sight, &now).await? {
                         Ok(()) => continue,
                         Err(error) => Outcome::Failed {
@@ -297,7 +313,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     self.save(run, stopped, &[]).await?;
                 }
             } else if self.has_more(run, &mut wrote, cancel).await?
-                || outcome == Outcome::Done && self.tell_ended(run, true).await?
+                || outcome == Outcome::Done && self.tell_commands(run, true).await?
             {
                 continue;
             }
@@ -322,7 +338,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let over = |events: &[Event]| matches!(last_own(events), Some(Event::Finished { .. }));
         if !run.read(over) {
             let its_own = |one: &Subagent| one.at_work && one.for_agent;
-            if self.wait(run, wrote, cancel, its_own).await != Waited::Over {
+            if self.wait_for_work(run, wrote, cancel, its_own).await? {
                 return Ok(true);
             }
             let owed = |one: &Subagent| one.is_owed() && one.for_agent;
@@ -331,7 +347,27 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 return Ok(true);
             }
         }
-        Ok(self.wait(run, wrote, cancel, |one| one.at_work).await != Waited::Over)
+        self.wait_for_work(run, wrote, cancel, |one| one.at_work)
+            .await
+    }
+
+    /// A monitor can wake us while subagents work, but never while waiting
+    /// for permission. A pending question must stay last until it's answered.
+    async fn wait_for_work(
+        &self,
+        run: &Shared,
+        wrote: &mut watch::Receiver<()>,
+        cancel: &CancellationToken,
+        waiting: impl Fn(&Subagent) -> bool,
+    ) -> Result<bool> {
+        tokio::select! {
+            biased;
+            waited = self.wait(run, wrote, cancel, waiting) => Ok(waited != Waited::Over),
+            () = self.tools.commands.monitor_news() => {
+                self.tell_commands(run, true).await?;
+                Ok(true)
+            }
+        }
     }
 
     /// Wait while any subagent `is_waited_for`, until the user writes to the
@@ -366,10 +402,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         self.save(run, reports, &[]).await
     }
 
-    /// Tell the agent how commands it left running ended, if it does not know,
-    /// and return whether that has it go on: not if the user stopped them.
-    /// With `alone` it has nothing else to do.
-    async fn tell_ended(&self, run: &Shared, alone: bool) -> Result<bool> {
+    /// Tell the agent about monitor output and exits. A user stop alone
+    /// doesn't have it go on. With `alone` it has nothing else to do.
+    async fn tell_commands(&self, run: &Shared, alone: bool) -> Result<bool> {
         let id = self.store.id();
         let at_work: Vec<String> = run.read(|events| {
             let all = subagents::all(events).into_iter();
@@ -379,14 +414,23 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 .collect()
         });
         let commands = &self.tools.commands;
-        let ended = commands.take_ended(|one| at_work.iter().any(|id| id == one));
-        // The user stopped some between turns, and the conversation says so.
-        let news = ended
-            .iter()
-            .filter(|one| !one.is_the_users() || run.read(|events| !says_over(events, one.id)));
-        let told = news.filter_map(|session| self.tools.ended(session, alone));
-        self.save(run, told.collect(), &[]).await?;
-        Ok(ended.iter().any(|session| !session.is_the_users()))
+        let news = commands.take_news(|one| at_work.iter().any(|id| id == one));
+        let told: Vec<_> = news
+            .into_iter()
+            .filter_map(|item| match item {
+                News::Output(session, end) => self.tools.output(&session, end),
+                // The user stopped some between turns, and the conversation says so.
+                News::Ended(one)
+                    if one.is_the_users() && run.read(|events| says_over(events, one.id)) =>
+                {
+                    None
+                }
+                News::Ended(session) => self.tools.ended(&session, alone),
+            })
+            .collect();
+        let more = told.iter().any(|event| event::goes_on(event) == Some(true));
+        self.save(run, told, &[]).await?;
+        Ok(more)
     }
 
     /// Only adjacent built-in reads may overlap. Drain them in call order
@@ -629,7 +673,14 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             subagents::WAIT => {
                 let ids = subagents::waits_for(call);
                 let waited_for = |one: &Subagent| subagents::is_waited_for(one, ids.as_deref());
-                match self.wait(run, wrote, &halt.stop, waited_for).await {
+                let waited = tokio::select! {
+                    biased;
+                    waited = self.wait(run, wrote, &halt.stop, waited_for) => waited,
+                    () = self.tools.commands.monitor_news() => {
+                        return (ToolStatus::Ok, "The wait ended because a monitor has news. The subagents are still working.".into(), None);
+                    }
+                };
+                match waited {
                     Waited::Stopped => {
                         let stopped = "The user stopped the run.";
                         return (ToolStatus::Interrupted, stopped.into(), None);
@@ -803,7 +854,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         &self,
         run: &Shared,
         call: &Call,
-        question: Question,
+        mut question: Question,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
         reviewer: &RunModel<T>,
@@ -888,7 +939,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     permission_now = run.read(permission);
                 }
                 // The user decides instead.
-                Ok(Review::Ask) => {}
+                Ok(Review::Ask(description)) => {
+                    if mcp::is_tool(&call.name) && !description.is_empty() {
+                        words::describe_call(&mut question.reason, &description);
+                    }
+                }
                 Err(_) => unreachable = true,
             }
         }

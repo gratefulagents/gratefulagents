@@ -28,11 +28,14 @@ function partOf(run, time) {
   return days < 7 ? "Past week" : "Older";
 }
 
-/** Take in what changed about them, or with a `place` all of them. */
-export function takeRuns({ place, runs: changed, gone }) {
+/** Take in what changed about them, or with a `place` all of them, and whose
+    they are if that is not plain by the place. */
+export function takeRuns({ place, user, runs: changed, gone }) {
   if (place !== undefined) {
     runs.clear();
-    $("place").textContent = $("small").textContent = place;
+    $("place").textContent = $("small").textContent = user ? `${user} on ${place}` : place;
+    // Each user of a Mac has an icon on the phone, by this name.
+    $("icon-name").content = user || "gratefulagents";
   }
   for (const run of changed) runs.set(run.id, run);
   for (const id of gone) runs.delete(id);
