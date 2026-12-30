@@ -533,7 +533,9 @@ impl Servers {
     /// What to ask the user before `call` of a server's tool. Asking does not
     /// depend on whether the server is ready, so nothing runs unasked.
     pub fn question(&self, call: &Call) -> Question {
-        let (server, tool) = parts(&call.name).unwrap_or(("unnamed", &call.name));
+        // Even a made-up tool name cannot start a line as the reviewer.
+        let name = call.name.replace('\n', "\\n");
+        let (server, tool) = parts(&name).unwrap_or(("unnamed", &name));
         let scope = match &call.arguments {
             Value::Object(arguments) if arguments.is_empty() => "No arguments".into(),
             Value::Null => "No arguments".into(),

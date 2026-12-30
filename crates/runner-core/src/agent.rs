@@ -24,7 +24,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Store, Tokens, page, plan, prompts, review};
+use crate::{Store, Tokens, mcp, page, plan, prompts, review, words};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -827,7 +827,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         &self,
         run: &Shared,
         call: &Call,
-        question: Question,
+        mut question: Question,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
         reviewer: &RunModel<T>,
@@ -898,7 +898,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     permission_now = run.read(permission);
                 }
                 // The user decides instead.
-                Ok(Review::Ask) => {}
+                Ok(Review::Ask(description)) => {
+                    if mcp::is_tool(&call.name) && !description.is_empty() {
+                        words::describe_call(&mut question.reason, &description);
+                    }
+                }
                 Err(_) => unreachable = true,
             }
         }

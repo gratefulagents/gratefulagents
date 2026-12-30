@@ -103,10 +103,10 @@ pub struct Call {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Question {
     pub event: i64,
-    /// What gratefulagents asks, what the agent says about it, and what
-    /// gratefulagents warns of: the agent's words must not pass for ours.
+    /// Keep what gratefulagents asks and warns of apart from the models' words.
     pub asks: String,
     pub agent: Option<String>,
+    pub reviewer: Option<String>,
     pub warning: Option<String>,
     /// Whether it happens in the run's folder, rather than at a server.
     pub here: bool,
@@ -806,6 +806,7 @@ impl Conversation {
                         event: seq,
                         asks: apart.asks.to_owned(),
                         agent: apart.agent.map(str::to_owned),
+                        reviewer: apart.reviewer.map(str::to_owned),
                         warning: (!apart.warning.is_empty()).then(|| apart.warning.to_owned()),
                         here: !is_tool(&tool) && tool != setup::CHANGE,
                         scope,
@@ -1612,6 +1613,7 @@ mod tests {
             event: 2,
             asks: words::COMMAND.into(),
             agent: Some(said.into()),
+            reviewer: None,
             warning: Some(warning.into()),
             here: true,
             scope: "make deploy".into(),

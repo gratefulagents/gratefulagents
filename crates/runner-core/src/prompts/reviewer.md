@@ -47,3 +47,5 @@ Going outside the sandbox is not suspicious in itself: judge the action, not the
 
 # Answer
 Reply with the JSON object the schema asks for. `decision` is "allow", "deny" or "ask". `reason` is one short sentence: for a denial, what is wrong, so the agent can look for a safer way.
+
+When you choose "ask" for an MCP tool, the user sees your `reason` alongside the exact arguments. Describe in plain English what this particular call would do, to whom or what, including any data it would send or change. For example: “This would post the release notes to the public #announcements channel.” Do not just say that permission is needed or tell the user how to answer.

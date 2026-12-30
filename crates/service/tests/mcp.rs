@@ -540,7 +540,7 @@ async fn a_call_asks_then_runs() {
     let fixture = Fixture::new(
         [
             calls("c1", "mcp__t__echo", json!({"text": "hi"})),
-            undecided(),
+            reviewed("ask", "This sends ‘hi’ to the echo server."),
             says("Done."),
         ],
         json!({"t": ours("plain", &log_file, json!({}))}),
@@ -548,10 +548,11 @@ async fn a_call_asks_then_runs() {
     .await;
     let run = fixture.start("go").await;
     let (scope, reason) = asked(&fixture.service, &run, "c1").await;
-    assert!(scope.contains("\"text\": \"hi\""), "{scope}");
-    assert!(
-        reason.contains("t server") && reason.contains("echo"),
-        "{reason}"
+    assert_eq!(scope, "{\n  \"text\": \"hi\"\n}");
+    assert_eq!(
+        reason,
+        "Let the t server run echo with these arguments?\n\
+         The reviewer says: This sends ‘hi’ to the echo server."
     );
     assert!(
         !log(&log_file).contains("echo"),
@@ -583,17 +584,19 @@ async fn always_covers_one_tool_only() {
             undecided(),
             calls("c2", "mcp__t__echo", json!({"text": "something else"})),
             calls("c3", "mcp__t__other", json!({"text": "a"})),
-            undecided(),
+            reviewed("ask", "   "),
             says("Done."),
         ],
         json!({"t": ours("plain", &dir.path().join("log"), json!({}))}),
     )
     .await;
     let run = fixture.start("go").await;
-    asked(&fixture.service, &run, "c1").await;
+    let (_, reason) = asked(&fixture.service, &run, "c1").await;
+    assert_eq!(reason, "Let the t server run echo with these arguments?");
     fixture.answer(&run, "c1", Answer::Always).await;
     // The same tool with other arguments runs; another tool asks.
-    asked(&fixture.service, &run, "c3").await;
+    let (_, reason) = asked(&fixture.service, &run, "c3").await;
+    assert_eq!(reason, "Let the t server run other with these arguments?");
     fixture.answer(&run, "c3", Answer::Once).await;
     let updates = finished(&fixture.service, &run).await;
     assert!(!asked_about(&updates, "c2"));

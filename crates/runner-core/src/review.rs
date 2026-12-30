@@ -65,8 +65,8 @@ enum Decision {
 pub enum Review {
     /// The reviewer's answer, to be saved.
     Answered(Event),
-    /// The user is to decide.
-    Ask,
+    /// The user is to decide. For an MCP tool the reviewer describes the call.
+    Ask(String),
     /// The run was stopped first.
     Stopped,
 }
@@ -151,16 +151,16 @@ pub async fn review<T: Tokens>(
     };
     let Verdict { decision, reason } = serde_json::from_str(text.trim())
         .with_context(|| format!("could not read the review {text:?}"))?;
-    let answer = match decision {
-        Decision::Allow => Answer::Once,
-        Decision::Deny => Answer::No,
-        Decision::Ask => return Ok(Review::Ask),
-    };
     let mut reason = reason.trim().to_owned();
     if reason.len() > MAX_REASON {
         reason.truncate(reason.floor_char_boundary(MAX_REASON));
         reason.push('…');
     }
+    let answer = match decision {
+        Decision::Allow => Answer::Once,
+        Decision::Deny => Answer::No,
+        Decision::Ask => return Ok(Review::Ask(reason)),
+    };
     Ok(Review::Answered(Event::Answered {
         call_id: call.id.clone(),
         answer,
