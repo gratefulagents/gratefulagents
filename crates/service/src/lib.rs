@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -38,6 +38,7 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::agent::Agent;
 use runner_core::commands::{Commands, Connection, printed, stopped_by_user, stopped_one};
+use runner_core::computer::Window;
 use runner_core::event::{
     Answer, Event, Image, Live, Outcome, Sender, kept, last_own, said, to_subagent,
 };
@@ -129,6 +130,9 @@ struct Inner {
     running: Mutex<HashMap<String, Arc<Running>>>,
     /// The MCP servers of each run that is working or asking.
     servers: Mutex<HashMap<String, Arc<Servers>>>,
+    /// Desktops offering the picker, and the window shared for each turn.
+    pickers: AtomicUsize,
+    windows: Mutex<HashMap<String, Arc<Window>>>,
     /// The commands each run left running, which outlast its turns.
     commands: Mutex<HashMap<String, Arc<Commands>>>,
     /// Those started to see how they are.
@@ -223,6 +227,8 @@ impl Service {
             http,
             running: Mutex::default(),
             servers: Mutex::default(),
+            pickers: AtomicUsize::new(0),
+            windows: Mutex::default(),
             commands: Mutex::default(),
             checks: Mutex::default(),
             signals: broadcast::channel(4096).0,
@@ -471,6 +477,7 @@ impl Service {
         if let Some(background) = &self.0.background {
             return background.cancel(run).await;
         }
+        self.0.close_window(run);
         let at_work = lock(&self.0.running).get(run).cloned();
         if let Some(running) = &at_work {
             running.cancel.cancel();
@@ -838,6 +845,7 @@ impl Service {
         let store = RunStore {
             inner: self.0.clone(),
             run: run.id.clone(),
+            picker: false,
             running: running.clone(),
             tracked: (!run.plain).then(|| PathBuf::from(&run.workspace)),
             noted: Arc::default(),
@@ -880,8 +888,11 @@ impl Service {
         });
         let subagent_names = run.subagent_names.clone();
         let agent = {
-            let store = store.clone();
+            let mut store = store.clone();
             async move {
+                if store.inner.pickers.load(Ordering::Acquire) > 0 {
+                    store.picker = store.inner.can_pick(&store.run).await;
+                }
                 let sandbox = Some(Sandbox::new(&workspace, &home, &outputs)?);
                 let tools = Tools {
                     workspace,
@@ -941,6 +952,23 @@ impl Service {
 }
 
 impl Inner {
+    async fn can_pick(&self, run: &str) -> bool {
+        let allowed = sqlx::query_scalar::<_, bool>(
+            "SELECT automation_id IS NULL AND NOT EXISTS
+            (SELECT 1 FROM slack_runs WHERE run_id = runs.id) FROM runs WHERE id = ?",
+        )
+        .bind(run)
+        .fetch_one(self.db.pool())
+        .await;
+        allowed.unwrap_or(false)
+    }
+
+    fn close_window(&self, run: &str) {
+        if let Some(window) = lock(&self.windows).remove(run) {
+            window.closed.cancel();
+        }
+    }
+
     /// The user wrote to `run`, or to one of its subagents, as it works.
     fn wrote(&self, run: &str) {
         if let Some(running) = lock(&self.running).get(run) {
@@ -1056,6 +1084,7 @@ impl runner_core::Tokens for RunTokens {
 struct RunStore {
     inner: Arc<Inner>,
     run: String,
+    picker: bool,
     running: Arc<Running>,
     /// The folder it works in, if what changes there is kept track of.
     tracked: Option<PathBuf>,
@@ -1134,6 +1163,17 @@ impl runner_core::Store for RunStore {
         self.run.clone()
     }
 
+    fn can_share_window(&self) -> bool {
+        self.picker && self.inner.pickers.load(Ordering::Acquire) > 0
+    }
+
+    fn window(&self) -> Option<Arc<Window>> {
+        lock(&self.inner.windows)
+            .get(&self.run)
+            .filter(|w| !w.closed.is_cancelled())
+            .cloned()
+    }
+
     async fn subagent_stopped(&self, call_id: &str) {
         self.running.stops.wait(call_id).await;
     }
@@ -1150,6 +1190,9 @@ impl runner_core::Store for RunStore {
 
     async fn take_inputs(&self) -> Result<Vec<Event>> {
         let (last, taken) = self.inner.db.take_inputs(&self.run, false).await?;
+        if taken.iter().any(|e| matches!(e, Event::User { .. })) {
+            self.inner.close_window(&self.run);
+        }
         if !taken.is_empty() {
             self.note_messages(None, last, &taken).await;
             self.saved(&taken, last);
@@ -1162,7 +1205,11 @@ impl runner_core::Store for RunStore {
         if !taken.is_empty() {
             self.saved(&taken, last);
         }
-        Ok((taken, self.inner.db.inputs(&self.run).await?))
+        let waiting = self.inner.db.inputs(&self.run).await?;
+        if waiting.iter().any(|e| matches!(e, Event::User { .. })) {
+            self.inner.close_window(&self.run);
+        }
+        Ok((taken, waiting))
     }
 
     async fn wrote(&self) {
@@ -1192,6 +1239,9 @@ impl runner_core::Store for RunStore {
         let tree = self.keep().await;
         let mut new = Vec::from_iter(question.clone());
         let (last, more) = self.inner.db.wait(&self.run, question).await?;
+        if more.iter().any(|e| matches!(e, Event::User { .. })) {
+            self.inner.close_window(&self.run);
+        }
         new.extend(more.iter().cloned());
         match more.is_empty() {
             true => self.note(tree, last, true).await,
@@ -1205,6 +1255,7 @@ impl runner_core::Store for RunStore {
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
+        self.inner.close_window(&self.run);
         let tree = self.keep().await;
         let finished = Event::Finished {
             outcome: outcome.clone(),

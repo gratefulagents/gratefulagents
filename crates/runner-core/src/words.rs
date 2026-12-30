@@ -11,10 +11,10 @@ use serde::Serialize;
 use crate::commands::{STOPPED_BY_USER, session_of};
 use crate::event::{Answer, Answerer, Browse, Call, Outcome, ToolStatus};
 use crate::model::is_web;
-use crate::page;
 use crate::past;
 use crate::plan::{self, Status};
 use crate::tools::visible;
+use crate::{computer, page};
 
 /// How many letters always fit in the line of a call.
 const SHORT: usize = 40;
@@ -234,6 +234,30 @@ impl Line {
     pub fn of(call: &Call) -> Self {
         let arguments = || visible(&format!("{:#}", call.arguments));
         match call.name.as_str() {
+            computer::SHARE => Self {
+                verbs: (
+                    "Requesting a window for",
+                    "Requested a window for",
+                    "request a window for",
+                ),
+                ..Self::new(Kind::See, quoted(&argument(call, "purpose")), None)
+            },
+            computer::OPEN => Self {
+                verbs: ("Opening", "Opened", "open"),
+                ..Self::new(Kind::Show, quoted(&argument(call, "app")), None)
+            },
+            computer::TOOL => Self {
+                verbs: (
+                    "In the shared window:",
+                    "In the shared window:",
+                    "use the shared window to",
+                ),
+                ..Self::new(
+                    Kind::Use,
+                    quoted(&computer::describe(call)),
+                    Some(arguments()),
+                )
+            },
             "shell" => {
                 let command = argument(call, "command");
                 let mut lines = command.trim().lines();

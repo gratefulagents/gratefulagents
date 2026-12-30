@@ -17,6 +17,7 @@
 mod bootstrap;
 #[cfg(test)]
 mod tests;
+mod window;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -161,7 +162,16 @@ enum Request {
     Automation {
         change: Box<api::automation::Change>,
     },
-    WatchRuns,
+    WatchRuns {
+        #[serde(default)]
+        picker: bool,
+    },
+    ShareWindow {
+        run: String,
+        seq: i64,
+        app: String,
+        control: bool,
+    },
     WatchRun {
         run: String,
         after: i64,
@@ -460,8 +470,26 @@ impl Host {
                 return;
             }
         };
+        let mut _picker = None;
         let (watched, after) = match request {
-            Request::WatchRuns => (None, 0),
+            Request::WatchRuns { picker } => {
+                if picker {
+                    let count = &self.service.0.pickers;
+                    count.fetch_add(1, Ordering::Release);
+                    _picker = Some(Open(count));
+                }
+                (None, 0)
+            }
+            Request::ShareWindow {
+                run,
+                seq,
+                app,
+                control,
+            } => {
+                drop(pending);
+                let _ = self.share(run, seq, app, control, lines, write).await;
+                return;
+            }
             Request::WatchRun { run, after } => (Some(run), after),
             Request::Launch { stopped: false, .. } if self.service.0.connection.lost() => {
                 // This app is waiting to start our replacement. Keep the
@@ -543,7 +571,9 @@ impl Host {
             }
             Request::Phones { request } => return self.phones.handle(request).await,
             Request::Automation { change } => service.apply_automation(*change).await?,
-            Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
+            Request::WatchRuns { .. } | Request::ShareWindow { .. } | Request::WatchRun { .. } => {
+                bail!("not a question")
+            }
         }
         Ok(Value::Null)
     }
@@ -615,6 +645,7 @@ struct Link {
     log: PathBuf,
     start: Box<dyn Fn() -> Result<()> + Send + Sync>,
     built: u64,
+    picker: AtomicBool,
     /// Requests that change something, sent one after another, in order.
     queue: mpsc::UnboundedSender<Queued>,
     /// The server to hand to each background process.
@@ -651,6 +682,7 @@ impl Service {
             log: home.join(LOG),
             start: Box::new(start),
             built: built(),
+            picker: AtomicBool::new(false),
             queue,
             server: Mutex::default(),
             mcp: Mutex::default(),
@@ -815,7 +847,10 @@ impl Background {
                     Sent::Runs(runs) => Some(runs),
                     _ => None,
                 };
-                let _ = link.follow(&Request::WatchRuns, &sender, pass).await;
+                let request = Request::WatchRuns {
+                    picker: link.picker.load(Ordering::Relaxed),
+                };
+                let _ = link.follow(&request, &sender, pass).await;
                 if sender.is_closed() {
                     return;
                 }

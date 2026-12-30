@@ -9,6 +9,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::computer;
 use runner_core::event::{Answer, Call};
 use runner_core::rules::{self, Rule};
 use runner_core::tools::visible;
@@ -20,6 +21,7 @@ use crate::tool::Tool;
 use crate::transcript::{Answered, Transcript};
 
 pub struct Question {
+    pub seq: i64,
     /// Exactly what would be allowed.
     pub scope: SharedString,
     pub reason: SharedString,
@@ -103,6 +105,7 @@ pub fn answer(
                 call_id: call_id.clone(),
                 answer,
                 values,
+                window: None,
             });
         }))
 }
@@ -212,5 +215,66 @@ pub fn question(
             aside,
             cx,
         ))
+        .into_any_element()
+}
+
+/// Choose a window here, never by answering on a phone or in a cloud run.
+pub fn window(
+    call: &Call,
+    question: &Question,
+    aside: bool,
+    local: bool,
+    cx: &Context<Transcript>,
+) -> AnyElement {
+    let share = call.name == computer::SHARE;
+    let control = share && call.arguments["control"] == true;
+    let mut buttons = h_flex().flex_wrap().gap_2();
+    if local && cfg!(target_os = "macos") {
+        let allow = |label: &'static str, control: bool| {
+            let call = call.clone();
+            let seq = question.seq;
+            Button::new(SharedString::from(format!("window-{}-{control}", call.id)))
+                .label(label)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(Answered {
+                        call_id: call.id.clone(),
+                        answer: Answer::Once,
+                        values: vec![],
+                        window: Some((call.clone(), seq, control)),
+                    })
+                }))
+        };
+        buttons = if control {
+            buttons
+                .child(allow("Choose window to control…", true).primary())
+                .child(allow("Guide only…", false).outline())
+        } else if share {
+            buttons.child(allow("Choose window for guidance…", false).primary())
+        } else if call.name == computer::OPEN {
+            buttons.child(allow("Open app", false).primary())
+        } else {
+            buttons.child(allow("Allow once", false).primary())
+        };
+    }
+    let buttons =
+        buttons.child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline());
+    let icon = sign(Icon::new(Extra::AppWindow), cx);
+    card(icon, question.reason.clone(), cx)
+        .when(share, |card| {
+            let access = if control {
+                "Control lets the agent click, scroll and type after review. Guide only lets it look and point."
+            } else {
+                "The agent can look and point, but can’t click or type."
+            };
+            card.child(theme::note(cx).child("The agent asks for"))
+                .child(div().text_sm().child(question.scope.clone()))
+                .child(div().text_sm().child(access))
+                .child(theme::note(cx).child(
+                    "Window images go to the model but aren’t saved in this chat. \
+                     Hide private details first. Use Stop to end sharing.",
+                ))
+        })
+        .when(!share, |card| card.child(exactly(call, question.scope.clone())))
+        .child(answers(buttons, aside, cx))
         .into_any_element()
 }

@@ -467,6 +467,7 @@ impl Shared {
         let project = tokio::fs::read_to_string(turn.workspace.join("AGENTS.md")).await;
         let about = turn.about();
         let instructions = review::Instructions {
+            frame: None,
             workspace: Some(&about),
             data: None,
             user: turn.instructions.as_deref(),

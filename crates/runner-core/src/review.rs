@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use rig_core::completion::CompletionRequest;
-use rig_core::completion::message::Message;
+use rig_core::completion::message::{Message, UserContent};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -118,7 +118,13 @@ pub async fn review<T: Tokens>(
 ) -> Result<Review> {
     let input = input(events, call, scope, workspace, instructions);
     ensure!(input.len() <= MAX_INPUT, "there is too much to review");
-    let request = CompletionRequest::new(Message::user(input)).preamble(POLICY.to_owned());
+    let message = match instructions.frame {
+        Some(picture) => Message::User {
+            content: vec![UserContent::text(input), crate::computer::image(picture)],
+        },
+        None => Message::user(input),
+    };
+    let request = CompletionRequest::new(message).preamble(POLICY.to_owned());
     let schema = json!({
         "type": "object",
         "properties": {
@@ -173,6 +179,8 @@ pub async fn review<T: Tokens>(
 /// instructions it follows the limits of, and what it is to guard.
 #[derive(Clone, Copy, Default)]
 pub struct Instructions<'a> {
+    /// Only for a step in a window the user shared with this provider.
+    pub frame: Option<&'a crate::picture::Picture>,
     /// Ours, of the folder the run works in.
     pub workspace: Option<&'a str>,
     /// The folder of our own data, which no sandbox keeps from a command that
@@ -368,6 +376,7 @@ mod tests {
             },
         ];
         let instructions = Instructions {
+            frame: None,
             workspace: Some("It is a copy."),
             data: Some(Path::new("/home/ours")),
             user: Some("Never push to main."),

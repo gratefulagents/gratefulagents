@@ -263,6 +263,9 @@ pub struct Commit {
 /// Why a phone may only deny a question about `tool`, if so.
 pub fn only_in_app(tool: &str, secrets: &[String]) -> Option<&'static str> {
     match () {
+        _ if runner_core::computer::is_tool(tool) => {
+            Some("Review this window request on your Mac.")
+        }
         _ if tool == setup::CHANGE => {
             Some("This changes your setup, so only the gratefulagents app can allow it.")
         }

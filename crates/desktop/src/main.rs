@@ -18,6 +18,8 @@ mod images;
 mod import;
 mod layout;
 mod light;
+#[cfg(target_os = "macos")]
+mod mac_window;
 mod manage;
 mod mention;
 mod notify;
@@ -255,7 +257,12 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
         let args = [OsStr::new(BACKGROUND), background.as_os_str()];
         service::start_background(&background, &args)
     };
-    Service::attach(home, runner_core::model::http()?, start).await
+    let service = Service::attach(home, runner_core::model::http()?, start).await?;
+    #[cfg(target_os = "macos")]
+    if mac_window::available() {
+        service.offer_windows();
+    }
+    Ok(service)
 }
 
 /// Work on the runs in `home`, with no window, while there is anything to do.
