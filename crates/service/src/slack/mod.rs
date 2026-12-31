@@ -37,6 +37,7 @@ struct Local {
     key: String,
     seal: RandomizedNonceKey,
     arrived: Notify,
+    asking: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct Personal {
@@ -128,6 +129,7 @@ impl Link {
 
 struct Start<'a> {
     run_id: String,
+    question: Option<i64>,
     channel: &'a str,
     thread: &'a str,
     ts: Option<&'a str>,

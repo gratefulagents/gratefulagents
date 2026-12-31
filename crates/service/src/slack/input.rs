@@ -12,7 +12,7 @@ use runner_core::Provider;
 use serde_json::{Value, json};
 use slack_kit::input::{self, Admission, command, options, root, task};
 use slack_kit::web::{Failure, receive};
-use slack_kit::{code, context, field, read, sensitive};
+use slack_kit::{code, context, field, question, read, sensitive};
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
@@ -87,7 +87,7 @@ impl Local {
         match field(envelope, "type") {
             "interactive" => return self.interactive(p, ack).await,
             "slash_commands" => self.slash(p, ack).await?,
-            "events_api" if p["event"]["user"] == self.owner => {
+            "events_api" if self.draft_runs || p["event"]["user"] == self.owner => {
                 let admission = Admission {
                     web: &self.web,
                     config: &self.config,
@@ -149,14 +149,18 @@ impl Local {
         Uuid::from_bytes(hash.as_ref()[..16].try_into().unwrap())
     }
 
-    pub(super) async fn enqueue(&self, key: &str, lane: &str, body: &Value) -> Result<()> {
+    fn seal(&self, key: &str, body: &Value) -> Result<Vec<u8>> {
         let mut bytes = serde_json::to_vec(body)?;
         let nonce = self
             .seal
             .seal_in_place_append_tag(Aad::from(key), &mut bytes)
             .ok()
             .context("Could not seal delivery")?;
-        let sealed = [nonce.as_ref().as_slice(), &bytes].concat();
+        Ok([nonce.as_ref().as_slice(), &bytes].concat())
+    }
+
+    pub(super) async fn enqueue(&self, key: &str, lane: &str, body: &Value) -> Result<()> {
+        let sealed = self.seal(key, body)?;
         sqlx::query("INSERT INTO slack_inbox(installation,delivery,lane,body,received) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING")
             .bind(&self.key).bind(key).bind(lane).bind(sealed).bind(now()).execute(self.pool()).await?;
         self.arrived.notify_one();
@@ -203,6 +207,8 @@ impl Local {
                 "message" | "app_mention" | "agent_session_stopped" => {
                     self.incoming(id, &job).await
                 }
+                "question" => self.ask(id, &job).await,
+                "dismiss_run" => self.dismiss_run(field(&job, "message_ts")).await,
                 "home" => self.home().await,
                 _ => self.action(id, &job).await,
             }
@@ -234,6 +240,8 @@ impl Local {
 
     pub(super) async fn maintenance(&self) -> Result<()> {
         loop {
+            sqlx::query("UPDATE slack_inbox SET draft=NULL WHERE installation=? AND draft IS NOT NULL AND received<?")
+                .bind(&self.key).bind(now() - 86_400_000).execute(self.pool()).await?;
             sqlx::query("DELETE FROM slack_inbox WHERE installation=? AND received<?")
                 .bind(&self.key)
                 .bind(now() - 7 * 86_400_000)
@@ -242,6 +250,67 @@ impl Local {
             let _ = self.poll_pulls().await;
             sleep(Duration::from_secs(60)).await;
         }
+    }
+
+    async fn ask(&self, id: i64, source: &Value) -> Result<()> {
+        if !self.draft_runs {
+            return Ok(());
+        }
+        // An immediate reply or click must wait for Slack's timestamp to be saved.
+        let _guard = self.asking.lock().await;
+        let ts = question::ask(&self.web, &self.im, source).await?;
+        let key = question::key(&self.im, &ts);
+        let draft = self.seal(&key, source)?;
+        sqlx::query(
+            "UPDATE slack_inbox SET body=NULL, question=?, draft=?, received=?
+             WHERE installation=? AND id=? AND body IS NOT NULL",
+        )
+        .bind(key)
+        .bind(draft)
+        .bind(now())
+        .bind(&self.key)
+        .bind(id)
+        .execute(self.pool())
+        .await?;
+        Ok(())
+    }
+
+    async fn draft_run(&self, thread: &str) -> Result<Option<question::Draft>> {
+        let _guard = self.asking.lock().await;
+        let key = question::key(&self.im, thread);
+        let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT id, CASE WHEN received>=? THEN draft END FROM slack_inbox
+             WHERE installation=? AND question=?",
+        )
+        .bind(now() - 86_400_000)
+        .bind(&self.key)
+        .bind(&key)
+        .fetch_optional(self.pool())
+        .await?;
+        Ok(row.map(|(id, draft)| question::Draft {
+            id,
+            source: draft
+                .filter(|_| self.draft_runs)
+                .and_then(|mut data| self.unseal(&key, &mut data)),
+        }))
+    }
+
+    async fn dismiss_run(&self, thread: &str) -> Result<()> {
+        let guard = self.asking.lock().await;
+        // Keep the question key so a rate-limited update can be retried.
+        let closed =
+            sqlx::query("UPDATE slack_inbox SET draft=NULL WHERE installation=? AND question=?")
+                .bind(&self.key)
+                .bind(question::key(&self.im, thread))
+                .execute(self.pool())
+                .await?;
+        drop(guard);
+        if closed.rows_affected() == 1 {
+            self.web
+                .update(&self.im, thread, question::DISMISSED, vec![])
+                .await?;
+        }
+        Ok(())
     }
 
     async fn incoming(&self, id: i64, event: &Value) -> Result<()> {
@@ -271,19 +340,38 @@ impl Local {
             field(event, "thread_ts")
         };
         let reply = |text| self.private(channel, dest, text);
+        if matches!(cmd, "!aside" | "(aside)") {
+            return Ok(());
+        }
+        let draft = if direct
+            && link.is_none()
+            && thread != ts
+            && let Some(draft) = self.draft_run(thread).await?
+        {
+            match draft.answer(cmd) {
+                Ok(source) => Some(source),
+                Err(why) => return reply(why).await,
+            }
+        } else {
+            None
+        };
         match cmd {
-            "!aside" | "(aside)" => return Ok(()),
             "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {
-                    return reply("There’s no run in this thread. Send a task to start one.").await;
+                    return self
+                        .dm("There’s no run in that thread. Send a task to start one.")
+                        .await;
                 };
                 return self.control(&link, cmd).await;
             }
             "!runs" if direct => return self.list_runs().await,
             "!models" if direct => {
                 let listed = self.service.list_models(true).await.unwrap_or_default();
-                return reply(&input::menu(&listed)).await;
+                return match input::menu(&listed) {
+                    Ok(menu) => reply(&menu).await,
+                    Err(why) => self.dm(why).await,
+                };
             }
             "!link" if direct => return self.attach(id, thread, rest).await,
             "!search" if direct => {
@@ -298,22 +386,29 @@ impl Local {
                 .await;
             }
             "!code" if !direct || !self.code => {
-                return reply("Enable Slack Code on this Mac, then start with !code in a DM.")
+                return self
+                    .dm("Enable Slack Code on this Mac, then start with !code in a DM.")
                     .await;
             }
-            "!new" if code => return reply("Start another Code channel with !code in a DM.").await,
+            "!new" if code => {
+                return self
+                    .dm("Start another Code channel with !code in a DM.")
+                    .await;
+            }
             "!models" | "!runs" | "!link" | "!read" | "!search" if !direct => {
-                return reply("Use that command in a private DM.").await;
+                return self.dm("Use that command in a private DM.").await;
             }
             _ => (),
         }
         if sensitive(&text) {
-            return reply("That message may contain credentials. Remove them and try again.").await;
+            return self
+                .dm("That message may contain credentials. Remove them and try again.")
+                .await;
         }
         let fresh = matches!(cmd, "!new" | "!code");
         let params = match options(if fresh { rest } else { &text }) {
             Ok(p) => p,
-            Err(why) => return reply(why).await,
+            Err(why) => return self.dm(why).await,
         };
         let repo = params
             .repo
@@ -321,16 +416,20 @@ impl Local {
             .unwrap_or_default();
         let checkout = match self.checkout(repo, params.branch.unwrap_or(self.base())) {
             Ok(checkout) => checkout,
-            Err(why) => return reply(why).await,
+            Err(why) => return self.dm(why).await,
         };
+        if params.task.is_empty() && draft.is_some() {
+            return reply(question::REPLY).await;
+        }
         if params.task.is_empty() && !event["files"].as_array().is_some_and(|f| !f.is_empty()) {
-            return reply(&self.help()).await;
+            return self.dm(&self.help()).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
             && (params.repo.is_some() || params.branch.is_some() || params.overrides())
         {
-            return reply("Use !new to change repository, branch, model or reasoning effort.")
+            return self
+                .dm("Use !new to change repository, branch, model or reasoning effort.")
                 .await;
         }
         if let Some(link) = &link {
@@ -341,26 +440,31 @@ impl Local {
                 && (matches!(run.status, crate::Status::Running | crate::Status::Asking)
                     || run.asks.is_some())
             {
-                return reply("Stop this run first or start a different thread.").await;
+                return self
+                    .dm("Stop this run first or start a different thread.")
+                    .await;
             }
             if !fresh && self.available(run, Some(link)).is_err() {
-                return reply("That local run is unavailable. Use !new for another run.").await;
+                return self
+                    .dm("That local run is unavailable. Use !new for another run.")
+                    .await;
             }
         }
         let choice = if params.overrides() {
             let listed = self.service.models().await.unwrap_or_default();
             let mut choice = match params.choice(&self.default_model()?, &listed) {
                 Ok(choice) => choice,
-                Err(why) => return reply(&why).await,
+                Err(why) => return self.dm(&why).await,
             };
             let provider = Provider::for_model(&choice.model);
             if !self.service.signed_in(provider) {
-                return reply(&format!(
-                    "Sign in to {} on your Mac to use {}.",
-                    provider.name(),
-                    choice.model
-                ))
-                .await;
+                return self
+                    .dm(&format!(
+                        "Sign in to {} on your Mac to use {}.",
+                        provider.name(),
+                        choice.model
+                    ))
+                    .await;
             }
             if params.effort.is_none() {
                 choice.effort = self.service.effort_for(&choice.model);
@@ -376,10 +480,12 @@ impl Local {
                 json!({"channel":channel,"timestamp":ts,"name":"eyes"}),
             )
             .await;
-        let message = if cmd == "!read" {
+        let message = if let Some((_, source)) = &draft {
+            question::message(&self.web, event, &params.task, source).await
+        } else if cmd == "!read" {
             match read::request(&self.web, &self.channels, &params.task).await {
                 Ok(m) => m,
-                Err(why) => return reply(why).await,
+                Err(why) => return self.dm(why).await,
             }
         } else {
             let since = if fresh {
@@ -404,6 +510,7 @@ impl Local {
                 id,
                 Start {
                     run_id: run.to_string(),
+                    question: draft.as_ref().map(|(id, _)| *id),
                     channel,
                     thread,
                     ts: Some(ts),
@@ -413,6 +520,9 @@ impl Local {
                 },
             )
             .await?;
+            if let Some((_, source)) = draft {
+                question::started(&self.web, &self.im, thread, &source).await;
+            }
             if cmd == "!code" {
                 self.private(
                     &self.im,

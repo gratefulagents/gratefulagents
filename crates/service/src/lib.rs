@@ -56,7 +56,8 @@ use tokio_util::task::TaskTracker;
 
 use background::Background;
 pub use background::{
-    LINGER, Server, hand_over, offer_background, serve, serve_with_slack, start_background,
+    ComputerUse, LINGER, Server, WindowSession, WindowTurn, hand_over, offer_background, serve,
+    serve_with_slack, start_background,
 };
 pub use claude_import::ClaudeSession;
 pub use credentials::Credentials;
@@ -1182,14 +1183,25 @@ impl runner_core::Store for RunStore {
     }
 
     fn can_share_window(&self) -> bool {
-        self.picker && self.inner.pickers.load(Ordering::Acquire) > 0
+        self.picker
+            && self.inner.pickers.load(Ordering::Acquire) > 0
+            && self.inner.computer_use().enabled
+    }
+
+    fn can_share_desktop(&self) -> bool {
+        self.can_share_window() && self.inner.computer_use().desktop
     }
 
     fn window(&self) -> Option<Arc<Window>> {
-        lock(&self.inner.windows)
+        let window = lock(&self.inner.windows)
             .get(&self.run)
             .filter(|w| !w.closed.is_cancelled())
-            .cloned()
+            .cloned()?;
+        self.inner
+            .computer_use()
+            .check(window.target.desktop(), window.control())
+            .ok()?;
+        Some(window)
     }
 
     async fn subagent_stopped(&self, call_id: &str) {

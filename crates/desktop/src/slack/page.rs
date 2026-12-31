@@ -519,6 +519,13 @@ fn facts(place: Place, status: &Status, config: &Config, cx: &App) -> Div {
             cx,
         ))
         .children(teammates.map(|who| fact("Teammates", vec![who], cx)))
+        .children(config.draft_runs.then(|| {
+            fact(
+                "Draft runs",
+                vec!["I ask you privately about DMs and @mentions.".into()],
+                cx,
+            )
+        }))
         .child(fact(
             "New runs",
             vec![format!("{start} with {}", config.model)],

@@ -14,12 +14,13 @@ use std::time::Duration;
 use api::automation::{Action, Change, Spec, Target};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::computer::Target as Screen;
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::sandbox::Sandbox;
 use script::Script;
 use serde_json::{Value, json};
 use service::phones::Door;
-use service::{Run, Service, Status, Update};
+use service::{ComputerUse, Run, Service, Status, Update, WindowTurn};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
@@ -62,10 +63,10 @@ fn runs(id: &str, command: &str) -> MockHttpResponse {
 }
 
 fn window_step(id: &str, args: Value) -> MockHttpResponse {
-    let tool = if id == "pick" {
-        "share_window"
-    } else {
-        "computer"
+    let tool = match id {
+        "pick" => "share_window",
+        "desktop" => "share_desktop",
+        _ => "computer",
     };
     reply(&[
         json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":tool,
@@ -75,6 +76,260 @@ fn window_step(id: &str, args: Value) -> MockHttpResponse {
 
 // A test window, without asking macOS for permission or using a real screen.
 const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+fn calculator() -> Screen {
+    Screen::Window("Calculator".into())
+}
+
+fn desktop() -> Screen {
+    Screen::Desktop {
+        displays: 2.try_into().unwrap(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_sent_with_a_message_lasts_for_only_that_turn() {
+    let fixture = Fixture::new(
+        [
+            window_step("point", json!({"action":"point","frame":1,"x":0,"y":0})),
+            says("There."),
+            says("No window now."),
+            says("Another look."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    let turn = |run, control| WindowTurn {
+        run,
+        folder: None,
+        model: "gpt-test".into(),
+        message: "Where is it?".into(),
+        target: calculator(),
+        control,
+        frame: serde_json::from_value(json!(PIXEL)).unwrap(),
+    };
+    assert!(app.start_window(turn(None, false)).await.is_err());
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    let guide = ComputerUse {
+        enabled: true,
+        control: false,
+        desktop: false,
+    };
+    app.set_computer_use(guide).unwrap();
+    assert_eq!(fixture.app().await.computer_use(), guide);
+    assert!(app.start_window(turn(None, true)).await.is_err());
+    let mut screen = turn(None, false);
+    screen.target = desktop();
+    assert!(app.start_window(screen).await.is_err());
+    let (id, session) = app.start_window(turn(None, false)).await.unwrap();
+    let run = list
+        .recv()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    assert!(run.plain);
+    session
+        .serve(|args| async move {
+            assert_eq!(args["action"], "point");
+            Ok(serde_json::from_value(json!(PIXEL))?)
+        })
+        .await
+        .unwrap();
+    let seen = until(&app, &run, finished).await;
+    assert!(saved(&seen).iter().all(|e| e.images().is_empty()));
+    assert!(
+        !serde_json::to_string(&saved(&seen))
+            .unwrap()
+            .contains(PIXEL)
+    );
+    let off = ComputerUse {
+        enabled: false,
+        ..guide
+    };
+    app.set_computer_use(off).unwrap();
+    assert!(
+        app.start_window(turn(Some(id.clone()), false))
+            .await
+            .is_err()
+    );
+    app.send_message(&id, "Is it still there?").await.unwrap();
+    listed(&app, &run, |r| r.status == Status::Done).await;
+    app.set_computer_use(ComputerUse {
+        desktop: true,
+        ..guide
+    })
+    .unwrap();
+    let mut wrong = turn(Some(id.clone()), false);
+    wrong.model = "different-model".into();
+    assert!(app.start_window(wrong).await.is_err());
+    let mut screen = turn(Some(id.clone()), false);
+    screen.target = desktop();
+    let (same, session) = app.start_window(screen).await.unwrap();
+    assert_eq!(id, same);
+    session
+        .serve(|_| async { panic!("no steps requested") })
+        .await
+        .unwrap();
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 4);
+    let asked = |n: usize| String::from_utf8_lossy(&requests[n].body);
+    assert!(asked(0).contains(PIXEL) && asked(0).contains("Guide only"));
+    assert!(asked(1).contains(PIXEL));
+    assert!(!asked(2).contains(PIXEL) && !asked(2).contains("share_window"));
+    assert!(asked(3).contains(PIXEL) && asked(3).contains("Desktop, display 1 of 2"));
+    assert!(!asked(0).contains("Desktop, display"));
+    std::fs::write(fixture.home.path().join("computer-use.json"), "bad data").unwrap();
+    assert!(!app.computer_use().enabled);
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn desktop_approval_covers_app_changes_and_display_views_for_one_turn() {
+    let fixture = Fixture::new(
+        [
+            window_step(
+                "desktop",
+                json!({"purpose":"Compare two apps","control":true}),
+            ),
+            window_step("next", json!({"action":"view","display":2})),
+            window_step(
+                "open",
+                json!({"action":"open","app":"Calculator","frame":2}),
+            ),
+            window_step("click", json!({"action":"click","x":0,"y":0,"frame":3})),
+            says(r#"{"decision":"allow","reason":"Routine navigation."}"#),
+            says("Checked both apps."),
+            says("No longer shared."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    let old = r#"{"enabled":true,"control":true}"#;
+    std::fs::write(fixture.home.path().join("computer-use.json"), old).unwrap();
+    assert!(
+        !app.computer_use().desktop,
+        "an upgrade must not broaden access"
+    );
+    let enabled = ComputerUse {
+        desktop: true,
+        ..app.computer_use()
+    };
+    app.set_computer_use(enabled).unwrap();
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    let run = app
+        .create_plain_run("gpt-test", "Compare both apps")
+        .await
+        .unwrap();
+    let asks = |id| {
+        move |update: &Update| {
+            matches!(update, Update::Saved {
+        event: Event::Asked { call_id, .. }, ..
+    } if call_id == id)
+        }
+    };
+    let asked = until(&app, &run, asks("desktop")).await;
+    let Some(Update::Saved {
+        seq,
+        event: Event::Asked { reason, .. },
+        ..
+    }) = asked.last()
+    else {
+        panic!()
+    };
+    assert!(reason.contains("all displays") && reason.contains("ChatGPT"));
+    let seq = *seq;
+    let call =
+        runner_core::event::unanswered(&saved(&asked).into_iter().cloned().collect::<Vec<_>>())
+            .pop()
+            .unwrap();
+    let yes = runner_core::event::Answer::Once;
+    assert!(app.answer(&run.id, "desktop", yes).await.is_err());
+    assert!(
+        app.answer_window_request(&run.id, seq, &call, yes)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.share_window(&run.id, seq, calculator(), true, |_| async {
+            panic!("wrong scope")
+        })
+        .await
+        .is_err()
+    );
+    app.set_computer_use(ComputerUse::default()).unwrap();
+    assert!(
+        app.share_window(&run.id, seq, desktop(), true, |_| async {
+            panic!("desktop revoked")
+        })
+        .await
+        .is_err()
+    );
+    app.set_computer_use(enabled).unwrap();
+    let steps = Mutex::new(Vec::new());
+    let share = app.share_window(&run.id, seq, desktop(), true, |step| {
+        steps.lock().unwrap().push(step);
+        async { Ok(serde_json::from_value(json!(PIXEL))?) }
+    });
+    let approve = async {
+        let asked = until(&app, &run, asks("open")).await;
+        let Some(Update::Saved {
+            seq,
+            event: Event::Asked { scope, .. },
+            ..
+        }) = asked.last()
+        else {
+            panic!()
+        };
+        assert_eq!(scope, "Calculator");
+        let call =
+            runner_core::event::unanswered(&saved(&asked).into_iter().cloned().collect::<Vec<_>>())
+                .pop()
+                .unwrap();
+        assert_eq!(steps.lock().unwrap().len(), 2, "open waits for approval");
+        app.answer_window_request(&run.id, *seq, &call, yes)
+            .await
+            .unwrap();
+        until(&app, &run, finished).await
+    };
+    let (result, seen) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(share, approve)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    let steps = steps.into_inner().unwrap();
+    assert_eq!(
+        steps.iter().map(|s| &s["action"]).collect::<Vec<_>>(),
+        ["view", "view", "open", "click"]
+    );
+    assert_eq!(steps[1]["display"], 2);
+    assert_eq!(steps[2]["app"], "Calculator");
+    assert!(
+        !serde_json::to_string(&saved(&seen))
+            .unwrap()
+            .contains(PIXEL)
+    );
+    app.send_message(&run.id, "Still sharing?").await.unwrap();
+    listed(&app, &run, |r| r.status == Status::Done).await;
+    let requests = fixture.model.requests();
+    let sent = |n: usize| String::from_utf8_lossy(&requests[n].body);
+    assert!(sent(0).contains("share_desktop") && !sent(0).contains(PIXEL));
+    assert!(sent(1).contains("Desktop, display 1 of 2"));
+    assert!(sent(2).contains("Desktop, display 2 of 2"));
+    assert!(sent(4).contains(PIXEL) && sent(4).contains("user_messages"));
+    assert!(!sent(6).contains(PIXEL));
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
 
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() {
@@ -128,15 +383,36 @@ async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() 
             .await
             .is_err()
     );
-    let wrong = app.share_window(&run.id, seq - 1, "Calculator".into(), true, |_| async {
+    let wrong = app.share_window(&run.id, seq - 1, calculator(), true, |_| async {
         panic!("stale question")
     });
     assert!(wrong.await.is_err());
+    for (enabled, control) in [(false, false), (true, true)] {
+        app.set_computer_use(ComputerUse {
+            enabled,
+            control: false,
+            desktop: false,
+        })
+        .unwrap();
+        let blocked = app.share_window(&run.id, seq, calculator(), control, |_| async {
+            panic!("a pending request cannot bypass a new limit")
+        });
+        assert!(blocked.await.is_err());
+    }
+    app.set_computer_use(ComputerUse {
+        desktop: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let broader = app.share_window(&run.id, seq, desktop(), true, |_| async {
+        panic!("a window request is not desktop consent")
+    });
+    assert!(broader.await.is_err());
     let posted = Arc::new(Mutex::new(Vec::new()));
     let sharing = {
         let (app, run, posted) = (app.clone(), run.clone(), posted.clone());
         tokio::spawn(async move {
-            app.share_window(&run.id, seq, "Calculator".into(), true, |args| {
+            app.share_window(&run.id, seq, calculator(), true, |args| {
                 posted.lock().unwrap().push(args);
                 async { Ok(serde_json::from_value(json!(PIXEL))?) }
             })
@@ -244,27 +520,21 @@ async fn a_guide_cannot_escalate_and_closing_the_picker_connection_stops_the_run
     let Some(Update::Saved { seq, .. }) = seen.last() else {
         panic!()
     };
-    let wrong = app.share_window(&run.id, *seq, "Calculator".into(), true, |_| async {
+    let wrong = app.share_window(&run.id, *seq, calculator(), true, |_| async {
         panic!("control not offered")
     });
     assert!(wrong.await.is_err());
     let pointed = tokio::sync::Notify::new();
     let pointed_ref = &pointed;
-    let share = app.share_window(
-        &run.id,
-        *seq,
-        "Calculator".into(),
-        false,
-        |step| async move {
-            if step["action"] == "point" {
-                pointed_ref.notify_one();
-                std::future::pending().await
-            } else {
-                assert_eq!(step["action"], "view");
-                Ok(serde_json::from_value(json!(PIXEL))?)
-            }
-        },
-    );
+    let share = app.share_window(&run.id, *seq, calculator(), false, |step| async move {
+        if step["action"] == "point" {
+            pointed_ref.notify_one();
+            std::future::pending().await
+        } else {
+            assert_eq!(step["action"], "view");
+            Ok(serde_json::from_value(json!(PIXEL))?)
+        }
+    });
     tokio::select! {
         () = pointed.notified() => {},
         result = share => panic!("Unexpected end: {result:?}"),
@@ -349,17 +619,42 @@ impl Fixture {
         ended.expect("it ended").unwrap().unwrap();
     }
 
-    /// Send one request as `shell` would, and read the answer, if any, and
-    /// whether it could connect.
-    async fn ask_as(&self, mut shell: Command, request: &Value) -> (String, bool) {
+    /// None if the sandbox blocked the connection. An empty reply if the host refused it.
+    async fn ask_as(&self, mut client: Command, request: &Value) -> Option<String> {
         let socket = self.socket().canonicalize().unwrap();
-        let send = format!(
-            "printf '%s\\n' '{request}' | /usr/bin/nc -U '{}'",
-            socket.display()
+        // The host can close the socket before the first write. nc's exit status
+        // doesn't tell us whether it was the connect or the write that failed.
+        let send = r#"
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+try:
+    s.connect(sys.argv[1])
+except PermissionError:
+    sys.exit(0)
+print("connected")
+try:
+    s.sendall((sys.argv[2] + "\n").encode())
+    print(s.makefile().readline(), end="")
+except (BrokenPipeError, ConnectionResetError):
+    pass
+"#;
+        let output = client
+            .args(["-c", send])
+            .arg(socket)
+            .arg(request.to_string())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        let output = shell.arg("-c").arg(send).output().await.unwrap();
-        let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (answer, output.status.success())
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.strip_prefix("connected\n")
+            .map(|s| s.trim().to_owned())
     }
 }
 
@@ -635,7 +930,7 @@ async fn stop_and_delete_reach_a_run_in_the_background() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(not(target_os = "macos"), ignore = "it talks through macOS's nc")]
+#[cfg_attr(not(target_os = "macos"), ignore = "Mac app handover")]
 async fn a_newer_build_takes_over_once_nothing_works() {
     let fixture = Fixture::new([says("Done.")], Duration::from_secs(60));
     let app = fixture.app().await;
@@ -647,14 +942,15 @@ async fn a_newer_build_takes_over_once_nothing_works() {
 
     // An older one does not.
     let hello = |built: u64| json!({"do": "hello", "built": built});
-    let (answer, _) = fixture.ask_as(Command::new("/bin/sh"), &hello(0)).await;
-    assert_eq!(answer, r#"{"Ok":null}"#);
+    let answer = fixture.ask_as(Command::new("python3"), &hello(0)).await;
+    assert_eq!(answer.as_deref(), Some(r#"{"Ok":null}"#));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(fixture.socket().exists());
 
     fixture
-        .ask_as(Command::new("/bin/sh"), &hello(u64::MAX))
-        .await;
+        .ask_as(Command::new("python3"), &hello(u64::MAX))
+        .await
+        .unwrap();
     fixture.ended().await;
     // The app goes on with the next, which it starts, and the list with it.
     let started = fixture.starts();
@@ -674,23 +970,23 @@ async fn only_this_users_programs_outside_the_sandbox_may_connect() {
     let fixture = Fixture::new([], Duration::from_secs(60));
     let _app = fixture.app().await;
     let idle = json!({"do": "idle", "run": "none"});
-    let (answer, _) = fixture.ask_as(Command::new("/bin/sh"), &idle).await;
-    assert_eq!(answer, r#"{"Ok":true}"#);
+    let client = Path::new("python3");
+    let answer = fixture.ask_as(Command::new(client), &idle).await;
+    assert_eq!(answer.as_deref(), Some(r#"{"Ok":true}"#));
 
     let outputs = fixture.home.path().join("outputs").join("none");
     let sandbox = Sandbox::new(fixture.workspace.path(), fixture.home.path(), &outputs).unwrap();
-    let shell = Path::new("/bin/sh");
     for (which, command) in [
-        ("a command in the sandbox", sandbox.limit(shell)),
-        ("one the reviewer let go further", sandbox.reviewed(shell)),
+        ("a command in the sandbox", sandbox.limit(client)),
+        ("one the reviewer let go further", sandbox.reviewed(client)),
     ] {
         let answer = fixture.ask_as(command, &idle).await;
-        assert_eq!(answer, (String::new(), false), "{which}");
+        assert_eq!(answer, None, "{which}");
     }
     // Even one whose sandbox lets it connect is turned away.
     let mut open = Command::new("/usr/bin/sandbox-exec");
-    open.args(["-p", "(version 1)(allow default)", "/bin/sh"]);
-    assert_eq!(fixture.ask_as(open, &idle).await, (String::new(), true));
+    open.args(["-p", "(version 1)(allow default)"]).arg(client);
+    assert_eq!(fixture.ask_as(open, &idle).await, Some(String::new()));
 }
 
 /// The app asks the background process whether an agent is at work, so

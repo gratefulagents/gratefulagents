@@ -20,6 +20,8 @@ mod bootstrap;
 mod tests;
 mod window;
 
+pub use window::{ComputerUse, WindowSession, WindowTurn};
+
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
@@ -170,8 +172,12 @@ enum Request {
     ShareWindow {
         run: String,
         seq: i64,
-        app: String,
+        #[serde(rename = "app")]
+        target: runner_core::computer::Target,
         control: bool,
+    },
+    StartWindow {
+        turn: Box<WindowTurn>,
     },
     WatchRun {
         run: String,
@@ -544,11 +550,18 @@ impl Host {
             Request::ShareWindow {
                 run,
                 seq,
-                app,
+                target,
                 control,
             } => {
                 drop(pending);
-                let _ = self.share(run, seq, app, control, lines, write).await;
+                let picked = self.pick(&run, seq, target, control).await;
+                let _ = self.share(picked, false, lines, write).await;
+                return;
+            }
+            Request::StartWindow { turn } => {
+                drop(pending);
+                let picked = self.start_window(*turn).await;
+                let _ = self.share(picked, true, lines, write).await;
                 return;
             }
             Request::WatchRun { run, after } => (Some(run), after),
@@ -625,7 +638,10 @@ impl Host {
             }
             Request::Phones { request } => return self.phones.handle(request).await,
             Request::Automation { change } => service.apply_automation(*change).await?,
-            Request::WatchRuns { .. } | Request::ShareWindow { .. } | Request::WatchRun { .. } => {
+            Request::WatchRuns { .. }
+            | Request::ShareWindow { .. }
+            | Request::StartWindow { .. }
+            | Request::WatchRun { .. } => {
                 bail!("not a question")
             }
         }

@@ -1,22 +1,29 @@
 //! ScreenCaptureKit belongs to the app, not the background copy that runs the
-//! model. Only this process has the user's picker grant and Accessibility.
+//! model. Only this process handles the picker or desktop capture permission.
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::num::NonZeroU32;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use runner_core::computer;
+use runner_core::computer::{self, Target};
 use runner_core::event::{Answer, Call};
 use runner_core::picture::{MAX_FILE, Picture};
-use serde_json::Value;
-use service::Service;
+use serde_json::{Value, json};
+use service::{ComputerUse, Service, WindowTurn};
 
 unsafe extern "C" {
     fn ga_window_available() -> bool;
+    fn ga_window_recording() -> bool;
+    fn ga_window_accessibility() -> bool;
+    fn ga_window_listening() -> bool;
     fn ga_window_open(name: *const c_char, error: *mut *mut c_char) -> bool;
     fn ga_window_pick(control: bool, error: *mut *mut c_char) -> *mut c_void;
+    fn ga_desktop_request() -> bool;
+    fn ga_desktop_start(control: bool, error: *mut *mut c_char) -> *mut c_void;
+    fn ga_desktop_displays(window: *mut c_void) -> u32;
     fn ga_window_name(window: *mut c_void) -> *mut c_char;
     fn ga_window_stopped(window: *mut c_void) -> bool;
     fn ga_window_stop(window: *mut c_void);
@@ -33,6 +40,28 @@ unsafe extern "C" {
 pub fn available() -> bool {
     // SAFETY: an availability check only. No prompts or capture.
     unsafe { ga_window_available() }
+}
+
+pub fn request_recording() -> bool {
+    // SAFETY: only the explicit Screen Recording button calls this, on the main thread.
+    unsafe { ga_desktop_request() }
+}
+
+pub struct Permissions {
+    pub recording: bool,
+    pub accessibility: bool,
+    pub listening: bool,
+}
+
+pub fn permissions() -> Permissions {
+    // SAFETY: the three preflight checks neither prompt nor open a session.
+    unsafe {
+        Permissions {
+            recording: ga_window_recording(),
+            accessibility: ga_window_accessibility(),
+            listening: ga_window_listening(),
+        }
+    }
 }
 
 /// All strings returned by the bridge are owned, zero-terminated copies.
@@ -55,10 +84,19 @@ pub async fn answer(
     seq: i64,
     control: bool,
 ) -> Result<()> {
-    ensure!(available(), "Window sharing needs macOS 15.2 or later.");
-    if call.name == computer::SHARE {
+    ensure!(available(), "Computer Use needs macOS 15.2 or later.");
+    if computer::asks_to_share(&call.name) {
         service.check_window_request(&run, seq, &call).await?;
-        return share(service, run, call, seq, control).await;
+        let Some(window) = pick(service.clone(), call.name == computer::DESKTOP, control).await?
+        else {
+            return service
+                .answer_window_request(&run, seq, &call, Answer::No)
+                .await;
+        };
+        let serve = service.share_window(&run, seq, window.target()?, control, |args| {
+            window.frame(args)
+        });
+        return window.until_stopped(serve).await;
     }
     if call.name == computer::OPEN {
         let app = computer::app_name(&call)?.to_owned();
@@ -88,7 +126,44 @@ async fn open(name: String) -> Result<()> {
     .await?
 }
 
-struct Window(*mut c_void);
+pub struct Window {
+    handle: *mut c_void,
+    desktop: bool,
+    control: bool,
+}
+
+// The bridge allows just one share at a time. Never keep a share alive
+// just to let Settings stop it.
+static ACTIVE: Mutex<Weak<Window>> = Mutex::new(Weak::new());
+
+pub fn restrict(limit: ComputerUse) {
+    if let Some(window) = ACTIVE.lock().unwrap().upgrade()
+        && limit.check(window.desktop, window.control).is_err()
+    {
+        // SAFETY: the Arc retains the window while the bridge marks it stopped.
+        unsafe { ga_window_stop(window.handle) };
+    }
+}
+
+pub async fn pick(service: Service, desktop: bool, control: bool) -> Result<Option<Arc<Window>>> {
+    service.computer_use().check(desktop, control)?;
+    let picked = tokio::task::spawn_blocking(move || Window::pick(desktop, control)).await??;
+    let Some(window) = picked.map(Arc::new) else {
+        return Ok(None);
+    };
+    *ACTIVE.lock().unwrap() = Arc::downgrade(&window);
+    // Settings may have changed while the picker was up.
+    service.computer_use().check(desktop, control)?;
+    Ok(Some(window))
+}
+
+pub async fn test(service: Service, desktop: bool) -> Result<bool> {
+    let Some(window) = pick(service, desktop, false).await? else {
+        return Ok(false);
+    };
+    window.frame(json!({"action":"view"})).await?;
+    Ok(true)
+}
 
 // SAFETY: a retained session. The bridge serializes steps, dispatches UI to
 // the main thread, and exposes an atomic stop flag to other threads.
@@ -98,20 +173,32 @@ unsafe impl Sync for Window {}
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: only the last Arc releases the session, after any in-flight step.
-        unsafe { ga_window_close(self.0) }
+        unsafe { ga_window_close(self.handle) }
     }
 }
 
 impl Window {
-    fn pick(control: bool) -> Result<Option<Self>> {
+    fn pick(desktop: bool, control: bool) -> Result<Option<Self>> {
+        ensure!(
+            !desktop || crate::notify::has_screen(),
+            "Unlock this Mac first."
+        );
         let mut error = ptr::null_mut();
         // SAFETY: pick returns one retained session, cancellation, or a copied error.
         unsafe {
-            let window = ga_window_pick(control, &mut error);
+            let handle = if desktop {
+                ga_desktop_start(control, &mut error)
+            } else {
+                ga_window_pick(control, &mut error)
+            };
             if !error.is_null() {
                 bail!("{}", take(error));
             }
-            Ok((!window.is_null()).then(|| Self(window)))
+            Ok((!handle.is_null()).then(|| Self {
+                handle,
+                desktop,
+                control,
+            }))
         }
     }
 
@@ -121,51 +208,91 @@ impl Window {
         let mut len = 0;
         // SAFETY: self retains the handle. A non-null result is a new allocation of len bytes.
         unsafe {
-            let bytes = ga_window_step(self.0, args.as_ptr(), &mut len, &mut error);
+            let bytes = ga_window_step(self.handle, args.as_ptr(), &mut len, &mut error);
             if bytes.is_null() {
                 bail!("{}", take(error));
             }
             let data =
                 (len as u64 <= MAX_FILE).then(|| std::slice::from_raw_parts(bytes, len).to_vec());
             free(bytes.cast());
-            data.ok_or_else(|| anyhow::anyhow!("The window image was too large."))
+            data.ok_or_else(|| anyhow::anyhow!("The image was too large."))
         }
     }
-}
 
-async fn share(service: Service, run: String, call: Call, seq: i64, control: bool) -> Result<()> {
-    let picked = tokio::task::spawn_blocking(move || Window::pick(control)).await??;
-    let Some(picked) = picked else {
-        return service
-            .answer_window_request(&run, seq, &call, Answer::No)
-            .await;
-    };
-    let window = Arc::new(picked);
-    // SAFETY: the handle is live until after the connection is closed.
-    let name = unsafe { take(ga_window_name(window.0)) };
-    let serve = service.share_window(&run, seq, name, control, |args| {
-        let window = window.clone();
-        async move {
-            let bytes = tokio::task::spawn_blocking(move || window.step(args)).await??;
-            let (picture, (width, height)) = Picture::make(bytes).await?;
-            ensure!(
-                (picture.image.width, picture.image.height) == (width, height),
-                "The image size changed. Share a smaller window."
-            );
-            Ok(picture)
+    fn target(&self) -> Result<Target> {
+        // SAFETY: both metadata reads use this retained session, not a new selection.
+        let displays = NonZeroU32::new(unsafe { ga_desktop_displays(self.handle) });
+        match (self.desktop, displays) {
+            (true, Some(displays)) => Ok(Target::Desktop { displays }),
+            (false, None) => Ok(Target::Window(unsafe { take(ga_window_name(self.handle)) })),
+            _ => bail!("The sharing choice changed. Start sharing again."),
         }
-    });
-    let stopped = async {
-        // SAFETY: the window stays retained during the poll.
-        while !unsafe { ga_window_stopped(window.0) } {
-            tokio::time::sleep(Duration::from_millis(75)).await;
-        }
-    };
-    let result = tokio::select! {
-        result = serve => result,
-        () = stopped => Ok(()),
-    };
-    // SAFETY: also interrupt a blocking step still holding its own Arc.
-    unsafe { ga_window_stop(window.0) };
-    result
+    }
+
+    async fn frame(self: &Arc<Self>, args: Value) -> Result<Picture> {
+        let window = self.clone();
+        let bytes = tokio::task::spawn_blocking(move || window.step(args)).await??;
+        let (picture, (width, height)) = Picture::make(bytes).await?;
+        // Encoding can outlast Stop or a fast user switch.
+        ensure!(!self.stopped(), "Sharing stopped.");
+        ensure!(
+            (picture.image.width, picture.image.height) == (width, height),
+            "The image size changed. Try sharing a smaller window."
+        );
+        Ok(picture)
+    }
+
+    pub async fn send(
+        self: Arc<Self>,
+        service: Service,
+        run: Option<String>,
+        folder: Option<std::path::PathBuf>,
+        model: String,
+        message: runner_core::picture::Message,
+    ) -> Result<String> {
+        let target = self.target()?;
+        service.computer_use().check(self.desktop, self.control)?;
+        let frame = self.frame(json!({"action":"view"})).await?;
+        ensure!(!self.stopped(), "Sharing stopped.");
+        let (run, session) = service
+            .start_window(WindowTurn {
+                run,
+                folder,
+                model,
+                message,
+                frame,
+                target,
+                control: self.control,
+            })
+            .await?;
+        // The composer can show the run now. Losing the connection ends
+        // sharing and stops the run in the background process.
+        tokio::spawn(async move {
+            let _ = self
+                .until_stopped(session.serve(|args| self.frame(args)))
+                .await;
+        });
+        Ok(run)
+    }
+
+    fn stopped(&self) -> bool {
+        // SAFETY: this handle stays retained until the last Arc is dropped.
+        unsafe { ga_window_stopped(self.handle) || (self.desktop && !crate::notify::has_screen()) }
+    }
+
+    async fn until_stopped(&self, serve: impl Future<Output = Result<()>>) -> Result<()> {
+        let stopped = async {
+            while !self.stopped() {
+                tokio::time::sleep(Duration::from_millis(75)).await;
+            }
+        };
+        let result = tokio::select! {
+            biased;
+            () = stopped => Ok(()),
+            result = serve => result,
+        };
+        // SAFETY: also interrupt a blocking step still holding its own Arc.
+        unsafe { ga_window_stop(self.handle) };
+        result
+    }
 }

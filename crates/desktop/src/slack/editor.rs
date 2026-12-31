@@ -63,8 +63,14 @@ fn text(field: &Field, cx: &App) -> String {
 
 /// One workspace can have an app for this Mac and one for the server. Only
 /// their names tell them apart there.
-fn manifest(name: &str) -> String {
-    MANIFEST.replace("name: gratefulagents\n", &format!("name: {name}\n"))
+fn manifest(name: &str, draft_runs: bool) -> String {
+    let yaml = MANIFEST.replace("name: gratefulagents\n", &format!("name: {name}\n"));
+    if draft_runs {
+        // Only the two opt-in blocks have a # before their indentation.
+        yaml.replace("\n#    ", "\n    ")
+    } else {
+        yaml
+    }
 }
 
 /// Slack's page for a new app, filled in. Comments would only lengthen it.
@@ -143,6 +149,7 @@ pub(super) struct Editor {
     teammates: Option<Entity<Chooser>>,
     remove_user: bool,
     direct: bool,
+    draft_runs: bool,
     code: bool,
     show_channels: bool,
     show_options: bool,
@@ -266,6 +273,7 @@ impl Editor {
             teammates,
             remove_user: false,
             direct: config.direct,
+            draft_runs: config.draft_runs,
             code: config.code,
             show_channels: false,
             show_options: false,
@@ -368,6 +376,7 @@ impl Editor {
                 .ok()
                 .filter(|n| (1..=525600).contains(n))
                 .ok_or("Enter a thread timeout between 1 and 525600 minutes.")?,
+            draft_runs: self.draft_runs,
             code: self.code,
             ..Config::default()
         };
@@ -549,6 +558,41 @@ impl Integrations {
 }
 
 impl Editor {
+    fn drafts(&self, page: &Integrations, cx: &Cx) -> Div {
+        v_flex()
+            .gap_1()
+            .child(
+                toggle("slack-draft-runs", "Draft runs from my DMs and @mentions", self.draft_runs, page.busy)
+                    .on_change(cx.listener(|this, on: &bool, _, cx| {
+                        this.change(cx, |e| {
+                            e.draft_runs = *on;
+                            e.copied = false;
+                        })
+                    })),
+            )
+            .child(theme::note(cx).line_height(px(18.)).child(
+                "I’ll DM you the message and ask what to do. Nothing runs until you reply in that thread.",
+            ))
+            .when(self.draft_runs, |part| {
+                let part = part.child(guide(
+                    "Slack will send this app messages you can see, including private conversations. Only DMs and messages that mention you become drafts.",
+                    cx,
+                ));
+                if self.step == Some(Step::Create) {
+                    return part;
+                }
+                let app = self.check.as_ref().map(|c| &c.app_id)
+                    .or_else(|| page.current().status.as_ref().map(|s| &s.app_id));
+                let url = app.map_or_else(|| APPS.to_owned(), |id| format!("{APPS}/{id}"));
+                part.child(guide(
+                    "If you didn’t choose this when creating the app, add *message.im*, *message.mpim*, *message.channels* and *message.groups* under *Event Subscriptions → Subscribe to events on behalf of users*. Reinstall the app as yourself.",
+                    cx,
+                ))
+                .child(h_flex().child(open("slack-events", "Open Slack app settings")
+                    .ghost().on_click(move |_, _, cx| cx.open_url(&url))))
+            })
+    }
+
     fn create(&self, page: &Integrations, cx: &Cx) -> Div {
         // Two apps in one workspace need two names.
         let taken = !page.other().known.is_empty();
@@ -557,7 +601,7 @@ impl Editor {
             (true, Place::Here) => ("gratefulagents-mac", "Cloud"),
             (true, Place::Cloud) => ("gratefulagents-cloud", "This Mac"),
         };
-        let manifest = manifest(name);
+        let manifest = manifest(name, self.draft_runs);
         let link = create_link(&manifest);
         v_flex()
             .gap_3()
@@ -570,6 +614,7 @@ impl Editor {
                     "{other} already has a Slack app, and one app can’t serve both. This one is named {name}."
                 ))
             }))
+            .child(self.drafts(page, cx))
             .child(
                 h_flex()
                     .gap_2()
@@ -815,6 +860,7 @@ impl Editor {
                         "A thread that has been quiet for this long starts a new run with the next request.",
                     )),
             )
+            .child(self.drafts(page, cx))
             .child(
                 v_flex()
                     .gap_1()
@@ -1307,7 +1353,7 @@ mod tests {
 
     #[test]
     fn the_link_fills_in_the_whole_app_under_its_own_name() {
-        let link = create_link(&manifest("gratefulagents-mac"));
+        let link = create_link(&manifest("gratefulagents-mac", false));
         assert!(link.starts_with("https://api.slack.com/apps?new_app=1&manifest_yaml=display"));
         // Browsers and Slack accept this much. A comment would be cut at its #.
         assert!(link.len() < 8000 && !link.contains([' ', '\n', '#']));
@@ -1321,6 +1367,12 @@ mod tests {
             assert!(link.contains(part), "{part}");
         }
         assert!(!link.contains("connections%3Awrite"));
+        assert!(!link.contains("user_events") && !link.contains("mpim"));
+        let drafts = create_link(&manifest("gratefulagents", true));
+        assert!(drafts.len() < 8000);
+        assert!(drafts.contains("user_events%3A%0A") && drafts.contains("message.mpim"));
+        assert!(drafts.contains("user%3A%0A") && drafts.contains("mpim%3Ahistory"));
+        assert!(!drafts.contains("search%3Aread"));
     }
 
     #[test]

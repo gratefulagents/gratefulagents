@@ -511,10 +511,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 Some(Err(_)) => None,
                 None if computer::is_tool(&call.name) => {
                     let window = self.store.window().filter(|w| w.model == *model);
-                    let action = if helps && self.store.can_share_window() {
-                        computer::Action::read(&call, model, window.as_deref())
+                    let action = if !helps || !self.store.can_share_window() {
+                        Err(anyhow::anyhow!("Computer Use requires the local Mac app."))
+                    } else if call.name == computer::DESKTOP && !self.store.can_share_desktop() {
+                        Err(anyhow::anyhow!("Desktop sharing is off in Settings → Computer Use."))
                     } else {
-                        Err(anyhow::anyhow!("Window tools require the local Mac app."))
+                        computer::Action::read(&call, model, window.as_deref())
                     };
                     match action {
                         Ok(mut action) => {
@@ -1160,12 +1162,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                         {
                             rejected.insert(
                                 call.id.clone(),
-                                "Use one window step alone, with a model that can see images.",
+                                "Use one Computer Use step alone, with a model that can see images.",
                             );
                         } else if window.is_some()
                             && !matches!(call.name.as_str(), computer::TOOL | plan::TOOL)
                         {
-                            rejected.insert(call.id.clone(), "Only window steps and the plan are available while sharing. End sharing first.");
+                            rejected.insert(call.id.clone(), "Only Computer Use and the plan are available while sharing. End sharing first.");
                         }
                     }
                 }
@@ -1245,7 +1247,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             if window.is_some() {
                 tools.retain(|tool| tool.name.as_str() == plan::TOOL);
             }
-            tools.extend(computer::definitions(window.is_some()));
+            tools.extend(computer::definitions(
+                window.as_deref(),
+                self.store.can_share_desktop(),
+            ));
             if !paused {
                 history.extend(window.and_then(|w| w.show()));
             }

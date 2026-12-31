@@ -119,6 +119,7 @@ pub fn interactive(
             match action {
                 "new" | "changes" | "resume" | "test" | "pr" => return Interaction::Open,
                 "edit" if in_dm => return Interaction::Open,
+                "dismiss_run" if in_dm && !field(&p["container"], "message_ts").is_empty() => (),
                 "allow" | "deny" | "publish" | "dismiss" | "accept_task" | "reject_task"
                     if in_dm => {}
                 "stop" | "status" | "refresh" | "feedback" => (),

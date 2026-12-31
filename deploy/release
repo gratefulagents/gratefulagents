@@ -86,8 +86,7 @@ caffeinate -i -w $$ &
 if [[ ! -e target/checked-$sha ]]; then
   step 'Checking it as CI does'
   cargo fmt --check
-  cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-  RUST_TEST_THREADS=2 dev/postgres cargo test --locked --workspace --no-fail-fast
+  RUST_TEST_THREADS=2 dev/postgres dev/ci
   dev/mac
   # Several gigabytes that the release does not use.
   rm -rf target/debug
@@ -114,6 +113,7 @@ for name in server runner; do
   for arch in amd64 arm64; do
     step "Building the $name image for $arch"
     registry build --builder grateful-release --push --platform "linux/$arch" \
+      --cache-from "type=registry,ref=$images-$name:latest" --cache-to type=inline \
       -f "deploy/$name.Dockerfile" -t "$images-$name:sha-$sha-$arch" \
       --label "org.opencontainers.image.source=https://github.com/$repo" \
       --label "org.opencontainers.image.revision=$sha" \

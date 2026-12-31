@@ -160,6 +160,10 @@ impl Saved {
             sqlx::query("DELETE FROM slack_inbox")
                 .execute(&mut *tx)
                 .await?;
+        } else if self.status.config.as_ref().is_some_and(|c| !c.draft_runs) {
+            sqlx::query("UPDATE slack_inbox SET body=NULL, draft=NULL WHERE lane='questions' AND (body IS NOT NULL OR draft IS NOT NULL)")
+                .execute(&mut *tx)
+                .await?;
         }
         tx.commit().await?;
         Ok(())
@@ -232,6 +236,7 @@ impl Manager {
                         bot_id: identity.bot_id,
                         key: saved.installation.clone(),
                         arrived: Default::default(),
+                        asking: Default::default(),
                         seal: RandomizedNonceKey::new(&AES_256_GCM, &secret.inbox)
                             .ok()
                             .context("Invalid inbox key")?,
