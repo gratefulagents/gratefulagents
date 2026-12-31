@@ -98,7 +98,7 @@ impl Fixture {
             let method = uri.path().trim_start_matches('/');
             let expected = match method {
                 "apps.connections.open" | "apps.event.authorizations.list" => "Bearer xapp-fake",
-                "assistant.search.context" => "Bearer xoxp-fake",
+                "assistant.search.context" | "mcp" => "Bearer xoxp-fake",
                 "auth.test" if headers.get("authorization").is_some_and(|h|h=="Bearer xoxp-fake") => "Bearer xoxp-fake",
                 _ => "Bearer xoxb-fake",
             };
@@ -109,6 +109,7 @@ impl Fixture {
                 json!({"ok": false})
             } else {
                 match method {
+                    "mcp" => json!({"jsonrpc":"2.0", "id":body["id"], "result":{"tools":[]}}),
                     "auth.test" if expected == "Bearer xoxp-fake" => json!({"ok":true,"team_id":"T1","user_id":"U1"}),
                     "assistant.search.context" => json!({"ok":true,"results":{"messages":[
                         {"team_id":"T1","channel_id":"C1","message_ts":"5.7","content":"original report"}
@@ -194,6 +195,10 @@ impl Fixture {
     }
 
     async fn client(&self) -> Result<Client> {
+        Ok(Client::new(&self.url().await?, common::INSTALL)?)
+    }
+
+    async fn url(&self) -> Result<String> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("http://{}", listener.local_addr()?);
         // Inspect the wire replies, including fields the client would ignore.
@@ -215,7 +220,7 @@ impl Fixture {
                 .await
                 .unwrap()
         });
-        Ok(Client::new(&url, common::INSTALL)?)
+        Ok(url)
     }
 
     async fn stored(&self) -> Result<bool> {
@@ -786,6 +791,89 @@ async fn deliver(socket: &mut Socket, event: Value) -> Result<()> {
 }
 
 #[tokio::test]
+async fn personal_slack_is_relayed_for_this_run_and_revision_only() -> Result<()> {
+    let test = Fixture::new().await?;
+    timeout(Duration::from_secs(30), async {
+        let url = test.url().await?;
+        let app = Client::new(&url, common::INSTALL)?;
+        let run = test
+            .server
+            .create_run(NewRun::new("", "", "Post hello to general", "gpt-test"))
+            .await?;
+        let runner = Runner {
+            run: run.id.clone(),
+            attempt: 1,
+        };
+        let pod = api::RunnerClient::new(&url, &run.id, &common::pod_token(&runner))?;
+        assert!(pod.load().await?.setup.is_none());
+        let mut update = test.update();
+        update.tokens.user = "xoxp-fake".into();
+        let bot = test.probed(app.save_slack(&update)).await?;
+        let first = test.live(&app).await?;
+        assert_eq!(bot.personal, Some(false));
+        assert!(
+            pod.load().await?.setup.is_none(),
+            "!search alone is not consent"
+        );
+        update.version = bot.version;
+        update.tokens = Tokens {
+            personal: Some("xoxp-fake".into()),
+            ..Default::default()
+        };
+        let saved = app.save_slack(&update).await?;
+        closed(first).await?;
+        let socket = test.live(&app).await?;
+        assert!(saved.has_user_token && saved.personal == Some(true));
+        assert!(test.stored().await?);
+        let loaded = pod.load().await?;
+        no_tokens(&serde_json::to_string(&loaded)?);
+        let setup = loaded.setup.context("no Slack server")?;
+        let name = runner_core::mcp::slack::cloud(saved.version);
+        assert_eq!(
+            setup.servers[&name].address.as_deref(),
+            Some("https://mcp.slack.com/mcp")
+        );
+        assert!(setup.servers[&name].signed_in);
+        let post = |runner: &Runner, name: &str| {
+            reqwest::Client::new()
+                .post(pod.mcp_url(name))
+                .bearer_auth(common::pod_token(runner))
+                .json(&json!({"jsonrpc":"2.0","method":"tools/list","id":7}))
+                .send()
+        };
+        let listed: Value = post(&runner, &name)
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(listed["result"]["tools"], json!([]));
+        assert!(
+            !post(&runner, "slack--cloud-1000")
+                .await?
+                .status()
+                .is_success()
+        );
+        let old = Runner {
+            attempt: 2,
+            ..runner.clone()
+        };
+        assert!(!post(&old, &name).await?.status().is_success());
+        // Even knowing the internal name cannot give a shared thread access.
+        sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread) VALUES ($1,'T1','UB','U1','U2','C1','10.5')")
+            .bind(Uuid::parse_str(&run.id)?).execute(&test.server.0.pool).await?;
+        assert!(pod.load().await?.setup.is_none());
+        assert!(!post(&runner, &name).await?.status().is_success());
+        sqlx::query("DELETE FROM slack_runs WHERE run_id=$1").bind(Uuid::parse_str(&run.id)?).execute(&test.server.0.pool).await?;
+        app.delete_slack(saved.version).await?;
+        closed(socket).await?;
+        assert!(!post(&runner, &name).await?.status().is_success());
+        assert_eq!(test.calls("mcp").len(), 1);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Result<()> {
     let test = Fixture::new().await?;
     timeout(Duration::from_secs(30), async {
@@ -825,6 +913,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
             version: 1,
             config: Some(update.config.clone()),
             has_user_token: true,
+            personal: Some(false),
             workspace: checked.workspace,
             owner_name: checked.owner_name,
             channels: vec![api::slack::Channel {

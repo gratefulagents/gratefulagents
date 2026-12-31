@@ -3,7 +3,7 @@
 display_information:
   name: gratefulagents
   description: Start coding runs, steer them in Slack threads, and review changes from Home.
-  long_description: gratefulagents connects your cloud coding runs to Slack. Send a task, follow progress, review changes, and approve replies privately. Optional keyword search finds links to public channel messages for the owner only. Search results are not stored in runs.
+  long_description: Start runs on your Mac or in the cloud, follow progress and approve replies privately. With a separate Slack sign-in, runs in the app can find people, search public channels and send messages as you. These results are saved in runs. The optional !search command returns private links without saving results.
 
 features:
   bot_user:
@@ -56,6 +56,8 @@ oauth_config:
     # only returns message links to the owner. No user event subscriptions.
     # user:
     #   - search:read.public
+    # Optional personal access from runs: enable Slack MCP Server in Agents,
+    # then follow Send as yourself in Settings for user scopes and redirect URL.
 
 settings:
   socket_mode_enabled: true

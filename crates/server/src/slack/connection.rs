@@ -5,7 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use api::slack::{Channel, Check, Config, Probe, Status, Tokens, Update};
-use api::{Code, Error, Result};
+use api::{Code, Error, Relay, Result, Runner, reachable};
+use runner_core::mcp::slack;
 use serde::{Deserialize, Serialize};
 use tokio::time::{sleep, timeout};
 use tracing::warn;
@@ -13,7 +14,7 @@ use tracing::warn;
 use super::{Settings, Slack, Web, identifier, probe, repository, sensitive, valid_branch};
 use crate::seal::{Sealer, TokenKey};
 use crate::watch::{self, Signal};
-use crate::{PgServer, db};
+use crate::{PgServer, db, run_id, runs};
 
 pub(super) const MANAGED: i64 = -1;
 // Keep the original socket lease across a rolling upgrade. An editor takes
@@ -216,12 +217,76 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
         needs_tokens: false,
         config: Some(saved.config),
         has_user_token: !saved.tokens.user.is_empty(),
+        personal: Some(saved.tokens.personal.is_some()),
         workspace: saved.workspace,
         owner_name: saved.owner_name,
         channels: saved.channels,
         app_id: saved.app_id,
         bot_id: saved.bot_id,
         lists_people: true,
+    })
+}
+
+// Only app runs, never a conversation the bot is answering. Check this
+// again on every relay; a pod can outlive the grant it started with.
+async fn personal(server: &PgServer, run: &str) -> Result<Option<(String, String)>> {
+    let connection = &server.0.slack;
+    if connection.managed.is_some() {
+        return Ok(None);
+    }
+    let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT revision,sealed FROM slack_settings WHERE sealed IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id=$1)",
+    )
+    .bind(run_id(run)?)
+    .fetch_optional(&server.0.pool)
+    .await
+    .map_err(db)?;
+    let Some((version, sealed)) = row else {
+        return Ok(None);
+    };
+    let saved = connection.open(version, &sealed)?;
+    Ok(saved
+        .tokens
+        .personal
+        .map(|token| (slack::cloud(version), token)))
+}
+
+pub(crate) async fn mcp_name(server: &PgServer, run: &str) -> Option<String> {
+    // A missing sign-in must never prevent ordinary runs from starting.
+    personal(server, run)
+        .await
+        .ok()
+        .flatten()
+        .map(|(name, _)| name)
+}
+
+pub(crate) async fn relay(server: &PgServer, runner: &Runner, name: &str) -> Result<Relay> {
+    let state = runs::read(&server.0.pool, run_id(&runner.run)?).await?;
+    state.leads(runner)?;
+    if state.stop {
+        return Err(Error::replaced());
+    }
+    let (_, token) = personal(server, &runner.run)
+        .await?
+        .filter(|(current, _)| current == name)
+        .ok_or_else(|| {
+            Error::new(
+                Code::Forbidden,
+                "Slack is no longer connected for this run.",
+            )
+        })?;
+    #[cfg(not(test))]
+    let url = slack::URL.to_owned();
+    #[cfg(test)]
+    let url = format!(
+        "{}/mcp",
+        server.0.slack.base.get().cloned().unwrap_or_default()
+    );
+    Ok(Relay {
+        pinned: reachable(name, &url, cfg!(test)).await?,
+        url,
+        headers: vec![("authorization".into(), format!("Bearer {token}"))],
     })
 }
 
@@ -246,6 +311,7 @@ async fn candidate(
     }
     let mut socket = true;
     let mut identity = None;
+    let mut personal = None;
     if let Some(sealed) = row.sealed {
         let saved = server.0.slack.open(version, &sealed)?;
         if owner != saved.config.owner {
@@ -253,6 +319,7 @@ async fn candidate(
         }
         identity = Some((saved.config.team, saved.app_id, saved.bot_id));
         let old = saved.tokens;
+        personal = old.personal;
         if tokens.app.is_empty() {
             tokens.app.clone_from(&old.app);
         }
@@ -280,6 +347,7 @@ async fn candidate(
     }) {
         return Err(invalid(SWITCH));
     }
+    tokens.personal = probe::personal(&web, &checked, tokens.personal, personal).await?;
     Ok((tokens, checked, web))
 }
 

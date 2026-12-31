@@ -14,6 +14,41 @@ use crate::{Web, field, identifier};
 
 pub const CHANNEL_REPOS: &str = "Choose each channel’s repository from those it can work on.";
 
+/// A new OAuth grant must match the bot's workspace and the verified owner.
+/// Keeping or removing it must work even if Slack has revoked the token.
+pub async fn personal(
+    web: &Web,
+    check: &Check,
+    change: Option<String>,
+    saved: Option<String>,
+) -> api::Result<Option<String>> {
+    const WRONG: &str = "Sign in as the Slack owner in this workspace.";
+    let Some(token) = change else {
+        return Ok(saved);
+    };
+    if token.is_empty() {
+        return Ok(None);
+    }
+    if check.owner.is_empty()
+        || !token.starts_with("xoxp-")
+        || token.len() > 4096
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(invalid(WRONG));
+    }
+    let auth = web
+        .request("auth.test", &token, json!({}), false)
+        .await
+        .map_err(failed(WRONG))?;
+    if auth["team_id"] != check.team
+        || auth["user_id"] != check.owner
+        || !field(&auth, "bot_id").is_empty()
+    {
+        return Err(invalid(WRONG));
+    }
+    Ok(Some(token))
+}
+
 fn invalid(message: &'static str) -> Error {
     Error::new(Code::BadRequest, message)
 }

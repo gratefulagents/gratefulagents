@@ -4,6 +4,7 @@
 mod choices;
 mod editor;
 mod page;
+mod personal;
 
 use std::time::Duration;
 
@@ -113,6 +114,7 @@ pub(crate) struct Integrations {
     cloud: Snapshot,
     selected: Option<Place>,
     editor: Option<Editor>,
+    personal: Option<personal::Form>,
     scroll: ScrollHandle,
     busy: bool,
     confirming: bool,
@@ -184,6 +186,7 @@ impl Integrations {
             cloud: Snapshot::default(),
             selected: None,
             editor: None,
+            personal: None,
             scroll: ScrollHandle::new(),
             busy: false,
             confirming: false,
@@ -258,13 +261,14 @@ impl Integrations {
     fn reset(&mut self) {
         self.scroll.set_offset(Point::default());
         self.editor = None;
+        self.personal = None;
         self.confirming = false;
         self.problem = None;
         self.note = None;
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.busy && self.editor.is_none() && !self.confirming {
+        if !self.busy && self.editor.is_none() && self.personal.is_none() && !self.confirming {
             self.problem = None;
             self.read(Place::Here, window, cx);
             self.read(Place::Cloud, window, cx);

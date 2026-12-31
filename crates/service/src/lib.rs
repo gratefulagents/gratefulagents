@@ -133,6 +133,8 @@ struct Inner {
     commands: Mutex<HashMap<String, Arc<Commands>>>,
     /// Those started to see how they are.
     checks: Mutex<Vec<Weak<Servers>>>,
+    /// Runs borrow the owner's Slack sign-in, never the bot credentials.
+    slack: Mutex<Option<Arc<slack::Personal>>>,
     /// Model lists are private to the account that requested them.
     models: model::Catalog,
     signals: broadcast::Sender<Signal>,
@@ -225,6 +227,7 @@ impl Service {
             servers: Mutex::default(),
             commands: Mutex::default(),
             checks: Mutex::default(),
+            slack: Mutex::default(),
             signals: broadcast::channel(4096).0,
             schedule_changed: Notify::new(),
             tasks: TaskTracker::new(),
@@ -883,6 +886,9 @@ impl Service {
             let store = store.clone();
             async move {
                 let sandbox = Some(Sandbox::new(&workspace, &home, &outputs)?);
+                if !cancel.is_cancelled() {
+                    slack::add_to_run(&store.inner, &store.run, &mcp).await;
+                }
                 let tools = Tools {
                     workspace,
                     outputs,

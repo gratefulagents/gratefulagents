@@ -152,6 +152,11 @@ pub fn question(
         false => Extra::ShieldAlert,
     });
     let always = match &rules {
+        _ if runner_core::mcp::parts(&call.name)
+            .is_some_and(|(server, _)| runner_core::mcp::slack::personal(server)) =>
+        {
+            "Always allow these arguments in this run"
+        }
         _ if is_tool => "Always allow this tool in this run",
         Some(_) => "Always allow in this project",
         None => "Always allow in this run",

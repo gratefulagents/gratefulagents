@@ -298,7 +298,8 @@ impl State {
         let app = tokens.app == "xapp-fake" || (saved && tokens.app.is_empty());
         let bot = tokens.bot == "xoxb-fake" || (saved && tokens.bot.is_empty());
         let user = tokens.user.is_empty() || (!tokens.remove_user && tokens.user == "xoxp-fake");
-        if !app || !bot || !user || !matches!(owner, "" | "U1") {
+        let personal = matches!(tokens.personal.as_deref(), None | Some("" | "xoxp-fake"));
+        if !app || !bot || !user || !personal || !matches!(owner, "" | "U1") {
             return Err(Error::new(
                 Code::BadRequest,
                 "Check the test Slack tokens and owner.",
@@ -778,6 +779,14 @@ impl Server for Memory {
             config: Some(config),
             has_user_token: !tokens.remove_user
                 && (state.slack.has_user_token || !tokens.user.is_empty()),
+            personal: Some(
+                tokens
+                    .personal
+                    .as_ref()
+                    .map_or(state.slack.personal == Some(true), |token| {
+                        !token.is_empty()
+                    }),
+            ),
             workspace: check.workspace,
             app_id: check.app_id,
             bot_id: check.bot_id,

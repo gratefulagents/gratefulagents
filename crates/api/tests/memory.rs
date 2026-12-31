@@ -561,6 +561,7 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     };
     let saved = client.save_slack(&update).await.unwrap();
     assert!(saved.connected && saved.has_user_token);
+    assert_eq!(saved.personal, Some(false));
     assert_eq!(saved.version, 1);
     assert_eq!(client.slack().await.unwrap(), saved);
     assert_eq!(
@@ -570,14 +571,19 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
 
     update.version = saved.version;
     update.tokens = slack::Tokens::default();
+    update.tokens.personal = Some("xoxp-fake".into());
     update.config.direct = true;
     let edited = client.save_slack(&update).await.unwrap();
     assert!(edited.has_user_token);
+    assert_eq!(edited.personal, Some(true));
+    assert!(!serde_json::to_string(&edited).unwrap().contains("xoxp-"));
     assert!(edited.config.unwrap().direct);
     update.version = edited.version;
+    update.tokens.personal = None;
     update.tokens.remove_user = true;
     let removed = client.save_slack(&update).await.unwrap();
     assert!(!removed.has_user_token);
+    assert_eq!(removed.personal, Some(true));
     let deleted = client.delete_slack(removed.version).await.unwrap();
     assert_eq!(deleted, slack::Status { version: 4, ..none });
     assert_eq!(client.slack().await.unwrap(), deleted);

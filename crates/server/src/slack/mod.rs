@@ -27,7 +27,7 @@ use tracing::warn;
 use self::web::Web;
 use crate::seal::Sealer;
 use crate::{PgServer, TokenKey};
-pub(crate) use connection::{Connection, check, disconnect, save, status, watch};
+pub(crate) use connection::{Connection, check, disconnect, mcp_name, relay, save, status, watch};
 
 pub struct Settings {
     web: Web,

@@ -177,7 +177,13 @@ impl Web {
         Ok(API)
     }
 
-    async fn request(&self, method: &str, token: &str, body: Value, get: bool) -> Result<Value> {
+    pub(crate) async fn request(
+        &self,
+        method: &str,
+        token: &str,
+        body: Value,
+        get: bool,
+    ) -> Result<Value> {
         let url = format!("{}/{method}", self.base()?);
         ensure!(
             !crate::lock(&self.pause)

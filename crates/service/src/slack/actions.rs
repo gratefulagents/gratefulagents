@@ -428,6 +428,7 @@ impl Local {
             .bind(&self.key).bind(&self.owner).bind(&self.im).bind(thread).bind(target).execute(&mut *tx).await?;
         tx.commit().await?;
         let note = if linked.rows_affected() == 1 {
+            super::linked(&self.service, target);
             "Linked. Reply in this thread to continue. Only new replies will appear here."
         } else {
             "The run or this thread is already linked. Open Home to resume it."
