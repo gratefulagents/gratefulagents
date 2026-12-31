@@ -69,6 +69,9 @@ impl Gist {
                 None
             }
             Event::Browsed { step } => Some(line(&Line::browsed(step), State::Done)),
+            Event::CommandOutput {
+                session, command, ..
+            } => Some(line(&Line::output(*session, command), State::Done)),
             Event::CommandEnded {
                 command,
                 status,
@@ -231,6 +234,16 @@ mod tests {
         events.push(result("c", ToolStatus::Error));
         // The model thinks about it.
         assert_eq!(gist(true, &events), "Ran ls failed");
+    }
+
+    #[test]
+    fn a_monitor_update_names_the_command_without_quoting_its_output() {
+        let update = Event::CommandOutput {
+            session: 42,
+            command: "watch".into(),
+            output: "Something changed".into(),
+        };
+        assert_eq!(gist(true, &[update]), "Output from watch");
     }
 
     #[test]

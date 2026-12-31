@@ -953,7 +953,13 @@ mod tests {
             .create_here(Some(folder.path()), "Fix it here")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        next(&mut list, |runs| {
+            runs.iter()
+                .any(|run| run.id == here && run.status == Status::Done)
+        })
+        .await;
+        // Both stores record the last activity to the millisecond.
+        tokio::time::sleep(Duration::from_millis(1)).await;
         let new = runs.new_in_cloud("https://github.com/acme/web.git", "main", "Fix it there");
         let new = new.unwrap();
         let there = runs.create_in_cloud(&new).await.unwrap();

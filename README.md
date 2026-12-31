@@ -13,6 +13,42 @@ The app isn’t notarized. The [installer](deploy/mac/install.sh) checks the dow
 clears quarantine only on the new app and opens it from `~/Applications`.
 Run it once. The app offers signed updates when they’re ready.
 
+## Ask about a Mac window
+
+On macOS 15.2 or later, choose **This Mac** and a model that can see images.
+Type a request in the usual message box. No microphone or separate sign-in
+is needed. For example:
+
+- “Show me where to change the zoom in Preview. Point to it without clicking.”
+- “Open Calculator and use its buttons to work out 84 × 19. Check the display.”
+- “Preview how you’d do this in my app, without sending any input.”
+
+Confirm the app to open, if needed. When the agent asks to see a window,
+choose it in the macOS picker. **Guide only** lets the agent look and draw
+on the window, but not send input. Control also lets it click, drag, scroll,
+type and use keyboard shortcuts. It tries to leave your pointer alone.
+macOS may ask you to allow Accessibility for gratefulagents. The reviewer
+checks input against the window. You confirm the exact text before typing,
+and shortcuts such as Return and ⌘W need your approval.
+
+**Hide private information first.** The selected window, even when covered,
+goes to the run’s provider for the agent and its reviewer. The agent gets a
+fresh picture after each step, not a recording. Pictures and the text of a
+typing action aren’t saved in the chat. Messages, answers and descriptions
+of steps are saved as usual. Never share credentials or password windows.
+
+While sharing, the model can use only the window and its task plan. It can
+end sharing before returning to coding. Use **Stop** on the floating bar or
+stop the run. Pressing Esc twice quickly also works when macOS lets the app
+hear it. Sharing ends with the turn, when you close the window or quit
+gratefulagents, or after 15 minutes. It doesn’t follow you into another
+window. Apps that reject background input, secure fields and windows that
+can’t be identified safely may need you to take over.
+
+Inspired by [Freefall](https://github.com/walidboulanouar/freefall). The
+window tools run inside gratefulagents, without installing Freefall or
+starting another server.
+
 ## Continue a Claude Code conversation
 
 Choose **New run → This Mac → Import from Claude Code**, or press **⌘K** and type
@@ -28,6 +64,27 @@ again opens your copy, without syncing later changes from Claude Code.
 
 Review the conversation and model before you send a follow-up. Only then does
 the run send conversation history to the selected model.
+
+## Decide when a folder's tools should ask you
+
+Put instructions for the tool reviewer in `.grateful/reviewer.md` at the root of
+the folder the run works in. For example:
+
+```md
+Allow safe, read-only calls without asking me.
+Ask me before each write, including file edits, shell commands that change
+files, and changes to external services. If a call both reads and writes, ask.
+```
+
+The reviewer reads the file when work starts or resumes. Unlike `AGENTS.md`,
+it isn't added to the coding agent's instructions. A nonempty file adds a
+review before ordinary commands, text typed into them and workspace edits,
+so those calls can take longer. Built-in file reads still run directly.
+Remove the file or leave it blank for the usual checks.
+
+These are instructions to a model, not a read-only sandbox. They can't grant
+extra access or override safety rules. Your “Always allow” choices still apply.
+Don't put secrets in the file.
 
 ![Two runs side by side, one waiting for approval](docs/screenshots/panes.png)
 ![Reviewing a one-line fix before committing](docs/screenshots/review.png)

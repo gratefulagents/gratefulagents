@@ -413,6 +413,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::Undone { .. } | Event::Redone => "undo",
             Event::Subagent { .. } => "subagent",
             Event::Reported { .. } => "reported",
+            Event::CommandOutput { .. } => "output",
             Event::CommandEnded { .. } => "ended",
             Event::Moved { .. } => "moved",
         })
@@ -1078,6 +1079,143 @@ async fn restart(fixture: &mut Fixture) {
     }
     fixture.service = open(elsewhere.path(), &fixture.http).await;
     fixture.home = elsewhere;
+}
+
+#[tokio::test]
+async fn folder_instructions_reach_only_the_reviewer_and_a_write_waits_for_the_user() {
+    let edit = "*** Begin Patch\n*** Add File: log\n+ran\n*** End Patch";
+    let fixture = Fixture::new([
+        reply(&[
+            calls("read", "read_file", json!({"path":"AGENTS.md"})),
+            calls("edit", "apply_patch", json!({"patch":edit})),
+        ]),
+        reviewed("ask", "Check before writing."),
+        asks("outside"),
+        reviewed("deny", "No second write."),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let workspace = fixture.workspace.path();
+    std::fs::write(workspace.join("AGENTS.md"), "Use tabs.").unwrap();
+    std::fs::create_dir(workspace.join(".grateful")).unwrap();
+    let file = workspace.join(".grateful/reviewer.md");
+    let first = "Allow safe reads. Ask before touching the log.";
+    std::fs::write(&file, first).unwrap();
+    let run = fixture.start("Keep a log").await;
+    asked(&fixture.service, &run, "edit").await;
+    assert_eq!(times_run(&fixture), 0);
+    let next = "Never write the log twice.";
+    std::fs::write(file, next).unwrap();
+    fixture
+        .service
+        .answer(&run.id, "edit", Answer::Once)
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(result(&updates, "read").0, ToolStatus::Ok);
+    assert_eq!(result(&updates, "edit").0, ToolStatus::Ok);
+    assert_eq!(result(&updates, "outside").0, ToolStatus::Error);
+    assert_eq!(times_run(&fixture), 1);
+
+    let requests = fixture.http.requests();
+    let reviews: Vec<_> = requests.iter().filter(|r| is_review(r)).collect();
+    assert_eq!(reviews.len(), 2);
+    for (review, text, within) in [(reviews[0], first, true), (reviews[1], next, false)] {
+        let input = shown(review);
+        assert_eq!(input["reviewer_instructions"], text);
+        assert_eq!(input["project_instructions"], "Use tabs.");
+        assert_eq!(input["action"]["within_limits"], within);
+        assert_eq!(input["user_messages"], json!(["Keep a log"]));
+        assert!(
+            !body(review)["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(text)
+        );
+    }
+    for request in requests.iter().filter(|r| !is_review(r)) {
+        let sent = body(request).to_string();
+        assert!(!sent.contains(first) && !sent.contains(next));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn folder_review_never_lets_a_sandboxed_command_out() {
+    let command = "echo ran >> .git/log";
+    let shell = |id| reply(&[calls(id, "shell", json!({"command":command}))]);
+    let fixture = Fixture::new([
+        shell("once"),
+        reviewed("allow", "Within the sandbox."),
+        shell("always"),
+        reviewed("ask", "Check with the user."),
+        reply(&[calls(
+            "outside",
+            "shell",
+            json!({"command":command, "sandbox_permissions":"require_escalated"}),
+        )]),
+        reviewed("deny", "Not outside the sandbox."),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let workspace = fixture.workspace.path();
+    std::fs::create_dir(workspace.join(".git")).unwrap();
+    std::fs::create_dir(workspace.join(".grateful")).unwrap();
+    std::fs::write(workspace.join(".grateful/reviewer.md"), "Check writes.").unwrap();
+    let run = fixture.start("Log the run").await;
+    asked(&fixture.service, &run, "always").await;
+    fixture
+        .service
+        .answer(&run.id, "always", Answer::Always)
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert!(!workspace.join(".git/log").exists());
+    assert_eq!(result(&updates, "outside").0, ToolStatus::Error);
+    assert!(
+        result(&updates, "outside")
+            .1
+            .contains("Not outside the sandbox.")
+    );
+    assert_eq!(
+        fixture
+            .http
+            .requests()
+            .iter()
+            .filter(|r| is_review(r))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn removing_folder_instructions_does_not_undo_a_refusal() {
+    let fixture = Fixture::new([
+        reply(&[calls(
+            "edit",
+            "apply_patch",
+            json!({
+                "patch":"*** Begin Patch\n*** Add File: log\n+ran\n*** End Patch"
+            }),
+        )]),
+        reviewed("ask", "Check first."),
+        reply(&[says("Stopped.")]),
+    ])
+    .await;
+    let dir = fixture.workspace.path().join(".grateful");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("reviewer.md"), "Ask before writes.").unwrap();
+    let run = fixture.start("Make a log").await;
+    asked(&fixture.service, &run, "edit").await;
+    std::fs::remove_file(dir.join("reviewer.md")).unwrap();
+    fixture
+        .service
+        .answer(&run.id, "edit", Answer::No)
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(result(&updates, "edit").0, ToolStatus::Error);
+    assert_eq!(times_run(&fixture), 0);
 }
 
 #[tokio::test]
@@ -2689,6 +2827,57 @@ async fn claude_edits_a_file_and_checks_it_with_the_same_tools() {
             "{expected} is missing from {messages}"
         );
     }
+}
+
+#[tokio::test]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn claude_gets_monitor_output_after_the_tool_result() {
+    let command = "while [ ! -f go ]; do sleep 0.05; done; cat go; exec sleep 60";
+    let watch = json!({"type":"tool_use", "id":"toolu_watch", "name":"monitor", "input":{"command":command}});
+    let fixture = Fixture::with_claude(
+        [
+            claude_blocks(&[watch], "tool_use"),
+            claude_reply(Some("Watching.")),
+            claude_reply(Some("I saw it.")),
+        ],
+        [claude_vision(true), claude_vision(true)],
+    )
+    .await;
+    let service = &fixture.service;
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Watch for changes",
+        )
+        .await
+        .unwrap();
+    let started = until(service, &run, finished).await;
+    let (status, output) = result(&started, "toolu_watch");
+    assert_eq!(status, ToolStatus::Running);
+    let session = runner_core::commands::session_of(&output).unwrap();
+    std::fs::write(fixture.workspace.path().join("go"), "test change\n").unwrap();
+    until(service, &run, |update| {
+        matches!(update,
+            Update::Saved { event: Event::Assistant { text, .. }, .. } if text == "I saw it."
+        )
+    })
+    .await;
+    service.stop_command(&run.id, session).await.unwrap();
+    let requests = fixture.http.requests();
+    let first = body(&requests[0]);
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "monitor")
+    );
+    let messages = body(&requests[2])["messages"].to_string();
+    assert!(
+        messages.find("tool_result").unwrap() < messages.find("Untrusted command output").unwrap()
+    );
+    assert_eq!(messages.matches("test change").count(), 1);
 }
 
 #[tokio::test]

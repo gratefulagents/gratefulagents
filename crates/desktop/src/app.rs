@@ -719,7 +719,21 @@ impl App {
                     call_id,
                     answer,
                     values,
+                    window,
                 } = event;
+                if window.is_some() {
+                    #[cfg(target_os = "macos")]
+                    if run.place == Place::Here
+                        && let Some((call, seq, control)) = window.clone()
+                    {
+                        let service = runs.service().clone();
+                        this.start(
+                            crate::mac_window::answer(service, run.id, call, seq, control),
+                            cx,
+                        );
+                    }
+                    return;
+                }
                 let (call_id, answer, values) = (call_id.clone(), *answer, values.clone());
                 let answered =
                     async move { runs.answer_with(&run, &call_id, answer, values).await };

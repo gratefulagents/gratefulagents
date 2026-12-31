@@ -7,7 +7,8 @@
 //! - **Phones.** A phone trades a pairing code, good once, for a sign-in of
 //!   its own: a cookie no script can read, of which a place keeps only the
 //!   [`digest`]. Without one it learns nothing of any run, and there is no
-//!   other route anywhere that takes it.
+//!   other route anywhere that takes it. A browser keeps those of several
+//!   users of a Mac side by side ([`Place::cookie`]).
 //! - **Only the page asks.** A request that its browser does not say comes
 //!   from the page itself is refused, so no other site can act for a phone.
 //! - **Answers** name their question by the number of its event, as a later
@@ -61,13 +62,19 @@ use tokio::sync::mpsc;
 pub use gist::Gist;
 pub use news::tell;
 pub use push::{Push, SERVICES, Subscription};
-pub use routes::router;
+pub use routes::{COOKIE, router};
 pub use rows::{Change, Conversation, Now, Row, Tail};
 
 /// Where runs are, as far as a phone may reach into it.
 pub trait Place: Send + Sync + 'static {
     /// What the user calls it, such as the name of their Mac.
     fn name(&self) -> String;
+    /// Whose runs these are, if others have theirs in a place of that name.
+    fn user(&self) -> Option<String>;
+    /// The name of the cookie with a phone's sign-in here: [`COOKIE`], and more
+    /// if another place shares the machine. Browsers tell apart its ports, but
+    /// not their cookies, so one sign-in would take the place of the other.
+    fn cookie(&self) -> String;
 
     /// The runs, newest activity first: now, and again whenever one changes.
     fn watch_runs(&self) -> impl Future<Output = Result<mpsc::Receiver<Vec<Run>>>> + Send;
@@ -263,6 +270,9 @@ pub struct Commit {
 /// Why a phone may only deny a question about `tool`, if so.
 pub fn only_in_app(tool: &str, secrets: &[String]) -> Option<&'static str> {
     match () {
+        _ if runner_core::computer::is_tool(tool) => {
+            Some("Review this window request on your Mac.")
+        }
         _ if tool == setup::CHANGE => {
             Some("This changes your setup, so only the gratefulagents app can allow it.")
         }

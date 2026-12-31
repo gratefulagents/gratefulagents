@@ -906,6 +906,41 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_folder_can_review_cloud_commands_and_github_writes() {
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let source = world.path("source-private");
+    let policy = "Do not create the branch experiment.";
+    std::fs::create_dir(source.join(".grateful")).unwrap();
+    std::fs::write(source.join(".grateful/reviewer.md"), policy).unwrap();
+    git(&source, &["add", ".grateful/reviewer.md"]);
+    git(&source, &["commit", "-qm", "reviewer instructions"]);
+    git(&source, &["push", "../repos/private.git", "main"]);
+    world.model.script([
+        reply(&[shell(
+            "c1",
+            "git push origin HEAD:refs/heads/experiment 2>&1",
+        )]),
+        reply(&[allow("Check the push itself at the gate.")]),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"Branch not allowed."}"#,
+        )]),
+        reply(&[says("Stopped.")]),
+    ]);
+    let (run, runner) = world.start("private", "Push a branch").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    assert!(events.iter().any(|event| matches!(event, Event::ToolResult { output, .. } if output.contains("Branch not allowed."))));
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[0].contains(policy));
+    assert!(requests[1].contains(policy));
+    assert!(requests[2].contains(policy));
+    assert!(!requests[3].contains(policy));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     let world = World::new().await;
     world.lend_github(GITHUB);
@@ -2346,6 +2381,48 @@ async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
     std::fs::write(&go, "").unwrap();
     turns(&run, 2).await;
     assert!(world.model.requests()[3].contains("is over: exit status: 0"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_monitor_wakes_the_same_pod_for_output_and_then_for_exit() {
+    let world = World::with_idle(Duration::from_secs(60)).await;
+    let client = world.server.client();
+    let (go, end) = (world.path("go"), world.path("end"));
+    let command = format!(
+        "while [ ! -f {} ]; do sleep 0.05; done; cat {}; while [ ! -f {} ]; do sleep 0.05; done",
+        go.display(),
+        go.display(),
+        end.display()
+    );
+    world.model.script([
+        reply(&[call("watch", "monitor", json!({"command":command}))]),
+        reply(&[says("Watching.")]),
+        reply(&[says("I saw the change.")]),
+        reply(&[says("It ended.")]),
+    ]);
+    let (run, runner) = world.start("demo", "Watch for changes").await;
+    let _pod = world.pod(&runner, "work");
+    world.finished(&run).await;
+    std::fs::write(go, "changed in the pod\n").unwrap();
+    let said = |what: &'static str| {
+        move |update: &Update| {
+            matches!(update,
+        Update::Saved { event: Event::Assistant { text, .. }, .. } if text == what)
+        }
+    };
+    let events = saved(&until(&client, &run, said("I saw the change.")).await);
+    assert!(events.iter().any(|event| matches!(event, Event::CommandOutput { output, .. } if output == "changed in the pod")));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, Event::CommandEnded { .. }))
+    );
+    assert!(world.model.requests()[2].contains("changed in the pod"));
+    std::fs::write(end, "").unwrap();
+    until(&client, &run, said("It ended.")).await;
+    let last = &world.model.requests()[3];
+    assert_eq!(last.matches("changed in the pod").count(), 1);
+    assert!(last.contains("is over: exit status: 0"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

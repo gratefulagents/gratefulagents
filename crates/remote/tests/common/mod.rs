@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use api::{Code, Error, Result, Status, Update};
 use remote::{
-    Commit, Folder, Gist, Models, NewRun, Place, Push, Run, SERVICES, Shipping, Subscription,
-    not_paired, only_in_app,
+    COOKIE, Commit, Folder, Gist, Models, NewRun, Place, Push, Run, SERVICES, Shipping,
+    Subscription, not_paired, only_in_app,
 };
 use runner_core::Provider;
 use runner_core::changes::Changes;
@@ -105,6 +105,7 @@ struct Inner {
 
 #[derive(Default)]
 struct Kept {
+    user: Option<String>,
     runs: Vec<Whole>,
     models: Models,
     folders: Vec<Folder>,
@@ -189,6 +190,11 @@ impl Memory {
             push: Push::new(&Push::new_key(), services).unwrap(),
         };
         (Self(Arc::new(inner)), done)
+    }
+
+    /// Have others with runs in a place of the same name.
+    pub fn is_of(&self, user: &str) {
+        self.kept().user = Some(user.into());
     }
 
     /// Serve it on `port`, or any that is free if that is 0, and notify its
@@ -367,6 +373,14 @@ impl Memory {
 impl Place for Memory {
     fn name(&self) -> String {
         "Sample Mac".into()
+    }
+
+    fn user(&self) -> Option<String> {
+        self.kept().user.clone()
+    }
+
+    fn cookie(&self) -> String {
+        COOKIE.into()
     }
 
     async fn watch_runs(&self) -> Result<mpsc::Receiver<Vec<Run>>> {

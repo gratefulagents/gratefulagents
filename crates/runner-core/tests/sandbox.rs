@@ -6,7 +6,7 @@ use runner_core::event::{Call, ToolStatus};
 use runner_core::sandbox::{ENFORCED, Sandbox};
 use runner_core::tools::{Halt, Reach, Tools};
 #[cfg(target_os = "macos")]
-use runner_core::{commands::session_of, sandbox::REMOTE_PORT, tools::Decider};
+use runner_core::{commands::session_of, sandbox::REMOTE_PORTS, tools::Decider};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +40,7 @@ impl Fixture {
             commands: Default::default(),
             sandbox,
             rules: Vec::new(),
+            reviewer: None,
             mcp: Default::default(),
             setup: None,
             past: None,
@@ -92,6 +93,7 @@ async fn a_command_works_freely_in_the_project() {
         "echo hi > ../home/cache/x",
         // Servers on this machine.
         "python3 -c 'import socket as s; a=s.create_server((\"127.0.0.1\",0)); s.create_connection(a.getsockname())'",
+        "python3 -c 'import socket as s; a=s.socket(type=s.SOCK_DGRAM); a.bind((\"127.0.0.1\",0)); s.socket(type=s.SOCK_DGRAM).sendto(b\"x\",a.getsockname())'",
     ] {
         let (status, output) = fixture.shell(command).await;
         assert_eq!(status, ToolStatus::Ok, "{command}: {output}");
@@ -118,6 +120,7 @@ async fn a_command_cannot_go_further() {
         "mv ../home ../moved",
         // A real address, by number so that a failed lookup is not the reason.
         "python3 -c 'import socket; socket.create_connection((\"1.1.1.1\", 443), 5)'",
+        "python3 -c 'import socket as s; s.socket(type=s.SOCK_DGRAM).connect((\"1.1.1.1\", 53))'",
         "kill -0 $PPID",
     ] {
         let (status, output) = fixture.shell(command).await;
@@ -290,6 +293,45 @@ async fn our_data_stays_shut_in_a_project_that_contains_it() {
 }
 
 #[tokio::test]
+async fn monitors_follow_the_same_rules_as_shell() {
+    let mut fixture = Fixture::new();
+    for permissions in ["require_escalated", "no_sandbox"] {
+        let args = json!({"command": "cargo test", "sandbox_permissions": permissions, "justification": "May I?"});
+        let shell = call("shell", args.clone());
+        let monitor = call("monitor", args);
+        let asked = fixture.tools.question(&shell).unwrap();
+        let watch = fixture.tools.question(&monitor).unwrap();
+        assert_eq!((asked.scope, asked.reason), (watch.scope, watch.reason));
+        assert_eq!(
+            runner_core::rules::always(&shell),
+            runner_core::rules::always(&monitor)
+        );
+    }
+    fixture.tools.rules = runner_core::rules::offer("cargo test", true).unwrap();
+    let covered = call(
+        "monitor",
+        json!({"command":"cargo test -p api", "sandbox_permissions":"no_sandbox"}),
+    );
+    assert!(fixture.tools.question(&covered).is_none());
+    if ENFORCED {
+        let args = json!({"command":"echo x > ../other/new.txt"});
+        fixture.tools.reviewer = Some("Ask before writes.".into());
+        let monitor = call("monitor", args.clone());
+        let check = fixture.tools.question(&monitor).unwrap();
+        assert_eq!(check.decider, runner_core::tools::Decider::WithinLimits);
+        let (status, output) = fixture.run("monitor", args, Reach::Sandbox).await;
+        assert_eq!(status, ToolStatus::Running, "{output}");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            fixture.tools.commands.news(),
+        )
+        .await
+        .unwrap();
+        assert!(!fixture.path("other/new.txt").exists());
+    }
+}
+
+#[tokio::test]
 async fn an_allowed_command_runs_with_the_users_permissions() {
     let fixture = Fixture::new();
     let arguments = json!({
@@ -387,41 +429,54 @@ async fn what_runs_with_the_systems_rights_works_or_says_what_to_do() {
     }
 }
 
-/// A phone answers a run's questions on that port, and trusts what it is shown
-/// there, so a command may neither use it nor take its place.
+/// A phone answers a run's questions on such a port, and trusts what it is shown
+/// there, so a command may neither use one nor take its place. That of another
+/// user of this Mac is no less closed than our own.
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn no_command_gets_to_the_web_app_for_phones() {
+async fn no_command_gets_to_a_web_app_for_phones() {
     let fixture = Fixture::new();
-    // The app itself may be listening there already.
-    let _listener = std::net::TcpListener::bind(("127.0.0.1", REMOTE_PORT));
+    // Says which are open: neither that one is taken nor that nothing listens
+    // there means that it is shut.
+    let probe = |ports: &str| {
+        let code = format!(
+            r#"
+from socket import *
+for act in "connect", "bind":
+    for host in "127.0.0.1", "0.0.0.0", "::1", "::", "::ffff:127.0.0.1":
+        for port in {ports}:
+            try:
+                one = socket(AF_INET6 if ":" in host else AF_INET)
+                getattr(one, act)((host, port))
+            except PermissionError:
+                continue
+            except OSError:
+                pass
+            print(act, host, port)
+print("tried")"#
+        );
+        json!({ "command": format!("python3 -c '{code}'") })
+    };
+    let (first, last) = (REMOTE_PORTS.start(), REMOTE_PORTS.end());
+    let ours = format!("range({first}, {last} + 1)");
+    let others = format!("({first} - 1, {last} + 1)");
     for reach in [Reach::Sandbox, Reach::Reviewed] {
-        let python = async |code: &str| {
-            let command = format!("python3 -c 'from socket import *; {code}'");
-            fixture
-                .run("shell", json!({"command": command}), reach)
-                .await
-        };
-        for (host, family) in [
-            ("127.0.0.1", "AF_INET"),
-            ("0.0.0.0", "AF_INET"),
-            ("::1", "AF_INET6"),
-            ("::", "AF_INET6"),
-            ("::ffff:127.0.0.1", "AF_INET6"),
-        ] {
-            for act in ["connect", "bind"] {
-                let code = format!("socket({family}).{act}((\"{host}\", {REMOTE_PORT}))");
-                let (status, output) = python(&code).await;
-                assert_eq!(status, ToolStatus::Error, "{reach:?} {code}: {output}");
-                // Rather than that it is taken, or that nothing listens.
-                assert!(
-                    output.contains("not permitted"),
-                    "{reach:?} {code}: {output}"
-                );
+        let (_, output) = fixture.run("shell", probe(&ours), reach).await;
+        assert!(output.starts_with("tried"), "{reach:?}: {output}");
+        let (_, output) = fixture.run("shell", probe(&others), reach).await;
+        // All but the last of the hosts, which the stricter one shuts.
+        for host in ["127.0.0.1", "0.0.0.0", "::1", "::"] {
+            for port in [first - 1, last + 1] {
+                let open = format!("connect {host} {port}\n");
+                assert!(output.contains(&open), "{reach:?} {open}: {output}");
             }
         }
-        let other = "a = create_server((\"127.0.0.1\", 0)); create_connection(a.getsockname())";
-        let (status, output) = python(other).await;
+        let other = "from socket import *; a = create_server((\"127.0.0.1\", 0)); \
+                     create_connection(a.getsockname())";
+        let command = format!("python3 -c '{other}'");
+        let (status, output) = fixture
+            .run("shell", json!({ "command": command }), reach)
+            .await;
         assert_eq!(status, ToolStatus::Ok, "{reach:?}: {output}");
     }
 }
@@ -480,6 +535,14 @@ async fn typing_into_a_command_outside_the_sandbox_asks_again() {
         let write = typed("echo x > ../other/new.txt && echo done\n");
         let asked = question(write.clone());
         assert_eq!(asked.as_ref().map(|question| question.decider), decider);
+        let mut configured = fixture.tools.clone();
+        configured.reviewer = Some("Ask before writes.".into());
+        let check = |args| configured.question(&call("write_stdin", args));
+        assert_eq!(
+            check(write.clone()).unwrap().decider,
+            decider.unwrap_or(Decider::WithinLimits)
+        );
+        assert!(check(typed("")).is_none());
         let file = fixture.path("other/new.txt");
         let (status, output) = fixture
             .run("write_stdin", write.clone(), Reach::Sandbox)

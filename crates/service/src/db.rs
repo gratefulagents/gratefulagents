@@ -628,7 +628,24 @@ impl Db {
     /// with [`Db::add_input`], the caller must start an agent for the run if
     /// it is returned.
     pub async fn answer(&self, run: &str, call_id: &str, answer: Answer) -> Result<Option<Run>> {
-        let mut tx = self.0.begin().await?;
+        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        // Only the picker and the Mac's exact, single-use approval can grant
+        // window access. A generic answer carries only a reusable call ID.
+        if answer != Answer::No {
+            let tool: Option<String> = sqlx::query_scalar(
+                "SELECT json_extract(e.body, '$.tool') FROM events e JOIN runs r ON r.id = e.run_id
+                 WHERE r.id = ? AND r.asks = ? AND json_extract(e.body, '$.type') = 'asked'
+                 ORDER BY e.seq DESC LIMIT 1",
+            )
+            .bind(run)
+            .bind(call_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            anyhow::ensure!(
+                !tool.as_deref().is_some_and(runner_core::computer::is_tool),
+                "Review this window request in the Mac app."
+            );
+        }
         let started = Self::answer_in(&mut tx, run, call_id, answer).await?;
         tx.commit().await?;
         Ok(started)

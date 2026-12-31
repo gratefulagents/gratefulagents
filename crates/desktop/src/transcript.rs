@@ -234,6 +234,8 @@ pub struct Answered {
     pub answer: Answer,
     /// What they typed into the question's hidden fields.
     pub values: Vec<(String, String)>,
+    /// Window requests bind the local click to the exact question shown.
+    pub window: Option<(event::Call, i64, bool)>,
 }
 
 impl EventEmitter<Answered> for Transcript {}
@@ -568,6 +570,7 @@ impl Transcript {
             } => {
                 let at = self.change_tool(&call_id, cx, |tool| {
                     tool.question = Some(Box::new(Question {
+                        seq,
                         scope: scope.into(),
                         reason: reason.into(),
                         secrets,
@@ -611,6 +614,14 @@ impl Transcript {
                 if let Event::Assistant { usage, .. } = *event {
                     self.spend(usage);
                 }
+            }
+            Event::CommandOutput {
+                session,
+                command,
+                output,
+            } => {
+                let update = Tool::output(self.after, session, &command, output);
+                self.push(Row::Tool(Box::new(update)), cx);
             }
             Event::CommandEnded {
                 command,
@@ -1075,6 +1086,10 @@ impl Transcript {
             Row::Tool(tool) => match &tool.question {
                 Some(question) if setup::is_change(&tool.call.name) => {
                     setup::question(&tool.call, question, self.aside, cx)
+                }
+                Some(question) if runner_core::computer::is_tool(&tool.call.name) => {
+                    let local = self.run.place == crate::runs::Place::Here && self.of.is_none();
+                    question::window(&tool.call, question, self.aside, local, cx)
                 }
                 Some(question) => {
                     let (place, plain, aside) = (&self.place, self.plain, self.aside);

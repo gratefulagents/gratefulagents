@@ -255,12 +255,12 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     };
     let _serving = AbortOnDropHandle::new(serving);
     let code = async {
-        // Whether the run was to go on already, as a command ended.
+        // Whether we already asked to resume for output or an exit.
         let mut woken = false;
         loop {
             let next = tokio::select! {
                 next = client.next() => next,
-                () = commands.ended(), if !woken => {
+                () = commands.news(), if !woken => {
                     woken = true;
                     wake(&client, &commands).await;
                     continue;
@@ -294,8 +294,8 @@ async fn work(settings: Settings, keeper: Keeper) -> u8 {
     code
 }
 
-/// Have the run go on if its turn is done, as one of `commands` ended by itself
-/// since. If that fails, the agent hears of it with the user's next message.
+/// Resume a finished run for monitor output or an exit. If that fails, the
+/// agent hears of it with the user's next message.
 async fn wake(client: &RunnerClient, commands: &Commands) {
     let left = LeftRunning {
         commands: commands.watch().borrow().clone(),
@@ -517,6 +517,10 @@ async fn run(
     let setup = Arc::new(setup);
     let instructions = loaded.setup.as_ref();
     let instructions = instructions.and_then(|status| status.instructions.clone());
+    let reviewer = match runner_core::review::folder(&workspace).await {
+        Ok(reviewer) => reviewer,
+        Err(error) => return failed(client, format!("{error:#}")).await,
+    };
     // Commands reach GitHub through the gate, which alone holds the token.
     let mut env = match &loaded.github {
         Some(github) => {
@@ -528,6 +532,7 @@ async fn run(
                 branch: loaded.run.branch.clone(),
                 said: said.clone(),
                 instructions,
+                reviewer: reviewer.clone(),
             });
             gate.variables(github)
         }
@@ -564,6 +569,7 @@ async fn run(
             // The pod is the limit.
             sandbox: None,
             rules: Vec::new(),
+            reviewer,
             // The user's own servers. Nobody has looked at what the
             // repository would start, so none of its own.
             mcp: Arc::new(match cancel.is_cancelled() {

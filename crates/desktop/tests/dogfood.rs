@@ -33,8 +33,12 @@ use tokio::time::timeout;
 const TASK: &str = "Fix addition and run the test";
 const TEST: &str = "rustc --test add.rs -o test-add && ./test-add";
 const WAIT: Duration = Duration::from_secs(30);
-/// In place of Tailscale. Says how it is with what is in the file beside it.
-const TAILSCALE: &str = "#!/bin/sh\n[ \"$1\" != status ] || cat \"$0.json\"\n";
+/// In place of Tailscale. Says how it is with what is in the file beside it, and
+/// does as it is told unless there is another one.
+const TAILSCALE: &str = r#"#!/bin/sh
+[ "$1" != status ] || cat "$0.json"
+[ "$1" != serve ] || [ ! -e "$0.denied" ] || { echo 'Access denied' >&2; exit 1; }
+"#;
 const MAC: &str = "alexs-macbook-pro.tail1a2b3c.ts.net";
 /// A mockup that an agent makes.
 const MOCKUP: &str = r#"<!doctype html>
@@ -110,7 +114,7 @@ fn door(root: &Path) -> Result<Door> {
     std::fs::set_permissions(&tailscale, PermissionsExt::from_mode(0o755))?;
     let door = Door {
         // One that nothing listens on now.
-        port: TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port(),
+        ports: vec![TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port()],
         tailscale: vec![tailscale],
         push: Vec::new(),
     };
@@ -625,6 +629,13 @@ impl Window {
         self.send("wait 200").await?;
         self.capture("missing").await?;
         certified(door, &[MAC])?;
+        let denied = door.tailscale[0].with_extension("denied");
+        std::fs::write(&denied, "")?;
+        self.click("id:check-remote").await?;
+        self.wait("id:copy-command").await?;
+        self.send("wait 200").await?;
+        self.capture("administrator").await?;
+        std::fs::remove_file(denied)?;
         self.click("id:check-remote").await?;
         self.wait("id:connect-device").await?;
         self.capture("ready").await?;
@@ -646,7 +657,7 @@ impl Window {
         ensure!(link.starts_with(&format!("https://{MAC}:")), "{link}");
         let code = link.split_once("#pair=").context("No code in the link")?.1;
         let body = json!({"code": code, "name": "iPhone"}).to_string();
-        let mut phone = TcpStream::connect(("127.0.0.1", door.port))?;
+        let mut phone = TcpStream::connect(("127.0.0.1", door.ports[0]))?;
         write!(
             phone,
             "POST /remote/pair HTTP/1.1\r\nHost: {MAC}\r\nSec-Fetch-Site: same-origin\r\n\
@@ -1416,7 +1427,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         println!(
             "Project: {}. Devices come in at http://localhost:{}. Enter driver commands, then quit.",
             folder.display(),
-            door.port
+            door.ports[0]
         );
         ensure!(app.status().await?.success(), "Desktop failed");
         return Ok(());

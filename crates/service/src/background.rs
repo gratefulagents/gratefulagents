@@ -1,8 +1,9 @@
 //! Runs on this Mac outlast the app. Their agents work in a process of their
 //! own, which an app starts when there is none and talks to through a socket
 //! in the data folder. It ends once idle and no app has been open for a
-//! while, unless an automation, Slack or a phone may start a run. It also
-//! retires when idle for a newer build or if it lost its macOS session.
+//! while, unless an automation, Slack or a phone may start a run. Once idle
+//! it also makes way for a newer build, which it hands over to by itself if
+//! no app is open, or for another if it lost its macOS session.
 //!
 //! The app's [`Service`] still reads and writes the database itself. Only
 //! what lives in the agents' process goes through the socket: starting and
@@ -17,6 +18,7 @@
 mod bootstrap;
 #[cfg(test)]
 mod tests;
+mod window;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -25,7 +27,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -161,7 +163,16 @@ enum Request {
     Automation {
         change: Box<api::automation::Change>,
     },
-    WatchRuns,
+    WatchRuns {
+        #[serde(default)]
+        picker: bool,
+    },
+    ShareWindow {
+        run: String,
+        seq: i64,
+        app: String,
+        control: bool,
+    },
     WatchRun {
         run: String,
         after: i64,
@@ -177,20 +188,20 @@ enum Sent {
     Mcp(Vec<(String, mcp::Status)>),
 }
 
-/// Start this program again apart from the app, with `args`, to serve the
-/// runs in `home`. It runs from a copy of itself in `home`, under a name of
-/// its own, so that neither rebuilding the app nor stopping it by name stops
-/// the runs, and outside the terminal's session, which may close.
-pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
-    ensure!(
-        !bootstrap::lost(),
-        "gratefulagents lost its connection to macOS. Quit and reopen the app from Finder."
-    );
+/// What the background process for `home` runs from: a copy of the program,
+/// under a name of its own, so that neither rebuilding the app nor stopping
+/// it by name stops the runs.
+fn program(home: &Path) -> PathBuf {
+    home.join("bin").join("gratefulagents-background")
+}
+
+/// Put a copy of this program there. One already running keeps its own.
+fn place(home: &Path) -> Result<PathBuf> {
     let own = std::env::current_exe()?;
     let built = std::fs::metadata(&own)?.modified()?;
     let bin = home.join("bin");
     crate::create_private(&bin)?;
-    let program = bin.join("gratefulagents-background");
+    let program = program(home);
     let copy = bin.join(format!(".gratefulagents-background-{}", std::process::id()));
     std::fs::copy(&own, &copy).with_context(|| format!("could not copy {}", own.display()))?;
     // It is the same build.
@@ -198,8 +209,34 @@ pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
         .write(true)
         .open(&copy)?
         .set_modified(built)?;
-    // One already running keeps its own.
     std::fs::rename(&copy, &program)?;
+    Ok(program)
+}
+
+/// Put this build in place if it is newer than the one there. A background
+/// process that is busy now hands over to it later, when no app may be open.
+pub fn offer_background(home: &Path) -> Result<()> {
+    if made(&program(home)) < built() {
+        place(home)?;
+    }
+    Ok(())
+}
+
+/// Go on in this process as the build in place, started with `args`. Comes
+/// back only if that fails, to say why.
+pub fn hand_over(home: &Path, args: &[&OsStr]) -> anyhow::Error {
+    let error = std::process::Command::new(program(home)).args(args).exec();
+    anyhow::Error::new(error).context("could not hand over to the newer gratefulagents")
+}
+
+/// Start this program again apart from the app, with `args`, to serve the
+/// runs in `home`, outside the terminal's session, which may close.
+pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
+    ensure!(
+        !bootstrap::lost(),
+        "gratefulagents lost its connection to macOS. Quit and reopen the app from Finder."
+    );
+    let program = place(home)?;
     let log = std::fs::File::options()
         .create(true)
         .append(true)
@@ -231,27 +268,30 @@ pub fn start_background(home: &Path, args: &[&OsStr]) -> Result<()> {
 /// nothing works and no app has been open for `linger`, a newer build of the
 /// app is there to take over, or the system ends this process, as when the
 /// user logs out. `tokens` gives runs their access tokens from a server an
-/// app hands over, and `door` says where phones come in.
+/// app hands over, and `door` says where phones come in. Whether to
+/// [`hand_over`] now, as no app is open to start the newer build.
 pub async fn serve(
     home: &Path,
     http: DynHttpClient,
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
     door: Door,
-) -> Result<()> {
+) -> Result<bool> {
     let tokens = Box::new(tokens);
     serve_inner(home, http, linger, tokens, None, door, bootstrap::lost).await
 }
 
-/// Only the process that holds the service lock may run the Slack listener.
-/// Phones come in where the sandbox lets no command.
+/// As [`serve`], with what `store` keeps: Slack, and the server, which an app
+/// may not be there to hand over. Only the process that holds the service
+/// lock may run the Slack listener. Phones come in where the sandbox lets no
+/// command.
 pub async fn serve_with_slack(
     home: &Path,
     http: DynHttpClient,
     linger: Duration,
     tokens: impl Fn(&Server, &Login) -> Option<Arc<dyn TokenSource>> + Send + Sync + 'static,
     store: crate::Credentials,
-) -> Result<()> {
+) -> Result<bool> {
     let door = Door::default();
     let tokens = Box::new(tokens);
     serve_inner(
@@ -274,10 +314,12 @@ async fn serve_inner(
     store: Option<crate::Credentials>,
     door: Door,
     lost: fn() -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     // From the start, so that it never ends without clearing up.
     let mut ended = signal(SignalKind::terminate())?;
     let mut interrupted = signal(SignalKind::interrupt())?;
+    // Before a newer one may be put in its place.
+    let built = built();
     let since = Instant::now();
     let service = loop {
         match Service::open(home, http.clone()).await {
@@ -299,6 +341,14 @@ async fn serve_inner(
     let listener = UnixListener::bind(&socket)
         .with_context(|| format!("could not listen at {}", socket.display()))?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    // Before anything here may start a run.
+    if let Some(store) = &store {
+        match store.server().await {
+            Ok(None) => {}
+            Ok(server) => share(&service, &*tokens, server.as_ref()),
+            Err(error) => eprintln!("{error:#}"),
+        }
+    }
     let slack = match store {
         Some(store) => Some(crate::slack::Manager::open(service.clone(), store).await?),
         None => None,
@@ -308,7 +358,7 @@ async fn serve_inner(
         service: service.clone(),
         tokens,
         slack,
-        built: built(),
+        built,
         retire: AtomicBool::new(false),
         lost,
         pending: AtomicUsize::new(0),
@@ -319,7 +369,7 @@ async fn serve_inner(
     let mut alone = Instant::now();
     let mut worked = Instant::now();
     let mut connections = tokio::task::JoinSet::new();
-    loop {
+    let handing_over = loop {
         tokio::select! {
             accepted = listener.accept() => {
                 if let Ok((stream, _)) = accepted
@@ -329,8 +379,8 @@ async fn serve_inner(
                     connections.spawn(host.clone().answer(stream));
                 }
             }
-            _ = ended.recv() => break,
-            _ = interrupted.recv() => break,
+            _ = ended.recv() => break false,
+            _ = interrupted.recv() => break false,
             _ = tick.tick() => {
                 while connections.try_join_next().is_some() {}
                 let pending = host.pending.load(Ordering::Acquire) > 0;
@@ -351,19 +401,24 @@ async fn serve_inner(
                 let lost = service.0.connection.lost();
                 let retire = (lost || host.retire.load(Ordering::Relaxed))
                     && worked.elapsed() >= SETTLED;
-                // With no app open, nobody would start the next one.
-                if retire && (app || !others) || alone.elapsed() >= linger {
-                    if app || matches!(service.next_automation().await, Ok(None)) {
-                        if lost {
-                            eprintln!("Stopping after losing the connection to macOS.");
-                        }
-                        break;
-                    }
-                    alone = Instant::now();
+                if !retire && alone.elapsed() < linger {
+                    continue;
                 }
+                // An app that is open starts the next one, if there is to be one.
+                if app || !others && matches!(service.next_automation().await, Ok(None)) {
+                    if lost {
+                        eprintln!("Stopping after losing the connection to macOS.");
+                    }
+                    break false;
+                }
+                // The next one would not have the connection to macOS either.
+                if retire && !lost && made(&program(home)) > host.built {
+                    break true;
+                }
+                alone = Instant::now();
             }
         }
-    }
+    };
     drop(listener);
     let _ = std::fs::remove_file(&socket);
     connections.shutdown().await;
@@ -372,12 +427,28 @@ async fn serve_inner(
     }
     host.phones.stop().await;
     service.shutdown().await;
-    Ok(())
+    Ok(handing_over)
 }
 
-/// When the build of this program was made, in nanoseconds since 1970.
+/// Have runs of `service` ask `server` for their access tokens, or none.
+fn share(service: &Service, tokens: &ServerTokens, server: Option<&Server>) {
+    for provider in runner_core::Provider::ALL {
+        let tokens = server.and_then(|server| tokens(server, service.login(provider)));
+        service.set_tokens(provider, tokens);
+    }
+}
+
+/// When the build of this program was made. Looked up once, as a newer one
+/// may be put in its place.
 fn built() -> u64 {
-    let program = std::env::current_exe().unwrap_or_default();
+    static BUILT: LazyLock<u64> =
+        LazyLock::new(|| made(&std::env::current_exe().unwrap_or_default()));
+    *BUILT
+}
+
+/// When the build at `program` was made, in nanoseconds since 1970, or 0 if
+/// there is none.
+fn made(program: &Path) -> u64 {
     let modified = std::fs::metadata(program).and_then(|file| file.modified());
     let since = modified
         .ok()
@@ -460,8 +531,26 @@ impl Host {
                 return;
             }
         };
+        let mut _picker = None;
         let (watched, after) = match request {
-            Request::WatchRuns => (None, 0),
+            Request::WatchRuns { picker } => {
+                if picker {
+                    let count = &self.service.0.pickers;
+                    count.fetch_add(1, Ordering::Release);
+                    _picker = Some(Open(count));
+                }
+                (None, 0)
+            }
+            Request::ShareWindow {
+                run,
+                seq,
+                app,
+                control,
+            } => {
+                drop(pending);
+                let _ = self.share(run, seq, app, control, lines, write).await;
+                return;
+            }
             Request::WatchRun { run, after } => (Some(run), after),
             Request::Launch { stopped: false, .. } if self.service.0.connection.lost() => {
                 // This app is waiting to start our replacement. Keep the
@@ -523,14 +612,7 @@ impl Host {
             Request::LeftRunning { run } => {
                 return Ok(serde_json::to_value(service.left_running(&run).await?)?);
             }
-            Request::Server { server } => {
-                for provider in runner_core::Provider::ALL {
-                    let tokens = server
-                        .as_ref()
-                        .and_then(|server| (self.tokens)(server, service.login(provider)));
-                    service.set_tokens(provider, tokens);
-                }
-            }
+            Request::Server { server } => share(service, &*self.tokens, server.as_ref()),
             Request::Slack { request } => {
                 let reply = match &self.slack {
                     Some(manager) => manager.handle(request).await,
@@ -543,7 +625,9 @@ impl Host {
             }
             Request::Phones { request } => return self.phones.handle(request).await,
             Request::Automation { change } => service.apply_automation(*change).await?,
-            Request::WatchRuns | Request::WatchRun { .. } => bail!("not a question"),
+            Request::WatchRuns { .. } | Request::ShareWindow { .. } | Request::WatchRun { .. } => {
+                bail!("not a question")
+            }
         }
         Ok(Value::Null)
     }
@@ -615,6 +699,7 @@ struct Link {
     log: PathBuf,
     start: Box<dyn Fn() -> Result<()> + Send + Sync>,
     built: u64,
+    picker: AtomicBool,
     /// Requests that change something, sent one after another, in order.
     queue: mpsc::UnboundedSender<Queued>,
     /// The server to hand to each background process.
@@ -651,6 +736,7 @@ impl Service {
             log: home.join(LOG),
             start: Box::new(start),
             built: built(),
+            picker: AtomicBool::new(false),
             queue,
             server: Mutex::default(),
             mcp: Mutex::default(),
@@ -815,7 +901,10 @@ impl Background {
                     Sent::Runs(runs) => Some(runs),
                     _ => None,
                 };
-                let _ = link.follow(&Request::WatchRuns, &sender, pass).await;
+                let request = Request::WatchRuns {
+                    picker: link.picker.load(Ordering::Relaxed),
+                };
+                let _ = link.follow(&request, &sender, pass).await;
                 if sender.is_closed() {
                     return;
                 }

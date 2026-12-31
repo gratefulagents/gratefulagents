@@ -61,6 +61,231 @@ fn runs(id: &str, command: &str) -> MockHttpResponse {
     ])
 }
 
+fn window_step(id: &str, args: Value) -> MockHttpResponse {
+    let tool = if id == "pick" {
+        "share_window"
+    } else {
+        "computer"
+    };
+    reply(&[
+        json!({"type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":tool,
+        "arguments":args.to_string(),"status":"completed"}),
+    ])
+}
+
+// A test window, without asking macOS for permission or using a real screen.
+const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() {
+    let allow = || says(r#"{"decision":"allow","reason":"Routine navigation."}"#);
+    let fixture = Fixture::new(
+        [
+            window_step("pick", json!({"purpose":"Use Calculator","control":true})),
+            window_step("click", json!({"action":"click","x":0,"y":0,"frame":1})),
+            allow(),
+            window_step(
+                "type",
+                json!({"action":"type","text":"private draft","frame":2}),
+            ),
+            allow(),
+            window_step("key", json!({"action":"press","key":"return","frame":3})),
+            says("I checked the result."),
+            says("No longer shared."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    let run = app
+        .create_plain_run("gpt-test", "Use Calculator")
+        .await
+        .unwrap();
+    let asks = |u: &Update| {
+        matches!(
+            u,
+            Update::Saved {
+                event: Event::Asked { .. },
+                ..
+            }
+        )
+    };
+    let seen = until(&app, &run, asks).await;
+    let Some(Update::Saved {
+        seq,
+        event: Event::Asked { reason, .. },
+        ..
+    }) = seen.last()
+    else {
+        panic!()
+    };
+    assert!(reason.contains("ChatGPT"));
+    let seq = *seq;
+    assert!(
+        app.answer(&run.id, "pick", runner_core::event::Answer::Once)
+            .await
+            .is_err()
+    );
+    let wrong = app.share_window(&run.id, seq - 1, "Calculator".into(), true, |_| async {
+        panic!("stale question")
+    });
+    assert!(wrong.await.is_err());
+    let posted = Arc::new(Mutex::new(Vec::new()));
+    let sharing = {
+        let (app, run, posted) = (app.clone(), run.clone(), posted.clone());
+        tokio::spawn(async move {
+            app.share_window(&run.id, seq, "Calculator".into(), true, |args| {
+                posted.lock().unwrap().push(args);
+                async { Ok(serde_json::from_value(json!(PIXEL))?) }
+            })
+            .await
+        })
+    };
+    let question = until(
+        &app,
+        &run,
+        |u| matches!(u,Update::Saved {event:Event::Asked {call_id,..},..} if call_id=="key"),
+    )
+    .await;
+    let Some(Update::Saved { seq, .. }) = question.last() else {
+        panic!()
+    };
+    let call =
+        runner_core::event::unanswered(&saved(&question).into_iter().cloned().collect::<Vec<_>>())
+            .pop()
+            .unwrap();
+    assert!(
+        app.answer(&run.id, &call.id, runner_core::event::Answer::Once)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.answer_window_request(&run.id, *seq - 1, &call, runner_core::event::Answer::No)
+            .await
+            .is_err()
+    );
+    app.answer_window_request(&run.id, *seq, &call, runner_core::event::Answer::Once)
+        .await
+        .unwrap();
+    let seen = until(&app, &run, finished).await;
+    tokio::time::timeout(Duration::from_secs(5), sharing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let steps = posted.lock().unwrap().clone();
+    assert_eq!(
+        steps.iter().map(|v| &v["action"]).collect::<Vec<_>>(),
+        ["view", "click", "type", "press"]
+    );
+    assert_eq!(steps[2]["text"], "private draft");
+    let events = saved(&seen);
+    assert!(events.iter().all(|e| e.images().is_empty()));
+    let history = serde_json::to_string(&events).unwrap();
+    assert!(!history.contains(PIXEL) && !history.contains("private draft"));
+    let requests = fixture.model.requests();
+    let asked = |n: usize| String::from_utf8_lossy(&requests[n].body);
+    assert!(asked(0).contains("share_window") && !asked(0).contains(PIXEL));
+    assert!(asked(1).contains(PIXEL) && asked(1).contains("computer"));
+    let during: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert!(
+        during["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| { matches!(t["name"].as_str(), Some("computer" | "update_plan")) })
+    );
+    assert!(asked(2).contains(PIXEL) && asked(2).contains("user_messages"));
+    assert!(asked(6).contains(PIXEL));
+    app.send_message(&run.id, "Still there?").await.unwrap();
+    listed(&app, &run, |r| r.status == Status::Done).await;
+    let next = fixture.model.requests();
+    assert_eq!(next.len(), 8);
+    assert!(!String::from_utf8_lossy(&next[7].body).contains(PIXEL));
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guide_cannot_escalate_and_closing_the_picker_connection_stops_the_run() {
+    let fixture = Fixture::new(
+        [
+            window_step(
+                "pick",
+                json!({"purpose":"Explain Calculator","control":false}),
+            ),
+            window_step("click", json!({"action":"click","frame":1,"x":0,"y":0})),
+            runs("unexpected", "echo not-a-window-tool"),
+            window_step("point", json!({"action":"point","frame":1,"x":0,"y":0})),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    let run = app
+        .create_plain_run("gpt-test", "Show me where to click")
+        .await
+        .unwrap();
+    let seen = until(&app, &run, |u| {
+        matches!(
+            u,
+            Update::Saved {
+                event: Event::Asked { .. },
+                ..
+            }
+        )
+    })
+    .await;
+    let Some(Update::Saved { seq, .. }) = seen.last() else {
+        panic!()
+    };
+    let wrong = app.share_window(&run.id, *seq, "Calculator".into(), true, |_| async {
+        panic!("control not offered")
+    });
+    assert!(wrong.await.is_err());
+    let pointed = tokio::sync::Notify::new();
+    let pointed_ref = &pointed;
+    let share = app.share_window(
+        &run.id,
+        *seq,
+        "Calculator".into(),
+        false,
+        |step| async move {
+            if step["action"] == "point" {
+                pointed_ref.notify_one();
+                std::future::pending().await
+            } else {
+                assert_eq!(step["action"], "view");
+                Ok(serde_json::from_value(json!(PIXEL))?)
+            }
+        },
+    );
+    tokio::select! {
+        () = pointed.notified() => {},
+        result = share => panic!("Unexpected end: {result:?}"),
+        () = tokio::time::sleep(Duration::from_secs(10)) => panic!("No guidance"),
+    }
+    let done = until(&app, &run, finished).await;
+    assert!(saved(&done).iter().any(|e| matches!(e,
+        Event::ToolResult {call_id, status:ToolStatus::Error, output, ..}
+        if call_id == "unexpected" && output.contains("while sharing")
+    )));
+    assert!(matches!(
+        saved(&done).last(),
+        Some(Event::Finished {
+            outcome: Outcome::Stopped
+        })
+    ));
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
 /// A data folder with a sign-in, and the background process for it, which
 /// apps start as often as they need.
 struct Fixture {
@@ -98,8 +323,11 @@ impl Fixture {
         let start = move || {
             let (home, http) = (home.clone(), DynHttpClient::new(http.clone()));
             let door = Door::default();
-            let serving =
-                async move { service::serve(&home, http, linger, |_, _| None, door).await };
+            let serving = async move {
+                let handed = service::serve(&home, http, linger, |_, _| None, door).await?;
+                assert!(!handed, "no newer build is in place");
+                Ok(())
+            };
             started.lock().unwrap().push(tokio::spawn(serving));
             Ok(())
         };

@@ -34,9 +34,9 @@ use crate::{
     not_paired, page, secret,
 };
 
-/// The cookie with a phone's sign-in. Browsers keep one of such a name only
-/// for the very address that set it, over HTTPS.
-const COOKIE: &str = "__Host-phone";
+/// The cookie with a phone's sign-in, whose name begins like that. Browsers keep
+/// one of such a name only for the very machine that set it, over HTTPS.
+pub const COOKIE: &str = "__Host-phone";
 /// How long one is kept unless the phone is used: as long as browsers allow.
 const KEPT: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 /// How often a run that changes all the time is sent again.
@@ -139,22 +139,24 @@ impl<P: Place> FromRequestParts<Arc<P>> for Phone {
     type Rejection = Error;
 
     async fn from_request_parts(parts: &mut Parts, place: &Arc<P>) -> Result<Self> {
+        let own = place.cookie();
         let cookies = parts.headers.get_all(header::COOKIE).iter();
         let sign_in = cookies
             .filter_map(|cookies| cookies.to_str().ok())
             .flat_map(|cookies| cookies.split(';'))
             .filter_map(|cookie| cookie.trim().split_once('='))
-            .find_map(|(name, value)| (name == COOKIE).then(|| value.to_owned()))
+            .find_map(|(name, value)| (name == own).then(|| value.to_owned()))
             .ok_or_else(not_paired)?;
         let id = place.phone(&digest(&sign_in)).await?;
         Ok(Self { id, sign_in })
     }
 }
 
-/// Has the browser keep `sign_in` for that long, from now on.
-fn keep(sign_in: &str, long: Duration, response: &mut Response) {
+/// Has the browser keep `sign_in` to `place` for that long, from now on.
+fn keep(place: &impl Place, sign_in: &str, long: Duration, response: &mut Response) {
     let cookie = format!(
-        "{COOKIE}={sign_in}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+        "{}={sign_in}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age={}",
+        place.cookie(),
         long.as_secs()
     );
     let cookie = HeaderValue::from_str(&cookie).expect("a sign-in is plain letters");
@@ -180,14 +182,14 @@ async fn pair<P: Place>(
     let sign_in = secret();
     place.pair(&code, name, &digest(&sign_in)).await?;
     let mut response = done();
-    keep(&sign_in, KEPT, &mut response);
+    keep(&*place, &sign_in, KEPT, &mut response);
     Ok(response)
 }
 
 async fn leave<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Response> {
     place.forget(&phone.id).await?;
     let mut response = done();
-    keep("", Duration::ZERO, &mut response);
+    keep(&*place, "", Duration::ZERO, &mut response);
     Ok(response)
 }
 
@@ -270,6 +272,8 @@ struct Told {
 struct At {
     /// Where they are, as the user calls it.
     place: String,
+    /// Whose they are, if others have theirs there too.
+    user: Option<String>,
     /// Which build of the page fits this one.
     page: &'static str,
 }
@@ -309,6 +313,7 @@ async fn runs<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Res
     let (sender, receiver) = mpsc::channel(1);
     let mut at = Some(At {
         place: place.name(),
+        user: place.user(),
         page: page::build(),
     });
     let list = {
@@ -342,10 +347,10 @@ async fn runs<P: Place>(State(place): State<Arc<P>>, phone: Phone) -> Result<Res
             }
         }
     };
-    follow(place, phone.id, sender, list);
+    follow(place.clone(), phone.id, sender, list);
     let mut response = lines(receiver);
     // A phone that is used stays signed in.
-    keep(&phone.sign_in, KEPT, &mut response);
+    keep(&*place, &phone.sign_in, KEPT, &mut response);
     Ok(response)
 }
 

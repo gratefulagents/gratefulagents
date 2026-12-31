@@ -307,9 +307,24 @@ impl Remote {
             })
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, _, cx| this.check(cx)));
+        let command = problem.command.clone().map(|command| {
+            settings::boxed(cx).child(
+                h_flex()
+                    .gap_2()
+                    .px(px(14.))
+                    .py(px(7.))
+                    .child(theme::mono(cx).flex_1().min_w_0().child(command.clone()))
+                    .child(
+                        Clipboard::new("copy-command")
+                            .accessibility_label("Copy the command")
+                            .value(command),
+                    ),
+            )
+        });
         v_flex()
             .gap_3()
             .child(attention(problem.text.clone(), cx))
+            .children(command)
             .child(h_flex().gap_2().children(open).child(again))
     }
 

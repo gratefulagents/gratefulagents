@@ -15,7 +15,7 @@ use rig_core::completion::{CompletionRequest, GenerationOptions, Message};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::commands::{STOPPED_BY_USER, says_over};
+use crate::commands::{News, STOPPED_BY_USER, says_over};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
 use crate::model::{Heard, ModelChoice, Reply, RunModel};
 use crate::past::{self, Look};
@@ -24,7 +24,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Store, Tokens, page, plan, prompts, review};
+use crate::{Store, Tokens, computer, mcp, page, plan, prompts, review, words};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -46,7 +46,7 @@ pub struct Agent<S, T> {
 
 /// Whether a call that needs permission may run.
 enum Allowed {
-    Yes,
+    Yes(Reach),
     No(ToolStatus, String),
     /// The user is asked. True if they answered or wrote since, false if the
     /// run is idle until they do.
@@ -97,6 +97,7 @@ fn next(events: &[Event]) -> Step {
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Reported { .. }
+            | Event::CommandOutput { .. }
             | Event::CommandEnded { .. },
         ) => match repeats(events) < MAX_REPEATS {
             true => Step::Ask,
@@ -131,6 +132,7 @@ fn repeats(events: &[Event]) -> usize {
             }
             | Event::User { .. }
             | Event::Reported { .. }
+            | Event::CommandOutput { .. }
             | Event::CommandEnded { .. } => break,
             Event::ToolResult { output, .. } => results.push(output.as_str()),
             Event::Assistant { calls, .. } => {
@@ -190,7 +192,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         models: Models,
     ) -> Result<()> {
         // What the user undid is as if it never was.
-        let run = Arc::new(Shared::new(event::kept(&self.store.load().await?), models));
+        let events = self.store.load().await?;
+        let kept = event::kept(&events);
+        if kept.len() != events.len() && !self.tools.commands.are_a_subagents() {
+            self.tools.commands.forget_undone(&kept);
+        }
+        drop(events);
+        let run = Arc::new(Shared::new(kept, models));
         let (saves, mut asked) = mpsc::unbounded_channel();
         // Given out in the order they were started.
         let places = Semaphore::new(subagents::AT_ONCE);
@@ -276,7 +284,15 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 }
                 Step::Ask => {
                     self.tell(run).await?;
-                    self.tell_ended(run, false).await?;
+                    // Don't insert output between a paused server tool and its continuation.
+                    if !run.read(|events| {
+                        matches!(
+                            last_own(events),
+                            Some(Event::Assistant { paused: true, .. })
+                        )
+                    }) {
+                        self.tell_commands(run, false).await?;
+                    }
                     match self.ask(run, &mut sight, &now).await? {
                         Ok(()) => continue,
                         Err(error) => Outcome::Failed {
@@ -297,7 +313,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     self.save(run, stopped, &[]).await?;
                 }
             } else if self.has_more(run, &mut wrote, cancel).await?
-                || outcome == Outcome::Done && self.tell_ended(run, true).await?
+                || outcome == Outcome::Done && self.tell_commands(run, true).await?
             {
                 continue;
             }
@@ -322,7 +338,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let over = |events: &[Event]| matches!(last_own(events), Some(Event::Finished { .. }));
         if !run.read(over) {
             let its_own = |one: &Subagent| one.at_work && one.for_agent;
-            if self.wait(run, wrote, cancel, its_own).await != Waited::Over {
+            if self.wait_for_work(run, wrote, cancel, its_own).await? {
                 return Ok(true);
             }
             let owed = |one: &Subagent| one.is_owed() && one.for_agent;
@@ -331,7 +347,27 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 return Ok(true);
             }
         }
-        Ok(self.wait(run, wrote, cancel, |one| one.at_work).await != Waited::Over)
+        self.wait_for_work(run, wrote, cancel, |one| one.at_work)
+            .await
+    }
+
+    /// A monitor can wake us while subagents work, but never while waiting
+    /// for permission. A pending question must stay last until it's answered.
+    async fn wait_for_work(
+        &self,
+        run: &Shared,
+        wrote: &mut watch::Receiver<()>,
+        cancel: &CancellationToken,
+        waiting: impl Fn(&Subagent) -> bool,
+    ) -> Result<bool> {
+        tokio::select! {
+            biased;
+            waited = self.wait(run, wrote, cancel, waiting) => Ok(waited != Waited::Over),
+            () = self.tools.commands.monitor_news() => {
+                self.tell_commands(run, true).await?;
+                Ok(true)
+            }
+        }
     }
 
     /// Wait while any subagent `is_waited_for`, until the user writes to the
@@ -366,10 +402,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         self.save(run, reports, &[]).await
     }
 
-    /// Tell the agent how commands it left running ended, if it does not know,
-    /// and return whether that has it go on: not if the user stopped them.
-    /// With `alone` it has nothing else to do.
-    async fn tell_ended(&self, run: &Shared, alone: bool) -> Result<bool> {
+    /// Tell the agent about monitor output and exits. A user stop alone
+    /// doesn't have it go on. With `alone` it has nothing else to do.
+    async fn tell_commands(&self, run: &Shared, alone: bool) -> Result<bool> {
         let id = self.store.id();
         let at_work: Vec<String> = run.read(|events| {
             let all = subagents::all(events).into_iter();
@@ -379,14 +414,23 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 .collect()
         });
         let commands = &self.tools.commands;
-        let ended = commands.take_ended(|one| at_work.iter().any(|id| id == one));
-        // The user stopped some between turns, and the conversation says so.
-        let news = ended
-            .iter()
-            .filter(|one| !one.is_the_users() || run.read(|events| !says_over(events, one.id)));
-        let told = news.filter_map(|session| self.tools.ended(session, alone));
-        self.save(run, told.collect(), &[]).await?;
-        Ok(ended.iter().any(|session| !session.is_the_users()))
+        let news = commands.take_news(|one| at_work.iter().any(|id| id == one));
+        let told: Vec<_> = news
+            .into_iter()
+            .filter_map(|item| match item {
+                News::Output(session, end) => self.tools.output(&session, end),
+                // The user stopped some between turns, and the conversation says so.
+                News::Ended(one)
+                    if one.is_the_users() && run.read(|events| says_over(events, one.id)) =>
+                {
+                    None
+                }
+                News::Ended(session) => self.tools.ended(&session, alone),
+            })
+            .collect();
+        let more = told.iter().any(|event| event::goes_on(event) == Some(true));
+        self.save(run, told, &[]).await?;
+        Ok(more)
     }
 
     /// Only adjacent built-in reads may overlap. Drain them in call order
@@ -459,15 +503,52 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             // Review the exact request we'll send, even in a pod. Only the
             // active agent's model can supply the subscription for it.
             let web = self.tools.web(&call);
+            let model = &self.model.model;
+            let mut mac = None;
             let question = match &web {
                 _ if halt.now.is_cancelled() => None,
                 Some(Ok(action)) => Some(action.question(self.model.provider())),
                 Some(Err(_)) => None,
-                None => self.tools.asks(&call).await,
+                None if computer::is_tool(&call.name) => {
+                    let window = self.store.window().filter(|w| w.model == *model);
+                    let action = if helps && self.store.can_share_window() {
+                        computer::Action::read(&call, model, window.as_deref())
+                    } else {
+                        Err(anyhow::anyhow!("Window tools require the local Mac app."))
+                    };
+                    match action {
+                        Ok(mut action) => {
+                            let question = action.question.take();
+                            mac = Some((action, window));
+                            question
+                        }
+                        Err(error) => {
+                            let result = (ToolStatus::Error, error.to_string(), vec![]);
+                            self.save_result(run, call.id, result).await?;
+                            continue;
+                        }
+                    }
+                }
+                None => self.tools.asks(&call).await.or_else(|| {
+                    // A pending answer still counts if the file was removed while we waited.
+                    let asked = |event: &Event| {
+                        matches!(event, Event::Asked { call_id, .. } if *call_id == call.id)
+                    };
+                    if run.read(|events| event::since_reply(events).iter().any(asked)) {
+                        self.tools.within_limits(&call)
+                    } else {
+                        None
+                    }
+                }),
             };
-            let perform = async |reach| match web {
-                Some(action) => self.tools.run_web(action, &self.model, reach, halt).await,
-                None => self.tools.run(&call, reach, halt).await,
+            let perform = async |reach| match (mac, web) {
+                (Some((action, window)), _) => {
+                    action
+                        .run(&call, model, window.as_deref(), reach, halt)
+                        .await
+                }
+                (_, Some(action)) => self.tools.run_web(action, &self.model, reach, halt).await,
+                _ => self.tools.run(&call, reach, halt).await,
             };
             let result = match question {
                 None => perform(Reach::Sandbox).await,
@@ -475,10 +556,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     .allowed(run, &call, question, wrote, halt, reviewer)
                     .await?
                 {
-                    Allowed::Yes if run.read(|events| reviewed(events, &call)) => {
-                        perform(Reach::Reviewed).await
-                    }
-                    Allowed::Yes => perform(Reach::Full).await,
+                    Allowed::Yes(reach) => perform(reach).await,
                     Allowed::No(status, why) => (status, why, Vec::new()),
                     Allowed::Waiting(answered) => return Ok(answered),
                 },
@@ -602,7 +680,14 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             subagents::WAIT => {
                 let ids = subagents::waits_for(call);
                 let waited_for = |one: &Subagent| subagents::is_waited_for(one, ids.as_deref());
-                match self.wait(run, wrote, &halt.stop, waited_for).await {
+                let waited = tokio::select! {
+                    biased;
+                    waited = self.wait(run, wrote, &halt.stop, waited_for) => waited,
+                    () = self.tools.commands.monitor_news() => {
+                        return (ToolStatus::Ok, "The wait ended because a monitor has news. The subagents are still working.".into(), None);
+                    }
+                };
+                match waited {
                     Waited::Stopped => {
                         let stopped = "The user stopped the run.";
                         return (ToolStatus::Interrupted, stopped.into(), None);
@@ -777,7 +862,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         &self,
         run: &Shared,
         call: &Call,
-        question: Question,
+        mut question: Question,
         wrote: &mut watch::Receiver<()>,
         halt: &Halt,
         reviewer: &RunModel<T>,
@@ -789,19 +874,29 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let helps = self.store.works_for();
         // What counts for the run as a whole, also while this works for it.
         let of_run = || self.store.works_for().unwrap_or_else(|| run.said());
+        let tool = question.tool(call);
         let permission = |events: &[Event]| match question.decider {
-            Decider::UserEachTime => event::permission(&own(events, call), call, None),
-            Decider::Reviewer => match &helps {
-                Some(theirs) if event::always_allowed(theirs, call, question.always()) => {
+            Decider::UserEachTime => event::permission(&own(events, call), &call.id, &tool, None),
+            Decider::Reviewer if call.name == computer::TOOL => {
+                // A previous click, even with the same ID, is not permission.
+                event::permission(
+                    event::since_reply(events),
+                    &call.id,
+                    &tool,
+                    question.always(),
+                )
+            }
+            Decider::Reviewer | Decider::WithinLimits => match &helps {
+                Some(theirs) if event::always_allowed(theirs, &tool, question.always()) => {
                     Permission::Granted
                 }
-                _ => event::permission(events, call, question.always()),
+                _ => event::permission(events, &call.id, &tool, question.always()),
             },
         };
         let mut permission_now = run.read(permission);
         let mut unreachable = false;
         if permission_now == Permission::Unasked
-            && question.decider == Decider::Reviewer
+            && question.decider != Decider::UserEachTime
             // All the agents of a run count together.
             && !review::refused_too_often(&of_run())
         {
@@ -809,12 +904,20 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             let project = tokio::fs::read_to_string(workspace.join("AGENTS.md")).await;
             let standing = self.standing().await;
             let about = self.about_workspace();
+            let frame = self
+                .store
+                .window()
+                .filter(|w| call.name == computer::TOOL && w.model == reviewer.model)
+                .and_then(|w| w.image());
             let review = loop {
                 let instructions = review::Instructions {
+                    frame: frame.as_ref(),
                     workspace: about.as_deref(),
                     data: self.tools.sandbox.as_ref().map(Sandbox::private),
                     user: standing.as_deref(),
                     project: project.as_deref().ok(),
+                    reviewer: self.tools.reviewer.as_deref(),
+                    within_limits: question.decider == Decider::WithinLimits,
                 };
                 // They may have said more by now.
                 let said = of_run();
@@ -848,12 +951,24 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     permission_now = run.read(permission);
                 }
                 // The user decides instead.
-                Ok(Review::Ask) => {}
+                Ok(Review::Ask(description)) => {
+                    if mcp::is_tool(&call.name) && !description.is_empty() {
+                        words::describe_call(&mut question.reason, &description);
+                    }
+                }
                 Err(_) => unreachable = true,
             }
         }
         Ok(match permission_now {
-            Permission::Granted => Allowed::Yes,
+            Permission::Granted if question.decider == Decider::WithinLimits => {
+                Allowed::Yes(Reach::Sandbox)
+            }
+            Permission::Granted
+                if run.read(|events| reviewed(event::since_reply(events), call)) =>
+            {
+                Allowed::Yes(Reach::Reviewed)
+            }
+            Permission::Granted => Allowed::Yes(Reach::Full),
             Permission::Refused(why) => Allowed::No(ToolStatus::Error, why),
             Permission::Waiting | Permission::Unasked if helps.is_some() && unreachable => {
                 Allowed::No(
@@ -875,7 +990,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 let open = run.read(|events| event::asks(events) == Some(&call.id));
                 let mut question = (!open).then(|| Event::Asked {
                     call_id: call.id.clone(),
-                    tool: call.name.clone(),
+                    tool,
                     scope: question.scope,
                     reason: question.reason,
                     secrets: question.secrets,
@@ -999,10 +1114,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         }
         let instructions =
             prompts::Prompt::load(&self.tools, self.store.works_for().is_some()).await;
+        let window = self.store.window();
         let request = run.read(|events| self.request(events, sight, &instructions, &models));
         let mut reply = self.hear(request, run, cancel).await?;
         if let Err(error) = &reply
-            && !sight.pictures.is_empty()
+            && (!sight.pictures.is_empty() || window.is_some())
             && format!("{error:#}").to_lowercase().contains("image")
         {
             // An image it does not take would keep the run from ever going
@@ -1029,7 +1145,30 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 paused: false,
                 native: Default::default(),
             }],
-            Reply::Whole { turn, rejected } => {
+            Reply::Whole {
+                mut turn,
+                mut rejected,
+            } => {
+                computer::keep_text(&mut turn, window.as_deref());
+                if let Event::Assistant { calls, .. } = &turn {
+                    let mac = calls.iter().any(|c| computer::is_tool(&c.name));
+                    for call in calls {
+                        if mac
+                            && (calls.len() != 1
+                                || sight.sees == Some(false)
+                                || models.iter().any(|m| m.id == self.model.model && !m.images))
+                        {
+                            rejected.insert(
+                                call.id.clone(),
+                                "Use one window step alone, with a model that can see images.",
+                            );
+                        } else if window.is_some()
+                            && !matches!(call.name.as_str(), computer::TOOL | plan::TOOL)
+                        {
+                            rejected.insert(call.id.clone(), "Only window steps and the plan are available while sharing. End sharing first.");
+                        }
+                    }
+                }
                 let mut new = vec![turn];
                 new.extend(
                     rejected
@@ -1076,16 +1215,17 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         }
         // A paused server tool continues from the assistant's last block,
         // without a new user message. Otherwise add notes after the cached part.
-        if !matches!(
+        let paused = matches!(
             last_own(events),
             Some(Event::Assistant { paused: true, .. })
-        ) {
+        );
+        if !paused {
             history.extend(self.tools.commands.note(events).map(Message::user));
             history.extend(plan::note(events, current).map(Message::user));
             history
                 .extend(subagents::note(events, current, &self.subagent_names).map(Message::user));
         }
-        let tools = prompts::for_role(
+        let mut tools = prompts::for_role(
             self.tools.definitions(events),
             self.store.works_for().is_some(),
             sight.sees != Some(false),
@@ -1094,6 +1234,22 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             &self.model.model,
             self.model.effort.as_deref(),
         );
+        if self.store.can_share_window()
+            && self.store.works_for().is_none()
+            && sight.sees != Some(false)
+            && !models.iter().any(|m| m.id == self.model.model && !m.images)
+        {
+            let window = self.store.window().filter(|w| w.model == self.model.model);
+            // Screen contents must not enlist another tool (shell, MCP, a
+            // subagent, etc.) while the model can see the shared window.
+            if window.is_some() {
+                tools.retain(|tool| tool.name.as_str() == plan::TOOL);
+            }
+            tools.extend(computer::definitions(window.is_some()));
+            if !paused {
+                history.extend(window.and_then(|w| w.show()));
+            }
+        }
         let request = instructions
             .request(history, tools)
             .options(GenerationOptions::default().cache_key(self.store.id()));
@@ -1150,7 +1306,7 @@ fn boxed<'a, T: Tokens + Clone + 'a>(
 
 /// Whether the reviewer, rather than the user, allowed `call`.
 fn reviewed(events: &[Event], call: &Call) -> bool {
-    events.iter().any(|event| {
+    events.iter().rev().take_while(|e| !matches!(e, Event::Assistant { .. })).any(|event| {
         matches!(event, Event::Answered { call_id, by: Answerer::Reviewer, .. } if *call_id == call.id)
     })
 }
@@ -1288,7 +1444,9 @@ mod tests {
             by,
             reason: None,
         };
-        let allowed = |events: &[Event]| event::permission(&own(events, &change), &change, None);
+        let allowed = |events: &[Event]| {
+            event::permission(&own(events, &change), &change.id, &change.name, None)
+        };
         let once = [
             user(),
             turn.clone(),

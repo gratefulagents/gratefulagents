@@ -185,7 +185,8 @@ impl Card {
         ))];
         // Never approve a preview, a secret prompt, or text that Slack
         // might display differently from what the runner would execute.
-        let allow = secrets.is_empty()
+        let allow = !runner_core::computer::is_tool(&tool)
+            && secrets.is_empty()
             && safe(&tool, 256)
             && !tool.contains('\n')
             && safe(&scope, 2500)

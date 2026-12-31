@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::browser::{Browser, PAGE};
 use common::{Did, Memory, call, model, reply, run, shell};
-use remote::{Commit, Folder, Models, NewRun, Run, Shipping, ToPush};
+use remote::{Commit, Folder, Models, NewRun, Place as _, Run, Shipping, ToPush};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use runner_core::Provider;
 use runner_core::changes::{Changed, Changes};
@@ -342,11 +342,13 @@ async fn the_page_loads_nothing_from_elsewhere() {
 async fn a_phone_sees_the_runs_as_they_change() {
     let (memory, _did) = Memory::new();
     memory.add(run("a"), vec![]);
+    memory.is_of("Alex");
     let url = memory.serve(0).await;
     let phone = Phone::paired(&memory, &url, "iPhone").await;
     let mut runs = phone.follow("/remote/runs").await;
     let first = runs.next().await.unwrap();
     assert_eq!(first["place"], "Sample Mac");
+    assert_eq!(first["user"], "Alex");
     assert_eq!(
         first["runs"][0],
         json!({"id": "a", "title": "Run a", "project": "calculator", "folder": "~/calculator",
@@ -1066,6 +1068,15 @@ async fn nobody_is_told_what_they_see_on_a_page() {
     seen().await;
     memory.end("d", Status::Done);
     assert_eq!(browser.told().await.0, "Run d");
+
+    // The browser gets the message before the sender records its receipt.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while memory.push().is_telling() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the push service acknowledged delivery");
 
     // Its notification was tapped or swiped away, unless it is on its way.
     let gone = async |there: Value| {
