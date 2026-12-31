@@ -558,6 +558,7 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
             team: check.team,
             owner: check.owner,
             channels: vec!["C2".into()],
+            commanders: vec!["U2".into()],
             ..Default::default()
         },
         tokens: probe.tokens,
@@ -580,6 +581,7 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     assert!(edited.has_user_token);
     assert_eq!(edited.personal, Some(true));
     assert!(!serde_json::to_string(&edited).unwrap().contains("xoxp-"));
+    assert!(edited.config.as_ref().unwrap().commanders.is_empty());
     assert!(edited.config.unwrap().direct);
     update.version = edited.version;
     update.tokens.personal = None;
@@ -587,8 +589,14 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     let removed = client.save_slack(&update).await.unwrap();
     assert!(!removed.has_user_token);
     assert_eq!(removed.personal, Some(true));
-    let deleted = client.delete_slack(removed.version).await.unwrap();
-    assert_eq!(deleted, slack::Status { version: 4, ..none });
+    assert!(removed.config.unwrap().commanders.is_empty());
+    update.version = removed.version;
+    update.tokens.personal = Some(String::new());
+    let signed_out = client.save_slack(&update).await.unwrap();
+    assert_eq!(signed_out.personal, Some(false));
+    assert!(signed_out.config.unwrap().commanders.is_empty());
+    let deleted = client.delete_slack(signed_out.version).await.unwrap();
+    assert_eq!(deleted, slack::Status { version: 5, ..none });
     assert_eq!(client.slack().await.unwrap(), deleted);
 }
 

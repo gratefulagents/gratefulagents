@@ -103,7 +103,7 @@ impl Integrations {
                 Place::Cloud,
                 "slack-cloud",
                 "Cloud",
-                "Works even while this Mac sleeps. Teammates can ask, and you approve.",
+                "Works even while this Mac sleeps.",
             ))
     }
 
@@ -399,7 +399,7 @@ impl Render for Integrations {
         });
         let parts = settings::pane(
             "Slack",
-            "Start and review runs in Slack. Sign in separately to send messages as yourself from the app.",
+            "Start and review runs in Slack. Sign in separately to let your runs send messages as you.",
             None,
             cx,
         )

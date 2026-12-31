@@ -443,7 +443,6 @@ impl Local {
                 .dm("The run or that thread is already linked. Open Home to resume it.")
                 .await;
         }
-        super::linked(&self.service, target);
         self.private(
             &self.im,
             thread,

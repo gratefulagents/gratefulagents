@@ -270,9 +270,9 @@ impl Admission<'_> {
             || event["hidden"] == true
             || event["is_bot"] == true
             || event["user_profile"]["is_bot"] == true
-            || event["user_team"]
-                .as_str()
-                .is_some_and(|t| t != config.team)
+            || ["team", "user_team", "source_team"]
+                .iter()
+                .any(|&key| event[key].as_str().is_some_and(|t| t != config.team))
         {
             return Ok(None);
         }

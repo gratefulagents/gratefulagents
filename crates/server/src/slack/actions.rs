@@ -226,7 +226,8 @@ impl Slack<'_> {
                     let thread = self.root_message(&run.title).await?;
                     let mut tx = self.claim(id).await?;
                     runs::send_in(&mut tx, link.run_id, task.into(), String::new()).await?;
-                    sqlx::query("UPDATE slack_runs SET current_run=TRUE, channel=$2, thread=$3, requester=owner, last_message=NULL, progress_ts=NULL, shown='' WHERE run_id=$1")
+                    // A private continuation doesn't make a teammate's task the owner's.
+                    sqlx::query("UPDATE slack_runs SET current_run=TRUE, channel=$2, thread=$3, last_message=NULL, progress_ts=NULL, shown='' WHERE run_id=$1")
                         .bind(link.run_id).bind(&self.im).bind(thread).execute(&mut *tx).await?;
                     runs::commit(tx).await?;
                 } else {

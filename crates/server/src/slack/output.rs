@@ -24,13 +24,18 @@ impl Slack<'_> {
         if link.code() {
             self.code && link.requester == self.owner
         } else {
-            self.can_use(&link.requester, &link.channel)
+            link.channel == self.im || self.can_use(&link.requester, &link.channel)
         }
     }
 
     pub(super) async fn session(&self, link: &Link, status: &str, title: &str) {
+        let initiator = if link.channel == self.im {
+            &self.owner
+        } else {
+            &link.requester
+        };
         let mut body =
-            json!({"channel_id":link.channel,"status":status,"initiator_user_id":link.requester});
+            json!({"channel_id":link.channel,"status":status,"initiator_user_id":initiator});
         if !link.code() {
             body["thread_ts"] = json!(link.thread);
         }
