@@ -9,7 +9,7 @@ use api::{Run, Status};
 use futures_util::{StreamExt, stream};
 use runner_core::event::Event;
 use serde_json::json;
-use slack_kit::output::{card, feedback, final_text, split};
+use slack_kit::output::{NO_ANSWER, card, clear_progress, feedback, final_text, problem, split};
 use tokio::time::interval;
 use tracing::warn;
 use uuid::Uuid;
@@ -154,6 +154,11 @@ impl Slack<'_> {
         } else {
             ""
         };
+        let answer = final_text(&recent)
+            .filter(|(seq, _)| status == Status::Done && end.is_some() && *seq > link.answer_seq);
+        let issue = problem(status).or_else(|| {
+            (end.is_some() && status == Status::Done && answer.is_none()).then_some(NO_ANSWER)
+        });
         if asking {
             if refresh {
                 self.question(&run).await?;
@@ -168,9 +173,7 @@ impl Slack<'_> {
             }
         } else if changed || end.is_some() {
             let mut suspended = false;
-            if let Some((seq, text)) = final_text(&recent).filter(|(seq, _)| {
-                status == Status::Done && end.is_some() && *seq > link.answer_seq
-            }) {
+            if let Some((seq, text)) = answer {
                 pulls::remember(self, &run, text).await?;
                 if held {
                     self.draft(&link, seq, text).await?;
@@ -184,16 +187,14 @@ impl Slack<'_> {
                     self.deliver(&link, &run, seq, text).await?;
                 }
                 answer_seq = seq;
-            } else if end.is_some() || matches!(status, Status::Interrupted | Status::Moved) {
-                let note = match status {
-                    Status::Moved => "This run moved to your Mac. Continue there.",
-                    Status::Limit => "Reached the turn limit. Send another message to continue.",
-                    Status::Interrupted => "The runner disconnected. Reply to restart it.",
-                    Status::Stopped => "Stopped. Reply when you want me to continue.",
-                    Status::Failed => {
-                        "The run failed. Check the run in gratefulagents, then reply to retry."
-                    }
-                    _ => "Finished without a written answer. Reply to continue.",
+            } else if let Some(note) = issue {
+                self.dm(&format!("{} · {note}", super::actions::escaped(&run.title)))
+                    .await?;
+            } else if status == Status::Moved || (end.is_some() && status == Status::Stopped) {
+                let note = if status == Status::Moved {
+                    "This run moved to your Mac. Continue there."
+                } else {
+                    "Stopped. Reply when you want me to continue."
                 };
                 if held {
                     self.dm(&format!("{} · {note}", super::actions::escaped(&run.title)))
@@ -207,7 +208,9 @@ impl Slack<'_> {
             self.session(&link, if suspended { "suspended" } else { "active" }, title)
                 .await;
         }
-        if !held {
+        if issue.is_some() {
+            clear_progress(&self.web, &link.channel, &mut progress).await;
+        } else if !held {
             let active = asking || status == Status::Running;
             let private = link.channel == self.im;
             let (fallback, blocks) = card(&run, &recent, private, asking, status);

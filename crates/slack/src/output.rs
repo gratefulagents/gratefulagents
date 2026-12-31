@@ -48,6 +48,28 @@ pub fn final_text(events: &[(i64, Event)]) -> Option<(i64, &str)> {
     }
 }
 
+/// These notices go to the owner's DM, never to the run's conversation.
+pub fn problem(status: Status) -> Option<&'static str> {
+    match status {
+        Status::Failed => Some("The run failed. Check the run in gratefulagents before retrying."),
+        Status::Interrupted => Some("The run was interrupted. Resume it from Home."),
+        Status::Limit => Some("Reached the turn limit. Resume the run from Home to continue."),
+        _ => None,
+    }
+}
+
+pub const NO_ANSWER: &str =
+    "Finished without a written answer. Resume the run from Home to continue.";
+
+// Don't leave a stale Working card, or edit it to announce a failure.
+pub async fn clear_progress(web: &Web, channel: &str, progress: &mut Option<String>) {
+    if let Some(ts) = progress.take() {
+        let _ = web
+            .call("chat.delete", json!({"channel":channel,"ts":ts}))
+            .await;
+    }
+}
+
 pub fn feedback(run: &Run, seq: i64, private: bool) -> Vec<Value> {
     let mut blocks = vec![
         json!({"type":"context_actions","elements":[{"type":"feedback_buttons","action_id":"feedback",
@@ -90,7 +112,6 @@ pub fn card(
         _ if asking => "Waiting for permission",
         Status::Running => "Working",
         Status::Done => "Finished",
-        Status::Failed => "Failed",
         _ => "Stopped",
     };
     let heading = if private && !run.repo.is_empty() {
@@ -121,10 +142,10 @@ pub fn card(
             });
             let mark = match done {
                 Some(ToolStatus::Ok) => "complete",
-                Some(ToolStatus::Error | ToolStatus::Interrupted) => "error",
+                Some(ToolStatus::Error | ToolStatus::Interrupted) => continue,
                 Some(ToolStatus::Running) => "in_progress",
                 None if asking || status == Status::Running => "in_progress",
-                None => "error",
+                None => continue,
             };
             let label = match call.name.as_str() {
                 "shell" | "write_stdin" => "Run command",
@@ -193,6 +214,29 @@ mod tests {
             feedback(&run, 1, true)[1]["elements"],
             json!([button("resume", "Follow up", "run")])
         );
+    }
+
+    #[test]
+    fn progress_never_marks_a_tool_as_an_error_in_the_thread() {
+        let run: Run = serde_json::from_value(json!({
+            "id":"run", "title":"Test", "repo":"", "branch":"",
+            "model":"gpt-test", "status":"running", "updated_at":0
+        }))
+        .unwrap();
+        let recent = [
+            (2, serde_json::from_value(json!({"type":"tool_result","call_id":"a","status":"error","output":"private failure"})).unwrap()),
+            (1, serde_json::from_value(json!({"type":"assistant","text":"","calls":[
+                {"id":"a","name":"shell","arguments":{}},
+                {"id":"b","name":"read_file","arguments":{}}
+            ]})).unwrap()),
+        ];
+        for private in [false, true] {
+            let (_, blocks) = card(&run, &recent, private, false, run.status);
+            assert_eq!(
+                blocks[0]["tasks"],
+                json!([{"task_id":"1-1","title":"Read file","status":"in_progress"}])
+            );
+        }
     }
 
     #[test]

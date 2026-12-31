@@ -10,7 +10,7 @@ use futures_util::{StreamExt, stream};
 use runner_core::event::Event;
 use runner_core::github::SITE;
 use serde_json::{Value, json};
-use slack_kit::output::{card, feedback, final_text, split};
+use slack_kit::output::{NO_ANSWER, card, clear_progress, feedback, final_text, problem, split};
 use slack_kit::web::Failure;
 use slack_kit::{code, pulls, sensitive};
 use tokio::time::{MissedTickBehavior, interval};
@@ -138,6 +138,8 @@ impl Local {
         let mut answer_seq = link.answer_seq;
         let answer = final_text(&recent)
             .filter(|(seq, _)| ended && status == Status::Done && *seq > link.answer_seq);
+        let issue = problem(status)
+            .or_else(|| (ended && status == Status::Done && answer.is_none()).then_some(NO_ANSWER));
         if asking {
             if refresh {
                 self.post_question(link, &run, last).await?;
@@ -167,8 +169,14 @@ impl Local {
                     self.deliver(link, &run, seq, text).await?;
                 }
                 answer_seq = seq;
-            } else if ended || matches!(status, Status::Interrupted | Status::Moved) {
-                let note = finish_note(status);
+            } else if let Some(note) = issue {
+                self.dm(&format!("Run {} · {note}", run.id)).await?;
+            } else if status == Status::Moved || (ended && status == Status::Stopped) {
+                let note = if status == Status::Moved {
+                    "This run moved to the cloud. Continue there."
+                } else {
+                    "Stopped. Reply when you want me to continue."
+                };
                 if held {
                     self.dm(&format!("Run {} · {note}", run.id)).await?;
                 } else {
@@ -186,7 +194,9 @@ impl Local {
         }
 
         let mut progress = link.progress_ts.clone();
-        if !held {
+        if issue.is_some() {
+            clear_progress(&self.web, &link.channel, &mut progress).await;
+        } else if !held {
             let active = asking || status == Status::Running;
             let (fallback, blocks) = card(&run, &recent, private, asking, status);
             if let Some(ts) = &progress {
@@ -413,16 +423,5 @@ fn status_name(status: Status) -> &'static str {
         Status::Failed => "failed",
         Status::Interrupted => "interrupted",
         Status::Moved => "moved",
-    }
-}
-
-fn finish_note(status: Status) -> &'static str {
-    match status {
-        Status::Moved => "This run moved to the cloud. Continue there.",
-        Status::Limit => "Reached the turn limit. Send another message to continue.",
-        Status::Interrupted => "The run was interrupted. Reply to restart it.",
-        Status::Stopped => "Stopped. Reply when you want me to continue.",
-        Status::Failed => "The run failed. Check the run in gratefulagents, then reply to retry.",
-        _ => "Finished without a written answer. Reply to continue.",
     }
 }
