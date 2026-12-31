@@ -37,45 +37,43 @@ struct Local {
     key: String,
     seal: RandomizedNonceKey,
     arrived: Notify,
+    asking: tokio::sync::Mutex<()>,
 }
 
 pub(crate) struct Personal {
     version: i64,
+    installation: String,
+    owner: String,
     token: String,
     #[cfg(test)]
     url: String,
 }
 
-// The agent can still be waiting for a tool approval when the user links
-// its run in Slack. Stop exposing the account in that run immediately.
-fn linked(service: &Service, run: &str) {
-    if let Some(servers) = crate::lock(&service.0.servers).get(run).cloned() {
-        for (name, _) in servers.status() {
-            if slack::personal(&name) {
-                servers.set(&name, None);
-            }
-        }
-    }
-}
-
 pub(crate) async fn add_to_run(service: &crate::Inner, run: &str, servers: &Servers) {
     let personal = crate::lock(&service.slack).as_ref().map(Arc::downgrade);
     let Some(personal) = personal else { return };
-    // Slack-originated runs already have their own reply and approval path.
-    let private = sqlx::query_scalar::<_, bool>(
-        "SELECT NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id=?)",
+    let link = sqlx::query_as::<_, (String, String)>(
+        "SELECT installation, requester FROM slack_runs WHERE run_id=?",
     )
     .bind(run)
-    .fetch_one(service.db.pool())
-    .await
-    .unwrap_or(false);
-    if !private {
-        return;
-    }
+    .fetch_optional(service.db.pool())
+    .await;
     let Some(current) = personal.upgrade() else {
         return;
     };
     let name = slack::mac(current.version);
+    let allowed = match link {
+        Ok(None) => true,
+        Ok(Some((installation, requester))) => {
+            installation == current.installation && requester == current.owner
+        }
+        Err(_) => false,
+    };
+    if !allowed {
+        // A run waiting on approval can still have its previous servers.
+        servers.set(&name, None);
+        return;
+    }
     if servers.status().iter().any(|(key, _)| key == &name) {
         return;
     }
@@ -131,6 +129,7 @@ impl Link {
 
 struct Start<'a> {
     run_id: String,
+    question: Option<i64>,
     channel: &'a str,
     thread: &'a str,
     ts: Option<&'a str>,

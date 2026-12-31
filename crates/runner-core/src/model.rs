@@ -271,6 +271,15 @@ pub fn level_name(effort: &str) -> String {
     }
 }
 
+/// Only Copilot names carry a routing prefix. Leave custom model names alone.
+pub fn valid_id(model: &str) -> bool {
+    let model = model.trim();
+    !model.is_empty()
+        && model
+            .strip_prefix(copilot::PREFIX)
+            .is_none_or(copilot::valid_id)
+}
+
 /// What the user can choose from: the models `listed` for the subscriptions
 /// that are `available`. If only one list came through there is still a way
 /// back to the other account, and `now` is there even if it is on neither.
@@ -325,8 +334,25 @@ pub fn effort_for(models: &[ModelChoice], model: &str, wanted: Option<&str>) -> 
     }
 }
 
-/// What `ask` learns with an access token that `access` gives. If ChatGPT no
-/// longer takes that token, it asks once more with a new one.
+/// Keep the status for refresh, not the provider's response body.
+#[derive(Debug)]
+pub(crate) struct Answered(pub http::StatusCode);
+
+impl std::fmt::Display for Answered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "it answered {}", self.0)
+    }
+}
+
+impl std::error::Error for Answered {}
+
+pub(crate) fn unauthorized(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<Answered>()
+        .is_some_and(|Answered(status)| *status == http::StatusCode::UNAUTHORIZED)
+}
+
+/// If the provider no longer takes the token, ask once more with a new one.
 pub(crate) async fn asked<T, A, F>(
     access: impl Fn(Option<RejectedToken>) -> A,
     ask: impl Fn(AuthContext) -> F,
@@ -338,7 +364,7 @@ where
     let first = access(None).await?;
     let token = RejectedToken::of(first.api_key.expose());
     match ask(first).await {
-        Err(error) if chatgpt::unauthorized(&error) => ask(access(Some(token)).await?).await,
+        Err(error) if unauthorized(&error) => ask(access(Some(token)).await?).await,
         learned => learned,
     }
 }
@@ -356,7 +382,7 @@ pub async fn models(
         Provider::Claude => Ok(claude::list_models(access.api_key.expose(), http)
             .await
             .unwrap_or_else(|_| claude::models())),
-        Provider::Copilot => Ok(copilot::list_models(access, http).await),
+        Provider::Copilot => copilot::list_models(access, http).await,
     }
 }
 

@@ -28,7 +28,7 @@ gpui_kit::actions!([OpenSettings, CloseSettings]);
 
 #[derive(Default)]
 pub(crate) struct Settings {
-    window: Option<AnyWindowHandle>,
+    window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
     opening: bool,
     labels: ByProvider<Option<SharedString>>,
     reading: ByProvider<Option<Task<()>>>,
@@ -69,7 +69,7 @@ fn scopes(here: bool, account: &Account) -> Vec<Scope> {
     if !here {
         return vec![Scope::Server];
     }
-    if matches!(account.sharing, Sharing::Other | Sharing::Kept(_)) {
+    if account.kept_here() {
         return vec![Scope::Mac, Scope::Server];
     }
     vec![Scope::Shared]
@@ -82,6 +82,8 @@ enum Pane {
     Cloud,
     Integrations,
     Remote,
+    #[cfg(target_os = "macos")]
+    Computer,
     Panes,
 }
 
@@ -95,19 +97,46 @@ struct SettingsWindow {
     cloud: Option<Entity<CloudSettings>>,
     integrations: Option<Entity<Integrations>>,
     remote: Option<Entity<Remote>>,
+    #[cfg(target_os = "macos")]
+    computer: Option<Entity<crate::computer::Computer>>,
     panes_scroll: ScrollHandle,
 }
 
 impl Main {
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_at(None, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn computer_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_at(Some(Pane::Computer), window, cx);
+    }
+
+    fn settings_at(&mut self, pane: Option<Pane>, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.opening {
             return;
         }
-        if let Some(handle) = self.settings.window
+        // Selecting a pane reads the main view, after this update has finished.
+        let show =
+            move |handle: AnyWindowHandle, settings: WeakEntity<SettingsWindow>, cx: &mut App| {
+                if let Some(pane) = pane {
+                    cx.defer(move |cx| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                settings
+                                    .update(cx, |settings, cx| settings.show(pane, window, cx))
+                                    .ok();
+                            })
+                            .ok();
+                    });
+                }
+            };
+        if let Some((handle, view)) = self.settings.window.clone()
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
+            show(handle, view, cx);
             self.read_accounts(false, cx);
             return;
         }
@@ -166,6 +195,8 @@ impl Main {
                     cloud: None,
                     integrations: None,
                     remote: None,
+                    #[cfg(target_os = "macos")]
+                    computer: None,
                     panes_scroll: ScrollHandle::new(),
                 }
             })
@@ -175,8 +206,9 @@ impl Main {
             this.update(cx, |this, cx| {
                 this.settings.opening = false;
                 match opened {
-                    Ok((handle, _)) => {
-                        this.settings.window = Some(handle);
+                    Ok((handle, view)) => {
+                        this.settings.window = Some((handle, view.downgrade()));
+                        show(handle, view.downgrade(), cx);
                         this.read_accounts(false, cx);
                     }
                     Err(error) => {
@@ -455,6 +487,9 @@ impl Main {
                 && self.cloud.accounts[provider].login.is_none()
                 && self.runs.service().login(provider).is_kept();
             let about = match (provider, self.cloud.server.is_some()) {
+                _ if self.cloud.accounts[provider].sharing == Sharing::Unsupported => {
+                    "Sign in for runs on this Mac. Update your server to use this subscription in the cloud."
+                }
                 _ if left => {
                     "This Mac cannot use the sign-in on your server now. Check the server under \
                      Cloud, or sign in here."
@@ -637,6 +672,13 @@ impl SettingsWindow {
                 let service = app.runs.service().clone();
                 self.remote = Some(cx.new(|cx| Remote::new(service, window, cx)));
             }
+            #[cfg(target_os = "macos")]
+            Pane::Computer if self.computer.is_none() => {
+                let service = app.runs.service().clone();
+                let main = self.main.clone();
+                self.computer =
+                    Some(cx.new(|cx| crate::computer::Computer::new(service, main, window, cx)));
+            }
             _ => {}
         }
         self.pane = pane;
@@ -693,13 +735,20 @@ impl SettingsWindow {
                 "settings-remote",
                 "Remote",
                 IconName::Smartphone,
-            ))
-            .child(item(
-                Pane::Panes,
-                "settings-side-by-side",
-                "Panes",
-                IconName::Columns2,
             ));
+        #[cfg(target_os = "macos")]
+        let nav = nav.child(item(
+            Pane::Computer,
+            "settings-computer",
+            "Computer Use",
+            IconName::Monitor,
+        ));
+        let nav = nav.child(item(
+            Pane::Panes,
+            "settings-side-by-side",
+            "Panes",
+            IconName::Columns2,
+        ));
         v_flex()
             .id("settings-sidebar")
             .flex_none()
@@ -744,6 +793,8 @@ impl Render for SettingsWindow {
                 Pane::Cloud => area.children(self.cloud.clone()),
                 Pane::Integrations => area.children(self.integrations.clone()),
                 Pane::Remote => area.children(self.remote.clone()),
+                #[cfg(target_os = "macos")]
+                Pane::Computer => area.children(self.computer.clone()),
                 Pane::Panes => {
                     let parts = self
                         .main

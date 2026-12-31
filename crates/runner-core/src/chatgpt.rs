@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::event::Browse;
 use crate::login::{Credential, refresh_refused};
-use crate::model::{Allowance, Level, Limits, ModelChoice, ModelStream, Window, when};
+use crate::model::{Allowance, Answered, Level, Limits, ModelChoice, ModelStream, Window, when};
 
 pub use rig_core::providers::chatgpt::DEFAULT_MODEL;
 pub use rig_core::providers::chatgpt::auth::{SignInMethod, SignedOut};
@@ -239,26 +239,6 @@ fn authorized(request: http::request::Builder, access: &AuthContext) -> http::re
         request = request.header("chatgpt-account-id", account);
     }
     request
-}
-
-/// A refusal without what came with it, which can be a whole web page.
-#[derive(Debug)]
-struct Answered(http::StatusCode);
-
-impl fmt::Display for Answered {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "it answered {}", self.0)
-    }
-}
-
-impl std::error::Error for Answered {}
-
-/// Whether `error` is ChatGPT no longer taking the access token, which a new
-/// one mends.
-pub(crate) fn unauthorized(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<Answered>()
-        .is_some_and(|Answered(status)| *status == http::StatusCode::UNAUTHORIZED)
 }
 
 async fn get<T: DeserializeOwned>(

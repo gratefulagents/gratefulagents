@@ -324,7 +324,7 @@ impl NewRun {
             return bad("Say what you want done.");
         }
         let Message { text, images } = checked(self.message())?;
-        if !plain(model) {
+        if !valid_model(model) {
             return bad("Choose a model.");
         }
         let effort = self.effort.as_deref().map(str::trim);
@@ -345,6 +345,10 @@ impl NewRun {
 
 fn plain(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn valid_model(model: &str) -> bool {
+    plain(model) && runner_core::model::valid_id(model)
 }
 
 /// What to change about a run. What is left out stays as it is.
@@ -381,7 +385,7 @@ impl ChangeRun {
         if title.as_ref().is_some_and(String::is_empty) {
             return bad("Give the run a name.");
         }
-        if model.as_ref().is_some_and(|model| !plain(model)) {
+        if model.as_ref().is_some_and(|model| !valid_model(model)) {
             return bad("Choose a model.");
         }
         if effort.as_ref().is_some_and(|effort| !plain(effort)) {
@@ -548,12 +552,13 @@ impl PushLogin {
             let message = "The sign-in needs both an access token and a refresh token.";
             return Err(Error::new(Code::BadRequest, message));
         }
-        // Both the session and account id can go to a pod. The grant cannot.
-        if provider == runner_core::Provider::Copilot
-            && (access == refresh || self.account_id.as_deref().map(str::trim) == Some(refresh))
-        {
-            let message = "The Copilot session must be separate from the GitHub grant.";
-            return Err(Error::new(Code::BadRequest, message));
+        if provider == runner_core::Provider::Copilot {
+            // The pod gets the session. The unsealed account ID appears in login status.
+            let account = self.account_id.as_deref().map(str::trim);
+            if access == refresh || account == Some(refresh) || account == Some(access) {
+                let message = "Keep the Copilot session, GitHub grant and account ID separate.";
+                return Err(Error::new(Code::BadRequest, message));
+            }
         }
         Ok(())
     }
@@ -563,7 +568,6 @@ impl std::fmt::Debug for PushLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PushLogin")
             .field("expires_at", &self.expires_at)
-            .field("account_id", &self.account_id)
             .finish_non_exhaustive()
     }
 }

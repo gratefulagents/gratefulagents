@@ -79,7 +79,7 @@ mod postgres {
             "INSERT INTO login (access_token,refresh_token,expires_at,account_id) VALUES ('access','refresh',123,'acct');",
             include_str!("../migrations/0038_provider_logins.sql"),
             "INSERT INTO provider_logins (provider,access_token,refresh_token,expires_at) VALUES ('claude','other','separate',456);",
-            include_str!("../migrations/0043_copilot_login.sql"),
+            include_str!("../migrations/0044_copilot_login.sql"),
             "INSERT INTO provider_logins (provider,access_token,refresh_token,expires_at) VALUES ('copilot','session','grant',789);",
         )).execute(&mut conn).await.unwrap();
         let preserved: bool = sqlx::query_scalar(

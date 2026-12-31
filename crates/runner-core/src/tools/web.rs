@@ -315,6 +315,10 @@ impl<'a> Action<'a> {
                     .find(|item| item["type"] == "web_search_call")
                     .with_context(|| format!("{name} did not use web search."))?;
                 ensure!(
+                    !items.any(|item| item["type"] == "web_search_call"),
+                    "{name} returned more than one web action."
+                );
+                ensure!(
                     call["status"] == "completed",
                     "{name}'s web request failed."
                 );

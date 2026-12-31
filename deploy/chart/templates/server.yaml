@@ -156,6 +156,8 @@ spec:
               value: {{ $slack.idleMinutes | int | quote }}
             - name: GRATEFUL_SLACK_DIRECT_REPLIES
               value: {{ $slack.directReplies | quote }}
+            - name: GRATEFUL_SLACK_DRAFT_RUNS
+              value: {{ $slack.draftRuns | quote }}
             - name: GRATEFUL_SLACK_CODE
               value: {{ $slack.code | quote }}
             - name: GRATEFUL_SLACK_BOT_TOKEN

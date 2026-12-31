@@ -18,6 +18,7 @@ use runner_core::event::Usage;
 use runner_core::model::{Allowance, ModelChoice, Window, when};
 
 use crate::app::{Abort, App};
+use crate::cloud::Account;
 use crate::runs::Place;
 use crate::sidebar;
 use crate::theme;
@@ -70,6 +71,16 @@ fn compact_at(model: &str, listed: Option<&ModelChoice>) -> Option<u32> {
     }
 }
 
+/// The server checks a shared Copilot grant for both places. The composer
+/// and Accounts must refresh the same reading, even after a local turn.
+fn plan_place(place: Place, provider: Provider, account: &Account) -> Place {
+    if provider == Provider::Copilot && account.on_server() && !account.kept_here() {
+        Place::Cloud
+    } else {
+        place
+    }
+}
+
 impl App {
     /// Find out what is left of the plan where runs work, unless that was
     /// just done.
@@ -90,6 +101,7 @@ impl App {
         if !self.can_use(place, provider) {
             return;
         }
+        let place = plan_place(place, provider, &self.cloud.accounts[provider]);
         let known = self.plans.known.entry((place, provider)).or_default();
         let fresh = known.asked.is_some_and(|asked| asked.elapsed() < FRESH);
         if (!refresh && fresh) || known.reading.is_some() {
@@ -121,6 +133,7 @@ impl App {
     /// Ask again after a turn, which used some.
     pub(crate) fn limits_changed(&mut self, place: Place) {
         for provider in Provider::ALL {
+            let place = plan_place(place, provider, &self.cloud.accounts[provider]);
             if let Some(known) = self.plans.known.get_mut(&(place, provider)) {
                 known.asked = None;
             }
@@ -136,7 +149,8 @@ impl App {
             return None;
         }
         let theme = cx.theme().clone();
-        let plan = self.plans.summary(place, provider);
+        let owner = plan_place(place, provider, &self.cloud.accounts[provider]);
+        let plan = self.plans.summary(owner, provider);
         let shown = self.shown.as_ref().map(|shown| shown.read(cx));
         let (spent, context) = match shown {
             Some(shown) => (Some(shown.spent), shown.context),
@@ -375,6 +389,27 @@ fn bar(percent: f64, warn: bool, cx: &gpui_kit::App) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{compact_at, fullness, tokens};
+
+    #[test]
+    fn only_a_shared_copilot_grant_uses_one_reading_in_both_places() {
+        use super::{Account, Place, Provider, plan_place};
+        use crate::share::Sharing;
+
+        let mut account = Account::default();
+        let here = |account: &Account| plan_place(Place::Here, Provider::Copilot, account);
+        assert_eq!(here(&account), Place::Here);
+        account.login = Some(api::LoginStatus {
+            signed_in: true,
+            account_id: None,
+        });
+        assert_eq!(here(&account), Place::Cloud);
+        account.sharing = Sharing::Other;
+        assert_eq!(here(&account), Place::Here);
+        assert_eq!(
+            plan_place(Place::Cloud, Provider::Copilot, &account),
+            Place::Cloud
+        );
+    }
 
     #[test]
     fn named_copilot_allowances_warn_without_blocking_the_whole_plan() {

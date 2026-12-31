@@ -1319,9 +1319,10 @@ mod tests {
         for tty in [false, true] {
             let session = start(dir.path(), DEAF, tty);
             let all = three(&session).await;
-            // What the system does with it when the app is killed.
-            let end = lock(&session.process.0).as_mut().unwrap().1.0.stdin.take();
-            drop(end);
+            // A killed app closes the pipe but can't run Process::clear and
+            // kill the keeper while it is still stopping detached children.
+            let (_group, mut keeper) = lock(&session.process.0).take().unwrap();
+            drop(keeper.0.stdin.take());
             gone(&all).await;
         }
     }

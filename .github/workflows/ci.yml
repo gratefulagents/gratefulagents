@@ -4,57 +4,105 @@ on:
     branches: ['**']
   pull_request:
   workflow_dispatch:
+# Supersede an old branch or PR check, never a release or a manual run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch') && github.run_id || github.ref }}
+  cancel-in-progress: true
 permissions:
+  actions: read
   contents: read
 env:
   CARGO_INCREMENTAL: '0'
-  # Each test can start several runtimes, shells and child processes.
   RUST_TEST_THREADS: '2'
 jobs:
   rust:
+    # deploy/release looks for a real test run, not a duplicate branch push.
+    name: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' && 'rust (branch)' || 'rust' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 32
       - name: Install GPUI dependencies and Postgres
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev postgresql
+          sudo apt-get install -y --no-install-recommends clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev postgresql
           pg_config --bindir >> "$GITHUB_PATH"
       - run: cargo fmt --check
+      - &branch
+        id: pr
+        if: github.event_name == 'push' && github.ref != 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: dev/branch
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.pr.outputs.same != 'true'
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-      - name: Test the workspace including Postgres
-        run: dev/postgres cargo test --locked --workspace --no-fail-fast
+      - name: Clippy and workspace tests including Postgres
+        if: steps.pr.outputs.same != 'true'
+        run: dev/postgres dev/ci
 
   # The Mac app, without a Mac: GitHub often has none free. Compile alongside
   # the tests. Only the release job gets the signing key.
   desktop:
+    name: ${{ github.event_name == 'push' && github.ref != 'refs/heads/main' && 'desktop (branch)' || 'desktop' }}
     runs-on: ubuntu-latest
     steps:
+      - *checkout
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - *branch
+      - name: Build for Apple silicon
+        if: steps.pr.outputs.same != 'true'
+        run: deploy/mac/build
+      - name: Test packaging and update signing with a key for tests
+        if: steps.pr.outputs.same != 'true'
+        run: dev/mac target/aarch64-apple-darwin/release/gratefulagents
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: &publish github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'gratefulagents/gratefulagents'
+        with:
+          name: desktop-arm64
+          path: target/aarch64-apple-darwin/release/gratefulagents
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 3
+
+  # Compile alongside the tests, on the same Debian as each Dockerfile. Only
+  # the release workflow can put the binaries in the registry.
+  binary:
+    if: *publish
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [server, runner]
+        arch: [amd64, arm64]
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    container: rust:1.100.1-slim-${{ matrix.image == 'server' && 'bookworm' || 'trixie' }}
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends git zstd
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Build for Apple silicon
-        run: deploy/mac/build
-      - name: Test packaging and update signing with a key for tests
-        run: dev/mac target/aarch64-apple-darwin/release/gratefulagents
+          key: ${{ matrix.image }}-${{ matrix.arch }}
+          cache-bin: false
+      - run: cargo build --locked --release -p ${{ matrix.image }} --bin ${{ matrix.image }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: desktop-arm64
-          path: target/aarch64-apple-darwin/release/gratefulagents
+          name: ${{ matrix.image }}-${{ matrix.arch }}
+          path: target/release/${{ matrix.image }}
           if-no-files-found: error
+          compression-level: 1
           retention-days: 3
 
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'gratefulagents/gratefulagents'
-    needs: [rust, desktop]
+    if: *publish
+    needs: [rust, desktop, binary]
     permissions:
       checks: read
       contents: write

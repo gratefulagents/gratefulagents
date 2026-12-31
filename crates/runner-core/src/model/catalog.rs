@@ -8,8 +8,8 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use tokio::sync::Mutex;
 
-use super::{ModelChoice, effort_for, models};
-use crate::{ByProvider, Provider, RejectedToken, chatgpt, claude};
+use super::{ModelChoice, effort_for, models, unauthorized};
+use crate::{ByProvider, Provider, RejectedToken, claude};
 
 const FRESH: Duration = Duration::from_secs(300);
 
@@ -90,7 +90,8 @@ impl Catalog {
             return Ok(list.choices.clone());
         }
         let mut choices = models(provider, &access, &self.http).await;
-        if choices.as_ref().is_err_and(chatgpt::unauthorized) {
+        if choices.as_ref().is_err_and(unauthorized) {
+            *listed = None;
             access = tokens(Some(key)).await?;
             key = RejectedToken::of(access.api_key.expose());
             choices = models(provider, &access, &self.http).await;

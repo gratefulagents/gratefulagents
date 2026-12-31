@@ -104,6 +104,12 @@ impl Login {
             .as_deref()
             .filter(|a| !a.trim().is_empty());
         let refused = access.is_some_and(|a| rejected.is_some_and(|bad| bad.matches(a)));
+        // A rejected Copilot session must not be used again, even if the
+        // server is down or GitHub returns the same cached token.
+        if self.provider == Provider::Copilot && refused {
+            record.expires_at = Some(0);
+            self.save(&record).await?;
+        }
         let expires = record.expires_at.unwrap_or_default();
         let usable = || !refused && expires > jiff::Timestamp::now().as_second();
         let context = |token: &str| AuthContext {
@@ -129,7 +135,10 @@ impl Login {
             Provider::Claude => {
                 claude::refresh(&self.http, refresh, record.account_id.as_deref()).await
             }
-            Provider::Copilot => copilot::refresh(&self.http, refresh).await,
+            Provider::Copilot => {
+                let refused = access.filter(|_| expires == 0).map(RejectedToken::of);
+                copilot::refresh(&self.http, refresh, refused.or(rejected)).await
+            }
             Provider::ChatGpt => unreachable!("handled above"),
         };
         match result {

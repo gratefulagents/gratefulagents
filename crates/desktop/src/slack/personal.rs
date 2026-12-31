@@ -38,9 +38,9 @@ impl Integrations {
             ));
         };
         let about = if signed_in {
-            "Runs in the app can search Slack and send messages from your account. Signing out here leaves the bot connected."
+            "Runs you start in the app or Slack can search Slack and send messages as you. Only you can use the bot. Signing out here leaves the bot connected."
         } else {
-            "Let runs in the app find people, search public channels and send messages from your Slack account. Replies go to you, not the bot."
+            "Let runs you start in the app or Slack find people, search public channels and send messages as you. Replies go to you, not the bot."
         };
         section = section.child(words(about));
         let sign_in = Button::new("personal-slack")
@@ -89,9 +89,10 @@ impl Integrations {
         let Some(status) = self.current().status.as_ref() else {
             return;
         };
-        let Some(config) = status.config.clone() else {
+        let Some(mut config) = status.config.clone() else {
             return;
         };
+        config.commanders.clear();
         let update = Update {
             version: status.version,
             config,
@@ -207,6 +208,9 @@ impl Form {
             .gap_3()
             .child(div().text_sm().font_medium().child(heading))
             .child(words(about))
+            .children((place == Place::Cloud).then(|| {
+                words("Signing in turns off teammate requests. Only you can use the bot.")
+            }))
             .child(h_flex().child(settings))
             .child(guide(
                 "In *Agents*, enable *Slack MCP Server*. In *OAuth & Permissions*, add *http://127.0.0.1* as a redirect URL and add these user token scopes:",

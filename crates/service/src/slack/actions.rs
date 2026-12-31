@@ -6,12 +6,13 @@ use anyhow::{Context, Result, ensure};
 use api::{Run, Status};
 use serde_json::{Value, json};
 use slack_kit::actions::{self, Interaction};
+use slack_kit::output::problem;
 use slack_kit::{button, code, context, escaped, field, identifier, literal, sensitive, views};
 use uuid::Uuid;
 
 use super::{Link, Local, Start, run};
 
-const NO_CHANGES: &str = "This run started without a repository, so I don’t track changes. Ask me to review the files in this thread instead.";
+const NO_CHANGES: &str = "This run started without a repository, so I don’t track changes. Ask me to review the files in the run’s thread instead.";
 
 impl Local {
     pub(super) async fn slash(&self, p: &Value, ack: &mut Value) -> Result<()> {
@@ -33,11 +34,14 @@ impl Local {
             return Ok(());
         };
         let args = field(p, "text").trim();
+        let key = format!("slash:{}", self.job_id(trigger));
+        let lane = format!("{channel}:");
         if sensitive(args) || args.len() > 3000 {
-            ack["payload"] = json!({"response_type":"ephemeral","text":"Shorten the request and remove any credentials."});
-            return Ok(());
+            return self
+                .enqueue(&key, &lane, &json!({"type":"invalid_code_task"}))
+                .await;
         }
-        self.enqueue(&format!("slash:{}",self.job_id(trigger)),&format!("{channel}:"),
+        self.enqueue(&key, &lane,
             &json!({"type":"code_task","channel":channel,"value":link.run_id,"task":format!("{task}\n{args}").trim()})).await?;
         ack["payload"] =
             json!({"response_type":"ephemeral","text":"Sent to gratefulagents on your Mac."});
@@ -53,6 +57,7 @@ impl Local {
                 let value = field(&body, "value");
                 let lane = match action {
                     "accept_task" | "reject_task" => return Ok(false),
+                    "dismiss_run" => Some(format!("{}:{}", self.im, field(&body, "message_ts"))),
                     "publish" | "dismiss" | "edit" => sqlx::query_scalar::<_,String>(
                         "SELECT d.channel || ':' || d.thread FROM slack_drafts d JOIN slack_runs s USING(run_id)
                          WHERE s.installation=? AND d.id=? AND d.resolved IS NULL")
@@ -175,6 +180,7 @@ impl Local {
         let value = field(job, "value");
         let task = field(job, "task");
         match action {
+            "invalid_code_task" => return self.dm(code::INVALID_TASK).await,
             "new" => {
                 let repo = field(job, "repo");
                 let branch = field(job, "branch");
@@ -193,6 +199,7 @@ impl Local {
                     id,
                     Start {
                         run_id: Uuid::now_v7().to_string(),
+                        question: None,
                         channel: &self.im,
                         thread: &thread,
                         ts: None,
@@ -335,7 +342,7 @@ impl Local {
                 self.dm("This only works in an idle Slack Code channel.")
                     .await
             }
-            "!changes" if run.repo.is_empty() => self.private(&self.im, thread, NO_CHANGES).await,
+            "!changes" if run.repo.is_empty() => self.dm(NO_CHANGES).await,
             "!changes" => {
                 let block = json!({"type":"section","text":literal(&run.title),"accessory":button("changes","Review changes",&run.id)});
                 self.web
@@ -361,7 +368,11 @@ impl Local {
                     escaped(&run.model),
                     run.id
                 );
-                self.private(&self.im, thread, &text).await?;
+                if problem(run.status).is_some() {
+                    self.dm(&text).await?;
+                } else {
+                    self.private(&self.im, thread, &text).await?;
+                }
                 self.question(&run).await?;
                 self.reminders(&run.id).await
             }
@@ -427,12 +438,16 @@ impl Local {
              FROM runs r WHERE id=? AND status<>'moved' AND worktree IS NOT NULL AND NOT plain ON CONFLICT DO NOTHING")
             .bind(&self.key).bind(&self.owner).bind(&self.im).bind(thread).bind(target).execute(&mut *tx).await?;
         tx.commit().await?;
-        let note = if linked.rows_affected() == 1 {
-            super::linked(&self.service, target);
-            "Linked. Reply in this thread to continue. Only new replies will appear here."
-        } else {
-            "The run or this thread is already linked. Open Home to resume it."
-        };
-        self.private(&self.im, thread, note).await
+        if linked.rows_affected() == 0 {
+            return self
+                .dm("The run or that thread is already linked. Open Home to resume it.")
+                .await;
+        }
+        self.private(
+            &self.im,
+            thread,
+            "Linked. Reply in this thread to continue. Only new replies will appear here.",
+        )
+        .await
     }
 }

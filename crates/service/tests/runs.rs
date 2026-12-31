@@ -1,7 +1,9 @@
 //! Whole runs: the real loop, tools and database, with a scripted model.
 
+mod common;
 mod script;
 
+use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -28,6 +30,10 @@ use tokio::sync::Notify;
 const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
 
 fn reply(output: &[Value]) -> MockHttpResponse {
+    stream(output, "")
+}
+
+fn stream(output: &[Value], before_completion: &str) -> MockHttpResponse {
     let mut events = Vec::new();
     for (index, item) in output.iter().enumerate() {
         events.push(
@@ -43,12 +49,13 @@ fn reply(output: &[Value]) -> MockHttpResponse {
             json!({"type": "response.output_item.done", "output_index": index, "item": item}),
         );
     }
-    events.push(json!({"type": "response.completed", "response": {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let done = json!({"type": "response.completed", "response": {
         "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
         "model": "gpt-test", "output": output,
         "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
-    }}));
-    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    }});
+    let body = format!("{body}{before_completion}data: {done}\n\n");
     MockHttpResponse::success_typed(body, "text/event-stream")
 }
 
@@ -144,6 +151,8 @@ async fn open(home: &Path, http: &Script) -> Service {
         .unwrap()
 }
 
+const WAIT: Duration = Duration::from_secs(20);
+
 /// Every update until `done` accepts one, that one included.
 async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
     let mut updates = service.watch_run(&run.id, 0);
@@ -158,10 +167,7 @@ async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> 
         }
         panic!("the run's updates ended early");
     };
-    if tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
         panic!("timed out");
     }
     seen
@@ -197,28 +203,27 @@ async fn now(service: &Service, run: &Run) -> Run {
     runs.into_iter().find(|other| other.id == run.id).unwrap()
 }
 
-#[tokio::test]
-async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
-    use std::io::Write;
+// A nonblocking writer can open a FIFO only once its reader has started.
+async fn writer(path: &Path) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
 
-    // A nonblocking writer can open a FIFO only once its reader has started.
-    // Keep the first reader blocked until we can prove the second is reading.
-    async fn writer(path: &Path) -> std::fs::File {
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(path)
-            {
-                Ok(file) => return file,
-                Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
-                    tokio::time::sleep(Duration::from_millis(5)).await
-                }
-                Err(e) => panic!("{e}"),
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => return file,
+            Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                tokio::time::sleep(Duration::from_millis(5)).await
             }
+            Err(e) => panic!("{e}"),
         }
     }
+}
+
+#[tokio::test]
+async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
     let read = |id, path: &str| calls(id, "read_file", json!({"path":path}));
     let patch = "*** Begin Patch\n*** Add File: created\n+after\n*** End Patch";
     let fixture = Fixture::new([
@@ -238,6 +243,7 @@ async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
         nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
     }
     let run = fixture.start("Read and edit").await;
+    // Keep the first reader blocked until we can prove the second is reading.
     let mut a = writer(&first).await;
     let b = tokio::time::timeout(Duration::from_secs(5), writer(&second)).await;
     let overlapped = b.is_ok();
@@ -371,33 +377,26 @@ async fn a_page_the_agent_shows_is_kept_as_it_was_then_and_for_the_user_alone() 
 }
 
 #[tokio::test]
-#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_message_sent_while_tools_run_is_read_after_them() {
     let fixture = Fixture::new([
-        reply(&[calls(
-            "c1",
-            "shell",
-            json!({"command": "sleep 1; echo slept"}),
-        )]),
+        reply(&[calls("c1", "read_file", json!({"path": "pipe"}))]),
         reply(&[says("Understood.")]),
     ])
     .await;
-    let run = fixture.start("wait").await;
-    until(&fixture.service, &run, |update| {
-        matches!(
-            update,
-            Update::Saved {
-                event: Event::Assistant { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    let pipe = fixture.workspace.path().join("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let run = fixture.start("Read the pipe").await;
+    // Saving the assistant's request does not mean the tool is running yet.
+    let mut output = tokio::time::timeout(WAIT, writer(&pipe))
+        .await
+        .expect("the tool to start reading");
     fixture
         .service
         .send_message(&run.id, "also this")
         .await
         .unwrap();
+    output.write_all(b"from the pipe").unwrap();
+    drop(output);
 
     let updates = until(&fixture.service, &run, finished).await;
     let kinds: Vec<&str> = saved(&updates)
@@ -430,7 +429,10 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
         ]
     );
     let input = body(&fixture.http.requests()[1])["input"].to_string();
-    assert!(input.find("slept") < input.find("also this"), "{input}");
+    assert!(
+        input.find("from the pipe").unwrap() < input.find("also this").unwrap(),
+        "{input}"
+    );
 }
 
 #[tokio::test]
@@ -902,7 +904,11 @@ async fn a_command_waits_to_be_allowed() {
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     let make = |id: &str, command: &str, permissions: &str| {
-        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        // Keep make in the foreground until the test's deadline. An exit in the
+        // background would wake this run and use the next run's scripted reply.
+        let arguments = json!({
+            "command": command, "sandbox_permissions": permissions, "yield_time_ms": WAIT.as_millis()
+        });
         reply(&[calls(id, "shell", arguments)])
     };
     let fixture = Fixture::new([
@@ -934,7 +940,9 @@ async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     service.answer(&run.id, "c9", Answer::Always).await.unwrap();
     assert_eq!(service.rules(project).unwrap(), []);
     service.answer(&run.id, "c1", Answer::Always).await.unwrap();
-    until(service, &run, finished).await;
+    let updates = until(service, &run, finished).await;
+    let (first, output) = result(&updates, "c1");
+    assert_eq!(first, ToolStatus::Ok, "{output}");
     let rules = service.rules(project).unwrap();
     let shown: Vec<String> = rules.iter().map(|rule| rule.shown()).collect();
     assert_eq!(shown, ["make check …"]);
@@ -2355,15 +2363,24 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
         item["id"] = id.into();
         item
     };
-    let fixture = Fixture::new([reply(&[
-        item("msg_1", "Looking."),
-        search,
-        item("msg_2", "Found."),
-    ])])
-    .await;
+    let output = [item("msg_1", "Looking."), search, item("msg_2", "Found.")];
+    // Once the whole reply is saved, the watcher skips any pending live text.
+    let fixture = common::Thinking::new(move |_| stream(&output, common::PAUSE)).await;
     let run = fixture.start("Look it up").await;
-    let updates = until(&fixture.service, &run, finished).await;
-    let at = |wanted: fn(&Update) -> bool| updates.iter().position(wanted).unwrap();
+    let found = |update: &Update| matches!(update, Update::Live(Live::Text(t)) if t == "Found.");
+    let updates = until(&fixture.service, &run, |update| {
+        if found(update) {
+            fixture.brain.goes_on.notify_one();
+        }
+        finished(update)
+    })
+    .await;
+    let at = |wanted: fn(&Update) -> bool| {
+        updates
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("{updates:#?}"))
+    };
     let browsed = at(|update| {
         matches!(
             update,
@@ -2373,7 +2390,7 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
             }
         )
     });
-    let after = at(|update| *update == Update::Live(Live::Text("Found.".into())));
+    let after = at(found);
     let whole = at(|update| {
         matches!(update, Update::Saved { event: Event::Assistant { text, .. }, .. }
             if text == "Looking.Found.")
@@ -2600,6 +2617,25 @@ async fn a_run_that_waits_for_an_answer_does_not_move() {
 }
 
 #[tokio::test]
+async fn malformed_copilot_names_never_start_a_run_or_replace_its_model() {
+    let fixture = Fixture::new([reply(&[says("Hello.")])]).await;
+    let service = &fixture.service;
+    let run = fixture.start("Hello").await;
+    until(service, &run, finished).await;
+    for model in [" copilot/ ", "copilot/a/b", "copilot/gpt test"] {
+        assert!(
+            service
+                .create_run(fixture.workspace.path(), model, "Hi")
+                .await
+                .is_err()
+        );
+        assert!(service.set_run_model(&run.id, model).await.is_err());
+    }
+    assert_eq!(now(service, &run).await.model, run.model);
+    assert_eq!(fixture.http.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn a_copilot_claude_model_uses_chat_completions_and_retries_only_with_a_new_session() {
     let fixture = Fixture::new([
         MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "old-session"),
@@ -2711,6 +2747,7 @@ async fn copilot_web_requests_are_reviewed_and_isolated_from_the_conversation() 
             calls("s", "web_search", json!({"query":"public fact"})),
             calls("o", "web_open", json!({"url":url})),
             calls("u", "web_search", json!({"query":"another fact"})),
+            calls("extra", "web_open", json!({"url":url})),
         ]),
         reviewed("allow", "Public."),
         reply(&[
@@ -2727,6 +2764,15 @@ async fn copilot_web_requests_are_reviewed_and_isolated_from_the_conversation() 
         ]),
         reviewed("allow", "Public."),
         reply(&[says("Unsupported guess.")]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched("ws1", json!({"type":"open_page","url":url})),
+            searched(
+                "ws2",
+                json!({"type":"open_page","url":"https://other.test/"}),
+            ),
+            says("Another page."),
+        ]),
         reply(&[says("Done.")]),
     ])
     .await;
@@ -2738,8 +2784,8 @@ async fn copilot_web_requests_are_reviewed_and_isolated_from_the_conversation() 
     .await;
     let updates = until(&fixture.service, &run, finished).await;
     let requests = fixture.http.requests();
-    assert_eq!(requests.len(), 8, "{updates:?}");
-    for (index, query) in [(2, "public fact"), (4, url), (6, "another fact")] {
+    assert_eq!(requests.len(), 10, "{updates:?}");
+    for (index, query) in [(2, "public fact"), (4, url), (6, "another fact"), (8, url)] {
         let request = &requests[index];
         assert_eq!(request.uri, "https://api.githubcopilot.com/responses");
         assert_eq!(request.headers["authorization"], "Bearer session-only");
@@ -2756,7 +2802,8 @@ async fn copilot_web_requests_are_reviewed_and_isolated_from_the_conversation() 
     assert!(result(&updates, "s").1.contains(url));
     assert!(result(&updates, "o").1.contains("Page text."));
     assert_eq!(result(&updates, "u").0, ToolStatus::Error);
-    for private in ["Unsupported guess.", "ws_private"] {
+    assert_eq!(result(&updates, "extra").0, ToolStatus::Error);
+    for private in ["Unsupported guess.", "Another page.", "ws_private"] {
         assert!(!format!("{updates:?}").contains(private));
     }
 }
@@ -2792,6 +2839,24 @@ async fn copilot_replays_native_compaction_and_retries_a_rejected_option_only_on
     assert!(!original["input"].to_string().contains("Old task"));
     assert_eq!(sent(&requests[2], "compaction").len(), 1);
     assert_eq!(sent(&requests[2], "function_call_output").len(), 1);
+}
+
+#[tokio::test]
+async fn copilot_does_not_retry_with_duplicate_history_after_compaction() {
+    let fixture = Fixture::new([
+        reply(&[
+            json!({"type":"compaction","id":"cmp_1","encrypted_content":"sealed"}),
+            calls("c1", "read_file", json!({"path":"missing"})),
+        ]),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#),
+    ]).await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Old task").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 2, "{updates:?}");
+    assert_eq!(sent(&requests[1], "compaction").len(), 1);
+    assert_eq!(sent(&requests[1], "function_call_output").len(), 1);
 }
 
 #[tokio::test]

@@ -84,6 +84,13 @@ impl Database {
     pub async fn connect(&self) -> PgConnection {
         PgConnection::connect(&self.url).await.unwrap()
     }
+
+    pub async fn launches_due(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM launches")
+            .fetch_one(&mut self.connect().await)
+            .await
+            .unwrap()
+    }
 }
 
 impl Drop for Database {

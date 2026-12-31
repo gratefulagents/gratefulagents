@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, ensure};
 use rig_core::catalog::ModelSpec;
 use rig_core::completion::CompletionRequest;
-use rig_core::http_client::DynHttpClient;
+use rig_core::http_client::{Bytes, DynHttpClient, HttpClientExt as _};
 use rig_core::providers::auth::{
     AuthContext, AuthError, DeviceCodeHandler, MemoryTokenStore, TokenStore,
 };
@@ -18,13 +18,17 @@ use rig_core::providers::copilot::{
     self,
     auth::{AuthSource, Authenticator},
 };
-use rig_core::providers::openai::{OpenAIConfig, wire::OpenAiWire};
+use rig_core::providers::openai::OpenAIConfig;
+use rig_core::providers::openai::wire::{Models, OpenAiWire};
+use rig_core::wire::{Mode, Wire};
 use serde::Deserialize;
+use serde_json::Value;
 
+use crate::RejectedToken;
 use crate::chatgpt::SignInPrompt;
 use crate::event::Event;
 use crate::login::Credential;
-use crate::model::{Level, ModelChoice, ModelStream};
+use crate::model::{Answered, Level, ModelChoice, ModelStream};
 
 pub const PREFIX: &str = "copilot/";
 pub const DEFAULT_MODEL: &str = "copilot/gpt-5.3-codex";
@@ -56,13 +60,23 @@ pub(crate) async fn sign_in(
         .context("The GitHub code expired. Start sign-in again.")?
 }
 
-pub async fn refresh(http: &DynHttpClient, github: &str) -> Result<Credential> {
-    tokio::time::timeout(
+pub async fn refresh(
+    http: &DynHttpClient,
+    github: &str,
+    rejected: Option<RejectedToken>,
+) -> Result<Credential> {
+    let fresh = tokio::time::timeout(
         Duration::from_secs(30),
         exchange(http, Some(github), DeviceCodeHandler::default()),
     )
     .await
-    .context("GitHub took too long to renew the Copilot session.")?
+    .context("GitHub took too long to renew the Copilot session.")??;
+    // GitHub can return a cached session. This is not a grant refusal.
+    ensure!(
+        !rejected.is_some_and(|bad| bad.matches(&fresh.access_token)),
+        "GitHub returned the Copilot session that was just rejected. Try again later."
+    );
+    Ok(fresh)
 }
 
 async fn exchange(
@@ -117,16 +131,17 @@ async fn exchange(
         .or(record.github_token.as_deref())
         .filter(|s| !s.trim().is_empty())
         .context("Missing GitHub authorization.")?;
+    let token = session.api_key.expose().trim();
     ensure!(
-        session.api_key.expose().trim() != grant.trim(),
+        !token.is_empty() && token != grant.trim(),
         "GitHub did not return a separate Copilot session."
     );
     ensure!(
-        record.expires_at > jiff::Timestamp::now().as_second(),
-        "GitHub returned an expired Copilot session."
+        record.expires_at > jiff::Timestamp::now().as_second() + 60,
+        "GitHub returned a Copilot session with less than a minute left. Try again."
     );
     Ok(Credential {
-        access_token: session.api_key.expose().to_owned(),
+        access_token: token.to_owned(),
         refresh_token: grant.to_owned(),
         expires_at: record.expires_at,
         account_id: None,
@@ -136,7 +151,15 @@ async fn exchange(
 
 /// The prefix is ours. Rig and GitHub both use the bare id.
 pub(crate) fn bare(model: &str) -> &str {
-    model.trim().strip_prefix(PREFIX).unwrap_or(model)
+    let model = model.trim();
+    model.strip_prefix(PREFIX).unwrap_or(model)
+}
+
+pub(crate) fn valid_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
 }
 
 fn spec(id: &str) -> Option<&'static ModelSpec> {
@@ -172,13 +195,15 @@ impl std::error::Error for Full {}
 
 /// An oversized tool result or a switch to a smaller window may have left no
 /// chance to compact. Preserve the latest input and any calls it answers.
-pub(crate) fn split(events: &[Event]) -> Option<usize> {
+pub(crate) fn split(events: &[Event], model: &str) -> Option<usize> {
     let at = events
         .iter()
         .rposition(|e| matches!(e, Event::Assistant { .. }))?;
     let calls = matches!(&events[at], Event::Assistant { calls, .. } if !calls.is_empty());
     let start = at + usize::from(!calls);
-    (start > 0 && start < events.len()).then_some(start)
+    // Don't prepend a second summary to a turn already condensed here.
+    let first = events.len() - crate::event::history(events, model).len();
+    (start > first && start < events.len()).then_some(start)
 }
 
 /// Chat Completions has no compaction item. Also cover Responses deployments
@@ -240,35 +265,71 @@ pub fn models() -> Vec<ModelChoice> {
     vec![choice(bare(DEFAULT_MODEL), "GPT-5.3 Codex")]
 }
 
-pub(crate) async fn list_models(access: &AuthContext, http: &DynHttpClient) -> Vec<ModelChoice> {
-    let client =
-        OpenAIConfig::with_key(&copilot::DIALECT, access.api_key.clone()).connect(http.clone());
-    let Ok(Ok(list)) = tokio::time::timeout(Duration::from_secs(10), client.list_models()).await
-    else {
-        return models();
+pub(crate) async fn list_models(
+    access: &AuthContext,
+    http: &DynHttpClient,
+) -> Result<Vec<ModelChoice>> {
+    // Use Rig's endpoint and editor headers. Its generic ModelList omits
+    // account policy, picker visibility and which routes a model accepts.
+    let read = async {
+        let config = OpenAIConfig::with_key(&copilot::DIALECT, access.api_key.clone());
+        let encoded = Models::new(config).encode(None, Mode::Unary)?;
+        let reply = http
+            .send(encoded.request.map(|_| Bytes::new()))
+            .await
+            .map_err(|e| match e.non_success_status() {
+                Some(status) => Answered(status).into(),
+                None => anyhow!("Could not list GitHub Copilot models."),
+            })?;
+        if !reply.status().is_success() {
+            return Err(Answered(reply.status()).into());
+        }
+        Ok::<Value, anyhow::Error>(serde_json::from_slice(&reply.into_body().await?)?)
+    };
+    let list = match tokio::time::timeout(Duration::from_secs(10), read).await {
+        Ok(Ok(list)) => list,
+        Ok(Err(error)) if crate::model::unauthorized(&error) => {
+            return Err(error.context("GitHub Copilot rejected the session"));
+        }
+        _ => return Ok(models()),
     };
     let mut seen = std::collections::HashSet::new();
     let mut choices = Vec::new();
-    for item in list {
-        let id = &item.id;
-        if item.r#type.as_deref() != Some("chat")
-            || item.supports_tool_calls == Some(false)
-            || id.is_empty()
-            || id.len() > 128
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-            || !seen.insert(id.clone())
+    for item in list["data"].as_array().into_iter().flatten() {
+        let id = item["id"].as_str().unwrap_or_default();
+        let supports = &item["capabilities"]["supports"];
+        if item["capabilities"]["type"] != "chat"
+            || supports["tool_calls"] == false
+            || supports["streaming"] == false
+            || matches!(
+                item["policy"]["state"].as_str(),
+                Some("disabled" | "unconfigured")
+            )
+            || (item["model_picker_enabled"] == false && item["model_picker_category"].is_null())
+            || !valid_id(id)
         {
             continue;
         }
-        choices.push(choice(id, item.name.as_deref().unwrap_or(id)));
+        if let Some(endpoints) = item["supported_endpoints"].as_array() {
+            let path = match offline(id) {
+                OpenAiWire::Chat(_) => "/chat/completions",
+                OpenAiWire::Responses(_) => "/responses",
+            };
+            if !endpoints.iter().any(|endpoint| endpoint == path) {
+                continue;
+            }
+        }
+        if seen.insert(id) {
+            let mut model = choice(id, item["name"].as_str().unwrap_or(id));
+            model.images = supports["vision"].as_bool().unwrap_or(model.images);
+            choices.push(model);
+        }
     }
-    if choices.is_empty() {
+    Ok(if choices.is_empty() {
         models()
     } else {
         choices
-    }
+    })
 }
 
 pub(crate) fn configure(

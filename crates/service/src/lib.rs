@@ -56,7 +56,8 @@ use tokio_util::task::TaskTracker;
 
 use background::Background;
 pub use background::{
-    LINGER, Server, hand_over, offer_background, serve, serve_with_slack, start_background,
+    ComputerUse, DesktopRequest, LINGER, Server, WindowSession, WindowTurn, hand_over,
+    offer_background, serve, serve_with_slack, start_background,
 };
 pub use claude_import::ClaudeSession;
 pub use credentials::Credentials;
@@ -110,6 +111,11 @@ pub trait TokenSource: Send + Sync + 'static {
     /// The last status the server reported, without asking it for a token.
     fn signed_in(&self) -> bool {
         true
+    }
+
+    /// A phone can ask even when the app isn't running to watch the server.
+    fn check_signed_in(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { self.signed_in() })
     }
 
     /// Ask the server for usage, not for the GitHub grant it needs to read it.
@@ -166,6 +172,10 @@ struct Inner {
 
 struct Running {
     cancel: CancellationToken,
+    /// Only the Mac app that sent this message can serve the reviewer's request.
+    desktop: Mutex<Option<WindowSession>>,
+    /// Also interrupts a request that has already taken the socket.
+    desktop_closed: CancellationToken,
     /// The reply being written, for anyone who starts watching midway.
     reply: Mutex<Reply>,
     /// The agent left the run waiting for the user's answer.
@@ -271,16 +281,32 @@ impl Service {
         )
     }
 
+    async fn check_signed_in(&self, provider: Provider) -> bool {
+        let source = lock(&self.0.tokens[provider]).clone();
+        match source {
+            Some(source) => source.check_signed_in().await,
+            None => self.login(provider).is_signed_in(),
+        }
+    }
+
     pub async fn models(&self) -> Result<Vec<ModelChoice>> {
         self.list_models(false).await
     }
 
     pub async fn list_models(&self, refresh: bool) -> Result<Vec<ModelChoice>> {
         let available = ByProvider::new(|p| self.signed_in(p));
+        self.list_available(&available, refresh).await
+    }
+
+    async fn list_available(
+        &self,
+        available: &ByProvider<bool>,
+        refresh: bool,
+    ) -> Result<Vec<ModelChoice>> {
         let tokens = RunTokens(self.0.clone());
         self.0
             .models
-            .list(&available, refresh, |p, rejected| {
+            .list(available, refresh, |p, rejected| {
                 tokens.access_token(p, rejected)
             })
             .await
@@ -294,10 +320,14 @@ impl Service {
     /// Select a model for a new run, keeping a custom default whenever
     /// its provider is available.
     pub fn available_model<'a>(&self, preferred: &'a str) -> &'a str {
-        if !self.signed_in(Provider::for_model(preferred))
-            && let Some(only) = Provider::ALL.into_iter().find(|&p| self.signed_in(p))
+        Self::model_with(preferred, |p| self.signed_in(p))
+    }
+
+    fn model_with(preferred: &str, signed_in: impl Fn(Provider) -> bool) -> &str {
+        if !signed_in(Provider::for_model(preferred))
+            && let Some(first) = Provider::ALL.into_iter().find(|&p| signed_in(p))
         {
-            return only.default_model();
+            return first.default_model();
         }
         preferred
     }
@@ -499,21 +529,23 @@ impl Service {
         }
         self.0.close_window(run);
         let at_work = lock(&self.0.running).get(run).cloned();
+        // A cancelled turn can finish before our next query. One Stop must
+        // not also stop the commands it left running.
+        let before = self.0.db.run(run).await;
         if let Some(running) = &at_work {
             running.cancel.cancel();
         }
         // Nothing works on a run that is asking, so start an agent that has
         // been told to stop: it records how the run ended.
-        let asked = self.0.db.stop_asking(run).await?;
-        if let Some(run) = &asked {
+        if let Some(run) = self.0.db.stop_asking(run).await? {
             let stop = CancellationToken::new();
             stop.cancel();
-            self.launch(run, stop);
+            self.launch(&run, stop);
+            return Ok(());
         }
         // Its turn is over once it says so, though its agent may not be gone
         // yet: Stop is then for what it left running.
-        let now = self.0.db.run(run).await?;
-        let rests = asked.is_none() && now.is_some_and(|now| now.status != Status::Running);
+        let rests = before?.is_some_and(|r| !matches!(r.status, Status::Running | Status::Asking));
         let commands = lock(&self.0.commands).get(run).cloned();
         let Some(commands) = commands.filter(|_| rests) else {
             return Ok(());
@@ -603,7 +635,7 @@ impl Service {
     /// Save both together so a turn cannot start between the two changes.
     pub async fn set_run_choice(&self, run: &str, model: &str, effort: Option<&str>) -> Result<()> {
         let model = model.trim();
-        ensure!(!model.is_empty(), "choose a model");
+        ensure!(model::valid_id(model), "choose a model");
         let effort = effort.map(str::trim);
         ensure!(effort != Some(""), "choose how hard the model thinks");
         self.0.db.change_run(run, None, Some(model), effort).await?;
@@ -858,8 +890,19 @@ impl Service {
         if let Some(background) = &self.0.background {
             return background.launch(self, &run.id, cancel.is_cancelled());
         }
+        self.launch_with_desktop(run, cancel, None);
+    }
+
+    fn launch_with_desktop(
+        &self,
+        run: &Run,
+        cancel: CancellationToken,
+        desktop: Option<WindowSession>,
+    ) {
         let running = Arc::new(Running {
             cancel: cancel.clone(),
+            desktop: Mutex::new(desktop),
+            desktop_closed: cancel.child_token(),
             reply: Mutex::default(),
             asking: AtomicBool::new(false),
             stops: Stops::default(),
@@ -1197,14 +1240,35 @@ impl runner_core::Store for RunStore {
     }
 
     fn can_share_window(&self) -> bool {
-        self.picker && self.inner.pickers.load(Ordering::Acquire) > 0
+        self.picker
+            && self.inner.pickers.load(Ordering::Acquire) > 0
+            && self.inner.computer_use().enabled
+    }
+
+    fn can_share_desktop(&self) -> bool {
+        self.can_share_window() && self.inner.computer_use().desktop
+    }
+
+    fn automatic_desktop(&self) -> Option<bool> {
+        if !self.picker || lock(&self.running.desktop).is_none() {
+            return None;
+        }
+        let limit = self.inner.computer_use();
+        limit.check_automatic(false).ok()?;
+        Some(limit.control)
+    }
+
+    async fn start_desktop(&self, call: &runner_core::event::Call, model: &str) -> Result<()> {
+        self.request_desktop(call, model).await
     }
 
     fn window(&self) -> Option<Arc<Window>> {
-        lock(&self.inner.windows)
+        let window = lock(&self.inner.windows)
             .get(&self.run)
             .filter(|w| !w.closed.is_cancelled())
-            .cloned()
+            .cloned()?;
+        self.inner.computer_use().check_window(&window).ok()?;
+        Some(window)
     }
 
     async fn subagent_stopped(&self, call_id: &str) {
@@ -1224,7 +1288,7 @@ impl runner_core::Store for RunStore {
     async fn take_inputs(&self) -> Result<Vec<Event>> {
         let (last, taken) = self.inner.db.take_inputs(&self.run, false).await?;
         if taken.iter().any(|e| matches!(e, Event::User { .. })) {
-            self.inner.close_window(&self.run);
+            self.stop_sharing();
         }
         if !taken.is_empty() {
             self.note_messages(None, last, &taken).await;
@@ -1240,7 +1304,7 @@ impl runner_core::Store for RunStore {
         }
         let waiting = self.inner.db.inputs(&self.run).await?;
         if waiting.iter().any(|e| matches!(e, Event::User { .. })) {
-            self.inner.close_window(&self.run);
+            self.stop_sharing();
         }
         Ok((taken, waiting))
     }
@@ -1273,7 +1337,7 @@ impl runner_core::Store for RunStore {
         let mut new = Vec::from_iter(question.clone());
         let (last, more) = self.inner.db.wait(&self.run, question).await?;
         if more.iter().any(|e| matches!(e, Event::User { .. })) {
-            self.inner.close_window(&self.run);
+            self.stop_sharing();
         }
         new.extend(more.iter().cloned());
         match more.is_empty() {
@@ -1288,7 +1352,7 @@ impl runner_core::Store for RunStore {
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
-        self.inner.close_window(&self.run);
+        self.stop_sharing();
         let tree = self.keep().await;
         let finished = Event::Finished {
             outcome: outcome.clone(),

@@ -3,7 +3,7 @@
 display_information:
   name: gratefulagents
   description: Start coding runs, steer them in Slack threads, and review changes from Home.
-  long_description: Start runs on your Mac or in the cloud, follow progress and approve replies privately. With a separate Slack sign-in, runs in the app can find people, search public channels and send messages as you. These results are saved in runs. The optional !search command returns private links without saving results.
+  long_description: Start runs on your Mac or in the cloud, follow progress and approve replies privately. With a separate Slack sign-in, runs you start in Slack or the app can find people, search public channels and send messages as you. These results are saved in runs. The optional !search command returns private links without saving results.
 
 features:
   bot_user:
@@ -52,9 +52,14 @@ oauth_config:
       - commands         # Both shortcuts, even without slash commands.
       - files:read       # Attachments sent to the agent.
       - reactions:write
-    # Optional owner user token. !search uses Slack Real-time Search and
-    # only returns message links to the owner. No user event subscriptions.
-    # user:
+    # Optional draft runs: uncomment both the user and user_events blocks.
+    # Reinstall as the owner. Slack will send messages visible to that member.
+#    user:
+#      - im:history
+#      - mpim:history
+#      - channels:history
+#      - groups:history
+    # Optional !search: add this scope under user and supply the owner's token.
     #   - search:read.public
     # Optional personal access from runs: enable Slack MCP Server in Agents,
     # then follow Send as yourself in Settings for user scopes and redirect URL.
@@ -73,3 +78,9 @@ settings:
       - app_mention
       - app_context_changed
       - app_home_opened
+    # Optional draft runs. These are user events, not bot events.
+#    user_events:
+#      - message.im
+#      - message.mpim
+#      - message.channels
+#      - message.groups

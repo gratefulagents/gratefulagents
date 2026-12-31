@@ -133,8 +133,9 @@ if [ ! -e "$RUSTUP_HOME/settings.toml" ] && [ -d /opt/rust/rustup/toolchains ]; 
   cp /opt/rust/rustup/settings.toml "$RUSTUP_HOME/settings.toml"
 fi
 EOF
-COPY --from=build /runner /usr/local/bin/runner
-COPY LICENSE crates/runner-core/NOTICE crates/runner-core/Apache-2.0.txt /usr/share/doc/gratefulagents/
+# CI supplies the build stage as an artifact, which loses its executable bit.
+COPY --link --chmod=755 --from=build /runner /usr/local/bin/runner
+COPY --link LICENSE crates/runner-core/NOTICE crates/runner-core/Apache-2.0.txt /usr/share/doc/gratefulagents/
 USER 10001:10001
 ENV SHELL=/bin/bash LANG=C.UTF-8
 ENTRYPOINT ["/usr/local/bin/runner", "pod"]

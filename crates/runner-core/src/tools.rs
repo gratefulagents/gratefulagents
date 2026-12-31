@@ -1687,13 +1687,22 @@ mod tests {
         let write = async |arguments| run(&tools, "write_stdin", arguments, &cancel).await;
 
         let command = "echo one; read -r word; echo got $word; echo $GH_TOKEN; exit 3";
-        let arguments = json!({"command": command, "tty": true, "yield_time_ms": 1500});
-        let (status, output) = run(&tools, "shell", arguments, &cancel).await;
-        assert_eq!(status, ToolStatus::Running);
-        assert!(output.starts_with("one\n[still running"), "{output}");
+        let arguments = json!({"command": command, "tty": true, "yield_time_ms": 50});
+        let (status, mut output) = run(&tools, "shell", arguments, &cancel).await;
+        assert_eq!(status, ToolStatus::Running, "{output}");
         let id = crate::commands::session_of(&output).unwrap();
-        let (status, output) = write(json!({"session_id": id, "chars": "two\n"})).await;
-        assert_eq!(status, ToolStatus::Error);
+        // On a busy runner the shell can yield before it prints the prompt.
+        let session = tools.commands.get(id).unwrap();
+        let started = Instant::now();
+        while output.starts_with("\n[still running") {
+            assert!(started.elapsed() < Duration::from_secs(10), "{output}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (_, output) = tools.told(&session, session.ending()).unwrap();
+        }
+        assert!(output.starts_with("one\n[still running"), "{output}");
+        let args = json!({"session_id": id, "chars": "two\n", "yield_time_ms": 10_000});
+        let (status, output) = write(args).await;
+        assert_eq!(status, ToolStatus::Error, "{output}");
         let told =
             format!("two\ngot two\n[GitHub token]\n[session_id {id} is over: exit status: 3]");
         assert_eq!(output, told);

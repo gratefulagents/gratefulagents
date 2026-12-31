@@ -206,6 +206,10 @@ pub async fn review<T: Tokens>(
     let Verdict { decision, reason } = serde_json::from_str(text.trim())
         .with_context(|| format!("could not read the review {text:?}"))?;
     let mut reason = reason.trim().to_owned();
+    // Never persist a reviewer echo of the proposed text.
+    if call.name == crate::computer::TOOL && call.arguments["action"] == "type" {
+        reason.clear();
+    }
     if reason.len() > MAX_REASON {
         reason.truncate(reason.floor_char_boundary(MAX_REASON));
         reason.push('…');

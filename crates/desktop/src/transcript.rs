@@ -28,6 +28,7 @@ use crate::commands::{Commands, Ran};
 use crate::images::{self, Small};
 use crate::panes;
 use crate::preview::Page;
+use crate::pulls::Pulls;
 use crate::question::{self, Question};
 use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
@@ -103,6 +104,8 @@ pub struct Transcript {
     pub at_work: bool,
     /// Its subagents, as its events tell.
     pub subagents: Subagents,
+    /// Pull requests opened by any of the run's agents, across turns.
+    pub pulls: Pulls,
     /// The commands its agents left running, as its events tell, and those of
     /// them that run now, each in a line, as the list of runs has them.
     pub commands: Commands,
@@ -305,6 +308,7 @@ impl Transcript {
             working: false,
             at_work: true,
             subagents: Subagents::default(),
+            pulls: Pulls::default(),
             commands: Commands::default(),
             left: Vec::new(),
             rested: false,
@@ -405,6 +409,7 @@ impl Transcript {
             Update::Saved { seq, event, at } => {
                 self.after = seq;
                 self.subagents.saved(&event, at);
+                self.pulls.saved(&event, self.events.0.len());
                 self.commands.saved(&event, at, self.subagents.turn());
                 let rests = match &event {
                     Event::Subagent { .. } | Event::Finished { .. } => true,
@@ -430,6 +435,7 @@ impl Transcript {
                     (self.plan_turn, self.plan_at) = (self.subagents.turn(), None);
                     let hidden = event::hidden(&self.events.0);
                     self.subagents.undone(&hidden);
+                    self.pulls.undone(&hidden);
                     self.commands.undone(&hidden);
                 }
                 self.refold(cx);

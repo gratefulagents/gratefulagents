@@ -81,6 +81,38 @@ async fn device_sign_in_lends_only_the_session_and_renews_once_on_rejection() {
 }
 
 #[tokio::test]
+async fn a_cached_rejected_session_is_not_reused_or_mistaken_for_a_revoked_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("copilot.json"),
+        json!({
+            "access_token":SESSION, "refresh_token":"private-grant", "expires_at":4102444800_i64,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mock = SequencedHttpClient::new([session(SESSION), session(SESSION), session("renewed")]);
+    let login = Login::open(Provider::Copilot, dir.path(), DynHttpClient::new(mock));
+    let rejected = Some(RejectedToken::of(SESSION));
+    assert!(login.access_after(rejected).await.is_err());
+    assert_eq!(login.whole().await.unwrap().unwrap().expires_at, 0);
+    assert!(login.access_token().await.is_err());
+    assert_eq!(
+        login.access_token().await.unwrap().api_key.expose(),
+        "renewed"
+    );
+    login.hand_over().await.unwrap().unwrap();
+    assert!(
+        login
+            .access_after(Some(RejectedToken::of("renewed")))
+            .await
+            .is_err()
+    );
+    assert!(!login.is_signed_in());
+    assert!(login.access_token().await.is_err());
+}
+
+#[tokio::test]
 async fn failed_sign_in_never_keeps_a_partial_grant_or_echoes_a_provider_body() {
     let dir = tempfile::tempdir().unwrap();
     let mock = SequencedHttpClient::new([
@@ -107,8 +139,14 @@ async fn failed_sign_in_never_keeps_a_partial_grant_or_echoes_a_provider_body() 
 #[tokio::test]
 async fn catalog_keeps_the_subscription_in_every_model_id() {
     let mock = SequencedHttpClient::new([MockHttpResponse::success(json!({"data":[
-        {"id":"claude-test", "name":"Claude", "capabilities":{"type":"chat","supports":{"tool_calls":true}}},
-        {"id":"gpt-5.3-codex", "capabilities":{"type":"chat"}},
+        {"id":"claude-test", "name":"Claude", "capabilities":{"type":"chat","supports":{"tool_calls":true,"vision":false}}},
+        {"id":"gpt-5.3-codex", "capabilities":{"type":"chat"}, "supported_endpoints":["/responses"],
+         "model_picker_enabled":false, "model_picker_category":"powerful", "policy":{"state":"enabled"}},
+        {"id":"blocked", "policy":{"state":"disabled"}, "capabilities":{"type":"chat"}},
+        {"id":"needs-consent", "policy":{"state":"unconfigured"}, "capabilities":{"type":"chat"}},
+        {"id":"not-streaming", "capabilities":{"type":"chat","supports":{"streaming":false}}},
+        {"id":"internal", "model_picker_enabled":false, "capabilities":{"type":"chat"}},
+        {"id":"unsupported", "capabilities":{"type":"chat"}, "supported_endpoints":["/v1/messages"]},
         {"id":"embedding", "capabilities":{"type":"embeddings"}},
         {"id":"no-tools", "capabilities":{"type":"chat","supports":{"tool_calls":false}}},
         {"id":"claude-test", "capabilities":{"type":"chat"}},
@@ -129,6 +167,7 @@ async fn catalog_keeps_the_subscription_in_every_model_id() {
         .unwrap();
     assert_eq!(choices.len(), 2);
     assert_eq!(choices[0].id, "copilot/claude-test");
+    assert!(!choices[0].images);
     assert_eq!(choices[1].id, copilot::DEFAULT_MODEL);
     assert!(choices[1].images && choices[1].has_effort("high"));
     for model in choices {
@@ -144,4 +183,42 @@ async fn catalog_keeps_the_subscription_in_every_model_id() {
         requests[0].headers["authorization"],
         format!("Bearer {SESSION}")
     );
+}
+
+#[tokio::test]
+async fn a_rejected_session_refreshes_the_catalogue_once_without_caching_a_fallback() {
+    let refused = || MockHttpResponse::error(http::StatusCode::UNAUTHORIZED, "private reply");
+    let mock = SequencedHttpClient::new([
+        refused(),
+        MockHttpResponse::success(r#"{"data":[{"id":"listed","capabilities":{"type":"chat"}}]}"#),
+        refused(),
+        refused(),
+    ]);
+    let catalog = model::Catalog::new(DynHttpClient::new(mock.clone()));
+    let tokens = |rejected: Option<RejectedToken>| async move {
+        let token = if let Some(key) = rejected {
+            assert!(key.matches("old"));
+            "new"
+        } else {
+            "old"
+        };
+        Ok(rig_core::providers::auth::AuthContext {
+            api_key: token.into(),
+            account_id: None,
+            api_base: None,
+        })
+    };
+    let choices = catalog
+        .provider(Provider::Copilot, false, tokens)
+        .await
+        .unwrap();
+    assert_eq!(choices[0].id, "copilot/listed");
+    let error = catalog
+        .provider(Provider::Copilot, true, tokens)
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:#}").contains("private"));
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1].headers["authorization"], "Bearer new");
 }

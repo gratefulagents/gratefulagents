@@ -772,6 +772,15 @@ impl Server for Memory {
         if config.model.is_empty() {
             config.model = runner_core::chatgpt::DEFAULT_MODEL.into();
         }
+        let personal = tokens
+            .personal
+            .as_ref()
+            .map_or(state.slack.personal == Some(true), |token| {
+                !token.is_empty()
+            });
+        if personal || tokens.personal.is_some() {
+            config.commanders.clear();
+        }
         state.slack = slack::Status {
             version: version + 1,
             managed: false,
@@ -786,14 +795,7 @@ impl Server for Memory {
             config: Some(config),
             has_user_token: !tokens.remove_user
                 && (state.slack.has_user_token || !tokens.user.is_empty()),
-            personal: Some(
-                tokens
-                    .personal
-                    .as_ref()
-                    .map_or(state.slack.personal == Some(true), |token| {
-                        !token.is_empty()
-                    }),
-            ),
+            personal: Some(personal),
             workspace: check.workspace,
             app_id: check.app_id,
             bot_id: check.bot_id,

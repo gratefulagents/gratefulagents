@@ -56,13 +56,8 @@ impl<'a> Failure<'a> {
         });
         // The CLI also accepts arbitrary text as a model name.
         let id = crate::copilot::bare(&model.model);
-        if (id.starts_with("claude-") || id.starts_with("gpt-"))
-            && id.len() <= 128
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        {
-            entry["model"] = json!(model.model);
+        if (id.starts_with("claude-") || id.starts_with("gpt-")) && crate::copilot::valid_id(id) {
+            entry["model"] = json!(model.model.trim());
         }
         if let Some(id) = self
             .error

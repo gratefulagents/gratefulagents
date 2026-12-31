@@ -237,6 +237,8 @@ pub struct App {
     /// What is known of each plan.
     pub(crate) plans: Plans,
     pub(crate) settings: crate::accounts::Settings,
+    #[cfg(target_os = "macos")]
+    pub(crate) share: Option<crate::computer::Share>,
     sign_in: SignIn,
     /// What the user is told of runs while away.
     pub(crate) notices: Notices,
@@ -391,6 +393,8 @@ impl App {
                 },
             ),
         ];
+        #[cfg(target_os = "macos")]
+        cx.set_global(crate::computer::Limit(runs.service().computer_use()));
         let mut this = Self {
             runs,
             list: Vec::new(),
@@ -448,6 +452,8 @@ impl App {
             mentions: Mentions::default(),
             plans: Plans::default(),
             settings: crate::accounts::Settings::default(),
+            #[cfg(target_os = "macos")]
+            share: None,
             sign_in: SignIn::Idle,
             notices,
             error: None,
@@ -576,6 +582,9 @@ impl App {
 
     /// Draw again if a time that is shown has changed.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tells(cx) && self.opened.is_none() && self.output.is_none() {
+            self.refresh_pulls(cx);
+        }
         let at_work = self
             .shown_run(cx)
             .is_some_and(|run| run.status == Status::Running);
@@ -650,6 +659,10 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.mentions = Mentions::default();
+        #[cfg(target_os = "macos")]
+        {
+            self.share = None;
+        }
         let left = self.unsent.here();
         let comments = self.turn_drafts(run.clone(), window, cx);
         self.keep_view(cx);
@@ -846,10 +859,18 @@ impl App {
             None => text,
         };
         let message = Message { text, images };
+        #[cfg(target_os = "macos")]
+        if self.share.is_some() && !self.window_ready(&message, window, cx) {
+            return;
+        }
         // A message to look for if its reply is lost: the run, what it had
         // saved, and how many of the same were waiting.
         let mut lookout = None;
         let work = match &self.shown {
+            #[cfg(target_os = "macos")]
+            _ if self.share.is_some() || self.automatic_desktop(cx) => {
+                self.send_window(message.clone(), cx)
+            }
             Some(shown) => {
                 let run = shown.read(cx).run.clone();
                 let wanted = said(message.text.trim(), message.images.len());
@@ -984,6 +1005,10 @@ impl App {
     }
 
     fn switch_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.share = None;
+        }
         self.place = place;
         self.read_limits(cx);
         if self.place == Place::Cloud {
@@ -997,6 +1022,10 @@ impl App {
     }
 
     fn show_page(&mut self, title: &'static str, page: AnyView, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.share = None;
+        }
         self.page = Some((title, page));
         self.finder = None;
         cx.notify();
@@ -1253,6 +1282,10 @@ impl App {
 
     /// Whether there is something to send, and nothing it has to wait for.
     pub(crate) fn sends(&self, cx: &gpui_kit::App) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(self.share, Some(crate::computer::Share::Picking { .. })) {
+            return false;
+        }
         let home = self.shown.is_none();
         let comments = self.review.as_ref().filter(|_| !home);
         let comments = comments.is_some_and(|review| !review.read(cx).comments.is_empty());
@@ -1765,6 +1798,13 @@ impl App {
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
+        #[cfg(target_os = "macos")]
+        let (share, access) = (
+            self.share_button(working || self.panel_shown, cx),
+            self.share_options(cx),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (share, access): (Option<Button>, Option<Div>) = (None, None);
         let edge = match run.is_some_and(|run| run.asks) {
             true => theme.warning.opacity(0.5),
             false => theme.input,
@@ -1819,6 +1859,7 @@ impl App {
                                 false => theme.background,
                             })
                             .children(self.render_attached(cx))
+                            .children(access)
                             .child(self.render_field(cx).when(home, |this| this.min_h(px(64.))))
                             .child(
                                 h_flex()
@@ -1840,6 +1881,7 @@ impl App {
                                                 }),
                                             ),
                                     )
+                                    .children(share)
                                     .child(
                                         div().flex_1().min_w_0().overflow_hidden().children(doing),
                                     )

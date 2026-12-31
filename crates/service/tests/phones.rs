@@ -608,6 +608,56 @@ async fn a_phone_can_use_copilot_as_the_only_subscription() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_falls_back_for_new_runs_but_never_reroutes_a_saved_run_or_a_sent_draft() {
+    let mac = Mac::new(|_| says("Hello."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let run = app.create_run(&mac.web, "gpt-test", "Hello").await.unwrap();
+    let mut list = phone.follow("/remote/runs").await;
+    list.until(is("done")).await;
+    let asked = mac.brain.asked.lock().unwrap().len();
+
+    let path = mac.home.join("copilot.json");
+    std::fs::copy(mac.home.join("chatgpt.json"), &path).unwrap();
+    let chosen = "copilot/claude-test";
+    let defaults = Defaults {
+        model: Some(chosen.into()),
+        effort: None,
+    };
+    app.set_defaults(&defaults).unwrap();
+    let base = format!("/remote/runs/{}", run.id);
+    let changed = phone
+        .post(&format!("{base}/model"), json!({"model": chosen}))
+        .await;
+    assert_eq!(changed.status(), StatusCode::OK);
+    list.until(|line| (line["runs"][0]["model"] == chosen).then_some(()))
+        .await;
+
+    std::fs::remove_file(path).unwrap();
+    let offered = read(phone.get("/remote/models").await).await;
+    assert_eq!(
+        offered["model"],
+        runner_core::Provider::ChatGpt.default_model()
+    );
+    let draft = json!({"id": Uuid::now_v7().to_string(), "folder": null, "copy": false,
+                       "model": chosen, "text": "Start"});
+    let again = json!({"text": "Continue"});
+    for response in [
+        phone.post("/remote/runs", draft).await,
+        phone.post(&format!("{base}/messages"), again).await,
+    ] {
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let why = read(response).await["message"].clone();
+        assert!(why.as_str().unwrap().contains("GitHub Copilot"), "{why}");
+    }
+    let saved = app.watch_runs().recv().await.unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].model, chosen);
+    assert_eq!(app.defaults().unwrap().model(), chosen);
+    assert_eq!(mac.brain.asked.lock().unwrap().len(), asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_chooses_what_a_run_thinks_with() {
     let mac = Mac::new(|_| types("Hel", "lo."));
     let level = |effort: &str| json!({"effort": effort, "description": effort});

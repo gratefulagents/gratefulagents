@@ -1,4 +1,5 @@
-// The picker grants one filter. Never enumerate capture sources or switch filters.
+// The picker grants one fixed filter. Only an explicit desktop session may
+// enumerate sources, and its filter is built afresh for each image.
 #if __has_include(<AppKit/AppKit.h>)
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
@@ -18,10 +19,28 @@ static NSString *const uncertain = @"Input may already have reached the app. Che
 static NSString *const focus = @"Select the shared window and close any sheets or dialogs first.";
 static NSString *const secure = @"Can't send input to a secure or unverified field.";
 static NSString *const interrupted = @"You took over. View the window again before continuing.";
+static NSString *const desktopChanged = @"The desktop changed. View the display again before acting.";
+static NSString *const displayLost = @"The displays changed. Share the desktop again.";
+static NSString *const recording = @"To share the desktop, allow gratefulagents in System Settings → Privacy & Security → Screen & System Audio Recording, then reopen the app.";
+
+// Preflights only. The picker works without blanket screen-recording access.
+bool ga_window_recording(void) { return CGPreflightScreenCaptureAccess(); }
+bool ga_window_accessibility(void) { return AXIsProcessTrusted() && CGPreflightPostEventAccess(); }
+bool ga_window_listening(void) { return CGPreflightListenEventAccess(); }
 
 static void mainThread(dispatch_block_t block) {
     if (NSThread.isMainThread) block();
     else dispatch_sync(dispatch_get_main_queue(), block);
+}
+
+// Called only from the permission button in Settings.
+bool ga_desktop_request(void) {
+    if (GA_CAN_SHARE) {
+        __block bool granted;
+        mainThread(^{ granted = CGRequestScreenCaptureAccess(); });
+        return granted;
+    }
+    return false;
 }
 
 static BOOL sensitive(NSString *bundle, NSString *name) {
@@ -46,15 +65,25 @@ static BOOL excluded(NSRunningApplication *app) {
            sensitive(app.bundleIdentifier, app.localizedName);
 }
 
+static BOOL protectedTitle(NSString *title) {
+    if (!title.length) return NO;
+    for (NSString *part in @[@"password", @"bitwarden", @"proton pass", @"dashlane", @"lastpass", @"keepass",
+                             @"keychain", @"authentication", @"privacy & security", @"permission",
+                             @"verification code", @"sign in", @"passkey", @"unlock", @"security agent"]) {
+        if ([title rangeOfString:part options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
 typedef enum {
     GAView, GAClear, GAPoint, GACircle, GAHighlight, GAArrow,
-    GAMove, GAClick, GADrag, GAScroll, GAType, GAPress
+    GAMove, GAClick, GADrag, GAScroll, GAType, GAPress, GAOpen
 } Action;
 
 typedef struct {
     Action action;
-    BOOL foreground;
-    CGPoint start, end; // In window points, from its top left.
+    BOOL foreground, reviewed;
+    CGPoint start, end; // In points from the image's top left.
     CGMouseButton button;
     int count, dx, dy;
     CGKeyCode key;
@@ -141,14 +170,16 @@ static BOOL line(NSString *text, NSUInteger limit) {
     return YES;
 }
 
-static NSString *parse(NSDictionary *args, BOOL control, CGSize pixels, CGSize points, Step *s) {
+static NSString *parse(NSDictionary *args, BOOL control, BOOL desktop, CGSize pixels, CGSize points, Step *s) {
     if (![args isKindOfClass:NSDictionary.class]) return @"Expected a window action.";
     NSArray *actions = @[@"view", @"clear", @"point", @"circle", @"highlight", @"arrow",
-                         @"move", @"click", @"drag", @"scroll", @"type", @"press"];
+                         @"move", @"click", @"drag", @"scroll", @"type", @"press", @"open"];
     NSUInteger index = [actions indexOfObject:args[@"action"] ?: @""];
     if (index == NSNotFound) return @"Unknown window action.";
     s->action = (Action)index;
-    if (s->action >= GAMove && !control) return @"You shared this window for guidance only.";
+    if (args[@"display"] && (!desktop || s->action != GAView)) return @"Switch displays with a desktop view first.";
+    if (s->action == GAOpen && (!desktop || !control)) return @"Opening apps requires desktop control.";
+    if (s->action >= GAMove && !control) return @"You chose guidance only.";
     if (args[@"preview"] && ![args[@"preview"] isEqual:@NO]) return @"A preview can't send input.";
     id front = args[@"foreground"];
     if (front && CFGetTypeID((__bridge CFTypeRef)front) != CFBooleanGetTypeID())
@@ -159,8 +190,14 @@ static NSString *parse(NSDictionary *args, BOOL control, CGSize pixels, CGSize p
     if (pixels.width == 0 || number(args[@"width"]) != pixels.width || number(args[@"height"]) != pixels.height)
         return @"Use the width and height of the last window image.";
 
+    if (s->action == GAOpen) return line(args[@"app"], 80) ? nil : @"Give the exact name of an installed app.";
     if (s->action == GAPress) return keyChord(args[@"key"], s) ? nil : @"Unsupported key or shortcut.";
-    if (s->action == GAType) return line(args[@"text"], 2000) ? nil : @"Type one line of at most 2000 characters.";
+    if (s->action == GAType) {
+        id reviewed = args[@"reviewed"];
+        s->reviewed = desktop && reviewed && CFGetTypeID((__bridge CFTypeRef)reviewed) == CFBooleanGetTypeID()
+            && [reviewed boolValue];
+        return line(args[@"text"], 2000) ? nil : @"Type one line of at most 2000 characters.";
+    }
     BOOL pair = s->action == GADrag || s->action == GAHighlight || s->action == GAArrow;
     if (!point(args[@"x"], args[@"y"], pixels, points, &s->start) ||
         (pair && !point(args[@"x2"], args[@"y2"], pixels, points, &s->end)))
@@ -248,8 +285,10 @@ static NSPanel *panel(NSRect frame) {
     if (_label.length) {
         NSDictionary *style = @{NSForegroundColorAttributeName: NSColor.whiteColor,
                                 NSFontAttributeName: [NSFont systemFontOfSize:14 weight:NSFontWeightSemibold]};
-        CGFloat w = MIN(NSWidth(self.bounds), MIN(360, [_label sizeWithAttributes:style].width + 20));
-        CGFloat x = MAX(0, MIN(a.x - w/2, NSWidth(self.bounds) - w));
+        CGFloat w = MIN(360, [_label sizeWithAttributes:style].width + 20);
+        w = MIN(w, NSWidth(self.bounds));
+        CGFloat x = MIN(a.x - w/2, NSWidth(self.bounds) - w);
+        x = MAX(0, x);
         NSRect rect = NSMakeRect(x, a.y < 46 ? a.y + 14 : a.y - 44, w, 30);
         [NSColor.blackColor setFill];
         [[NSBezierPath bezierPathWithRoundedRect:rect xRadius:6 yRadius:6] fill];
@@ -258,11 +297,16 @@ static NSPanel *panel(NSRect frame) {
 }
 @end
 
+static NSString *openApp(NSString *name, NSString *(^check)(void));
+
+enum { MaxDisplays = 32 };
+
 GA_WINDOW_API
 @interface GAWindow : NSObject <SCContentSharingPickerObserver>
 @property (atomic) BOOL stopped;
 @property (readonly) NSString *name;
 @property (readonly) BOOL sent;
+@property (readonly) unsigned int displayCount;
 @end
 
 @implementation GAWindow {
@@ -274,6 +318,11 @@ GA_WINDOW_API
     CGWindowID _wid;
     pid_t _pid;
 
+    // Immutable from start. The main display comes first in Quartz order.
+    CGDirectDisplayID _displays[MaxDisplays];
+    CGRect _screens[MaxDisplays];
+    double _rotation[MaxDisplays];
+
     // Main thread only.
     NSPanel *_bar, *_guide, *_confirm;
     dispatch_semaphore_t _answer;
@@ -283,6 +332,8 @@ GA_WINDOW_API
     NSTimer *_timer;
 
     // One blocking step at a time.
+    unsigned int _display;
+    NSArray *_stack;
     CGSize _pixels, _points;
     NSData *_previous;
     CGRect _frame;
@@ -337,6 +388,40 @@ static CGRect bounds(NSDictionary *info) {
     _bar = nil;
 }
 
+- (CGRect)area {
+    return _displayCount ? _screens[_display] : bounds(self.info);
+}
+
+- (NSString *)desktopAccess {
+    if (self.stopped) return stopped;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    if (![session[(__bridge id)kCGSessionOnConsoleKey] boolValue] ||
+        ![session[(__bridge id)kCGSessionLoginDoneKey] boolValue] ||
+        [session[(__bridge id)kCGSessionUserIDKey] unsignedIntValue] != getuid() ||
+        [session[@"CGSSessionScreenIsLocked"] boolValue]) return @"The desktop is locked or no longer active.";
+    if (!ga_window_recording()) return recording;
+    if (_control && !ga_window_accessibility())
+        return @"To control the desktop, allow gratefulagents in System Settings → Privacy & Security → Accessibility.";
+    CGDirectDisplayID ids[MaxDisplays + 1];
+    unsigned int count = 0;
+    if (CGGetActiveDisplayList(MaxDisplays + 1, ids, &count) || count != _displayCount) return displayLost;
+    for (unsigned int i = 0; i < count; i++) {
+        if (ids[i] != _displays[i] || !CGRectEqualToRect(CGDisplayBounds(ids[i]), _screens[i]) ||
+            CGDisplayRotation(ids[i]) != _rotation[i]) return displayLost;
+    }
+    return nil;
+}
+
+- (NSString *)checkDesktop {
+    NSString *error = [self desktopAccess];
+    if (error) {
+        self.stopped = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{ [self stop]; });
+        return error;
+    }
+    return IsSecureEventInputEnabled() ? @"Finish secure input before sharing the desktop." : nil;
+}
+
 - (void)keyDown:(NSEvent *)event {
     if (event.isARepeat || CGEventGetIntegerValueField(event.CGEvent, kCGEventSourceUnixProcessID) == getpid())
         return;
@@ -352,6 +437,11 @@ static CGRect bounds(NSDictionary *info) {
         return;
     }
     [_guide setFrameOrigin:NSMakePoint(frame.origin.x, flip(CGRectGetMaxY(frame)))];
+    if (_displayCount) {
+        _guide.level = NSFloatingWindowLevel;
+        [_guide orderFrontRegardless];
+        return;
+    }
     // Keep marks directly above this window, not on top of other apps.
     [_guide orderWindow:NSWindowAbove relativeTo:_wid];
 }
@@ -376,7 +466,7 @@ static CGRect bounds(NSDictionary *info) {
     [_bar.contentView addSubview:label];
     NSButton *button = [NSButton buttonWithTitle:@"Stop" target:self action:@selector(stop)];
     button.frame = NSMakeRect(w + 21, 4, 75, 30);
-    button.toolTip = @"Stop sharing this window";
+    button.toolTip = _displayCount ? @"Stop sharing the desktop" : @"Stop sharing this window";
     [_bar.contentView addSubview:button];
     [_bar orderFrontRegardless];
 
@@ -386,17 +476,41 @@ static CGRect bounds(NSDictionary *info) {
         return e;
     }];
     // Don't ask for Input Monitoring just to offer a second way to stop.
-    if (CGPreflightListenEventAccess() || (_control && AXIsProcessTrusted())) {
+    if (ga_window_listening() || (_control && AXIsProcessTrusted())) {
         _globalKeys = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *e) {
             [weak keyDown:e];
         }];
     }
     _timer = [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *unused) {
         (void)unused;
+        if (weak.displayCount) {
+            if ([weak desktopAccess]) [weak stop];
+            else if (IsSecureEventInputEnabled()) [weak clear];
+            return;
+        }
         NSDictionary *info = [weak info];
         if (!info) [weak stop];
         else [weak placeGuide:bounds(info)];
     }];
+}
+
+- (NSString *)desktop:(BOOL)control {
+    _control = control;
+    _name = @"Desktop";
+    if (CGGetActiveDisplayList(0, NULL, &_displayCount) || !_displayCount || _displayCount > MaxDisplays)
+        return @"Couldn't identify the displays on this Mac.";
+    unsigned int count = 0;
+    if (CGGetActiveDisplayList(MaxDisplays, _displays, &count) || count != _displayCount) return displayLost;
+    for (unsigned int i = 0; i < count; i++) {
+        _screens[i] = CGDisplayBounds(_displays[i]);
+        _rotation[i] = CGDisplayRotation(_displays[i]);
+        if (CGRectIsEmpty(_screens[i])) return displayLost;
+    }
+    NSString *error = [self desktopAccess];
+    if (error) return error;
+    if (IsSecureEventInputEnabled()) return @"Finish secure input before sharing the desktop.";
+    mainThread(^{ [self showBar]; });
+    return nil;
 }
 
 - (void)finish:(SCContentFilter *)filter error:(NSString *)error {
@@ -499,15 +613,121 @@ static BOOL similar(NSData *before, NSData *now) {
     return NO;
 }
 
+// WindowServer, unlike SCShareableContent, guarantees front-to-back order.
+// Retain identities and bounds with the image, not titles or excluded windows.
+- (NSArray *)stackFor:(NSDictionary *)windows {
+    NSArray *list = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, 0));
+    if (!list) return nil;
+    NSMutableArray *stack = [NSMutableArray new];
+    __block NSRunningApplication *front;
+    mainThread(^{ front = NSWorkspace.sharedWorkspace.frontmostApplication; });
+    BOOL first = YES;
+    for (NSDictionary *info in list) {
+        NSNumber *pid = info[(__bridge id)kCGWindowOwnerPID];
+        if (pid.intValue == getpid() || [info[(__bridge id)kCGWindowLayer] intValue] ||
+            [info[(__bridge id)kCGWindowAlpha] doubleValue] <= 0) continue;
+        id geometry = info[(__bridge id)kCGWindowBounds];
+        CGRect rect = bounds(info);
+        if (!geometry || CGRectIsNull(rect) || !CGRectIntersectsRect(rect, self.area)) continue;
+        BOOL top = first;
+        first = NO;
+        NSNumber *wid = info[(__bridge id)kCGWindowNumber];
+        SCWindow *window = windows[wid];
+        if (!window || window.owningApplication.processID != pid.intValue || protectedTitle(info[(__bridge id)kCGWindowName]) ||
+            !CGRectEqualToRect(window.frame, rect) || ![info[(__bridge id)kCGWindowSharingState] intValue]) continue;
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue];
+        if (!app.localizedName.length || excluded(app) || app.terminated ||
+            ![app.bundleIdentifier isEqual:window.owningApplication.bundleIdentifier]) continue;
+        BOOL keys = top && ([front isEqual:app] || front.processIdentifier == getpid());
+        [stack addObject:@{@"id":wid, @"pid":pid, @"app":app, @"keys":@(keys),
+                           (__bridge id)kCGWindowIsOnscreen:@YES,
+                           (__bridge id)kCGWindowBounds:geometry}];
+    }
+    return stack;
+}
+
+- (NSString *)sources:(SCDisplay **)screen windows:(NSMutableDictionary *)windows {
+    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+    __block SCShareableContent *content;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+                                               completionHandler:^(SCShareableContent *result, NSError *error) {
+        if (!error) content = result;
+        dispatch_semaphore_signal(ready);
+    }];
+    if (![self wait:ready seconds:6]) return self.stopped ? stopped : @"macOS took too long to list windows.";
+    if (!content) {
+        mainThread(^{ [self stop]; });
+        return @"macOS couldn't list the desktop windows. Check Screen Recording and share again.";
+    }
+    for (SCDisplay *display in content.displays) {
+        if (display.displayID == _displays[_display] && CGRectEqualToRect(display.frame, self.area)) *screen = display;
+    }
+    if (!*screen) {
+        mainThread(^{ [self stop]; });
+        return displayLost;
+    }
+    for (SCWindow *window in content.windows) {
+        SCRunningApplication *app = window.owningApplication;
+        if (!window.windowID || !window.onScreen || window.windowLayer || app.processID <= 0 ||
+            app.processID == getpid() || !CGRectIntersectsRect(window.frame, self.area) ||
+            sensitive(app.bundleIdentifier, app.applicationName) || protectedTitle(window.title)) continue;
+        windows[@(window.windowID)] = window;
+    }
+    return [self checkDesktop];
+}
+
+// Never pass an empty inclusion list to a capture API. An empty display
+// still needs a frame so the user can open an app or switch displays.
+static id blankImage(size_t width, size_t height) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(NULL, width, height, 8, width * 4, space, kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    if (!ctx) return nil;
+    CGContextClearRect(ctx, CGRectMake(0, 0, (CGFloat)width, (CGFloat)height));
+    id image = CFBridgingRelease(CGBitmapContextCreateImage(ctx));
+    CGContextRelease(ctx);
+    return image;
+}
+
 - (NSString *)capture:(CGRect)frame png:(NSData **)png {
     if (self.stopped) return stopped;
-    if (_app.active && IsSecureEventInputEnabled()) return @"Finish secure input before sharing this window.";
+    SCContentFilter *filter = _filter;
+    NSMutableDictionary *windows = nil;
+    NSArray *stack = nil;
+    if (_displayCount) {
+        frame = self.area;
+        SCDisplay *screen = nil;
+        windows = [NSMutableDictionary new];
+        NSString *error = [self checkDesktop] ?: [self sources:&screen windows:windows];
+        if (error) return error;
+        stack = [self stackFor:windows];
+        if (!stack || (!png && ![_stack isEqual:stack])) return desktopChanged;
+        if (stack.count) {
+            NSMutableArray *include = [NSMutableArray new];
+            for (NSDictionary *item in stack) {
+                NSNumber *wid = item[@"id"];
+                SCWindow *window = windows[wid];
+                if (!window) return desktopChanged;
+                [include addObject:window];
+            }
+            filter = [[SCContentFilter alloc] initWithDisplay:screen includingWindows:include];
+            if (!filter || filter.includedWindows.count != include.count) return desktopChanged;
+            NSArray *ids = [stack valueForKey:@"id"];
+            for (SCWindow *window in filter.includedWindows) {
+                if (![ids containsObject:@(window.windowID)]) return desktopChanged;
+            }
+            filter.includeMenuBar = NO;
+        }
+    } else if (_app.active && IsSecureEventInputEnabled()) return @"Finish secure input before sharing this window.";
     if (CGRectIsNull(frame)) return @"Show the shared window and try again.";
     SCStreamConfiguration *config = [SCStreamConfiguration new];
-    CGFloat scale = MIN(MAX(1, _filter.pointPixelScale), MIN(1600 / frame.size.width, 1400 / frame.size.height));
+    CGFloat limit = MIN(1600 / frame.size.width, 1400 / frame.size.height);
+    CGFloat native = MAX(1, filter.pointPixelScale);
+    CGFloat scale = MIN(native, limit);
     config.width = (size_t)MAX(1, round(frame.size.width * scale));
     config.height = (size_t)MAX(1, round(frame.size.height * scale));
     config.ignoreShadowsSingleWindow = YES;
+    config.ignoreShadowsDisplay = YES;
     config.ignoreGlobalClipSingleWindow = YES;
     config.showsCursor = NO;
     config.includeChildWindows = NO;
@@ -515,29 +735,39 @@ static BOOL similar(NSData *before, NSData *now) {
     config.scalesToFit = YES;
     config.preservesAspectRatio = NO;
 
-    dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block id result;
-    __block NSInteger failure;
-    [SCScreenshotManager captureImageWithFilter:_filter configuration:config
-                             completionHandler:^(CGImageRef image, NSError *error) {
-        result = (__bridge id)image;
-        failure = error.code;
-        dispatch_semaphore_signal(ready);
-    }];
-    if (![self wait:ready seconds:6]) return self.stopped ? stopped : @"macOS took too long to capture the window.";
-    if (failure == SCStreamErrorUserStopped || failure == SCStreamErrorSystemStoppedStream) {
+    __block NSInteger failure = 0;
+    if (self.stopped) return stopped;
+    if (_displayCount && !stack.count) result = blankImage(config.width, config.height);
+    else {
+        dispatch_semaphore_t ready = dispatch_semaphore_create(0);
+        [SCScreenshotManager captureImageWithFilter:filter configuration:config
+                                 completionHandler:^(CGImageRef image, NSError *error) {
+            result = (__bridge id)image;
+            failure = error.code;
+            dispatch_semaphore_signal(ready);
+        }];
+        if (![self wait:ready seconds:6]) return self.stopped ? stopped : @"macOS took too long to capture the image.";
+    }
+    if (failure == SCStreamErrorUserStopped || failure == SCStreamErrorSystemStoppedStream ||
+        (_displayCount && failure == SCStreamErrorUserDeclined)) {
         mainThread(^{ [self stop]; });
     }
     if (self.stopped) return stopped;
-    if (_app.active && IsSecureEventInputEnabled()) return @"Finish secure input before sharing this window.";
+    if (_displayCount) {
+        NSString *error = [self checkDesktop];
+        if (error) return error;
+        if (![stack isEqual:[self stackFor:windows]]) return desktopChanged;
+    } else if (_app.active && IsSecureEventInputEnabled()) return @"Finish secure input before sharing this window.";
+    if (_displayCount && (failure || !result)) return @"macOS couldn't capture this display. Check Screen Recording and share again.";
     if (failure || !result)
         return @"macOS couldn't capture this window. Share it again or check Screen & System Audio Recording in Privacy & Security.";
-    if (!CGRectEqualToRect(frame, bounds(self.info))) return changed;
+    if (!CGRectEqualToRect(frame, self.area)) return changed;
     CGImageRef image = (__bridge CGImageRef)result;
     if (CGImageGetWidth(image) != config.width || CGImageGetHeight(image) != config.height)
         return @"macOS returned an unexpected window size.";
     NSData *pixels = sample(image);
-    if (!png) return similar(_previous, pixels) ? nil : changed;
+    if (!png) return similar(_previous, pixels) ? nil : (_displayCount ? desktopChanged : changed);
 
     NSMutableData *data = [NSMutableData data];
     CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)data,
@@ -548,6 +778,11 @@ static BOOL similar(NSData *before, NSData *now) {
     CFRelease(dest);
     if (!ok || !pixels) return @"Couldn't prepare the window image.";
     if (self.stopped) return stopped;
+    if (_displayCount) {
+        NSString *error = [self checkDesktop];
+        if (error) return error;
+        _stack = stack;
+    }
     _points = frame.size;
     _pixels = CGSizeMake(config.width, config.height);
     _previous = pixels;
@@ -621,6 +856,11 @@ static BOOL matches(id window, CGRect frame) {
 
 - (NSString *)check {
     if (self.stopped) return stopped;
+    if (_displayCount) {
+        NSString *error = [self checkDesktop];
+        if (error) return error;
+        if (excluded(_app)) return desktopChanged;
+    }
     if (IsSecureEventInputEnabled()) return secure;
     if (!CGRectEqualToRect(bounds(self.info), _frame)) return changed;
     CGEventSourceStateID hid = kCGEventSourceStateHIDSystemState;
@@ -632,9 +872,56 @@ static BOOL matches(id window, CGRect frame) {
     return self.stopped ? stopped : nil;
 }
 
+- (CGPoint)absolute:(CGPoint)p {
+    CGPoint origin = _displayCount ? self.area.origin : _frame.origin;
+    return CGPointMake(origin.x + p.x, origin.y + p.y);
+}
+
+- (NSDictionary *)at:(CGPoint)p {
+    for (NSDictionary *item in _stack) {
+        if (CGRectContainsPoint(bounds(item), p)) return item;
+    }
+    return nil;
+}
+
+// Chat may be covering the app after an approval. Look past only our ordinary
+// windows, never the Stop bar, a dialog, or another app missing from the image.
+- (BOOL)desktopHit:(CGPoint)p {
+    if ([[self at:p][@"id"] unsignedIntValue] != _wid) return NO;
+    __block NSInteger hit = 0;
+    mainThread(^{
+        CGPoint point = NSMakePoint(p.x, flip(p.y));
+        for (NSUInteger i = 0; i <= NSApp.windows.count; i++) {
+            hit = [NSWindow windowNumberAtPoint:point belowWindowWithWindowNumber:hit];
+            if (hit <= 0 || hit == self->_wid) break;
+            NSWindow *own = [NSApp windowWithWindowNumber:hit];
+            if (!own || own.level != 0 || [own isKindOfClass:NSPanel.class]) break;
+        }
+    });
+    return hit == _wid;
+}
+
+- (NSString *)target:(Step)s {
+    BOOL keys = s.action == GAType || s.action == GAPress;
+    CGPoint p = [self absolute:s.start];
+    NSDictionary *item = keys ? _stack.firstObject : [self at:p];
+    if (keys && ![item[@"keys"] boolValue]) return @"Focus an app on this display and view it again before sending keys.";
+    if (!item) return @"Choose a visible, ordinary app window on this display.";
+    _wid = [item[@"id"] unsignedIntValue];
+    _pid = [item[@"pid"] intValue];
+    _app = item[@"app"];
+    _frame = bounds(item);
+    if (!keys && (![self desktopHit:p] || (s.action == GADrag && ![self desktopHit:[self absolute:s.end]])))
+        return @"That point is covered or outside the original window. View the display again.";
+    return [self check];
+}
+
 - (NSString *)prepare:(Step)s {
     if (self.stopped) return stopped;
-    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) {
+    if (_displayCount) {
+        NSString *problem = [self target:s];
+        if (problem) return problem;
+    } else if (!ga_window_accessibility()) {
         mainThread(^{
             if (self.stopped) return;
             if (!AXIsProcessTrusted()) {
@@ -651,9 +938,12 @@ static BOOL matches(id window, CGRect frame) {
     if (!_axWindow) return @"Can't identify a single standard window. Move it clear of other windows or use guidance.";
     error = [self check];
     if (error) return error;
-    if (s.foreground && (!_app.active || ![_axWindow isEqual:attribute(_axApp, kAXFocusedWindowAttribute)])) {
+    BOOL desktopKeys = _displayCount && (s.action == GAType || s.action == GAPress);
+    if (desktopKeys && ![_axWindow isEqual:attribute(_axApp, kAXFocusedWindowAttribute)]) return focus;
+    if ((s.foreground || desktopKeys) && (!_app.active || ![_axWindow isEqual:attribute(_axApp, kAXFocusedWindowAttribute)])) {
         mainThread(^{
             if ([self check]) return;
+            if (desktopKeys && !NSApp.active) return;
             if (NSApp.active) {
                 [NSApp yieldActivationToApplication:self->_app];
                 [self->_app activateFromApplication:NSRunningApplication.currentApplication options:0];
@@ -661,7 +951,7 @@ static BOOL matches(id window, CGRect frame) {
         });
         error = [self check];
         if (error) return error;
-        AXUIElementPerformAction(element(_axWindow), kAXRaiseAction);
+        if (!desktopKeys) AXUIElementPerformAction(element(_axWindow), kAXRaiseAction);
         [NSThread sleepForTimeInterval:0.18];
     }
     // Recheck what the user approved after any focus and layout changes.
@@ -680,11 +970,12 @@ static BOOL matches(id window, CGRect frame) {
         _field = field;
     } else {
         if (!CGRectContainsPoint(_frame, p)) return changed;
+        if (_displayCount && ![self desktopHit:p]) return desktopChanged;
         AXUIElementRef hit = NULL;
         AXUIElementCopyElementAtPosition(element(_axApp), (float)p.x, (float)p.y, &hit);
         if (![self safeElement:CFBridgingRelease(hit)]) return secure;
     }
-    if (s.foreground) {
+    if (s.foreground || (_displayCount && keys)) {
         __block BOOL front;
         mainThread(^{
             front = [self->_app isEqual:NSWorkspace.sharedWorkspace.frontmostApplication] &&
@@ -712,7 +1003,8 @@ static BOOL matches(id window, CGRect frame) {
         body.wantsLayer = YES;
         body.layer.cornerRadius = 12;
         body.layer.backgroundColor = NSColor.windowBackgroundColor.CGColor;
-        NSTextField *title = [NSTextField labelWithString:[NSString stringWithFormat:@"Type this in %@?", self.name]];
+        NSString *name = self->_displayCount ? self->_app.localizedName : self.name;
+        NSTextField *title = [NSTextField labelWithString:[NSString stringWithFormat:@"Type this in %@?", name]];
         title.font = [NSFont boldSystemFontOfSize:15];
         title.frame = NSMakeRect(18, 196, 424, 22);
         [body addSubview:title];
@@ -748,7 +1040,7 @@ static BOOL matches(id window, CGRect frame) {
 }
 
 - (NSString *)keys:(Step)s text:(NSString *)text source:(CGEventSourceRef)source {
-    if (s.action == GAType) {
+    if (s.action == GAType && !s.reviewed) {
         NSString *error = [self guard:s at:CGPointZero] ?: [self confirm:text];
         if (error) return error;
     }
@@ -799,8 +1091,8 @@ static BOOL matches(id window, CGRect frame) {
 }
 
 - (NSString *)mouse:(Step)s source:(CGEventSourceRef)source {
-    CGPoint a = CGPointMake(_frame.origin.x + s.start.x, _frame.origin.y + s.start.y);
-    CGPoint b = CGPointMake(_frame.origin.x + s.end.x, _frame.origin.y + s.end.y);
+    CGPoint a = [self absolute:s.start];
+    CGPoint b = [self absolute:s.end];
     NSString *error;
     if (s.action == GADrag && (error = [self guard:s at:b])) return error;
     for (int click = 1; click <= MAX(1, s.count); click++) {
@@ -848,7 +1140,7 @@ static BOOL matches(id window, CGRect frame) {
 
 - (void)draw:(Step)s label:(NSString *)label {
     [self clear];
-    if (self.stopped || s.action == GAClear || s.action == GAType || s.action == GAPress) return;
+    if (self.stopped || s.action == GAClear || s.action >= GAType) return;
     // Indicate the target without moving the user's real pointer.
     if (s.action >= GAMove) s.action = s.action == GADrag ? GAArrow : GAPoint;
     NSRect rect = {CGPointZero, _frame.size};
@@ -859,7 +1151,7 @@ static BOOL matches(id window, CGRect frame) {
     _guide.ignoresMouseEvents = YES;
     _guide.hasShadow = NO;
     _guide.contentView = view;
-    [self placeGuide:bounds(self.info)];
+    [self placeGuide:self.area];
 }
 
 - (NSString *)step:(NSDictionary *)args png:(NSData **)png {
@@ -867,15 +1159,36 @@ static BOOL matches(id window, CGRect frame) {
     _started = NSProcessInfo.processInfo.systemUptime;
     if (self.stopped) return stopped;
     Step s = {0};
-    NSString *error = parse(args, _control, _pixels, _points, &s);
+    NSString *error = parse(args, _control, _displayCount != 0, _pixels, _points, &s);
     if (error) return error;
-    _frame = bounds(self.info);
-    if (s.action == GAView) return [self capture:_frame png:png];
+    if (_displayCount && (error = [self checkDesktop])) return error;
+    if (s.action == GAView) {
+        unsigned int old = _display;
+        if (args[@"display"]) {
+            double index = number(args[@"display"]);
+            if (!(index >= 1 && index <= _displayCount && index == trunc(index))) return @"Choose an available display number.";
+            _display = (unsigned int)index - 1;
+            if (old != _display) mainThread(^{ [self clear]; });
+        }
+        error = [self capture:self.area png:png];
+        if (error) _display = old;
+        return error;
+    }
+    _frame = self.area;
     if (s.action != GAClear && (!_previous || !CGSizeEqualToSize(_frame.size, _points))) return changed;
     BOOL pointer = s.action >= GAMove && s.action <= GAScroll;
     NSString *label = pointer ? [args[@"action"] capitalizedString] : s.action == GAPoint ? args[@"label"] : nil;
     mainThread(^{ [self draw:s label:label]; });
-    if (s.action >= GAMove) {
+    if (s.action == GAOpen) {
+        _previous = nil;
+        error = openApp(args[@"app"], ^NSString *{
+            NSString *problem = [self checkDesktop];
+            if (!problem) self->_sent = YES;
+            return problem;
+        });
+        if (error) return error;
+        [NSThread sleepForTimeInterval:0.30];
+    } else if (s.action >= GAMove) {
         if (pointer) {
             [NSThread sleepForTimeInterval:0.30];
             // Remove the cue before checking the real window under this point.
@@ -893,11 +1206,11 @@ static BOOL matches(id window, CGRect frame) {
         }
         _axWindow = _axApp = _field = nil;
         _previous = nil;
-        if (s.foreground && error == interrupted) mainThread(^{ [self stop]; });
+        if ((_displayCount || s.foreground) && error == interrupted) mainThread(^{ [self stop]; });
         if (error) return error;
         [NSThread sleepForTimeInterval:0.16];
     }
-    return [self capture:bounds(self.info) png:png];
+    return [self capture:self.area png:png];
 }
 @end
 
@@ -912,7 +1225,7 @@ static void *fail(char **error, NSString *message) {
 
 // No Launch Services name search: match the actual filename, including case,
 // and don't substitute a running copy from somewhere else.
-static NSString *openApp(NSString *name) {
+static NSString *openApp(NSString *name, NSString *(^check)(void)) {
     if (!line(name, 80) || [name hasPrefix:@"."] || [name hasPrefix:@"-"] || [name containsString:@"/"] ||
         [name containsString:@":"] || [name containsString:@"\\"])
         return @"Give just the installed app's name, not a path or URL.";
@@ -925,6 +1238,19 @@ static NSString *openApp(NSString *name) {
         if (![entries containsObject:file]) continue;
         if (url) return @"There is more than one app with that name.";
         url = [NSURL fileURLWithPath:[dir stringByAppendingPathComponent:file] isDirectory:YES];
+    }
+    // In a desktop share an already running app (e.g. Finder) can have a
+    // different display name or location. Only activate it, never open its URL.
+    NSRunningApplication *running = nil;
+    if (!url && check) {
+        __block NSArray *apps;
+        mainThread(^{ apps = NSWorkspace.sharedWorkspace.runningApplications; });
+        for (NSRunningApplication *app in apps) {
+            if (![app.localizedName isEqual:name] || app.terminated || excluded(app)) continue;
+            if (running) return @"There is more than one app with that name.";
+            running = app;
+            url = app.bundleURL;
+        }
     }
     if (!url) return @"No app with that exact name was found in Applications or Utilities.";
     NSNumber *local;
@@ -941,8 +1267,22 @@ static NSString *openApp(NSString *name) {
 
     dispatch_semaphore_t ready = dispatch_semaphore_create(0);
     __block BOOL opened;
+    __block NSString *problem;
     mainThread(^{
+        if (running && (running.terminated || excluded(running) || ![running.bundleIdentifier isEqual:bundle.bundleIdentifier])) {
+            problem = @"The app is no longer available.";
+            return;
+        }
+        if (check && (problem = check())) return;
+        if (running) {
+            if (GA_CAN_SHARE) [NSApp yieldActivationToApplication:running];
+            opened = [running activateWithOptions:0];
+            dispatch_semaphore_signal(ready);
+            return;
+        }
         NSWorkspaceOpenConfiguration *config = NSWorkspaceOpenConfiguration.configuration;
+        config.activates = YES;
+        config.createsNewApplicationInstance = NO;
         config.allowsRunningApplicationSubstitution = NO;
         config.addsToRecentItems = NO;
         config.promptsUserIfNeeded = NO;
@@ -952,6 +1292,7 @@ static NSString *openApp(NSString *name) {
             dispatch_semaphore_signal(ready);
         }];
     });
+    if (problem) return problem;
     if (dispatch_semaphore_wait(ready, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)))
         return @"macOS hasn't confirmed that the app opened. Check before trying again.";
     return opened ? nil : @"macOS couldn't open this app.";
@@ -961,7 +1302,7 @@ bool ga_window_open(const char *name, char **error) {
     @autoreleasepool {
         if (error) *error = NULL;
         NSString *problem = NSThread.isMainThread ? @"Can't wait for an app on the main thread."
-            : openApp(name && strnlen(name, 256) < 256 ? [NSString stringWithUTF8String:name] : nil);
+            : openApp(name && strnlen(name, 256) < 256 ? [NSString stringWithUTF8String:name] : nil, nil);
         if (problem) fail(error, problem);
         return !problem;
     }
@@ -973,6 +1314,28 @@ bool ga_window_available(void) {
             [SCContentFilter instancesRespondToSelector:@selector(includedWindows)];
     }
     return false;
+}
+
+void *ga_desktop_start(bool control, char **error) {
+    @autoreleasepool {
+        if (error) *error = NULL;
+        if (GA_CAN_SHARE) {
+            if (!ga_window_available() || !SCShareableContent.class)
+                return fail(error, @"macOS desktop sharing isn't available.");
+            if (atomic_exchange(&busy, true)) return fail(error, @"Finish the current share first.");
+            GAWindow *session = [GAWindow new];
+            NSString *problem = [session desktop:control];
+            if (!problem) return (__bridge_retained void *)session;
+            atomic_store(&busy, false);
+            return fail(error, problem);
+        }
+        return fail(error, @"Desktop sharing needs macOS 15.2 or later.");
+    }
+}
+
+unsigned int ga_desktop_displays(void *window) {
+    if (GA_CAN_SHARE) return [(__bridge GAWindow *)window displayCount];
+    return 0;
 }
 
 void *ga_window_pick(bool control, char **error) {
@@ -1038,13 +1401,16 @@ unsigned char *ga_window_step(void *window, const char *json, size_t *length, ch
             @synchronized (session) {
                 NSData *png;
                 NSString *problem = [session step:args png:&png];
-                if (session.stopped) problem = stopped;
+                if (!problem && session.stopped) problem = stopped;
                 if (problem) {
                     if (session.sent) problem = [NSString stringWithFormat:@"%@ %@", problem, uncertain];
                     return fail(error, problem);
                 }
                 unsigned char *copy = malloc(png.length);
-                if (!copy) return fail(error, session.sent ? uncertain : @"Couldn't copy the window image.");
+                if (!copy) {
+                    if (session.displayCount) ga_window_stop(window);
+                    return fail(error, session.sent ? uncertain : @"Couldn't copy the window image.");
+                }
                 *length = png.length;
                 memcpy(copy, png.bytes, *length);
                 return copy;

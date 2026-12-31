@@ -114,7 +114,7 @@ impl Account {
         self.login.as_ref().is_some_and(|login| login.signed_in)
     }
 
-    fn kept_here(&self) -> bool {
+    pub(crate) fn kept_here(&self) -> bool {
         matches!(self.sharing, Sharing::Other | Sharing::Kept(_))
     }
 
@@ -778,6 +778,26 @@ impl TokenSource for ServerTokens {
         )
     }
 
+    fn check_signed_in(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async {
+            if self.state.is_some() {
+                return self.signed_in();
+            }
+            if has_login(&self.login).await {
+                return true;
+            }
+            // In the background an access-only copy can outlive a sign-out,
+            // or not exist yet. Ask for status, not an access token.
+            let check = self.client.login(self.login.provider());
+            match tokio::time::timeout(Duration::from_secs(2), check).await {
+                Ok(Ok(status)) => status.signed_in,
+                Ok(Err(error)) if error.code == Code::NotFound => false,
+                Ok(Err(error)) if !error.code.is_transient() => self.login.is_signed_in(),
+                _ => self.login.is_kept(),
+            }
+        })
+    }
+
     fn copilot_limits(&self) -> Pin<Box<dyn Future<Output = Result<api::Allowance>> + Send + '_>> {
         Box::pin(async { Ok(self.client.limits(Provider::Copilot).await?) })
     }
@@ -935,6 +955,39 @@ mod tests {
                 _ => None,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_phone_checks_the_copilot_sign_in_not_the_last_session_on_disk() {
+        let fixture = Fixture::new([]).await;
+        let server = service::Server {
+            address: fixture.server.url().into(),
+            install_token: fixture.server.install_token().into(),
+        };
+        let provider = Provider::Copilot;
+        let login = fixture.service.login(provider);
+        let tokens = tokens_from(&server, login).unwrap();
+        let client = fixture.server.client();
+        let grant = PushLogin {
+            access_token: "copilot-session".into(),
+            refresh_token: "github-grant".into(),
+            id_token: None,
+            expires_at: FAR_OFF,
+            account_id: None,
+        };
+        client.push_login(provider, &grant).await.unwrap();
+        assert!(tokens.check_signed_in().await);
+        assert!(!login.is_kept(), "checking must not fetch a session");
+
+        tokens.access_token(None).await.unwrap();
+        assert!(login.is_kept());
+        client.delete_login(provider).await.unwrap();
+        assert!(!tokens.check_signed_in().await);
+
+        // An independent sign-in here still works without one on the server.
+        let path = fixture.home.path().join("copilot.json");
+        std::fs::write(path, serde_json::to_vec(&grant).unwrap()).unwrap();
+        assert!(tokens.check_signed_in().await);
     }
 
     #[tokio::test]

@@ -260,7 +260,7 @@ impl Login {
         let result = if recently_failed {
             Err(Refresh::Failed("waiting to retry".into()))
         } else {
-            self.refresh(&tokens).await
+            self.refresh(&tokens, rejected).await
         };
         match result {
             Ok(fresh) => {
@@ -384,10 +384,15 @@ impl Login {
     }
 
     /// Exchange the refresh token with its issuer.
-    async fn refresh(&self, tokens: &Tokens) -> Result<Tokens, Refresh> {
+    async fn refresh(
+        &self,
+        tokens: &Tokens,
+        rejected: Option<RejectedToken>,
+    ) -> Result<Tokens, Refresh> {
         let fresh = match &self.issuer {
             Issuer::Copilot(http) => {
-                let mut fresh = copilot::refresh(http, &tokens.refresh)
+                let refused = (tokens.expires_at == 0).then(|| RejectedToken::of(&tokens.access));
+                let mut fresh = copilot::refresh(http, &tokens.refresh, refused.or(rejected))
                     .await
                     .map_err(|error| {
                         // Neither logs nor callers should see the issuer's response body.
@@ -544,6 +549,41 @@ mod tests {
         }
     }
 
+    fn copilot_login(http: SequencedHttpClient) -> Login {
+        let key = TokenKey::from_base64("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=").unwrap();
+        Login {
+            issuer: Issuer::Copilot(DynHttpClient::new(http)),
+            sealer: Sealer::new(&key).unwrap(),
+            refreshing: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn copilot_rejects_refused_and_expiring_sessions() {
+        let mut old = Tokens {
+            access: "rejected".into(),
+            refresh: "private-grant".into(),
+            expires_at: super::now() + 3600,
+            account_id: None,
+        };
+        let cached = r#"{"token":"rejected","expires_at":4102444800}"#;
+        let brief = serde_json::json!({"token": "brief", "expires_at": super::now() + 30});
+        let login = copilot_login(SequencedHttpClient::new([
+            MockHttpResponse::success(cached),
+            MockHttpResponse::success(cached),
+            MockHttpResponse::success(brief.to_string()),
+        ]));
+        let bad = runner_core::RejectedToken::of(&old.access);
+        let refused = login.refresh(&old, Some(bad)).await;
+        assert!(matches!(refused, Err(Refresh::Failed(_))));
+        // The next caller may not know about the rejection.
+        old.expires_at = 0;
+        let retry = login.refresh(&old, None).await;
+        assert!(matches!(retry, Err(Refresh::Failed(_))));
+        let short = login.refresh(&old, None).await;
+        assert!(matches!(short, Err(Refresh::Failed(_))));
+    }
+
     #[tokio::test]
     async fn copilot_renews_the_session_without_lending_the_grant() {
         let http = SequencedHttpClient::new([
@@ -551,19 +591,14 @@ mod tests {
             MockHttpResponse::error(StatusCode::SERVICE_UNAVAILABLE, "private-grant"),
             MockHttpResponse::error(StatusCode::UNAUTHORIZED, "private-grant"),
         ]);
-        let key = TokenKey::from_base64("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=").unwrap();
-        let login = Login {
-            issuer: Issuer::Copilot(DynHttpClient::new(http.clone())),
-            sealer: Sealer::new(&key).unwrap(),
-            refreshing: Default::default(),
-        };
+        let login = copilot_login(http.clone());
         let old = Tokens {
             access: "expired".into(),
             refresh: "private-grant".into(),
             expires_at: 0,
             account_id: Some("account".into()),
         };
-        let Ok(fresh) = login.refresh(&old).await else {
+        let Ok(fresh) = login.refresh(&old, None).await else {
             panic!("expected a new session");
         };
         assert_eq!(fresh.refresh, old.refresh);
@@ -572,11 +607,11 @@ mod tests {
         assert_eq!(access.account_id, old.account_id);
         assert_eq!(access.expires_at, 4_102_444_800);
         assert!(matches!(
-            login.refresh(&fresh).await,
+            login.refresh(&fresh, None).await,
             Err(Refresh::Failed(why)) if !why.contains(&old.refresh)
         ));
         assert!(matches!(
-            login.refresh(&fresh).await,
+            login.refresh(&fresh, None).await,
             Err(Refresh::Refused(why)) if !why.contains(&old.refresh)
         ));
         let requests = http.requests();

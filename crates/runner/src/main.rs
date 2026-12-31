@@ -251,6 +251,7 @@ fn run_model(service: &Service, requested: Option<String>) -> Result<String> {
             .available_model(service.defaults()?.model())
             .to_owned(),
     };
+    ensure!(model::valid_id(&model), "Choose a model.");
     let provider = Provider::for_model(&model);
     ensure!(
         service.signed_in(provider),
@@ -667,6 +668,7 @@ mod tests {
             Provider::Copilot.default_model()
         );
         assert_eq!(run_model(&service, Some(copilot.into()))?, copilot);
+        assert!(run_model(&service, Some("copilot/".into())).is_err());
         assert!(run_model(&service, Some("claude-test".into())).is_err());
         service.shutdown().await;
         Ok(())

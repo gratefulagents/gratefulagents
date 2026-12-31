@@ -1535,6 +1535,17 @@ pub async fn copilot_lends_only_the_session_to_its_own_pod(subject: &impl Subjec
         code(client.push_login(Copilot, &wrong).await),
         Code::BadRequest
     );
+    for secret in [GRANT, pushed.access_token.as_str()] {
+        let wrong = PushLogin {
+            account_id: Some(format!(" {secret} ")),
+            ..pushed.clone()
+        };
+        assert!(!format!("{wrong:?}").contains(secret));
+        assert_eq!(
+            code(client.push_login(Copilot, &wrong).await),
+            Code::BadRequest
+        );
+    }
     assert_eq!(code(client.limits(Copilot).await), Code::SignedOut);
     client.push_login(Copilot, &pushed).await.unwrap();
     assert!(client.login(Copilot).await.unwrap().signed_in);
@@ -1795,6 +1806,10 @@ pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
             id: "7".into(),
             ..new_run("x")
         },
+        NewRun {
+            model: "copilot/".into(),
+            ..new_run("x")
+        },
     ] {
         assert_eq!(code(app.create_run(&bad).await), Code::BadRequest);
     }
@@ -1873,6 +1888,8 @@ pub async fn a_run_gets_another_name_and_model(subject: &impl Subject) {
         title(" \n "),
         model(" "),
         model("gpt 5"),
+        model(" copilot/ "),
+        model("copilot/nested/model"),
         effort("very high"),
     ] {
         assert_eq!(code(app.change_run(&run.id, &bad).await), Code::BadRequest);
