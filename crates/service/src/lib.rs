@@ -485,21 +485,23 @@ impl Service {
         }
         self.0.close_window(run);
         let at_work = lock(&self.0.running).get(run).cloned();
+        // A cancelled turn can finish before our next query. One Stop must
+        // not also stop the commands it left running.
+        let before = self.0.db.run(run).await;
         if let Some(running) = &at_work {
             running.cancel.cancel();
         }
         // Nothing works on a run that is asking, so start an agent that has
         // been told to stop: it records how the run ended.
-        let asked = self.0.db.stop_asking(run).await?;
-        if let Some(run) = &asked {
+        if let Some(run) = self.0.db.stop_asking(run).await? {
             let stop = CancellationToken::new();
             stop.cancel();
-            self.launch(run, stop);
+            self.launch(&run, stop);
+            return Ok(());
         }
         // Its turn is over once it says so, though its agent may not be gone
         // yet: Stop is then for what it left running.
-        let now = self.0.db.run(run).await?;
-        let rests = asked.is_none() && now.is_some_and(|now| now.status != Status::Running);
+        let rests = before?.is_some_and(|r| !matches!(r.status, Status::Running | Status::Asking));
         let commands = lock(&self.0.commands).get(run).cloned();
         let Some(commands) = commands.filter(|_| rests) else {
             return Ok(());
