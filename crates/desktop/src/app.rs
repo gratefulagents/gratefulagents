@@ -582,6 +582,9 @@ impl App {
 
     /// Draw again if a time that is shown has changed.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tells(cx) && self.opened.is_none() && self.output.is_none() {
+            self.refresh_pulls(cx);
+        }
         let at_work = self
             .shown_run(cx)
             .is_some_and(|run| run.status == Status::Running);

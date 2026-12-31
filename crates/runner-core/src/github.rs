@@ -21,6 +21,31 @@ pub const SITE: &str = "https://github.com";
 /// Where GitHub's API is.
 pub const API: &str = "https://api.github.com";
 
+/// An owner and repository name, safe to use as two URL path segments.
+pub fn repository(name: &str) -> bool {
+    let Some((owner, repo)) = name.split_once('/') else {
+        return false;
+    };
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+    (1..=39).contains(&owner.len())
+        && owner.bytes().all(plain)
+        && (1..=100).contains(&repo.len())
+        && !matches!(repo, "." | "..")
+        && repo.bytes().all(|b| plain(b) || matches!(b, b'.' | b'_'))
+}
+
+/// Only a pull request's own page, not a URL that happens to contain one.
+pub fn pull_link(url: &str) -> Option<(&str, u64)> {
+    let (repo, number) = url
+        .strip_prefix(SITE)?
+        .strip_prefix('/')?
+        .rsplit_once("/pull/")?;
+    if !repository(repo) || !matches!(number.as_bytes(), [b'1'..=b'9', ..]) {
+        return None;
+    }
+    Some((repo, number.parse().ok()?))
+}
+
 /// How long GitHub has to answer.
 const TIME: Duration = Duration::from_secs(15);
 /// How many repositories are read at a time, the most GitHub gives.
@@ -135,7 +160,21 @@ pub struct Pull {
     pub number: u64,
     /// Its page.
     pub html_url: String,
+    pub title: String,
+    pub state: PullState,
+    #[serde(default)]
+    pub draft: bool,
+    /// Included when read by number, not when listed by branch.
+    #[serde(default)]
+    pub merged: bool,
     pub head: PullHead,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PullState {
+    Open,
+    Closed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -293,6 +332,23 @@ impl Api {
         let path = format!("/repos/{name}/pulls?state=open&head={owner}:{head}");
         let (pulls, _): (Vec<Pull>, _) = self.get(&path, token).await?;
         Ok(pulls.into_iter().next())
+    }
+
+    /// A particular pull request, even after a merge or branch deletion.
+    pub async fn pull(&self, token: &str, name: &str, number: u64) -> Result<Pull, Problem> {
+        if !repository(name) || number == 0 {
+            return Err(away("not a pull request address."));
+        }
+        let path = format!("/repos/{name}/pulls/{number}");
+        let (pull, _): (Pull, _) = self.get(&path, token).await?;
+        if pull.number != number
+            || !pull
+                .html_url
+                .eq_ignore_ascii_case(&format!("{SITE}/{name}/pull/{number}"))
+        {
+            return Err(away("its answer names another pull request."));
+        }
+        Ok(pull)
     }
 
     /// How the checks of the commit `sha` on the repository `name` stand.
@@ -479,9 +535,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reading_a_pull_by_number_works_after_the_branch_is_gone() {
+        let body = r#"{"number":12,"html_url":"https://github.com/Acme/Web/pull/12",
+                       "title":"Fix February","state":"closed","draft":false,"merged":true,
+                       "head":{"sha":"abc123","repo":null}}"#;
+        let (api, request) = asked(reply("200 OK", "", body)).await;
+        let pull = api.pull("", "acme/web", 12).await.unwrap();
+        assert_eq!(pull.title, "Fix February");
+        assert_eq!(pull.state, PullState::Closed);
+        assert!(pull.merged);
+        assert!(
+            request
+                .await
+                .unwrap()
+                .starts_with("GET /repos/acme/web/pulls/12 ")
+        );
+        let (api, _) = asked(reply("200 OK", "", body)).await;
+        assert!(api.pull("", "acme/other", 12).await.is_err());
+    }
+
+    #[tokio::test]
     async fn a_pull_request_is_opened_and_its_checks_told() {
         // As GitHub documents it: https://docs.github.com/en/rest/pulls/pulls
         let body = r#"{"number": 12, "html_url": "https://github.com/acme/web/pull/12",
+                       "title": "Fix the leap year", "draft": false,
                        "state": "open", "head": {"ref": "fix", "sha": "abc123"}}"#;
         let (api, request) = asked(reply("201 Created", "", body)).await;
         let new = NewPull {
