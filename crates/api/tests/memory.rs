@@ -138,7 +138,9 @@ async fn drive(client: RunnerClient, http: DynHttpClient, workspace: PathBuf, ru
         },
         tools: Tools {
             outputs: workspace.join(".outputs"),
-            reviewer: runner_core::review::folder(&workspace).await.unwrap(),
+            reviewer: runner_core::review::guidance(&workspace, None)
+                .await
+                .unwrap(),
             workspace,
             commands: Default::default(),
             sandbox: None,

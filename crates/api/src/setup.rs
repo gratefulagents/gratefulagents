@@ -35,6 +35,9 @@ pub struct Setup {
     /// The standing instructions, for every project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    /// Personal instructions for tool reviews only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillFiles>,
     /// The user's own servers, as `mcp.json` has them.
@@ -80,13 +83,15 @@ pub struct SetupStatus {
     pub signed_in: Vec<String>,
 }
 
-/// The user's setup as a runner gets it: what its agent may be told, and
+/// The user's setup as a runner gets it: what its agent and reviewer may be told, and
 /// nothing that signs a server in. A whole [`Server`] never goes to a pod: a
 /// key can be written straight into its headers, address, args or `env`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RunnerSetup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillFiles>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -141,6 +146,7 @@ impl RunnerSetup {
         });
         Self {
             instructions: setup.instructions.clone(),
+            reviewer: setup.reviewer.clone(),
             skills: setup.skills.clone(),
             servers: servers.collect(),
             values: values.keys().cloned().collect(),
@@ -222,6 +228,9 @@ impl Setup {
     /// This setup, or what is wrong with it.
     pub fn checked(self) -> Result<Self> {
         let bad = |message: String| Error::new(Code::BadRequest, message);
+        if let Some(text) = &self.reviewer {
+            runner_core::review::check_settings(text).map_err(|error| bad(error.to_string()))?;
+        }
         for (name, server) in &self.servers {
             mcp::check_name(name).map_err(|error| bad(format!("{error:#}")))?;
             server

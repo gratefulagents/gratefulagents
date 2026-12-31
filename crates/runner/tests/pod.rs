@@ -906,9 +906,22 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_folder_can_review_cloud_commands_and_github_writes() {
+async fn personal_and_folder_instructions_reach_cloud_command_and_github_reviews() {
     let world = World::new().await;
     world.lend_github(GITHUB);
+    let personal = "Check the target of each push.";
+    world
+        .server
+        .client()
+        .push_setup(&PushSetup {
+            setup: Setup {
+                reviewer: Some(personal.into()),
+                ..Setup::default()
+            },
+            values: Default::default(),
+        })
+        .await
+        .unwrap();
     let source = world.path("source-private");
     let policy = "Do not create the branch experiment.";
     std::fs::create_dir(source.join(".grateful")).unwrap();
@@ -934,10 +947,12 @@ async fn a_folder_can_review_cloud_commands_and_github_writes() {
     assert!(events.iter().any(|event| matches!(event, Event::ToolResult { output, .. } if output.contains("Branch not allowed."))));
     let requests = world.model.requests();
     assert_eq!(requests.len(), 4);
-    assert!(!requests[0].contains(policy));
-    assert!(requests[1].contains(policy));
-    assert!(requests[2].contains(policy));
-    assert!(!requests[3].contains(policy));
+    for text in [personal, policy] {
+        assert!(!requests[0].contains(text));
+        assert!(requests[1].contains(text));
+        assert!(requests[2].contains(text));
+        assert!(!requests[3].contains(text));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1263,6 +1278,7 @@ async fn a_cloud_run_has_the_users_own_setup() {
     let skill = "---\nname: tidy\ndescription: Tidy the imports.\n---\n\nSort them.\n";
     let setup = Setup {
         instructions: Some("Answer in French.".into()),
+        reviewer: None,
         skills: vec![SkillFiles {
             name: "tidy".into(),
             files: [("SKILL.md".to_owned(), skill.to_owned())].into(),

@@ -48,8 +48,32 @@ const MAX_REASON: usize = 600;
 
 const POLICY: &str = include_str!("prompts/reviewer.md");
 
+/// Keep the user's settings separate from what a checkout can change.
+pub struct Guidance {
+    settings: Option<String>,
+    folder: Option<String>,
+}
+
+pub fn check_settings(text: &str) -> Result<()> {
+    ensure!(
+        text.len() <= 16 * 1024,
+        "Keep reviewer instructions under 16 KiB."
+    );
+    ensure!(
+        !crate::setup::looks_secret(text),
+        "Remove the key or token before saving reviewer instructions."
+    );
+    Ok(())
+}
+
 /// Take one copy before the agent or any of its subagents can edit it.
-pub async fn folder(workspace: &Path) -> Result<Option<Arc<str>>> {
+pub async fn guidance(workspace: &Path, settings: Option<String>) -> Result<Option<Arc<Guidance>>> {
+    let settings = settings.filter(|text| !text.trim().is_empty());
+    let folder = folder(workspace).await?;
+    Ok((settings.is_some() || folder.is_some()).then(|| Arc::new(Guidance { settings, folder })))
+}
+
+async fn folder(workspace: &Path) -> Result<Option<String>> {
     let dir = workspace.join(".grateful");
     tokio::task::spawn_blocking(move || {
         // Neither a checkout nor an agent may point us at a private file.
@@ -64,7 +88,7 @@ pub async fn folder(workspace: &Path) -> Result<Option<Arc<str>>> {
         let mut text = String::new();
         file.take(MAX_INPUT as u64 + 1).read_to_string(&mut text)?;
         ensure!(text.len() <= MAX_INPUT, "the file is larger than 256 KiB");
-        Ok((!text.trim().is_empty()).then(|| Arc::from(text)))
+        Ok((!text.trim().is_empty()).then_some(text))
     })
     .await?
     .context("Could not read .grateful/reviewer.md")
@@ -213,8 +237,8 @@ pub struct Instructions<'a> {
     pub user: Option<&'a str>,
     /// The project's AGENTS.md.
     pub project: Option<&'a str>,
-    /// The folder's .grateful/reviewer.md, never sent as system instructions.
-    pub reviewer: Option<&'a str>,
+    /// Personal and folder instructions, never sent as system instructions.
+    pub reviewer: Option<&'a Guidance>,
     /// An extra check, not a request to leave the sandbox.
     pub within_limits: bool,
 }
@@ -290,7 +314,8 @@ fn input(
         "user_answers": answers,
         "user_instructions": instructions.user,
         "project_instructions": instructions.project,
-        "reviewer_instructions": instructions.reviewer,
+        "reviewer_settings": instructions.reviewer.and_then(|r| r.settings.as_deref()),
+        "reviewer_instructions": instructions.reviewer.and_then(|r| r.folder.as_deref()),
         "about_workspace": instructions.workspace,
         "gratefulagents_data": instructions.data,
         "action": action,
@@ -440,13 +465,17 @@ mod tests {
                 reason: None,
             },
         ];
+        let guidance = Guidance {
+            settings: Some("Ask before publishing.".into()),
+            folder: Some("Ask before writing.".into()),
+        };
         let instructions = Instructions {
             frame: None,
             workspace: Some("It is a copy."),
             data: Some(Path::new("/home/ours")),
             user: Some("Never push to main."),
             project: Some("Be careful."),
-            reviewer: Some("Ask before writing."),
+            reviewer: Some(&guidance),
             within_limits: false,
         };
         let text = input(&events, &call, "git push", Path::new("/p"), instructions);
@@ -455,6 +484,7 @@ mod tests {
         assert_eq!(input["user_messages"], said);
         assert_eq!(input["user_answers"][0]["action"], "npm install");
         assert_eq!(input["project_instructions"], "Be careful.");
+        assert_eq!(input["reviewer_settings"], "Ask before publishing.");
         assert_eq!(input["reviewer_instructions"], "Ask before writing.");
         assert_eq!(input["user_instructions"], "Never push to main.");
         assert_eq!(input["about_workspace"], "It is a copy.");

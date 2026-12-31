@@ -108,8 +108,8 @@ pub struct Tools {
     pub sandbox: Option<Sandbox>,
     /// The commands the user always lets run outside it in this project.
     pub rules: Vec<Rule>,
-    /// This turn's folder instructions for the reviewer alone.
-    pub reviewer: Option<Arc<str>>,
+    /// This turn's personal and folder instructions for the reviewer alone.
+    pub reviewer: Option<Arc<crate::review::Guidance>>,
     /// The run's MCP servers.
     pub mcp: Arc<Servers>,
     /// The gratefulagents setup, where the agent may change it.
@@ -198,7 +198,7 @@ impl Tools {
         }
     }
 
-    /// A folder can ask for review even when the call needs no extra access.
+    /// Personal or folder instructions can request review without extra access.
     /// A shell can write, whatever the agent says the command is for.
     pub(crate) fn within_limits(&self, call: &Call) -> Option<Question> {
         let (scope, reason) = match call.name.as_str() {

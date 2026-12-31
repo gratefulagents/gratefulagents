@@ -898,6 +898,7 @@ impl Service {
         });
         let subagent_names = run.subagent_names.clone();
         let agent = {
+            let personal = self.reviewer_instructions();
             let mut store = store.clone();
             async move {
                 if store.inner.pickers.load(Ordering::Acquire) > 0 {
@@ -905,7 +906,7 @@ impl Service {
                 }
                 let sandbox = Some(Sandbox::new(&workspace, &home, &outputs)?);
                 let tools = Tools {
-                    reviewer: runner_core::review::folder(&workspace).await?,
+                    reviewer: runner_core::review::guidance(&workspace, personal?).await?,
                     workspace,
                     outputs,
                     commands,

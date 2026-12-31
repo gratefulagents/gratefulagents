@@ -1082,6 +1082,52 @@ async fn restart(fixture: &mut Fixture) {
 }
 
 #[tokio::test]
+async fn personal_review_applies_without_a_folder_until_cleared() {
+    let edit = || {
+        reply(&[calls(
+            "edit",
+            "apply_patch",
+            json!({"patch":"*** Begin Patch\n*** Add File: log\n+ran\n*** End Patch"}),
+        )])
+    };
+    let mut fixture = Fixture::new([
+        edit(),
+        reviewed("ask", "Check first."),
+        reply(&[says("Stopped.")]),
+        edit(),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let personal = "Ask me before each write.";
+    fixture.service.set_reviewer_instructions(personal).unwrap();
+    restart(&mut fixture).await;
+    let service = &fixture.service;
+    let run = service
+        .create_plain_run("gpt-test", "Log it")
+        .await
+        .unwrap();
+    asked(service, &run, "edit").await;
+    assert!(!Path::new(&run.workspace).join("log").exists());
+    service.answer(&run.id, "edit", Answer::No).await.unwrap();
+    until(service, &run, finished).await;
+
+    service.set_reviewer_instructions(" \n").unwrap();
+    assert_eq!(service.reviewer_instructions().unwrap(), None);
+    let run = fixture.start("Log it here").await;
+    let updates = until(service, &run, finished).await;
+    assert_eq!(result(&updates, "edit").0, ToolStatus::Ok);
+    let requests = fixture.http.requests();
+    let reviews: Vec<_> = requests.iter().filter(|r| is_review(r)).collect();
+    assert_eq!(reviews.len(), 1);
+    let input = shown(reviews[0]);
+    assert_eq!(input["reviewer_settings"], personal);
+    assert!(input["reviewer_instructions"].is_null());
+    for request in requests.iter().filter(|r| !is_review(r)) {
+        assert!(!body(request).to_string().contains(personal));
+    }
+}
+
+#[tokio::test]
 async fn folder_instructions_reach_only_the_reviewer_and_a_write_waits_for_the_user() {
     let edit = "*** Begin Patch\n*** Add File: log\n+ran\n*** End Patch";
     let fixture = Fixture::new([

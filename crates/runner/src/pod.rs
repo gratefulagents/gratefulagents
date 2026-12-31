@@ -515,9 +515,8 @@ async fn run(
         bearer.clone(),
     );
     let setup = Arc::new(setup);
-    let instructions = loaded.setup.as_ref();
-    let instructions = instructions.and_then(|status| status.instructions.clone());
-    let reviewer = match runner_core::review::folder(&workspace).await {
+    let personal = loaded.setup.as_ref().and_then(|s| s.reviewer.clone());
+    let reviewer = match runner_core::review::guidance(&workspace, personal).await {
         Ok(reviewer) => reviewer,
         Err(error) => return failed(client, format!("{error:#}")).await,
     };
@@ -531,7 +530,7 @@ async fn run(
                 repo: loaded.run.repo.clone(),
                 branch: loaded.run.branch.clone(),
                 said: said.clone(),
-                instructions,
+                instructions: loaded.setup.as_ref().and_then(|s| s.instructions.clone()),
                 reviewer: reviewer.clone(),
             });
             gate.variables(github)

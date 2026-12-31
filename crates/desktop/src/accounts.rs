@@ -19,7 +19,7 @@ use crate::app::{Abort, App as Main};
 use crate::cloud::Account;
 use crate::remote::Remote;
 use crate::runs::Place;
-use crate::settings::{self, CloudSettings};
+use crate::settings::{self, CloudSettings, ReviewerSettings};
 use crate::share::Sharing;
 use crate::slack::{Integrations, OpenCloud};
 use crate::theme;
@@ -78,6 +78,7 @@ fn scopes(here: bool, account: &Account) -> Vec<Scope> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Accounts,
+    Reviewer,
     Cloud,
     Integrations,
     Remote,
@@ -90,6 +91,7 @@ struct SettingsWindow {
     focus: FocusHandle,
     pane: Pane,
     accounts_scroll: ScrollHandle,
+    reviewer: Option<Entity<ReviewerSettings>>,
     cloud: Option<Entity<CloudSettings>>,
     integrations: Option<Entity<Integrations>>,
     remote: Option<Entity<Remote>>,
@@ -160,6 +162,7 @@ impl Main {
                     focus,
                     pane: Pane::Accounts,
                     accounts_scroll: ScrollHandle::new(),
+                    reviewer: None,
                     cloud: None,
                     integrations: None,
                     remote: None,
@@ -591,6 +594,12 @@ impl SettingsWindow {
         self.focus.focus(window, cx);
         let app = main.read(cx);
         match pane {
+            Pane::Reviewer if self.reviewer.is_none() => {
+                let service = app.runs.service().clone();
+                let cloud = app.runs.cloud().clone();
+                self.reviewer =
+                    Some(cx.new(|cx| ReviewerSettings::new(service, cloud, window, cx)));
+            }
             Pane::Cloud if self.cloud.is_none() => {
                 let cloud = app.runs.cloud().clone();
                 self.cloud = Some(cx.new(|cx| CloudSettings::new(cloud, window, cx).embedded()));
@@ -644,6 +653,12 @@ impl SettingsWindow {
                 "settings-accounts",
                 "Accounts",
                 IconName::CircleUser,
+            ))
+            .child(item(
+                Pane::Reviewer,
+                "settings-reviewer",
+                "Reviewer",
+                IconName::ShieldCheck,
             ))
             .child(item(
                 Pane::Cloud,
@@ -709,6 +724,7 @@ impl Render for SettingsWindow {
                         settings::scroll("settings-scroll", &self.accounts_scroll, parts)
                     }))
                 }
+                Pane::Reviewer => area.children(self.reviewer.clone()),
                 Pane::Cloud => area.children(self.cloud.clone()),
                 Pane::Integrations => area.children(self.integrations.clone()),
                 Pane::Remote => area.children(self.remote.clone()),
