@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Run the workspace checks on one CI machine, with dev/postgres on Linux."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+def suite(binary, folder):
+    name = f"{folder.name}/{binary.name}"
+    print(f"Running {name}", flush=True)
+    start = time.monotonic()
+    result = subprocess.run([binary], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    output = result.stdout.decode(errors="replace")
+    print(f"{name} ({time.monotonic() - start:.1f}s)\n{output}", flush=True)
+    if result.returncode:
+        return name
+
+
+def main():
+    # Dependencies already omit debug info. Skip it for the test binaries too.
+    os.environ.setdefault("CARGO_PROFILE_DEV_DEBUG", "0")
+    test = ["cargo", "test", "--locked", "--workspace", "--no-fail-fast"]
+    # Let Cargo select the targets (including harness=false) and finish linking
+    # the programs started by integration tests. Never glob old binaries in target.
+    build = subprocess.run([*test, "--no-run", "--message-format=json-render-diagnostics"],
+                           stdout=subprocess.PIPE)
+    if build.returncode:
+        return build.returncode
+    suites = []
+    for line in build.stdout.splitlines():
+        item = json.loads(line)
+        if item.get("executable") and item["profile"]["test"]:
+            suites.append(item)
+    if not suites:
+        sys.exit("Cargo produced no test binaries.")
+
+    # Cargo normally waits for each binary in turn. Start the long waits first.
+    suites.sort(key=lambda item: item["target"]["name"] not in {"pod", "waiting", "service"})
+    os.environ.setdefault("RUST_TEST_THREADS", "2")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        running = [pool.submit(suite, Path(item["executable"]), Path(item["manifest_path"]).parent)
+                   for item in suites]
+        # Doc tests aren't in --no-run. Run them and Clippy while the suites run.
+        docs = subprocess.run([*test, "--doc"])
+        env = os.environ.copy()
+        env.pop("TEST_DATABASE_URL", None)
+        lint = subprocess.run(["cargo", "clippy", "--locked", "--workspace", "--all-targets",
+                               "--all-features", "--", "-D", "warnings"], env=env)
+        failed = [name for task in running if (name := task.result())]
+    if failed:
+        sys.exit("Failed: " + ", ".join(failed))
+    return docs.returncode or lint.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
