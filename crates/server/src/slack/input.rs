@@ -90,13 +90,16 @@ impl Slack<'_> {
             return Ok(false);
         };
         let args = field(payload, "text").trim();
-        if super::sensitive(args) || args.len() > 3000 {
-            ack["payload"] = json!({"response_type":"ephemeral","text":"Shorten the request and remove any credentials."});
-            return Ok(false);
-        }
         // Neither response_url nor trigger_id should be saved or sent to the model.
         let key = Uuid::from_bytes(crate::digest(trigger)[..16].try_into().unwrap());
-        self.enqueue(&format!("slash:{key}"), &format!("{channel}:"),
+        let key = format!("slash:{key}");
+        let lane = format!("{channel}:");
+        if super::sensitive(args) || args.len() > 3000 {
+            self.enqueue(&key, &lane, &json!({"type":"invalid_code_task"}))
+                .await?;
+            return Ok(false);
+        }
+        self.enqueue(&key, &lane,
             &json!({"type":"code_task","channel":channel,"value":link.run_id,"task":format!("{task}\n{args}").trim()})).await?;
         ack["payload"] = json!({"response_type":"ephemeral","text":"Sent to gratefulagents."});
         Ok(false)
@@ -393,14 +396,19 @@ impl Slack<'_> {
             "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {
-                    return reply("No run in this thread. Send a task to start one.").await;
+                    return self
+                        .dm("No run in that thread. Send a task to start one.")
+                        .await;
                 };
                 return self.control(&link, user, cmd).await;
             }
             "!runs" if direct => return self.list_runs().await,
             "!models" if direct && user == self.owner => {
                 let listed = self.list_models(true).await?;
-                return reply(&input::menu(&listed)).await;
+                return match input::menu(&listed) {
+                    Ok(menu) => reply(&menu).await,
+                    Err(why) => self.dm(why).await,
+                };
             }
             "!link" if direct => return self.attach(id, thread, rest).await,
             "!search" if direct => {
@@ -415,26 +423,29 @@ impl Slack<'_> {
                 .await;
             }
             "!code" if !direct || !self.code => {
-                return reply(
-                    "Slack Code needs to be enabled. Start it in a DM with gratefulagents.",
-                )
-                .await;
+                return self
+                    .dm("Slack Code needs to be enabled. Start it in a DM with gratefulagents.")
+                    .await;
             }
             "!new" if code => {
-                return reply("One run per Code channel. Start another with !code in a DM.").await;
+                return self
+                    .dm("One run per Code channel. Start another with !code in a DM.")
+                    .await;
             }
             "!models" | "!link" | "!runs" | "!read" | "!search" if !direct => {
-                return reply("Use that command in a private DM with gratefulagents.").await;
+                return self
+                    .dm("Use that command in a private DM with gratefulagents.")
+                    .await;
             }
             _ => (),
         }
         if super::sensitive(&text) {
-            return reply("That message may contain credentials. Remove them and try again. If they were real, rotate them.").await;
+            return self.dm("That message may contain credentials. Remove them and try again. If they were real, rotate them.").await;
         }
         let fresh = matches!(cmd, "!new" | "!code");
         let params = match options(if fresh { rest } else { &text }) {
             Ok(params) => params,
-            Err(why) => return reply(why).await,
+            Err(why) => return self.dm(why).await,
         };
         let has_files = event["files"]
             .as_array()
@@ -443,27 +454,27 @@ impl Slack<'_> {
             return reply(question::REPLY).await;
         }
         if params.task.is_empty() && !has_files {
-            return reply(&self.help()).await;
+            return self.dm(&self.help()).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
             && (params.repo.is_some() || params.branch.is_some() || params.overrides())
         {
-            return reply("Use !new to change repository, branch, model or reasoning effort.")
+            return self
+                .dm("Use !new to change repository, branch, model or reasoning effort.")
                 .await;
         }
         let (repo, branch) = if self.repos.is_empty() {
             if params.repo.is_some() || params.branch.is_some() {
-                return reply("No repository is attached. Leave out repo= and branch= and ask me to clone the repository in your task.").await;
+                return self.dm("No repository is attached. Leave out repo= and branch= and ask me to clone the repository in your task.").await;
             }
             ("", "")
         } else {
             let repo = params.repo.or_else(|| self.repo_for(channel));
             let Some(repo) = repo.and_then(|name| self.repo(name)) else {
-                return reply(
-                    "I don’t recognize that repository. Use its full owner/name from Home.",
-                )
-                .await;
+                return self
+                    .dm("I don’t recognize that repository. Use its full owner/name from Home.")
+                    .await;
             };
             (repo, params.branch.unwrap_or(&self.branch))
         };
@@ -472,19 +483,19 @@ impl Slack<'_> {
             if fresh
                 && (matches!(run.status, Status::Asking | Status::Running) || run.asks.is_some())
             {
-                return reply(
-                    "This run is still working. Stop it first or start a different thread.",
-                )
-                .await;
+                return self
+                    .dm("This run is still working. Stop it first or start a different thread.")
+                    .await;
             }
             if !fresh && (run.status == Status::Moved || !self.permitted(&run)) {
-                return reply("That checkout isn’t available here. Use !new to start another run.")
+                return self
+                    .dm("That checkout isn’t available here. Use !new to start another run.")
                     .await;
             }
         }
         if user != self.owner {
             if params.overrides() {
-                return reply("Only the owner can choose a model or reasoning effort. Send the task without those options.").await;
+                return self.dm("A teammate tried to choose a model or reasoning effort. Only the owner can do that.").await;
             }
             return self
                 .propose(id, event, link.as_ref(), &params.task, repo, branch, fresh)
@@ -494,16 +505,17 @@ impl Slack<'_> {
             let listed = self.list_models(false).await?;
             let choice = match params.choice(&self.model, &listed) {
                 Ok(choice) => choice,
-                Err(why) => return reply(&why).await,
+                Err(why) => return self.dm(&why).await,
             };
             let provider = Provider::for_model(&choice.model);
             if !self.server.login(provider).await?.signed_in {
-                return reply(&format!(
-                    "Sign in to {} on the server to use {}.",
-                    provider.name(),
-                    choice.model
-                ))
-                .await;
+                return self
+                    .dm(&format!(
+                        "Sign in to {} on the server to use {}.",
+                        provider.name(),
+                        choice.model
+                    ))
+                    .await;
             }
             Some(choice)
         } else {
@@ -521,7 +533,7 @@ impl Slack<'_> {
         } else if cmd == "!read" {
             match read::request(&self.web, &self.channels, &params.task).await {
                 Ok(message) => message,
-                Err(why) => return reply(why).await,
+                Err(why) => return self.dm(why).await,
             }
         } else {
             context::message(

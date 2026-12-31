@@ -209,7 +209,7 @@ impl Slack {
                     sent.send(body).unwrap();
                     json!({"ok":true,"ts":"90.1"})
                 }
-                "chat.postMessage" => {
+                "chat.postMessage" | "chat.postEphemeral" => {
                     posted.send(body).unwrap();
                     json!({"ok":true,"ts":"90.2"})
                 }
@@ -217,7 +217,7 @@ impl Slack {
                     published.send(body).unwrap();
                     json!({"ok":true})
                 }
-                "chat.stopStream" | "chat.update" | "reactions.add" | "reactions.remove"
+                "chat.stopStream" | "chat.update" | "chat.delete" | "reactions.add" | "reactions.remove"
                 | "agents.sessions.setStatus" => json!({"ok":true}),
                 _ => json!({"ok":false,"error":"unknown_method"}),
             };
@@ -468,7 +468,9 @@ async fn no_repositories_starts_a_private_folder_per_run_not_per_message() -> Re
 
         for (ts, task) in [("10.01", "repo=web Check"), ("10.02", "branch=HEAD Check")] {
             deliver(&mut socket, "U1", ts, task).await?;
-            slack.post("No repository is selected").await?;
+            let notice = slack.post("No repository is selected").await?;
+            assert_eq!(notice["channel"], "D1");
+            assert!(notice.get("thread_ts").is_none());
         }
         assert!(db.runs().await?.is_empty() && model.requests().is_empty());
 
@@ -996,6 +998,50 @@ async fn a_personal_dm_waits_for_the_owner_to_reply_to_the_private_question() ->
         Ok(())
     })
     .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn channel_errors_go_to_the_owners_dm_even_with_direct_replies() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let home = tmp.path().canonicalize()?.join("home");
+        sign_in(&home)?;
+        let refused = MockHttpResponse::error(
+            rig_core::http_client::StatusCode::BAD_REQUEST,
+            "private provider error",
+        );
+        let mut slack = Slack::new().await?;
+        let (app, host) = start(&home, &slack, Script::new([refused], &[])).await?;
+        let saved = slack.configure(&app, None).await?;
+        let first = slack.live(&app).await?;
+        let mut config = saved.config.unwrap();
+        config.channels.push("C1".into());
+        config.direct = true;
+        let changed = app.save_slack(&Update {
+            config, tokens: Tokens::default(), version: saved.version,
+        }).await?;
+        closed(first).await?;
+        let mut socket = slack.live(&app).await?;
+        for (ts, task, expected) in [
+            ("20.2", "branch=.. Fix it", "valid base branch"),
+            ("20.3", "Fix it", "run failed"),
+            ("20.4", "!status", "Failed"),
+        ] {
+            exchange(&mut socket, json!({"type":"events_api","envelope_id":ts,"payload":{
+                "team_id":"T1","api_app_id":"A1","authorizations":[{"is_bot":true,"user_id":"UB"}],
+                "event":{"type":"app_mention","user":"U1","channel":"C1","thread_ts":"20.1","ts":ts,"text":format!("<@UB> {task}")}
+            }})).await?;
+            let notice = slack.post(expected).await?;
+            assert_eq!(notice["channel"], "D1");
+            assert!(notice.get("thread_ts").is_none() && notice.get("user").is_none());
+            assert!(!notice.to_string().contains("private provider error"));
+        }
+        assert!(slack.replies.try_recv().is_err());
+        app.delete_slack(changed.version).await?;
+        drop(app);
+        host.await??;
+        Ok(())
+    }).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

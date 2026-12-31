@@ -101,7 +101,7 @@ impl Options<'_> {
 }
 
 /// Show only IDs the owner can use in a message, never provider-supplied markup.
-pub fn menu(listed: &[ModelChoice]) -> String {
+pub fn menu(listed: &[ModelChoice]) -> Result<String, &'static str> {
     let mut lines = Vec::new();
     for model in listed.iter().filter(|model| plain(&model.id)) {
         let levels = model
@@ -117,12 +117,12 @@ pub fn menu(listed: &[ModelChoice]) -> String {
         });
     }
     if lines.is_empty() {
-        return "I couldn’t list your models. Check your sign-in and try again.".into();
+        return Err("I couldn’t list your models. Check your sign-in and try again.");
     }
-    format!(
+    Ok(format!(
         "Use `model=ID` and optionally `effort=LEVEL` when starting a run.\n{}",
         lines.join("\n")
-    )
+    ))
 }
 
 /// A model by its ID, or by part of that, like `opus`. The best and newest

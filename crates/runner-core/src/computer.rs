@@ -144,6 +144,21 @@ impl Window {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub fn control(&self) -> bool {
+        self.control
+    }
+
+    /// A share started by the user already has its first frame. It must
+    /// never become a message attachment, which would be saved on disk.
+    pub fn with_frame(self, frame: Picture) -> Self {
+        {
+            let mut state = self.state();
+            state.frame = 1;
+            state.latest = Some(frame);
+        }
+        self
+    }
+
     pub(crate) fn image(&self) -> Option<Picture> {
         if self.closed.is_cancelled() {
             return None;

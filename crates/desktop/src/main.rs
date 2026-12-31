@@ -6,6 +6,8 @@ mod app;
 mod automations;
 mod cloud;
 mod commands;
+#[cfg(target_os = "macos")]
+mod computer;
 mod copies;
 mod drafts;
 mod environments;
@@ -29,6 +31,7 @@ mod patch;
 mod picker;
 mod plugins;
 mod preview;
+mod pulls;
 mod question;
 mod queue;
 mod remote;

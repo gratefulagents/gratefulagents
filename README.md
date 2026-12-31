@@ -15,9 +15,18 @@ Run it once. The app offers signed updates when they’re ready.
 
 ## Ask about a Mac window
 
-On macOS 15.2 or later, choose **This Mac** and a model that can see images.
-Type a request in the usual message box. No microphone or separate sign-in
-is needed. For example:
+On macOS 15.2 or later, open **Settings → Computer Use** to turn sharing on
+or off, check Mac permissions, or limit sharing to **Guide only** by turning
+off **Offer control when sharing**. **Test Window** checks one window you
+choose and discards the image locally. It never contacts a model.
+
+Choose **This Mac** and a model that can see images. Click **Share Window**
+beside the message box, choose guidance or control, and write your request.
+**Send** opens the Mac picker. Cancel to keep the draft without sending it.
+If you’re starting in a separate copy, start the run before using the button.
+
+You can also just type a request and let the agent ask to share. No
+microphone or separate sign-in is needed. For example:
 
 - “Show me where to change the zoom in Preview. Point to it without clicking.”
 - “Open Calculator and use its buttons to work out 84 × 19. Check the display.”

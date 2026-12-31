@@ -19,6 +19,11 @@ static NSString *const focus = @"Select the shared window and close any sheets o
 static NSString *const secure = @"Can't send input to a secure or unverified field.";
 static NSString *const interrupted = @"You took over. View the window again before continuing.";
 
+// Preflights only. The picker works without blanket screen-recording access.
+bool ga_window_recording(void) { return CGPreflightScreenCaptureAccess(); }
+bool ga_window_accessibility(void) { return AXIsProcessTrusted() && CGPreflightPostEventAccess(); }
+bool ga_window_listening(void) { return CGPreflightListenEventAccess(); }
+
 static void mainThread(dispatch_block_t block) {
     if (NSThread.isMainThread) block();
     else dispatch_sync(dispatch_get_main_queue(), block);
@@ -386,7 +391,7 @@ static CGRect bounds(NSDictionary *info) {
         return e;
     }];
     // Don't ask for Input Monitoring just to offer a second way to stop.
-    if (CGPreflightListenEventAccess() || (_control && AXIsProcessTrusted())) {
+    if (ga_window_listening() || (_control && AXIsProcessTrusted())) {
         _globalKeys = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *e) {
             [weak keyDown:e];
         }];
@@ -634,7 +639,7 @@ static BOOL matches(id window, CGRect frame) {
 
 - (NSString *)prepare:(Step)s {
     if (self.stopped) return stopped;
-    if (!AXIsProcessTrusted() || !CGPreflightPostEventAccess()) {
+    if (!ga_window_accessibility()) {
         mainThread(^{
             if (self.stopped) return;
             if (!AXIsProcessTrusted()) {

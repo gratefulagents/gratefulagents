@@ -14,16 +14,26 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::github::{self, Api, Checks, NewPull, Pull};
+use runner_core::github::{self, Api, Checks, NewPull, Pull, PullState};
 use service::Shipping;
 
 use crate::review::Review;
 use crate::theme;
 
-/// A pull request of the run's branch, and how its checks stand.
+/// A pull request and how its checks stand.
 pub struct Pulled {
     pub pull: Pull,
     pub checks: Option<Checks>,
+}
+
+impl Pulled {
+    pub async fn read(api: &Api, token: &str, name: &str, pull: Pull) -> Self {
+        let checks = match pull.state {
+            PullState::Open => api.checks(token, name, &pull.head.sha).await.ok(),
+            PullState::Closed => None,
+        };
+        Self { pull, checks }
+    }
 }
 
 impl Review {
@@ -342,12 +352,11 @@ async fn pulled(runs: &crate::runs::Runs, shipping: &Shipping) -> Option<Pulled>
     let api = Api::new(github::API).ok()?;
     let owner = name.split('/').next()?;
     let pull = api.pull_from(&token, &name, owner, branch).await.ok()??;
-    let checks = api.checks(&token, &name, &pull.head.sha).await.ok();
-    Some(Pulled { pull, checks })
+    Some(Pulled::read(&api, &token, &name, pull).await)
 }
 
 /// How the checks stand, in a few words.
-fn checked(checks: Checks) -> String {
+pub(crate) fn checked(checks: Checks) -> String {
     let Checks {
         passed,
         failed,

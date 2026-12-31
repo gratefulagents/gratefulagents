@@ -327,6 +327,7 @@ enum {
     kCGEventFlagMaskAlternate = 1 << 19, kCGEventFlagMaskCommand = 1 << 20,
 };
 #define kCGAnyInputEventType UINT32_MAX
+extern bool CGPreflightScreenCaptureAccess(void);
 extern bool CGPreflightListenEventAccess(void), CGPreflightPostEventAccess(void), CGRequestPostEventAccess(void);
 extern double CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID, CGEventType);
 extern bool CGEventSourceButtonState(CGEventSourceStateID, CGMouseButton);

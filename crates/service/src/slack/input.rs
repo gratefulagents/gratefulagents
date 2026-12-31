@@ -359,14 +359,19 @@ impl Local {
             "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {
-                    return reply("There’s no run in this thread. Send a task to start one.").await;
+                    return self
+                        .dm("There’s no run in that thread. Send a task to start one.")
+                        .await;
                 };
                 return self.control(&link, cmd).await;
             }
             "!runs" if direct => return self.list_runs().await,
             "!models" if direct => {
                 let listed = self.service.list_models(true).await.unwrap_or_default();
-                return reply(&input::menu(&listed)).await;
+                return match input::menu(&listed) {
+                    Ok(menu) => reply(&menu).await,
+                    Err(why) => self.dm(why).await,
+                };
             }
             "!link" if direct => return self.attach(id, thread, rest).await,
             "!search" if direct => {
@@ -381,22 +386,29 @@ impl Local {
                 .await;
             }
             "!code" if !direct || !self.code => {
-                return reply("Enable Slack Code on this Mac, then start with !code in a DM.")
+                return self
+                    .dm("Enable Slack Code on this Mac, then start with !code in a DM.")
                     .await;
             }
-            "!new" if code => return reply("Start another Code channel with !code in a DM.").await,
+            "!new" if code => {
+                return self
+                    .dm("Start another Code channel with !code in a DM.")
+                    .await;
+            }
             "!models" | "!runs" | "!link" | "!read" | "!search" if !direct => {
-                return reply("Use that command in a private DM.").await;
+                return self.dm("Use that command in a private DM.").await;
             }
             _ => (),
         }
         if sensitive(&text) {
-            return reply("That message may contain credentials. Remove them and try again.").await;
+            return self
+                .dm("That message may contain credentials. Remove them and try again.")
+                .await;
         }
         let fresh = matches!(cmd, "!new" | "!code");
         let params = match options(if fresh { rest } else { &text }) {
             Ok(p) => p,
-            Err(why) => return reply(why).await,
+            Err(why) => return self.dm(why).await,
         };
         let repo = params
             .repo
@@ -404,19 +416,20 @@ impl Local {
             .unwrap_or_default();
         let checkout = match self.checkout(repo, params.branch.unwrap_or(self.base())) {
             Ok(checkout) => checkout,
-            Err(why) => return reply(why).await,
+            Err(why) => return self.dm(why).await,
         };
         if params.task.is_empty() && draft.is_some() {
             return reply(question::REPLY).await;
         }
         if params.task.is_empty() && !event["files"].as_array().is_some_and(|f| !f.is_empty()) {
-            return reply(&self.help()).await;
+            return self.dm(&self.help()).await;
         }
         let current = link.as_ref().filter(|_| !fresh);
         if current.is_some()
             && (params.repo.is_some() || params.branch.is_some() || params.overrides())
         {
-            return reply("Use !new to change repository, branch, model or reasoning effort.")
+            return self
+                .dm("Use !new to change repository, branch, model or reasoning effort.")
                 .await;
         }
         if let Some(link) = &link {
@@ -427,26 +440,31 @@ impl Local {
                 && (matches!(run.status, crate::Status::Running | crate::Status::Asking)
                     || run.asks.is_some())
             {
-                return reply("Stop this run first or start a different thread.").await;
+                return self
+                    .dm("Stop this run first or start a different thread.")
+                    .await;
             }
             if !fresh && self.available(run, Some(link)).is_err() {
-                return reply("That local run is unavailable. Use !new for another run.").await;
+                return self
+                    .dm("That local run is unavailable. Use !new for another run.")
+                    .await;
             }
         }
         let choice = if params.overrides() {
             let listed = self.service.models().await.unwrap_or_default();
             let mut choice = match params.choice(&self.default_model()?, &listed) {
                 Ok(choice) => choice,
-                Err(why) => return reply(&why).await,
+                Err(why) => return self.dm(&why).await,
             };
             let provider = Provider::for_model(&choice.model);
             if !self.service.signed_in(provider) {
-                return reply(&format!(
-                    "Sign in to {} on your Mac to use {}.",
-                    provider.name(),
-                    choice.model
-                ))
-                .await;
+                return self
+                    .dm(&format!(
+                        "Sign in to {} on your Mac to use {}.",
+                        provider.name(),
+                        choice.model
+                    ))
+                    .await;
             }
             if params.effort.is_none() {
                 choice.effort = self.service.effort_for(&choice.model);
@@ -467,7 +485,7 @@ impl Local {
         } else if cmd == "!read" {
             match read::request(&self.web, &self.channels, &params.task).await {
                 Ok(m) => m,
-                Err(why) => return reply(why).await,
+                Err(why) => return self.dm(why).await,
             }
         } else {
             let since = if fresh {

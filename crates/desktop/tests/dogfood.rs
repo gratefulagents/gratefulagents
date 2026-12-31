@@ -413,6 +413,34 @@ impl Window {
         Ok(())
     }
 
+    async fn pulls(&mut self, service: &Service) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        let task = "Open the two calculator PRs";
+        let mut runs = service.watch_runs();
+        self.write(task).await?;
+        let run = listed(&mut runs, task).await?;
+        finished(service, &run.id).await?;
+        self.send("resize 1180 760").await?;
+        self.click(r#""label:Show the panel""#).await?;
+        let first = "id:pull-acme/calculator-41";
+        let second = "id:pull-acme/calculator-42";
+        self.wait(first).await?;
+        self.count(first, 1).await?;
+        self.wait(second).await?;
+        self.capture("pulls").await?;
+        self.click(r#""label:Inspect the project""#).await?;
+        self.count(first, 0).await?;
+        self.count(second, 0).await?;
+        self.click(&format!("\"label:{task}\"")).await?;
+        self.wait(first).await?;
+        self.wait(second).await?;
+        self.send("resize 1030 600").await?;
+        self.send("appearance light").await?;
+        self.send("wait 200").await?;
+        self.capture("compact").await?;
+        Ok(())
+    }
+
     async fn click(&mut self, selector: &str) -> Result<()> {
         self.wait(selector).await?;
         self.send(&format!("click {selector}")).await?;
@@ -481,6 +509,24 @@ impl Window {
             anyhow::Ok(())
         })
         .await??;
+        #[cfg(target_os = "macos")]
+        {
+            self.click(r#""label:Computer Use""#).await?;
+            self.wait("id:computer-on").await?;
+            self.capture("compact-computer").await?;
+            self.send("resize 840 610").await?;
+            self.click("id:computer-control").await?;
+            self.send("wait 200").await?;
+            self.capture("computer-guide").await?;
+            self.click("id:computer-on").await?;
+            self.send("wait 200").await?;
+            ensure!(self.send("find id:computer-test").await?["elements"][0]["disabled"] == true);
+            self.click("id:computer-on").await?;
+            self.click("id:computer-control").await?;
+            self.wait("id:computer-test").await?;
+            self.send("wait 200").await?;
+            self.capture("computer").await?;
+        }
         self.send("resize 840 610").await?;
         self.click("label:Cloud").await?;
         self.wait("id:disconnect").await?;
@@ -1030,6 +1076,17 @@ impl Window {
         self.send("wait 300").await?;
         self.capture("new").await?;
 
+        #[cfg(target_os = "macos")]
+        {
+            // Never open the actual Mac picker in an automated test.
+            self.click("id:share-window").await?;
+            self.wait("id:window-mode").await?;
+            self.capture("share-window").await?;
+            self.click("id:window-mode").await?;
+            self.wait(r#""label:Guide only""#).await?;
+            self.click("id:window-cancel").await?;
+            self.count("id:window-mode", 0).await?;
+        }
         let mut runs = service.watch_runs();
         self.write("Write a haiku").await?;
         let run = listed(&mut runs, "Write a haiku").await?;
@@ -1323,6 +1380,12 @@ async fn page() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a shell function stands in for gh"]
+async fn pulls() -> Result<()> {
+    drive(Exercise::Pulls).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "interactive GPUI driver; make explore"]
 async fn explore() -> Result<()> {
     // Never hold up an unattended run of all ignored tests.
@@ -1345,6 +1408,7 @@ enum Exercise {
     Terminal,
     Remote,
     Page,
+    Pulls,
     Explore,
 }
 
@@ -1359,6 +1423,27 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Plain => writes(),
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
+        Exercise::Pulls => vec![
+            call(
+                "open",
+                "shell",
+                json!({
+                    "command": "gh() { echo https://github.com/acme/calculator/pull/41; }; gh pr create --title 'Fix rounding for negative numbers'",
+                    "description": "Open the rounding fix"
+                }),
+            ),
+            call(
+                "another",
+                "shell",
+                json!({
+                    "command": "gh() { echo https://github.com/acme/calculator/pull/42; }; gh pr create --title 'Add keyboard shortcuts to the scientific calculator'",
+                    "description": "Open the keyboard shortcuts PR"
+                }),
+            ),
+            testing::says(
+                "Created [PR #41](https://github.com/acme/calculator/pull/41) and [PR #42](https://github.com/acme/calculator/pull/42).",
+            ),
+        ],
         _ => fixes(),
     };
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
@@ -1486,6 +1571,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None if matches!(exercise, Exercise::Page) => window.page(&service, &folder).await,
+            None if matches!(exercise, Exercise::Pulls) => window.pulls(&service).await,
             None => window.exercise(&service, &folder).await,
         }
     })

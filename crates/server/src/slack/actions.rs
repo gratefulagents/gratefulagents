@@ -8,6 +8,7 @@ use api::{Run, Server, Status};
 use runner_core::changes::Changes;
 use serde_json::{Value, json};
 use slack_kit::actions::{self, Interaction};
+use slack_kit::output::problem;
 use uuid::Uuid;
 
 use super::input::{Link, Start};
@@ -155,6 +156,7 @@ impl Slack<'_> {
         let value = field(job, "value");
         let task = field(job, "task");
         match action {
+            "invalid_code_task" => return self.dm(code::INVALID_TASK).await,
             "accept_task" | "reject_task" => {
                 self.decide_task(
                     id,
@@ -379,9 +381,9 @@ impl Slack<'_> {
                 self.dm("Archived the Code channel. You can still resume the run in Home.")
                     .await
             }
-            "!archive" => say("This only works in an idle Slack Code channel.").await,
+            "!archive" => self.dm("This only works in an idle Slack Code channel.").await,
             "!changes" if owner && run.repo.is_empty() => {
-                say("This run started without a repository. Ask me to show the changes in the folder you cloned.").await
+                self.dm("This run started without a repository. Ask me to show the changes in the folder you cloned.").await
             }
             "!changes" if owner => {
                 let thread = if link.channel == self.im {
@@ -396,7 +398,7 @@ impl Slack<'_> {
                     .await?;
                 Ok(())
             }
-            "!changes" => say("Only the owner can open the diff.").await,
+            "!changes" => self.dm("Only the owner can open the diff.").await,
             _ => {
                 let status = if run.asks.is_some() {
                     "Needs approval".into()
@@ -404,6 +406,9 @@ impl Slack<'_> {
                     format!("{:?}", run.status)
                 };
                 if !owner {
+                    if let Some(note) = problem(run.status) {
+                        return self.dm(&format!("{} · {note}", escaped(&run.title))).await;
+                    }
                     return say(&status).await;
                 }
                 let prs = pulls::summary(self, link.run_id).await?;
@@ -419,7 +424,7 @@ impl Slack<'_> {
                     escaped(&run.model),
                     run.id
                 );
-                if link.channel == self.im {
+                if link.channel == self.im && problem(run.status).is_none() {
                     say(&text).await?;
                 } else {
                     self.dm(&text).await?;
@@ -491,11 +496,17 @@ impl Slack<'_> {
         let added=sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread,seen) VALUES($1,$2,$3,$4,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
             .bind(run).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(&self.im).bind(thread).bind(seq).execute(&mut *tx).await?;
         runs::commit(tx).await?;
-        let note = if added.rows_affected() > 0 {
-            "Linked. Reply here to continue this run. Only new replies will appear here."
-        } else {
-            "The run or this thread is already linked. Open Home to resume it."
-        };
-        self.private(&self.im, thread, &self.owner, note).await
+        if added.rows_affected() == 0 {
+            return self
+                .dm("The run or that thread is already linked. Open Home to resume it.")
+                .await;
+        }
+        self.private(
+            &self.im,
+            thread,
+            &self.owner,
+            "Linked. Reply here to continue this run. Only new replies will appear here.",
+        )
+        .await
     }
 }

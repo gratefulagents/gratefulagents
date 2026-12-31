@@ -1,0 +1,16 @@
+#!/bin/bash
+# The PR tests the merge. If its base is already in this push it tests the
+# very same tree. Prefer that run, but don't give up a Mac for a queued one.
+set -euo pipefail
+if [[ $GITHUB_EVENT_NAME != push || $GITHUB_REF == refs/heads/main ]]; then exit 0; fi
+
+if base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$GITHUB_WORKFLOW.yml/runs?event=pull_request&head_sha=$GITHUB_SHA" |
+    jq -er 'first(.workflow_runs[] |
+      select(.head_repository.full_name == env.GITHUB_REPOSITORY and
+             .head_branch == env.GITHUB_REF_NAME and .head_sha == env.GITHUB_SHA) |
+      select(.status == "in_progress" or .conclusion == "success") |
+      .pull_requests[] | select(.head.sha == env.GITHUB_SHA) | .base.sha)') &&
+    git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+  echo 'The pull request is testing this same tree.'
+  echo 'same=true' >> "$GITHUB_OUTPUT"
+fi

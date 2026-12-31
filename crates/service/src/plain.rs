@@ -51,6 +51,17 @@ impl Service {
         &self,
         create: impl AsyncFnOnce(String) -> Result<Run>,
     ) -> Result<Run> {
+        let run = self.prepare_without_folder(create).await?;
+        if run.status == Status::Running {
+            self.launch(&run, CancellationToken::new());
+        }
+        Ok(run)
+    }
+
+    pub(crate) async fn prepare_without_folder(
+        &self,
+        create: impl AsyncFnOnce(String) -> Result<Run>,
+    ) -> Result<Run> {
         let (folder, _making) = self.new_place(OsStr::new("files"))?;
         let made = async {
             std::fs::create_dir(&folder)?;
@@ -61,9 +72,6 @@ impl Service {
         match made.await {
             Ok(run) => {
                 let _ = std::fs::remove_file(folder.with_file_name(UNUSED));
-                if run.status == Status::Running {
-                    self.launch(&run, CancellationToken::new());
-                }
                 Ok(run)
             }
             Err(error) => {

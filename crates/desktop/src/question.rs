@@ -235,9 +235,17 @@ pub fn window(
     cx: &Context<Transcript>,
 ) -> AnyElement {
     let share = call.name == computer::SHARE;
-    let control = share && call.arguments["control"] == true;
+    #[cfg(target_os = "macos")]
+    let limit = cx.global::<crate::computer::Limit>().0;
+    #[cfg(not(target_os = "macos"))]
+    let limit = service::ComputerUse {
+        enabled: false,
+        control: false,
+    };
+    let control = share && limit.control && call.arguments["control"] == true;
+    let blocked = limit.check(call.name == computer::TOOL).err();
     let mut buttons = h_flex().flex_wrap().gap_2();
-    if local && cfg!(target_os = "macos") {
+    if local && blocked.is_none() {
         let allow = |label: &'static str, control: bool| {
             let call = call.clone();
             let seq = question.seq;
@@ -268,6 +276,7 @@ pub fn window(
         buttons.child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline());
     let icon = sign(Icon::new(Extra::AppWindow), cx);
     card(icon, question.reason.clone(), cx)
+        .when(local, |card| card.children(blocked.map(|why| theme::note(cx).child(why.to_string()))))
         .when(share, |card| {
             let access = if control {
                 "Control lets the agent click, scroll and type after review. Guide only lets it look and point."

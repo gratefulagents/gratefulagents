@@ -158,14 +158,13 @@ impl Slack<'_> {
         {
             return Ok(());
         }
-        let notice = |text| self.private(channel, field(event, "thread_ts"), user, text);
         if event["subtype"] == "file_share"
             || !event["file"].is_null()
             || ["files", "attachments"].iter().any(|&key| {
                 !event[key].is_null() && !event[key].as_array().is_some_and(Vec::is_empty)
             })
         {
-            return notice("Please send a text-only task. Attachments can’t be reviewed here.")
+            return self.dm("A teammate’s task included attachments. Ask them to send just the task as text.")
                 .await;
         }
 
@@ -185,7 +184,7 @@ impl Slack<'_> {
             (repo.to_owned(), branch.to_owned())
         };
         if !safe(task) || !self.checkout(&repo, &branch, link.is_some() && !fresh) {
-            return notice("I can’t show that request safely in full. Send a short, plain-text task without credentials or hidden characters.").await;
+            return self.dm("I can’t show that request safely in full. Ask for a short, plain-text task without credentials or hidden characters.").await;
         }
 
         // Reserve before posting. An ambiguous Slack response must not result in
@@ -226,7 +225,14 @@ impl Slack<'_> {
         .bind(sealed)
         .execute(pool)
         .await?;
-        let _ = notice("I sent your task to the owner for review.").await;
+        let _ = self
+            .private(
+                channel,
+                field(event, "thread_ts"),
+                user,
+                "I sent your task to the owner for review.",
+            )
+            .await;
         Ok(())
     }
 
@@ -393,7 +399,7 @@ impl Slack<'_> {
 
 #[cfg(all(test, test_database, feature = "testing"))]
 mod tests {
-    use super::super::tests::{Fixture, accept, drain};
+    use super::super::tests::{Fixture, accept, drain, owner_dm};
     use super::*;
     use api::{Change, Runner, Save};
 
@@ -514,6 +520,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_teammate_cannot_get_a_failure_through_status_or_controls() -> Result<()> {
+        let mut test = Fixture::new().await?;
+        test.settings.config.direct = true;
+        let slack = test.connect().await?;
+        accept(
+            &slack,
+            json!({"type":"app_mention","channel":"C1","user":"U2","ts":"10.1","text":"Fix login"}),
+        )
+        .await?;
+        drain(&slack).await?;
+        let (proposal, ts): (i64, String) =
+            sqlx::query_as("SELECT id,card_ts FROM slack_proposals")
+                .fetch_one(&test.server.0.pool)
+                .await?;
+        click(&slack, proposal, &ts, "accept_task").await?;
+        drain(&slack).await?;
+        let run = test.server.runs().await?.remove(0).id;
+        let id = run.parse()?;
+        let runner = Runner { run, attempt: 1 };
+        let outcome = runner_core::event::Outcome::Failed {
+            error: "provider detail".into(),
+        };
+        test.server
+            .save(
+                &runner,
+                Save {
+                    after: 0,
+                    change: Change::Finish { outcome },
+                },
+            )
+            .await?;
+        slack.show(id).await?;
+        for (ts, cmd) in [("10.2", "!status"), ("10.3", "!changes")] {
+            accept(&slack, json!({"type":"message","channel":"C1","user":"U2","ts":ts,"thread_ts":"10.1","text":cmd})).await?;
+        }
+        drain(&slack).await?;
+        let replies = test.calls("chat.postEphemeral");
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            replies[0]["text"],
+            "I sent your task to the owner for review."
+        );
+        let posts = test.calls("chat.postMessage");
+        assert_eq!(posts.len(), 4);
+        for post in &posts {
+            owner_dm(post);
+        }
+        assert!(test.calls("chat.startStream").is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn unsafe_and_rejected_requests_never_run() -> Result<()> {
         let test = Fixture::new().await?;
         let slack = test.connect().await?;
@@ -525,9 +583,13 @@ mod tests {
         accept(&slack, event("10.2", "Check \u{202e}this")).await?;
         accept(&slack, event("10.3", "branch=m\u{200b}ain Build it")).await?;
         drain(&slack).await?;
-        assert!(test.calls("chat.postMessage").is_empty());
+        let messages = test.calls("chat.postMessage");
+        assert_eq!(messages.len(), 3);
+        for message in &messages {
+            owner_dm(message);
+        }
         assert!(test.calls("files.info").is_empty());
-        assert_eq!(test.calls("chat.postEphemeral").len(), 3);
+        assert!(test.calls("chat.postEphemeral").is_empty());
         accept(&slack, event("10.1", "Run tests")).await?;
         drain(&slack).await?;
         let (id, card): (i64, String) = sqlx::query_as("SELECT id,card_ts FROM slack_proposals")

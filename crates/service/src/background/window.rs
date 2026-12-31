@@ -3,11 +3,71 @@
 
 use runner_core::computer::{self, Step, Window};
 use runner_core::event::{Answer, Call, Event};
-use runner_core::picture::Picture;
+use runner_core::picture::{Message, Picture};
 
 use super::*;
 
 const OVER: &str = "This window request is no longer open.";
+
+/// A limit, never a grant. Every share still needs the Mac's window picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerUse {
+    pub enabled: bool,
+    pub control: bool,
+}
+
+impl Default for ComputerUse {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            control: true,
+        }
+    }
+}
+
+impl ComputerUse {
+    pub fn check(self, control: bool) -> Result<()> {
+        ensure!(self.enabled, "Computer Use is off in Settings.");
+        ensure!(
+            !control || self.control,
+            "Computer Use is set to Guide only."
+        );
+        Ok(())
+    }
+}
+
+impl crate::Inner {
+    // The desktop and background process share the file, not the same Service.
+    pub(crate) fn computer_use(&self) -> ComputerUse {
+        let off = ComputerUse {
+            enabled: false,
+            control: false,
+        };
+        match std::fs::read(self.home.join("computer-use.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(off),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ComputerUse::default(),
+            Err(_) => off,
+        }
+    }
+}
+
+/// One message sent from the composer's Share Window button. Only the
+/// message goes into the run's history. The frame stays on this connection.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct WindowTurn {
+    pub run: Option<String>,
+    pub folder: Option<PathBuf>,
+    pub model: String,
+    pub message: Message,
+    pub app: String,
+    pub control: bool,
+    pub frame: Picture,
+}
+
+pub struct WindowSession {
+    lines: Lines<BufReader<OwnedReadHalf>>,
+    write: OwnedWriteHalf,
+}
 
 /// The exact proposal still on screen. An answer to an older question must
 /// never allow another action, even if a provider recycles a call ID.
@@ -57,7 +117,19 @@ async fn pending(tx: &mut sqlx::SqliteConnection, run: &str, seq: i64) -> Result
 }
 
 impl Service {
+    pub fn computer_use(&self) -> ComputerUse {
+        self.0.computer_use()
+    }
+
+    pub fn set_computer_use(&self, limit: ComputerUse) -> Result<()> {
+        mcp::write_private(
+            &self.0.home.join("computer-use.json"),
+            &serde_json::to_string(&limit)?,
+        )
+    }
+
     pub async fn check_window_request(&self, run: &str, seq: i64, call: &Call) -> Result<()> {
+        self.computer_use().check(call.name == computer::TOOL)?;
         let mut tx = self.0.db.pool().begin().await?;
         ensure!(pending(&mut tx, run, seq).await?.0 == *call, OVER);
         Ok(())
@@ -70,6 +142,9 @@ impl Service {
         call: &Call,
         answer: Answer,
     ) -> Result<()> {
+        if answer != Answer::No {
+            self.computer_use().check(call.name == computer::TOOL)?;
+        }
         let mut tx = self.0.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         ensure!(
             answer != Answer::Always
@@ -103,25 +178,57 @@ impl Service {
         control: bool,
         step: impl Fn(Value) -> F,
     ) -> Result<()> {
-        let background = self
-            .0
-            .background
-            .as_ref()
-            .context("Open the Mac app to share a window.")?;
-        let (read, mut write) = background.0.connect().await?.into_split();
         let request = Request::ShareWindow {
             run: run.into(),
             seq,
             app,
             control,
         };
+        let (_, session) = self.connect_window::<()>(request).await?;
+        session.serve(step).await
+    }
+
+    /// Return as soon as the message was accepted, so the app can display
+    /// the run while serving the window.
+    pub async fn start_window(&self, turn: WindowTurn) -> Result<(String, WindowSession)> {
+        self.connect_window(Request::StartWindow {
+            turn: Box::new(turn),
+        })
+        .await
+    }
+
+    async fn connect_window<T: serde::de::DeserializeOwned>(
+        &self,
+        request: Request,
+    ) -> Result<(T, WindowSession)> {
+        let background = self
+            .0
+            .background
+            .as_ref()
+            .context("Open the Mac app to share a window.")?;
+        let (read, mut write) = background.0.connect().await?.into_split();
         write_line(&mut write, &request).await?;
+        drop(request);
         let mut lines = BufReader::new(read).lines();
         let ready = lines
             .next_line()
             .await?
             .context("Window sharing could not start.")?;
-        serde_json::from_str::<Result<(), String>>(&ready)?.map_err(anyhow::Error::msg)?;
+        let ready =
+            serde_json::from_str::<Result<T, String>>(&ready)?.map_err(anyhow::Error::msg)?;
+        Ok((ready, WindowSession { lines, write }))
+    }
+}
+
+impl WindowSession {
+    pub async fn serve<F: Future<Output = Result<Picture>>>(
+        self,
+        step: impl Fn(Value) -> F,
+    ) -> Result<()> {
+        let Self {
+            mut lines,
+            mut write,
+        } = self;
         while let Some(next) = lines.next_line().await? {
             let args = serde_json::from_str(&next)?;
             let result = tokio::select! {
@@ -135,15 +242,71 @@ impl Service {
     }
 }
 
+pub(super) type Picked = (String, Arc<Window>, mpsc::Receiver<Step>);
+
 impl Host {
-    async fn pick(
+    pub(super) async fn start_window(&self, turn: WindowTurn) -> Result<Picked> {
+        let inner = &self.service.0;
+        let WindowTurn {
+            run,
+            folder,
+            model,
+            message,
+            app,
+            control,
+            frame,
+        } = turn;
+        inner.computer_use().check(control)?;
+        ensure!(
+            inner.pickers.load(Ordering::Acquire) > 0 && !inner.connection.lost(),
+            "Reopen the Mac app to share a window."
+        );
+        ensure!(!model.trim().is_empty(), "Choose a model.");
+        let message = crate::checked(folder.as_deref(), message)?;
+        let effort = self.service.effort_for(&model);
+        let prepare = async |workspace: String| {
+            let new = crate::db::NewRun {
+                id: uuid::Uuid::now_v7().to_string(),
+                workspace: &workspace,
+                worktree: None,
+                plain: folder.is_none(),
+                model: &model,
+                effort: effort.as_deref(),
+                prompt: &message,
+                background: String::new(),
+            };
+            inner.db.window_turn(run.as_deref(), new).await
+        };
+        let run = match (&run, &folder) {
+            (Some(_), None) => prepare(String::new()).await?,
+            (None, Some(folder)) => {
+                prepare(
+                    folder
+                        .to_str()
+                        .context("The folder's name is not valid text.")?
+                        .to_owned(),
+                )
+                .await?
+            }
+            (None, None) => self.service.prepare_without_folder(prepare).await?,
+            _ => bail!("Choose a new run or an existing one."),
+        };
+        let (window, steps) = Window::new(uuid::Uuid::now_v7().to_string(), model, &app, control);
+        let window = Arc::new(window.with_frame(frame));
+        lock(&inner.windows).insert(run.id.clone(), window.clone());
+        self.service.launch(&run, CancellationToken::new());
+        Ok((run.id, window, steps))
+    }
+
+    pub(super) async fn pick(
         &self,
         run: &str,
         seq: i64,
         app: &str,
         control: bool,
-    ) -> Result<(Arc<Window>, mpsc::Receiver<Step>)> {
+    ) -> Result<Picked> {
         let inner = &self.service.0;
+        inner.computer_use().check(control)?;
         ensure!(
             inner.pickers.load(Ordering::Acquire) > 0 && inner.can_pick(run).await,
             "This run can't share a window."
@@ -173,31 +336,31 @@ impl Host {
             Some(run) => self.service.launch(&run, CancellationToken::new()),
             None => inner.wrote(run),
         }
-        Ok((window, steps))
+        Ok((run.into(), window, steps))
     }
 
     pub(super) async fn share(
         &self,
-        run: String,
-        seq: i64,
-        app: String,
-        control: bool,
+        picked: Result<Picked>,
+        started: bool,
         mut lines: Lines<BufReader<OwnedReadHalf>>,
         mut write: OwnedWriteHalf,
     ) -> Result<()> {
-        let (window, mut steps) = match self.pick(&run, seq, &app, control).await {
+        let (run, window, mut steps) = match picked {
             Ok(picked) => picked,
             Err(error) => return write_line(&mut write, &Err::<(), _>(error.to_string())).await,
         };
         let serve = async {
-            write_line(&mut write, &Ok::<_, String>(())).await?;
+            write_line(&mut write, &Ok::<_, String>(started.then_some(&run))).await?;
             loop {
                 let mut step = tokio::select! {
                     biased;
                     _ = lines.next_line() => break,
                     step = steps.recv() => step.context("The run ended.")?,
                 };
-                if step.reply.is_closed() {
+                if step.reply.is_closed()
+                    || self.service.computer_use().check(window.control()).is_err()
+                {
                     break;
                 }
                 write_line(&mut write, &step.arguments).await?;
