@@ -39,6 +39,8 @@ const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20
 /// The GitHub token that reaches the repository `private`.
 const GITHUB: &str = "github_pat_0123456789";
 
+const WAIT: Duration = Duration::from_secs(60);
+
 fn reply(output: &[Value]) -> String {
     let mut events = Vec::new();
     for (index, item) in output.iter().enumerate() {
@@ -68,7 +70,6 @@ fn says(text: &str) -> Value {
            "content": [{"type": "output_text", "text": text, "annotations": []}]})
 }
 
-/// A call of a tool other than the shell.
 fn call(id: &str, name: &str, arguments: Value) -> Value {
     json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name,
            "arguments": arguments.to_string(), "status": "completed"})
@@ -127,9 +128,11 @@ fn allow(reason: &str) -> Value {
     says(&json!({"decision": "allow", "reason": reason}).to_string())
 }
 
+// The scripts expect a single result, not a later CommandEnded event.
+// Tests of background commands choose a shorter wait themselves.
 fn shell(id: &str, command: &str) -> Value {
-    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "shell",
-           "arguments": json!({"command": command}).to_string(), "status": "completed"})
+    let args = json!({"command": command, "yield_time_ms": WAIT.as_millis()});
+    call(id, "shell", args)
 }
 
 /// A model on a local port that gives its replies in turn.
@@ -531,10 +534,7 @@ async fn until(client: &Client, run: &Run, done: impl Fn(&Update) -> bool) -> Ve
             }
         }
     };
-    if tokio::time::timeout(Duration::from_secs(60), wait)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
         panic!("timed out: {seen:#?}");
     }
     seen
@@ -728,7 +728,7 @@ async fn a_pod_clones_the_repository_and_works_in_it() {
     ]);
     let (run, runner) = world.start("demo", "Say bye").await;
     let mut pod = world.pod(&runner, "work");
-    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    assert_eq!(pod.exit(WAIT).await, 0);
 
     let events = world.finished(&run).await;
     let [
@@ -1513,6 +1513,7 @@ async fn a_run_moves_to_the_cloud_and_back_with_its_files() {
     assert!(!requests[0].contains("fresh clone"), "{}", requests[0]);
 
     // Back to the Mac, with what was done in the cloud.
+    world.server.waits(&run.id).await;
     let out = client.move_out(&run.id).await.unwrap();
     assert_eq!(
         (out.pack.start.as_str(), out.pack.base.as_str()),
@@ -2254,10 +2255,8 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     let pids = world.path("pids");
     let command = format!("echo $$ >> {}; echo up; exec sleep 300", pids.display());
     let leaves = |id: &str| {
-        let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": 1500});
-        call["arguments"] = arguments.to_string().into();
-        reply(&[call])
+        reply(&[call(id, "shell", arguments)])
     };
     let client = world.server.client();
     let shown = async |run: &Run, count: usize| {
@@ -2356,10 +2355,8 @@ async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
     let world = World::with_idle(Duration::from_secs(60)).await;
     let (go, began) = (world.path("go"), world.path("began"));
     let shell = |id: &str, command: String, wait: u64| {
-        let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": wait});
-        call["arguments"] = arguments.to_string().into();
-        reply(&[call])
+        reply(&[call(id, "shell", arguments)])
     };
     let client = world.server.client();
     let turns = async |run: &Run, count: usize| {
@@ -2529,10 +2526,8 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
         pids = pids.display()
     );
     let deaf = |id: &str, wait: u64| {
-        let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": wait});
-        call["arguments"] = arguments.to_string().into();
-        reply(&[call])
+        reply(&[call(id, "shell", arguments)])
     };
     world.model.script([
         deaf("c1", 1000),
