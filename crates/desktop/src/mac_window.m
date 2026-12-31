@@ -1,9 +1,15 @@
 // The picker grants one filter. Never enumerate capture sources or switch filters.
+#if __has_include(<AppKit/AppKit.h>)
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#define GA_WINDOW_API API_AVAILABLE(macos(15.2))
+#define GA_CAN_SHARE @available(macOS 15.2, *)
+#else
+#import "mac_window.h"
+#endif
 #include <stdatomic.h>
 
 static NSString *const stopped = @"Window sharing stopped.";
@@ -252,7 +258,7 @@ static NSPanel *panel(NSRect frame) {
 }
 @end
 
-API_AVAILABLE(macos(15.2))
+GA_WINDOW_API
 @interface GAWindow : NSObject <SCContentSharingPickerObserver>
 @property (atomic) BOOL stopped;
 @property (readonly) NSString *name;
@@ -758,7 +764,7 @@ static BOOL matches(id window, CGRect frame) {
             if (s.action == GAType) {
                 // Quartz carries at most 20 UTF-16 units per event. Don't split a surrogate pair.
                 UniChar chars[20];
-                NSUInteger n = MIN(20, text.length - offset);
+                NSUInteger n = MIN(20U, text.length - offset);
                 [text getCharacters:chars range:NSMakeRange(offset, n)];
                 if (CFStringIsSurrogateHighCharacter(chars[n-1])) n--;
                 if (!n) error = @"Invalid Unicode text.";
@@ -962,7 +968,7 @@ bool ga_window_open(const char *name, char **error) {
 }
 
 bool ga_window_available(void) {
-    if (@available(macOS 15.2, *)) {
+    if (GA_CAN_SHARE) {
         return SCContentSharingPicker.class && SCScreenshotManager.class &&
             [SCContentFilter instancesRespondToSelector:@selector(includedWindows)];
     }
@@ -972,7 +978,7 @@ bool ga_window_available(void) {
 void *ga_window_pick(bool control, char **error) {
     @autoreleasepool {
         if (error) *error = NULL;
-        if (@available(macOS 15.2, *)) {
+        if (GA_CAN_SHARE) {
             if (!ga_window_available()) return fail(error, @"The macOS window picker isn't available.");
             if (NSThread.isMainThread) return fail(error, @"Can't wait for a window on the main thread.");
             if (atomic_exchange(&busy, true)) return fail(error, @"Finish sharing the other window first.");
@@ -988,7 +994,7 @@ void *ga_window_pick(bool control, char **error) {
 
 char *ga_window_name(void *window) {
     @autoreleasepool {
-        if (@available(macOS 15.2, *)) {
+        if (GA_CAN_SHARE) {
             if (window) return strdup([(__bridge GAWindow *)window name].UTF8String);
         }
         return NULL;
@@ -996,12 +1002,12 @@ char *ga_window_name(void *window) {
 }
 
 bool ga_window_stopped(void *window) {
-    if (@available(macOS 15.2, *)) return !window || [(__bridge GAWindow *)window stopped];
+    if (GA_CAN_SHARE) return !window || [(__bridge GAWindow *)window stopped];
     return true;
 }
 
 void ga_window_stop(void *window) {
-    if (@available(macOS 15.2, *)) {
+    if (GA_CAN_SHARE) {
         GAWindow *session = (__bridge GAWindow *)window;
         if (!session || session.stopped) return;
         session.stopped = YES;
@@ -1025,7 +1031,7 @@ unsigned char *ga_window_step(void *window, const char *json, size_t *length, ch
         if (!length || !json || strnlen(json, 65537) > 65536) return fail(error, @"Invalid window action.");
         if (ga_window_stopped(window)) return fail(error, stopped);
         if (NSThread.isMainThread) return fail(error, @"Can't wait for an image on the main thread.");
-        if (@available(macOS 15.2, *)) {
+        if (GA_CAN_SHARE) {
             GAWindow *session = (__bridge GAWindow *)window;
             NSData *data = [NSData dataWithBytes:json length:strlen(json)];
             id args = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];

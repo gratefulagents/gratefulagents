@@ -25,6 +25,40 @@ while read -r library compatible current; do
   if [[ $library == *.framework/* ]]; then
     stub=$sdk${library%/Versions/*}/${library##*/}.tbd
   fi
+  # mac_window.m uses classes and C functions outside the Rust bindings below.
+  # In particular, bind the weak picker classes to ScreenCaptureKit itself.
+  classes= symbols=
+  case ${library##*/} in
+    AppKit)
+      classes='NSAppearance, NSBezierPath, NSButton, NSColor, NSEvent, NSFont, NSPanel,
+        NSRunningApplication, NSScreen, NSTextField, NSTextView, NSView, NSWindow,
+        NSWorkspace, NSWorkspaceOpenConfiguration'
+      symbols='_NSApp, _NSAppearanceNameDarkAqua, _NSFontAttributeName, _NSFontWeightMedium,
+        _NSFontWeightRegular, _NSFontWeightSemibold, _NSForegroundColorAttributeName' ;;
+    ApplicationServices)
+      symbols='_AXIsProcessTrusted, _AXIsProcessTrustedWithOptions, _AXUIElementCopyAttributeValue,
+        _AXUIElementCopyElementAtPosition, _AXUIElementCreateApplication, _AXUIElementGetPid,
+        _AXUIElementGetTypeID, _AXUIElementPerformAction, _AXUIElementSetMessagingTimeout,
+        _AXValueGetTypeID, _AXValueGetValue, _kAXTrustedCheckOptionPrompt' ;;
+    Carbon) symbols='_IsSecureEventInputEnabled' ;;
+    CoreFoundation)
+      classes='NSArray, NSConstantArray, NSConstantDictionary, NSData, NSDictionary,
+        NSMutableData, NSMutableSet, NSTimer, NSURL'
+      symbols='___CFConstantStringClassReference, ___kCFBooleanFalse, ___kCFBooleanTrue, _NSURLVolumeIsLocalKey' ;;
+    CoreGraphics) symbols='_CGColorSpaceRelease' ;;
+    Foundation)
+      classes='NSBundle, NSConstantIntegerNumber, NSFileManager, NSJSONSerialization,
+        NSNumber, NSProcessInfo, NSString, NSThread'
+      symbols='_NSInsetRect' ;;
+    ImageIO) symbols='_CGImageDestinationAddImage, _CGImageDestinationCreateWithData, _CGImageDestinationFinalize' ;;
+    ScreenCaptureKit)
+      classes='SCContentFilter, SCContentSharingPicker, SCContentSharingPickerConfiguration,
+        SCScreenshotManager, SCStreamConfiguration' ;;
+    libobjc.A.dylib)
+      classes=NSObject
+      symbols='___objc_personality_v0, __objc_empty_cache, _objc_opt_class, _objc_opt_isKindOfClass,
+        _objc_opt_new, _objc_setProperty_atomic_copy' ;;
+  esac
   mkdir -p "${stub%/*}"
   cat >"$stub" <<E
 --- !tapi-tbd
@@ -33,6 +67,10 @@ targets: [ arm64-macos ]
 install-name: $library
 compatibility-version: $compatible
 current-version: $current
+exports:
+  - targets: [ arm64-macos ]
+    objc-classes: [ $classes ]
+    symbols: [ $symbols ]
 ...
 E
 done <<'E'
@@ -48,8 +86,10 @@ done <<'E'
 /System/Library/Frameworks/CoreText.framework/Versions/A/CoreText 1.0.0 877.4.0
 /System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo 1.2.0 734.4.0
 /System/Library/Frameworks/Foundation.framework/Versions/C/Foundation 300.0.0 5026.5.4
+/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO 1.0.0 1.0.0
 /System/Library/Frameworks/Metal.framework/Versions/A/Metal 1.0.0 373.2.0
 /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore 1.2.0 1195.14.4
+/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit 1.0.0 1.0.0
 /System/Library/Frameworks/Security.framework/Versions/A/Security 1.0.0 61901.120.67
 /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration 1.0.0 1405.120.5
 /System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers 1.0.0 709.0.0
