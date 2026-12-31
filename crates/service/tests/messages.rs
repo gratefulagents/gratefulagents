@@ -583,16 +583,24 @@ fn ends(events: &[Event]) -> Vec<(u32, &str)> {
 async fn stop_in_a_turn_leaves_what_the_agent_left_running() {
     let fixture = Thinking::new(|ask| match ask.results {
         0 => leaves("server", "echo up; exec sleep 300"),
-        1 => leaves("tests", "touch began; exec sleep 300"),
-        2 => waits_on("wait", ask, "tests"),
+        1 => reply(&[call(
+            "tests",
+            "shell",
+            json!({"command": "read -r word && touch began && exec sleep 300",
+                   "tty": true, "yield_time_ms": 500}),
+        )]),
+        2 => {
+            let session = session_of(&ask.output("tests")).unwrap();
+            let args = json!({"session_id": session, "chars": "go\n", "yield_time_ms": 60_000});
+            reply(&[call("wait", "write_stdin", args)])
+        }
         _ => says("I see."),
     })
     .await;
     let service = &fixture.service;
     let run = fixture.start("Start both").await;
-    let waits = |fixture: &Thinking| fixture.brain.asked(&Who::Agent).len() == 3;
-    fixture.until(waits).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The terminal received the input, so we know write_stdin is in progress.
+    fixture.until(|f| there(f, "began")).await;
     service.cancel_run(&run.id).await.unwrap();
     let events = ended(&fixture, &run, 1).await;
     let (status, told) = result(&Vec::from_iter(&events), "wait");
