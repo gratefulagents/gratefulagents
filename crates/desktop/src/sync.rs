@@ -17,6 +17,7 @@ use service::{Service, catalog};
 pub(crate) fn here(service: &Service) -> Result<PushSetup> {
     let setup = Setup {
         instructions: service.instructions()?,
+        reviewer: service.reviewer_instructions()?,
         skills: service
             .skills()
             .into_iter()

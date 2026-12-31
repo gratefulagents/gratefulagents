@@ -315,7 +315,12 @@ async fn monitors_follow_the_same_rules_as_shell() {
     assert!(fixture.tools.question(&covered).is_none());
     if ENFORCED {
         let args = json!({"command":"echo x > ../other/new.txt"});
-        fixture.tools.reviewer = Some("Ask before writes.".into());
+        fixture.tools.reviewer = runner_core::review::guidance(
+            &fixture.tools.workspace,
+            Some("Ask before writes.".into()),
+        )
+        .await
+        .unwrap();
         let monitor = call("monitor", args.clone());
         let check = fixture.tools.question(&monitor).unwrap();
         assert_eq!(check.decider, runner_core::tools::Decider::WithinLimits);
@@ -536,7 +541,10 @@ async fn typing_into_a_command_outside_the_sandbox_asks_again() {
         let asked = question(write.clone());
         assert_eq!(asked.as_ref().map(|question| question.decider), decider);
         let mut configured = fixture.tools.clone();
-        configured.reviewer = Some("Ask before writes.".into());
+        configured.reviewer =
+            runner_core::review::guidance(&configured.workspace, Some("Ask before writes.".into()))
+                .await
+                .unwrap();
         let check = |args| configured.question(&call("write_stdin", args));
         assert_eq!(
             check(write.clone()).unwrap().decider,

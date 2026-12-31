@@ -65,10 +65,11 @@ again opens your copy, without syncing later changes from Claude Code.
 Review the conversation and model before you send a follow-up. Only then does
 the run send conversation history to the selected model.
 
-## Decide when a folder's tools should ask you
+## Decide when tools should ask you
 
-Put instructions for the tool reviewer in `.grateful/reviewer.md` at the root of
-the folder the run works in. For example:
+In **Settings → Reviewer**, write instructions for all runs and click **Save**.
+They apply on this Mac and sync to your connected server. For one folder, put
+instructions in `.grateful/reviewer.md` at its root instead. For example:
 
 ```md
 Allow safe, read-only calls without asking me.
@@ -76,15 +77,17 @@ Ask me before each write, including file edits, shell commands that change
 files, and changes to external services. If a call both reads and writes, ask.
 ```
 
-The reviewer reads the file when work starts or resumes. Unlike `AGENTS.md`,
-it isn't added to the coding agent's instructions. A nonempty file adds a
+The reviewer reads both when work starts or resumes. A folder can add
+precautions but can't relax your settings. Unlike `AGENTS.md`, neither is
+added to the coding agent's instructions. Setting either adds a
 review before ordinary commands, text typed into them and workspace edits,
 so those calls can take longer. Built-in file reads still run directly.
-Remove the file or leave it blank for the usual checks.
+Clear the field and save to remove your personal instructions. Leave both
+blank for the usual checks.
 
 These are instructions to a model, not a read-only sandbox. They can't grant
 extra access or override safety rules. Your “Always allow” choices still apply.
-Don't put secrets in the file.
+Don't include secrets.
 
 ![Two runs side by side, one waiting for approval](docs/screenshots/panes.png)
 ![Reviewing a one-line fix before committing](docs/screenshots/review.png)

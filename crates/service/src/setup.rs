@@ -136,6 +136,20 @@ impl Service {
         read_instructions(&self.instructions_file())
     }
 
+    /// Only the reviewer sees these, not the agent or its setup tool.
+    pub fn reviewer_instructions(&self) -> Result<Option<String>> {
+        let text = read_instructions(&self.0.home.join("reviewer.md"))?;
+        if let Some(text) = &text {
+            runner_core::review::check_settings(text)?;
+        }
+        Ok(text)
+    }
+
+    pub fn set_reviewer_instructions(&self, text: &str) -> Result<()> {
+        runner_core::review::check_settings(text)?;
+        mcp::write_private(&self.0.home.join("reviewer.md"), text)
+    }
+
     /// Change the standing instructions, one change at a time.
     fn change_instructions(&self, change: impl FnOnce(&str) -> Result<String>) -> Result<()> {
         static WRITING: Mutex<()> = Mutex::new(());

@@ -90,8 +90,8 @@ pub struct Turn {
     pub said: Said,
     /// The user's standing instructions.
     pub instructions: Option<String>,
-    /// The same folder instructions as for tool calls.
-    pub reviewer: Option<Arc<str>>,
+    /// The same reviewer instructions as for tool calls.
+    pub reviewer: Option<Arc<review::Guidance>>,
 }
 
 struct Shared {
@@ -447,7 +447,7 @@ impl Shared {
                     ..Memory::default()
                 };
             }
-            // Folder instructions can ask about every write, even to the same branch.
+            // Instructions can ask about every write, even to the same branch.
             if turn.reviewer.is_none() && action.keys.iter().all(|key| memory.allowed.contains(key))
             {
                 return Ok(None);

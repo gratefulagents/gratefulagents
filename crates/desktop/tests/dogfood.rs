@@ -468,6 +468,19 @@ impl Window {
         self.send("resize 675 455").await?;
         self.send("wait 200").await?;
         self.capture("compact").await?;
+        self.click("id:settings-reviewer").await?;
+        self.click(r#""label:Reviewer instructions""#).await?;
+        let personal = "Allow safe reads. Ask me before each write.";
+        self.send(&format!("type {personal:?}")).await?;
+        self.click("id:save-reviewer").await?;
+        self.capture("reviewer").await?;
+        timeout(Duration::from_secs(12), async {
+            while server.client().setup().await?.setup.reviewer.as_deref() != Some(personal) {
+                self.send("wait 100").await?;
+            }
+            anyhow::Ok(())
+        })
+        .await??;
         self.send("resize 840 610").await?;
         self.click("label:Cloud").await?;
         self.wait("id:disconnect").await?;

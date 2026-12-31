@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
@@ -11,6 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::Provider;
+use service::Service;
 
 use crate::cloud::{Cloud, Reach, State};
 use crate::environments::Environments;
@@ -82,6 +83,117 @@ pub(crate) fn scroll(id: &'static str, handle: &ScrollHandle, parts: Div) -> Div
                 .child(parts),
         )
         .vertical_scrollbar(handle)
+}
+
+pub(crate) struct ReviewerSettings {
+    service: Service,
+    cloud: Cloud,
+    scroll: ScrollHandle,
+    input: Entity<TextareaState>,
+    saved: Option<SharedString>,
+    error: Option<SharedString>,
+}
+
+impl ReviewerSettings {
+    pub(crate) fn new(
+        service: Service,
+        cloud: Cloud,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Don't offer to overwrite instructions we couldn't read.
+        let (saved, error) = match service.reviewer_instructions() {
+            Ok(text) => (Some(SharedString::from(text.unwrap_or_default())), None),
+            Err(error) => (None, Some(format!("{error:#}").into())),
+        };
+        let input = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx)
+                .auto_grow(6, 12)
+                .placeholder("Allow safe read-only calls. Ask me before every write.");
+            input.set_value(saved.clone().unwrap_or_default(), window, cx);
+            input
+        });
+        cx.subscribe(&input, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) && this.saved.is_some() {
+                this.error = None;
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            service,
+            cloud,
+            scroll: ScrollHandle::new(),
+            input,
+            saved,
+            error,
+        }
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value();
+        match self.service.set_reviewer_instructions(&text) {
+            Ok(()) => {
+                self.saved = Some(text);
+                self.error = None;
+                self.cloud.check_now();
+            }
+            Err(error) => self.error = Some(format!("{error:#}").into()),
+        }
+        cx.notify();
+    }
+}
+
+impl Render for ReviewerSettings {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let changed = self
+            .saved
+            .as_ref()
+            .is_some_and(|saved| *saved != self.input.read(cx).value());
+        let save = Button::new("save-reviewer")
+            .small()
+            .primary()
+            .label("Save")
+            .disabled(!changed)
+            .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
+        let parts = pane(
+            "Reviewer",
+            "Tell the reviewer when to ask your permission to use a tool. These instructions \
+             apply when work starts or resumes on this Mac or your connected server.",
+            Some(save),
+            cx,
+        )
+        .child(
+            v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .child("Instructions for all runs"),
+                )
+                .child(
+                    Textarea::new(&self.input)
+                        .aria_label("Reviewer instructions")
+                        .disabled(self.saved.is_none()),
+                )
+                .children(
+                    self.error
+                        .clone()
+                        .map(|why| theme::note(cx).text_color(cx.theme().danger).child(why)),
+                )
+                .child(
+                    theme::note(cx)
+                        .child("Leave blank for the usual checks. Don’t include secrets."),
+                ),
+        )
+        .child(theme::note(cx).line_height(px(18.)).child(
+            "Adding instructions means the reviewer also checks routine commands and file edits, \
+             which can take longer. A folder’s .grateful/reviewer.md can add precautions but \
+             can’t relax yours.",
+        ));
+        scroll("reviewer-scroll", &self.scroll, parts)
+    }
 }
 
 /// GitHub's page for a new token, filled in but for the repositories, which

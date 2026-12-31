@@ -2010,6 +2010,7 @@ fn a_setup(url: &str) -> Setup {
     let skill_md = "---\nname: tidy\ndescription: Tidy up.\n---\n\nTidy.\n";
     Setup {
         instructions: Some("Use British spelling.".into()),
+        reviewer: Some("Ask before publishing.".into()),
         skills: vec![SkillFiles {
             name: "tidy".into(),
             files: [("SKILL.md".to_owned(), skill_md.to_owned())].into(),
@@ -2058,6 +2059,7 @@ pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Sub
     // A runner is told what each server is, and nothing that signs one in.
     let loaded = pod.load().await.unwrap().setup.unwrap();
     assert_eq!(loaded.instructions, setup.instructions);
+    assert_eq!(loaded.reviewer, setup.reviewer);
     let search = &loaded.servers["search"];
     let shown = search.address.as_deref();
     assert_eq!(shown, Some("https://search.example.com/mcp"));
