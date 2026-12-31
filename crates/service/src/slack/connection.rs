@@ -499,15 +499,8 @@ async fn validate(config: &mut Config) -> Result<()> {
         return Err(invalid("Choose up to 100 different Slack channels."));
     }
     config.effort = config.effort.take().filter(|e| !e.is_empty());
-    for s in std::iter::once(&config.model).chain(&config.effort) {
-        if s.len() > 128
-            || sensitive(s)
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err(invalid("Check the model name and reasoning effort."));
-        }
+    if !slack_kit::input::valid_model(config) {
+        return Err(invalid("Check the model name and reasoning effort."));
     }
     if config.repos.len() > 100 {
         return Err(invalid("Choose up to 100 local Git repositories."));

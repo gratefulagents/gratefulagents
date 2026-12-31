@@ -184,6 +184,7 @@ pub async fn review<T: Tokens>(
     let request = match model.provider() {
         Provider::ChatGpt => chatgpt::review(request, schema),
         Provider::Claude => claude::messages::review(request, schema),
+        Provider::Copilot => request.output_schema(rig_core::schemars::Schema::try_from(schema)?),
     };
     let reply = tokio::time::timeout(TIMEOUT, model.ask(request, cancel, |_| {}))
         .await

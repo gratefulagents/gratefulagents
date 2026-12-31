@@ -248,6 +248,7 @@ impl Db {
         tx: &mut Transaction<'_, Sqlite>,
         new: NewRun<'_>,
     ) -> Result<Run> {
+        anyhow::ensure!(runner_core::model::valid_id(new.model), "choose a model");
         let run = Run {
             id: new.id,
             title: title(&new.prompt.title()),

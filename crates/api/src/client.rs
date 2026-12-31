@@ -156,6 +156,7 @@ impl Client {
 
     /// If the reply is lost, ask [`Self::slack`] what was saved before trying again.
     pub async fn save_slack(&self, update: &slack::Update) -> Result<slack::Status> {
+        self.check_model(&update.config.model).await?;
         let url = self.http.url(routes::SLACK, None);
         self.http
             .send(Method::PUT, url, Some(update), Repeat::Never)
@@ -281,11 +282,12 @@ impl Client {
         sent.await.map(|Empty {}| ())
     }
 
-    /// Older servers accept any model name but send every run to ChatGPT.
-    /// Check for Claude support before sending a prompt, files or a change.
+    /// Older servers send unknown models to ChatGPT. Check for the provider's
+    /// own route before sending a prompt, files or a change.
     async fn check_model(&self, model: &str) -> Result<()> {
-        if Provider::for_model(model) == Provider::Claude {
-            self.login(Provider::Claude).await?;
+        let provider = Provider::for_model(model);
+        if provider != Provider::ChatGpt {
+            self.login(provider).await?;
         }
         Ok(())
     }
@@ -298,6 +300,9 @@ impl Client {
     }
 
     pub async fn change_automation(&self, change: &crate::automation::Change) -> Result<()> {
+        if let crate::automation::Action::Save { spec } = &change.action {
+            self.check_model(&spec.model).await?;
+        }
         let url = self.http.url(routes::AUTOMATIONS, None);
         self.http
             .send(Method::POST, url, Some(change), Repeat::Never)

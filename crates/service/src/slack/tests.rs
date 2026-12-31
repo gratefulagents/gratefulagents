@@ -24,7 +24,7 @@ use script::Script;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream, UnixStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
@@ -132,6 +132,7 @@ struct Slack {
     personal: mpsc::UnboundedReceiver<Value>,
     homes: mpsc::UnboundedReceiver<Value>,
     web: JoinHandle<()>,
+    _turn: SemaphorePermit<'static>,
 }
 
 impl Drop for Slack {
@@ -142,6 +143,10 @@ impl Drop for Slack {
 
 impl Slack {
     async fn new() -> Result<Self> {
+        // Each app, background service and Slack server shares the test
+        // process's 256 open files on macOS. Leave room for Git and SQLite.
+        static TURNS: Semaphore = Semaphore::const_new(4);
+        let turn = TURNS.acquire().await?;
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}/socket", socket.local_addr()?);
         let web = TcpListener::bind("127.0.0.1:0").await?;
@@ -234,6 +239,7 @@ impl Slack {
             personal,
             homes,
             web,
+            _turn: turn,
         })
     }
 
@@ -1198,6 +1204,7 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
         exchange(&mut socket, mention("U1", "20.1")).await?;
         let draft = slack.posts.recv().await.context("no private draft")?;
         assert_eq!(draft["channel"], "D1");
+        assert_eq!(draft["text"], "Review a draft reply to <#C1>.");
         let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
         assert!(sent["tools"].to_string().contains("mcp__slack--mac-2__slack_search_users"));
         let mut intruder = mention("U2", "20.2");
@@ -1298,6 +1305,7 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         assert_eq!(runs[0].title, "Fix login");
         assert_eq!(runs[0].model, "gpt-other");
         assert_eq!(runs[0].effort.as_deref(), Some("ultra"));
+        assert_eq!(runs[0].status, Status::Done, "{draft}");
         let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
         // The hardest of the others, as the API refuses it.
         assert_eq!(sent["reasoning"]["effort"], "low");

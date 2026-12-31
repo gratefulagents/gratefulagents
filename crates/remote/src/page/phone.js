@@ -328,6 +328,7 @@ function planOf({ name, windows, reached, credits, problem }) {
     reached && el("p", { className: "problem" }, reached),
     credits && el("p", { className: "quiet" }, credits),
     problem && el("p", { className: "problem" }, problem),
+    !windows.length && !reached && !credits && !problem && el("p", { className: "quiet" }, "Usage limits aren’t available here."),
   );
 }
 

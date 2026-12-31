@@ -665,6 +665,7 @@ impl Server for Memory {
     }
 
     async fn push_login(&self, provider: Provider, login: PushLogin) -> Result<LoginStatus> {
+        login.check(provider)?;
         self.shared.lock().login[provider] = Some(login);
         self.login(provider).await
     }
@@ -685,7 +686,13 @@ impl Server for Memory {
     /// As it was given, for no provider is asked here.
     async fn limits(&self, provider: Provider) -> Result<Allowance> {
         let state = self.shared.lock();
-        state.access_token(provider, None)?;
+        if provider == Provider::Copilot {
+            if state.login[provider].is_none() {
+                return Err(Error::new(Code::SignedOut, "No GitHub Copilot sign-in."));
+            }
+        } else {
+            state.access_token(provider, None)?;
+        }
         let limits = state.limits[provider].clone();
         limits.ok_or_else(|| Error::new(Code::Unavailable, "The provider did not say."))
     }

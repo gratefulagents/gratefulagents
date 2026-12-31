@@ -442,7 +442,9 @@ async fn images_reach_the_model_and_the_app_whole() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
+    use api::automation::{Change, Spec, Target};
     use axum::http::StatusCode;
+    use runner_core::Provider::{Claude, Copilot};
 
     // As a server from before there were images or a choice of providers answers.
     let sent = Arc::new(AtomicUsize::new(0));
@@ -458,6 +460,7 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     let app = axum::Router::new()
         .route(api::routes::RUNS, axum::routing::post(taken.clone()))
         .route(api::routes::RUN, axum::routing::patch(taken.clone()))
+        .route(api::routes::AUTOMATIONS, axum::routing::post(taken.clone()))
         .route(api::routes::MESSAGES, axum::routing::post(taken))
         .fallback(older);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -479,18 +482,32 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     let refused = client.create_run(&new).await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
 
-    let new = NewRun {
-        model: runner_core::claude::DEFAULT_MODEL.into(),
-        ..new_run("Claude only")
-    };
-    let refused = client.create_run(&new).await.unwrap_err();
-    assert!(refused.message.contains("older than this app"), "{refused}");
-    let change = api::ChangeRun {
-        model: Some(new.model),
-        ..Default::default()
-    };
-    let refused = client.change_run("r", &change).await.unwrap_err();
-    assert!(refused.message.contains("older than this app"), "{refused}");
+    for provider in [Claude, Copilot] {
+        let new = NewRun {
+            model: provider.default_model().into(),
+            ..new_run("This provider only")
+        };
+        let change = api::ChangeRun {
+            model: Some(new.model.clone()),
+            ..Default::default()
+        };
+        let schedule = Change::create(Spec {
+            name: "Check".into(),
+            model: new.model.clone(),
+            prompt: new.prompt.clone(),
+            effort: None,
+            cron: "0 8 * * *".into(),
+            timezone: "UTC".into(),
+            target: Target::Empty,
+        });
+        for refused in [
+            client.create_run(&new).await.unwrap_err(),
+            client.change_run("r", &change).await.unwrap_err(),
+            client.change_automation(&schedule).await.unwrap_err(),
+        ] {
+            assert!(refused.message.contains("older than this app"), "{refused}");
+        }
+    }
     let refused = client.unsend("r", 0, "look").await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
 

@@ -13,7 +13,8 @@
 //!   the runs they start.
 //! - **Each sign-in** is refreshed here only, under its row's lock, and
 //!   kept sealed.
-//! - **The GitHub token** is kept sealed too, and lent to the runs' pods.
+//! - **The GitHub repository token** is lent to pods. Copilot's separate
+//!   GitHub grant stays sealed here; pods receive only the session.
 
 mod automations;
 mod environments;
@@ -168,12 +169,9 @@ impl PgServer {
             install_token: digest(&config.install_token),
             pods,
             login: ByProvider {
-                chatgpt: login::Login::new(Provider::ChatGpt, &config.openai, &config.token_key)?,
-                claude: login::Login::new(
-                    Provider::Claude,
-                    &config.claude_token_url,
-                    &config.token_key,
-                )?,
+                chatgpt: login::Login::new(Provider::ChatGpt, &config)?,
+                claude: login::Login::new(Provider::Claude, &config)?,
+                copilot: login::Login::new(Provider::Copilot, &config)?,
             },
             github: github::Access::new(&config.github, &config.token_key)?,
             slack: slack::Connection::new(&config.token_key, managed)?,
@@ -332,6 +330,9 @@ impl api::Server for PgServer {
     }
 
     async fn limits(&self, provider: Provider) -> Result<Allowance> {
+        if provider == Provider::Copilot {
+            return self.0.login.copilot.copilot_limits(&self.0.pool).await;
+        }
         let access = |rejected| async move {
             let token = self.access_after(provider, rejected).await?;
             anyhow::Ok(token.into())

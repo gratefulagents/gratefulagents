@@ -1147,8 +1147,18 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let instructions =
             prompts::Prompt::load(&self.tools, self.store.works_for().is_some()).await;
         let window = self.store.window();
-        let request = run.read(|events| self.request(events, sight, &instructions, &models));
+        let mut split = None;
+        let request = run.read(|events| self.request(events, sight, &instructions, &models, split));
         let mut reply = self.hear(request, run, cancel).await?;
+        if let Err(error) = &reply
+            && error.is::<crate::copilot::Full>()
+            && let Some(at) = run.read(|events| crate::copilot::split(events, &self.model.model))
+        {
+            split = Some(at);
+            let request =
+                run.read(|events| self.request(events, sight, &instructions, &models, split));
+            reply = self.hear(request, run, cancel).await?;
+        }
         if let Err(error) = &reply
             && (!sight.pictures.is_empty() || window.is_some())
             && format!("{error:#}").to_lowercase().contains("image")
@@ -1159,7 +1169,8 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 pictures: Pictures::new(),
                 sees: Some(false),
             };
-            let request = run.read(|events| self.request(events, sight, &instructions, &models));
+            let request =
+                run.read(|events| self.request(events, sight, &instructions, &models, split));
             reply = self.hear(request, run, cancel).await?;
         }
         let reply = match reply {
@@ -1182,6 +1193,16 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 mut rejected,
             } => {
                 computer::keep_text(&mut turn, window.as_deref());
+                if self.model.provider() == crate::Provider::Copilot {
+                    run.read(|events| {
+                        crate::copilot::compact(
+                            &self.model.model,
+                            events,
+                            &mut turn,
+                            split.is_some(),
+                        )
+                    });
+                }
                 if let Event::Assistant { calls, .. } = &turn {
                     let mac = calls.iter().any(|c| computer::is_tool(&c.name));
                     for call in calls {
@@ -1226,10 +1247,16 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         sight: &Sight,
         instructions: &prompts::Prompt,
         models: &[ModelChoice],
+        split: Option<usize>,
     ) -> CompletionRequest {
-        let current = event::history(events, &self.model.model);
+        let current = match split {
+            Some(at) => &events[at..],
+            None => event::history(events, &self.model.model),
+        };
         let mut history = event::messages_for(current, &sight.pictures, &self.model.model);
-        if current.len() < events.len()
+        if let Some(at) = split {
+            history.insert(0, Message::assistant(past::digest(&events[..at])));
+        } else if current.len() < events.len()
             && matches!(events.first(), Some(Event::User { imported: true, .. }))
             && !matches!(
                 current.first(),

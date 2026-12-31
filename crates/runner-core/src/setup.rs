@@ -665,10 +665,11 @@ pub fn parse(call: &Call) -> Result<Change> {
         }
         Change::SetDefaults { model } => {
             let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
-            ensure!(
-                !model.is_empty() && model.len() <= 64 && model.chars().all(plain),
-                "{model:?} cannot name a model"
-            );
+            let valid = match model.strip_prefix(crate::copilot::PREFIX) {
+                Some(id) => crate::copilot::valid_id(id),
+                None => !model.is_empty() && model.len() <= 64 && model.chars().all(plain),
+            };
+            ensure!(valid, "{model:?} cannot name a model");
         }
         Change::AddServer { name, server } => {
             mcp::check_name(name)?;

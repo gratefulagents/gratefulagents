@@ -2616,6 +2616,350 @@ async fn a_run_that_waits_for_an_answer_does_not_move() {
     );
 }
 
+#[tokio::test]
+async fn malformed_copilot_names_never_start_a_run_or_replace_its_model() {
+    let fixture = Fixture::new([reply(&[says("Hello.")])]).await;
+    let service = &fixture.service;
+    let run = fixture.start("Hello").await;
+    until(service, &run, finished).await;
+    for model in [" copilot/ ", "copilot/a/b", "copilot/gpt test"] {
+        assert!(
+            service
+                .create_run(fixture.workspace.path(), model, "Hi")
+                .await
+                .is_err()
+        );
+        assert!(service.set_run_model(&run.id, model).await.is_err());
+    }
+    assert_eq!(now(service, &run).await.model, run.model);
+    assert_eq!(fixture.http.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_copilot_claude_model_uses_chat_completions_and_retries_only_with_a_new_session() {
+    let fixture = Fixture::new([
+        MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "old-session"),
+        MockHttpResponse::success(r#"{"token":"new-session","expires_at":4102444800}"#),
+        MockHttpResponse::success_typed(concat!(
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ), "text/event-stream"),
+    ]).await;
+    std::fs::write(fixture.home.path().join("copilot.json"), json!({
+        "access_token":"old-session", "refresh_token":"private-grant", "expires_at":4102444800_i64
+    }).to_string()).unwrap();
+    let run = fixture
+        .service
+        .create_run(fixture.workspace.path(), "copilot/claude-test", "Say hello")
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(
+        status(&fixture.service, &run).await,
+        Status::Done,
+        "{updates:?}"
+    );
+    assert!(saved(&updates).iter().any(|event| matches!(event, Event::Assistant { native, text, .. } if text == "Hi" && native["origin"]["provider"] == "copilot")));
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[1].uri,
+        "https://api.github.com/copilot_internal/v2/token"
+    );
+    assert_eq!(requests[1].headers["authorization"], "token private-grant");
+    for (index, token) in [(0, "old-session"), (2, "new-session")] {
+        let request = &requests[index];
+        assert_eq!(
+            request.uri,
+            "https://api.githubcopilot.com/chat/completions"
+        );
+        assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
+        assert_eq!(body(request)["model"], "claude-test");
+    }
+    let shown = format!("{updates:?}{:?}", fixture.failures());
+    for secret in ["private-grant", "old-session", "new-session"] {
+        assert!(!shown.contains(secret));
+    }
+}
+
+async fn copilot_run(fixture: &Fixture, model: &str, prompt: &str) -> Run {
+    std::fs::write(fixture.home.path().join("copilot.json"), json!({
+        "access_token":"session-only", "refresh_token":"private-grant", "expires_at":4102444800_i64
+    }).to_string()).unwrap();
+    fixture
+        .service
+        .create_run(fixture.workspace.path(), model, prompt)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn copilot_uses_its_own_session_for_tools_review_and_follow_up() {
+    let fixture = Fixture::new([
+        asks("c1"),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"No log was requested."}"#,
+        )]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Say hello").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(
+        status(&fixture.service, &run).await,
+        Status::Done,
+        "{updates:?}"
+    );
+    assert_eq!(answers(&updates)[0].1, Answer::No);
+    assert_eq!(times_run(&fixture), 0);
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.uri, "https://api.githubcopilot.com/responses");
+        assert_eq!(request.headers["authorization"], "Bearer session-only");
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+        let data = body(request);
+        assert_eq!(data["model"], "gpt-5.3-codex");
+        assert!(!data.to_string().contains("private-grant"));
+    }
+    assert_eq!(
+        body(&requests[0])["context_management"][0]["type"],
+        "compaction"
+    );
+    assert!(body(&requests[1]).get("context_management").is_none());
+    assert_eq!(body(&requests[1])["text"]["format"]["type"], "json_schema");
+    assert!(
+        body(&requests[2])["input"]
+            .to_string()
+            .contains("function_call_output")
+    );
+    for secret in ["private-grant", "session-only"] {
+        assert!(!format!("{updates:?}").contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn copilot_web_requests_are_reviewed_and_isolated_from_the_conversation() {
+    let url = "https://one.test/article";
+    let fixture = Fixture::new([
+        reply(&[
+            calls("s", "web_search", json!({"query":"public fact"})),
+            calls("o", "web_open", json!({"url":url})),
+            calls("u", "web_search", json!({"query":"another fact"})),
+            calls("extra", "web_open", json!({"url":url})),
+        ]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched(
+                "ws_private",
+                json!({"type":"search","sources":[{"type":"url","url":url}]}),
+            ),
+            says("Verified fact."),
+        ]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched("ws_private", json!({"type":"open_page","url":url})),
+            says("Page text."),
+        ]),
+        reviewed("allow", "Public."),
+        reply(&[says("Unsupported guess.")]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched("ws1", json!({"type":"open_page","url":url})),
+            searched(
+                "ws2",
+                json!({"type":"open_page","url":"https://other.test/"}),
+            ),
+            says("Another page."),
+        ]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = copilot_run(
+        &fixture,
+        runner_core::copilot::DEFAULT_MODEL,
+        "private conversation",
+    )
+    .await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 10, "{updates:?}");
+    for (index, query) in [(2, "public fact"), (4, url), (6, "another fact"), (8, url)] {
+        let request = &requests[index];
+        assert_eq!(request.uri, "https://api.githubcopilot.com/responses");
+        assert_eq!(request.headers["authorization"], "Bearer session-only");
+        let data = body(request);
+        assert_eq!(
+            data["tools"],
+            json!([{"type":"web_search","external_web_access":true}])
+        );
+        assert_eq!(data["max_tool_calls"], 1);
+        assert!(data["input"].to_string().contains(query));
+        assert!(!data.to_string().contains("private conversation"));
+        assert!(data.get("context_management").is_none());
+    }
+    assert!(result(&updates, "s").1.contains(url));
+    assert!(result(&updates, "o").1.contains("Page text."));
+    assert_eq!(result(&updates, "u").0, ToolStatus::Error);
+    assert_eq!(result(&updates, "extra").0, ToolStatus::Error);
+    for private in ["Unsupported guess.", "Another page.", "ws_private"] {
+        assert!(!format!("{updates:?}").contains(private));
+    }
+}
+
+#[tokio::test]
+async fn copilot_replays_native_compaction_and_retries_a_rejected_option_only_once() {
+    let condensed = json!({"type":"compaction","id":"cmp_1","encrypted_content":"sealed"});
+    let fixture = Fixture::new([
+        reply(&[
+            condensed,
+            calls("c1", "read_file", json!({"path":"missing"})),
+        ]),
+        MockHttpResponse::error(
+            http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Unsupported parameter: context_management"}}"#,
+        ),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Old task").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3, "{updates:?}");
+    let mut original = body(&requests[1]);
+    assert!(
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("context_management")
+            .is_some()
+    );
+    assert_eq!(original, body(&requests[2]));
+    assert!(!original["input"].to_string().contains("Old task"));
+    assert_eq!(sent(&requests[2], "compaction").len(), 1);
+    assert_eq!(sent(&requests[2], "function_call_output").len(), 1);
+}
+
+#[tokio::test]
+async fn copilot_does_not_retry_with_duplicate_history_after_compaction() {
+    let fixture = Fixture::new([
+        reply(&[
+            json!({"type":"compaction","id":"cmp_1","encrypted_content":"sealed"}),
+            calls("c1", "read_file", json!({"path":"missing"})),
+        ]),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#),
+    ]).await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Old task").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 2, "{updates:?}");
+    assert_eq!(sent(&requests[1], "compaction").len(), 1);
+    assert_eq!(sent(&requests[1], "function_call_output").len(), 1);
+}
+
+#[tokio::test]
+async fn copilot_recovers_when_switching_to_a_smaller_window() {
+    let fixture = Fixture::new([
+        reply(&[says("Original answer.")]),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#),
+        reply(&[says("Recovered.")]),
+    ]).await;
+    let prompt = format!(
+        "Original task {} omitted middle {} last line",
+        "x".repeat(3000),
+        "y".repeat(3000)
+    );
+    let run = copilot_run(&fixture, "gpt-test", &prompt).await;
+    let service = &fixture.service;
+    until(service, &run, finished).await;
+    service
+        .set_run_model(&run.id, runner_core::copilot::DEFAULT_MODEL)
+        .await
+        .unwrap();
+    service
+        .send_message(&run.id, "Please finish.")
+        .await
+        .unwrap();
+    let updates = until(service, &run, |u| ended(u, 5)).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3, "{updates:?}");
+    assert!(
+        body(&requests[1])["input"]
+            .to_string()
+            .contains("omitted middle")
+    );
+    let retry = body(&requests[2])["input"].to_string();
+    assert!(retry.contains("Please finish.") && retry.contains("Original answer."));
+    assert!(!retry.contains("omitted middle"));
+    assert!(saved(&updates).iter().any(|e| matches!(
+        e,
+        Event::Assistant {
+            compacted: true,
+            ..
+        }
+    )));
+}
+
+#[tokio::test]
+async fn copilot_chat_condenses_locally_and_a_provider_switch_restores_the_original() {
+    let chat = |text: &str, tokens: u64| {
+        let delta =
+            json!({"id":"r","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]});
+        let stop = json!({"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens+1}});
+        MockHttpResponse::success_typed(
+            format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+            "text/event-stream",
+        )
+    };
+    let fixture = Fixture::new([
+        chat("First answer", 90_000),
+        chat("Second answer", 100),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let prompt = format!(
+        "Original task {} omitted middle {} last line",
+        "x".repeat(3000),
+        "y".repeat(3000)
+    );
+    let run = copilot_run(&fixture, "copilot/claude-test", &prompt).await;
+    let service = &fixture.service;
+    let updates = until(service, &run, finished).await;
+    assert!(
+        saved(&updates).iter().any(|e| matches!(
+            e,
+            Event::Assistant {
+                compacted: true,
+                ..
+            }
+        )),
+        "{updates:?}"
+    );
+    service.send_message(&run.id, "Continue.").await.unwrap();
+    until(service, &run, |u| ended(u, 6)).await;
+    let history = body(&fixture.http.requests()[1])["messages"].to_string();
+    for term in [
+        "Original task",
+        "last line",
+        "First answer",
+        "Continue.",
+        "Earlier steps condensed",
+    ] {
+        assert!(history.contains(term), "{term}");
+    }
+    assert!(!history.contains("omitted middle"));
+    service.set_run_model(&run.id, "gpt-test").await.unwrap();
+    service.send_message(&run.id, "Finish.").await.unwrap();
+    until(service, &run, |u| ended(u, 9)).await;
+    let history = body(&fixture.http.requests()[2])["input"].to_string();
+    assert!(history.contains("omitted middle"));
+    assert!(!history.contains("Earlier steps condensed"));
+}
+
 /// A streamed Messages reply containing either text or one shell call.
 fn claude_reply(text: Option<&str>) -> MockHttpResponse {
     let (start, delta, stop) = match text {
@@ -3188,6 +3532,12 @@ async fn claude_import_copies_history_once_and_waits_for_a_new_message() {
 async fn claude_import_can_continue_without_the_old_project() {
     let fixture = Fixture::new([]).await;
     let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            model: Some(runner_core::Provider::Copilot.default_model().into()),
+            ..Defaults::default()
+        })
+        .unwrap();
     let projects = fixture.workspace.path();
     let dir = projects.join("-gone");
     std::fs::create_dir(&dir).unwrap();
@@ -3205,6 +3555,7 @@ async fn claude_import_can_continue_without_the_old_project() {
             .is_err()
     );
     let run = service.import_claude(&session, None).await.unwrap();
+    assert_eq!(run.model, runner_core::claude::DEFAULT_MODEL);
     assert!(run.plain && Path::new(&run.workspace).is_dir());
     assert_eq!(status(service, &run).await, Status::Done);
     assert!(fixture.http.requests().is_empty());

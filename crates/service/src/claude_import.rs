@@ -57,12 +57,12 @@ impl Service {
         }
         let path = session.path.clone();
         let events = tokio::task::spawn_blocking(move || transcript(&path)).await??;
-        // Don't silently send a Claude conversation to the other subscription,
+        // Don't silently send a Claude conversation to another subscription,
         // or reuse a retired model from the file.
         let defaults = self.defaults()?;
         let model = match Provider::for_model(defaults.model()) {
             Provider::Claude => defaults.model(),
-            Provider::ChatGpt => Provider::Claude.default_model(),
+            Provider::ChatGpt | Provider::Copilot => Provider::Claude.default_model(),
         };
         let effort = self.effort_for(model);
         let create = async |workspace: String| {

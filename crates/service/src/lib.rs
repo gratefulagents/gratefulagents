@@ -113,6 +113,16 @@ pub trait TokenSource: Send + Sync + 'static {
         true
     }
 
+    /// A phone can ask even when the app isn't running to watch the server.
+    fn check_signed_in(&self) -> Pin<Box<dyn Future<Output = bool> + Send + '_>> {
+        Box::pin(async { self.signed_in() })
+    }
+
+    /// Ask the server for usage, not for the GitHub grant it needs to read it.
+    fn copilot_limits(&self) -> Pin<Box<dyn Future<Output = Result<Allowance>> + Send + '_>> {
+        Box::pin(async { anyhow::bail!("The server cannot check Copilot usage.") })
+    }
+
     fn access_token(
         &self,
         rejected: Option<RejectedToken>,
@@ -271,16 +281,32 @@ impl Service {
         )
     }
 
+    async fn check_signed_in(&self, provider: Provider) -> bool {
+        let source = lock(&self.0.tokens[provider]).clone();
+        match source {
+            Some(source) => source.check_signed_in().await,
+            None => self.login(provider).is_signed_in(),
+        }
+    }
+
     pub async fn models(&self) -> Result<Vec<ModelChoice>> {
         self.list_models(false).await
     }
 
     pub async fn list_models(&self, refresh: bool) -> Result<Vec<ModelChoice>> {
         let available = ByProvider::new(|p| self.signed_in(p));
+        self.list_available(&available, refresh).await
+    }
+
+    async fn list_available(
+        &self,
+        available: &ByProvider<bool>,
+        refresh: bool,
+    ) -> Result<Vec<ModelChoice>> {
         let tokens = RunTokens(self.0.clone());
         self.0
             .models
-            .list(&available, refresh, |p, rejected| {
+            .list(available, refresh, |p, rejected| {
                 tokens.access_token(p, rejected)
             })
             .await
@@ -294,16 +320,30 @@ impl Service {
     /// Select a model for a new run, keeping a custom default whenever
     /// its provider is available.
     pub fn available_model<'a>(&self, preferred: &'a str) -> &'a str {
-        if !self.signed_in(Provider::for_model(preferred))
-            && let Some(only) = Provider::ALL.into_iter().find(|&p| self.signed_in(p))
+        Self::model_with(preferred, |p| self.signed_in(p))
+    }
+
+    fn model_with(preferred: &str, signed_in: impl Fn(Provider) -> bool) -> &str {
+        if !signed_in(Provider::for_model(preferred))
+            && let Some(first) = Provider::ALL.into_iter().find(|&p| signed_in(p))
         {
-            return only.default_model();
+            return first.default_model();
         }
         preferred
     }
 
     /// What is left of the selected subscription.
     pub async fn limits(&self, provider: Provider) -> Result<Allowance> {
+        if provider == Provider::Copilot {
+            // As for model calls, a separate sign-in here takes precedence.
+            if let Some(login) = self.login(provider).whole().await? {
+                return runner_core::copilot::limits(&self.0.http, &login.refresh_token).await;
+            }
+            let owner = lock(&self.0.tokens[provider])
+                .clone()
+                .context("No Copilot sign-in here to check usage with.")?;
+            return owner.copilot_limits().await;
+        }
         let tokens = RunTokens(self.0.clone());
         let access = |rejected| tokens.access_token(provider, rejected);
         model::limits(provider, access, &self.0.http).await
@@ -595,7 +635,7 @@ impl Service {
     /// Save both together so a turn cannot start between the two changes.
     pub async fn set_run_choice(&self, run: &str, model: &str, effort: Option<&str>) -> Result<()> {
         let model = model.trim();
-        ensure!(!model.is_empty(), "choose a model");
+        ensure!(model::valid_id(model), "choose a model");
         let effort = effort.map(str::trim);
         ensure!(effort != Some(""), "choose how hard the model thinks");
         self.0.db.change_run(run, None, Some(model), effort).await?;

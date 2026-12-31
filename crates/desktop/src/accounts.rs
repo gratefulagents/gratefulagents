@@ -69,7 +69,7 @@ fn scopes(here: bool, account: &Account) -> Vec<Scope> {
     if !here {
         return vec![Scope::Server];
     }
-    if matches!(account.sharing, Sharing::Other | Sharing::Kept(_)) {
+    if account.kept_here() {
         return vec![Scope::Mac, Scope::Server];
     }
     vec![Scope::Shared]
@@ -284,7 +284,9 @@ impl Main {
                     let why = match provider {
                         // Trying again may not be what helps, so say what does.
                         Provider::ChatGpt => sentence(&format!("{error:#}")),
-                        Provider::Claude => "Check the connection and try again.".into(),
+                        Provider::Claude | Provider::Copilot => {
+                            "Check the connection and try again.".into()
+                        }
                     };
                     format!("Could not sign out of {}. {why}", provider.name()).into()
                 });
@@ -323,7 +325,7 @@ impl Main {
                                 return;
                             }
                             if device {
-                                app.start_sign_in(SignInMethod::DeviceCode, cx);
+                                app.start_sign_in(provider, SignInMethod::DeviceCode, cx);
                             } else {
                                 app.add_account(provider, window, cx);
                             }
@@ -481,11 +483,13 @@ impl Main {
         if scopes.is_empty() {
             // What a server gave this Mac has run out, and it does not answer
             // for more.
-            let left = provider == Provider::ChatGpt
-                && self.cloud.server.is_some()
+            let left = self.cloud.server.is_some()
                 && self.cloud.accounts[provider].login.is_none()
                 && self.runs.service().login(provider).is_kept();
             let about = match (provider, self.cloud.server.is_some()) {
+                _ if self.cloud.accounts[provider].sharing == Sharing::Unsupported => {
+                    "Sign in for runs on this Mac. Update your server to use this subscription in the cloud."
+                }
                 _ if left => {
                     "This Mac cannot use the sign-in on your server now. Check the server under \
                      Cloud, or sign in here."
@@ -493,8 +497,13 @@ impl Main {
                 (Provider::Claude, false) => {
                     "Approve access in your browser, then paste the code from Claude."
                 }
+                (Provider::Copilot, false) => {
+                    "Enter a device code on GitHub to use your Copilot subscription."
+                }
                 (_, true) => "Sign in once for runs on this Mac and your server.",
-                _ => "Sign in with ChatGPT to run tasks on this Mac and track usage.",
+                (Provider::ChatGpt, false) => {
+                    "Sign in with ChatGPT to run tasks on this Mac and track usage."
+                }
             };
             let info = v_flex()
                 .flex_1()
@@ -547,16 +556,19 @@ impl Main {
             .accessibility_label("Refresh subscription usage")
             .disabled(reading)
             .on_click(cx.listener(|this, _, _, cx| this.read_accounts(true, cx)));
-        let providers = v_flex()
+        let mut providers = v_flex()
             .w_full()
             .px(px(18.))
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .child(self.provider_row(Provider::ChatGpt, home, cx))
-            .child(div().h_px().bg(cx.theme().border))
-            .child(self.provider_row(Provider::Claude, home, cx));
+            .bg(cx.theme().sidebar);
+        for (index, provider) in Provider::ALL.into_iter().enumerate() {
+            if index > 0 {
+                providers = providers.child(div().h_px().bg(cx.theme().border));
+            }
+            providers = providers.child(self.provider_row(provider, home, cx));
+        }
         settings::pane(
             "Accounts",
             "Each run uses the subscription for its selected model.",
@@ -598,6 +610,13 @@ fn provider_mark(provider: Provider, cx: &App) -> Div {
                 12.3,23.5 10.3,23.4 10.8,15 5.7,21.8 4.1,20.5 9.2,14.4
                 1.6,17.1 1,15.3 8.9,12.7 .7,11 1,9.2 9,10.9
                 2.7,5.7 3.9,4.2 9.9,9.6 6.5,2.8 7.9,2.1 10.9,9"/>
+        </svg>"#
+        }
+        Provider::Copilot => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+            fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round">
+                <path d="M3.5 8v9Q12 24.5 20.5 17V8M1.5 12v4m21-4v4M9 13v2.5m6-2.5v2.5"/>
+                <path d="M12 5Q9 2 5 4Q2 6 4 10Q11 12 12 5Q15 2 19 4Q22 6 20 10Q13 12 12 5Z"/>
         </svg>"#
         }
     };

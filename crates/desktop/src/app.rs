@@ -1249,7 +1249,7 @@ impl App {
         }
     }
 
-    /// With just one subscription, offer its default for new runs. A saved
+    /// Fall back to an available subscription for new runs only. A saved
     /// run always keeps its original model, including after signing out.
     pub(crate) fn new_model(&self) -> &str {
         if self.place == Place::Cloud
@@ -1306,8 +1306,9 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         match provider {
-            Provider::ChatGpt => self.start_sign_in(SignInMethod::Browser, cx),
+            Provider::ChatGpt => self.start_sign_in(provider, SignInMethod::Browser, cx),
             Provider::Claude => self.start_claude(window, cx),
+            Provider::Copilot => self.start_sign_in(provider, SignInMethod::DeviceCode, cx),
         }
     }
 
@@ -1354,16 +1355,21 @@ impl App {
         self.wait_for_sign_in(Provider::Claude, work, None, cx);
     }
 
-    pub(crate) fn start_sign_in(&mut self, method: SignInMethod, cx: &mut Context<Self>) {
+    pub(crate) fn start_sign_in(
+        &mut self,
+        provider: Provider,
+        method: SignInMethod,
+        cx: &mut Context<Self>,
+    ) {
         self.page = None;
-        self.settings.problem[Provider::ChatGpt] = None;
-        let login = self.runs.service().login(Provider::ChatGpt).clone();
+        self.settings.problem[provider] = None;
+        let login = self.runs.service().login(provider).clone();
         let (sender, prompts) = tokio::sync::mpsc::unbounded_channel();
         let work = tokio::spawn(async move {
             let shown = move |prompt| drop(sender.send(prompt));
             login.sign_in(method, shown).await
         });
-        self.wait_for_sign_in(Provider::ChatGpt, work, Some(prompts), cx);
+        self.wait_for_sign_in(provider, work, Some(prompts), cx);
     }
 
     fn wait_for_sign_in(
@@ -1482,6 +1488,7 @@ impl App {
                     None => "Sign in to start",
                     Some(Provider::Claude) => "This run uses Claude Code",
                     Some(Provider::ChatGpt) => "This run uses ChatGPT",
+                    Some(Provider::Copilot) => "This run uses GitHub Copilot",
                 };
                 let description = match (&self.cloud.server, required) {
                     (Some(_), _) => {
@@ -1489,32 +1496,35 @@ impl App {
                     }
                     (None, Some(_)) => "Sign in to continue this run on this computer.",
                     (None, None) => {
-                        "Sign in with either plan. Add the other in Settings. \
-                                     Your sign-ins stay on this computer."
+                        "Choose a subscription. You can add more in Settings. \
+                         Your sign-ins stay on this computer."
                     }
                 };
                 let mut actions = actions;
-                if required != Some(Provider::Claude) {
-                    let browser = Button::new("sign-in")
-                        .primary()
-                        .label("Sign in with ChatGPT")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_sign_in(SignInMethod::Browser, cx)
+                for provider in Provider::ALL {
+                    if required.is_some_and(|p| p != provider) {
+                        continue;
+                    }
+                    let button = match provider {
+                        Provider::ChatGpt => Button::new("sign-in").primary(),
+                        Provider::Claude => Button::new("sign-in-claude").outline(),
+                        Provider::Copilot => Button::new("sign-in-copilot").outline(),
+                    };
+                    let button = button
+                        .label(format!("Sign in with {}", provider.name()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.add_account(provider, window, cx)
                         }));
-                    let device = Button::new("use-code")
-                        .outline()
-                        .label("Use a ChatGPT device code")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_sign_in(SignInMethod::DeviceCode, cx)
-                        }));
-                    actions = actions.child(browser).child(device);
-                }
-                if required != Some(Provider::ChatGpt) {
-                    let claude = Button::new("sign-in-claude")
-                        .outline()
-                        .label("Sign in with Claude Code")
-                        .on_click(cx.listener(|this, _, window, cx| this.start_claude(window, cx)));
-                    actions = actions.child(claude);
+                    actions = actions.child(button);
+                    if provider == Provider::ChatGpt {
+                        let device = Button::new("use-code")
+                            .outline()
+                            .label("Use a ChatGPT device code")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_sign_in(provider, SignInMethod::DeviceCode, cx)
+                            }));
+                        actions = actions.child(device);
+                    }
                 }
                 // A different subscription is an explicit choice, never a
                 // silent change to an existing conversation.

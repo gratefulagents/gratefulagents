@@ -54,6 +54,18 @@ fn plain(name: &str) -> bool {
         && !crate::sensitive(name)
 }
 
+fn model_id(id: &str) -> bool {
+    plain(id.strip_prefix(runner_core::copilot::PREFIX).unwrap_or(id))
+}
+
+pub fn valid_model(config: &Config) -> bool {
+    (config.model.is_empty() || model_id(&config.model))
+        && config
+            .effort
+            .as_deref()
+            .is_none_or(|s| s.is_empty() || plain(s))
+}
+
 impl Options<'_> {
     pub fn overrides(&self) -> bool {
         self.model.is_some() || self.effort.is_some()
@@ -63,7 +75,7 @@ impl Options<'_> {
         let model = if let Some(given) = self.model {
             let known: Vec<_> = listed
                 .iter()
-                .filter(|m| plain(&m.id))
+                .filter(|m| model_id(&m.id))
                 .map(|m| m.id.clone())
                 .collect();
             model(given, &known).ok_or_else(|| {
@@ -103,7 +115,7 @@ impl Options<'_> {
 /// Show only IDs the owner can use in a message, never provider-supplied markup.
 pub fn menu(listed: &[ModelChoice]) -> Result<String, &'static str> {
     let mut lines = Vec::new();
-    for model in listed.iter().filter(|model| plain(&model.id)) {
+    for model in listed.iter().filter(|model| model_id(&model.id)) {
         let levels = model
             .levels
             .iter()
@@ -137,7 +149,9 @@ pub fn model(given: &str, known: &[String]) -> Option<String> {
             .find(|id| format!("-{id}-").to_ascii_lowercase().contains(&part))
     };
     // Not every model is known here.
-    let whole = given.starts_with("gpt-") || given.starts_with("claude-");
+    let whole = given.starts_with("gpt-")
+        || given.starts_with("claude-")
+        || given.starts_with(runner_core::copilot::PREFIX);
     named
         .or_else(fits)
         .cloned()
@@ -164,7 +178,7 @@ pub fn options(text: &str) -> Result<Options<'_>, &'static str> {
                 continue;
             }
             if let Some(model) = word.strip_prefix("model=") {
-                if !plain(model) || parsed.model.replace(model).is_some() {
+                if !model_id(model) || parsed.model.replace(model).is_some() {
                     return Err("Give one model, like model=opus.");
                 }
                 continue;
@@ -422,6 +436,21 @@ mod tests {
         );
         assert_eq!(body(&json!({"attachments": []})), json!({}));
         assert_eq!(body(&json!({"file": {}})), json!({"attachments": [true]}));
+    }
+
+    #[test]
+    fn copilot_ids_work_in_the_menu_and_as_overrides() {
+        let listed = runner_core::copilot::models();
+        let id = runner_core::copilot::DEFAULT_MODEL;
+        assert!(menu(&listed).unwrap().contains(id));
+        let task = format!("model={id} Check");
+        for choices in [&listed[..], &[]] {
+            let picked = options(&task).unwrap().choice("gpt-test", choices).unwrap();
+            assert_eq!(picked.model, id);
+        }
+        for wrong in ["model=copilot/", "model=copilot/a/b", "effort=copilot/high"] {
+            assert!(options(wrong).is_err());
+        }
     }
 
     #[test]

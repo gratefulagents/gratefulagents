@@ -14,7 +14,7 @@ use runner_core::model::{self, Level, ModelChoice, level_name};
 use runner_core::setup::Defaults;
 use runner_core::subagents::Choice;
 use runner_core::tools::visible;
-use runner_core::{ByProvider, Provider, claude};
+use runner_core::{ByProvider, Provider, claude, copilot};
 use service::{Status, Unsaved};
 
 use crate::app::{Abort, App};
@@ -83,16 +83,14 @@ impl Models {
     ) {
         let runs = self.runs.clone();
         let menu = self.menu(place);
-        if !accounts.chatgpt && !accounts.claude {
+        if !accounts.any() {
             *menu = Menu::default();
             return;
         }
         if menu.reading.is_some() {
             return;
         }
-        if accounts.claude && !menu.has(Provider::Claude) {
-            menu.list.extend(claude::models());
-        }
+        menu.fallbacks(&accounts);
         let available = accounts.clone();
         let read = tokio::spawn(async move { runs.models(place, &available, refresh).await });
         let stop = Abort(read.abort_handle());
@@ -113,6 +111,7 @@ impl Models {
                     }
                     Err(_) => Some("Could not refresh the model list.".into()),
                 };
+                menu.fallbacks(&accounts);
                 cx.notify();
             })
             .ok();
@@ -129,6 +128,16 @@ impl Menu {
         self.list
             .iter()
             .any(|choice| Provider::for_model(&choice.id) == provider)
+    }
+
+    /// Keep model capabilities available while a list is loading or incomplete.
+    fn fallbacks(&mut self, accounts: &ByProvider<bool>) {
+        if accounts.claude && !self.has(Provider::Claude) {
+            self.list.extend(claude::models());
+        }
+        if accounts.copilot && !self.has(Provider::Copilot) {
+            self.list.extend(copilot::models());
+        }
     }
 
     /// Do not mistake missing image information for a model known not to see.
@@ -188,7 +197,7 @@ pub(crate) fn model_menu(
         );
     }
     menu = menu.separator();
-    if !available.chatgpt && !available.claude {
+    if !available.any() {
         return menu.label("Sign in to list models.");
     }
     if listed.reading.is_some() {
@@ -803,7 +812,7 @@ fn level_item(level: &Level) -> PopupMenuItem {
 fn model_item(choice: &ModelChoice) -> PopupMenuItem {
     let name = SharedString::from(choice.name.clone());
     let about = if choice.name != choice.id
-        && (choice.about.is_empty() || Provider::for_model(&choice.id) == Provider::Claude)
+        && (choice.about.is_empty() || Provider::for_model(&choice.id) != Provider::ChatGpt)
     {
         SharedString::from(choice.id.clone())
     } else {
@@ -827,10 +836,24 @@ fn model_item(choice: &ModelChoice) -> PopupMenuItem {
 
 #[cfg(test)]
 mod tests {
-    use runner_core::claude;
+    use runner_core::{ByProvider, Provider, claude};
     use service::{Unsaved, Worktree};
 
     use super::{Choice, Listed, Menu, ModelChoice, Place, RunId, Status, what_goes};
+
+    #[test]
+    fn copilot_alone_offers_its_default_before_the_list_arrives() {
+        let accounts = ByProvider::new(|p| p == Provider::Copilot);
+        let mut menu = Menu::default();
+        menu.fallbacks(&accounts);
+        assert!(menu.choice(Provider::Copilot.default_model()).is_some());
+        assert!(!menu.has(Provider::ChatGpt));
+        assert!(!menu.has(Provider::Claude));
+
+        let count = menu.list.len();
+        menu.fallbacks(&accounts);
+        assert_eq!(menu.list.len(), count);
+    }
 
     #[test]
     fn only_a_model_known_not_to_see_images_is_said_to_be_blind() {
