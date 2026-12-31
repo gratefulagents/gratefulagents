@@ -3,6 +3,7 @@
 mod common;
 mod script;
 
+use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -202,28 +203,27 @@ async fn now(service: &Service, run: &Run) -> Run {
     runs.into_iter().find(|other| other.id == run.id).unwrap()
 }
 
-#[tokio::test]
-async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
-    use std::io::Write;
+// A nonblocking writer can open a FIFO only once its reader has started.
+async fn writer(path: &Path) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
 
-    // A nonblocking writer can open a FIFO only once its reader has started.
-    // Keep the first reader blocked until we can prove the second is reading.
-    async fn writer(path: &Path) -> std::fs::File {
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(path)
-            {
-                Ok(file) => return file,
-                Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
-                    tokio::time::sleep(Duration::from_millis(5)).await
-                }
-                Err(e) => panic!("{e}"),
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => return file,
+            Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                tokio::time::sleep(Duration::from_millis(5)).await
             }
+            Err(e) => panic!("{e}"),
         }
     }
+}
+
+#[tokio::test]
+async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
     let read = |id, path: &str| calls(id, "read_file", json!({"path":path}));
     let patch = "*** Begin Patch\n*** Add File: created\n+after\n*** End Patch";
     let fixture = Fixture::new([
@@ -243,6 +243,7 @@ async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
         nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
     }
     let run = fixture.start("Read and edit").await;
+    // Keep the first reader blocked until we can prove the second is reading.
     let mut a = writer(&first).await;
     let b = tokio::time::timeout(Duration::from_secs(5), writer(&second)).await;
     let overlapped = b.is_ok();
@@ -376,33 +377,26 @@ async fn a_page_the_agent_shows_is_kept_as_it_was_then_and_for_the_user_alone() 
 }
 
 #[tokio::test]
-#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_message_sent_while_tools_run_is_read_after_them() {
     let fixture = Fixture::new([
-        reply(&[calls(
-            "c1",
-            "shell",
-            json!({"command": "sleep 1; echo slept"}),
-        )]),
+        reply(&[calls("c1", "read_file", json!({"path": "pipe"}))]),
         reply(&[says("Understood.")]),
     ])
     .await;
-    let run = fixture.start("wait").await;
-    until(&fixture.service, &run, |update| {
-        matches!(
-            update,
-            Update::Saved {
-                event: Event::Assistant { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    let pipe = fixture.workspace.path().join("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let run = fixture.start("Read the pipe").await;
+    // Saving the assistant's request does not mean the tool is running yet.
+    let mut output = tokio::time::timeout(WAIT, writer(&pipe))
+        .await
+        .expect("the tool to start reading");
     fixture
         .service
         .send_message(&run.id, "also this")
         .await
         .unwrap();
+    output.write_all(b"from the pipe").unwrap();
+    drop(output);
 
     let updates = until(&fixture.service, &run, finished).await;
     let kinds: Vec<&str> = saved(&updates)
@@ -435,7 +429,10 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
         ]
     );
     let input = body(&fixture.http.requests()[1])["input"].to_string();
-    assert!(input.find("slept") < input.find("also this"), "{input}");
+    assert!(
+        input.find("from the pipe").unwrap() < input.find("also this").unwrap(),
+        "{input}"
+    );
 }
 
 #[tokio::test]
