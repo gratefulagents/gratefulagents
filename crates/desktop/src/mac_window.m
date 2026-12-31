@@ -193,7 +193,9 @@ static NSString *parse(NSDictionary *args, BOOL control, BOOL desktop, CGSize pi
     if (s->action == GAOpen) return line(args[@"app"], 80) ? nil : @"Give the exact name of an installed app.";
     if (s->action == GAPress) return keyChord(args[@"key"], s) ? nil : @"Unsupported key or shortcut.";
     if (s->action == GAType) {
-        s->reviewed = desktop && args[@"reviewed"] == (__bridge id)kCFBooleanTrue;
+        id reviewed = args[@"reviewed"];
+        s->reviewed = desktop && reviewed && CFGetTypeID((__bridge CFTypeRef)reviewed) == CFBooleanGetTypeID()
+            && [reviewed boolValue];
         return line(args[@"text"], 2000) ? nil : @"Type one line of at most 2000 characters.";
     }
     BOOL pair = s->action == GADrag || s->action == GAHighlight || s->action == GAArrow;
