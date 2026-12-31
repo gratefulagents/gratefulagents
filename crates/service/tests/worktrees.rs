@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::MockHttpResponse;
-use runner_core::event::{Event, ToolStatus};
+use runner_core::event::{Answer, Answerer, Event, ToolStatus};
 use runner_core::picture::{Message, Picture};
 use script::Script;
 use serde_json::{Value, json};
@@ -210,6 +210,71 @@ async fn gone(path: &Path) {
 }
 
 #[tokio::test]
+async fn a_reviewed_start_needs_no_extra_click_but_does_not_grant_worker_access()
+-> anyhow::Result<()> {
+    let start = reply(json!({
+        "type":"function_call", "id":"fc_copy", "call_id":"copy", "name":"start_run",
+        "arguments":json!({"prompt":"Review the login tests"}).to_string(), "status":"completed"
+    }));
+    let fixture = Fixture::new([
+        start,
+        says(r#"{"decision":"allow","reason":"The requested review"}"#),
+    ])
+    .await;
+    let app = &fixture.service;
+    let web = fixture.web();
+    let task = "Start a new run to review the login tests";
+    let lead = app.create_coordinator(&web, "gpt-test", task).await?;
+    assert_eq!(fixture.over(&lead).await.status, Status::Done);
+    let runs = app.watch_runs().recv().await.unwrap();
+    assert_eq!(runs.len(), 2);
+    let worker = runs.iter().find(|r| r.id != lead.id).unwrap();
+    assert_eq!(fixture.over(worker).await.status, Status::Done);
+    assert_eq!(worktree(worker).start, git(&web, "rev-parse HEAD"));
+    let mut updates = app.watch_run(&lead.id, 0);
+    let mut answers = Vec::new();
+    while let Some(update) = updates.recv().await {
+        if let Update::Saved { event, .. } = update {
+            match event {
+                Event::Asked { .. } => panic!("a trusted review already authorized this"),
+                Event::Answered {
+                    call_id,
+                    answer,
+                    by,
+                    ..
+                } => answers.push((call_id, answer, by)),
+                Event::Finished { .. } => break,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        answers,
+        [("copy".to_owned(), Answer::Once, Answerer::Reviewer)]
+    );
+    let requests = fixture.http.requests();
+    let body: Value = serde_json::from_slice(&requests[1].body)?;
+    let shown: Value =
+        serde_json::from_str(body["input"][0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(shown["user_messages"], json!([task]));
+    let args = &shown["action"]["arguments"];
+    assert_eq!(args["proposed"], json!({"prompt":"Review the login tests"}));
+    assert_eq!(args["project_scope"]["coordinator"], lead.id);
+    assert_eq!(
+        args["project_scope"]["destination"]["location"],
+        web.to_str().unwrap()
+    );
+    let mut updates = app.watch_run(&worker.id, 0);
+    while let Some(update) = updates.recv().await {
+        if let Update::Saved { event, .. } = update {
+            assert_eq!(event, Message::from("Review the login tests").delegated());
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_project_worker_starts_only_after_approval_in_a_fresh_copy_of_head() -> anyhow::Result<()>
 {
     let start = reply(json!({
@@ -261,9 +326,7 @@ async fn a_project_worker_starts_only_after_approval_in_a_fresh_copy_of_head() -
         .find(|r| {
             r["tools"]
                 .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == "shell")
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == "shell"))
         })
         .unwrap();
     assert!(worker_request.to_string().contains(&notes.brief));

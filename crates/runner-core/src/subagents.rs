@@ -593,11 +593,13 @@ fn as_told(event: &Event, from: Sender) -> Event {
             images,
             background,
             imported,
+            delegated,
         } => Event::User {
             text: format!("{before}{text}"),
             images: images.clone(),
             background: background.clone(),
             imported: *imported,
+            delegated: *delegated,
         },
         event => event.clone(),
     }
@@ -824,7 +826,11 @@ fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
 /// to a subagent counts as one to the agent it works for.
 fn is_said(event: &Event) -> bool {
     match event {
-        Event::User { imported, .. } => !imported,
+        Event::User {
+            imported,
+            delegated,
+            ..
+        } => !imported && !delegated,
         Event::Asked { .. } | Event::Answered { .. } => true,
         Event::Subagent { event, from, .. } => {
             *from != Sender::Itself || matches!(**event, Event::Answered { .. })

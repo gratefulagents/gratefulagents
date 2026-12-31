@@ -158,6 +158,7 @@ fn fixes() -> Vec<MockHttpResponse> {
 fn coordinates() -> Vec<MockHttpResponse> {
     vec![
         call("start", "start_run", json!({"prompt": "Check addition"})),
+        testing::says(r#"{"decision":"ask","reason":"Check the proposed task first."}"#),
         testing::says("Done."),
         testing::says("Done."),
         call("fix", "apply_patch", json!({"patch": PATCH})),
@@ -1838,6 +1839,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
                     "workspace":root_path.join("library"),
                 }),
             ),
+            testing::says(r#"{"decision":"ask","reason":"Check the selected folder first."}"#),
             testing::says("Done."),
             testing::says("Done."),
         ],

@@ -97,6 +97,23 @@ impl Message {
         self.with_background(String::new())
     }
 
+    /// The user authorized delivery, not every permission the task might need.
+    pub fn delegated(&self) -> Event {
+        let mut message = self.event();
+        if let Event::User {
+            delegated,
+            imported,
+            ..
+        } = &mut message
+        {
+            // Older workers only know this marker for text from another
+            // conversation. Their reviewer must ignore the task too.
+            *imported = true;
+            *delegated = true;
+        }
+        message
+    }
+
     pub fn with_background(&self, background: String) -> Event {
         let images = self.images.iter().map(|picture| picture.image.clone());
         Event::User {
@@ -104,6 +121,7 @@ impl Message {
             images: images.collect(),
             background,
             imported: false,
+            delegated: false,
         }
     }
 
@@ -578,6 +596,7 @@ mod tests {
                     images: vec![image(id, bytes)],
                     background: String::new(),
                     imported: false,
+                    delegated: false,
                 })
                 .collect()
         };

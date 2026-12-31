@@ -1946,7 +1946,7 @@ impl App {
                     .when(home, |this| this.pl_2())
                     .line_height(px(17.))
                     .child(match in_copy {
-                        _ if run.is_some_and(|r| r.coordinator) => "The coordinator reads project history and proposes work. You approve each action. Only workers can change files.",
+                        _ if run.is_some_and(|r| r.coordinator) => "The reviewer checks requests to start, message or stop runs and asks you when needed. Only workers can change files.",
                         _ if in_cloud && plain => "gratefulagents works in a folder of its own in the cloud. It cannot touch this Mac.",
                         _ if in_cloud => IN_CLOUD,
                         true => IN_A_COPY,

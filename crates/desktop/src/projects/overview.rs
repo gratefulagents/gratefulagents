@@ -341,7 +341,7 @@ impl Page {
                 )
             }))
             .child(theme::note(cx).child(format!(
-                "It reads the runs below and suggests new ones. Nothing starts until you allow it, and only those runs change files. {from}"
+                "The reviewer checks requests to start, message or stop runs and asks you when needed. Only workers change files. {from}"
             )))
     }
 

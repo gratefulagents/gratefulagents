@@ -3,6 +3,7 @@
 //! Check every proposal against the saved conversation, never the model's
 //! account of an approval.
 
+mod review;
 #[cfg(test)]
 mod tests;
 
@@ -538,6 +539,7 @@ impl RunSetup {
         let target = Db::run_in(db, id).await?.context(NO_TARGET)?;
         ensure!(
             id != self.run.id
+                && !target.coordinator
                 && project.workspaces.iter().any(|w| has(w, &target))
                 && target.status != Status::Moved
                 && !linked(db, id).await?,
@@ -545,6 +547,52 @@ impl RunSetup {
         );
         stays(Db::last_event_in(db, id).await?.as_ref())?;
         Ok(target)
+    }
+
+    async fn claim(&self, db: &mut SqliteConnection, call_id: &str) -> Result<()> {
+        let claim = sqlx::query(
+            "INSERT INTO project_calls (run_id, call_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.run.id)
+        .bind(call_id)
+        .execute(db)
+        .await?;
+        ensure!(
+            claim.rows_affected() == 1,
+            "This request was already handled. Check the project before trying again."
+        );
+        Ok(())
+    }
+
+    async fn message(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        project: &Project,
+        run: &str,
+        prompt: &str,
+    ) -> Result<Option<Run>> {
+        let target = self.target(tx, project, run).await?;
+        ensure!(
+            target.asks.is_none() && target.status != Status::Asking,
+            "This run needs the user’s answer first."
+        );
+        if target.status != Status::Running {
+            self.service.room(tx, project, Some(run)).await?;
+            sqlx::query("UPDATE runs SET worker_for = ? WHERE id = ?")
+                .bind(&project.id)
+                .bind(run)
+                .execute(&mut **tx)
+                .await?;
+        }
+        let message = Message::from(prompt).checked()?;
+        Db::add_input_in(tx, run, &message.delegated(), &[]).await
+    }
+
+    fn sent(&self, run: &str, started: Option<Run>) {
+        match started {
+            Some(run) => self.service.launch(&run, CancellationToken::new()),
+            None => self.service.0.wrote(run),
+        }
     }
 
     pub(crate) async fn dispatch(&self, call_id: &str, action: &Action) -> Result<String> {
@@ -560,17 +608,7 @@ impl RunSetup {
             approved(&events, call_id, action),
             "The user hasn’t approved this exact request."
         );
-        let claim = sqlx::query(
-            "INSERT INTO project_calls (run_id, call_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
-        )
-        .bind(&self.run.id)
-        .bind(call_id)
-        .execute(&mut *tx)
-        .await?;
-        ensure!(
-            claim.rows_affected() == 1,
-            "This request was already handled. Check the project before trying again."
-        );
+        self.claim(&mut tx, call_id).await?;
 
         match action {
             Action::Remember { text } => {
@@ -582,26 +620,9 @@ impl RunSetup {
                 Ok("Saved the decision in this project.".into())
             }
             Action::Message { run, prompt } => {
-                let target = self.target(&mut tx, &project, run).await?;
-                ensure!(
-                    target.asks.is_none() && target.status != Status::Asking,
-                    "This run needs the user’s answer first."
-                );
-                if target.status != Status::Running {
-                    service.room(&mut tx, &project, Some(run)).await?;
-                    sqlx::query("UPDATE runs SET worker_for = ? WHERE id = ?")
-                        .bind(&project.id)
-                        .bind(run)
-                        .execute(&mut *tx)
-                        .await?;
-                }
-                let message = Message::from(prompt.as_str()).checked()?;
-                let started = Db::add_input_in(&mut tx, run, &message.event(), &[]).await?;
+                let started = self.message(&mut tx, &project, run, prompt).await?;
                 tx.commit().await?;
-                match started {
-                    Some(run) => service.launch(&run, CancellationToken::new()),
-                    None => service.0.wrote(run),
-                }
+                self.sent(run, started);
                 Ok(format!("Sent the message to run {run}."))
             }
             Action::Stop { run } => {
@@ -618,7 +639,7 @@ impl RunSetup {
                 service.room(&mut tx, &project, None).await?;
                 tx.commit().await?;
                 let run = self
-                    .start_worker(Path::new(&target), workspace.clone(), prompt)
+                    .start_worker(Path::new(&target), workspace.clone(), prompt, None)
                     .await?;
                 Ok(format!("Started run {} in a fresh copy of HEAD.", run.id))
             }
@@ -632,6 +653,7 @@ impl RunSetup {
         folder: &Path,
         workspace: Option<String>,
         prompt: &str,
+        review: Option<review::Verified>,
     ) -> Result<Run> {
         let prompt = checked(Some(folder), prompt.into())?;
         let caller = self.clone();
@@ -661,7 +683,10 @@ impl RunSetup {
                         prompt: &prompt,
                         background: String::new(),
                     };
-                    let run = Db::create_in(&mut tx, new).await?;
+                    if let Some(verified) = review {
+                        verified.start(&caller, &mut tx, &new.id).await?;
+                    }
+                    let run = Db::create_with_input(&mut tx, new, prompt.delegated()).await?;
                     sqlx::query("UPDATE runs SET worker_for = ? WHERE id = ?")
                         .bind(project.id)
                         .bind(&run.id)

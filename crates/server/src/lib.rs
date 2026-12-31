@@ -119,6 +119,9 @@ struct Inner {
     pods: Pods,
     login: ByProvider<login::Login>,
     models: Catalog,
+    // Fake pod identities must never trigger a real model call.
+    #[cfg(any(test, feature = "testing"))]
+    review_http: std::sync::OnceLock<rig_core::http_client::DynHttpClient>,
     github: github::Access,
     slack: slack::Connection,
     setup: setup::Kept,
@@ -178,6 +181,8 @@ impl PgServer {
                 copilot: login::Login::new(Provider::Copilot, &config)?,
             },
             models: Catalog::new(model::http()?),
+            #[cfg(any(test, feature = "testing"))]
+            review_http: Default::default(),
             github: github::Access::new(&config.github, &config.token_key)?,
             slack: slack::Connection::new(&config.token_key, managed)?,
             setup: setup::Kept::new(&config.token_key, config.private_web)?,
@@ -431,6 +436,15 @@ impl api::Server for PgServer {
 
     async fn project_action(&self, runner: &Runner, call: api::project::Call) -> Result<String> {
         projects::act(&self.0.pool, runner, call).await
+    }
+
+    async fn review_project(
+        &self,
+        runner: &Runner,
+        after: i64,
+        call: api::project::Call,
+    ) -> Result<Vec<Event>> {
+        projects::review(self, runner, after, call).await
     }
 
     async fn create_run(&self, new: NewRun) -> Result<Run> {

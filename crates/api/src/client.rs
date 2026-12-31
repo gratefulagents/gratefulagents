@@ -847,6 +847,40 @@ impl RunnerClient {
             .await
     }
 
+    /// A non-empty answer is already in the run's history on the server.
+    /// Keep the old cursor on an uncertain reply: never save a second action.
+    pub async fn review_project(&self, call_id: &str, action: &Action) -> Result<Vec<Event>> {
+        let Some((after, _)) = *lock(&self.last) else {
+            return Ok(Vec::new());
+        };
+        let url = self.http.url(routes::PROJECT_REVIEW, Some(&self.run));
+        let call = project::Call {
+            call_id: call_id.into(),
+            action: action.clone(),
+        };
+        let review = project::Review { after, call };
+        let result: Result<Vec<Event>> = self
+            .http
+            .call(
+                Method::POST,
+                url,
+                Some(&review),
+                Repeat::Safe,
+                Duration::from_secs(105),
+            )
+            .await;
+        let saved = match result {
+            // A server from before trusted reviews still checks human approvals.
+            Err(error) if error.code == Code::NotFound => return Ok(Vec::new()),
+            other => other?,
+        };
+        if !saved.is_empty() {
+            let last = after + saved.len() as i64;
+            *lock(&self.last) = Some((last, last));
+        }
+        Ok(saved)
+    }
+
     /// A ChatGPT access token, while this runner is in charge of its run.
     pub async fn token(&self) -> Result<AccessToken> {
         self.token_for(Provider::ChatGpt).await

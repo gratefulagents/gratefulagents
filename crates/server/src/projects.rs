@@ -6,14 +6,21 @@
 //! transaction ends. So a removal, which takes that lock for itself before it
 //! looks for runs, misses none that read the notes or that work for it.
 
+mod review;
+#[cfg(all(test, test_database, feature = "testing"))]
+mod tests;
+
+pub(crate) use review::review;
+
 use std::collections::HashMap;
 
 use api::{Code, Error, Message, NewRun, Result, Run, Runner, Status, project, repository};
+use runner_core::event::Event;
 use runner_core::project::{Action, Listing, Organize, Project, Workspace};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::runs::{self, State, Tx};
+use crate::runs::{self, Origin, State, Tx};
 use crate::{db, run_id};
 
 fn project_id(id: &str) -> Result<Uuid> {
@@ -416,15 +423,14 @@ async fn target(tx: &mut Tx, project: Uuid, own: &Run, run: &str) -> Result<Stat
     Ok(state)
 }
 
-pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> Result<String> {
-    let mut tx = runs::begin(pool).await?;
+async fn caller(tx: &mut Tx, runner: &Runner) -> Result<(State, Option<Uuid>)> {
     let id = run_id(&runner.run)?;
-    let state = runs::lock(&mut tx, id).await?;
+    let state = runs::lock(tx, id).await?;
     state.leads(runner)?;
     if state.stop {
         return Err(Error::replaced());
     }
-    if state.run.repo.is_empty() || linked(&mut tx, id).await? {
+    if state.run.repo.is_empty() || linked(tx, id).await? {
         return Err(project::unavailable());
     }
     let key = project::key(&state.run.repo)?;
@@ -434,26 +440,61 @@ pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> 
     )
     .bind(&key)
     .bind(id)
-    .fetch_optional(&mut *tx)
+    .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    let events = runs::events_after(&mut tx, id, 0).await?;
-    let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+    Ok((state, leads))
+}
+
+async fn previous(tx: &mut Tx, id: Uuid, call_id: &str) -> Result<Option<String>> {
+    sqlx::query_scalar("SELECT reply FROM project_calls WHERE run_id = $1 AND call_id = $2")
+        .bind(id)
+        .bind(call_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)
+}
+
+async fn history(tx: &mut Tx, id: Uuid) -> Result<Vec<Event>> {
+    let events = runs::events_after(tx, id, 0).await?;
+    Ok(events.into_iter().map(|(_, event)| event).collect())
+}
+
+async fn record(tx: &mut Tx, id: Uuid, call_id: &str, reply: &str) -> Result<()> {
+    sqlx::query("INSERT INTO project_calls (run_id, call_id, reply) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(call_id)
+        .bind(reply)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> Result<String> {
+    let mut tx = runs::begin(pool).await?;
+    let (state, leads) = caller(&mut tx, runner).await?;
+    let events = history(&mut tx, state.id).await?;
     call.check(&events, leads.is_some())?;
-    let previous: Option<String> =
-        sqlx::query_scalar("SELECT reply FROM project_calls WHERE run_id = $1 AND call_id = $2")
-            .bind(id)
-            .bind(&call.call_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db)?;
-    if let Some(reply) = previous {
+    if let Some(reply) = previous(&mut tx, state.id, &call.call_id).await? {
         return Ok(reply);
     }
-    let reply = match call.action {
+    let reply = dispatch(&mut tx, &state, leads, call.action).await?;
+    record(&mut tx, state.id, &call.call_id, &reply).await?;
+    runs::commit(tx).await?;
+    Ok(reply)
+}
+
+async fn dispatch(
+    tx: &mut Tx,
+    state: &State,
+    leads: Option<Uuid>,
+    action: Action,
+) -> Result<String> {
+    Ok(match action {
         Action::Remember { text } => {
-            let project = get_or_create(&mut tx, &state.run).await?;
-            edit(&mut tx, project, |project| {
+            let project = get_or_create(tx, &state.run).await?;
+            edit(tx, project, |project| {
                 project::remember(project, &text, &state.run.id)
             })
             .await?;
@@ -461,59 +502,50 @@ pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> 
         }
         Action::Start { prompt, workspace } => {
             let project = leads.ok_or_else(project::unavailable)?;
-            room(&mut tx, project).await?;
-            let now = by_id(&mut tx, project).await?;
+            room(tx, project).await?;
+            let now = by_id(tx, project).await?;
             let new = state.new_worker(&now, workspace.as_deref(), &prompt)?;
             // It may have been removed since `now`.
-            if owner(&mut tx, &repository(&new.repo)).await? != Some(project) {
+            if owner(tx, &repository(&new.repo)).await? != Some(project) {
                 return Err(project::unavailable());
             }
-            let (worker, made) = runs::create_in(&mut tx, new, String::new()).await?;
+            let (worker, made) = runs::create_from(tx, new, Origin::Coordinator).await?;
             if !made {
                 return Err(project::id_taken());
             }
             sqlx::query("UPDATE runs SET worker_for = $2 WHERE id = $1")
                 .bind(run_id(&worker.id)?)
                 .bind(project)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(db)?;
             format!("Started run {}.", worker.id)
         }
         Action::Message { run, prompt } => {
             let project = leads.ok_or_else(project::unavailable)?;
-            let target = target(&mut tx, project, &state.run, &run).await?;
+            let target = target(tx, project, &state.run, &run).await?;
             if target.run.status != Status::Running {
                 if !target.worker || target.run.commands.is_empty() {
-                    room(&mut tx, project).await?;
+                    room(tx, project).await?;
                 }
                 if !target.worker {
                     sqlx::query("UPDATE runs SET worker_for = $2 WHERE id = $1")
                         .bind(target.id)
                         .bind(project)
-                        .execute(&mut *tx)
+                        .execute(&mut **tx)
                         .await
                         .map_err(db)?;
                 }
             }
             let message = Message::from(prompt).checked().map_err(project::invalid)?;
-            runs::send_locked(&mut tx, &target, message, String::new()).await?;
+            runs::send_locked(tx, &target, message, Origin::Coordinator).await?;
             format!("Sent the message to run {run}.")
         }
         Action::Stop { run } => {
             let project = leads.ok_or_else(project::unavailable)?;
-            let target = target(&mut tx, project, &state.run, &run).await?;
-            runs::cancel_in(&mut tx, &target).await?;
+            let target = target(tx, project, &state.run, &run).await?;
+            runs::cancel_in(tx, &target).await?;
             format!("Asked run {run} to stop.")
         }
-    };
-    sqlx::query("INSERT INTO project_calls (run_id, call_id, reply) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(call.call_id)
-        .bind(&reply)
-        .execute(&mut *tx)
-        .await
-        .map_err(db)?;
-    runs::commit(tx).await?;
-    Ok(reply)
+    })
 }

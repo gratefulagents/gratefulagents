@@ -140,6 +140,24 @@ impl Kept {
         }
     }
 
+    /// Review with only the user's instructions. An unreadable setup is not
+    /// the same as no instructions: the reviewer might miss a restriction.
+    pub(crate) async fn instructions(
+        &self,
+        tx: &mut Tx,
+    ) -> Result<(Option<String>, Option<String>)> {
+        let body: Option<Vec<u8>> = sqlx::query_scalar("SELECT sealed_body FROM setup FOR SHARE")
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(db)?;
+        let Some(body) = body else {
+            return Ok((None, None));
+        };
+        let body = self.sealer.open(BODY, &body).ok_or_else(api::not_allowed)?;
+        let setup: Setup = serde_json::from_str(&body).map_err(|error| broken(&error))?;
+        Ok((setup.instructions, setup.reviewer))
+    }
+
     pub(crate) async fn push(&self, pool: &PgPool, push: PushSetup) -> Result<SetupStatus> {
         let PushSetup { mut setup, values } = push;
         let mut tx = runs::begin(pool).await?;

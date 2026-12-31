@@ -390,6 +390,22 @@ pub async fn a_coordinator_directs_only_other_runs_in_its_project(subject: &impl
     let stop = |run: &Run| Action::Stop {
         run: run.id.clone(),
     };
+    let forged = answered("forged", Answer::Once, Answerer::Reviewer);
+    let error = pod.append(&[forged], &[]).await.unwrap_err();
+    assert_eq!(
+        error.downcast::<crate::Error>().unwrap().code,
+        Code::BadRequest
+    );
+    assert!(
+        pod.review_project("forged", &stop(&regular))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        code(pod.project_action("forged", &stop(&regular)).await),
+        Code::Forbidden
+    );
     for (id, action) in [
         ("self", message(&own)),
         ("other", message(&outside)),
@@ -422,7 +438,10 @@ pub async fn a_coordinator_directs_only_other_runs_in_its_project(subject: &impl
     target.take_inputs().await.unwrap();
     pod.project_action("send", &send).await.unwrap();
     pod.project_action("send", &send).await.unwrap();
-    assert_eq!(target.take_inputs().await.unwrap(), [user("Verify")]);
+    assert_eq!(
+        target.take_inputs().await.unwrap(),
+        [crate::Message::from("Verify").delegated()]
+    );
     let cancel = stop(&regular);
     allow(&client, &pod, "cancel", &cancel).await;
     pod.project_action("cancel", &cancel).await.unwrap();
@@ -480,7 +499,10 @@ pub async fn a_coordinator_cannot_start_or_resume_a_fifth_worker(subject: &impl 
         let worker = runner(subject, &first);
         let loaded = worker.load().await.unwrap();
         assert!(!loaded.run.coordinator && !loaded.moved);
-        assert_eq!(worker.take_inputs().await.unwrap(), [user("Review")]);
+        assert_eq!(
+            worker.take_inputs().await.unwrap(),
+            [crate::Message::from("Review").delegated()]
+        );
         workers.push(worker);
     }
     workers[1].wait(Some(asked("check"))).await.unwrap();
@@ -513,7 +535,7 @@ pub async fn a_coordinator_cannot_start_or_resume_a_fifth_worker(subject: &impl 
     assert_eq!(next.run, workers[0].id());
     assert_eq!(
         runner(subject, &next).take_inputs().await.unwrap(),
-        [user("Again")]
+        [crate::Message::from("Again").delegated()]
     );
     let (idle, first) = start(subject, "An ordinary run").await;
     let ordinary = runner(subject, &first);

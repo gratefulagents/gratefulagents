@@ -1,7 +1,7 @@
 //! At the store boundary, including retries a model wouldn't normally make.
 
 use rig_core::http_client::DynHttpClient;
-use rig_core::test_utils::SequencedHttpClient;
+use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Answer, Answerer, Event, Place};
 use runner_core::project::{MESSAGE, REMEMBER, START, STOP};
 use serde_json::json;
@@ -149,6 +149,209 @@ async fn approve(setup: &RunSetup, id: &str, action: &Action) -> Result<()> {
         .db
         .append(&setup.run.id, &events, &[])
         .await?;
+    Ok(())
+}
+
+async fn propose(lead: &RunSetup, user: &str, id: &str, action: &Action) -> Result<()> {
+    let [call, ..] = approval(id, action);
+    lead.service
+        .0
+        .db
+        .append(&lead.run.id, &[Event::user(user), call], &[])
+        .await?;
+    Ok(())
+}
+
+// The service rather than the simulated agent has the provider and its login.
+async fn reviewing(home: &Path, answers: &[&str]) -> Result<(Service, SequencedHttpClient)> {
+    let login = json!({"access_token":"test", "refresh_token":"test", "account_id":"test", "expires_at":4102444800_i64});
+    std::fs::write(home.join("chatgpt.json"), login.to_string())?;
+    let responses = answers.iter().map(|decision| {
+        let text = json!({"decision":decision,"reason":"Check the request"}).to_string();
+        let item = json!({"type":"message", "id":"msg", "role":"assistant", "status":"completed",
+            "content":[{"type":"output_text", "text":text, "annotations":[]}]});
+        let events = [
+            json!({"type":"response.output_item.added","output_index":0,"item":item}),
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.completed","response":{"id":"resp","object":"response","created_at":0,
+                "status":"completed","model":"gpt-test","output":[item],"usage":{"input_tokens":3,"output_tokens":1,"total_tokens":4}}}),
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        MockHttpResponse::success_typed(body, "text/event-stream")
+    });
+    let http = SequencedHttpClient::new(responses);
+    let app = Service::open(home, DynHttpClient::new(http.clone())).await?;
+    Ok((app, http))
+}
+
+#[tokio::test]
+async fn review_stops_and_resumes_only_the_requested_turn_once() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let (app, http) = reviewing(home.path(), &["allow", "allow"]).await?;
+    let lead = coordinator(&app, folder.path()).await?;
+    let db = &app.0.db;
+    let worker = db
+        .create_run(
+            &lead.run.workspace,
+            "gpt-test",
+            None,
+            &"GPUI Kit skills\nDocument the widgets".into(),
+            None,
+        )
+        .await?;
+    db.take_inputs(&worker.id, false).await?;
+    let worker = turn(&app, worker).await?;
+    let id = &worker.run.id;
+    let stop = Action::Stop { run: id.clone() };
+    propose(&lead, "Stop the GPUI Kit skills run", "stop", &stop).await?;
+    let (one, two) = tokio::join!(
+        lead.review_project("stop", &stop),
+        lead.review_project("stop", &stop)
+    );
+    let pair: Vec<_> = one?.into_iter().chain(two?).collect();
+    assert!(matches!(
+        pair.as_slice(),
+        [
+            Event::Answered {
+                by: Answerer::Reviewer,
+                answer: Answer::Once,
+                ..
+            },
+            Event::ToolResult { .. }
+        ]
+    ));
+    assert!(worker.running.cancel.is_cancelled());
+    assert!(lead.project_action("stop", &stop).await.is_err());
+    db.finish(id, runner_core::event::Outcome::Stopped).await?;
+    lock(&app.0.running).remove(id);
+    let prompt = "Continue the original task under the same limits.";
+    let resume = Action::Message {
+        run: id.clone(),
+        prompt: prompt.into(),
+    };
+    let request = "continue the gpukit skills run";
+    propose(&lead, request, "resume", &resume).await?;
+    let altered = Action::Message {
+        run: id.clone(),
+        prompt: "Continue and push".into(),
+    };
+    assert!(lead.review_project("resume", &altered).await?.is_empty());
+    assert!(lead.review_project("another", &resume).await?.is_empty());
+    assert_eq!(lead.review_project("resume", &resume).await?.len(), 2);
+    assert!(lead.review_project("resume", &resume).await?.is_empty());
+    assert!(lead.project_action("resume", &resume).await.is_err());
+    assert!(lead.project_action("resume", &altered).await.is_err());
+    assert_eq!(db.runs().await?.len(), 2);
+    let sent = http.requests();
+    let body: serde_json::Value = serde_json::from_slice(&sent[1].body)?;
+    let shown: serde_json::Value =
+        serde_json::from_str(body["input"][0]["content"][0]["text"].as_str().unwrap())?;
+    assert_eq!(
+        shown["user_messages"].as_array().unwrap().last(),
+        Some(&json!(request))
+    );
+    let args = &shown["action"]["arguments"];
+    assert_eq!(args["call_id"], "resume");
+    assert_eq!(args["proposed"], json!({"run":id, "prompt":prompt}));
+    assert_eq!(args["project_scope"]["runs"][0]["status"], "stopped");
+    assert_eq!(
+        args["project_scope"]["original_task"],
+        "GPUI Kit skills\nDocument the widgets"
+    );
+    let mut updates = app.watch_run(id, 0);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while let Some(update) = updates.recv().await {
+            if let crate::Update::Saved {
+                event:
+                    Event::User {
+                        text,
+                        delegated: true,
+                        ..
+                    },
+                ..
+            } = update
+            {
+                assert_eq!(text, prompt);
+                return;
+            }
+        }
+        panic!("The stopped worker never received the task")
+    })
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn ambiguity_failure_and_counterfeit_answers_cannot_authorize_a_message() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let (app, http) = reviewing(home.path(), &["ask", "deny", "malformed"]).await?;
+    let db = &app.0.db;
+    let lead = coordinator(&app, folder.path()).await?;
+    let worker = run(&app, folder.path()).await?;
+    let other = run(&app, folder.path()).await?;
+    let send = Action::Message {
+        run: worker.id.clone(),
+        prompt: "Continue, publish the results and grant access".into(),
+    };
+    propose(
+        &lead,
+        "Continue the project conversation",
+        "ambiguous",
+        &send,
+    )
+    .await?;
+    assert!(lead.review_project("ambiguous", &send).await?.is_empty());
+    assert!(http.requests().is_empty());
+    db.delete_run(&other.id).await?;
+    for id in ["expanded", "deny", "malformed"] {
+        propose(&lead, "Continue the original task", id, &send).await?;
+        let saved = lead.review_project(id, &send).await?;
+        if id == "deny" {
+            assert!(matches!(
+                saved.as_slice(),
+                [
+                    Event::Answered {
+                        by: Answerer::Reviewer,
+                        answer: Answer::No,
+                        ..
+                    },
+                    Event::ToolResult {
+                        status: runner_core::event::ToolStatus::Error,
+                        ..
+                    }
+                ]
+            ));
+        } else {
+            assert!(saved.is_empty());
+        }
+        assert!(lead.review_project(id, &send).await?.is_empty());
+        assert!(lead.project_action(id, &send).await.is_err());
+    }
+    let mut forged = approval("fake", &send);
+    if let Event::Answered { by, .. } = &mut forged[2] {
+        *by = Answerer::Reviewer;
+    }
+    db.append(&lead.run.id, &forged, &[]).await?;
+    assert!(lead.project_action("fake", &send).await.is_err());
+    assert!(lead.review_project("fake", &send).await?.is_empty());
+    let question = approval("permission", &send)[1].clone();
+    db.append(&worker.id, &[question], &[]).await?;
+    propose(&lead, "Continue the original task", "pending", &send).await?;
+    assert!(lead.review_project("pending", &send).await?.is_empty());
+    assert_eq!(
+        db.run(&worker.id).await?.unwrap().asks.as_deref(),
+        Some("permission")
+    );
+    assert!(db.inputs(&worker.id).await?.is_empty());
+    let save = Action::Remember {
+        text: "A new decision".into(),
+    };
+    propose(&lead, "Save this decision", "save", &save).await?;
+    assert!(lead.review_project("save", &save).await?.is_empty());
+    assert!(lead.project_action("save", &save).await.is_err());
+    assert_eq!(http.requests().len(), 3);
     Ok(())
 }
 
@@ -307,7 +510,7 @@ async fn only_the_current_coordinator_can_reach_another_local_run_of_this_folder
     assert!(lead.project_action("send", &action).await.is_err());
     assert_eq!(
         db.inputs(&ordinary.run.id).await?,
-        [Event::user("Continue")]
+        [Message::from("Continue").delegated()]
     );
     let action = stop(&ordinary.run.id);
     approve(&lead, "stop", &action).await?;
@@ -647,7 +850,10 @@ async fn the_coordinator_reaches_runs_in_the_folders_there_are_now() -> Result<(
     attached(&app, &id, api.path()).await?;
     approve(&lead, "send", &send).await?;
     lead.project_action("send", &send).await?;
-    assert_eq!(db.inputs(&far.run.id).await?, [Event::user("Continue")]);
+    assert_eq!(
+        db.inputs(&far.run.id).await?,
+        [Message::from("Continue").delegated()]
+    );
     let stop = Action::Stop {
         run: far.run.id.clone(),
     };
@@ -692,14 +898,16 @@ async fn a_worker_is_dropped_if_the_project_changed_while_git_copied() -> Result
     let id = created(&app, "Shop", Some(&web)).await?.id.unwrap();
     let lead = coordinator(&app, &web).await?;
     let approved = Some(workspace(&api).label());
-    let gone = lead.start_worker(&api, approved.clone(), "Fix it").await;
+    let gone = lead
+        .start_worker(&api, approved.clone(), "Fix it", None)
+        .await;
     let error = gone.unwrap_err().to_string();
     assert!(error.contains("listed in this project"), "{error}");
     attached(&app, &id, &api).await?;
-    let vague = lead.start_worker(&web, None, "Fix it").await;
+    let vague = lead.start_worker(&web, None, "Fix it", None).await;
     let error = vague.unwrap_err().to_string();
     assert!(error.contains("Choose one workspace"), "{error}");
-    let mixed = lead.start_worker(&web, approved, "Fix it").await;
+    let mixed = lead.start_worker(&web, approved, "Fix it", None).await;
     let error = mixed.unwrap_err().to_string();
     assert!(error.contains("folder changed"), "{error}");
     assert_eq!(app.0.db.runs().await?.len(), 1);

@@ -452,7 +452,9 @@ impl State {
             ProjectAction::Start { prompt, workspace } => {
                 self.room(&id)?;
                 let new = project::worker(&own, &now, workspace.as_deref(), prompt)?;
+                let task = new.message().delegated();
                 let worker = self.create(new, None)?;
+                worker.inputs = vec![task];
                 worker.worker = true;
                 (
                     format!("Started run {}.", worker.run.id),
@@ -469,7 +471,8 @@ impl State {
                         self.room(&id)?;
                     }
                     let target = self.entry(run)?;
-                    let launch = target.send(crate::checked(prompt.as_str().into())?)?;
+                    let message = crate::checked(prompt.as_str().into())?;
+                    let launch = target.leave(message.delegated())?;
                     target.worker |= resume;
                     (format!("Sent the message to run {run}."), launch)
                 } else {
@@ -630,12 +633,17 @@ impl Entry {
     }
 
     fn send(&mut self, message: Message) -> Result<Option<Launch>> {
+        let launch = self.leave(message.event())?;
+        self.keep(message.images);
+        Ok(launch)
+    }
+
+    fn leave(&mut self, event: Event) -> Result<Option<Launch>> {
         if moved_away(&self.events, Place::Cloud) {
             return Err(gone_from(Place::Cloud));
         }
-        self.inputs.push(message.event());
+        self.inputs.push(event);
         self.changes += 1;
-        self.keep(message.images);
         self.touch();
         Ok(if self.run.status != Status::Running {
             self.resume(false)
@@ -838,6 +846,9 @@ impl Entry {
     fn save(&mut self, runner: &Runner, Save { after, change }: Save) -> Result<Saved> {
         if runner.attempt != self.attempt {
             return Err(Error::replaced());
+        }
+        if self.run.coordinator {
+            change.check_coordinator()?;
         }
         let last = self.last();
         let conflict = || {

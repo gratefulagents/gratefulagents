@@ -453,6 +453,7 @@ impl Transcript {
             Event::User {
                 text,
                 imported: false,
+                delegated: false,
                 ..
             } if runner_core::subagents::wrote(&text).is_some() => {
                 let wrote = runner_core::subagents::wrote(&text).unwrap_or_default();
@@ -463,10 +464,14 @@ impl Transcript {
                 images,
                 background,
                 imported,
+                delegated,
             } => {
                 self.drop_live(cx);
                 self.keep_undone(cx);
-                if imported && seq == 1 {
+                if delegated {
+                    self.push(Row::Notice("From the project coordinator"), cx);
+                }
+                if imported && !delegated && seq == 1 {
                     self.push(Row::Notice("Imported from Claude Code"), cx);
                 }
                 if !background.is_empty() {

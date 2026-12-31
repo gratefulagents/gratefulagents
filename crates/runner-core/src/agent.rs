@@ -562,6 +562,24 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     }
                 }),
             };
+            // No transferable approval. Only the service with the user's
+            // records can both review this proposal and make the change.
+            if question
+                .as_ref()
+                .is_some_and(|q| q.decider == Decider::Project)
+                && !halt.now.is_cancelled()
+                && let Some(setup) = &self.tools.setup
+            {
+                let action = project::Action::for_run(&call, setup.as_ref())?;
+                let _saving = run.saving.lock().await;
+                if run.read(|events| project::proposal(events, &call.id, &action).is_some()) {
+                    let saved = setup.review_project(&call.id, &action).await?;
+                    if !saved.is_empty() {
+                        run.push(saved);
+                        continue;
+                    }
+                }
+            }
             let proposal = mac
                 .as_ref()
                 .and_then(|(action, window)| action.review_call(&call, window.as_deref()));
@@ -911,7 +929,9 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let of_run = || self.store.works_for().unwrap_or_else(|| run.said());
         let tool = question.tool(call);
         let permission = |events: &[Event]| match question.decider {
-            Decider::UserEachTime => event::permission(&own(events, call), &call.id, &tool, None),
+            Decider::UserEachTime | Decider::Project => {
+                event::permission(&own(events, call), &call.id, &tool, None)
+            }
             Decider::Reviewer if computer::is_tool(&call.name) => {
                 // A previous click, even with the same ID, is not permission.
                 event::permission(
@@ -931,7 +951,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let mut permission_now = run.read(permission);
         let mut unreachable = false;
         if permission_now == Permission::Unasked
-            && question.decider != Decider::UserEachTime
+            && matches!(question.decider, Decider::Reviewer | Decider::WithinLimits)
             // All the agents of a run count together.
             && !review::refused_too_often(&of_run())
         {
@@ -1272,7 +1292,14 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         if let Some(at) = split {
             history.insert(0, Message::assistant(past::digest(&events[..at])));
         } else if current.len() < events.len()
-            && matches!(events.first(), Some(Event::User { imported: true, .. }))
+            && matches!(
+                events.first(),
+                Some(Event::User {
+                    imported: true,
+                    delegated: false,
+                    ..
+                })
+            )
             && !matches!(
                 current.first(),
                 Some(Event::Assistant {

@@ -85,6 +85,16 @@ pub trait Setup: Send + Sync {
         false
     }
 
+    /// A trusted store may review and perform a coordinator call in one
+    /// operation. Returns its saved answer and result, or nothing to ask.
+    async fn review_project(
+        &self,
+        _call_id: &str,
+        _action: &crate::project::Action,
+    ) -> Result<Vec<crate::event::Event>> {
+        Ok(Vec::new())
+    }
+
     async fn project_action(
         &self,
         _call_id: &str,

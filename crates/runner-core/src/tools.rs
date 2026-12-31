@@ -145,6 +145,8 @@ pub enum Reach {
 pub enum Decider {
     /// The reviewer, or the user when it says so or cannot decide.
     Reviewer,
+    /// Only the store can review and dispatch this call, or ask the user.
+    Project,
     /// The same review, but even a yes leaves the usual limits in place.
     WithinLimits,
     /// Only the user, and each time: what it allows would steer every later

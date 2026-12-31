@@ -192,11 +192,19 @@ pub fn id_taken() -> Error {
     Error::new(Code::Conflict, "That run id has already been used.")
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Call {
     pub call_id: String,
     pub action: Action,
+}
+
+/// The runner supplies neither a verdict nor evidence of user intent.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub after: i64,
+    pub call: Call,
 }
 
 impl Call {
