@@ -455,17 +455,42 @@ impl Fixture {
         ended.expect("it ended").unwrap().unwrap();
     }
 
-    /// Send one request as `shell` would, and read the answer, if any, and
-    /// whether it could connect.
-    async fn ask_as(&self, mut shell: Command, request: &Value) -> (String, bool) {
+    /// None if the sandbox blocked the connection. An empty reply if the host refused it.
+    async fn ask_as(&self, mut client: Command, request: &Value) -> Option<String> {
         let socket = self.socket().canonicalize().unwrap();
-        let send = format!(
-            "printf '%s\\n' '{request}' | /usr/bin/nc -U '{}'",
-            socket.display()
+        // The host can close the socket before the first write. nc's exit status
+        // doesn't tell us whether it was the connect or the write that failed.
+        let send = r#"
+import socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+try:
+    s.connect(sys.argv[1])
+except PermissionError:
+    sys.exit(0)
+print("connected")
+try:
+    s.sendall((sys.argv[2] + "\n").encode())
+    print(s.makefile().readline(), end="")
+except (BrokenPipeError, ConnectionResetError):
+    pass
+"#;
+        let output = client
+            .args(["-c", send])
+            .arg(socket)
+            .arg(request.to_string())
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
         );
-        let output = shell.arg("-c").arg(send).output().await.unwrap();
-        let answer = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        (answer, output.status.success())
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.strip_prefix("connected\n")
+            .map(|s| s.trim().to_owned())
     }
 }
 
@@ -741,7 +766,7 @@ async fn stop_and_delete_reach_a_run_in_the_background() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[cfg_attr(not(target_os = "macos"), ignore = "it talks through macOS's nc")]
+#[cfg_attr(not(target_os = "macos"), ignore = "Mac app handover")]
 async fn a_newer_build_takes_over_once_nothing_works() {
     let fixture = Fixture::new([says("Done.")], Duration::from_secs(60));
     let app = fixture.app().await;
@@ -753,14 +778,15 @@ async fn a_newer_build_takes_over_once_nothing_works() {
 
     // An older one does not.
     let hello = |built: u64| json!({"do": "hello", "built": built});
-    let (answer, _) = fixture.ask_as(Command::new("/bin/sh"), &hello(0)).await;
-    assert_eq!(answer, r#"{"Ok":null}"#);
+    let answer = fixture.ask_as(Command::new("python3"), &hello(0)).await;
+    assert_eq!(answer.as_deref(), Some(r#"{"Ok":null}"#));
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(fixture.socket().exists());
 
     fixture
-        .ask_as(Command::new("/bin/sh"), &hello(u64::MAX))
-        .await;
+        .ask_as(Command::new("python3"), &hello(u64::MAX))
+        .await
+        .unwrap();
     fixture.ended().await;
     // The app goes on with the next, which it starts, and the list with it.
     let started = fixture.starts();
@@ -780,23 +806,23 @@ async fn only_this_users_programs_outside_the_sandbox_may_connect() {
     let fixture = Fixture::new([], Duration::from_secs(60));
     let _app = fixture.app().await;
     let idle = json!({"do": "idle", "run": "none"});
-    let (answer, _) = fixture.ask_as(Command::new("/bin/sh"), &idle).await;
-    assert_eq!(answer, r#"{"Ok":true}"#);
+    let client = Path::new("python3");
+    let answer = fixture.ask_as(Command::new(client), &idle).await;
+    assert_eq!(answer.as_deref(), Some(r#"{"Ok":true}"#));
 
     let outputs = fixture.home.path().join("outputs").join("none");
     let sandbox = Sandbox::new(fixture.workspace.path(), fixture.home.path(), &outputs).unwrap();
-    let shell = Path::new("/bin/sh");
     for (which, command) in [
-        ("a command in the sandbox", sandbox.limit(shell)),
-        ("one the reviewer let go further", sandbox.reviewed(shell)),
+        ("a command in the sandbox", sandbox.limit(client)),
+        ("one the reviewer let go further", sandbox.reviewed(client)),
     ] {
         let answer = fixture.ask_as(command, &idle).await;
-        assert_eq!(answer, (String::new(), false), "{which}");
+        assert_eq!(answer, None, "{which}");
     }
     // Even one whose sandbox lets it connect is turned away.
     let mut open = Command::new("/usr/bin/sandbox-exec");
-    open.args(["-p", "(version 1)(allow default)", "/bin/sh"]);
-    assert_eq!(fixture.ask_as(open, &idle).await, (String::new(), true));
+    open.args(["-p", "(version 1)(allow default)"]).arg(client);
+    assert_eq!(fixture.ask_as(open, &idle).await, Some(String::new()));
 }
 
 /// The app asks the background process whether an agent is at work, so
