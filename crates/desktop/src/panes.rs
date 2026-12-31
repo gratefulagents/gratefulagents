@@ -1157,7 +1157,10 @@ impl App {
             true => {
                 let stop = working.then(|| self.stop_button(DISC, cx).xsmall());
                 let send = self.send_button(DISC, cx).xsmall();
-                (self.render_field(cx), h_flex().children(stop).child(send))
+                let buttons = h_flex();
+                #[cfg(target_os = "macos")]
+                let buttons = buttons.children(self.share_button(true, cx));
+                (self.render_field(cx), buttons.children(stop).child(send))
             }
             false => {
                 let draft = self.unsent.said(run);
@@ -1183,6 +1186,8 @@ impl App {
             }
         };
         let attached = here.then(|| self.render_attached(cx)).flatten();
+        #[cfg(target_os = "macos")]
+        let line = line.children(here.then(|| self.share_options(cx)).flatten());
         line.when(here, |this| {
             this.group_drag_over::<ExternalPaths>(PANE, |this| this.bg(theme.accent))
         })

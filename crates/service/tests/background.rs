@@ -19,7 +19,7 @@ use runner_core::sandbox::Sandbox;
 use script::Script;
 use serde_json::{Value, json};
 use service::phones::Door;
-use service::{Run, Service, Status, Update};
+use service::{ComputerUse, Run, Service, Status, Update, WindowTurn};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
@@ -77,6 +77,100 @@ fn window_step(id: &str, args: Value) -> MockHttpResponse {
 const PIXEL: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_window_sent_with_a_message_lasts_for_only_that_turn() {
+    let fixture = Fixture::new(
+        [
+            window_step("point", json!({"action":"point","frame":1,"x":0,"y":0})),
+            says("There."),
+            says("No window now."),
+            says("Another look."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    let turn = |run, control| WindowTurn {
+        run,
+        folder: None,
+        model: "gpt-test".into(),
+        message: "Where is it?".into(),
+        app: "Calculator".into(),
+        control,
+        frame: serde_json::from_value(json!(PIXEL)).unwrap(),
+    };
+    assert!(app.start_window(turn(None, false)).await.is_err());
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    let guide = ComputerUse {
+        enabled: true,
+        control: false,
+    };
+    app.set_computer_use(guide).unwrap();
+    assert_eq!(fixture.app().await.computer_use(), guide);
+    assert!(app.start_window(turn(None, true)).await.is_err());
+    let (id, session) = app.start_window(turn(None, false)).await.unwrap();
+    let run = list
+        .recv()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    assert!(run.plain);
+    session
+        .serve(|args| async move {
+            assert_eq!(args["action"], "point");
+            Ok(serde_json::from_value(json!(PIXEL))?)
+        })
+        .await
+        .unwrap();
+    let seen = until(&app, &run, finished).await;
+    assert!(saved(&seen).iter().all(|e| e.images().is_empty()));
+    assert!(
+        !serde_json::to_string(&saved(&seen))
+            .unwrap()
+            .contains(PIXEL)
+    );
+    let off = ComputerUse {
+        enabled: false,
+        ..guide
+    };
+    app.set_computer_use(off).unwrap();
+    assert!(
+        app.start_window(turn(Some(id.clone()), false))
+            .await
+            .is_err()
+    );
+    app.send_message(&id, "Is it still there?").await.unwrap();
+    listed(&app, &run, |r| r.status == Status::Done).await;
+    app.set_computer_use(guide).unwrap();
+    let mut wrong = turn(Some(id.clone()), false);
+    wrong.model = "different-model".into();
+    assert!(app.start_window(wrong).await.is_err());
+    let (same, session) = app
+        .start_window(turn(Some(id.clone()), false))
+        .await
+        .unwrap();
+    assert_eq!(id, same);
+    session
+        .serve(|_| async { panic!("no steps requested") })
+        .await
+        .unwrap();
+    let requests = fixture.model.requests();
+    assert_eq!(requests.len(), 4);
+    let asked = |n: usize| String::from_utf8_lossy(&requests[n].body);
+    assert!(asked(0).contains(PIXEL) && asked(0).contains("Guide only"));
+    assert!(asked(1).contains(PIXEL));
+    assert!(!asked(2).contains(PIXEL) && !asked(2).contains("share_window"));
+    assert!(asked(3).contains(PIXEL));
+    std::fs::write(fixture.home.path().join("computer-use.json"), "bad data").unwrap();
+    assert!(!app.computer_use().enabled);
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() {
     let allow = || says(r#"{"decision":"allow","reason":"Routine navigation."}"#);
     let fixture = Fixture::new(
@@ -132,6 +226,18 @@ async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() 
         panic!("stale question")
     });
     assert!(wrong.await.is_err());
+    for (enabled, control) in [(false, false), (true, true)] {
+        app.set_computer_use(ComputerUse {
+            enabled,
+            control: false,
+        })
+        .unwrap();
+        let blocked = app.share_window(&run.id, seq, "Calculator".into(), control, |_| async {
+            panic!("a pending request cannot bypass a new limit")
+        });
+        assert!(blocked.await.is_err());
+    }
+    app.set_computer_use(ComputerUse::default()).unwrap();
     let posted = Arc::new(Mutex::new(Vec::new()));
     let sharing = {
         let (app, run, posted) = (app.clone(), run.clone(), posted.clone());
