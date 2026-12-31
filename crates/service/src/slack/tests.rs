@@ -419,11 +419,24 @@ async fn start(
     slack: &Slack,
     model: Script,
 ) -> Result<(Service, JoinHandle<Result<()>>)> {
+    let (app, mut hosts) = attach(home, slack, model).await?;
+    Ok((app, hosts.try_recv()?))
+}
+
+// Keep the receiver open when the app is expected to restart the service.
+async fn attach(
+    home: &Path,
+    slack: &Slack,
+    model: Script,
+) -> Result<(Service, mpsc::Receiver<JoinHandle<Result<()>>>)> {
     let dir = home.to_owned();
     let mut store = Credentials::new(home);
     store.slack_base.clone_from(&slack.base);
-    let (started, mut host) = mpsc::unbounded_channel();
+    let (started, hosts) = mpsc::channel(1);
     let app = Service::attach(home, unused(), move || {
+        let slot = started
+            .try_reserve()
+            .context("unexpected background start")?;
         let (dir, store, http) = (
             dir.clone(),
             store.clone(),
@@ -433,11 +446,11 @@ async fn start(
             let served = serve_with_slack(&dir, http, LINGER, |_, _| None, store).await;
             served.map(drop)
         };
-        started.send(tokio::spawn(serve)).unwrap();
+        slot.send(tokio::spawn(serve));
         Ok(())
     })
     .await?;
-    Ok((app, host.try_recv()?))
+    Ok((app, hosts))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -905,7 +918,8 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         sign_in(&home)?;
         let model = Script::new([says("Fixed."), says("Checked.")], &[]);
         let mut slack = Slack::new().await?;
-        let (app, host) = start(&home, &slack, model.clone()).await?;
+        let (app, mut hosts) = attach(&home, &slack, model.clone()).await?;
+        let host = hosts.try_recv()?;
         let private = home.join("background.sock");
         assert_eq!(fs::metadata(&private)?.permissions().mode() & 0o777, 0o600);
         let mut watching = app.watch_runs();
@@ -913,16 +927,16 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         let saved = slack.configure(&app, Some(&repo)).await?;
         let first = slack.live(&app).await?;
 
-        // A newer build takes over without deleting the installation, once it
-        // is open.
+        // A newer build takes over without deleting the installation. The
+        // open app's run watch starts the replacement and reconnects to it.
         let mut next = UnixStream::connect(&private).await?;
         let hello = json!({"do":"hello","built":u64::MAX});
         next.write_all(format!("{hello}\n").as_bytes()).await?;
         host.await??;
         closed(first).await?;
+        let host = hosts.recv().await.context("no replacement host")?;
+        assert!(watching.recv().await.context("run watch ended")?.is_empty());
         drop(watching);
-        drop(app);
-        let (app, host) = start(&home, &slack, model.clone()).await?;
         let mut socket = slack.live(&app).await?;
         let restored = app.slack().await?;
         assert_eq!(restored.config, saved.config);
