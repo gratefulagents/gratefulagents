@@ -145,6 +145,7 @@ async fn bad_choices_name_the_alternatives_and_start_nothing() {
     let fixture = Thinking::new(|ask| match ask.results {
         0 if ask.who == Who::Agent => reply(&[
             hand("bad", json!({"model": "hidden"})),
+            hand("signed-out", json!({"model": "copilot/claude-fable-5.2"})),
             hand("small", json!({"model": "tiny"})),
             hand("wrong", json!({"model": "swift", "effort": "thorough"})),
             hand("own", json!({"effort": "skim"})),
@@ -162,6 +163,11 @@ async fn bad_choices_name_the_alternatives_and_start_nothing() {
     let agent = fixture.brain.asked(&Who::Agent);
     for (id, wrong, right) in [
         ("bad", "hidden", "gpt-test, swift, fixed"),
+        (
+            "signed-out",
+            "copilot/claude-fable-5.2",
+            "gpt-test, swift, fixed",
+        ),
         ("small", "tiny", "gpt-test, swift, fixed"),
         ("wrong", "thorough", "skim, high"),
         ("own", "skim", "high, thorough"),

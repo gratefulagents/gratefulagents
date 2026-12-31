@@ -24,7 +24,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Store, Tokens, computer, mcp, page, plan, prompts, review, words};
+use crate::{Provider, Store, Tokens, computer, mcp, page, plan, prompts, review, words};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -671,7 +671,11 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let models = if call.name == subagents::TOOL
             && (call.arguments.get("model").is_some() || call.arguments.get("effort").is_some())
         {
-            self.list(run, &halt.now, true).await
+            let model = call.arguments["model"]
+                .as_str()
+                .unwrap_or(&self.model.model);
+            self.list(run, &halt.now, Some(Provider::for_model(model)))
+                .await
         } else {
             Arc::default()
         };
@@ -771,21 +775,6 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             let mut model = self.model.clone();
             model.run_id = store.id();
             if let Some(choice) = choice {
-                // A saved subagent can predate a change of subscription. Never
-                // spend a second sign-in in this turn (a pod only has one).
-                let provider = crate::Provider::for_model(&choice.model);
-                if provider != self.model.provider() {
-                    let failed = subagents::finished(
-                        &call.id,
-                        Outcome::Failed {
-                            error: format!(
-                                "Switch the run back to {} to continue this subagent.",
-                                provider.name()
-                            ),
-                        },
-                    );
-                    return self.save(run, vec![failed], &[]).await;
-                }
                 model.model = choice.model;
                 model.effort = choice.effort;
             }
@@ -1059,30 +1048,43 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         Ok(())
     }
 
-    /// Keep a good list for the turn. Retry a failed lookup only when a
-    /// subagent needs the list to check an explicit choice.
+    /// Only the parent offers delegation. Retry a missing list only for the
+    /// subscription an explicit choice needs, even if the other lists worked.
     async fn list(
         &self,
         run: &Shared,
         cancel: &CancellationToken,
-        retry: bool,
+        retry: Option<Provider>,
     ) -> Arc<[ModelChoice]> {
-        let list = async {
-            let mut cached = run.models.lock().await;
+        let own = self.model.provider();
+        let read = async |provider| {
+            let mut cached = run.models[provider].lock().await;
             if let Some(models) = &*cached
-                && (!retry || !models.is_empty())
+                && (retry != Some(provider) || !models.is_empty())
             {
                 return models.clone();
             }
-            let models: Arc<[ModelChoice]> = self
-                .model
-                .tokens
-                .models(self.model.provider(), &self.model.http)
-                .await
-                .unwrap_or_default()
-                .into();
+            let tokens = &self.model.tokens;
+            let listed = if provider == own {
+                tokens.models(provider, &self.model.http).await
+            } else {
+                tokens.other_models(provider, &self.model.http).await
+            };
+            let models: Arc<[ModelChoice]> = listed.unwrap_or_default().into();
             *cached = Some(models.clone());
             models
+        };
+        let list = async {
+            if self.store.works_for().is_some() {
+                return read(own).await;
+            }
+            let lists = futures_util::future::join_all(Provider::ALL.map(read)).await;
+            let mut listed = lists.iter().filter(|list| !list.is_empty());
+            match (listed.next(), listed.next()) {
+                (None, _) => Arc::default(),
+                (Some(only), None) => only.clone(),
+                _ => lists.iter().flat_map(|list| list.iter().cloned()).collect(),
+            }
         };
         tokio::select! {
             biased;
@@ -1103,7 +1105,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             shown.into_iter().cloned().collect()
         });
         if !shown.is_empty() && sight.sees.is_none() {
-            let models = self.list(run, cancel, false).await;
+            let models = self.list(run, cancel, None).await;
             let own = models.iter().find(|model| model.id == self.model.model);
             sight.sees = Some(own.is_none_or(|model| model.images));
         }
@@ -1131,13 +1133,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         sight: &mut Sight,
         cancel: &CancellationToken,
     ) -> Result<Result<()>> {
-        let models = if self.store.works_for().is_none()
-            || self.model.provider() == crate::Provider::Claude
-        {
-            self.list(run, cancel, false).await
-        } else {
-            Arc::default()
-        };
+        let models =
+            if self.store.works_for().is_none() || self.model.provider() != Provider::ChatGpt {
+                self.list(run, cancel, None).await
+            } else {
+                Arc::default()
+            };
         self.look(run, sight, cancel).await?;
         // Servers still starting have until their time limit.
         tokio::select! {
@@ -1193,7 +1194,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 mut rejected,
             } => {
                 computer::keep_text(&mut turn, window.as_deref());
-                if self.model.provider() == crate::Provider::Copilot {
+                if self.model.provider() == Provider::Copilot {
                     run.read(|events| {
                         crate::copilot::compact(
                             &self.model.model,

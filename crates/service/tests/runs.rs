@@ -14,7 +14,9 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
-use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::{
+    CapturedHttpRequest, MockHttpResponse, RecordingHttpClient, SequencedHttpClient,
+};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::Provider::ChatGpt;
 use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
@@ -2925,18 +2927,164 @@ async fn copilot_recovers_when_switching_to_a_smaller_window() {
     )));
 }
 
+fn chat(text: &str, tokens: u64) -> MockHttpResponse {
+    let delta =
+        json!({"id":"r","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]});
+    let stop = json!({"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens+1}});
+    MockHttpResponse::success_typed(
+        format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    )
+}
+
 #[tokio::test]
-async fn copilot_chat_condenses_locally_and_a_provider_switch_restores_the_original() {
-    let chat = |text: &str, tokens: u64| {
-        let delta =
-            json!({"id":"r","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]});
-        let stop = json!({"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens+1}});
-        MockHttpResponse::success_typed(
-            format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
-            "text/event-stream",
+async fn a_copilot_run_can_delegate_to_opus_before_rig_lists_it() {
+    let child = "copilot/claude-opus-5.6";
+    let mut http = Script::new(
+        [
+            reply(&[
+                calls(
+                    "review",
+                    "subagent",
+                    json!({"description":"review", "task":"Check it.", "model":child, "effort":"xhigh"}),
+                ),
+                calls("wait", "wait_for_subagents", json!({})),
+            ]),
+            chat("Checked.", 100),
+            reply(&[says("Done.")]),
+        ],
+        &[],
+    );
+    http.copilot = RecordingHttpClient::new(
+        json!({"data":[
+            {"id":"gpt-5.3-codex", "capabilities":{"type":"chat"}},
+            {"id":"claude-opus-5.6", "capabilities":{"type":"chat"}}
+        ]})
+        .to_string(),
+    );
+    let fixture = Fixture::wrapped(http, |http| http).await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Ask Opus.").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3, "{updates:?}");
+    assert!(body(&requests[0])["tools"].to_string().contains(child));
+    assert_eq!(body(&requests[1])["model"], "claude-opus-5.6");
+    assert_eq!(body(&requests[1])["reasoning_effort"], "xhigh");
+    assert_eq!(body(&requests[2])["model"], "gpt-5.3-codex");
+    assert!(body(&requests[2])["input"].to_string().contains("Checked."));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.headers["authorization"] == "Bearer session-only")
+    );
+}
+
+#[tokio::test]
+async fn a_chatgpt_run_can_start_and_resume_a_copilot_subagent() {
+    let model = "copilot/claude-fable-5.2";
+    let hand = |id, effort: &str| {
+        calls(
+            id,
+            "subagent",
+            json!({"description":"review", "task":"Check the window.", "model":model, "effort":effort}),
         )
     };
+    let command = json!({"command":"echo ran >> log", "justification":"May I?",
+        "sandbox_permissions":"require_escalated"});
+    let delta = json!({"id":"r", "choices":[{"index":0, "delta":{"role":"assistant", "tool_calls":[{
+        "index":0, "id":"write", "type":"function", "function":{"name":"shell", "arguments":command.to_string()}
+    }]}}]});
+    let stop = json!({"id":"r", "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+    let mut http = Script::new(
+        [
+            reply(&[
+                hand("bad", "low"),
+                hand("review", "xhigh"),
+                calls("wait", "wait_for_subagents", json!({})),
+            ]),
+            MockHttpResponse::success_typed(
+                format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            ),
+            reviewed("deny", "No log was requested."),
+            chat("I checked the window.", 100),
+            reply(&[says("Done.")]),
+            chat("Checked again.", 150),
+        ],
+        &[takes(&["text"])],
+    );
+    http.copilot = RecordingHttpClient::new(json!({"data":[{
+        "id":"claude-fable-5.2", "capabilities":{"type":"chat", "supports":{"reasoning_effort":["high","xhigh"]}}
+    }]}).to_string());
+    let mut fixture = Fixture::wrapped(http, |http| http).await;
+    let run = copilot_run(&fixture, "gpt-test", "Have Copilot review the window.").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let (status, why) = result(&updates, "bad");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(why.contains("high, xhigh"), "{why}");
+    let events = saved(&updates);
+    assert!(events.iter().any(|event| matches!(event, Event::ToolResult {
+        call_id, status: ToolStatus::Running, subagent: Some(choice), ..
+    } if call_id == "review" && choice.model == model && choice.effort.as_deref() == Some("xhigh"))));
+    assert!(events.iter().any(|event| matches!(event, Event::Reported { text, .. } if text.contains("I checked the window."))), "{events:?}");
+    assert_eq!(times_run(&fixture), 0);
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    assert_eq!(fixture.http.copilot.requests().len(), 1);
+
+    restart(&mut fixture).await;
+    fixture
+        .service
+        .message_subagent(&run.id, "review", "Check again.")
+        .await
+        .unwrap();
+    until(&fixture.service, &run, |u| {
+        ended(u, events.len() as i64 + 1)
+    })
+    .await;
+    assert_eq!(now(&fixture.service, &run).await.model, "gpt-test");
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 6);
+    let parent = body(&requests[0]);
+    let menu = parent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "subagent")
+        .unwrap();
+    assert_eq!(
+        menu["parameters"]["properties"]["model"]["enum"],
+        json!(["gpt-test", model])
+    );
+    assert!(is_review(&requests[2]));
+    for at in [0, 2, 4] {
+        assert_eq!(body(&requests[at])["model"], "gpt-test");
+        assert_eq!(
+            requests[at].headers["authorization"],
+            format!("Bearer {TOKEN}")
+        );
+    }
+    for at in [1, 3, 5] {
+        let request = &requests[at];
+        assert_eq!(
+            request.uri,
+            "https://api.githubcopilot.com/chat/completions"
+        );
+        assert_eq!(request.headers["authorization"], "Bearer session-only");
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+        let child = body(request);
+        assert_eq!(child["model"], "claude-fable-5.2");
+        assert_eq!(child["reasoning_effort"], "xhigh");
+    }
+    assert!(
+        body(&requests[5])["messages"]
+            .to_string()
+            .contains("I checked the window.")
+    );
+}
+
+#[tokio::test]
+async fn copilot_chat_condenses_locally_and_a_provider_switch_restores_the_original() {
     let fixture = Fixture::new([
         chat("First answer", 90_000),
         chat("Second answer", 100),
@@ -4166,7 +4314,7 @@ async fn a_paused_claude_search_resumes_from_its_native_blocks() {
 }
 
 #[tokio::test]
-async fn claude_subagents_use_the_same_plan_and_their_own_session() {
+async fn claude_subagents_use_their_own_session() {
     let child_model = "claude-opus-4-7";
     let models = json!({"data":[
         {"id":runner_core::claude::DEFAULT_MODEL,"max_input_tokens":200_000,"max_tokens":32_000},
@@ -4196,7 +4344,7 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
             .all(|q| q.headers["authorization"] == "Bearer claude-only"
                 && q.uri.ends_with("/messages?beta=true"))
     );
-    assert!(fixture.http.models.requests().is_empty());
+    assert_eq!(fixture.http.models.requests().len(), 1);
     let parent = body(&requests[0]);
     assert_eq!(parent["max_tokens"], 32_000);
     assert_eq!(
@@ -4211,7 +4359,7 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
         .unwrap();
     assert_eq!(
         menu["input_schema"]["properties"]["model"]["enum"],
-        json!([runner_core::claude::DEFAULT_MODEL, child_model])
+        json!(["gpt-test", runner_core::claude::DEFAULT_MODEL, child_model])
     );
     let child = requests
         .iter()

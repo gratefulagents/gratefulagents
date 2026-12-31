@@ -90,6 +90,15 @@ impl TestServer {
         self.0.memory.set_limits(provider, limits);
     }
 
+    /// The models this subscription lists for a pod's subagents.
+    pub fn set_models(
+        &self,
+        provider: runner_core::Provider,
+        models: Vec<runner_core::model::ModelChoice>,
+    ) {
+        self.0.memory.set_models(provider, models);
+    }
+
     /// What the server asked its launcher to do.
     pub fn launches(&self) -> &Launches {
         &self.0.launches

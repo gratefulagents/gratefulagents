@@ -103,6 +103,7 @@ macro_rules! contract_tests {
             slack_requires_the_app_and_never_echoes_bad_input,
             automations_start_ordinary_runs_without_changing_the_schedule,
             runs_only_receive_their_own_providers_token,
+            a_subagents_subscription_is_available_only_while_it_works,
             switching_providers_takes_effect_on_the_next_turn,
             a_run_is_made_once_and_listed,
             a_run_gets_another_name_and_model,
@@ -181,6 +182,13 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     };
     assert_eq!(code(elsewhere.post_live(&live).await), Code::Forbidden);
     assert_eq!(code(elsewhere.token().await), Code::Forbidden);
+    for provider in runner_core::Provider::ALL {
+        let path = routes::sign_in(provider)
+            .runner_models
+            .replace("{run}", &b.id);
+        let (status, _) = raw(subject, reqwest::Method::GET, &path, Some(&pod), None).await;
+        assert_eq!(status, 403);
+    }
     assert_eq!(code(elsewhere.stopped().await), Code::Forbidden);
     assert_eq!(code(elsewhere.next().await), Code::Forbidden);
     assert!(events(subject, &b.id).await.is_empty());
@@ -1515,6 +1523,74 @@ pub async fn runs_only_receive_their_own_providers_token(subject: &impl Subject)
         gpt.token_for(ChatGpt).await.unwrap().access_token,
         "chatgpt"
     );
+}
+
+pub async fn a_subagents_subscription_is_available_only_while_it_works(subject: &impl Subject) {
+    use runner_core::Provider::{Claude, Copilot};
+
+    let client = app(subject);
+    let (run, first) = start(subject, "Review the UI").await;
+    let pod = runner(subject, &first);
+    let token = subject.runner_token(&first);
+    let path = routes::COPILOT_RUNNER_MODELS.replace("{run}", &run.id);
+    let (status, body) = raw(subject, reqwest::Method::GET, &path, Some(&token), None).await;
+    assert_eq!((status, body.as_str()), (200, "[]"));
+    client.push_login(ChatGpt, &login("gpt")).await.unwrap();
+    client.push_login(Copilot, &login("session")).await.unwrap();
+    save(&pod, 0, Change::TAKE_INPUTS).await.unwrap();
+    let model = "copilot/claude-fable-5.2";
+    let hand = Event::Assistant {
+        text: String::new(),
+        calls: vec![Call {
+            id: "review".into(),
+            name: runner_core::subagents::TOOL.into(),
+            arguments: json!({"description":"review", "task":"Check the UI.", "model":model}),
+        }],
+        usage: Default::default(),
+        compacted: false,
+        paused: false,
+        native: Default::default(),
+    };
+    save(&pod, 1, append([hand])).await.unwrap();
+    // A request from the model alone isn't an accepted choice.
+    assert_eq!(code(pod.token_for(Copilot).await), Code::Forbidden);
+    let started = Event::ToolResult {
+        call_id: "review".into(),
+        status: ToolStatus::Running,
+        output: "Started.".into(),
+        images: vec![],
+        subagent: Some(runner_core::subagents::Choice {
+            model: model.into(),
+            effort: Some("xhigh".into()),
+        }),
+        page: None,
+    };
+    save(&pod, 2, append([started])).await.unwrap();
+    assert_eq!(
+        pod.token_for(Copilot).await.unwrap().access_token,
+        "session"
+    );
+    assert_eq!(pod.token_for(ChatGpt).await.unwrap().access_token, "gpt");
+    assert_eq!(code(pod.token_for(Claude).await), Code::Forbidden);
+    let ended = Event::Subagent {
+        call_id: "review".into(),
+        event: Box::new(Event::Finished {
+            outcome: Outcome::Done,
+        }),
+        from: Sender::Itself,
+    };
+    save(&pod, 3, append([ended])).await.unwrap();
+    assert_eq!(code(pod.token_for(Copilot).await), Code::Forbidden);
+    client
+        .message_subagent(&run.id, "review", "Look again.")
+        .await
+        .unwrap();
+    save(&pod, 4, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(
+        pod.token_for(Copilot).await.unwrap().access_token,
+        "session"
+    );
+    assert_eq!(pod.load().await.unwrap().run.model, "gpt-test");
 }
 
 pub async fn copilot_lends_only_the_session_to_its_own_pod(subject: &impl Subject) {

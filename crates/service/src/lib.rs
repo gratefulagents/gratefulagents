@@ -1132,6 +1132,17 @@ impl Inner {
 struct RunTokens(Arc<Inner>);
 
 impl runner_core::Tokens for RunTokens {
+    async fn other_models(
+        &self,
+        provider: Provider,
+        http: &DynHttpClient,
+    ) -> Result<Vec<ModelChoice>> {
+        if !Service(self.0.clone()).check_signed_in(provider).await {
+            return Ok(Vec::new());
+        }
+        self.models(provider, http).await
+    }
+
     async fn models(&self, provider: Provider, _http: &DynHttpClient) -> Result<Vec<ModelChoice>> {
         let access = |rejected| self.access_token(provider, rejected);
         self.0.models.provider(provider, false, access).await

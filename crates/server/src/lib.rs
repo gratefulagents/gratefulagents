@@ -50,6 +50,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use runner_core::event::Event;
 use runner_core::github::GitHub;
+use runner_core::model::{self, Catalog, ModelChoice};
 use runner_core::picture::Picture;
 use runner_core::{ByProvider, Provider, RejectedToken};
 use sqlx::PgPool;
@@ -115,6 +116,7 @@ struct Inner {
     install_token: [u8; 32],
     pods: Pods,
     login: ByProvider<login::Login>,
+    models: Catalog,
     github: github::Access,
     slack: slack::Connection,
     setup: setup::Kept,
@@ -173,6 +175,7 @@ impl PgServer {
                 claude: login::Login::new(Provider::Claude, &config)?,
                 copilot: login::Login::new(Provider::Copilot, &config)?,
             },
+            models: Catalog::new(model::http()?),
             github: github::Access::new(&config.github, &config.token_key)?,
             slack: slack::Connection::new(&config.token_key, managed)?,
             setup: setup::Kept::new(&config.token_key, config.private_web)?,
@@ -507,6 +510,22 @@ impl api::Server for PgServer {
 
     async fn next(&self, runner: &Runner) -> Result<()> {
         watch::next(self, runner).await
+    }
+
+    async fn runner_models(&self, provider: Provider, runner: &Runner) -> Result<Vec<ModelChoice>> {
+        self.leads(runner).await?;
+        if !self.login(provider).await?.signed_in {
+            return Ok(Vec::new());
+        }
+        // Only choices go to the pod, never the credential or a provider error.
+        let access =
+            |rejected| async move { Ok(self.access_after(provider, rejected).await?.into()) };
+        Ok(self
+            .0
+            .models
+            .provider(provider, false, access)
+            .await
+            .unwrap_or_default())
     }
 
     async fn runner_token(

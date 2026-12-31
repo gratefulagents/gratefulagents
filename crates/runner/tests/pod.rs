@@ -23,10 +23,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
-use runner_core::Provider::{ChatGpt, Claude};
+use runner_core::Provider::{ChatGpt, Claude, Copilot};
 use runner_core::claude;
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::github::GitHub;
+use runner_core::model::ModelChoice;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -623,6 +624,13 @@ async fn a_claude_pod_uses_its_own_subscription_and_messages_endpoint() {
         account_id: Some("claude-account".into()),
     };
     client.push_login(Claude, &login).await.unwrap();
+    world.server.set_models(
+        ChatGpt,
+        vec![ModelChoice {
+            id: "gpt-test".into(),
+            ..Default::default()
+        }],
+    );
     let mut new = NewRun::new(
         "https://repos.test/demo.git",
         "main",
@@ -657,9 +665,9 @@ async fn a_claude_pod_uses_its_own_subscription_and_messages_endpoint() {
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["messages"][0]["role"], "user");
         assert!(!body.to_string().contains("private-refresh"));
-        // The subagent menu came from Claude's model list, not ChatGPT's.
+        // The pod asked Claude for its own list and the server for ChatGPT's.
         let tools = body["tools"].to_string();
-        assert!(tools.contains("claude-test") && !tools.contains("gpt-test"));
+        assert!(tools.contains("claude-test") && tools.contains("gpt-test"));
         let (start, delta, stop) = if body["messages"][1].is_null() {
             (
                 json!({"type":"tool_use","id":"toolu_1","name":"setup","input":{}}),
@@ -854,8 +862,25 @@ async fn a_run_without_a_repository_can_clone_through_the_github_gate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_subagent_keeps_its_model_in_a_new_pod() {
+async fn a_subagent_keeps_its_model_in_a_new_pod_after_a_provider_switch() {
     let world = World::new().await;
+    let client = world.server.client();
+    client
+        .push_login(
+            Copilot,
+            &PushLogin {
+                access_token: "session-only".into(),
+                refresh_token: "private-grant".into(),
+                id_token: None,
+                expires_at: 4_102_444_800,
+                account_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    world
+        .server
+        .set_models(Copilot, runner_core::copilot::models());
     let hand = |id: &str, effort: &str| {
         call(
             id,
@@ -885,7 +910,16 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult {
         call_id, status: ToolStatus::Running, subagent: Some(choice), ..
     } if call_id == "look" && choice.model == "swift" && choice.effort.as_deref() == Some("quick"))));
-    let client = world.server.client();
+    client
+        .change_run(
+            &run.id,
+            &api::ChangeRun {
+                model: Some(Copilot.default_model().into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     client
         .message_subagent(&run.id, "look", "Once more")
         .await
@@ -897,6 +931,11 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
     assert_eq!(requests.len(), 4);
     let sent = |at: usize| serde_json::from_str::<Value>(&requests[at]).unwrap();
     assert!(sent(0)["tools"].to_string().contains("swift"));
+    assert!(
+        sent(0)["tools"]
+            .to_string()
+            .contains(Copilot.default_model())
+    );
     assert_eq!(sent(2)["model"], "gpt-test");
     for at in [1, 3] {
         assert_eq!(sent(at)["model"], "swift");

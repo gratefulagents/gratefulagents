@@ -108,6 +108,8 @@ pub const STOP: &str = "/v1/runner/runs/{run}/stop";
 pub const NEXT: &str = "/v1/runner/runs/{run}/next";
 /// As [`LOGIN_TOKEN`], limited to a pod running a ChatGPT model.
 pub const RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/token";
+/// GET: ChatGPT models available for delegation, without an access token.
+pub const RUNNER_MODELS: &str = "/v1/runner/runs/{run}/models";
 /// POST [`crate::MakeChange`]: [`crate::SetupStatus`], once the change the
 /// user allowed is made. Making it again changes nothing.
 pub const RUNNER_SETUP: &str = "/v1/runner/runs/{run}/setup";
@@ -144,6 +146,8 @@ pub const CLAUDE_LOGIN_TOKEN: &str = "/v1/claude/login/token";
 pub const CLAUDE_LIMITS: &str = "/v1/claude/limits";
 /// As [`CLAUDE_LOGIN_TOKEN`], limited to a pod running a Claude model.
 pub const CLAUDE_RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/claude-token";
+/// As [`RUNNER_MODELS`], for Claude Code.
+pub const CLAUDE_RUNNER_MODELS: &str = "/v1/runner/runs/{run}/claude-models";
 
 /// GET and PUT work like [`LOGIN`]. DELETE forgets Copilot's sign-in.
 pub const COPILOT_LOGIN: &str = "/v1/copilot/login";
@@ -153,12 +157,15 @@ pub const COPILOT_LOGIN_TOKEN: &str = "/v1/copilot/login/token";
 pub const COPILOT_LIMITS: &str = "/v1/copilot/limits";
 /// As [`COPILOT_LOGIN_TOKEN`], limited to a pod running a Copilot model.
 pub const COPILOT_RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/copilot-token";
+/// As [`RUNNER_MODELS`], for GitHub Copilot.
+pub const COPILOT_RUNNER_MODELS: &str = "/v1/runner/runs/{run}/copilot-models";
 
 pub(crate) struct SignInRoutes {
     pub login: &'static str,
     pub limits: &'static str,
     pub token: &'static str,
     pub runner_token: &'static str,
+    pub runner_models: &'static str,
 }
 
 pub(crate) fn sign_in(provider: Provider) -> SignInRoutes {
@@ -168,18 +175,21 @@ pub(crate) fn sign_in(provider: Provider) -> SignInRoutes {
             limits: LIMITS,
             token: LOGIN_TOKEN,
             runner_token: RUNNER_TOKEN,
+            runner_models: RUNNER_MODELS,
         },
         Provider::Claude => SignInRoutes {
             login: CLAUDE_LOGIN,
             limits: CLAUDE_LIMITS,
             token: CLAUDE_LOGIN_TOKEN,
             runner_token: CLAUDE_RUNNER_TOKEN,
+            runner_models: CLAUDE_RUNNER_MODELS,
         },
         Provider::Copilot => SignInRoutes {
             login: COPILOT_LOGIN,
             limits: COPILOT_LIMITS,
             token: COPILOT_LOGIN_TOKEN,
             runner_token: COPILOT_RUNNER_TOKEN,
+            runner_models: COPILOT_RUNNER_MODELS,
         },
     }
 }

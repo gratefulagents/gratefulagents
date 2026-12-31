@@ -455,11 +455,13 @@ impl App {
         if run.status == service::Status::Moved {
             return Some("This run has moved.".into());
         }
-        if let Some(provider) = one.needs_switch(&run.model, crate::app::at_work(run)) {
+        let provider = one.provider(&run.model);
+        if !self.can_use(run.id.place, provider) {
             let name = provider.name();
-            return Some(format!("Switch the run back to {name} to message this subagent.").into());
+            return Some(format!("Sign in to {name} to message this subagent.").into());
         }
-        (!self.can_send(cx)).then(|| "Sign in to message this subagent.".into())
+        self.signing_in()
+            .then(|| "Finish signing in to message this subagent.".into())
     }
 
     /// Send what is in the box to the subagent open, which shows it as not
