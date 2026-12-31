@@ -64,7 +64,8 @@
 //! - The desktop hands off refresh tokens through `PUT /v1/login` for
 //!   ChatGPT, `PUT /v1/claude/login` for Claude Code and `PUT /v1/copilot/login`
 //!   for GitHub Copilot. After that, only the server refreshes. A runner can
-//!   only get an access token for the provider of its run.
+//!   only get an access token for the active turn's provider or the provider
+//!   of a working subagent.
 //! - **The user's setup**, as the app keeps it on the Mac, goes in with
 //!   `PUT /v1/setup`. The values its servers' `${NAME}`s stand for, and the
 //!   cloud's sign-ins to servers, never come out: a runner's call to one of

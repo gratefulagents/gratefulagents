@@ -238,31 +238,55 @@ pub(crate) fn web_model(model: &str) -> &str {
     }
 }
 
-fn choice(id: &str, name: &str) -> ModelChoice {
+fn efforts(id: &str, advertised: &Value) -> Vec<&'static str> {
+    // Copilot can list a new model or a smaller set of levels than Rig knows.
+    if let Some(list) = advertised.as_array() {
+        return ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+            .into_iter()
+            .filter(|&name| list.iter().any(|value| value == name))
+            .collect();
+    }
+    if advertised == false {
+        return Vec::new();
+    }
+    match spec(id).and_then(|s| s.reasoning.levels()) {
+        Some(levels) => levels.iter().map(|e| e.as_str()).collect(),
+        // Both shipped after Rig's catalogue. Older replies omit the list.
+        None if matches!(id, "claude-opus-5.6" | "claude-sonnet-5.6") => {
+            vec!["low", "medium", "high", "xhigh", "max"]
+        }
+        None => Vec::new(),
+    }
+}
+
+fn choice(id: &str, name: &str, supports: &Value) -> ModelChoice {
     let known = spec(id);
-    let levels = known.and_then(|s| s.reasoning.levels()).unwrap_or_default();
+    let levels = efforts(id, &supports["reasoning_effort"]);
     ModelChoice {
         id: format!("{PREFIX}{id}"),
         name: format!("{name} (Copilot)"),
         about: "GitHub Copilot subscription".into(),
         compact_at: Some(compact_at(id)),
-        images: known.is_none_or(|s| s.input.image),
+        images: supports["vision"]
+            .as_bool()
+            .unwrap_or_else(|| known.is_none_or(|s| s.input.image)),
+        default_level: known
+            .and_then(|s| s.reasoning.default_effort())
+            .filter(|e| levels.contains(&e.as_str()))
+            .map(|e| e.as_str().into()),
         levels: levels
-            .iter()
-            .map(|e| Level {
-                effort: e.as_str().into(),
+            .into_iter()
+            .map(|effort| Level {
+                effort: effort.into(),
                 about: String::new(),
             })
             .collect(),
-        default_level: known
-            .and_then(|s| s.reasoning.default_effort())
-            .map(|e| e.as_str().into()),
         ..ModelChoice::default()
     }
 }
 
 pub fn models() -> Vec<ModelChoice> {
-    vec![choice(bare(DEFAULT_MODEL), "GPT-5.3 Codex")]
+    vec![choice(bare(DEFAULT_MODEL), "GPT-5.3 Codex", &Value::Null)]
 }
 
 pub(crate) async fn list_models(
@@ -320,9 +344,7 @@ pub(crate) async fn list_models(
             }
         }
         if seen.insert(id) {
-            let mut model = choice(id, item["name"].as_str().unwrap_or(id));
-            model.images = supports["vision"].as_bool().unwrap_or(model.images);
-            choices.push(model);
+            choices.push(choice(id, item["name"].as_str().unwrap_or(id), supports));
         }
     }
     Ok(if choices.is_empty() {
@@ -336,18 +358,20 @@ pub(crate) fn configure(
     mut request: CompletionRequest,
     model: &str,
     effort: Option<&str>,
+    models: &[ModelChoice],
 ) -> CompletionRequest {
     let responses = matches!(offline(model), OpenAiWire::Responses(_));
-    if let Some(level) = spec(bare(model))
-        .and_then(|s| s.reasoning.levels())
-        .and_then(|levels| levels.iter().find(|level| Some(level.as_str()) == effort))
-    {
-        // Rig rejects typed reasoning on Copilot Chat before sending the request.
-        if responses {
-            request.options.reasoning = Some((*level).into());
+    let listed = models.iter().find(|m| m.id == model);
+    if let Some(level) = effort.filter(|level| match listed {
+        Some(choice) => choice.has_effort(level),
+        None => efforts(bare(model), &Value::Null).contains(level),
+    }) {
+        // Rig rejects typed reasoning on Chat and some advertised levels on Responses.
+        request = request.additional_params(if responses {
+            json!({"reasoning": {"effort": level}})
         } else {
-            request = request.additional_params(json!({"reasoning_effort": level.as_str()}));
-        }
+            json!({"reasoning_effort": level})
+        });
     }
     if responses && bare(model).starts_with("gpt-") {
         request = request.additional_params(json!({

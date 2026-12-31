@@ -205,7 +205,8 @@ pub fn is_web(url: &str) -> bool {
 }
 
 /// A model the user can choose.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ModelChoice {
     /// What runs know it by, such as `gpt-6.2-sol`.
     pub id: String,
@@ -249,7 +250,7 @@ impl ModelChoice {
 
 /// How hard a model thinks, as the provider lists it. The name is sent as it is,
 /// but for ChatGPT's `ultra`, so a new level needs nothing new here.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Level {
     /// Such as `high`.
     pub effort: String,
@@ -449,7 +450,9 @@ impl<T> RunModel<T> {
                 };
                 claude::messages::configure(choice, self.effort.as_deref(), request)
             }
-            Provider::Copilot => copilot::configure(request, &self.model, self.effort.as_deref()),
+            Provider::Copilot => {
+                copilot::configure(request, &self.model, self.effort.as_deref(), models)
+            }
         }
     }
 }

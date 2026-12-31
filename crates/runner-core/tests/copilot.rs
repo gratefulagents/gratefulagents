@@ -1,11 +1,13 @@
 //! The GitHub device code, OAuth grant and Copilot session have different audiences.
 
+use rig_core::completion::CompletionRequest;
 use rig_core::http_client::DynHttpClient;
+use rig_core::providers::auth::AuthContext;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::chatgpt::{SignInMethod, SignInPrompt};
 use runner_core::login::Login;
 use runner_core::{ByProvider, Provider, RejectedToken, copilot, model};
-use serde_json::json;
+use serde_json::{Value, json};
 
 const DEVICE: &str = r#"{"device_code":"private-device","user_code":"1234-5678","verification_uri":"https://github.com/login/device","interval":1}"#;
 const GRANT: &str = r#"{"access_token":"private-grant"}"#;
@@ -157,7 +159,7 @@ async fn catalog_keeps_the_subscription_in_every_model_id() {
     let choices = catalog
         .list(&available, false, |p, _| async move {
             assert_eq!(p, Provider::Copilot);
-            Ok(rig_core::providers::auth::AuthContext {
+            Ok(AuthContext {
                 api_key: SESSION.into(),
                 account_id: None,
                 api_base: None,
@@ -185,6 +187,74 @@ async fn catalog_keeps_the_subscription_in_every_model_id() {
     );
 }
 
+async fn discovered(data: Value) -> Vec<model::ModelChoice> {
+    let mock =
+        SequencedHttpClient::new([MockHttpResponse::success(json!({"data":data}).to_string())]);
+    let http = DynHttpClient::new(mock);
+    let access = AuthContext {
+        api_key: SESSION.into(),
+        account_id: None,
+        api_base: None,
+    };
+    model::models(Provider::Copilot, &access, &http)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn copilot_effort_follows_the_account_even_for_models_newer_than_rig() {
+    let models = discovered(json!([
+        {"id":"claude-opus-5.6","capabilities":{"type":"chat","supports":{"reasoning_effort":["xhigh","medium"]}}},
+        {"id":"claude-new","capabilities":{"type":"chat","supports":{"reasoning_effort":["high",null,"high",""]}}},
+        {"id":"claude-fable-5.2","capabilities":{"type":"chat","supports":{"reasoning_effort":["low"]}}},
+        {"id":"gpt-5.3-codex","capabilities":{"type":"chat","supports":{"reasoning_effort":["low","high"]}}}
+    ])).await;
+    let opus = &models[0];
+    assert_eq!(opus.id, "copilot/claude-opus-5.6");
+    assert_eq!(opus.levels.len(), 2);
+    assert_eq!(opus.levels[0].effort, "medium");
+    assert!(opus.has_effort("xhigh"));
+    assert_eq!(models[1].levels.len(), 1);
+
+    let params = |id: &str, effort: Option<&str>, listed: &[model::ModelChoice]| {
+        let run = model::RunModel {
+            tokens: (),
+            run_id: "test".into(),
+            http: DynHttpClient::new(SequencedHttpClient::new([])),
+            model: id.into(),
+            effort: effort.map(str::to_owned),
+            log: None,
+        };
+        let request = run.configure(CompletionRequest::new("Hi"), listed);
+        request.additional_params.unwrap_or_default()
+    };
+    let sent = |i: usize, effort| params(&models[i].id, effort, &models);
+    assert_eq!(sent(0, Some("xhigh"))["reasoning_effort"], "xhigh");
+    assert!(sent(0, None).get("reasoning_effort").is_none());
+    assert!(sent(0, Some("max")).get("reasoning_effort").is_none());
+    assert_eq!(sent(1, Some("high"))["reasoning_effort"], "high");
+    assert!(sent(2, Some("xhigh")).get("reasoning_effort").is_none());
+    let codex = sent(3, Some("high"));
+    assert_eq!(codex["reasoning"]["effort"], "high");
+    assert!(codex["context_management"].is_array());
+    assert!(sent(3, Some("xhigh")).get("reasoning").is_none());
+    let offline = params(&opus.id, Some("xhigh"), &[]);
+    assert_eq!(offline["reasoning_effort"], "xhigh");
+}
+
+#[tokio::test]
+async fn copilot_uses_fallbacks_only_for_missing_effort_lists() {
+    let models = discovered(json!([
+        {"id":"claude-opus-5.6","capabilities":{"type":"chat"}},
+        {"id":"claude-sonnet-5.6","capabilities":{"type":"chat","supports":{"reasoning_effort":[]}}},
+        {"id":"claude-fable-5.2","capabilities":{"type":"chat","supports":{"reasoning_effort":false}}},
+        {"id":"claude-plain","capabilities":{"type":"chat","supports":{"thinking":true}}}
+    ])).await;
+    let levels: Vec<_> = models[0].levels.iter().map(|l| l.effort.as_str()).collect();
+    assert_eq!(levels, ["low", "medium", "high", "xhigh", "max"]);
+    assert!(models[1..].iter().all(|m| m.levels.is_empty()));
+}
+
 #[tokio::test]
 async fn a_rejected_session_refreshes_the_catalogue_once_without_caching_a_fallback() {
     let refused = || MockHttpResponse::error(http::StatusCode::UNAUTHORIZED, "private reply");
@@ -202,7 +272,7 @@ async fn a_rejected_session_refreshes_the_catalogue_once_without_caching_a_fallb
         } else {
             "old"
         };
-        Ok(rig_core::providers::auth::AuthContext {
+        Ok(AuthContext {
             api_key: token.into(),
             account_id: None,
             api_base: None,

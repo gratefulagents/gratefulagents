@@ -99,7 +99,7 @@ pub async fn inspect(
             };
             (
                 label,
-                encode(wire, copilot::configure(request, model, effort))?,
+                encode(wire, copilot::configure(request, model, effort, &[]))?,
                 0,
             )
         }

@@ -564,7 +564,7 @@ impl Tools {
             ),
             tool(
                 web::SEARCH,
-                "Search the public web through this run's provider. Returns links and excerpts or \
+                "Search the public web through your model's provider. Returns links and excerpts or \
                  a cited summary. Use web_open to read a page. Never send private information.",
                 json!({
                     "type": "object",
@@ -575,7 +575,7 @@ impl Tools {
             ),
             tool(
                 web::OPEN,
-                "Open one public web page through this run's provider. Optionally find text on it. \
+                "Open one public web page through your model's provider. Optionally find text on it. \
                  Never send private information, including in the address.",
                 json!({
                     "type": "object",

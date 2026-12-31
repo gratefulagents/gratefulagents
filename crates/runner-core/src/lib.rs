@@ -147,7 +147,7 @@ pub trait Tokens: Send + Sync {
         rejected: Option<RejectedToken>,
     ) -> impl Future<Output = Result<AuthContext>> + Send;
 
-    /// Only models on this turn's subscription. On the Mac the menu keeps a recent list.
+    /// The agent's own subscription. On the Mac the menu keeps a recent list.
     fn models(
         &self,
         provider: Provider,
@@ -157,6 +157,16 @@ pub trait Tokens: Send + Sync {
             move |rejected| self.access_token(provider, rejected),
             move |access| async move { model::models(provider, &access, http).await },
         )
+    }
+
+    /// Choices for delegation. A pod can list another subscription's models
+    /// without being allowed to get its access token.
+    fn other_models(
+        &self,
+        _provider: Provider,
+        _http: &DynHttpClient,
+    ) -> impl Future<Output = Result<Vec<model::ModelChoice>>> + Send {
+        async { Ok(Vec::new()) }
     }
 }
 

@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
+use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, Image, Live, Outcome, last_own, to_subagent};
 use runner_core::github::GitHub;
+use runner_core::model::ModelChoice;
 use runner_core::past::Look;
 use runner_core::picture::Picture;
 use runner_core::subagents::Stops;
@@ -896,6 +898,17 @@ impl Store for RunnerClient {
 }
 
 impl Tokens for RunnerClient {
+    async fn other_models(
+        &self,
+        provider: Provider,
+        _http: &DynHttpClient,
+    ) -> anyhow::Result<Vec<ModelChoice>> {
+        // An optional list must not hold up the turn through five minutes of retries.
+        let path = routes::sign_in(provider).runner_models;
+        let list = self.http.get(path, Some(&self.run));
+        Ok(tokio::time::timeout(REQUEST_TIMEOUT, list).await??)
+    }
+
     async fn access_token(
         &self,
         provider: Provider,

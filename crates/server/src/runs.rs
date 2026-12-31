@@ -578,24 +578,26 @@ pub(crate) async fn check_provider(
     runner: &Runner,
     provider: Provider,
 ) -> Result<()> {
-    let check = |model: &str| {
-        if Provider::for_model(model) != provider {
+    let state = read(pool, run_id(&runner.run)?).await?;
+    state.leads(runner)?;
+    if let Some(model) = state.turn_model
+        && Provider::for_model(&model) == provider
+    {
+        return Ok(());
+    }
+    // A token request before the first load must pin the model too.
+    let mut tx = begin(pool).await?;
+    let state = turn(&mut tx, runner).await?;
+    if Provider::for_model(&state.run.model) != provider {
+        let events = events_after(&mut tx, state.id, 0).await?;
+        let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
+        if !subagents::uses(&events, provider) {
             return Err(Error::new(
                 Code::Forbidden,
                 "This run uses a different provider.",
             ));
         }
-        Ok(())
-    };
-    let state = read(pool, run_id(&runner.run)?).await?;
-    state.leads(runner)?;
-    if let Some(model) = state.turn_model {
-        return check(&model);
     }
-    // A token request before the first load must pin the model too.
-    let mut tx = begin(pool).await?;
-    let state = turn(&mut tx, runner).await?;
-    check(&state.run.model)?;
     commit(tx).await
 }
 

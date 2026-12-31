@@ -12,6 +12,7 @@ use runner_core::event::{
     unread,
 };
 use runner_core::github::{self, GitHub};
+use runner_core::model::ModelChoice;
 use runner_core::picture::{Picture, Pictures};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use runner_core::{setup, subagents};
@@ -54,6 +55,7 @@ struct State {
     github: Option<GitHub>,
     slack: slack::Status,
     limits: ByProvider<Option<Allowance>>,
+    models: ByProvider<Vec<ModelChoice>>,
     runs: HashMap<String, Entry>,
     automations: BTreeMap<String, Automation>,
     /// Each runner's token.
@@ -195,6 +197,10 @@ impl Memory {
 
     pub(crate) fn set_limits(&self, provider: Provider, limits: Allowance) {
         self.shared.lock().limits[provider] = Some(limits);
+    }
+
+    pub(crate) fn set_models(&self, provider: Provider, models: Vec<ModelChoice>) {
+        self.shared.lock().models[provider] = models;
     }
 
     /// Whether the runner of `run` waits for what the user does next.
@@ -1315,6 +1321,15 @@ impl Server for Memory {
         }
     }
 
+    async fn runner_models(&self, provider: Provider, runner: &Runner) -> Result<Vec<ModelChoice>> {
+        let mut state = self.shared.lock();
+        state.entry(&runner.run)?.leads(runner)?;
+        if state.access_token(provider, None).is_err() {
+            return Ok(Vec::new());
+        }
+        Ok(state.models[provider].clone())
+    }
+
     async fn runner_token(
         &self,
         provider: Provider,
@@ -1330,6 +1345,7 @@ impl Server for Memory {
                 .as_ref()
                 .map_or(&entry.run.model, |(model, _)| model),
         ) != provider
+            && !subagents::uses(&entry.events, provider)
         {
             return Err(Error::new(
                 Code::Forbidden,
