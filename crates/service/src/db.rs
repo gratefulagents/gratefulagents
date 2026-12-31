@@ -250,6 +250,15 @@ impl Db {
         tx: &mut Transaction<'_, Sqlite>,
         new: NewRun<'_>,
     ) -> Result<Run> {
+        let input = new.prompt.with_background(new.background.clone());
+        Self::create_with_input(tx, new, input).await
+    }
+
+    pub(crate) async fn create_with_input(
+        tx: &mut Transaction<'_, Sqlite>,
+        new: NewRun<'_>,
+        input: Event,
+    ) -> Result<Run> {
         anyhow::ensure!(runner_core::model::valid_id(new.model), "choose a model");
         let run = Run {
             id: new.id,
@@ -285,7 +294,7 @@ impl Db {
         .execute(&mut **tx)
         .await?;
         insert_images(tx, &run.id, &new.prompt.images).await?;
-        insert_input(tx, &run.id, &new.prompt.with_background(new.background)).await?;
+        insert_input(tx, &run.id, &input).await?;
         Ok(run)
     }
 
@@ -800,11 +809,19 @@ impl Db {
     /// Returns the number of the last event.
     pub async fn append(&self, run: &str, events: &[Event], images: &[Picture]) -> Result<i64> {
         let mut tx = self.0.begin().await?;
-        touch(&mut tx, run).await?;
+        let last = Self::append_in(&mut tx, run, events).await?;
         insert_images(&mut tx, run, images).await?;
-        let last = insert_events(&mut tx, run, events, Some(now())).await?;
         tx.commit().await?;
         Ok(last)
+    }
+
+    pub(crate) async fn append_in(
+        tx: &mut Transaction<'_, Sqlite>,
+        run: &str,
+        events: &[Event],
+    ) -> Result<i64> {
+        touch(tx, run).await?;
+        insert_events(tx, run, events, Some(now())).await
     }
 
     /// See [`runner_core::Store::finish`]. Also returns the number of the last

@@ -364,7 +364,7 @@ impl Edit {
 }
 
 impl Page {
-    /// Upgrade provisional folder keys once, taking both kinds of drafts along.
+    /// Upgrade provisional folder keys once, taking the drafts along.
     pub(super) fn apply_listing(
         &mut self,
         project: &Project,
@@ -402,6 +402,9 @@ impl Page {
                 let key = main.project_key(place, &listing.id);
                 if key != self.key {
                     context::rekey(&self.key, &key, cx);
+                    if let Err(error) = main.project_models.rekey(&self.key, &key) {
+                        main.error = Some(format!("{error:#}").into());
+                    }
                     if let Some(page) = main.schedule_drafts.remove(&self.key) {
                         main.schedule_drafts.insert(key.clone(), page);
                     }

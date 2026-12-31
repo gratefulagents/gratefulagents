@@ -158,6 +158,7 @@ fn fixes() -> Vec<MockHttpResponse> {
 fn coordinates() -> Vec<MockHttpResponse> {
     vec![
         call("start", "start_run", json!({"prompt": "Check addition"})),
+        testing::says(r#"{"decision":"ask","reason":"Check the proposed task first."}"#),
         testing::says("Done."),
         testing::says("Done."),
         call("fix", "apply_patch", json!({"patch": PATCH})),
@@ -1150,6 +1151,55 @@ impl Window {
         Ok(())
     }
 
+    async fn coordinator_models(&mut self, service: &Service) -> Result<()> {
+        let mut runs = service.watch_runs();
+        let seed = listed(&mut runs, "Inspect the project").await?;
+        let open = r#""label:Open project: calculator""#;
+        let test = r#""label:Coordinator model: ChatGPT · Test""#;
+        let lab = r#""label:Coordinator model: ChatGPT · Lab""#;
+        self.send("resize 1120 825").await?;
+        self.click(open).await?;
+        self.wait(test).await?;
+        self.click("id:coordinator-model").await?;
+        self.wait(r#""label:Lab. gpt-lab""#).await?;
+        self.capture("coordinator-models").await?;
+        self.click(r#""label:Lab. gpt-lab""#).await?;
+        self.wait(lab).await?;
+        self.click("label:Automations").await?;
+        self.click(open).await?;
+        self.wait(lab).await?;
+        self.click(r#""label:Project message""#).await?;
+        self.send(r#"type "Plan the release""#).await?;
+        self.wait("id:start-coordinator").await?;
+        self.capture("coordinator-draft").await?;
+        self.send("key enter").await?;
+        let lead = listed(&mut runs, "Project conversation").await?;
+        ensure!(lead.coordinator && lead.model == "gpt-lab");
+        let mut turns = service.watch_run(&lead.id, 0);
+        until(&mut turns, "the first reply", saved(over)).await?;
+        self.wait("id:back-to-project").await?;
+        self.click(lab).await?;
+        self.click(r#""label:Test. gpt-test""#).await?;
+        self.wait(test).await?;
+        self.click(r#""label:Your message""#).await?;
+        self.write("What comes next?").await?;
+        until(&mut turns, "the second reply", saved(over)).await?;
+        self.click("id:back-to-project").await?;
+        self.wait("id:open-coordinator").await?;
+        self.wait(test).await?;
+        self.send("appearance light").await?;
+        self.capture("coordinator-reopened").await?;
+        self.click("id:open-coordinator").await?;
+        self.wait(test).await?;
+        self.send("wait 200").await?;
+        self.capture("coordinator-history").await?;
+        ensure!(service.project(&seed.id).await?.coordinator.as_ref() == Some(&lead.id));
+        let saved = listed(&mut service.watch_runs(), "Project conversation").await?;
+        ensure!(saved.id == lead.id && saved.model == "gpt-test");
+        ensure!(service.defaults()?.model() == "gpt-test");
+        Ok(())
+    }
+
     /// Start before the first run, attach existing work, then approve a task
     /// in a different folder. Neither the initial run nor its folder moves.
     async fn workspaces(&mut self, service: &Service, folder: &Path) -> Result<()> {
@@ -1671,6 +1721,12 @@ async fn projects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; choose and switch the coordinator model"]
+async fn coordinator_models() -> Result<()> {
+    drive(Exercise::CoordinatorModels).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; create a project and dispatch to a second folder"]
 async fn workspaces() -> Result<()> {
     drive(Exercise::Workspaces).await
@@ -1746,6 +1802,7 @@ enum Exercise {
     Skills,
     Settings,
     Projects,
+    CoordinatorModels,
     Workspaces,
     Automations,
     CloudAutomations,
@@ -1769,6 +1826,10 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Panes => several(),
         Exercise::Plain => writes(),
         Exercise::Projects => coordinates(),
+        Exercise::CoordinatorModels => vec![
+            testing::says("Check addition before the release."),
+            testing::says("Run the calculator tests next."),
+        ],
         Exercise::Workspaces => vec![
             call(
                 "target",
@@ -1778,6 +1839,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
                     "workspace":root_path.join("library"),
                 }),
             ),
+            testing::says(r#"{"decision":"ask","reason":"Check the selected folder first."}"#),
             testing::says("Done."),
             testing::says("Done."),
         ],
@@ -1922,6 +1984,9 @@ async fn drive(exercise: Exercise) -> Result<()> {
             Some(server) => window.settings(server, &service).await,
             None if matches!(exercise, Exercise::Import) => window.import(&service, &folder).await,
             None if matches!(exercise, Exercise::Projects) => window.projects(&service).await,
+            None if matches!(exercise, Exercise::CoordinatorModels) => {
+                window.coordinator_models(&service).await
+            }
             None if matches!(exercise, Exercise::Workspaces) => {
                 window.workspaces(&service, &folder).await
             }

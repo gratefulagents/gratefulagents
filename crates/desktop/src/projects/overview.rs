@@ -16,7 +16,7 @@ use service::Status;
 
 use super::{Open, Page, WORKSPACES};
 use crate::app::App as Main;
-use crate::runs::{Listed, Place, RunId};
+use crate::runs::{Listed, RunId};
 use crate::{sidebar, theme};
 
 /// How many finished runs are listed at first.
@@ -258,7 +258,18 @@ impl Page {
                                     .and_then(|run| sidebar::status_mark(run, cx)),
                             )
                             .child(theme::note(cx).flex_1().min_w_0().child(words)),
-                    ),
+                    )
+                    .when_some(listed, |col, run| {
+                        col.child(h_flex().child(app.conversation_picker(
+                            run,
+                            self.main.clone(),
+                            cx,
+                        )))
+                        .children(
+                            app.conversation_issue(run, cx)
+                                .map(|text| theme::note(cx).child(text)),
+                        )
+                    }),
             )
             .child(button.small().flex_none())
     }
@@ -266,14 +277,9 @@ impl Page {
     /// The first message, in a box like the one every run has.
     fn first_message(&self, app: &Main, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let model = match self.store.place {
-            Place::Here => self.store.service.available_model(&app.model),
-            Place::Cloud => app
-                .cloud
-                .model_for_cloud(&app.model)
-                .unwrap_or("Sign in under Cloud first"),
-        };
-        let model = app.models.read(cx).at(self.store.place).name(model);
+        let (model, issue) = self.first_model(app, cx);
+        let disabled =
+            self.busy || issue.is_some() || self.prompt.read(cx).value().trim().is_empty();
         let from = match self.targets.as_slice() {
             [Target::Repository { branch, .. }] => format!("They start from {branch}."),
             [_, _, ..] => "Each proposal names one workspace. Runs work in separate copies.".into(),
@@ -305,9 +311,9 @@ impl Page {
                     .child(
                         h_flex()
                             .gap_2()
-                            .pl_2()
+                            .flex_wrap()
                             .justify_between()
-                            .child(theme::note(cx).min_w_0().truncate().child(model))
+                            .child(self.first_picker(app, model, cx))
                             .child(
                                 Button::new("start-coordinator")
                                     .primary()
@@ -315,15 +321,14 @@ impl Page {
                                     .flex_none()
                                     .label("Start conversation")
                                     .loading(self.starting)
-                                    .disabled(
-                                        self.busy || self.prompt.read(cx).value().trim().is_empty(),
-                                    )
+                                    .disabled(disabled)
                                     .on_click(
                                         cx.listener(|this, _, window, cx| this.start(window, cx)),
                                     ),
                             ),
                     ),
             )
+            .children(issue.map(|text| theme::notice(Icon::new(IconName::Info), theme.muted_foreground, text, cx)))
             .children(self.refused.clone().map(|text| {
                 theme::problem(
                     "conversation-error",
@@ -336,7 +341,7 @@ impl Page {
                 )
             }))
             .child(theme::note(cx).child(format!(
-                "It reads the runs below and suggests new ones. Nothing starts until you allow it, and only those runs change files. {from}"
+                "The reviewer checks requests to start, message or stop runs and asks you when needed. Only workers change files. {from}"
             )))
     }
 

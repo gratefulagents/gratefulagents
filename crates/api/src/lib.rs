@@ -12,8 +12,8 @@
 //! - **Looking back.** Of other runs, a runner learns only what its agent looks
 //!   for in those on the same repository ([`RunnerClient::look_back`]).
 //! - **Projects** follow the run's repository, not its branch. A runner gets
-//!   its notes and whether it coordinates. Each action needs the user's own
-//!   answer to that call, and takes effect at most once.
+//!   its notes and whether it coordinates. An action needs the user's own
+//!   answer or a server-side review, and takes effect at most once.
 //! - **Waiting.** A runner whose run is no longer running may ask for what is
 //!   next ([`RunnerClient::next`]) instead of going away. From then on the
 //!   user's next message, answer or Stop is for that same runner. The server
@@ -32,8 +32,8 @@
 //!   asks for is answered [`Code::Replaced`].
 //! - **The model** of a run is read as each turn starts, so a change made
 //!   while its runner is at work counts from the next one.
-//! - **Events** are numbered from 1 without gaps, and only ever added. Only a
-//!   runner adds them. What the user says waits as an input until the runner
+//! - **Events** are numbered from 1 without gaps, and only ever added by a
+//!   runner or a server-side review. The user's message waits until the runner
 //!   takes it, or the user takes a message back. Changes to one run happen one
 //!   at a time.
 //! - **Saving** is safe to repeat. Each [`Save`] names `after`, the last event
@@ -50,8 +50,8 @@
 //!   which is made from them and so never means another. A server keeps
 //!   nothing but what [`Picture::kept`] takes, and no image without an event
 //!   that names it. They go with their run.
-//! - **Answers** from the app are always the user's. A runner saves its
-//!   reviewer's answers, and can never save the user's.
+//! - **Answers** from the app are always the user's. Only an ordinary runner
+//!   saves its reviewer's answers, and it can never save the user's.
 //! - **A question** to the user stays open, as [`Run::asks`] says, until they
 //!   answer or write to the agent instead, or the agent goes on without them.
 //!   What subagents save does not change that, nor does a runner that goes
@@ -737,6 +737,29 @@ impl Change {
     pub const TAKE_INPUTS: Self = Self::TakeInputs {
         only_for_subagents: false,
     };
+
+    /// Only the server records reviews for the project conversation.
+    pub fn check_coordinator(&self) -> Result<()> {
+        fn reviewer(event: &Event) -> bool {
+            match event {
+                Event::Answered {
+                    by: Answerer::Reviewer,
+                    ..
+                } => true,
+                Event::Subagent { event, .. } => reviewer(event),
+                _ => false,
+            }
+        }
+        if let Self::Append { events, .. } = self
+            && events.iter().any(reviewer)
+        {
+            return Err(Error::new(
+                Code::BadRequest,
+                "A runner cannot save that event.",
+            ));
+        }
+        Ok(())
+    }
 
     /// Whether a runner may make this change. It never saves what the user
     /// said, so it cannot speak for them, and that lets [`Change::repeated`]

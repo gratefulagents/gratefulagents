@@ -134,6 +134,8 @@ pub const RUNNER_MODELS: &str = "/v1/runner/runs/{run}/models";
 pub const RUNNER_SETUP: &str = "/v1/runner/runs/{run}/setup";
 /// POST [`crate::project::Call`]: what came of the approved action, as text.
 pub const PROJECT_ACTION: &str = "/v1/runner/runs/{run}/project-action";
+/// POST [`crate::project::Review`]: saved decision and tool result, or ask the user.
+pub const PROJECT_REVIEW: &str = "/v1/runner/runs/{run}/project-review";
 /// Any method: passed on to the user's web server `{server}`, with what
 /// signs the user in to it, and its answer passed back.
 pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";

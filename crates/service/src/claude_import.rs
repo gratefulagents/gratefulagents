@@ -347,6 +347,7 @@ fn transcript(path: &Path) -> Result<Vec<Timed>> {
                     images: Vec::new(),
                     background: String::new(),
                     imported: true,
+                    delegated: false,
                 }
             } else {
                 Event::Assistant {

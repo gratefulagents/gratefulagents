@@ -1191,6 +1191,9 @@ impl App {
         line.when(here, |this| {
             this.group_drag_over::<ExternalPaths>(PANE, |this| this.bg(theme.accent))
         })
+        .when(here && listed.is_some_and(|r| r.coordinator), |line| {
+            line.child(h_flex().pl(SIDE).children(self.render_model(cx)))
+        })
         // In line with the text under them.
         .children(attached.map(|images| images.pl(SIDE + MARK + px(8.)).pt_2()))
         .child(

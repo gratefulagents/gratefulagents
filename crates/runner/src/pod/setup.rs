@@ -129,6 +129,14 @@ impl Setup for PodSetup {
         &self.project_workspaces
     }
 
+    async fn review_project(
+        &self,
+        call_id: &str,
+        action: &Action,
+    ) -> Result<Vec<runner_core::event::Event>> {
+        Ok(self.client.review_project(call_id, action).await?)
+    }
+
     async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {
         Ok(self.client.project_action(call_id, action).await?)
     }

@@ -254,6 +254,14 @@ impl Setup for RunSetup {
         self.dispatch(call_id, action).await
     }
 
+    async fn review_project(
+        &self,
+        call_id: &str,
+        action: &Action,
+    ) -> Result<Vec<runner_core::event::Event>> {
+        self.review_action(call_id, action).await
+    }
+
     async fn show(&self) -> Result<String> {
         let service = &self.service;
         let project = self.project();

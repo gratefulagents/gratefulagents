@@ -361,8 +361,11 @@ fn items(events: &[Event]) -> Vec<Item<'_>> {
                 images,
                 background,
                 imported,
+                delegated,
             } => {
-                let who = if *imported {
+                let who = if *delegated {
+                    "project coordinator, not the user"
+                } else if *imported {
                     "user in Claude Code"
                 } else {
                     "user"

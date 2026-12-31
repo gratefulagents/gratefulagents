@@ -1,6 +1,10 @@
 //! Private project context and the proposals a user can accept from a run.
 //! The store, not the model, selects the project and performs each action.
 
+mod permission;
+
+pub use permission::{Candidate, Scope, original_task, proposal, review, reviewed};
+
 use anyhow::{Context, Result, ensure};
 use rig_core::completion::ToolDefinition;
 use serde::{Deserialize, Serialize};
@@ -433,35 +437,39 @@ impl Action {
         Question {
             reason: reason.into(),
             scope: visible(&scope),
-            decider: Decider::UserEachTime,
+            decider: match self {
+                Self::Remember { .. } => Decider::UserEachTime,
+                _ => Decider::Project,
+            },
             whole_tool: false,
             secrets: Vec::new(),
         }
     }
 }
 
-/// Check again at the storage boundary. A runner can append an arbitrary
-/// question or a reviewer's answer, but never a user's answer.
-pub fn approved(events: &[Event], call_id: &str, action: &Action) -> bool {
+/// The call in the latest reply, not another one with a reused id.
+fn exact<'a>(events: &'a [Event], call_id: &str, action: &Action) -> Option<(usize, &'a Call)> {
     if call_id.is_empty() || call_id.len() > 1024 || call_id.contains('\0') {
-        return false;
+        return None;
     }
-    let Some(at) = events
+    let at = events
         .iter()
-        .rposition(|e| matches!(e, Event::Assistant { .. }))
-    else {
-        return false;
-    };
+        .rposition(|e| matches!(e, Event::Assistant { .. }))?;
     let Event::Assistant { calls, .. } = &events[at] else {
         unreachable!()
     };
     let mut matching = calls.iter().filter(|call| call.id == call_id);
-    let Some(call) = matching.next() else {
+    let call = matching.next()?;
+    (matching.next().is_none() && Action::parse(call).as_ref().ok() == Some(action))
+        .then_some((at, call))
+}
+
+/// The human path only. An answer in history is never proof of a review:
+/// the store has to perform review and dispatch itself.
+pub fn approved(events: &[Event], call_id: &str, action: &Action) -> bool {
+    let Some((at, call)) = exact(events, call_id, action) else {
         return false;
     };
-    if matching.next().is_some() || Action::parse(call).as_ref().ok() != Some(action) {
-        return false;
-    }
     let question = action.question();
     let mut asked = false;
     let mut allowed = false;
@@ -553,9 +561,9 @@ pub(crate) fn definitions(
         }
         tools.extend([
             tool(LIST, "Get the latest runs in this project, their status and short reports. Use from to page, starting at 1.",json!({"from":{"type":"integer","minimum":1}}),&[]),
-            tool(START, "Propose an independent task in a fresh copy. Only starts once the user approves.",start, &required),
-            tool(MESSAGE, "Propose a follow-up to a run in this project. Never answers a permission request.",json!({"run":run, "prompt":prompt}), &["run","prompt"]),
-            tool(STOP, "Ask to stop a run in this project.",json!({"run":run}), &["run"]),
+            tool(START, "Start an independent task in a fresh copy after review.",start, &required),
+            tool(MESSAGE, "Send a follow-up or resume a stopped run after review. Never answers a permission request or grants access.",json!({"run":run, "prompt":prompt}), &["run","prompt"]),
+            tool(STOP, "Stop a run in this project after review.",json!({"run":run}), &["run"]),
         ]);
     }
     tools

@@ -13,7 +13,7 @@ use runner_core::event::{Answer, Event, said};
 use runner_core::mcp;
 use runner_core::model::{Catalog, ModelChoice};
 use runner_core::picture::{Message, Picture};
-use runner_core::{ByProvider, Tokens};
+use runner_core::{ByProvider, Provider, Tokens};
 use serde::{Deserialize, Serialize};
 use service::{Remote, Service, Shipping, Start, Status, Undoing, Update, Worktree};
 use tokio::sync::mpsc;
@@ -177,6 +177,28 @@ impl Runs {
         Ok(here(run?.id))
     }
 
+    pub(crate) async fn coordinate_here(
+        &self,
+        project: Option<&str>,
+        folder: &Path,
+        model: &str,
+        text: &str,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            self.service.signed_in(Provider::for_model(model)),
+            "Sign in to this provider in Settings or choose another model."
+        );
+        let run = match project {
+            Some(id) => {
+                self.service
+                    .create_project_coordinator(id, folder, model, text)
+                    .await?
+            }
+            None => self.service.create_coordinator(folder, model, text).await?,
+        };
+        Ok(run.id)
+    }
+
     /// Start a run in a separate copy of `folder`, telling how many hundredths
     /// of it are there. Dropping this gives it up.
     pub async fn create_in_copy(
@@ -202,13 +224,28 @@ impl Runs {
         branch: &str,
         message: impl Into<Message>,
     ) -> Result<NewRun> {
+        self.cloud_request(repo, branch, message.into(), None)
+    }
+
+    /// Only a new run without an explicit choice may use a different plan.
+    pub(crate) fn cloud_request(
+        &self,
+        repo: &str,
+        branch: &str,
+        message: Message,
+        selected: Option<&str>,
+    ) -> Result<NewRun> {
         let defaults = self.service.defaults()?;
-        let Message { text, images } = message.into();
+        let Message { text, images } = message;
         let state = self.cloud.state();
         let state = state.borrow();
-        let model = state
-            .model_for_cloud(defaults.model())
-            .context("The server needs a sign-in before a run can start in the cloud.")?;
+        let model = match selected {
+            Some(model) => state.accounts[Provider::for_model(model)]
+                .on_server()
+                .then_some(model),
+            None => state.model_for_cloud(defaults.model()),
+        }
+        .context("The server needs a sign-in before a run can start in the cloud.")?;
         let effort = if state.separate_models() {
             self.cloud_models.effort(model, defaults.effort.as_deref())
         } else {
@@ -861,6 +898,120 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_coordinator_switches_requests_without_losing_history_or_changing_defaults() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        sign_in(home.path(), "refresh-here");
+        let catalog = rig_core::test_utils::MockHttpResponse::success(
+            r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"},
+                         {"slug":"gpt-lab","display_name":"Lab","visibility":"list"}]}"#,
+        );
+        let http = SequencedHttpClient::new([catalog, says("First reply."), says("Second reply.")]);
+        let service = Service::open(home.path(), DynHttpClient::new(http.clone()))
+            .await
+            .unwrap();
+        let cloud = Cloud::open(home.path(), service.clone()).await;
+        let runs = Runs::new(service.clone(), cloud);
+        let defaults = service.defaults().unwrap();
+        assert!(
+            runs.coordinate_here(None, folder.path(), "claude-test", "Plan")
+                .await
+                .is_err()
+        );
+        let id = runs
+            .coordinate_here(None, folder.path(), "gpt-lab", "Plan the release")
+            .await
+            .unwrap();
+        let run = here(id);
+        let mut list = runs.watch();
+        let done = |list: &[Listed]| list.iter().any(|r| r.id == run && r.status == Status::Done);
+        let first = next(&mut list, done).await;
+        assert!(first[0].coordinator);
+        assert_eq!(first[0].model, "gpt-lab");
+        runs.set_model(&run, "gpt-test", None).await.unwrap();
+        runs.send_message(&run, "What comes next?").await.unwrap();
+        let mut updates = runs.watch_run(&run);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut turns = 0;
+            while turns < 2 {
+                if let Update::Saved {
+                    event: Event::Finished { outcome },
+                    ..
+                } = updates.recv().await.unwrap()
+                {
+                    assert_eq!(outcome, runner_core::event::Outcome::Done);
+                    turns += 1;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let sent = http.requests();
+        let body = |i: usize| serde_json::from_slice::<serde_json::Value>(&sent[i].body).unwrap();
+        assert_eq!(body(1)["model"], "gpt-lab");
+        assert_eq!(body(2)["model"], "gpt-test");
+        assert!(body(2)["input"].to_string().contains("First reply."));
+        let reopened = next(&mut runs.watch(), done).await;
+        assert_eq!(reopened.len(), 1);
+        assert_eq!(reopened[0].model, "gpt-test");
+        assert_eq!(
+            service.project(&run.id).await.unwrap().coordinator.as_ref(),
+            Some(&run.id)
+        );
+        assert_eq!(service.defaults().unwrap().model(), defaults.model());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cloud_coordinator_keeps_its_provider_until_explicitly_switched() {
+        let (_home, runs, server) = fixture().await;
+        add_claude(&runs, &server).await;
+        let repo = "https://github.com/acme/web.git";
+        let default = runs.new_in_cloud(repo, "main", "Look").unwrap().model;
+        let new = runs
+            .cloud_request(repo, "main", "Plan".into(), Some("claude-test"))
+            .unwrap();
+        let lead = server.client().create_coordinator(&new).await.unwrap();
+        let run = in_cloud(lead.id);
+        let (first, _) = server.launches().next().await;
+        let pod = server.runner_client(&first);
+        let loaded = pod.load().await.unwrap();
+        assert!(loaded.run.coordinator);
+        assert_eq!(loaded.run.model, "claude-test");
+        pod.take_inputs().await.unwrap();
+        pod.finish(runner_core::event::Outcome::Done).await.unwrap();
+
+        runs.cloud().sign_out(Claude).await.unwrap();
+        assert!(
+            runs.cloud_request(repo, "main", "Plan".into(), Some("claude-test"))
+                .is_err()
+        );
+        assert_eq!(
+            server.client().run(&run.id).await.unwrap().model,
+            "claude-test"
+        );
+        runs.set_model(&run, "gpt-test", None).await.unwrap();
+        runs.send_message(&run, "Continue").await.unwrap();
+        let (second, _) = server.launches().next().await;
+        let pod = server.runner_client(&second);
+        let loaded = pod.load().await.unwrap();
+        assert_eq!(loaded.run.id, run.id);
+        assert_eq!(loaded.run.model, "gpt-test");
+        assert!(
+            loaded
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::User { text, .. } if text == "Plan"))
+        );
+        assert!(
+            matches!(pod.take_inputs().await.unwrap().as_slice(), [Event::User { text, .. }] if text == "Continue")
+        );
+        assert_eq!(
+            runs.new_in_cloud(repo, "main", "Look").unwrap().model,
+            default
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

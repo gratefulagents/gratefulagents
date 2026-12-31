@@ -714,9 +714,13 @@ impl Conversation {
                 images,
                 background,
                 imported,
+                delegated,
             } => {
                 self.keep_undone();
-                if imported && seq == 1 {
+                if delegated {
+                    text.insert_str(0, "From the project coordinator:\n");
+                }
+                if imported && !delegated && seq == 1 {
                     let from = note("Imported from Claude Code.", false);
                     // Its first message says when that was.
                     self.items.push(Item {
@@ -1493,6 +1497,7 @@ mod tests {
             images: Vec::new(),
             background: String::new(),
             imported: true,
+            delegated: false,
         };
         let events = [
             said("Fix it"),

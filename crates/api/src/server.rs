@@ -287,6 +287,16 @@ pub trait Server: Send + Sync + 'static {
         runner: &Runner,
         call: project::Call,
     ) -> impl Future<Output = Result<String>> + Send;
+    /// Only the server reviews and performs this call. A server without a
+    /// trusted reviewer (including the in-memory stand-in) defers to the user.
+    fn review_project(
+        &self,
+        runner: &Runner,
+        _after: i64,
+        _call: project::Call,
+    ) -> impl Future<Output = Result<Vec<Event>>> + Send {
+        async { self.leads(runner).await.map(|_| Vec::new()) }
+    }
     /// Apply `save`, already checked, by the rule in the crate's comment.
     fn save(&self, runner: &Runner, save: Save) -> impl Future<Output = Result<Saved>> + Send;
     /// Show `live` to watchers if it follows the run's last event. It may be
@@ -488,6 +498,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::NEXT, post(next::<S>))
         .route(routes::LOOK_BACK, post(look_back::<S>))
         .route(routes::PROJECT_ACTION, post(project_action::<S>))
+        .route(routes::PROJECT_REVIEW, post(review_project::<S>))
         .route(routes::SETUP, get(setup::<S>).put(push_setup::<S>))
         .route(
             routes::SETUP_CHANGES,
@@ -871,6 +882,17 @@ async fn project_action<S: Server>(
 ) -> Result<Response> {
     Ok(ok(&server
         .project_action(&runner, call)
+        .await
+        .map_err(deleted)?))
+}
+
+async fn review_project<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(project::Review { after, call }): Json<project::Review>,
+) -> Result<Response> {
+    Ok(ok(&server
+        .review_project(&runner, after, call)
         .await
         .map_err(deleted)?))
 }

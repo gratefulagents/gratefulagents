@@ -10,7 +10,7 @@ The user can always let a command run outside the sandbox in one workspace, such
 
 ## Projects
 
-In the desktop sidebar, the user can click + beside Projects to name a project, or open an existing folder or repository and save a name under Workspaces. Only the user can add workspaces. A project shares its brief, decisions and references across folders on this Mac or across repositories in the cloud, never between the two. Its project conversation can read runs across those workspaces and propose a task in a specific one for the user to approve. Ordinary runs still work in one workspace.
+In the desktop sidebar, the user can click + beside Projects to name a project, or open an existing folder or repository and save a name under Workspaces. Only the user can add workspaces. A project shares its brief, decisions and references across folders on this Mac or across repositories in the cloud, never between the two. The user can choose the provider and model for a project conversation in Overview or its message box. That conversation can read runs across the project's workspaces. The reviewer checks requests to start, message or stop runs and asks the user when needed. Saving project memory always needs the user's approval. Ordinary runs still work in one workspace.
 
 ## Slack
 

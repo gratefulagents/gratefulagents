@@ -1610,6 +1610,7 @@ async fn an_image_stays_with_its_run_until_that_is_deleted() {
         images: vec![red().image],
         background: String::new(),
         imported: false,
+        delegated: false,
     };
     assert_eq!(saved(&updates)[3], &sent);
     assert_eq!(fixture.http.models.requests().len(), 1);

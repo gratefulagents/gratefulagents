@@ -35,12 +35,13 @@ const LIVE_MAX: i32 = 1 << 20;
 const REUSED_FOR: Duration = Duration::from_secs(api::pod::LIFE.as_secs() / 2);
 
 /// A run as the server holds it.
+#[derive(PartialEq, Eq)]
 pub(crate) struct State {
     pub(crate) id: Uuid,
     pub(crate) run: Run,
     pub(crate) worker: bool,
-    turn_model: Option<String>,
-    turn_effort: Option<String>,
+    pub(crate) turn_model: Option<String>,
+    pub(crate) turn_effort: Option<String>,
     /// The latest runner's.
     pub(crate) attempt: i64,
     /// Whether the user asked the latest runner to stop.
@@ -247,9 +248,28 @@ pub(crate) async fn create(server: &PgServer, new: NewRun) -> Result<Run> {
     Ok(run)
 }
 
+/// A coordinator's task is not the user's permission to carry it out.
+pub(crate) enum Origin {
+    User { background: String },
+    Coordinator,
+}
+
+impl Origin {
+    fn event(self, message: &Message) -> Event {
+        match self {
+            Self::User { background } => message.with_background(background),
+            Self::Coordinator => message.delegated(),
+        }
+    }
+}
+
 /// The run and whether this transaction made it. An automation must not
 /// claim a run that already had the requested id, even in a race.
 pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> Result<(Run, bool)> {
+    create_from(tx, new, Origin::User { background }).await
+}
+
+pub(crate) async fn create_from(tx: &mut Tx, new: NewRun, origin: Origin) -> Result<(Run, bool)> {
     let id = run_id(&new.id)?;
     let prompt = new.message();
     let made = sqlx::query(
@@ -286,7 +306,7 @@ pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> R
     }
     let state = read_state(&made)?;
     insert_images(tx, id, &prompt.images).await?;
-    insert_input(tx, id, &prompt.with_background(background)).await?;
+    insert_input(tx, id, &origin.event(&prompt)).await?;
     queue(tx, id, state.attempt, "start").await?;
     reset_reply(tx, id).await?;
     notify(tx, "run", id).await?;
@@ -356,14 +376,14 @@ pub(crate) async fn send_in(
     background: String,
 ) -> Result<()> {
     let state = lock(tx, id).await?;
-    send_locked(tx, &state, message, background).await
+    send_locked(tx, &state, message, Origin::User { background }).await
 }
 
 pub(crate) async fn send_locked(
     tx: &mut Tx,
     state: &State,
     message: Message,
-    background: String,
+    origin: Origin,
 ) -> Result<()> {
     let id = state.id;
     let events = last_event(tx, id).await?;
@@ -376,7 +396,7 @@ pub(crate) async fn send_locked(
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-    leave(tx, state, &message.with_background(background)).await
+    leave(tx, state, &origin.event(&message)).await
 }
 
 pub(crate) async fn unsend(
@@ -718,6 +738,9 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
     if runner.attempt != state.attempt {
         return Err(Error::replaced());
     }
+    if state.run.coordinator {
+        change.check_coordinator()?;
+    }
     let last = last_seq(&mut tx, id).await?;
     let conflict = || {
         let message = "The save does not follow what the run has saved.";
@@ -753,9 +776,7 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
     let waiting = waiting(&mut tx, id, &change).await?;
     let saved = last_seq(&mut tx, id).await?;
     if saved > last || now != Status::Running {
-        touch(&mut tx, id).await?;
-        reset_reply(&mut tx, id).await?;
-        notify(&mut tx, "run", id).await?;
+        changed(&mut tx, id).await?;
     }
     commit(tx).await?;
     Ok(Saved {
@@ -763,6 +784,18 @@ pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Resu
         inputs,
         waiting,
     })
+}
+
+/// Only the server can attest to the review, together with its effect.
+pub(crate) async fn save_review(tx: &mut Tx, id: Uuid, after: i64, events: &[Event]) -> Result<()> {
+    insert_events(tx, id, after, events).await?;
+    changed(tx, id).await
+}
+
+async fn changed(tx: &mut Tx, id: Uuid) -> Result<()> {
+    touch(tx, id).await?;
+    reset_reply(tx, id).await?;
+    notify(tx, "run", id).await
 }
 
 /// What goes on waiting for the agent after `change`, if that asks.
