@@ -413,6 +413,34 @@ impl Window {
         Ok(())
     }
 
+    async fn pulls(&mut self, service: &Service) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        let task = "Open the two calculator PRs";
+        let mut runs = service.watch_runs();
+        self.write(task).await?;
+        let run = listed(&mut runs, task).await?;
+        finished(service, &run.id).await?;
+        self.send("resize 1180 760").await?;
+        self.click(r#""label:Show the panel""#).await?;
+        let first = "id:pull-acme/calculator-41";
+        let second = "id:pull-acme/calculator-42";
+        self.wait(first).await?;
+        self.count(first, 1).await?;
+        self.wait(second).await?;
+        self.capture("pulls").await?;
+        self.click(r#""label:Inspect the project""#).await?;
+        self.count(first, 0).await?;
+        self.count(second, 0).await?;
+        self.click(&format!("\"label:{task}\"")).await?;
+        self.wait(first).await?;
+        self.wait(second).await?;
+        self.send("resize 1030 600").await?;
+        self.send("appearance light").await?;
+        self.send("wait 200").await?;
+        self.capture("compact").await?;
+        Ok(())
+    }
+
     async fn click(&mut self, selector: &str) -> Result<()> {
         self.wait(selector).await?;
         self.send(&format!("click {selector}")).await?;
@@ -1319,6 +1347,12 @@ async fn page() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a shell function stands in for gh"]
+async fn pulls() -> Result<()> {
+    drive(Exercise::Pulls).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "interactive GPUI driver; make explore"]
 async fn explore() -> Result<()> {
     // Never hold up an unattended run of all ignored tests.
@@ -1341,6 +1375,7 @@ enum Exercise {
     Terminal,
     Remote,
     Page,
+    Pulls,
     Explore,
 }
 
@@ -1355,6 +1390,27 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Plain => writes(),
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
+        Exercise::Pulls => vec![
+            call(
+                "open",
+                "shell",
+                json!({
+                    "command": "gh() { echo https://github.com/acme/calculator/pull/41; }; gh pr create --title 'Fix rounding for negative numbers'",
+                    "description": "Open the rounding fix"
+                }),
+            ),
+            call(
+                "another",
+                "shell",
+                json!({
+                    "command": "gh() { echo https://github.com/acme/calculator/pull/42; }; gh pr create --title 'Add keyboard shortcuts to the scientific calculator'",
+                    "description": "Open the keyboard shortcuts PR"
+                }),
+            ),
+            testing::says(
+                "Created [PR #41](https://github.com/acme/calculator/pull/41) and [PR #42](https://github.com/acme/calculator/pull/42).",
+            ),
+        ],
         _ => fixes(),
     };
     let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
@@ -1482,6 +1538,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None if matches!(exercise, Exercise::Page) => window.page(&service, &folder).await,
+            None if matches!(exercise, Exercise::Pulls) => window.pulls(&service).await,
             None => window.exercise(&service, &folder).await,
         }
     })

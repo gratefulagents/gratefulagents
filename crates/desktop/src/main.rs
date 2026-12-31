@@ -29,6 +29,7 @@ mod patch;
 mod picker;
 mod plugins;
 mod preview;
+mod pulls;
 mod question;
 mod queue;
 mod remote;

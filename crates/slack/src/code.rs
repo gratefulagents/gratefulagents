@@ -181,12 +181,7 @@ pub async fn diff(web: &Web, channel: &str, run: &Run, changes: &Changes) -> Res
 }
 
 fn pull_key(url: &str) -> Option<String> {
-    let (repo, number) = url
-        .strip_prefix("https://github.com/")?
-        .rsplit_once("/pull/")?;
-    if !repository(repo) || number.starts_with(['0', '+']) || number.parse::<u64>().is_err() {
-        return None;
-    }
+    let (repo, number) = runner_core::github::pull_link(url)?;
     Some(format!("{}#{number}", repo.to_ascii_lowercase()))
 }
 
