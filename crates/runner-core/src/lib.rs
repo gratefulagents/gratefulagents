@@ -10,6 +10,7 @@ pub mod changes;
 pub mod chatgpt;
 pub mod claude;
 pub mod commands;
+pub mod computer;
 pub mod connectors;
 pub mod event;
 pub mod github;
@@ -95,6 +96,16 @@ pub trait Store: Send + Sync {
 
     /// Show progress that is not saved. It may be dropped.
     fn live(&self, live: Live);
+
+    /// Only a local desktop with the system window picker can offer this.
+    fn can_share_window(&self) -> bool {
+        false
+    }
+
+    /// The window the user chose for this turn. Never inherited by a subagent.
+    fn window(&self) -> Option<Arc<computer::Window>> {
+        None
+    }
 
     /// Return once the user stops the subagent that the call `call_id`
     /// started, which may be never.

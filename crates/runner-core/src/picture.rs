@@ -290,6 +290,14 @@ fn make(bytes: &[u8]) -> Result<(Picture, (u32, u32))> {
     Ok((Picture::kept(encode(image, photo)?)?, size))
 }
 
+pub(crate) fn detail(area: DynamicImage) -> Result<Picture> {
+    let (w, h) = fit(area.width() * 3, area.height() * 3);
+    Picture::kept(encode(
+        area.resize_exact(w, h, FilterType::CatmullRom),
+        false,
+    )?)
+}
+
 /// The image in `bytes`, its size checked before its pixels are read.
 fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
