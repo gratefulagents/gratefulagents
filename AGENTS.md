@@ -2,7 +2,7 @@
 
 A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a server that starts one Kubernetes pod for each.
 
-- `crates/runner-core`: the agent's loop, its tools, the sandbox, the reviewer and ChatGPT or Claude Code (through `rig-core`). Runs on the Mac and in pods.
+- `crates/runner-core`: the agent's loop, its tools, the sandbox, the reviewer and ChatGPT, Claude Code or GitHub Copilot (through `rig-core`). Runs on the Mac and in pods.
 - `crates/service`: runs on this Mac, in SQLite.
 - `crates/remote`: the web app for phones and tablets, which `service` serves.
 - `crates/api`: the types that the server, its clients and pods share, the client, and the tests any server has to pass (`contract.rs`).
@@ -11,9 +11,9 @@ A coding agent in Rust. A GPUI desktop app runs it on a Mac, or hands runs to a 
 - `crates/desktop`: the app.
 
 ## Decisions
-- The user's own ChatGPT and Claude Code subscriptions. A run's model picks its sign-in and protocol. Both use our own loop. See [the API comparison](PROVIDERS.md).
+- The user's own ChatGPT, Claude Code and GitHub Copilot subscriptions. A run's model picks its sign-in and protocol. All use our own loop. See [the API comparison](PROVIDERS.md).
 - No modes: the agent works by itself in its sandbox, a reviewer model decides when it wants to go further, and the user is asked only when the reviewer says so or cannot decide.
-- GitHub through a token, not an app.
+- GitHub repository access through a token, separate from Copilot OAuth.
 - SQLite on the Mac and Postgres in the cloud, behind the same behaviour.
 - Secrets never pass through the model, an event, a log or a command's arguments.
 

@@ -15,6 +15,7 @@ use axum::{Extension, Router};
 use futures_util::stream;
 use runner_core::event::{Event, Place, Sender, kept};
 use runner_core::github::GitHub;
+use runner_core::model::ModelChoice;
 use runner_core::past::{self, About, Look};
 use runner_core::picture::Picture;
 use runner_core::project::Project;
@@ -288,6 +289,12 @@ pub trait Server: Send + Sync + 'static {
     /// another runner is in charge, or once this one is to go. Unlike the
     /// rest, `runner` may ask this while the run is not running.
     fn next(&self, runner: &Runner) -> impl Future<Output = Result<()>> + Send;
+    /// Discovery alone must not authorize a runner to use the subscription.
+    fn runner_models(
+        &self,
+        provider: Provider,
+        runner: &Runner,
+    ) -> impl Future<Output = Result<Vec<ModelChoice>>> + Send;
     fn runner_token(
         &self,
         provider: Provider,
@@ -399,11 +406,12 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
                 paths.runner_token,
                 get(runner_token::<S>).post(rejected_runner_token::<S>),
             )
+            .route(paths.runner_models, get(runner_models::<S>))
             .layer(Extension(provider))
     };
-    Router::new()
-        .merge(sign_in(Provider::ChatGpt))
-        .merge(sign_in(Provider::Claude))
+    Provider::ALL
+        .into_iter()
+        .fold(Router::new(), |router, p| router.merge(sign_in(p)))
         .route(routes::GITHUB_TOKEN, get(github_token::<S>))
         .route(
             routes::GITHUB,
@@ -885,6 +893,17 @@ async fn look_back<S: Server>(
     };
     let text = past::find(&look, &others, load).await?;
     Ok(ok(&LookedBack { text }))
+}
+
+async fn runner_models<S: Server>(
+    Extension(provider): Extension<Provider>,
+    State(server): Shared<S>,
+    Own(runner): Own,
+) -> Result<Response> {
+    Ok(ok(&server
+        .runner_models(provider, &runner)
+        .await
+        .map_err(deleted)?))
 }
 
 async fn runner_token<S: Server>(

@@ -262,7 +262,8 @@ impl HttpClientExt for Brain {
         &self,
         request: Request<Bytes>,
     ) -> impl Future<Output = Sent<Response<LazyBody>>> + Send + 'static {
-        assert!(request.uri().path().ends_with("/models"));
+        let path = request.uri().path();
+        assert!(path.ends_with("/models") || path == "/copilot_internal/user");
         let models = self.models.lock().unwrap().clone();
         async move { models.send(request).await }
     }

@@ -7,10 +7,12 @@ pub mod input;
 pub mod output;
 pub mod probe;
 pub mod pulls;
+pub mod question;
 pub mod read;
 pub mod views;
 pub mod web;
 
+pub use runner_core::github::repository;
 use serde_json::{Value, json};
 pub use web::Web;
 
@@ -67,18 +69,6 @@ pub fn identifier(s: &str, prefixes: &str) -> bool {
         && s.starts_with(|c| prefixes.contains(c))
         && s.bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-pub fn repository(name: &str) -> bool {
-    let Some((owner, repo)) = name.split_once('/') else {
-        return false;
-    };
-    let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
-    (1..=39).contains(&owner.len())
-        && owner.bytes().all(plain)
-        && (1..=100).contains(&repo.len())
-        && !matches!(repo, "." | "..")
-        && repo.bytes().all(|b| plain(b) || matches!(b, b'.' | b'_'))
 }
 
 pub fn valid_branch(s: &str) -> bool {

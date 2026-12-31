@@ -25,12 +25,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Sign in with ChatGPT or paste a sign-in code from Claude
+    /// Sign in to ChatGPT, Claude Code or GitHub Copilot
     Login {
-        /// Choose chatgpt or claude
+        /// Choose chatgpt, claude or copilot
         #[arg(default_value = "chatgpt", value_parser = provider)]
         provider: Provider,
-        /// Enter a ChatGPT code on any device
+        /// Enter a code on any device (always used for Copilot)
         #[arg(long)]
         device_code: bool,
         // Older clients used this flag for what is now the only Claude flow.
@@ -39,7 +39,7 @@ enum Command {
     },
     /// Forget one sign-in and revoke it when supported
     Logout {
-        /// Choose chatgpt or claude
+        /// Choose chatgpt, claude or copilot
         #[arg(default_value = "chatgpt", value_parser = provider)]
         provider: Provider,
     },
@@ -125,7 +125,7 @@ fn provider(name: &str) -> Result<Provider, String> {
     Provider::ALL
         .into_iter()
         .find(|p| p.key() == name)
-        .ok_or_else(|| "Choose chatgpt or claude".into())
+        .ok_or_else(|| "Choose chatgpt, claude or copilot".into())
 }
 
 fn main() -> Result<ExitCode> {
@@ -176,7 +176,10 @@ async fn local(command: Command) -> Result<ExitCode> {
             device_code,
             ..
         } => {
-            ensure!(!device_code, "--device-code is only for ChatGPT");
+            ensure!(
+                !device_code,
+                "Claude Code uses a pasted sign-in code instead of --device-code"
+            );
             ensure!(
                 std::io::stdin().is_terminal(),
                 "Open a terminal to paste the sign-in code from Claude."
@@ -200,7 +203,7 @@ async fn local(command: Command) -> Result<ExitCode> {
             paste_code,
         } => {
             ensure!(!paste_code, "--paste-code is only for Claude Code");
-            let method = if device_code {
+            let method = if device_code || provider == Provider::Copilot {
                 SignInMethod::DeviceCode
             } else {
                 SignInMethod::Browser
@@ -248,6 +251,7 @@ fn run_model(service: &Service, requested: Option<String>) -> Result<String> {
             .available_model(service.defaults()?.model())
             .to_owned(),
     };
+    ensure!(model::valid_id(&model), "Choose a model.");
     let provider = Provider::for_model(&model);
     ensure!(
         service.signed_in(provider),
@@ -652,6 +656,21 @@ mod tests {
             run_model(&service, None)?,
             Provider::ChatGpt.default_model()
         );
+        let copilot = "copilot/claude-test";
+        let missing = run_model(&service, Some(copilot.into())).unwrap_err();
+        assert!(missing.to_string().contains("runner login copilot"));
+        service.login(Provider::ChatGpt).forget().await?;
+        std::fs::write(
+            home.path().join("copilot.json"),
+            r#"{"access_token":"session","expires_at":4102444800}"#,
+        )?;
+        assert_eq!(
+            run_model(&service, None)?,
+            Provider::Copilot.default_model()
+        );
+        assert_eq!(run_model(&service, Some(copilot.into()))?, copilot);
+        assert!(run_model(&service, Some("copilot/".into())).is_err());
+        assert!(run_model(&service, Some("claude-test".into())).is_err());
         service.shutdown().await;
         Ok(())
     }
@@ -662,6 +681,7 @@ mod tests {
             (vec![], Provider::ChatGpt),
             (vec!["chatgpt"], Provider::ChatGpt),
             (vec!["claude"], Provider::Claude),
+            (vec!["copilot"], Provider::Copilot),
         ] {
             let login =
                 Cli::try_parse_from(["runner", "login"].into_iter().chain(args.clone())).unwrap();

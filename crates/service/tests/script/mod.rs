@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 pub struct Script {
     pub models: RecordingHttpClient,
     pub claude: SequencedHttpClient,
+    pub copilot: RecordingHttpClient,
     turns: SequencedHttpClient,
 }
 
@@ -20,6 +21,7 @@ impl Script {
     pub fn new(replies: impl IntoIterator<Item = MockHttpResponse>, models: &[Value]) -> Self {
         Self {
             models: RecordingHttpClient::new(json!({"models": models}).to_string()),
+            copilot: RecordingHttpClient::new(json!({"data": []}).to_string()),
             claude: SequencedHttpClient::new([MockHttpResponse::success(
                 json!({"data":[{"id":runner_core::claude::DEFAULT_MODEL}]}).to_string(),
             )]),
@@ -44,10 +46,10 @@ impl HttpClientExt for Script {
             if request.method() != Method::GET || !request.uri().path().ends_with("/models") {
                 return script.turns.send(request).await;
             }
-            if request.uri().host() == Some("api.anthropic.com") {
-                script.claude.send(request).await
-            } else {
-                script.models.send(request).await
+            match request.uri().host() {
+                Some("api.anthropic.com") => script.claude.send(request).await,
+                Some("api.githubcopilot.com") => script.copilot.send(request).await,
+                _ => script.models.send(request).await,
             }
         }
     }

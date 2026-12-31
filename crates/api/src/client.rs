@@ -4,10 +4,12 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use reqwest::{Method, StatusCode, Url, header};
+use rig_core::http_client::DynHttpClient;
 use rig_core::providers::auth::AuthContext;
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Answer, Event, Image, Live, Outcome, last_own, to_subagent};
 use runner_core::github::GitHub;
+use runner_core::model::ModelChoice;
 use runner_core::past::Look;
 use runner_core::picture::Picture;
 use runner_core::project::{Action, Notes, Project};
@@ -158,6 +160,7 @@ impl Client {
 
     /// If the reply is lost, ask [`Self::slack`] what was saved before trying again.
     pub async fn save_slack(&self, update: &slack::Update) -> Result<slack::Status> {
+        self.check_model(&update.config.model).await?;
         let url = self.http.url(routes::SLACK, None);
         self.http
             .send(Method::PUT, url, Some(update), Repeat::Never)
@@ -283,11 +286,12 @@ impl Client {
         sent.await.map(|Empty {}| ())
     }
 
-    /// Older servers accept any model name but send every run to ChatGPT.
-    /// Check for Claude support before sending a prompt, files or a change.
+    /// Older servers send unknown models to ChatGPT. Check for the provider's
+    /// own route before sending a prompt, files or a change.
     async fn check_model(&self, model: &str) -> Result<()> {
-        if Provider::for_model(model) == Provider::Claude {
-            self.login(Provider::Claude).await?;
+        let provider = Provider::for_model(model);
+        if provider != Provider::ChatGpt {
+            self.login(provider).await?;
         }
         Ok(())
     }
@@ -300,6 +304,9 @@ impl Client {
     }
 
     pub async fn change_automation(&self, change: &crate::automation::Change) -> Result<()> {
+        if let crate::automation::Action::Save { spec } = &change.action {
+            self.check_model(&spec.model).await?;
+        }
         let url = self.http.url(routes::AUTOMATIONS, None);
         self.http
             .send(Method::POST, url, Some(change), Repeat::Never)
@@ -938,6 +945,17 @@ impl Store for RunnerClient {
 }
 
 impl Tokens for RunnerClient {
+    async fn other_models(
+        &self,
+        provider: Provider,
+        _http: &DynHttpClient,
+    ) -> anyhow::Result<Vec<ModelChoice>> {
+        // An optional list must not hold up the turn through five minutes of retries.
+        let path = routes::sign_in(provider).runner_models;
+        let list = self.http.get(path, Some(&self.run));
+        Ok(tokio::time::timeout(REQUEST_TIMEOUT, list).await??)
+    }
+
     async fn access_token(
         &self,
         provider: Provider,

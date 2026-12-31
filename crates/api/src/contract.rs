@@ -107,10 +107,12 @@ macro_rules! contract_tests {
             a_message_is_taken_back_until_it_is_read,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
+            copilot_lends_only_the_session_to_its_own_pod,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
             slack_requires_the_app_and_never_echoes_bad_input,
             automations_start_ordinary_runs_without_changing_the_schedule,
             runs_only_receive_their_own_providers_token,
+            a_subagents_subscription_is_available_only_while_it_works,
             switching_providers_takes_effect_on_the_next_turn,
             a_run_is_made_once_and_listed,
             a_run_gets_another_name_and_model,
@@ -212,6 +214,13 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     };
     assert_eq!(code(elsewhere.post_live(&live).await), Code::Forbidden);
     assert_eq!(code(elsewhere.token().await), Code::Forbidden);
+    for provider in runner_core::Provider::ALL {
+        let path = routes::sign_in(provider)
+            .runner_models
+            .replace("{run}", &b.id);
+        let (status, _) = raw(subject, reqwest::Method::GET, &path, Some(&pod), None).await;
+        assert_eq!(status, 403);
+    }
     assert_eq!(code(elsewhere.stopped().await), Code::Forbidden);
     assert_eq!(code(elsewhere.next().await), Code::Forbidden);
     assert!(events(subject, &b.id).await.is_empty());
@@ -1548,6 +1557,155 @@ pub async fn runs_only_receive_their_own_providers_token(subject: &impl Subject)
     );
 }
 
+pub async fn a_subagents_subscription_is_available_only_while_it_works(subject: &impl Subject) {
+    use runner_core::Provider::{Claude, Copilot};
+
+    let client = app(subject);
+    let (run, first) = start(subject, "Review the UI").await;
+    let pod = runner(subject, &first);
+    let token = subject.runner_token(&first);
+    let path = routes::COPILOT_RUNNER_MODELS.replace("{run}", &run.id);
+    let (status, body) = raw(subject, reqwest::Method::GET, &path, Some(&token), None).await;
+    assert_eq!((status, body.as_str()), (200, "[]"));
+    client.push_login(ChatGpt, &login("gpt")).await.unwrap();
+    client.push_login(Copilot, &login("session")).await.unwrap();
+    save(&pod, 0, Change::TAKE_INPUTS).await.unwrap();
+    let model = "copilot/claude-fable-5.2";
+    let hand = Event::Assistant {
+        text: String::new(),
+        calls: vec![Call {
+            id: "review".into(),
+            name: runner_core::subagents::TOOL.into(),
+            arguments: json!({"description":"review", "task":"Check the UI.", "model":model}),
+        }],
+        usage: Default::default(),
+        compacted: false,
+        paused: false,
+        native: Default::default(),
+    };
+    save(&pod, 1, append([hand])).await.unwrap();
+    // A request from the model alone isn't an accepted choice.
+    assert_eq!(code(pod.token_for(Copilot).await), Code::Forbidden);
+    let started = Event::ToolResult {
+        call_id: "review".into(),
+        status: ToolStatus::Running,
+        output: "Started.".into(),
+        images: vec![],
+        subagent: Some(runner_core::subagents::Choice {
+            model: model.into(),
+            effort: Some("xhigh".into()),
+        }),
+        page: None,
+    };
+    save(&pod, 2, append([started])).await.unwrap();
+    assert_eq!(
+        pod.token_for(Copilot).await.unwrap().access_token,
+        "session"
+    );
+    assert_eq!(pod.token_for(ChatGpt).await.unwrap().access_token, "gpt");
+    assert_eq!(code(pod.token_for(Claude).await), Code::Forbidden);
+    let ended = Event::Subagent {
+        call_id: "review".into(),
+        event: Box::new(Event::Finished {
+            outcome: Outcome::Done,
+        }),
+        from: Sender::Itself,
+    };
+    save(&pod, 3, append([ended])).await.unwrap();
+    assert_eq!(code(pod.token_for(Copilot).await), Code::Forbidden);
+    client
+        .message_subagent(&run.id, "review", "Look again.")
+        .await
+        .unwrap();
+    save(&pod, 4, Change::TAKE_INPUTS).await.unwrap();
+    assert_eq!(
+        pod.token_for(Copilot).await.unwrap().access_token,
+        "session"
+    );
+    assert_eq!(pod.load().await.unwrap().run.model, "gpt-test");
+}
+
+pub async fn copilot_lends_only_the_session_to_its_own_pod(subject: &impl Subject) {
+    use runner_core::Provider::{Claude, Copilot};
+
+    const GRANT: &str = "github-grant-for-copilot-only";
+    let client = app(subject);
+    let pushed = PushLogin {
+        refresh_token: GRANT.into(),
+        account_id: None,
+        ..login("session")
+    };
+    let wrong = PushLogin {
+        access_token: GRANT.into(),
+        ..pushed.clone()
+    };
+    assert_eq!(
+        code(client.push_login(Copilot, &wrong).await),
+        Code::BadRequest
+    );
+    for secret in [GRANT, pushed.access_token.as_str()] {
+        let wrong = PushLogin {
+            account_id: Some(format!(" {secret} ")),
+            ..pushed.clone()
+        };
+        assert!(!format!("{wrong:?}").contains(secret));
+        assert_eq!(
+            code(client.push_login(Copilot, &wrong).await),
+            Code::BadRequest
+        );
+    }
+    assert_eq!(code(client.limits(Copilot).await), Code::SignedOut);
+    client.push_login(Copilot, &pushed).await.unwrap();
+    assert!(client.login(Copilot).await.unwrap().signed_in);
+    assert!(client.github_token().await.unwrap().is_none());
+    let (_, other) = start(subject, "one").await;
+    let other = runner(subject, &other);
+    assert_eq!(code(other.token_for(Copilot).await), Code::Forbidden);
+
+    let mut new = new_run("two");
+    new.model = Copilot.default_model().into();
+    client.create_run(&new).await.unwrap();
+    let (own, _) = subject.launches().next().await;
+    let pod = runner(subject, &own);
+    assert_eq!(code(pod.token_for(ChatGpt).await), Code::Forbidden);
+    assert_eq!(code(pod.token_for(Claude).await), Code::Forbidden);
+    assert_eq!(
+        pod.token_for(Copilot).await.unwrap().access_token,
+        "session"
+    );
+
+    // Inspect the wire too: deserializing an AccessToken ignores extra fields.
+    let install = subject.install_token();
+    let token = subject.runner_token(&own);
+    let (status, reply) = raw(
+        subject,
+        reqwest::Method::GET,
+        routes::COPILOT_LIMITS,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(!reply.contains(GRANT));
+    let path = routes::COPILOT_RUNNER_TOKEN.replace("{run}", &new.id);
+    let stale = serde_json::to_value(runner_core::RejectedToken::of("old")).unwrap();
+    for (route, caller) in [
+        (routes::COPILOT_LOGIN_TOKEN, &install),
+        (path.as_str(), &token),
+    ] {
+        for (method, body) in [
+            (reqwest::Method::GET, None),
+            (reqwest::Method::POST, Some(stale.clone())),
+        ] {
+            let (status, reply) = raw(subject, method, route, Some(caller), body).await;
+            assert_eq!(status, 200);
+            assert!(reply.contains("session") && !reply.contains(GRANT));
+        }
+    }
+    client.delete_login(Copilot).await.unwrap();
+    assert_eq!(code(pod.token_for(Copilot).await), Code::SignedOut);
+}
+
 pub async fn slack_requires_the_app_and_never_echoes_bad_input(subject: &impl Subject) {
     use reqwest::Method as M;
 
@@ -1756,6 +1914,10 @@ pub async fn a_run_is_made_once_and_listed(subject: &impl Subject) {
             id: "7".into(),
             ..new_run("x")
         },
+        NewRun {
+            model: "copilot/".into(),
+            ..new_run("x")
+        },
     ] {
         assert_eq!(code(app.create_run(&bad).await), Code::BadRequest);
     }
@@ -1834,6 +1996,8 @@ pub async fn a_run_gets_another_name_and_model(subject: &impl Subject) {
         title(" \n "),
         model(" "),
         model("gpt 5"),
+        model(" copilot/ "),
+        model("copilot/nested/model"),
         effort("very high"),
     ] {
         assert_eq!(code(app.change_run(&run.id, &bad).await), Code::BadRequest);

@@ -156,7 +156,8 @@ impl App {
         let window = f32::from(window.viewport_size().width);
         let sidebar = self.sidebar_width();
         let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
-        let live = !shown.subagents.shown(shown.at_work).is_empty()
+        let live = shown.pulls.shown().next().is_some()
+            || !shown.subagents.shown(shown.at_work).is_empty()
             || plan_left(shown.plan()).is_some()
             || !run.commands.is_empty()
             || !shown.subagents.finished(shown.at_work).is_empty()
@@ -454,11 +455,13 @@ impl App {
         if run.status == service::Status::Moved {
             return Some("This run has moved.".into());
         }
-        if let Some(provider) = one.needs_switch(&run.model, crate::app::at_work(run)) {
+        let provider = one.provider(&run.model);
+        if !self.can_use(run.id.place, provider) {
             let name = provider.name();
-            return Some(format!("Switch the run back to {name} to message this subagent.").into());
+            return Some(format!("Sign in to {name} to message this subagent.").into());
         }
-        (!self.can_send(cx)).then(|| "Sign in to message this subagent.".into())
+        self.signing_in()
+            .then(|| "Finish signing in to message this subagent.".into())
     }
 
     /// Send what is in the box to the subagent open, which shows it as not
@@ -632,6 +635,7 @@ impl App {
             .size_full()
             .overflow_y_scroll()
             .child(self.render_environment(run, cx))
+            .children(self.render_pulls(cx))
             .children(self.render_plan_section(cx))
             .children(self.render_helpers(run, cx))
             .children(self.render_commands(cx))
@@ -686,6 +690,97 @@ impl App {
             .child(item(theme::icon(sign, cx), folder, cx))
             .children(branch.map(|branch| item(theme::icon(Extra::GitBranch, cx), branch, cx)))
             .children((!run.plain && !run.coordinator).then_some(changes))
+    }
+
+    fn render_pulls(&self, cx: &gpui_kit::App) -> Option<Div> {
+        let mut pulls = self.shown.as_ref()?.read(cx).pulls.shown().peekable();
+        pulls.peek()?;
+        let theme = cx.theme();
+        let rows = pulls.map(|one| {
+            let url = one.url();
+            let details = one.details.as_ref();
+            let title = details.map_or_else(|| one.title.clone(), |d| visible(&d.pull.title));
+            let state = one.state();
+            let checks = details.and_then(|d| d.checks);
+            let mut label = format!("Open {} #{} on GitHub", one.repo, one.number);
+            if !title.is_empty() {
+                label.push_str(&format!(": {title}"));
+            }
+            if let Some(state) = state {
+                label.push_str(&format!(", {state}"));
+            }
+            if let Some(checks) = checks {
+                label.push_str(&format!(", {}", crate::ship::checked(checks)));
+            }
+            let about = h_flex()
+                .pl(px(24.))
+                .gap_2()
+                .text_size(theme::SMALL)
+                .text_color(theme.muted_foreground)
+                .child(div().flex_1().min_w_0().truncate().child(one.repo.clone()))
+                .children(state)
+                .children(checks.map(|checks| {
+                    let (words, color) = if checks.failed > 0 {
+                        (format!("{} failed", checks.failed), theme.danger)
+                    } else if checks.running > 0 {
+                        (format!("{} running", checks.running), theme.warning)
+                    } else if checks.passed > 0 {
+                        (format!("{} passed", checks.passed), theme.success)
+                    } else {
+                        ("No checks".into(), theme.muted_foreground)
+                    };
+                    div().flex_none().text_color(color).child(words)
+                }));
+            let named = !title.is_empty();
+            let name = if named { title } else { one.repo.clone() };
+            v_flex()
+                .id(SharedString::from(format!(
+                    "pull-{}-{}",
+                    one.repo, one.number
+                )))
+                .role(Role::Link)
+                .aria_label(label.clone())
+                .tab_index(0)
+                .mx(px(-8.))
+                .px(px(8.))
+                .py_1()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(transparent_black())
+                .cursor_pointer()
+                .hover(|this| this.bg(theme.list_hover))
+                .focus_visible(|this| this.border_color(theme.ring))
+                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                .on_click(move |_, _, cx| cx.open_url(&url))
+                .child(
+                    h_flex()
+                        .items_start()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .pt(px(3.))
+                                .child(theme::icon(Extra::GitPullRequest, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .child(format!("#{}  {name}", one.number)),
+                        )
+                        .child(
+                            div()
+                                .pt(px(3.))
+                                .child(theme::icon(IconName::ExternalLink, cx).xsmall()),
+                        ),
+                )
+                .when(named || state.is_some(), |row| row.child(about))
+                .test_support()
+        });
+        Some(section(Some("Pull requests"), None, cx).children(rows))
     }
 
     fn render_plan_section(&self, cx: &mut Context<Self>) -> Option<Div> {

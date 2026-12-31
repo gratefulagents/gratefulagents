@@ -37,12 +37,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          while sleep 30; do
+          while true; do
             mac=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=mac" \
-              --jq '[.check_runs[] | if .status == "completed" then .conclusion else "running" end] | unique | join(" ")') || continue
+              --jq '[.check_runs[] | if .status == "completed" then .conclusion else "running" end] | unique | join(" ")') || mac=running
             case $mac in
               *success*) exit 0 ;;
-              *running*) ;;
+              *running*) sleep 10 ;;
               '' | cancelled)
                 echo '::warning::GitHub had no Mac free, so this release was tested only on Linux.'
                 exit 0
@@ -79,6 +79,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.image }}-${{ matrix.arch }}
+          path: target
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -89,6 +93,10 @@ jobs:
         with:
           context: .
           file: deploy/${{ matrix.image }}.Dockerfile
+          # Replace the Dockerfile's build stage with this run's native binary.
+          build-contexts: build=./target
+          cache-from: type=registry,ref=ghcr.io/gratefulagents/grateful-${{ matrix.image }}:latest
+          cache-to: type=inline
           platforms: linux/${{ matrix.arch }}
           push: true
           tags: ghcr.io/gratefulagents/grateful-${{ matrix.image }}:sha-${{ github.sha }}-${{ matrix.arch }}

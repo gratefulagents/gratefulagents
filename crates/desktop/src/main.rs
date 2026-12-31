@@ -6,6 +6,8 @@ mod app;
 mod automations;
 mod cloud;
 mod commands;
+#[cfg(target_os = "macos")]
+mod computer;
 mod copies;
 mod drafts;
 mod environments;
@@ -30,6 +32,7 @@ mod picker;
 mod plugins;
 mod preview;
 mod projects;
+mod pulls;
 mod question;
 mod queue;
 mod remote;
@@ -108,6 +111,7 @@ gpui_kit::assets::icon_assets!(
         MessageSquareText,
         MessagesSquare,
         Minimize2,
+        Monitor,
         Pencil,
         Plug,
         RotateCcwClock,

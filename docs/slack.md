@@ -2,14 +2,14 @@
 
 Use Slack with **This Mac** or **Cloud**. Each connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A gratefulagents server isn’t required for local work.
 
-Start with the owner's DM. Channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
+Start with the owner's DM with the bot. [Draft runs from personal DMs and mentions](#draft-runs-from-personal-dms-and-mentions), channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
 
 ## Connect from the Mac
 
 Open **gratefulagents → Settings…** (⌘,) **→ Integrations**. Choose **This Mac** or **Cloud**, then **Connect Slack**. Each shows how its own connection is doing. Check **Accounts** and try a run at that destination first.
 
 - **This Mac** is the default for new setups. It uses your local model sign-in, tools, sandbox and permission reviewer. Only the selected Slack member can direct work. Closing the gratefulagents window or quitting the app leaves `gratefulagents-background` listening while the Mac is awake and online. After a reboot or logout, open gratefulagents to start it again. Messages sent while the Mac is offline are not guaranteed to arrive.
-- **Cloud** keeps working while the Mac sleeps. Connect the server in **Cloud** settings, sign in on the server and give it a narrowly scoped GitHub token for private repositories. An existing Cloud-only setup is chosen when you open the page. Cloud also supports teammate proposals.
+- **Cloud** keeps working while the Mac sleeps. Connect the server in **Cloud** settings, sign in on the server and give it a narrowly scoped GitHub token for private repositories. An existing Cloud-only setup is chosen when you open the page. Cloud also supports teammate proposals when **Send as yourself** is off.
 
 **Use a separate Slack app for each destination.** Socket Mode can distribute messages across listeners, so sharing the same app can send tasks to the wrong machine. To move an app, disconnect it at the old destination first. When the other destination already has an app, the new one is named `gratefulagents-mac` or `gratefulagents-cloud`, so you can tell them apart in Slack. Choosing the other destination does not transfer runs or credentials.
 
@@ -21,7 +21,7 @@ Setup is a checklist with one step open at a time. **Change** reopens a finished
 4. **Choose yourself.** Pick your name from the workspace’s members. This person can operate the installation. In a large workspace the list isn’t complete: paste your member ID instead, from your Slack profile under **More → Copy member ID**. A server from before this version asks for the ID too.
 5. **Choose what it can work on.** Repositories are optional. Leave the list empty to start each new run in its own empty folder. To work on a project, ask the agent to clone it in your Slack message.
    - For automatic checkout on **This Mac**, tick a recent folder or choose the top folder of a Git repository with at least one commit. Give folders distinct names: Slack’s repository picker uses just the folder name. Each new task gets a detached worktree from the current commit (`HEAD`) or a local branch. Uncommitted edits, untracked files and ignored files aren’t copied. On **Cloud**, choose a repository or type `owner/name`. With several, one is used by default.
-   - **Also use it in channels** is optional. Without it the app answers in your DMs only. Invite the bot to a channel first, then **Refresh channels** and tick it, or type its ID. With more than one repository, each ticked channel shows the one its runs work in: choose another there. gratefulagents verifies membership and rejects externally shared channels on save. Answers in channels are drafts for your private review unless you choose otherwise. On Cloud, choose here which teammates can ask for work.
+   - **Also use it in channels** is optional. Without it the app answers in your DMs only. Invite the bot to a channel first, then **Refresh channels** and tick it, or type its ID. With more than one repository, each ticked channel shows the one its runs work in: choose another there. gratefulagents verifies membership and rejects externally shared channels on save. Answers in channels are drafts for your private review unless you choose otherwise. On Cloud without **Send as yourself**, you can also choose which teammates can ask for work.
    - **More options** has the branch, model, reasoning effort, thread timeout, Slack Code and the user token for `!search`. Choose a model from the accounts signed in at this destination, or type its ID. **Refresh models** checks the providers again. Choose a reasoning level for that model or **Model default** to leave it up to the provider.
 
 Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try and answers there from then on.
@@ -34,15 +34,40 @@ Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try
 
 If Settings says **Managed by your server deployment**, the deployment controls Slack. You can still check its status and test the connection. The deployment override does not erase a setup saved from the app; removing the override can reactivate it. Disconnect the desktop-managed setup before switching to deployment management if you don't want to keep it.
 
+## Draft runs from personal DMs and mentions
+
+If Alice DMs you “Can you check why login timed out?”, gratefulagents sends **you** a separate DM quoting Alice, with **Open original** and **What should I do about this message?** No run starts and no model sees the draft yet.
+
+Reply **in the bot’s question thread** within 24 hours, for example “Find the cause and draft a reply. Don’t change code.” Only your instructions choose the work, repository and model. Alice’s message becomes quoted background in the saved run. The answer stays in that private thread, even if direct channel replies are on. Replying to Alice doesn’t start the draft. **Dismiss** it or leave it unanswered to do nothing.
+
+### Turn it on
+
+- **New Slack app:** In **Settings → Integrations → Connect Slack**, turn on **Draft runs from my DMs and @mentions** before **Create app in Slack**. Install as the person you’ll select as owner. The generated manifest includes the permissions below only when you opt in.
+- **Existing app:** In **Edit settings → New runs**, turn on the same switch. Open the Slack app settings. In **Event Subscriptions → Subscribe to events on behalf of users**, add the events below, leaving the existing **bot events** in place. Check the **User Token Scopes** under **OAuth & Permissions**, then reinstall the app as the owner and save your settings in gratefulagents. No user token needs to be copied into gratefulagents for drafts.
+- **Deployment-managed Cloud:** Enable `slack.draftRuns` and uncomment both the `user` and `user_events` blocks in the [manifest](../deploy/slack-manifest.yaml) before installing or updating the app as the owner.
+
+| [Slack user event](https://docs.slack.dev/apis/events-api/) | User scope | What becomes a draft |
+| --- | --- | --- |
+| [`message.im`](https://docs.slack.dev/reference/events/message.im/) | `im:history` | Incoming one-to-one DMs from people |
+| [`message.mpim`](https://docs.slack.dev/reference/events/message.mpim/) | `mpim:history` | Personal @mentions in group DMs |
+| [`message.channels`](https://docs.slack.dev/reference/events/message.channels/) | `channels:history` | Personal @mentions in public channels |
+| [`message.groups`](https://docs.slack.dev/reference/events/message.groups/) | `groups:history` | Personal @mentions in private channels |
+
+**Access:** Slack sends all new messages visible to the authorizing member for the subscribed types, not just mentions. You can omit event/scope pairs you don’t want. The listener checks [the owner’s authorization](https://docs.slack.dev/reference/methods/apps.event.authorizations.list/) and filters unrelated messages before saving a draft. This is independent of the bot’s connected channels and doesn’t give anyone permission to start runs. Your own messages, bot posts, edits, Slack Connect and group-wide mentions like `@channel` don’t create drafts. DMs **to the bot** still work as usual.
+
+Only the preview is kept as background (up to 2,900 characters; suspected credentials are hidden). No source attachments or surrounding conversation are fetched. Pending quotes are encrypted and cleared on use, dismissal, expiry or disabling drafts in Settings. The DM in Slack follows Slack’s retention rules. To stop Slack sending user events, also remove those subscriptions and unneeded scopes in Slack and reinstall. Slack may combine permissions you’ve granted the same app for other features.
+
 ## Use Slack from a run in gratefulagents
 
-The bot above lets you work **in Slack**. To use Slack **as yourself** from the app, go to the same destination in **Settings → Integrations → Slack**. Under **Send as yourself**, choose **Sign in with Slack**. This is optional and separate from the bot and the `!search` command.
+To let runs you start in the app or in Slack use Slack **as yourself**, go to the same destination in **Settings → Integrations → Slack**. Under **Send as yourself**, choose **Sign in with Slack**. This is optional and separate from the bot and the `!search` command.
+
+**Only you can use the bot with this sign-in.** Slack identifies you by your member ID in the connected workspace. Other people’s DMs, mentions, thread replies and clicks can’t start, steer, stop or approve work. On Cloud, signing in clears the teammate list. Signing out doesn’t restore it. Runs originally requested by teammates don’t get your sign-in, even if you resume them privately. Neither do subagents.
 
 1. Choose **Open Slack app settings**. In **Agents**, enable **Slack Model Context Protocol (MCP) Server**. Use the same internal app, with non-rotating tokens. Your workspace may require admin approval.
 2. In **OAuth & Permissions**, add `http://127.0.0.1` as a redirect URL (no port or path). Add these **user** token scopes: `search:read.users`, `im:write`, `chat:write`, `search:read.public` and `channels:history`.
 3. Copy the **Client ID** and **Client Secret** from **Basic Information** into Settings, not a run. Choose **Continue to Slack** and approve as the owner of this connection. The Mac uses the secret once and doesn't save it. Only the resulting user token goes to the selected destination, stored with its Slack credentials. See [Slack’s setup guide](https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/) and [permission list](https://docs.slack.dev/ai/slack-mcp-server/).
 
-Start a new run on that Mac or Cloud server, with or without a repository. For example:
+Start a run in gratefulagents, DM the bot, use Slack Home or mention the bot in a connected channel. The same tools work with or without a repository. For example:
 
 > Find Rahul from Payments on Slack and DM him asking when the migration will be ready.
 
@@ -54,7 +79,7 @@ The bot's channel list and draft settings don't restrict your personal account. 
 
 The usual tool reviewer checks requests and asks you when needed. Review the recipient and message before approving. If delivery is uncertain, check Slack before asking again.
 
-Runs linked to Slack threads and subagents don’t get this sign-in. **Sign out of personal Slack** forgets it without disconnecting the bot. **Disconnect Slack** forgets both. Neither revokes access at Slack. Deployment-managed connections remain bot-only.
+The bot still delivers the run’s answer. In a channel, your usual draft or direct reply setting applies to that answer, not to messages you ask the agent to send as you. **Sign out of personal Slack** forgets your sign-in without disconnecting the bot. **Disconnect Slack** forgets both. Neither revokes access at Slack. Deployment-managed connections remain bot-only.
 
 ## Try a task in Slack
 
@@ -90,6 +115,7 @@ slack:
   channelRepos: {}
   commanders: []
   directReplies: false
+  draftRuns: false
   code: false
   idleMinutes: 720
 ```
@@ -111,12 +137,13 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `team`, `owner` | `TEAM`, `OWNER` | Required workspace and owner IDs. Verify the owner carefully: this person can operate the installation. |
 | `repos` | `REPOS` | Optional, up to 100 GitHub `owner/name` pairs. The first is the default checkout. Leave the list empty or omit the variable to start in an empty folder. |
 | `branch` | `BRANCH` | Default base branch, `main` unless set. Must exist in the selected repo. |
-| `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` model needs a shared Claude sign-in on the server. |
+| `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` or `copilot/` model needs the corresponding shared sign-in on the server. |
 | `channels` | `CHANNELS` | Internal channel IDs (`C…` or `G…`) where the app may work. Invite the bot as well. No Slack Connect or group DMs. |
 | `channelRepos` | `CHANNEL_REPOS` | By channel, the repository to use there instead of the first, such as `C0123: acme/web`. As a variable, `C0123=acme/web,C0456=acme/api`. Both must be listed above. |
 | `commanders` | `COMMANDERS` | Teammates who may **propose** work in those channels. Each task needs owner approval. |
 | `idleMinutes` | `IDLE_MINUTES` | Thread reuse window, 1–525600 minutes. Default 720 (12 hours). Independent of runner idle time and disk retention. |
 | `directReplies` | `DIRECT_REPLIES` | `false` by default. `true` sends progress and final answers straight to ordinary connected channels. |
+| `draftRuns` | `DRAFT_RUNS` | `false` by default. With [user events](#draft-runs-from-personal-dms-and-mentions), ask privately about DMs and personal mentions. |
 | `code` | `CODE` | `false` by default. `true` lets the owner create Slack Code channels. |
 
 ## In Slack
@@ -149,14 +176,15 @@ Add these to the message that starts a run, in any order. Inside backticks they 
 | --- | --- |
 | `repo=acme/web` | Pick a configured repository instead of the channel's repository or the default. A bare name works when only one repository has it. To clone a different project, ask in the task instead. |
 | `branch=release/v2` | Start from this branch of a configured repository. |
-| `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-` or `claude-` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
+| `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-`, `claude-` or `copilot/` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
 | `effort=high` | Owner only. Set reasoning effort for this run, with or without `model=`. Use a level shown by `!models`, or `effort=default` to use the model’s own level. |
 
 ### What gets shared
 
+- **Errors:** The bot sends command errors and run failures as new messages in the owner’s DM, never in the original thread or to a teammate. This also applies with direct replies turned on and in Slack Code channels. Open **Home** to resume the run.
 - **DMs:** gratefulagents edits one progress message as it works. It sends only the finished top-level answer through Slack's streaming API, not speculative tokens, reasoning or raw tool output. Long answers are split. Unsupported streaming falls back to ordinary messages. The owner can rate the result with the feedback buttons.
 - **Ordinary channels:** Replies are held by default, even in private channels. The owner gets a DM with the destination, thread link, full preview and **Post reply**, **Edit** or **Dismiss**. Editing a draft longer than 3,000 characters requires writing a replacement. Held replies don't show a public progress card. With `directReplies: true`, **everyone in the channel can see the answer**. Progress in channels shows tool categories, not command details. The server checks channel sharing again before posting.
-- **Teammates (Cloud only):** Only a listed requester can propose work in an allowed channel, and only that requester or the owner can follow up on that thread. The owner must choose **Allow once** on the exact text and checkout for **each** request, including corrections. Proposals expire after 24 hours. They are plain text only, at most 3,000 UTF-8 bytes, with no attachments or added history. Requesters can see basic status and stop their own run. Home, private controls and tool permissions belong to the owner.
+- **Teammates (Cloud without personal Slack only):** Only a listed requester can propose work in an allowed channel, and only that requester or the owner can follow up on that thread. The owner must choose **Allow once** on the exact text and checkout for **each** request, including corrections. Proposals expire after 24 hours. They are plain text only, at most 3,000 UTF-8 bytes, with no attachments or added history. Requesters can see basic status and stop their own run. Home, private controls and tool permissions belong to the owner.
 - **Tool permissions:** These are separate from accepting a task or publishing an answer. **Allow once** and **Deny** refer to the exact pending question. If the action can't be displayed safely in full or requires private values, only denial is available in Slack. Use gratefulagents to review it. Never send credentials in Slack, including in files or screenshots. Credential detection is a precaution, not a guarantee.
 - **Run access:** The repository list limits checkout selection and which runs can be linked. It does **not** restrict everything a GitHub token or configured tool can read. Approved work runs as the owner with their normal tools, environment and reviewer. The agent can also look up earlier runs on the same folder or repository, including ones that were never in Slack, and an answer may quote them. Only approve instructions you would issue yourself.
 - **Context:** For the owner's thread requests, gratefulagents can quote up to 40 accessible earlier messages (16,000 bytes, at most three pages), then newer replies on later turns. It stores quotes and file excerpts separately from your instructions. The agent sees them as untrusted background; the permission reviewer doesn't receive them as your words. Channel context supplied by the Agent view does not automatically read the channel. Up to four images of 5 MiB each and three UTF-8 files of 256 KiB each are supported; at most 64 KiB per text file goes inline. File downloads require Slack's private file host and don't follow redirects. Inaccessible or oversized material can be skipped. Accepted tasks and their included context become normal run data.

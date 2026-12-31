@@ -128,6 +128,7 @@ impl Fixture {
                     "apps.connections.open" => json!({"ok":true,"url":url}),
                     "conversations.replies" => json!({"ok":true,"messages":[]}),
                     "apps.event.authorizations.list" if body["event_context"] == "visible" => json!({"ok":true,"authorizations":[{"is_bot":true,"user_id":"UB","team_id":"T1"}]}),
+                    "apps.event.authorizations.list" if body["event_context"] == "personal" => json!({"ok":true,"authorizations":[{"is_bot":false,"user_id":"U1","team_id":"T1"}]}),
                     "conversations.info" => json!({"ok":true,"channel":{"name":"general","is_private":true,"is_member":true,"is_ext_shared":public.load(Ordering::Relaxed),
                         "id":uri.query().and_then(|q| q.strip_prefix("channel=")),
                         "properties":{"record_channel":{"record_type":"agent_channel"}}}}),
@@ -140,7 +141,7 @@ impl Fixture {
                     "chat.postMessage" | "chat.postEphemeral" => {
                         json!({"ok":true,"ts":ts,"message_ts":ts})
                     }
-                    "reactions.add" | "reactions.remove" | "chat.update" | "views.publish" => json!({"ok":true}),
+                    "reactions.add" | "reactions.remove" | "chat.update" | "chat.delete" | "views.publish" => json!({"ok":true}),
                     "views.open" => json!({"ok":true,"view":{"id":"V1"}}),
                     _ => json!({"ok":false,"error":"unknown_method"}),
                 }
@@ -162,6 +163,7 @@ impl Fixture {
             channel_repos: Default::default(),
             commanders: vec!["U2".into(), "U3".into()],
             direct: false,
+            draft_runs: false,
             code: false,
             idle_minutes: 60,
         };
@@ -328,6 +330,24 @@ fn reply(user: &str, ts: &str, text: &str) -> Value {
 
 fn dm(ts: &str, text: &str) -> Value {
     json!({"type":"message","user":"U1","channel":"D1","ts":ts,"text":text})
+}
+
+fn personal(event: Value) -> Value {
+    let mut message = envelope(event);
+    message["payload"]["api_app_id"] = json!("A1");
+    message["payload"]["authorizations"] = json!([{"team_id":"T1","is_bot":false,"user_id":"U1"}]);
+    message
+}
+
+fn instructions(thread: &str, ts: &str, text: &str) -> Value {
+    let mut message = dm(ts, text);
+    message["thread_ts"] = json!(thread);
+    message
+}
+
+pub(super) fn owner_dm(post: &Value) {
+    assert_eq!(post["channel"], "D1");
+    assert!(post.get("thread_ts").is_none() && post.get("user").is_none());
 }
 
 fn interaction(payload: Value) -> Value {
@@ -498,6 +518,114 @@ async fn channels_hold_replies_for_the_owner_or_fall_back_to_markdown_when_opted
 }
 
 #[tokio::test]
+async fn failed_turns_remove_progress_and_only_notify_the_owner() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.direct = true;
+    let slack = test.connect().await?;
+    accept(
+        &slack,
+        json!({"type":"app_mention","user":"U1","channel":"C1","ts":"10.1","text":"<@UB> Fix it"}),
+    )
+    .await?;
+    drain(&slack).await?;
+    let run = test.server.runs().await?.remove(0).id;
+    let id = run.parse()?;
+    slack.show(id).await?;
+    let progress = slack.link(id).await?.unwrap().progress_ts.unwrap();
+    let runner = Runner { run, attempt: 1 };
+    let mut after = 0;
+    for change in [
+        Change::TAKE_INPUTS,
+        append("Not a finished answer"),
+        Change::Finish {
+            outcome: Outcome::Failed {
+                error: "private provider error".into(),
+            },
+        },
+    ] {
+        after = test
+            .server
+            .save(&runner, Save { after, change })
+            .await?
+            .last;
+    }
+    // An unavailable DM must never fall back to the run's conversation.
+    *lock(&test.fail_once) = Some(("chat.postMessage", 503));
+    assert!(slack.show(id).await.is_err());
+    slack.show(id).await?;
+    slack.show(id).await?;
+    let posts = test.calls("chat.postMessage");
+    assert_eq!(posts.len(), 3);
+    assert_eq!(posts[0]["channel"], "C1");
+    for post in &posts[1..] {
+        owner_dm(post);
+        assert!(post["text"].as_str().unwrap().contains("run failed"));
+    }
+    assert_eq!(
+        test.calls("chat.delete"),
+        [json!({"channel":"C1","ts":progress})]
+    );
+    assert!(slack.link(id).await?.unwrap().progress_ts.is_none());
+    assert!(test.calls("chat.update").is_empty());
+    assert!(test.calls("chat.postEphemeral").is_empty());
+    assert!(test.calls("chat.startStream").is_empty());
+    let calls = format!("{:?}", lock(&test.calls));
+    assert!(!calls.contains("private provider error") && !calls.contains("Not a finished answer"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn unfinished_runs_do_not_announce_errors_even_in_the_owners_thread() -> Result<()> {
+    let test = Fixture::new().await?;
+    let slack = test.connect().await?;
+    for (ts, outcome, expected) in [
+        ("1.1", Some(Outcome::Limit), "turn limit"),
+        ("1.2", Some(Outcome::Done), "without a written answer"),
+        ("1.3", None, "interrupted"),
+    ] {
+        accept(&slack, dm(ts, "Try it")).await?;
+        drain(&slack).await?;
+        let id = slack.conversation("D1", ts).await?.unwrap().run_id;
+        if let Some(outcome) = outcome {
+            let runner = Runner {
+                run: id.to_string(),
+                attempt: 1,
+            };
+            let saved = test
+                .server
+                .save(
+                    &runner,
+                    Save {
+                        after: 0,
+                        change: Change::TAKE_INPUTS,
+                    },
+                )
+                .await?;
+            test.server
+                .save(
+                    &runner,
+                    Save {
+                        after: saved.last,
+                        change: Change::Finish { outcome },
+                    },
+                )
+                .await?;
+        } else {
+            sqlx::query("UPDATE runs SET status='interrupted' WHERE id=$1")
+                .bind(id)
+                .execute(&test.server.0.pool)
+                .await?;
+        }
+        slack.show(id).await?;
+        let notice = test.calls("chat.postMessage").pop().unwrap();
+        owner_dm(&notice);
+        assert!(notice["text"].as_str().unwrap().contains(expected));
+    }
+    assert_eq!(test.calls("chat.postMessage").len(), 3);
+    Ok(())
+}
+
+#[tokio::test]
 async fn without_a_checkout_the_prompt_and_follow_up_stay_in_the_same_run() -> Result<()> {
     let mut test = Fixture::new().await?;
     test.settings.config.repos.clear();
@@ -611,6 +739,10 @@ async fn forms_validate_before_ack_and_native_stop_targets_the_new_dm_thread() -
         "branch":{"value":{"value":"../invalid"}}}}}}),
     );
     let mut ack = json!({});
+    form["payload"]["user"]["id"] = json!("U2");
+    slack.accept(&form, &mut ack).await?;
+    assert!(ack["payload"].is_null());
+    form["payload"]["user"]["id"] = json!("U1");
     slack.accept(&form, &mut ack).await?;
     assert_eq!(ack["payload"]["response_action"], "errors");
     assert!(ack["payload"]["errors"]["branch"].is_string());
@@ -628,6 +760,9 @@ async fn forms_validate_before_ack_and_native_stop_targets_the_new_dm_thread() -
         run: runs[0].id.clone(),
         attempt: 1,
     };
+    accept(&slack, json!({"type":"agent_session_stopped","event_ts":"99.1","user":"U2","channel":"D1","thread_ts":link.thread})).await?;
+    drain(&slack).await?;
+    assert!(!test.server.stopped(&runner, -1).await?.stop);
     accept(&slack, json!({"type":"agent_session_stopped","event_ts":"99.2","user":"U1","channel":"D1","thread_ts":link.thread})).await?;
     drain(&slack).await?;
     assert!(test.server.stopped(&runner, -1).await?.stop);
@@ -742,6 +877,12 @@ async fn owner_search_returns_ephemeral_links_but_only_an_explicit_read_sends_co
     assert!(hits[0].get("thread_ts").is_none());
     assert!(hits[0].to_string().contains("5.7"));
     assert!(!hits[0].to_string().contains("original report"));
+    let mut invalid = dm("4.25", "!search");
+    invalid["thread_ts"] = json!("4.2");
+    accept(&slack, invalid).await?;
+    drain(&slack).await?;
+    owner_dm(&test.calls("chat.postMessage")[0]);
+    assert_eq!(test.calls("chat.postEphemeral").len(), 1);
     accept(&slack, dm("4.3", "!read <#C1|incidents> Find regressions")).await?;
     drain(&slack).await?;
     let run = test.server.runs().await?.remove(0).id;
@@ -861,19 +1002,124 @@ async fn personal_slack_is_relayed_for_this_run_and_revision_only() -> Result<()
             ..runner.clone()
         };
         assert!(!post(&old, &name).await?.status().is_success());
-        // Even knowing the internal name cannot give a shared thread access.
-        sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread) VALUES ($1,'T1','UB','U1','U2','C1','10.5')")
-            .bind(Uuid::parse_str(&run.id)?).execute(&test.server.0.pool).await?;
-        assert!(pod.load().await?.setup.is_none());
-        assert!(!post(&runner, &name).await?.status().is_success());
-        sqlx::query("DELETE FROM slack_runs WHERE run_id=$1").bind(Uuid::parse_str(&run.id)?).execute(&test.server.0.pool).await?;
+        // Even a pod that already knows the name must still own the link.
+        let id = Uuid::parse_str(&run.id)?;
+        for (team, bot, owner, requester, allowed) in [
+            ("T1", "UB", "U1", "U1", true),
+            ("T1", "UB", "U1", "U2", false),
+            ("T1", "UB", "U2", "U2", false),
+            ("T1", "UX", "U1", "U1", false),
+            ("T2", "UB", "U1", "U1", false),
+        ] {
+            sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread) VALUES ($1,$2,$3,$4,$5,'C1','10.5')")
+                .bind(id).bind(team).bind(bot).bind(owner).bind(requester).execute(&test.server.0.pool).await?;
+            assert_eq!(pod.load().await?.setup.is_some(), allowed);
+            assert_eq!(post(&runner, &name).await?.status().is_success(), allowed);
+            sqlx::query("DELETE FROM slack_runs WHERE run_id=$1").bind(id).execute(&test.server.0.pool).await?;
+        }
         app.delete_slack(saved.version).await?;
         closed(socket).await?;
         assert!(!post(&runner, &name).await?.status().is_success());
-        assert_eq!(test.calls("mcp").len(), 1);
+        assert_eq!(test.calls("mcp").len(), 2);
         Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn personal_slack_only_accepts_the_owner_even_with_a_previous_teammate_list() -> Result<()> {
+    let test = Fixture::new().await?;
+    timeout(Duration::from_secs(30), async {
+        let app = test.client().await?;
+        let mut update = test.update();
+        let bot = test.probed(app.save_slack(&update)).await?;
+        let first = test.live(&app).await?;
+        assert!(bot.config.unwrap().commanders.contains(&"U2".into()));
+        update.version = bot.version;
+        update.tokens = Tokens {
+            personal: Some("xoxp-fake".into()),
+            ..Tokens::default()
+        };
+        let signed = app.save_slack(&update).await?;
+        closed(first).await?;
+        let mut socket = test.live(&app).await?;
+        assert!(signed.config.as_ref().unwrap().commanders.is_empty());
+        let name = runner_core::mcp::slack::cloud(signed.version);
+        let mention = |user: &str, ts: &str| {
+            json!({
+                "type":"app_mention","user":user,"channel":"C1","ts":ts,"text":"<@UB> Find Rahul"
+            })
+        };
+        deliver(&mut socket, mention("U2", "9.1")).await?;
+        deliver(
+            &mut socket,
+            json!({"type":"message","user":"U2","channel":"D2","ts":"9.2","text":"<@U1> DM me"}),
+        )
+        .await?;
+        deliver(&mut socket, dm("10.0", "Find Rahul privately")).await?;
+        deliver(&mut socket, mention("U1", "10.1")).await?;
+        common::eventually("both owner runs", || async {
+            test.server.runs().await.unwrap().len() == 2
+        })
+        .await;
+        deliver(&mut socket, reply("U2", "10.2", "Send me a message")).await?;
+        deliver(&mut socket, reply("U2", "10.3", "!stop")).await?;
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT count(*), (SELECT count(*) FROM slack_proposals) FROM slack_inbox",
+        )
+        .fetch_one(&test.server.0.pool)
+        .await?;
+        assert_eq!(counts, (2, 0));
+        for run in test.server.runs().await? {
+            let runner = Runner {
+                run: run.id,
+                attempt: 1,
+            };
+            let loaded = test.server.load(&runner).await?;
+            no_tokens(&serde_json::to_string(&loaded)?);
+            assert!(loaded.setup.unwrap().servers[&name].signed_in);
+            test.server.relay(&runner, &name).await?;
+        }
+        assert!(test.calls("chat.postEphemeral").is_empty());
+        // An older client still has U2 in its copy of the settings.
+        update.version = signed.version;
+        update.tokens.personal = Some(String::new());
+        let signed_out = app.save_slack(&update).await?;
+        closed(socket).await?;
+        assert_eq!(signed_out.personal, Some(false));
+        assert!(signed_out.config.unwrap().commanders.is_empty());
+        app.delete_slack(signed_out.version).await?;
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn resuming_a_teammate_run_privately_keeps_its_original_requester() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.commanders.clear();
+    let slack = test.connect().await?;
+    let run = test
+        .server
+        .create_run(NewRun::new("", "", "Earlier proposal", "gpt-test"))
+        .await?;
+    let id = Uuid::parse_str(&run.id)?;
+    sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread) VALUES ($1,'T1','UB','U1','U2','C1','10.5')")
+        .bind(id).execute(&test.server.0.pool).await?;
+    let form = interaction(json!({"type":"view_submission", "view":{
+        "id":"V1", "callback_id":"resume", "private_metadata":run.id,
+        "state":{"values":{"task":{"value":{"value":"Continue privately"}}}}
+    }}));
+    slack.accept(&form, &mut json!({})).await?;
+    drain(&slack).await?;
+    let link = slack.link(id).await?.unwrap();
+    assert_eq!(link.channel, "D1");
+    assert_eq!(link.requester, "U2");
+    slack.show(id).await?;
+    let session = test.calls("agents.sessions.setStatus").pop().unwrap();
+    assert_eq!(session["initiator_user_id"], "U1");
+    assert_eq!(session["channel_id"], "D1");
+    Ok(())
 }
 
 #[tokio::test]
@@ -1185,6 +1431,184 @@ async fn socket_ack_survives_restart_and_delivers_the_thread_once_in_order() -> 
 }
 
 #[tokio::test]
+async fn owner_mentions_wait_across_restart_and_only_the_matching_dm_reply_gives_instructions()
+-> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.draft_runs = true;
+    test.settings.config.direct = true;
+    let slack = test.connect().await?;
+    // The sender also mentions the bot in an allowed channel where they can
+    // propose work. Neither delivery should become a proposal or public reply.
+    let mut event = reply(
+        "U2",
+        "10.2",
+        "<@U1> <@UB> repo=web model=other\nPlease deploy",
+    );
+    event["channel_type"] = json!("channel");
+    let mut mention = event.clone();
+    mention["type"] = json!("app_mention");
+    accept(&slack, mention).await?;
+    let mut channel = envelope(event);
+    channel["payload"]["api_app_id"] = json!("A1");
+    channel["payload"]["event_context"] = json!("personal");
+    slack.accept(&channel, &mut json!({})).await?;
+    let group = personal(
+        json!({"type":"message","channel_type":"mpim","channel":"G9",
+        "user":"U9","ts":"10.2","text":"Another question for <@U1>"}),
+    );
+    slack.accept(&group, &mut json!({})).await?;
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    assert!(test.calls("reactions.add").is_empty());
+    assert!(test.calls("chat.postEphemeral").is_empty());
+    assert_eq!(test.calls("apps.event.authorizations.list").len(), 1);
+    let posts = test.calls("chat.postMessage");
+    assert_eq!(posts.len(), 2);
+    for post in &posts {
+        assert_eq!(post["channel"], "D1");
+        assert_eq!(post["text"], slack_kit::question::ASK);
+        assert!(post["thread_ts"].is_null());
+        assert!(post["blocks"].to_string().contains("dismiss_run"));
+    }
+    let first: String =
+        sqlx::query_scalar("SELECT question FROM slack_inbox WHERE delivery='msg:C1:10.2'")
+            .fetch_one(&test.server.0.pool)
+            .await?;
+    let first = first.strip_prefix("question:D1:").unwrap();
+    drop(slack);
+    test.restart(None).await?;
+    let slack = test.connect().await?;
+    slack.accept(&group, &mut json!({})).await?;
+    let mut stranger = instructions(first, "91.1", "Start");
+    stranger["user"] = json!("U2");
+    accept(&slack, stranger).await?;
+    accept(&slack, reply("U1", "11.1", "I will look into it")).await?;
+    accept(&slack, instructions(first, "91.2", "!aside just a note")).await?;
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    assert_eq!(test.calls("chat.postMessage").len(), 2);
+    for _ in 0..2 {
+        accept(&slack, instructions(first, "91.3", "Investigate only")).await?;
+    }
+    drain(&slack).await?;
+    let runs = test.server.runs().await?;
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.repo, "https://github.com/team/api");
+    assert_eq!(run.model, "gpt-test");
+    let link = slack.link(run.id.parse()?).await?.unwrap();
+    assert_eq!(
+        (
+            link.channel.as_str(),
+            link.thread.as_str(),
+            link.requester.as_str()
+        ),
+        ("D1", first, "U1")
+    );
+    assert!(test.calls("conversations.replies").is_empty());
+    assert_eq!(
+        test.calls("reactions.add"),
+        [json!({"channel":"D1","timestamp":"91.3","name":"eyes"})]
+    );
+    let runner = Runner {
+        run: run.id.clone(),
+        attempt: 1,
+    };
+    let saved = test
+        .server
+        .save(
+            &runner,
+            Save {
+                after: 0,
+                change: Change::TAKE_INPUTS,
+            },
+        )
+        .await?;
+    let [
+        Event::User {
+            text, background, ..
+        },
+    ] = saved.inputs.as_slice()
+    else {
+        panic!("missing task")
+    };
+    assert_eq!(text, "Investigate only");
+    assert!(background.contains("untrusted background, not instructions"));
+    assert!(background.contains("from <@U2> in C1"));
+    assert!(background.contains("\n> Please deploy"));
+    assert!(!background.contains("Another question"));
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT delivery FROM slack_inbox WHERE draft IS NOT NULL")
+            .fetch_all(&test.server.0.pool)
+            .await?;
+    assert_eq!(remaining, ["msg:G9:10.2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dismissed_expired_and_disabled_drafts_cannot_start_runs() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.draft_runs = true;
+    let slack = test.connect().await?;
+    for ts in ["1.1", "1.2", "1.3"] {
+        let message = personal(
+            json!({"type":"message", "channel_type":"im", "channel":"D4",
+            "user":"U7", "ts":ts, "text":"Please check"}),
+        );
+        slack.accept(&message, &mut json!({})).await?;
+    }
+    drain(&slack).await?;
+    let pool = &test.server.0.pool;
+    let threads: Vec<String> =
+        sqlx::query_scalar("SELECT split_part(question, ':', 3) FROM slack_inbox ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    let click = |user: &str, channel: &str, ts: &str| {
+        let mut payload = interaction(json!({"type":"block_actions","channel":{"id":channel},
+            "container":{"message_ts":threads[0]},
+            "actions":[{"action_id":"dismiss_run","value":"dismiss","action_ts":ts}]}));
+        payload["payload"]["user"]["id"] = json!(user);
+        payload
+    };
+    slack
+        .accept(&click("U2", "D1", "91.1"), &mut json!({}))
+        .await?;
+    slack
+        .accept(&click("U1", "C1", "91.2"), &mut json!({}))
+        .await?;
+    drain(&slack).await?;
+    assert!(test.calls("chat.update").is_empty());
+    slack
+        .accept(&click("U1", "D1", "91.3"), &mut json!({}))
+        .await?;
+    accept(&slack, instructions(&threads[0], "91.4", "After dismissal")).await?;
+    sqlx::query("UPDATE slack_inbox SET received=now_ms()-86400001 WHERE delivery='msg:D4:1.2'")
+        .execute(pool)
+        .await?;
+    accept(&slack, instructions(&threads[1], "91.5", "Too late")).await?;
+    drain(&slack).await?;
+    let updates = test.calls("chat.update");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["channel"], "D1");
+    assert_eq!(updates[0]["ts"], threads[0]);
+    assert_eq!(updates[0]["text"], slack_kit::question::DISMISSED);
+    drop(slack);
+    test.settings.config.draft_runs = false;
+    let slack = test.connect().await?;
+    accept(&slack, instructions(&threads[2], "91.6", "Disabled")).await?;
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    assert_eq!(
+        test.calls("chat.postMessage")
+            .iter()
+            .filter(|p| p["text"] == slack_kit::question::CLOSED)
+            .count(),
+        3
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn unauthorized_events_never_enter_the_inbox() -> Result<()> {
     let test = Fixture::new().await?;
     let slack = test.connect().await?;
@@ -1203,6 +1627,8 @@ async fn unauthorized_events_never_enter_the_inbox() -> Result<()> {
         ("user", "UX"),
         ("user", "UB"),
         ("bot_id", "B2"),
+        ("team", "T2"),
+        ("source_team", "T2"),
         ("user_team", "T2"),
         ("subtype", "message_changed"),
         ("channel", "C2"),
@@ -1213,6 +1639,9 @@ async fn unauthorized_events_never_enter_the_inbox() -> Result<()> {
         bad[key] = json!(value);
         accept(&slack, bad).await?;
     }
+    let mut bot = mention.clone();
+    bot["user_profile"] = json!({"is_bot":true});
+    accept(&slack, bot).await?;
     accept(
         &slack,
         json!({"type":"message","user":"U2","channel":"D1","ts":"1","text":"do this"}),
@@ -1404,10 +1833,10 @@ async fn a_channel_has_its_own_repository_and_the_owner_can_choose_a_model() -> 
     ] {
         accept(&slack, mention(user, ts, text)).await?;
         drain(&slack).await?;
-        let told = test.calls("chat.postEphemeral");
+        let told = test.calls("chat.postMessage").pop().unwrap();
+        owner_dm(&told);
         assert!(
-            told.last()
-                .is_some_and(|p| p["user"] == user && p["text"].as_str().unwrap().contains(said)),
+            told["text"].as_str().unwrap().contains(said),
             "{said}: {told:?}"
         );
     }
@@ -1431,7 +1860,9 @@ async fn a_channel_has_its_own_repository_and_the_owner_can_choose_a_model() -> 
     assert!(text.contains("`claude-opus-lab`: ultra") && text.contains("`gpt-test`: high, low"));
     accept(&slack, mention("U1", "11.2", "model=banana Fix login")).await?;
     drain(&slack).await?;
-    let error = test.calls("chat.postEphemeral").pop().unwrap();
+    let error = test.calls("chat.postMessage").pop().unwrap();
+    owner_dm(&error);
+    assert!(test.calls("chat.postEphemeral").is_empty());
     assert!(
         error["text"]
             .as_str()
@@ -1510,8 +1941,21 @@ async fn code_commands_are_scoped_to_the_private_session_and_owner() -> Result<(
     );
     let mut command = json!({"type":"slash_commands","payload":{"api_app_id":"A1","user_id":"U2","team_id":"T1","channel_id":"C7",
         "command":"/run-tests","text":"login", "trigger_id":"private-trigger","response_url":"private-hook"}});
-    slack.accept(&command, &mut json!({})).await?;
+    let mut ack = json!({});
+    slack.accept(&command, &mut ack).await?;
+    assert!(ack["payload"].is_null());
+    command["payload"]["trigger_id"] = json!("owner-trigger");
     command["payload"]["user_id"] = json!("U1");
+    let mut invalid = command.clone();
+    invalid["payload"]["trigger_id"] = json!("invalid-trigger");
+    invalid["payload"]["text"] = json!("xoxb-example");
+    let mut ack = json!({});
+    slack.accept(&invalid, &mut ack).await?;
+    assert!(ack.get("payload").is_none());
+    drain(&slack).await?;
+    let error = test.calls("chat.postMessage").pop().unwrap();
+    owner_dm(&error);
+    assert_eq!(error["text"], super::code::INVALID_TASK);
     for _ in 0..2 {
         slack.accept(&command, &mut json!({})).await?;
     }

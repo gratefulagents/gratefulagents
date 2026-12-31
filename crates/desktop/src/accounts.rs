@@ -28,7 +28,7 @@ gpui_kit::actions!([OpenSettings, CloseSettings]);
 
 #[derive(Default)]
 pub(crate) struct Settings {
-    window: Option<AnyWindowHandle>,
+    window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
     opening: bool,
     labels: ByProvider<Option<SharedString>>,
     reading: ByProvider<Option<Task<()>>>,
@@ -69,7 +69,7 @@ fn scopes(here: bool, account: &Account) -> Vec<Scope> {
     if !here {
         return vec![Scope::Server];
     }
-    if matches!(account.sharing, Sharing::Other | Sharing::Kept(_)) {
+    if account.kept_here() {
         return vec![Scope::Mac, Scope::Server];
     }
     vec![Scope::Shared]
@@ -82,6 +82,8 @@ enum Pane {
     Cloud,
     Integrations,
     Remote,
+    #[cfg(target_os = "macos")]
+    Computer,
     Panes,
 }
 
@@ -95,19 +97,46 @@ struct SettingsWindow {
     cloud: Option<Entity<CloudSettings>>,
     integrations: Option<Entity<Integrations>>,
     remote: Option<Entity<Remote>>,
+    #[cfg(target_os = "macos")]
+    computer: Option<Entity<crate::computer::Computer>>,
     panes_scroll: ScrollHandle,
 }
 
 impl Main {
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_at(None, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn computer_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_at(Some(Pane::Computer), window, cx);
+    }
+
+    fn settings_at(&mut self, pane: Option<Pane>, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.opening {
             return;
         }
-        if let Some(handle) = self.settings.window
+        // Selecting a pane reads the main view, after this update has finished.
+        let show =
+            move |handle: AnyWindowHandle, settings: WeakEntity<SettingsWindow>, cx: &mut App| {
+                if let Some(pane) = pane {
+                    cx.defer(move |cx| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                settings
+                                    .update(cx, |settings, cx| settings.show(pane, window, cx))
+                                    .ok();
+                            })
+                            .ok();
+                    });
+                }
+            };
+        if let Some((handle, view)) = self.settings.window.clone()
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
+            show(handle, view, cx);
             self.read_accounts(false, cx);
             return;
         }
@@ -166,6 +195,8 @@ impl Main {
                     cloud: None,
                     integrations: None,
                     remote: None,
+                    #[cfg(target_os = "macos")]
+                    computer: None,
                     panes_scroll: ScrollHandle::new(),
                 }
             })
@@ -175,8 +206,9 @@ impl Main {
             this.update(cx, |this, cx| {
                 this.settings.opening = false;
                 match opened {
-                    Ok((handle, _)) => {
-                        this.settings.window = Some(handle);
+                    Ok((handle, view)) => {
+                        this.settings.window = Some((handle, view.downgrade()));
+                        show(handle, view.downgrade(), cx);
                         this.read_accounts(false, cx);
                     }
                     Err(error) => {
@@ -252,7 +284,9 @@ impl Main {
                     let why = match provider {
                         // Trying again may not be what helps, so say what does.
                         Provider::ChatGpt => sentence(&format!("{error:#}")),
-                        Provider::Claude => "Check the connection and try again.".into(),
+                        Provider::Claude | Provider::Copilot => {
+                            "Check the connection and try again.".into()
+                        }
                     };
                     format!("Could not sign out of {}. {why}", provider.name()).into()
                 });
@@ -291,7 +325,7 @@ impl Main {
                                 return;
                             }
                             if device {
-                                app.start_sign_in(SignInMethod::DeviceCode, cx);
+                                app.start_sign_in(provider, SignInMethod::DeviceCode, cx);
                             } else {
                                 app.add_account(provider, window, cx);
                             }
@@ -449,11 +483,13 @@ impl Main {
         if scopes.is_empty() {
             // What a server gave this Mac has run out, and it does not answer
             // for more.
-            let left = provider == Provider::ChatGpt
-                && self.cloud.server.is_some()
+            let left = self.cloud.server.is_some()
                 && self.cloud.accounts[provider].login.is_none()
                 && self.runs.service().login(provider).is_kept();
             let about = match (provider, self.cloud.server.is_some()) {
+                _ if self.cloud.accounts[provider].sharing == Sharing::Unsupported => {
+                    "Sign in for runs on this Mac. Update your server to use this subscription in the cloud."
+                }
                 _ if left => {
                     "This Mac cannot use the sign-in on your server now. Check the server under \
                      Cloud, or sign in here."
@@ -461,8 +497,13 @@ impl Main {
                 (Provider::Claude, false) => {
                     "Approve access in your browser, then paste the code from Claude."
                 }
+                (Provider::Copilot, false) => {
+                    "Enter a device code on GitHub to use your Copilot subscription."
+                }
                 (_, true) => "Sign in once for runs on this Mac and your server.",
-                _ => "Sign in with ChatGPT to run tasks on this Mac and track usage.",
+                (Provider::ChatGpt, false) => {
+                    "Sign in with ChatGPT to run tasks on this Mac and track usage."
+                }
             };
             let info = v_flex()
                 .flex_1()
@@ -515,16 +556,19 @@ impl Main {
             .accessibility_label("Refresh subscription usage")
             .disabled(reading)
             .on_click(cx.listener(|this, _, _, cx| this.read_accounts(true, cx)));
-        let providers = v_flex()
+        let mut providers = v_flex()
             .w_full()
             .px(px(18.))
             .rounded(px(10.))
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .child(self.provider_row(Provider::ChatGpt, home, cx))
-            .child(div().h_px().bg(cx.theme().border))
-            .child(self.provider_row(Provider::Claude, home, cx));
+            .bg(cx.theme().sidebar);
+        for (index, provider) in Provider::ALL.into_iter().enumerate() {
+            if index > 0 {
+                providers = providers.child(div().h_px().bg(cx.theme().border));
+            }
+            providers = providers.child(self.provider_row(provider, home, cx));
+        }
         settings::pane(
             "Accounts",
             "Each run uses the subscription for its selected model.",
@@ -566,6 +610,13 @@ fn provider_mark(provider: Provider, cx: &App) -> Div {
                 12.3,23.5 10.3,23.4 10.8,15 5.7,21.8 4.1,20.5 9.2,14.4
                 1.6,17.1 1,15.3 8.9,12.7 .7,11 1,9.2 9,10.9
                 2.7,5.7 3.9,4.2 9.9,9.6 6.5,2.8 7.9,2.1 10.9,9"/>
+        </svg>"#
+        }
+        Provider::Copilot => {
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"
+            fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round">
+                <path d="M3.5 8v9Q12 24.5 20.5 17V8M1.5 12v4m21-4v4M9 13v2.5m6-2.5v2.5"/>
+                <path d="M12 5Q9 2 5 4Q2 6 4 10Q11 12 12 5Q15 2 19 4Q22 6 20 10Q13 12 12 5Z"/>
         </svg>"#
         }
     };
@@ -620,6 +671,13 @@ impl SettingsWindow {
             Pane::Remote if self.remote.is_none() => {
                 let service = app.runs.service().clone();
                 self.remote = Some(cx.new(|cx| Remote::new(service, window, cx)));
+            }
+            #[cfg(target_os = "macos")]
+            Pane::Computer if self.computer.is_none() => {
+                let service = app.runs.service().clone();
+                let main = self.main.clone();
+                self.computer =
+                    Some(cx.new(|cx| crate::computer::Computer::new(service, main, window, cx)));
             }
             _ => {}
         }
@@ -677,13 +735,20 @@ impl SettingsWindow {
                 "settings-remote",
                 "Remote",
                 IconName::Smartphone,
-            ))
-            .child(item(
-                Pane::Panes,
-                "settings-side-by-side",
-                "Panes",
-                IconName::Columns2,
             ));
+        #[cfg(target_os = "macos")]
+        let nav = nav.child(item(
+            Pane::Computer,
+            "settings-computer",
+            "Computer Use",
+            IconName::Monitor,
+        ));
+        let nav = nav.child(item(
+            Pane::Panes,
+            "settings-side-by-side",
+            "Panes",
+            IconName::Columns2,
+        ));
         v_flex()
             .id("settings-sidebar")
             .flex_none()
@@ -728,6 +793,8 @@ impl Render for SettingsWindow {
                 Pane::Cloud => area.children(self.cloud.clone()),
                 Pane::Integrations => area.children(self.integrations.clone()),
                 Pane::Remote => area.children(self.remote.clone()),
+                #[cfg(target_os = "macos")]
+                Pane::Computer => area.children(self.computer.clone()),
                 Pane::Panes => {
                     let parts = self
                         .main

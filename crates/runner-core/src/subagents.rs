@@ -34,10 +34,10 @@ use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::Store;
 use crate::event::{self, Call, Event, Image, Live, Outcome, Sender, ToolStatus};
 use crate::model::ModelChoice;
 use crate::picture::Picture;
+use crate::{ByProvider, Provider, Store};
 
 /// The tool that starts one.
 pub const TOOL: &str = "subagent";
@@ -95,7 +95,7 @@ pub(crate) fn definitions(
     // alternatives for that particular model without sending a catalogue.
     let mut choice = json!({
         "type": "string",
-        "description": format!("Model id. Omit to inherit {model}."),
+        "description": format!("Model id from any signed-in provider. Omit to inherit {model}."),
     });
     if models.is_empty() {
         choice["description"] =
@@ -267,6 +267,16 @@ pub(crate) fn all(events: &[Event]) -> Vec<Subagent<'_>> {
     }
     all.retain(|one| one.began || one.at_work || one.ended.is_some());
     all
+}
+
+/// Only a saved, working subagent needs another subscription's access token.
+pub fn uses(events: &[Event], provider: Provider) -> bool {
+    all(&event::kept(events)).iter().any(|one| {
+        one.at_work
+            && one
+                .choice
+                .is_some_and(|choice| Provider::for_model(&choice.model) == provider)
+    })
 }
 
 /// The subagent `id` of `all`, or why there is none.
@@ -644,9 +654,9 @@ impl Stops {
     }
 }
 
-/// One list for the tools, their checks and the models' image support.
+/// One list per subscription, shared by the agent and its subagents.
 /// None means we haven't asked yet; an empty list means we tried.
-pub(crate) type Models = Arc<tokio::sync::Mutex<Option<Arc<[ModelChoice]>>>>;
+pub(crate) type Models = Arc<ByProvider<tokio::sync::Mutex<Option<Arc<[ModelChoice]>>>>>;
 
 /// A conversation as the agent and its subagents share it: each saves to it
 /// while the others work.

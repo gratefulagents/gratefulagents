@@ -18,6 +18,7 @@ use runner_core::event::Usage;
 use runner_core::model::{Allowance, ModelChoice, Window, when};
 
 use crate::app::{Abort, App};
+use crate::cloud::Account;
 use crate::runs::Place;
 use crate::sidebar;
 use crate::theme;
@@ -62,12 +63,21 @@ pub fn fullness(context: u64, at: u32) -> u64 {
 
 /// Show a percentage only where the agent actually requests compaction.
 fn compact_at(model: &str, listed: Option<&ModelChoice>) -> Option<u32> {
-    if let Some(choice) = listed {
-        return choice.compact_at.filter(|&at| at > 0);
+    match (Provider::for_model(model), listed) {
+        (_, Some(choice)) => choice.compact_at.filter(|&at| at > 0),
+        (Provider::Copilot, None) => Some(runner_core::copilot::compact_at(model)),
+        (Provider::ChatGpt, None) => Some(COMPACT_AT),
+        (Provider::Claude, None) => runner_core::claude::default_compact_at(model),
     }
-    match Provider::for_model(model) {
-        Provider::ChatGpt => Some(COMPACT_AT),
-        Provider::Claude => runner_core::claude::default_compact_at(model),
+}
+
+/// The server checks a shared Copilot grant for both places. The composer
+/// and Accounts must refresh the same reading, even after a local turn.
+fn plan_place(place: Place, provider: Provider, account: &Account) -> Place {
+    if provider == Provider::Copilot && account.on_server() && !account.kept_here() {
+        Place::Cloud
+    } else {
+        place
     }
 }
 
@@ -91,6 +101,7 @@ impl App {
         if !self.can_use(place, provider) {
             return;
         }
+        let place = plan_place(place, provider, &self.cloud.accounts[provider]);
         let known = self.plans.known.entry((place, provider)).or_default();
         let fresh = known.asked.is_some_and(|asked| asked.elapsed() < FRESH);
         if (!refresh && fresh) || known.reading.is_some() {
@@ -122,6 +133,7 @@ impl App {
     /// Ask again after a turn, which used some.
     pub(crate) fn limits_changed(&mut self, place: Place) {
         for provider in Provider::ALL {
+            let place = plan_place(place, provider, &self.cloud.accounts[provider]);
             if let Some(known) = self.plans.known.get_mut(&(place, provider)) {
                 known.asked = None;
             }
@@ -137,31 +149,31 @@ impl App {
             return None;
         }
         let theme = cx.theme().clone();
-        let plan = self.plans.summary(place, provider);
+        let owner = plan_place(place, provider, &self.cloud.accounts[provider]);
+        let plan = self.plans.summary(owner, provider);
         let shown = self.shown.as_ref().map(|shown| shown.read(cx));
         let (spent, context) = match shown {
             Some(shown) => (Some(shown.spent), shown.context),
             None => (None, None),
         };
-        let tight = plan
-            .limits
-            .as_ref()
-            .is_some_and(|Allowance { limits, .. }| {
-                limits.reached || limits.windows.iter().any(|w| w.used_percent >= NEARLY)
-            });
+        let tight = plan.near_limit();
         let compact_at = compact_at(model, self.models.read(cx).at(place).choice(model));
         let full = context
             .zip(compact_at)
             .map(|(context, at)| fullness(context, at));
         let label = full.map(|full| format!("{full}%"));
-        let said = match (&label, tight) {
-            (Some(label), false) => format!("Usage: the conversation is {label} full"),
-            (Some(label), true) => {
-                format!("Usage: the conversation is {label} full, the plan nearly used up")
-            }
-            (None, false) => "Usage".into(),
-            (None, true) => "Usage: the plan is nearly used up".into(),
+        let mut said = match &label {
+            Some(label) => format!("Usage: the conversation is {label} full"),
+            None => "Usage".into(),
         };
+        if tight {
+            said.push_str(if label.is_some() { ", " } else { ": " });
+            said.push_str(if provider == Provider::Copilot {
+                "a Copilot allowance is nearly used up"
+            } else {
+                "the plan is nearly used up"
+            });
+        }
         let icon = theme::icon(Extra::CircleGauge, cx).small();
         let icon = match tight {
             true => icon.text_color(theme.warning),
@@ -177,7 +189,6 @@ impl App {
             .tooltip("How much is used");
         let details = Details {
             compact_at,
-            provider,
             spent,
             context,
             plan,
@@ -200,7 +211,6 @@ impl App {
 #[derive(Clone)]
 struct Details {
     compact_at: Option<u32>,
-    provider: Provider,
     spent: Option<Usage>,
     context: Option<u64>,
     plan: Plan,
@@ -208,6 +218,7 @@ struct Details {
 
 #[derive(Clone)]
 pub(crate) struct Plan {
+    provider: Provider,
     limits: Option<Allowance>,
     problem: Option<SharedString>,
     pub reading: bool,
@@ -217,6 +228,7 @@ impl Plans {
     pub(crate) fn summary(&self, place: Place, provider: Provider) -> Plan {
         let known = self.known.get(&(place, provider));
         Plan {
+            provider,
             limits: known.and_then(|known| known.limits.clone()),
             problem: known.and_then(|known| known.problem.clone()),
             reading: known.is_some_and(|known| known.reading.is_some()),
@@ -267,9 +279,10 @@ impl Details {
                     .child(theme::note(cx).child(format!("{wrote}."))),
             );
         }
-        let plan = v_flex().gap_1().child(heading(match self.provider {
+        let plan = v_flex().gap_1().child(heading(match self.plan.provider {
             Provider::ChatGpt => "ChatGPT plan",
             Provider::Claude => "Claude Code plan",
+            Provider::Copilot => "GitHub Copilot plan",
         }));
         parts.push(self.plan.render(plan, cx));
         v_flex()
@@ -282,6 +295,15 @@ impl Details {
 }
 
 impl Plan {
+    fn near_limit(&self) -> bool {
+        self.limits.as_ref().is_some_and(|left| {
+            left.limits.reached
+                || left.limits.windows.iter().any(|w| w.used_percent >= NEARLY)
+                || (self.provider == Provider::Copilot
+                    && left.named.iter().any(|(_, w)| w.used_percent >= NEARLY))
+        })
+    }
+
     pub(crate) fn render(&self, mut plan: Div, cx: &gpui_kit::App) -> Div {
         let theme = cx.theme();
         match (&self.limits, &self.problem) {
@@ -302,7 +324,7 @@ impl Plan {
                     plan = plan.child(theme::note(cx).child("Could not refresh usage."));
                 }
                 let age = sidebar::now() / 1000 - limits.at;
-                if age > OLD || self.problem.is_some() {
+                if limits.at > 0 && (age > OLD || self.problem.is_some()) {
                     let ago = sidebar::ago(limits.at * 1000, sidebar::now());
                     plan = plan.child(theme::note(cx).child(format!("Checked {ago} ago.")));
                 }
@@ -369,6 +391,50 @@ mod tests {
     use super::{compact_at, fullness, tokens};
 
     #[test]
+    fn only_a_shared_copilot_grant_uses_one_reading_in_both_places() {
+        use super::{Account, Place, Provider, plan_place};
+        use crate::share::Sharing;
+
+        let mut account = Account::default();
+        let here = |account: &Account| plan_place(Place::Here, Provider::Copilot, account);
+        assert_eq!(here(&account), Place::Here);
+        account.login = Some(api::LoginStatus {
+            signed_in: true,
+            account_id: None,
+        });
+        assert_eq!(here(&account), Place::Cloud);
+        account.sharing = Sharing::Other;
+        assert_eq!(here(&account), Place::Here);
+        assert_eq!(
+            plan_place(Place::Cloud, Provider::Copilot, &account),
+            Place::Cloud
+        );
+    }
+
+    #[test]
+    fn named_copilot_allowances_warn_without_blocking_the_whole_plan() {
+        let window = super::Window {
+            minutes: None,
+            used_percent: 94.5,
+            resets_at: None,
+        };
+        let left = super::Allowance {
+            named: vec![("AI credits".into(), window)],
+            ..Default::default()
+        };
+        let mut plan = super::Plan {
+            provider: super::Provider::Copilot,
+            limits: Some(left),
+            problem: None,
+            reading: false,
+        };
+        assert!(plan.near_limit());
+        // Extra ChatGPT windows belong to individual models or features.
+        plan.provider = super::Provider::ChatGpt;
+        assert!(!plan.near_limit());
+    }
+
+    #[test]
     fn the_gauge_follows_the_model_not_the_other_subscription() {
         use runner_core::{chatgpt, claude};
 
@@ -384,6 +450,14 @@ mod tests {
         assert_eq!(compact_at(default, Some(&listed)), None);
         listed.compact_at = Some(100_000);
         assert_eq!(compact_at(default, Some(&listed)), Some(100_000));
+
+        let copilot = super::Provider::Copilot.default_model();
+        listed.id = copilot.into();
+        assert_eq!(
+            compact_at(copilot, None),
+            Some(runner_core::copilot::compact_at(copilot))
+        );
+        assert_eq!(compact_at(copilot, Some(&listed)), Some(100_000));
     }
 
     #[test]

@@ -43,9 +43,13 @@ while read -r library compatible current; do
     Carbon) symbols='_IsSecureEventInputEnabled' ;;
     CoreFoundation)
       classes='NSArray, NSConstantArray, NSConstantDictionary, NSData, NSDictionary,
-        NSMutableData, NSMutableSet, NSTimer, NSURL'
+        NSMutableArray, NSMutableData, NSMutableDictionary, NSMutableSet, NSTimer, NSURL'
       symbols='___CFConstantStringClassReference, ___kCFBooleanFalse, ___kCFBooleanTrue, _NSURLVolumeIsLocalKey' ;;
-    CoreGraphics) symbols='_CGColorSpaceRelease' ;;
+    CoreGraphics)
+      symbols='_CGBitmapContextCreateImage, _CGColorSpaceRelease, _CGContextClearRect,
+        _CGDisplayBounds, _CGDisplayRotation, _CGGetActiveDisplayList, _CGRectIntersectsRect,
+        _CGRequestScreenCaptureAccess, _CGSessionCopyCurrentDictionary, _kCGWindowAlpha,
+        _kCGWindowName, _kCGWindowSharingState' ;;
     Foundation)
       classes='NSBundle, NSConstantIntegerNumber, NSFileManager, NSJSONSerialization,
         NSNumber, NSProcessInfo, NSString, NSThread'
@@ -53,7 +57,7 @@ while read -r library compatible current; do
     ImageIO) symbols='_CGImageDestinationAddImage, _CGImageDestinationCreateWithData, _CGImageDestinationFinalize' ;;
     ScreenCaptureKit)
       classes='SCContentFilter, SCContentSharingPicker, SCContentSharingPickerConfiguration,
-        SCScreenshotManager, SCStreamConfiguration' ;;
+        SCScreenshotManager, SCShareableContent, SCStreamConfiguration' ;;
     libobjc.A.dylib)
       classes=NSObject
       symbols='___objc_personality_v0, __objc_empty_cache, _objc_opt_class, _objc_opt_isKindOfClass,

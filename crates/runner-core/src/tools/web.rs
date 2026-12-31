@@ -12,7 +12,7 @@ use url::{Host, Url};
 
 use super::{Call, Decider, Halt, Picture, Question, Reach, ToolStatus, Tools, visible};
 use crate::model::{Failure, RunModel};
-use crate::{Provider, RejectedToken, Tokens, chatgpt, claude, public};
+use crate::{Provider, RejectedToken, Tokens, chatgpt, claude, copilot, public};
 
 pub(super) const SEARCH: &str = "web_search";
 pub(super) const OPEN: &str = "web_open";
@@ -200,7 +200,7 @@ impl<'a> Action<'a> {
         };
         let request = CompletionRequest::new(Message::user(input)).preamble(instructions);
         match provider {
-            Provider::ChatGpt => request.additional_params(json!({
+            Provider::ChatGpt | Provider::Copilot => request.additional_params(json!({
                 "tools":[{"type":"web_search", "external_web_access":true}],
                 "max_tool_calls":1, "include":["web_search_call.action.sources"],
             })),
@@ -234,6 +234,12 @@ impl<'a> Action<'a> {
                 })?;
             let http = model.http.clone();
             let stream = match provider {
+                Provider::Copilot => copilot::stream(
+                    &access,
+                    copilot::web_model(&model.model),
+                    http,
+                    self.request(provider),
+                ),
                 Provider::ChatGpt => {
                     let direct = chatgpt::search(
                         &access,
@@ -304,28 +310,29 @@ impl<'a> Action<'a> {
         let name = provider.name();
         let summary = links.summary(blocks);
         match provider {
-            Provider::ChatGpt => {
+            Provider::ChatGpt | Provider::Copilot => {
                 let call = items
                     .find(|item| item["type"] == "web_search_call")
-                    .context("ChatGPT did not use web search.")?;
+                    .with_context(|| format!("{name} did not use web search."))?;
+                ensure!(
+                    !items.any(|item| item["type"] == "web_search_call"),
+                    "{name} returned more than one web action."
+                );
                 ensure!(
                     call["status"] == "completed",
-                    "ChatGPT's web request failed."
+                    "{name}'s web request failed."
                 );
                 let action = &call["action"];
                 match self {
                     Self::Search(_) => {
-                        ensure!(
-                            action["type"] == "search",
-                            "ChatGPT did not search the web."
-                        );
+                        ensure!(action["type"] == "search", "{name} did not search the web.");
                         links.add_results(&action["sources"]);
                     }
                     Self::Open { url, .. } => {
                         ensure!(
                             (action["type"] == "open_page" || action["type"] == "find_in_page")
                                 && action["url"] == url,
-                            "ChatGPT did not open the requested page."
+                            "{name} did not open the requested page."
                         );
                     }
                 }
@@ -463,6 +470,16 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copilot_web_uses_responses_even_for_chat_only_models() {
+        assert_eq!(
+            copilot::web_model("copilot/claude-test"),
+            copilot::DEFAULT_MODEL
+        );
+        let model = "copilot/gpt-5.1-codex";
+        assert_eq!(copilot::web_model(model), model);
+    }
 
     #[test]
     fn find_looks_beyond_the_output_limit_without_sending_another_address_to_claude() {

@@ -23,10 +23,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
-use runner_core::Provider::{ChatGpt, Claude};
+use runner_core::Provider::{ChatGpt, Claude, Copilot};
 use runner_core::claude;
 use runner_core::event::{Event, Outcome, ToolStatus};
 use runner_core::github::GitHub;
+use runner_core::model::ModelChoice;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
@@ -38,6 +39,8 @@ const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20
 
 /// The GitHub token that reaches the repository `private`.
 const GITHUB: &str = "github_pat_0123456789";
+
+const WAIT: Duration = Duration::from_secs(60);
 
 fn reply(output: &[Value]) -> String {
     let mut events = Vec::new();
@@ -68,7 +71,6 @@ fn says(text: &str) -> Value {
            "content": [{"type": "output_text", "text": text, "annotations": []}]})
 }
 
-/// A call of a tool other than the shell.
 fn call(id: &str, name: &str, arguments: Value) -> Value {
     json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": name,
            "arguments": arguments.to_string(), "status": "completed"})
@@ -127,9 +129,11 @@ fn allow(reason: &str) -> Value {
     says(&json!({"decision": "allow", "reason": reason}).to_string())
 }
 
+// The scripts expect a single result, not a later CommandEnded event.
+// Tests of background commands choose a shorter wait themselves.
 fn shell(id: &str, command: &str) -> Value {
-    json!({"type": "function_call", "id": format!("fc_{id}"), "call_id": id, "name": "shell",
-           "arguments": json!({"command": command}).to_string(), "status": "completed"})
+    let args = json!({"command": command, "yield_time_ms": WAIT.as_millis()});
+    call(id, "shell", args)
 }
 
 /// A model on a local port that gives its replies in turn.
@@ -531,10 +535,7 @@ async fn until(client: &Client, run: &Run, done: impl Fn(&Update) -> bool) -> Ve
             }
         }
     };
-    if tokio::time::timeout(Duration::from_secs(60), wait)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
         panic!("timed out: {seen:#?}");
     }
     seen
@@ -623,6 +624,13 @@ async fn a_claude_pod_uses_its_own_subscription_and_messages_endpoint() {
         account_id: Some("claude-account".into()),
     };
     client.push_login(Claude, &login).await.unwrap();
+    world.server.set_models(
+        ChatGpt,
+        vec![ModelChoice {
+            id: "gpt-test".into(),
+            ..Default::default()
+        }],
+    );
     let mut new = NewRun::new(
         "https://repos.test/demo.git",
         "main",
@@ -657,9 +665,9 @@ async fn a_claude_pod_uses_its_own_subscription_and_messages_endpoint() {
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["messages"][0]["role"], "user");
         assert!(!body.to_string().contains("private-refresh"));
-        // The subagent menu came from Claude's model list, not ChatGPT's.
+        // The pod asked Claude for its own list and the server for ChatGPT's.
         let tools = body["tools"].to_string();
-        assert!(tools.contains("claude-test") && !tools.contains("gpt-test"));
+        assert!(tools.contains("claude-test") && tools.contains("gpt-test"));
         let (start, delta, stop) = if body["messages"][1].is_null() {
             (
                 json!({"type":"tool_use","id":"toolu_1","name":"setup","input":{}}),
@@ -728,7 +736,7 @@ async fn a_pod_clones_the_repository_and_works_in_it() {
     ]);
     let (run, runner) = world.start("demo", "Say bye").await;
     let mut pod = world.pod(&runner, "work");
-    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    assert_eq!(pod.exit(WAIT).await, 0);
 
     let events = world.finished(&run).await;
     let [
@@ -854,8 +862,25 @@ async fn a_run_without_a_repository_can_clone_through_the_github_gate() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_subagent_keeps_its_model_in_a_new_pod() {
+async fn a_subagent_keeps_its_model_in_a_new_pod_after_a_provider_switch() {
     let world = World::new().await;
+    let client = world.server.client();
+    client
+        .push_login(
+            Copilot,
+            &PushLogin {
+                access_token: "session-only".into(),
+                refresh_token: "private-grant".into(),
+                id_token: None,
+                expires_at: 4_102_444_800,
+                account_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    world
+        .server
+        .set_models(Copilot, runner_core::copilot::models());
     let hand = |id: &str, effort: &str| {
         call(
             id,
@@ -885,7 +910,16 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult {
         call_id, status: ToolStatus::Running, subagent: Some(choice), ..
     } if call_id == "look" && choice.model == "swift" && choice.effort.as_deref() == Some("quick"))));
-    let client = world.server.client();
+    client
+        .change_run(
+            &run.id,
+            &api::ChangeRun {
+                model: Some(Copilot.default_model().into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     client
         .message_subagent(&run.id, "look", "Once more")
         .await
@@ -897,6 +931,11 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
     assert_eq!(requests.len(), 4);
     let sent = |at: usize| serde_json::from_str::<Value>(&requests[at]).unwrap();
     assert!(sent(0)["tools"].to_string().contains("swift"));
+    assert!(
+        sent(0)["tools"]
+            .to_string()
+            .contains(Copilot.default_model())
+    );
     assert_eq!(sent(2)["model"], "gpt-test");
     for at in [1, 3] {
         assert_eq!(sent(at)["model"], "swift");
@@ -1566,6 +1605,7 @@ async fn a_run_moves_to_the_cloud_and_back_with_its_files() {
     assert!(!requests[0].contains("fresh clone"), "{}", requests[0]);
 
     // Back to the Mac, with what was done in the cloud.
+    world.server.waits(&run.id).await;
     let out = client.move_out(&run.id).await.unwrap();
     assert_eq!(
         (out.pack.start.as_str(), out.pack.base.as_str()),
@@ -2271,6 +2311,8 @@ async fn what_a_cloud_run_changed_is_seen_and_taken_back() {
     let (run, runner) = world.start("demo", "Change things").await;
     let _pod = world.pod(&runner, "work");
     world.finished(&run).await;
+    // The server saves Finished before the pod clears its busy flag.
+    world.server.waits(&run.id).await;
 
     let files = client.changes(&run.id).await.unwrap().files;
     let paths: Vec<&str> = files.iter().map(|file| &*file.path).collect();
@@ -2305,10 +2347,8 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     let pids = world.path("pids");
     let command = format!("echo $$ >> {}; echo up; exec sleep 300", pids.display());
     let leaves = |id: &str| {
-        let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": 1500});
-        call["arguments"] = arguments.to_string().into();
-        reply(&[call])
+        reply(&[call(id, "shell", arguments)])
     };
     let client = world.server.client();
     let shown = async |run: &Run, count: usize| {
@@ -2407,10 +2447,8 @@ async fn a_pod_hears_of_hurry_and_of_the_end_of_commands() {
     let world = World::with_idle(Duration::from_secs(60)).await;
     let (go, began) = (world.path("go"), world.path("began"));
     let shell = |id: &str, command: String, wait: u64| {
-        let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": wait});
-        call["arguments"] = arguments.to_string().into();
-        reply(&[call])
+        reply(&[call(id, "shell", arguments)])
     };
     let client = world.server.client();
     let turns = async |run: &Run, count: usize| {
@@ -2580,10 +2618,8 @@ async fn stop_ends_commands_and_all_they_started_promptly() {
         pids = pids.display()
     );
     let deaf = |id: &str, wait: u64| {
-        let mut call = shell(id, &command);
         let arguments = json!({"command": command, "yield_time_ms": wait});
-        call["arguments"] = arguments.to_string().into();
-        reply(&[call])
+        reply(&[call(id, "shell", arguments)])
     };
     world.model.script([
         deaf("c1", 1000),

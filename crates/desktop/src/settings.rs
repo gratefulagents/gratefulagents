@@ -433,7 +433,7 @@ impl CloudSettings {
                 .text_sm()
                 .child(
                     div()
-                        .w(px(84.))
+                        .w(px(104.))
                         .flex_none()
                         .text_color(theme.muted_foreground)
                         .child(name),
@@ -515,12 +515,9 @@ impl CloudSettings {
                     .child(row("Server", address))
                     .child(line())
                     .child(row("Status", how(color, reach)))
+                    .children(Provider::ALL.into_iter().flat_map(|p| [line(), account(p)]))
                     .child(line())
-                    .child(account(Provider::ChatGpt))
-                    .child(line())
-                    .child(account(Provider::Claude))
-                    .child(line())
-                    .child(row("GitHub", github)),
+                    .child(row("GitHub token", github)),
             )
             .child(self.environments.clone())
             .child(self.render_disconnect(server, cx))
@@ -686,7 +683,7 @@ impl CloudSettings {
             ),
             Sharing::Other => (
                 theme.warning,
-                "The server uses a different account. Use that one here too, or replace it with yours?".into(),
+                "The server already has a sign-in. Use it here too, or replace it with yours?".into(),
             ),
             Sharing::Done => match &state.login {
                 _ if self.state.reach != Reach::Answering => (

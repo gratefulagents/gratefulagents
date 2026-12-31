@@ -61,7 +61,8 @@ impl Connection {
     }
 
     fn open(&self, version: i64, sealed: &[u8]) -> Result<Saved> {
-        self.seal
+        let mut saved: Saved = self
+            .seal
             .open(&format!("slack.settings:{version}"), sealed)
             .and_then(|s| serde_json::from_str(&s).ok())
             .ok_or_else(|| {
@@ -69,7 +70,12 @@ impl Connection {
                     Code::Internal,
                     "Can't read the Slack settings. Check the server token key.",
                 )
-            })
+            })?;
+        // Older versions allowed teammate requests and a personal sign-in together.
+        if saved.tokens.personal.is_some() {
+            saved.config.commanders.clear();
+        }
+        Ok(saved)
     }
 }
 
@@ -151,15 +157,8 @@ fn validate(config: &Config) -> Result<()> {
             "Thread timeout must be between 1 and 525600 minutes.",
         ));
     }
-    for s in std::iter::once(&config.model).chain(&config.effort) {
-        if s.len() > 128
-            || sensitive(s)
-            || !s
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        {
-            return Err(invalid("Check the model name and reasoning effort."));
-        }
+    if !slack_kit::input::valid_model(config) {
+        return Err(invalid("Check the model name and reasoning effort."));
     }
     Ok(())
 }
@@ -227,29 +226,45 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
     })
 }
 
-// Only app runs, never a conversation the bot is answering. Check this
-// again on every relay; a pod can outlive the grant it started with.
+// Check the original requester and the connection on every relay. A pod
+// can outlive the sign-in it started with.
 async fn personal(server: &PgServer, run: &str) -> Result<Option<(String, String)>> {
     let connection = &server.0.slack;
     if connection.managed.is_some() {
         return Ok(None);
     }
-    let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT revision,sealed FROM slack_settings WHERE sealed IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id=$1)",
+    #[derive(sqlx::FromRow)]
+    struct Access {
+        revision: i64,
+        sealed: Vec<u8>,
+        team: Option<String>,
+        bot: Option<String>,
+        owner: Option<String>,
+    }
+    let row = sqlx::query_as::<_, Access>(
+        "SELECT revision, sealed, s.team, s.bot, s.owner FROM slack_settings
+         LEFT JOIN slack_runs s ON s.run_id=$1
+         WHERE sealed IS NOT NULL AND (s.run_id IS NULL OR s.requester=s.owner)",
     )
     .bind(run_id(run)?)
     .fetch_optional(&server.0.pool)
     .await
     .map_err(db)?;
-    let Some((version, sealed)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
-    let saved = connection.open(version, &sealed)?;
+    let saved = connection.open(row.revision, &row.sealed)?;
+    if let Some(team) = row.team
+        && (team != saved.config.team
+            || row.bot.as_ref() != Some(&saved.bot_id)
+            || row.owner.as_ref() != Some(&saved.config.owner))
+    {
+        return Ok(None);
+    }
     Ok(saved
         .tokens
         .personal
-        .map(|token| (slack::cloud(version), token)))
+        .map(|token| (slack::cloud(row.revision), token)))
 }
 
 pub(crate) async fn mcp_name(server: &PgServer, run: &str) -> Option<String> {
@@ -393,9 +408,14 @@ pub(crate) async fn save(server: &PgServer, update: Update) -> Result<Status> {
         config.model = runner_core::chatgpt::DEFAULT_MODEL.into();
     }
     config.effort = config.effort.filter(|e| !e.is_empty());
+    let signing_out = tokens.personal.as_deref() == Some("");
     let (tokens, checked, web) = candidate(server, version, &config.owner, tokens, false).await?;
     if config.team != checked.team {
         return Err(invalid("The workspace changed. Test the connection again."));
+    }
+    // Signing out from an older client must not restore its previous list.
+    if signing_out || tokens.personal.is_some() {
+        config.commanders.clear();
     }
     let channels = probe::channels(&web, &config.channels).await?;
     let saved = Saved {
@@ -415,7 +435,7 @@ pub(crate) async fn save(server: &PgServer, update: Update) -> Result<Status> {
     // The version is checked again when it is replaced, so this cannot greet
     // the owner of a connection that someone else just made.
     let new = read(server).await?.sealed.is_none();
-    let status = replace(server, version, Some(sealed)).await?;
+    let status = replace(server, version, Some(sealed), saved.config.draft_runs).await?;
     if new {
         // The connection is saved whether or not this arrives.
         tokio::spawn(async move {
@@ -431,10 +451,15 @@ pub(crate) async fn disconnect(server: &PgServer, version: i64) -> Result<Status
     if server.0.slack.managed.is_some() {
         return Err(managed());
     }
-    replace(server, version, None).await
+    replace(server, version, None, false).await
 }
 
-async fn replace(server: &PgServer, version: i64, sealed: Option<Vec<u8>>) -> Result<Status> {
+async fn replace(
+    server: &PgServer,
+    version: i64,
+    sealed: Option<Vec<u8>>,
+    draft_runs: bool,
+) -> Result<Status> {
     let mut tx = server.0.pool.begin().await.map_err(db)?;
     sqlx::query("SET LOCAL lock_timeout = '6s'")
         .execute(&mut *tx)
@@ -466,6 +491,12 @@ async fn replace(server: &PgServer, version: i64, sealed: Option<Vec<u8>>) -> Re
         .bind(&sealed).bind(version).execute(&mut *tx).await.map_err(db)?;
     if changed.rows_affected() != 1 {
         return Err(conflict());
+    }
+    if !draft_runs {
+        sqlx::query("UPDATE slack_inbox SET sealed=NULL, draft=NULL WHERE lane='questions' AND (sealed IS NOT NULL OR draft IS NOT NULL)")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
     }
     if sealed.is_none() {
         // Reconnecting the same app must not run commands left in the queue.
@@ -618,6 +649,7 @@ mod tests {
             team: "T1".into(),
             owner: "U1".into(),
             repos: vec!["team/api".into()],
+            model: runner_core::Provider::Copilot.default_model().into(),
             ..Config::default()
         };
         assert!(validate(&start).is_ok());
@@ -660,6 +692,14 @@ mod tests {
             },
             Config {
                 idle_minutes: 0,
+                ..start.clone()
+            },
+            Config {
+                model: "copilot/".into(),
+                ..start.clone()
+            },
+            Config {
+                effort: Some("copilot/high".into()),
                 ..start.clone()
             },
             Config {

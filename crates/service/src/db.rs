@@ -250,6 +250,7 @@ impl Db {
         tx: &mut Transaction<'_, Sqlite>,
         new: NewRun<'_>,
     ) -> Result<Run> {
+        anyhow::ensure!(runner_core::model::valid_id(new.model), "choose a model");
         let run = Run {
             id: new.id,
             title: title(&new.prompt.title()),
@@ -285,6 +286,34 @@ impl Db {
         .await?;
         insert_images(tx, &run.id, &new.prompt.images).await?;
         insert_input(tx, &run.id, &new.prompt.with_background(new.background)).await?;
+        Ok(run)
+    }
+
+    /// Save the message before attaching the window. Reading any later user
+    /// message ends the share, including one queued just before launch.
+    pub(crate) async fn window_turn(&self, existing: Option<&str>, new: NewRun<'_>) -> Result<Run> {
+        let mut tx = self.0.begin_with("BEGIN IMMEDIATE").await?;
+        let run = if let Some(id) = existing {
+            let row = sqlx::query(
+                "SELECT * FROM runs WHERE id = ? AND model = ? AND asks IS NULL
+                 AND status NOT IN ('running', 'asking', 'moved') AND automation_id IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = runs.id)
+                 AND NOT EXISTS (SELECT 1 FROM inputs WHERE run_id = runs.id)",
+            )
+            .bind(id)
+            .bind(new.model)
+            .fetch_optional(&mut *tx)
+            .await?
+            .context("This run or its model changed, or it can't use Computer Use.")?;
+            let run = read_run(&row)?;
+            Self::add_input_in(&mut tx, &run.id, &new.prompt.event(), &new.prompt.images)
+                .await?
+                .context("Wait for the run to finish first.")?
+        } else {
+            Self::create_in(&mut tx, new).await?
+        };
+        move_inputs(&mut tx, &run.id, false).await?;
+        tx.commit().await?;
         Ok(run)
     }
 
@@ -678,7 +707,7 @@ impl Db {
             .await?;
             anyhow::ensure!(
                 !tool.as_deref().is_some_and(runner_core::computer::is_tool),
-                "Review this window request in the Mac app."
+                "Review this Computer Use request in the Mac app."
             );
         }
         let started = Self::answer_in(&mut tx, run, call_id, answer).await?;

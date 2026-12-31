@@ -127,6 +127,7 @@ impl Settings {
                 .unwrap_or_else(|| runner_core::chatgpt::DEFAULT_MODEL.to_owned()),
             effort: value("EFFORT")?,
             direct: boolean("DIRECT_REPLIES")?,
+            draft_runs: boolean("DRAFT_RUNS")?,
             code: boolean("CODE")?,
             idle_minutes,
         };
@@ -162,6 +163,7 @@ impl Settings {
             workspace: identity.workspace,
             im: identity.im,
             arrived: tokio::sync::Notify::new(),
+            asking: Default::default(),
         })
     }
 }
@@ -175,6 +177,7 @@ struct Slack<'a> {
     workspace: String,
     im: String,
     arrived: tokio::sync::Notify,
+    asking: tokio::sync::Mutex<()>,
 }
 
 fn checkout_url(repo: &str) -> String {
@@ -200,6 +203,9 @@ impl Slack<'_> {
             sqlx::query("DELETE FROM slack_proposals WHERE created < now_ms() - 86400000")
                 .execute(&self.server.0.pool)
                 .await?;
+            sqlx::query("UPDATE slack_inbox SET draft=NULL WHERE draft IS NOT NULL AND received < now_ms() - 86400000")
+                .execute(&self.server.0.pool)
+                .await?;
             sqlx::query(
                 "DELETE FROM slack_inbox WHERE sealed IS NULL AND received < now_ms() - 604800000",
             )
@@ -217,11 +223,7 @@ impl Slack<'_> {
     }
 
     fn can_use(&self, user: &str, channel: &str) -> bool {
-        if channel == self.im {
-            return user == self.owner;
-        }
-        self.channels.iter().any(|c| c == channel)
-            && (user == self.owner || self.commanders.iter().any(|c| c == user))
+        slack_kit::input::can_use(&self.config, &self.im, user, channel)
     }
 
     fn repo(&self, requested: &str) -> Option<&str> {

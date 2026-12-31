@@ -103,7 +103,7 @@ impl Integrations {
                 Place::Cloud,
                 "slack-cloud",
                 "Cloud",
-                "Works even while this Mac sleeps. Teammates can ask, and you approve.",
+                "Works even while this Mac sleeps.",
             ))
     }
 
@@ -399,7 +399,7 @@ impl Render for Integrations {
         });
         let parts = settings::pane(
             "Slack",
-            "Start and review runs in Slack. Sign in separately to send messages as yourself from the app.",
+            "Start and review runs in Slack. Sign in separately to let your runs send messages as you.",
             None,
             cx,
         )
@@ -519,6 +519,13 @@ fn facts(place: Place, status: &Status, config: &Config, cx: &App) -> Div {
             cx,
         ))
         .children(teammates.map(|who| fact("Teammates", vec![who], cx)))
+        .children(config.draft_runs.then(|| {
+            fact(
+                "Draft runs",
+                vec!["I ask you privately about DMs and @mentions.".into()],
+                cx,
+            )
+        }))
         .child(fact(
             "New runs",
             vec![format!("{start} with {}", config.model)],

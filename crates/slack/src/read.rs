@@ -66,19 +66,19 @@ pub async fn search(
     thread: &str,
     text: &str,
 ) -> anyhow::Result<()> {
-    let say = |text| async move { web.post(im, thread, text, vec![]).await.map(drop) };
+    let dm = |text| async move { web.post(im, "", text, vec![]).await.map(drop) };
     let query = match parse(&[], text, web.user.is_some()) {
         Ok(Command::Search(query)) => query,
-        Ok(_) => return say(USAGE).await,
-        Err(why) => return say(why).await,
+        Ok(_) => return dm(USAGE).await,
+        Err(why) => return dm(why).await,
     };
     let args = json!({"query":query,"limit":LIMIT,"content_types":["messages"],"channel_types":["public_channel"],
             "sort":"timestamp","sort_dir":"desc","include_bots":false,"include_context_messages":false});
     let Ok(page) = web.as_owner("assistant.search.context", args).await else {
-        return say("I couldn’t search public Slack messages. Check Real-time Search access and the owner’s search:read.public scope.").await;
+        return dm("I couldn’t search public Slack messages. Check Real-time Search access and the owner’s search:read.public scope.").await;
     };
     let Some(blocks) = hits(&page, team) else {
-        return say("No public messages found. Try fewer keywords or a channel filter.").await;
+        return dm("No public messages found. Try fewer keywords or a channel filter.").await;
     };
     let mut body = json!({"channel":im,"user":owner,
             "text":"Public Slack search results","blocks":blocks});

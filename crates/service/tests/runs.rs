@@ -1,7 +1,9 @@
 //! Whole runs: the real loop, tools and database, with a scripted model.
 
+mod common;
 mod script;
 
+use std::io::Write;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -12,7 +14,9 @@ use nix::sys::signal::kill;
 use nix::unistd::Pid;
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::providers::auth::AuthContext;
-use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse, SequencedHttpClient};
+use rig_core::test_utils::{
+    CapturedHttpRequest, MockHttpResponse, RecordingHttpClient, SequencedHttpClient,
+};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::Provider::ChatGpt;
 use runner_core::event::{Answer, Answerer, Browse, Event, Live, Outcome, ToolStatus};
@@ -28,6 +32,10 @@ use tokio::sync::Notify;
 const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
 
 fn reply(output: &[Value]) -> MockHttpResponse {
+    stream(output, "")
+}
+
+fn stream(output: &[Value], before_completion: &str) -> MockHttpResponse {
     let mut events = Vec::new();
     for (index, item) in output.iter().enumerate() {
         events.push(
@@ -43,12 +51,13 @@ fn reply(output: &[Value]) -> MockHttpResponse {
             json!({"type": "response.output_item.done", "output_index": index, "item": item}),
         );
     }
-    events.push(json!({"type": "response.completed", "response": {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let done = json!({"type": "response.completed", "response": {
         "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
         "model": "gpt-test", "output": output,
         "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
-    }}));
-    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    }});
+    let body = format!("{body}{before_completion}data: {done}\n\n");
     MockHttpResponse::success_typed(body, "text/event-stream")
 }
 
@@ -144,6 +153,8 @@ async fn open(home: &Path, http: &Script) -> Service {
         .unwrap()
 }
 
+const WAIT: Duration = Duration::from_secs(20);
+
 /// Every update until `done` accepts one, that one included.
 async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
     let mut updates = service.watch_run(&run.id, 0);
@@ -158,10 +169,7 @@ async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> 
         }
         panic!("the run's updates ended early");
     };
-    if tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
         panic!("timed out");
     }
     seen
@@ -197,28 +205,27 @@ async fn now(service: &Service, run: &Run) -> Run {
     runs.into_iter().find(|other| other.id == run.id).unwrap()
 }
 
-#[tokio::test]
-async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
-    use std::io::Write;
+// A nonblocking writer can open a FIFO only once its reader has started.
+async fn writer(path: &Path) -> std::fs::File {
     use std::os::unix::fs::OpenOptionsExt;
 
-    // A nonblocking writer can open a FIFO only once its reader has started.
-    // Keep the first reader blocked until we can prove the second is reading.
-    async fn writer(path: &Path) -> std::fs::File {
-        loop {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(nix::libc::O_NONBLOCK)
-                .open(path)
-            {
-                Ok(file) => return file,
-                Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
-                    tokio::time::sleep(Duration::from_millis(5)).await
-                }
-                Err(e) => panic!("{e}"),
+    loop {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(nix::libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => return file,
+            Err(e) if e.raw_os_error() == Some(nix::libc::ENXIO) => {
+                tokio::time::sleep(Duration::from_millis(5)).await
             }
+            Err(e) => panic!("{e}"),
         }
     }
+}
+
+#[tokio::test]
+async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
     let read = |id, path: &str| calls(id, "read_file", json!({"path":path}));
     let patch = "*** Begin Patch\n*** Add File: created\n+after\n*** End Patch";
     let fixture = Fixture::new([
@@ -238,6 +245,7 @@ async fn adjacent_reads_overlap_but_results_and_edits_stay_in_order() {
         nix::unistd::mkfifo(pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
     }
     let run = fixture.start("Read and edit").await;
+    // Keep the first reader blocked until we can prove the second is reading.
     let mut a = writer(&first).await;
     let b = tokio::time::timeout(Duration::from_secs(5), writer(&second)).await;
     let overlapped = b.is_ok();
@@ -371,33 +379,26 @@ async fn a_page_the_agent_shows_is_kept_as_it_was_then_and_for_the_user_alone() 
 }
 
 #[tokio::test]
-#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_message_sent_while_tools_run_is_read_after_them() {
     let fixture = Fixture::new([
-        reply(&[calls(
-            "c1",
-            "shell",
-            json!({"command": "sleep 1; echo slept"}),
-        )]),
+        reply(&[calls("c1", "read_file", json!({"path": "pipe"}))]),
         reply(&[says("Understood.")]),
     ])
     .await;
-    let run = fixture.start("wait").await;
-    until(&fixture.service, &run, |update| {
-        matches!(
-            update,
-            Update::Saved {
-                event: Event::Assistant { .. },
-                ..
-            }
-        )
-    })
-    .await;
+    let pipe = fixture.workspace.path().join("pipe");
+    nix::unistd::mkfifo(&pipe, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let run = fixture.start("Read the pipe").await;
+    // Saving the assistant's request does not mean the tool is running yet.
+    let mut output = tokio::time::timeout(WAIT, writer(&pipe))
+        .await
+        .expect("the tool to start reading");
     fixture
         .service
         .send_message(&run.id, "also this")
         .await
         .unwrap();
+    output.write_all(b"from the pipe").unwrap();
+    drop(output);
 
     let updates = until(&fixture.service, &run, finished).await;
     let kinds: Vec<&str> = saved(&updates)
@@ -430,7 +431,10 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
         ]
     );
     let input = body(&fixture.http.requests()[1])["input"].to_string();
-    assert!(input.find("slept") < input.find("also this"), "{input}");
+    assert!(
+        input.find("from the pipe").unwrap() < input.find("also this").unwrap(),
+        "{input}"
+    );
 }
 
 #[tokio::test]
@@ -902,7 +906,11 @@ async fn a_command_waits_to_be_allowed() {
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     let make = |id: &str, command: &str, permissions: &str| {
-        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        // Keep make in the foreground until the test's deadline. An exit in the
+        // background would wake this run and use the next run's scripted reply.
+        let arguments = json!({
+            "command": command, "sandbox_permissions": permissions, "yield_time_ms": WAIT.as_millis()
+        });
         reply(&[calls(id, "shell", arguments)])
     };
     let fixture = Fixture::new([
@@ -934,7 +942,9 @@ async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     service.answer(&run.id, "c9", Answer::Always).await.unwrap();
     assert_eq!(service.rules(project).unwrap(), []);
     service.answer(&run.id, "c1", Answer::Always).await.unwrap();
-    until(service, &run, finished).await;
+    let updates = until(service, &run, finished).await;
+    let (first, output) = result(&updates, "c1");
+    assert_eq!(first, ToolStatus::Ok, "{output}");
     let rules = service.rules(project).unwrap();
     let shown: Vec<String> = rules.iter().map(|rule| rule.shown()).collect();
     assert_eq!(shown, ["make check …"]);
@@ -2355,15 +2365,24 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
         item["id"] = id.into();
         item
     };
-    let fixture = Fixture::new([reply(&[
-        item("msg_1", "Looking."),
-        search,
-        item("msg_2", "Found."),
-    ])])
-    .await;
+    let output = [item("msg_1", "Looking."), search, item("msg_2", "Found.")];
+    // Once the whole reply is saved, the watcher skips any pending live text.
+    let fixture = common::Thinking::new(move |_| stream(&output, common::PAUSE)).await;
     let run = fixture.start("Look it up").await;
-    let updates = until(&fixture.service, &run, finished).await;
-    let at = |wanted: fn(&Update) -> bool| updates.iter().position(wanted).unwrap();
+    let found = |update: &Update| matches!(update, Update::Live(Live::Text(t)) if t == "Found.");
+    let updates = until(&fixture.service, &run, |update| {
+        if found(update) {
+            fixture.brain.goes_on.notify_one();
+        }
+        finished(update)
+    })
+    .await;
+    let at = |wanted: fn(&Update) -> bool| {
+        updates
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("{updates:#?}"))
+    };
     let browsed = at(|update| {
         matches!(
             update,
@@ -2373,7 +2392,7 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
             }
         )
     });
-    let after = at(|update| *update == Update::Live(Live::Text("Found.".into())));
+    let after = at(found);
     let whole = at(|update| {
         matches!(update, Update::Saved { event: Event::Assistant { text, .. }, .. }
             if text == "Looking.Found.")
@@ -2597,6 +2616,518 @@ async fn a_run_that_waits_for_an_answer_does_not_move() {
         format!("{refused:#}").contains("Answer its question first"),
         "{refused:#}"
     );
+}
+
+#[tokio::test]
+async fn malformed_copilot_names_never_start_a_run_or_replace_its_model() {
+    let fixture = Fixture::new([reply(&[says("Hello.")])]).await;
+    let service = &fixture.service;
+    let run = fixture.start("Hello").await;
+    until(service, &run, finished).await;
+    for model in [" copilot/ ", "copilot/a/b", "copilot/gpt test"] {
+        assert!(
+            service
+                .create_run(fixture.workspace.path(), model, "Hi")
+                .await
+                .is_err()
+        );
+        assert!(service.set_run_model(&run.id, model).await.is_err());
+    }
+    assert_eq!(now(service, &run).await.model, run.model);
+    assert_eq!(fixture.http.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn copilot_fable_keeps_the_chosen_effort_across_session_renewal() {
+    let fixture = Fixture::new([
+        MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "old-session"),
+        MockHttpResponse::success(r#"{"token":"new-session","expires_at":4102444800}"#),
+        MockHttpResponse::success_typed(concat!(
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}]}\n\n",
+            "data: {\"id\":\"r\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: [DONE]\n\n"
+        ), "text/event-stream"),
+    ]).await;
+    std::fs::write(fixture.home.path().join("copilot.json"), json!({
+        "access_token":"old-session", "refresh_token":"private-grant", "expires_at":4102444800_i64
+    }).to_string()).unwrap();
+    fixture
+        .service
+        .set_defaults(&Defaults {
+            effort: Some("xhigh".into()),
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = fixture
+        .service
+        .create_run(fixture.workspace.path(), "copilot/claude-fable-5.2", "yo")
+        .await
+        .unwrap();
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(
+        status(&fixture.service, &run).await,
+        Status::Done,
+        "{updates:?}"
+    );
+    assert!(saved(&updates).iter().any(|event| matches!(event, Event::Assistant { native, text, .. } if text == "Hi" && native["origin"]["provider"] == "copilot")));
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(
+        requests[1].uri,
+        "https://api.github.com/copilot_internal/v2/token"
+    );
+    assert_eq!(requests[1].headers["authorization"], "token private-grant");
+    for (index, token) in [(0, "old-session"), (2, "new-session")] {
+        let request = &requests[index];
+        assert_eq!(
+            request.uri,
+            "https://api.githubcopilot.com/chat/completions"
+        );
+        assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
+        let data = body(request);
+        assert_eq!(data["model"], "claude-fable-5.2");
+        assert_eq!(data["reasoning_effort"], "xhigh");
+        assert!(data.get("reasoning").is_none());
+    }
+    let shown = format!("{updates:?}{:?}", fixture.failures());
+    for secret in ["private-grant", "old-session", "new-session"] {
+        assert!(!shown.contains(secret));
+    }
+}
+
+async fn copilot_run(fixture: &Fixture, model: &str, prompt: &str) -> Run {
+    std::fs::write(fixture.home.path().join("copilot.json"), json!({
+        "access_token":"session-only", "refresh_token":"private-grant", "expires_at":4102444800_i64
+    }).to_string()).unwrap();
+    fixture
+        .service
+        .create_run(fixture.workspace.path(), model, prompt)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn copilot_uses_its_own_session_for_tools_review_and_follow_up() {
+    let fixture = Fixture::new([
+        asks("c1"),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"No log was requested."}"#,
+        )]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    fixture
+        .service
+        .set_defaults(&Defaults {
+            effort: Some("high".into()),
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Say hello").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    assert_eq!(
+        status(&fixture.service, &run).await,
+        Status::Done,
+        "{updates:?}"
+    );
+    assert_eq!(answers(&updates)[0].1, Answer::No);
+    assert_eq!(times_run(&fixture), 0);
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.uri, "https://api.githubcopilot.com/responses");
+        assert_eq!(request.headers["authorization"], "Bearer session-only");
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+        let data = body(request);
+        assert_eq!(data["model"], "gpt-5.3-codex");
+        assert!(data.get("reasoning_effort").is_none());
+        assert!(!data.to_string().contains("private-grant"));
+    }
+    for agent in [&requests[0], &requests[2]] {
+        assert_eq!(body(agent)["reasoning"]["effort"], "high");
+    }
+    assert!(body(&requests[1]).get("reasoning").is_none());
+    assert_eq!(
+        body(&requests[0])["context_management"][0]["type"],
+        "compaction"
+    );
+    assert!(body(&requests[1]).get("context_management").is_none());
+    assert_eq!(body(&requests[1])["text"]["format"]["type"], "json_schema");
+    assert!(
+        body(&requests[2])["input"]
+            .to_string()
+            .contains("function_call_output")
+    );
+    for secret in ["private-grant", "session-only"] {
+        assert!(!format!("{updates:?}").contains(secret));
+    }
+}
+
+#[tokio::test]
+async fn copilot_web_requests_are_reviewed_and_isolated_from_the_conversation() {
+    let url = "https://one.test/article";
+    let fixture = Fixture::new([
+        reply(&[
+            calls("s", "web_search", json!({"query":"public fact"})),
+            calls("o", "web_open", json!({"url":url})),
+            calls("u", "web_search", json!({"query":"another fact"})),
+            calls("extra", "web_open", json!({"url":url})),
+        ]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched(
+                "ws_private",
+                json!({"type":"search","sources":[{"type":"url","url":url}]}),
+            ),
+            says("Verified fact."),
+        ]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched("ws_private", json!({"type":"open_page","url":url})),
+            says("Page text."),
+        ]),
+        reviewed("allow", "Public."),
+        reply(&[says("Unsupported guess.")]),
+        reviewed("allow", "Public."),
+        reply(&[
+            searched("ws1", json!({"type":"open_page","url":url})),
+            searched(
+                "ws2",
+                json!({"type":"open_page","url":"https://other.test/"}),
+            ),
+            says("Another page."),
+        ]),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = copilot_run(
+        &fixture,
+        runner_core::copilot::DEFAULT_MODEL,
+        "private conversation",
+    )
+    .await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 10, "{updates:?}");
+    for (index, query) in [(2, "public fact"), (4, url), (6, "another fact"), (8, url)] {
+        let request = &requests[index];
+        assert_eq!(request.uri, "https://api.githubcopilot.com/responses");
+        assert_eq!(request.headers["authorization"], "Bearer session-only");
+        let data = body(request);
+        assert_eq!(
+            data["tools"],
+            json!([{"type":"web_search","external_web_access":true}])
+        );
+        assert_eq!(data["max_tool_calls"], 1);
+        assert!(data["input"].to_string().contains(query));
+        assert!(!data.to_string().contains("private conversation"));
+        assert!(data.get("context_management").is_none());
+    }
+    assert!(result(&updates, "s").1.contains(url));
+    assert!(result(&updates, "o").1.contains("Page text."));
+    assert_eq!(result(&updates, "u").0, ToolStatus::Error);
+    assert_eq!(result(&updates, "extra").0, ToolStatus::Error);
+    for private in ["Unsupported guess.", "Another page.", "ws_private"] {
+        assert!(!format!("{updates:?}").contains(private));
+    }
+}
+
+#[tokio::test]
+async fn copilot_replays_native_compaction_and_retries_a_rejected_option_only_once() {
+    let condensed = json!({"type":"compaction","id":"cmp_1","encrypted_content":"sealed"});
+    let fixture = Fixture::new([
+        reply(&[
+            condensed,
+            calls("c1", "read_file", json!({"path":"missing"})),
+        ]),
+        MockHttpResponse::error(
+            http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"message":"Unsupported parameter: context_management"}}"#,
+        ),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Old task").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3, "{updates:?}");
+    let mut original = body(&requests[1]);
+    assert!(
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("context_management")
+            .is_some()
+    );
+    assert_eq!(original, body(&requests[2]));
+    assert!(!original["input"].to_string().contains("Old task"));
+    assert_eq!(sent(&requests[2], "compaction").len(), 1);
+    assert_eq!(sent(&requests[2], "function_call_output").len(), 1);
+}
+
+#[tokio::test]
+async fn copilot_does_not_retry_with_duplicate_history_after_compaction() {
+    let fixture = Fixture::new([
+        reply(&[
+            json!({"type":"compaction","id":"cmp_1","encrypted_content":"sealed"}),
+            calls("c1", "read_file", json!({"path":"missing"})),
+        ]),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#),
+    ]).await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Old task").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 2, "{updates:?}");
+    assert_eq!(sent(&requests[1], "compaction").len(), 1);
+    assert_eq!(sent(&requests[1], "function_call_output").len(), 1);
+}
+
+#[tokio::test]
+async fn copilot_recovers_when_switching_to_a_smaller_window() {
+    let fixture = Fixture::new([
+        reply(&[says("Original answer.")]),
+        MockHttpResponse::error(http_client::StatusCode::BAD_REQUEST,
+            r#"{"error":{"code":"context_length_exceeded","message":"Your input exceeds the context window of this model."}}"#),
+        reply(&[says("Recovered.")]),
+    ]).await;
+    let prompt = format!(
+        "Original task {} omitted middle {} last line",
+        "x".repeat(3000),
+        "y".repeat(3000)
+    );
+    let run = copilot_run(&fixture, "gpt-test", &prompt).await;
+    let service = &fixture.service;
+    until(service, &run, finished).await;
+    service
+        .set_run_model(&run.id, runner_core::copilot::DEFAULT_MODEL)
+        .await
+        .unwrap();
+    service
+        .send_message(&run.id, "Please finish.")
+        .await
+        .unwrap();
+    let updates = until(service, &run, |u| ended(u, 5)).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3, "{updates:?}");
+    assert!(
+        body(&requests[1])["input"]
+            .to_string()
+            .contains("omitted middle")
+    );
+    let retry = body(&requests[2])["input"].to_string();
+    assert!(retry.contains("Please finish.") && retry.contains("Original answer."));
+    assert!(!retry.contains("omitted middle"));
+    assert!(saved(&updates).iter().any(|e| matches!(
+        e,
+        Event::Assistant {
+            compacted: true,
+            ..
+        }
+    )));
+}
+
+fn chat(text: &str, tokens: u64) -> MockHttpResponse {
+    let delta =
+        json!({"id":"r","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]});
+    let stop = json!({"id":"r","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],
+        "usage":{"prompt_tokens":tokens,"completion_tokens":1,"total_tokens":tokens+1}});
+    MockHttpResponse::success_typed(
+        format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+        "text/event-stream",
+    )
+}
+
+#[tokio::test]
+async fn a_copilot_run_can_delegate_to_opus_before_rig_lists_it() {
+    let child = "copilot/claude-opus-5.6";
+    let mut http = Script::new(
+        [
+            reply(&[
+                calls(
+                    "review",
+                    "subagent",
+                    json!({"description":"review", "task":"Check it.", "model":child, "effort":"xhigh"}),
+                ),
+                calls("wait", "wait_for_subagents", json!({})),
+            ]),
+            chat("Checked.", 100),
+            reply(&[says("Done.")]),
+        ],
+        &[],
+    );
+    http.copilot = RecordingHttpClient::new(
+        json!({"data":[
+            {"id":"gpt-5.3-codex", "capabilities":{"type":"chat"}},
+            {"id":"claude-opus-5.6", "capabilities":{"type":"chat"}}
+        ]})
+        .to_string(),
+    );
+    let fixture = Fixture::wrapped(http, |http| http).await;
+    let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Ask Opus.").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3, "{updates:?}");
+    assert!(body(&requests[0])["tools"].to_string().contains(child));
+    assert_eq!(body(&requests[1])["model"], "claude-opus-5.6");
+    assert_eq!(body(&requests[1])["reasoning_effort"], "xhigh");
+    assert_eq!(body(&requests[2])["model"], "gpt-5.3-codex");
+    assert!(body(&requests[2])["input"].to_string().contains("Checked."));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.headers["authorization"] == "Bearer session-only")
+    );
+}
+
+#[tokio::test]
+async fn a_chatgpt_run_can_start_and_resume_a_copilot_subagent() {
+    let model = "copilot/claude-fable-5.2";
+    let hand = |id, effort: &str| {
+        calls(
+            id,
+            "subagent",
+            json!({"description":"review", "task":"Check the window.", "model":model, "effort":effort}),
+        )
+    };
+    let command = json!({"command":"echo ran >> log", "justification":"May I?",
+        "sandbox_permissions":"require_escalated"});
+    let delta = json!({"id":"r", "choices":[{"index":0, "delta":{"role":"assistant", "tool_calls":[{
+        "index":0, "id":"write", "type":"function", "function":{"name":"shell", "arguments":command.to_string()}
+    }]}}]});
+    let stop = json!({"id":"r", "choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+    let mut http = Script::new(
+        [
+            reply(&[
+                hand("bad", "low"),
+                hand("review", "xhigh"),
+                calls("wait", "wait_for_subagents", json!({})),
+            ]),
+            MockHttpResponse::success_typed(
+                format!("data: {delta}\n\ndata: {stop}\n\ndata: [DONE]\n\n"),
+                "text/event-stream",
+            ),
+            reviewed("deny", "No log was requested."),
+            chat("I checked the window.", 100),
+            reply(&[says("Done.")]),
+            chat("Checked again.", 150),
+        ],
+        &[takes(&["text"])],
+    );
+    http.copilot = RecordingHttpClient::new(json!({"data":[{
+        "id":"claude-fable-5.2", "capabilities":{"type":"chat", "supports":{"reasoning_effort":["high","xhigh"]}}
+    }]}).to_string());
+    let mut fixture = Fixture::wrapped(http, |http| http).await;
+    let run = copilot_run(&fixture, "gpt-test", "Have Copilot review the window.").await;
+    let updates = until(&fixture.service, &run, finished).await;
+    let (status, why) = result(&updates, "bad");
+    assert_eq!(status, ToolStatus::Error);
+    assert!(why.contains("high, xhigh"), "{why}");
+    let events = saved(&updates);
+    assert!(events.iter().any(|event| matches!(event, Event::ToolResult {
+        call_id, status: ToolStatus::Running, subagent: Some(choice), ..
+    } if call_id == "review" && choice.model == model && choice.effort.as_deref() == Some("xhigh"))));
+    assert!(events.iter().any(|event| matches!(event, Event::Reported { text, .. } if text.contains("I checked the window."))), "{events:?}");
+    assert_eq!(times_run(&fixture), 0);
+    assert_eq!(fixture.http.models.requests().len(), 1);
+    assert_eq!(fixture.http.copilot.requests().len(), 1);
+
+    restart(&mut fixture).await;
+    fixture
+        .service
+        .message_subagent(&run.id, "review", "Check again.")
+        .await
+        .unwrap();
+    until(&fixture.service, &run, |u| {
+        ended(u, events.len() as i64 + 1)
+    })
+    .await;
+    assert_eq!(now(&fixture.service, &run).await.model, "gpt-test");
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 6);
+    let parent = body(&requests[0]);
+    let menu = parent["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "subagent")
+        .unwrap();
+    assert_eq!(
+        menu["parameters"]["properties"]["model"]["enum"],
+        json!(["gpt-test", model])
+    );
+    assert!(is_review(&requests[2]));
+    for at in [0, 2, 4] {
+        assert_eq!(body(&requests[at])["model"], "gpt-test");
+        assert_eq!(
+            requests[at].headers["authorization"],
+            format!("Bearer {TOKEN}")
+        );
+    }
+    for at in [1, 3, 5] {
+        let request = &requests[at];
+        assert_eq!(
+            request.uri,
+            "https://api.githubcopilot.com/chat/completions"
+        );
+        assert_eq!(request.headers["authorization"], "Bearer session-only");
+        assert!(!request.headers.contains_key("chatgpt-account-id"));
+        let child = body(request);
+        assert_eq!(child["model"], "claude-fable-5.2");
+        assert_eq!(child["reasoning_effort"], "xhigh");
+    }
+    assert!(
+        body(&requests[5])["messages"]
+            .to_string()
+            .contains("I checked the window.")
+    );
+}
+
+#[tokio::test]
+async fn copilot_chat_condenses_locally_and_a_provider_switch_restores_the_original() {
+    let fixture = Fixture::new([
+        chat("First answer", 90_000),
+        chat("Second answer", 100),
+        reply(&[says("Done.")]),
+    ])
+    .await;
+    let prompt = format!(
+        "Original task {} omitted middle {} last line",
+        "x".repeat(3000),
+        "y".repeat(3000)
+    );
+    let run = copilot_run(&fixture, "copilot/claude-test", &prompt).await;
+    let service = &fixture.service;
+    let updates = until(service, &run, finished).await;
+    assert!(
+        saved(&updates).iter().any(|e| matches!(
+            e,
+            Event::Assistant {
+                compacted: true,
+                ..
+            }
+        )),
+        "{updates:?}"
+    );
+    service.send_message(&run.id, "Continue.").await.unwrap();
+    until(service, &run, |u| ended(u, 6)).await;
+    let history = body(&fixture.http.requests()[1])["messages"].to_string();
+    for term in [
+        "Original task",
+        "last line",
+        "First answer",
+        "Continue.",
+        "Earlier steps condensed",
+    ] {
+        assert!(history.contains(term), "{term}");
+    }
+    assert!(!history.contains("omitted middle"));
+    service.set_run_model(&run.id, "gpt-test").await.unwrap();
+    service.send_message(&run.id, "Finish.").await.unwrap();
+    until(service, &run, |u| ended(u, 9)).await;
+    let history = body(&fixture.http.requests()[2])["input"].to_string();
+    assert!(history.contains("omitted middle"));
+    assert!(!history.contains("Earlier steps condensed"));
 }
 
 /// A streamed Messages reply containing either text or one shell call.
@@ -3171,6 +3702,12 @@ async fn claude_import_copies_history_once_and_waits_for_a_new_message() {
 async fn claude_import_can_continue_without_the_old_project() {
     let fixture = Fixture::new([]).await;
     let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            model: Some(runner_core::Provider::Copilot.default_model().into()),
+            ..Defaults::default()
+        })
+        .unwrap();
     let projects = fixture.workspace.path();
     let dir = projects.join("-gone");
     std::fs::create_dir(&dir).unwrap();
@@ -3188,6 +3725,7 @@ async fn claude_import_can_continue_without_the_old_project() {
             .is_err()
     );
     let run = service.import_claude(&session, None).await.unwrap();
+    assert_eq!(run.model, runner_core::claude::DEFAULT_MODEL);
     assert!(run.plain && Path::new(&run.workspace).is_dir());
     assert_eq!(status(service, &run).await, Status::Done);
     assert!(fixture.http.requests().is_empty());
@@ -3776,7 +4314,7 @@ async fn a_paused_claude_search_resumes_from_its_native_blocks() {
 }
 
 #[tokio::test]
-async fn claude_subagents_use_the_same_plan_and_their_own_session() {
+async fn claude_subagents_use_their_own_session() {
     let child_model = "claude-opus-4-7";
     let models = json!({"data":[
         {"id":runner_core::claude::DEFAULT_MODEL,"max_input_tokens":200_000,"max_tokens":32_000},
@@ -3806,7 +4344,7 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
             .all(|q| q.headers["authorization"] == "Bearer claude-only"
                 && q.uri.ends_with("/messages?beta=true"))
     );
-    assert!(fixture.http.models.requests().is_empty());
+    assert_eq!(fixture.http.models.requests().len(), 1);
     let parent = body(&requests[0]);
     assert_eq!(parent["max_tokens"], 32_000);
     assert_eq!(
@@ -3821,7 +4359,7 @@ async fn claude_subagents_use_the_same_plan_and_their_own_session() {
         .unwrap();
     assert_eq!(
         menu["input_schema"]["properties"]["model"]["enum"],
-        json!([runner_core::claude::DEFAULT_MODEL, child_model])
+        json!(["gpt-test", runner_core::claude::DEFAULT_MODEL, child_model])
     );
     let child = requests
         .iter()

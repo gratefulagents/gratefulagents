@@ -12,6 +12,7 @@ use runner_core::event::{
     unread,
 };
 use runner_core::github::{self, GitHub};
+use runner_core::model::ModelChoice;
 use runner_core::picture::{Picture, Pictures};
 use runner_core::project::{Action as ProjectAction, Project};
 use runner_core::{ByProvider, Provider, RejectedToken};
@@ -55,6 +56,7 @@ struct State {
     github: Option<GitHub>,
     slack: slack::Status,
     limits: ByProvider<Option<Allowance>>,
+    models: ByProvider<Vec<ModelChoice>>,
     runs: HashMap<String, Entry>,
     /// A deleted run's token must never name another run.
     retired: HashSet<String>,
@@ -201,6 +203,10 @@ impl Memory {
 
     pub(crate) fn set_limits(&self, provider: Provider, limits: Allowance) {
         self.shared.lock().limits[provider] = Some(limits);
+    }
+
+    pub(crate) fn set_models(&self, provider: Provider, models: Vec<ModelChoice>) {
+        self.shared.lock().models[provider] = models;
     }
 
     /// Whether the runner of `run` waits for what the user does next.
@@ -802,6 +808,7 @@ impl Server for Memory {
     }
 
     async fn push_login(&self, provider: Provider, login: PushLogin) -> Result<LoginStatus> {
+        login.check(provider)?;
         self.shared.lock().login[provider] = Some(login);
         self.login(provider).await
     }
@@ -822,7 +829,13 @@ impl Server for Memory {
     /// As it was given, for no provider is asked here.
     async fn limits(&self, provider: Provider) -> Result<Allowance> {
         let state = self.shared.lock();
-        state.access_token(provider, None)?;
+        if provider == Provider::Copilot {
+            if state.login[provider].is_none() {
+                return Err(Error::new(Code::SignedOut, "No GitHub Copilot sign-in."));
+            }
+        } else {
+            state.access_token(provider, None)?;
+        }
         let limits = state.limits[provider].clone();
         limits.ok_or_else(|| Error::new(Code::Unavailable, "The provider did not say."))
     }
@@ -902,6 +915,15 @@ impl Server for Memory {
         if config.model.is_empty() {
             config.model = runner_core::chatgpt::DEFAULT_MODEL.into();
         }
+        let personal = tokens
+            .personal
+            .as_ref()
+            .map_or(state.slack.personal == Some(true), |token| {
+                !token.is_empty()
+            });
+        if personal || tokens.personal.is_some() {
+            config.commanders.clear();
+        }
         state.slack = slack::Status {
             version: version + 1,
             managed: false,
@@ -916,14 +938,7 @@ impl Server for Memory {
             config: Some(config),
             has_user_token: !tokens.remove_user
                 && (state.slack.has_user_token || !tokens.user.is_empty()),
-            personal: Some(
-                tokens
-                    .personal
-                    .as_ref()
-                    .map_or(state.slack.personal == Some(true), |token| {
-                        !token.is_empty()
-                    }),
-            ),
+            personal: Some(personal),
             workspace: check.workspace,
             app_id: check.app_id,
             bot_id: check.bot_id,
@@ -1478,6 +1493,15 @@ impl Server for Memory {
         }
     }
 
+    async fn runner_models(&self, provider: Provider, runner: &Runner) -> Result<Vec<ModelChoice>> {
+        let mut state = self.shared.lock();
+        state.entry(&runner.run)?.leads(runner)?;
+        if state.access_token(provider, None).is_err() {
+            return Ok(Vec::new());
+        }
+        Ok(state.models[provider].clone())
+    }
+
     async fn runner_token(
         &self,
         provider: Provider,
@@ -1493,6 +1517,7 @@ impl Server for Memory {
                 .as_ref()
                 .map_or(&entry.run.model, |(model, _)| model),
         ) != provider
+            && !subagents::uses(&entry.events, provider)
         {
             return Err(Error::new(
                 Code::Forbidden,

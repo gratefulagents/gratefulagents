@@ -127,6 +127,30 @@ impl Runs {
         run.ok_or_else(|| Error::new(Code::NotFound, "This run is no longer on your Mac."))
     }
 
+    async fn accounts(&self) -> ByProvider<bool> {
+        let checks = Provider::ALL.map(async |p| (p, self.service.check_signed_in(p).await));
+        let mut available = ByProvider::default();
+        for (provider, signed_in) in join_all(checks).await {
+            available[provider] = signed_in;
+        }
+        available
+    }
+
+    /// A phone may still show the models from before the user signed out.
+    /// Leave the message in the composer rather than start a doomed turn.
+    async fn require_sign_in(&self, model: &str) -> Result<()> {
+        if !model::valid_id(model) {
+            return Err(Error::new(Code::BadRequest, "Choose a model."));
+        }
+        let provider = Provider::for_model(model);
+        if self.service.check_signed_in(provider).await {
+            return Ok(());
+        }
+        let name = provider.name();
+        let message = format!("Sign in to {name} on your Mac, or choose another model.");
+        Err(Error::new(Code::SignedOut, message))
+    }
+
     /// Start `new` in `folder`, in a copy of that as it is now, or in none.
     async fn begin(&self, folder: Option<&Path>, new: NewRun) -> anyhow::Result<()> {
         let prompt = checked(folder, new.prompt)?;
@@ -231,16 +255,18 @@ impl Place for Runs {
     }
 
     async fn models(&self) -> Result<Models> {
-        let available = ByProvider::new(|provider| self.service.signed_in(provider));
-        if !available.chatgpt && !available.claude {
-            let message = "Sign in to ChatGPT or Claude Code in gratefulagents on your Mac first.";
+        let available = self.accounts().await;
+        if !available.any() {
+            let message = "Sign in to ChatGPT, Claude Code, or GitHub Copilot \
+                           in gratefulagents on your Mac first.";
             return Err(Error::new(Code::SignedOut, message));
         }
         let defaults = self.service.defaults().map_err(failed)?;
-        let model = self.service.available_model(defaults.model()).to_owned();
+        let model = Service::model_with(defaults.model(), |p| available[p]).to_owned();
         // Listing them goes on if it takes longer, and is done the next time.
         let service = self.service.clone();
-        let listing = tokio::spawn(async move { service.models().await });
+        let accounts = available.clone();
+        let listing = tokio::spawn(async move { service.list_available(&accounts, false).await });
         let listed = match tokio::time::timeout(LISTING, listing).await {
             Ok(Ok(Ok(listed))) => listed,
             _ => Vec::new(),
@@ -267,6 +293,7 @@ impl Place for Runs {
         if there().await? {
             return Ok(());
         }
+        self.require_sign_in(&new.model).await?;
         let runs = self.service.0.db.runs().await.map_err(failed)?;
         let mut folders = used(&runs).into_iter();
         let folder = folders.find(|folder| folder.map(short) == new.folder);
@@ -304,7 +331,8 @@ impl Place for Runs {
     }
 
     async fn send(&self, run: &str, message: Message) -> Result<()> {
-        self.run(run).await?;
+        let now = self.run(run).await?;
+        self.require_sign_in(&now.model).await?;
         let sent = self.service.send_message(run, message).await;
         sent.map_err(refused)
     }
@@ -431,8 +459,9 @@ impl Place for Runs {
     }
 
     async fn usage(&self) -> Vec<(Provider, Result<Allowance>)> {
+        let available = self.accounts().await;
         let mine = Provider::ALL.into_iter();
-        let mine = mine.filter(|provider| self.service.signed_in(*provider));
+        let mine = mine.filter(|provider| available[*provider]);
         let used = mine.map(async |provider| {
             let used = self.service.limits(provider).await;
             (provider, used.map_err(refused))

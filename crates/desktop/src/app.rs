@@ -240,6 +240,8 @@ pub struct App {
     /// What is known of each plan.
     pub(crate) plans: Plans,
     pub(crate) settings: crate::accounts::Settings,
+    #[cfg(target_os = "macos")]
+    pub(crate) share: Option<crate::computer::Share>,
     sign_in: SignIn,
     /// What the user is told of runs while away.
     pub(crate) notices: Notices,
@@ -394,6 +396,8 @@ impl App {
                 },
             ),
         ];
+        #[cfg(target_os = "macos")]
+        cx.set_global(crate::computer::Limit(runs.service().computer_use()));
         let mut this = Self {
             runs,
             list: Vec::new(),
@@ -453,6 +457,8 @@ impl App {
             mentions: Mentions::default(),
             plans: Plans::default(),
             settings: crate::accounts::Settings::default(),
+            #[cfg(target_os = "macos")]
+            share: None,
             sign_in: SignIn::Idle,
             notices,
             error: None,
@@ -581,6 +587,9 @@ impl App {
 
     /// Draw again if a time that is shown has changed.
     fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.panel_tells(cx) && self.opened.is_none() && self.output.is_none() {
+            self.refresh_pulls(cx);
+        }
         let at_work = self
             .shown_run(cx)
             .is_some_and(|run| run.status == Status::Running);
@@ -663,6 +672,10 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         self.mentions = Mentions::default();
+        #[cfg(target_os = "macos")]
+        {
+            self.share = None;
+        }
         let left = self.unsent.here();
         let comments = self.turn_drafts(run.clone(), window, cx);
         self.keep_view(cx);
@@ -869,10 +882,18 @@ impl App {
             None => text,
         };
         let message = Message { text, images };
+        #[cfg(target_os = "macos")]
+        if self.share.is_some() && !self.window_ready(&message, window, cx) {
+            return;
+        }
         // A message to look for if its reply is lost: the run, what it had
         // saved, and how many of the same were waiting.
         let mut lookout = None;
         let work = match &self.shown {
+            #[cfg(target_os = "macos")]
+            _ if self.share.is_some() || self.automatic_desktop(cx) => {
+                self.send_window(message.clone(), cx)
+            }
             Some(shown) => {
                 let run = shown.read(cx).run.clone();
                 let wanted = said(message.text.trim(), message.images.len());
@@ -1007,6 +1028,10 @@ impl App {
     }
 
     fn switch_place(&mut self, place: Place, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.share = None;
+        }
         self.place = place;
         self.read_limits(cx);
         if self.place == Place::Cloud {
@@ -1020,6 +1045,10 @@ impl App {
     }
 
     pub(crate) fn show_page(&mut self, title: &'static str, page: AnyView, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            self.share = None;
+        }
         self.page = Some((title, page));
         self.finder = None;
         cx.notify();
@@ -1243,7 +1272,7 @@ impl App {
         }
     }
 
-    /// With just one subscription, offer its default for new runs. A saved
+    /// Fall back to an available subscription for new runs only. A saved
     /// run always keeps its original model, including after signing out.
     pub(crate) fn new_model(&self) -> &str {
         if self.place == Place::Cloud
@@ -1276,6 +1305,10 @@ impl App {
 
     /// Whether there is something to send, and nothing it has to wait for.
     pub(crate) fn sends(&self, cx: &gpui_kit::App) -> bool {
+        #[cfg(target_os = "macos")]
+        if matches!(self.share, Some(crate::computer::Share::Picking { .. })) {
+            return false;
+        }
         let home = self.shown.is_none();
         let comments = self.review.as_ref().filter(|_| !home);
         let comments = comments.is_some_and(|review| !review.read(cx).comments.is_empty());
@@ -1296,8 +1329,9 @@ impl App {
         cx: &mut Context<Self>,
     ) {
         match provider {
-            Provider::ChatGpt => self.start_sign_in(SignInMethod::Browser, cx),
+            Provider::ChatGpt => self.start_sign_in(provider, SignInMethod::Browser, cx),
             Provider::Claude => self.start_claude(window, cx),
+            Provider::Copilot => self.start_sign_in(provider, SignInMethod::DeviceCode, cx),
         }
     }
 
@@ -1344,16 +1378,21 @@ impl App {
         self.wait_for_sign_in(Provider::Claude, work, None, cx);
     }
 
-    pub(crate) fn start_sign_in(&mut self, method: SignInMethod, cx: &mut Context<Self>) {
+    pub(crate) fn start_sign_in(
+        &mut self,
+        provider: Provider,
+        method: SignInMethod,
+        cx: &mut Context<Self>,
+    ) {
         self.page = None;
-        self.settings.problem[Provider::ChatGpt] = None;
-        let login = self.runs.service().login(Provider::ChatGpt).clone();
+        self.settings.problem[provider] = None;
+        let login = self.runs.service().login(provider).clone();
         let (sender, prompts) = tokio::sync::mpsc::unbounded_channel();
         let work = tokio::spawn(async move {
             let shown = move |prompt| drop(sender.send(prompt));
             login.sign_in(method, shown).await
         });
-        self.wait_for_sign_in(Provider::ChatGpt, work, Some(prompts), cx);
+        self.wait_for_sign_in(provider, work, Some(prompts), cx);
     }
 
     fn wait_for_sign_in(
@@ -1472,6 +1511,7 @@ impl App {
                     None => "Sign in to start",
                     Some(Provider::Claude) => "This run uses Claude Code",
                     Some(Provider::ChatGpt) => "This run uses ChatGPT",
+                    Some(Provider::Copilot) => "This run uses GitHub Copilot",
                 };
                 let description = match (&self.cloud.server, required) {
                     (Some(_), _) => {
@@ -1479,32 +1519,35 @@ impl App {
                     }
                     (None, Some(_)) => "Sign in to continue this run on this computer.",
                     (None, None) => {
-                        "Sign in with either plan. Add the other in Settings. \
-                                     Your sign-ins stay on this computer."
+                        "Choose a subscription. You can add more in Settings. \
+                         Your sign-ins stay on this computer."
                     }
                 };
                 let mut actions = actions;
-                if required != Some(Provider::Claude) {
-                    let browser = Button::new("sign-in")
-                        .primary()
-                        .label("Sign in with ChatGPT")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_sign_in(SignInMethod::Browser, cx)
+                for provider in Provider::ALL {
+                    if required.is_some_and(|p| p != provider) {
+                        continue;
+                    }
+                    let button = match provider {
+                        Provider::ChatGpt => Button::new("sign-in").primary(),
+                        Provider::Claude => Button::new("sign-in-claude").outline(),
+                        Provider::Copilot => Button::new("sign-in-copilot").outline(),
+                    };
+                    let button = button
+                        .label(format!("Sign in with {}", provider.name()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.add_account(provider, window, cx)
                         }));
-                    let device = Button::new("use-code")
-                        .outline()
-                        .label("Use a ChatGPT device code")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.start_sign_in(SignInMethod::DeviceCode, cx)
-                        }));
-                    actions = actions.child(browser).child(device);
-                }
-                if required != Some(Provider::ChatGpt) {
-                    let claude = Button::new("sign-in-claude")
-                        .outline()
-                        .label("Sign in with Claude Code")
-                        .on_click(cx.listener(|this, _, window, cx| this.start_claude(window, cx)));
-                    actions = actions.child(claude);
+                    actions = actions.child(button);
+                    if provider == Provider::ChatGpt {
+                        let device = Button::new("use-code")
+                            .outline()
+                            .label("Use a ChatGPT device code")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_sign_in(provider, SignInMethod::DeviceCode, cx)
+                            }));
+                        actions = actions.child(device);
+                    }
                 }
                 // A different subscription is an explicit choice, never a
                 // silent change to an existing conversation.
@@ -1778,6 +1821,13 @@ impl App {
         let doing = run
             .filter(|_| working)
             .map(|run| self.render_doing(run, cx));
+        #[cfg(target_os = "macos")]
+        let (share, access) = (
+            self.share_button(working || self.panel_shown, cx),
+            self.share_options(cx),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let (share, access): (Option<Button>, Option<Div>) = (None, None);
         let edge = match run.is_some_and(|run| run.asks) {
             true => theme.warning.opacity(0.5),
             false => theme.input,
@@ -1832,6 +1882,7 @@ impl App {
                                 false => theme.background,
                             })
                             .children(self.render_attached(cx))
+                            .children(access)
                             .child(self.render_field(cx).when(home, |this| this.min_h(px(64.))))
                             .child(
                                 h_flex()
@@ -1853,6 +1904,7 @@ impl App {
                                                 }),
                                             ),
                                     )
+                                    .children(share)
                                     .child(
                                         div().flex_1().min_w_0().overflow_hidden().children(doing),
                                     )

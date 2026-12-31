@@ -43,6 +43,8 @@ slack:
   idleMinutes: 720
   # Send channel replies without first asking the owner to review a draft.
   directReplies: false
+  # Privately ask about DMs and mentions. Requires Slack user events (docs/slack.md).
+  draftRuns: false
   # Allow the owner to start Slack Code channels, where members see the diff.
   code: false
 

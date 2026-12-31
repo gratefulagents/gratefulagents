@@ -282,13 +282,9 @@ impl Subagent {
         self.choice.as_ref()
     }
 
-    /// Waking one uses its saved choice, but a turn has only one sign-in.
-    /// An active turn still has the sign-in it started with.
-    pub fn needs_switch(&self, model: &str, at_work: bool) -> Option<Provider> {
-        let provider = Provider::for_model(&self.chosen()?.model);
-        (provider != Provider::for_model(model)
-            && !matches!(self.state(at_work), State::Working | State::Waiting))
-        .then_some(provider)
+    /// Only subagents from before choices were saved follow the run's model.
+    pub fn provider(&self, run_model: &str) -> Provider {
+        Provider::for_model(self.chosen().map_or(run_model, |choice| &choice.model))
     }
 
     /// Its saved choice, if it differs from what the run uses now.
@@ -929,9 +925,9 @@ mod tests {
     }
 
     #[test]
-    fn waking_a_subagent_needs_its_own_plan_but_not_the_same_model() {
+    fn waking_a_subagent_uses_its_own_sign_in() {
         let choice = Choice {
-            model: "claude-test".into(),
+            model: "copilot/claude-test".into(),
             effort: Some("low".into()),
         };
         let mut agents = fed(&[
@@ -940,14 +936,10 @@ mod tests {
             (theirs("a", Event::user("Look.")), None),
         ]);
         let one = agents.get("a").unwrap();
-        assert_eq!(one.needs_switch("gpt-test", true), None, "still working");
+        assert_eq!(one.provider("gpt-test"), super::Provider::Copilot);
         agents.saved(&theirs("a", finished(Outcome::Done)), None);
         let one = agents.get("a").unwrap();
-        assert_eq!(one.needs_switch("claude-other", false), None);
-        assert_eq!(
-            one.needs_switch("gpt-test", false),
-            Some(super::Provider::Claude)
-        );
+        assert_eq!(one.provider("claude-other"), super::Provider::Copilot);
     }
 
     #[test]
@@ -958,6 +950,10 @@ mod tests {
         .unwrap();
         let subagents = fed(&[(asked(&["a"]), None), (old, None)]);
         assert_eq!(subagents.get("a").unwrap().choice("owl", Some("low")), None);
+        assert_eq!(
+            subagents.get("a").unwrap().provider("owl"),
+            super::Provider::ChatGpt
+        );
     }
 
     #[test]

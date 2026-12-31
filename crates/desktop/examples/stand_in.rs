@@ -8,8 +8,8 @@
 //!
 //! - `away <seconds>`: answer nothing, as while the server restarts
 //! - `interrupt`: the latest run's pod goes away
-//! - `other [claude]`: sign the server in to another ChatGPT or Claude Code account
-//! - `forget [claude]`: the server loses that sign-in (ChatGPT by default)
+//! - `other [claude|copilot]`: sign the server in to another account (ChatGPT by default)
+//! - `forget [claude|copilot]`: the server loses that sign-in (ChatGPT by default)
 //! - `lose`: lose the reply to the next message sent
 //! - `lose-away <seconds>`: that, and then answer nothing for a while
 
@@ -19,9 +19,8 @@ use std::time::Duration;
 
 use api::testing::TestServer;
 use api::{PushLogin, Run, Runner, RunnerClient, Told};
-use runner_core::Provider::{ChatGpt, Claude};
-use runner_core::Store;
 use runner_core::event::{Answer, Call, Event, Live, Outcome, ToolStatus, said};
+use runner_core::{Provider, Store};
 use serde_json::json;
 
 #[tokio::main]
@@ -68,19 +67,25 @@ async fn main() -> anyhow::Result<()> {
                     server.ended(&runner, why).await;
                 }
             }
-            ["other"] | ["other", "claude"] => {
-                let provider = if words.len() == 1 { ChatGpt } else { Claude };
-                let other = PushLogin {
-                    access_token: format!("another-{}-account", provider.key()),
-                    refresh_token: format!("another-{}-refresh", provider.key()),
-                    id_token: None,
-                    expires_at: 4_102_444_800,
-                    account_id: Some("acct_other".into()),
-                };
-                server.client().push_login(provider, &other).await?;
+            ["other" | "forget", ..] if words.len() <= 2 => {
+                let key = words.get(1).copied().unwrap_or("chatgpt");
+                if let Some(provider) = Provider::ALL.into_iter().find(|p| p.key() == key) {
+                    if words[0] == "forget" {
+                        server.client().delete_login(provider).await?;
+                    } else {
+                        let other = PushLogin {
+                            access_token: format!("another-{key}-account"),
+                            refresh_token: format!("another-{key}-refresh"),
+                            id_token: None,
+                            expires_at: 4_102_444_800,
+                            account_id: Some("acct_other".into()),
+                        };
+                        server.client().push_login(provider, &other).await?;
+                    }
+                } else {
+                    println!("not a provider: {key}");
+                }
             }
-            ["forget"] => server.client().delete_login(ChatGpt).await?,
-            ["forget", "claude"] => server.client().delete_login(Claude).await?,
             ["lose"] => server.faults().lose_next_reply("/messages"),
             ["lose-away", seconds] => {
                 let seconds = seconds.parse().unwrap_or(10);

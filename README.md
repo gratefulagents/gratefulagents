@@ -1,7 +1,7 @@
 # gratefulagents
 
 Run coding agents side by side on your Mac or in your own Kubernetes cluster.
-Sign in with ChatGPT or Claude Code, give each run a task, then review the diff and commit.
+Sign in with ChatGPT, Claude Code or GitHub Copilot, give each run a task, then review the diff and commit.
 
 ## Install on a Mac with Apple silicon and macOS 12 or later
 
@@ -35,40 +35,72 @@ don’t come along. You can open and steer any worker directly.
 If you run your own cluster, update all server replicas and runners before using
 project conversations. Older versions treat them like ordinary runs.
 
-## Ask about a Mac window
+## Use your Mac across apps
 
 On macOS 15.2 or later, choose **This Mac** and a model that can see images.
-Type a request in the usual message box. No microphone or separate sign-in
-is needed. For example:
+To skip the picker, turn on **Settings → Computer Use → Automatic desktop
+access** once. This also enables **Desktop sharing**. Use **Set Up…** to allow
+gratefulagents under **Privacy & Security → Screen & System Audio Recording**,
+then quit and reopen it. For control, also allow **Accessibility**.
+
+Now just type what you want. The reviewer checks your request before the
+app shares any images, then checks each input, including shortcuts and the
+exact text to type. It can allow or deny the action, or ask you if it’s
+unclear or hard to undo. Opening an app by name doesn’t share your screen.
+Automatic access is off by default and applies only to messages you send
+from the Mac app to start a turn, not queued messages, phone requests,
+Slack or scheduled runs. Turning it off stops an automatic share.
+
+To choose what to share yourself, click **Share Screen** beside the message
+box. This overrides automatic access for that turn:
+
+- **Desktop** lets the agent work across apps and displays without a window
+  picker. First turn on **Settings → Computer Use → Desktop sharing**.
+  Allow Screen Recording as above. No audio is captured. With Desktop selected,
+  **Send** shares your desktop for this turn, starting on the main display.
+- **One window** opens the Mac picker when you send. This works without
+  Screen Recording. Cancel the picker to keep your draft without sending it.
+  Sharing one window never gives access to the desktop.
+
+**Test Desktop** or **Test Window** in Settings checks one image locally
+and discards it without contacting a model.
+If you’re starting in a separate copy, send your Mac request after the copy
+is ready. The first message that creates the copy doesn’t offer automatic access.
+
+You can also just type a request and let the agent ask to share. No
+microphone or separate sign-in is needed. For example:
 
 - “Show me where to change the zoom in Preview. Point to it without clicking.”
+- “Compare the totals in Numbers and the PDF in Preview on my other display.”
 - “Open Calculator and use its buttons to work out 84 × 19. Check the display.”
 - “Preview how you’d do this in my app, without sending any input.”
 
-Confirm the app to open, if needed. When the agent asks to see a window,
-choose it in the macOS picker. **Guide only** lets the agent look and draw
-on the window, but not send input. Control also lets it click, drag, scroll,
-type and use keyboard shortcuts. It tries to leave your pointer alone.
-macOS may ask you to allow Accessibility for gratefulagents. The reviewer
-checks input against the window. You confirm the exact text before typing,
-and shortcuts such as Return and ⌘W need your approval.
+**Guide only** lets the agent look and draw, but not send input. **Allow
+control** also lets it click, drag, scroll, type and use keyboard shortcuts.
+Control needs Accessibility permission. Turn off **Offer control when sharing**
+to limit sharing to guidance. The reviewer checks input against the image.
+With manual sharing, opening an app by name, typing the exact text and
+shortcuts such as Return and ⌘W need your approval.
 
 **Hide private information first.** The selected window, even when covered,
-goes to the run’s provider for the agent and its reviewer. The agent gets a
+or app windows on any connected display can go to the run’s provider for the
+agent and its reviewer. Desktop sharing includes windows behind gratefulagents.
+It excludes gratefulagents itself, the Dock, menus and recognized password
+and security apps. This does not hide secrets in ordinary apps. The agent gets a
 fresh picture after each step, not a recording. Pictures and the text of a
 typing action aren’t saved in the chat. Messages, answers and descriptions
 of steps are saved as usual. Never share credentials or password windows.
 
-While sharing, the model can use only the window and its task plan. It can
+While sharing, the model can use only Computer Use and its task plan. It can
 end sharing before returning to coding. Use **Stop** on the floating bar or
 stop the run. Pressing Esc twice quickly also works when macOS lets the app
-hear it. Sharing ends with the turn, when you close the window or quit
-gratefulagents, or after 15 minutes. It doesn’t follow you into another
-window. Apps that reject background input, secure fields and windows that
+hear it. Sharing ends with the turn, when you quit gratefulagents, or after
+15 minutes. Closing a picked window ends that share. Changing the display
+layout ends a desktop share. Apps that reject background input, secure fields and windows that
 can’t be identified safely may need you to take over.
 
 Inspired by [Freefall](https://github.com/walidboulanouar/freefall). The
-window tools run inside gratefulagents, without installing Freefall or
+tools run inside gratefulagents, without installing Freefall or
 starting another server.
 
 ## Continue a Claude Code conversation
