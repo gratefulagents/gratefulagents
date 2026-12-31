@@ -10,7 +10,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::browser::{Browser, PAGE};
 use common::{Did, Memory, call, model, reply, run, shell};
-use remote::{Commit, Folder, Models, NewRun, Run, Shipping, ToPush};
+use remote::{Commit, Folder, Models, NewRun, Place as _, Run, Shipping, ToPush};
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use runner_core::Provider;
 use runner_core::changes::{Changed, Changes};
@@ -1068,6 +1068,15 @@ async fn nobody_is_told_what_they_see_on_a_page() {
     seen().await;
     memory.end("d", Status::Done);
     assert_eq!(browser.told().await.0, "Run d");
+
+    // The browser gets the message before the sender records its receipt.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while memory.push().is_telling() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the push service acknowledged delivery");
 
     // Its notification was tapped or swiped away, unless it is on its way.
     let gone = async |there: Value| {
