@@ -22,7 +22,7 @@ use rig_core::providers::openai::OpenAIConfig;
 use rig_core::providers::openai::wire::{Models, OpenAiWire};
 use rig_core::wire::{Mode, Wire};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::RejectedToken;
 use crate::chatgpt::SignInPrompt;
@@ -337,14 +337,20 @@ pub(crate) fn configure(
     model: &str,
     effort: Option<&str>,
 ) -> CompletionRequest {
+    let responses = matches!(offline(model), OpenAiWire::Responses(_));
     if let Some(level) = spec(bare(model))
         .and_then(|s| s.reasoning.levels())
         .and_then(|levels| levels.iter().find(|level| Some(level.as_str()) == effort))
     {
-        request.options.reasoning = Some((*level).into());
+        // Rig rejects typed reasoning on Copilot Chat before sending the request.
+        if responses {
+            request.options.reasoning = Some((*level).into());
+        } else {
+            request = request.additional_params(json!({"reasoning_effort": level.as_str()}));
+        }
     }
-    if bare(model).starts_with("gpt-") && matches!(offline(model), OpenAiWire::Responses(_)) {
-        request = request.additional_params(serde_json::json!({
+    if responses && bare(model).starts_with("gpt-") {
+        request = request.additional_params(json!({
             "context_management": [{"type":"compaction", "compact_threshold":compact_at(model)}]
         }));
     }

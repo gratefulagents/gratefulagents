@@ -2636,7 +2636,7 @@ async fn malformed_copilot_names_never_start_a_run_or_replace_its_model() {
 }
 
 #[tokio::test]
-async fn a_copilot_claude_model_uses_chat_completions_and_retries_only_with_a_new_session() {
+async fn copilot_fable_keeps_the_chosen_effort_across_session_renewal() {
     let fixture = Fixture::new([
         MockHttpResponse::error(http_client::StatusCode::UNAUTHORIZED, "old-session"),
         MockHttpResponse::success(r#"{"token":"new-session","expires_at":4102444800}"#),
@@ -2649,9 +2649,16 @@ async fn a_copilot_claude_model_uses_chat_completions_and_retries_only_with_a_ne
     std::fs::write(fixture.home.path().join("copilot.json"), json!({
         "access_token":"old-session", "refresh_token":"private-grant", "expires_at":4102444800_i64
     }).to_string()).unwrap();
+    fixture
+        .service
+        .set_defaults(&Defaults {
+            effort: Some("xhigh".into()),
+            ..Defaults::default()
+        })
+        .unwrap();
     let run = fixture
         .service
-        .create_run(fixture.workspace.path(), "copilot/claude-test", "Say hello")
+        .create_run(fixture.workspace.path(), "copilot/claude-fable-5.2", "yo")
         .await
         .unwrap();
     let updates = until(&fixture.service, &run, finished).await;
@@ -2675,7 +2682,10 @@ async fn a_copilot_claude_model_uses_chat_completions_and_retries_only_with_a_ne
             "https://api.githubcopilot.com/chat/completions"
         );
         assert_eq!(request.headers["authorization"], format!("Bearer {token}"));
-        assert_eq!(body(request)["model"], "claude-test");
+        let data = body(request);
+        assert_eq!(data["model"], "claude-fable-5.2");
+        assert_eq!(data["reasoning_effort"], "xhigh");
+        assert!(data.get("reasoning").is_none());
     }
     let shown = format!("{updates:?}{:?}", fixture.failures());
     for secret in ["private-grant", "old-session", "new-session"] {
@@ -2704,6 +2714,13 @@ async fn copilot_uses_its_own_session_for_tools_review_and_follow_up() {
         reply(&[says("Done.")]),
     ])
     .await;
+    fixture
+        .service
+        .set_defaults(&Defaults {
+            effort: Some("high".into()),
+            ..Defaults::default()
+        })
+        .unwrap();
     let run = copilot_run(&fixture, runner_core::copilot::DEFAULT_MODEL, "Say hello").await;
     let updates = until(&fixture.service, &run, finished).await;
     assert_eq!(
@@ -2721,8 +2738,13 @@ async fn copilot_uses_its_own_session_for_tools_review_and_follow_up() {
         assert!(!request.headers.contains_key("chatgpt-account-id"));
         let data = body(request);
         assert_eq!(data["model"], "gpt-5.3-codex");
+        assert!(data.get("reasoning_effort").is_none());
         assert!(!data.to_string().contains("private-grant"));
     }
+    for agent in [&requests[0], &requests[2]] {
+        assert_eq!(body(agent)["reasoning"]["effort"], "high");
+    }
+    assert!(body(&requests[1]).get("reasoning").is_none());
     assert_eq!(
         body(&requests[0])["context_management"][0]["type"],
         "compaction"
