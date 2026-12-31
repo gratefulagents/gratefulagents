@@ -139,7 +139,7 @@ pub(super) struct Editor {
     owner: Entity<Chooser>,
     repos: Entity<Chooser>,
     channels: Entity<Chooser>,
-    /// Only the cloud takes work from others.
+    /// Cloud supports teammate requests only without a personal sign-in.
     teammates: Option<Entity<Chooser>>,
     remove_user: bool,
     direct: bool,
@@ -242,8 +242,8 @@ impl Editor {
         };
         let channels = chooser(Kind::Channel, &config.channels);
         let owner = chooser(Kind::Owner, &[]);
-        let teammates =
-            (place == Place::Cloud).then(|| chooser(Kind::Teammate, &config.commanders));
+        let teammates = (place == Place::Cloud && status.personal != Some(true))
+            .then(|| chooser(Kind::Teammate, &config.commanders));
         // An older server would forget them.
         if status.lists_people {
             channels.update(cx, |list, cx| {
@@ -650,7 +650,7 @@ impl Editor {
             .child(guide(
                 match self.place {
                     Place::Here => "Only you can start runs on this Mac from Slack and answer its approval requests.",
-                    Place::Cloud => "Your requests start right away. Anyone else needs your approval for each of theirs.",
+                    Place::Cloud => "Only you can start runs. If you invite teammates to request work, you approve each request first.",
                 },
                 cx,
             ))

@@ -7,6 +7,7 @@ mod script;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -128,6 +129,7 @@ struct Slack {
     socket: TcpListener,
     replies: mpsc::UnboundedReceiver<Value>,
     posts: mpsc::UnboundedReceiver<Value>,
+    personal: mpsc::UnboundedReceiver<Value>,
     homes: mpsc::UnboundedReceiver<Value>,
     web: JoinHandle<()>,
 }
@@ -146,7 +148,7 @@ impl Slack {
         let base = format!("http://{}", web.local_addr()?);
         let (sent, replies) = mpsc::unbounded_channel();
         let (posted, posts) = mpsc::unbounded_channel();
-        let messages = posted.clone();
+        let (messages, personal) = mpsc::unbounded_channel();
         let mcp = axum::routing::post(move |headers: HeaderMap, bytes: Bytes| {
             let messages = messages.clone();
             async move {
@@ -229,6 +231,7 @@ impl Slack {
             socket,
             replies,
             posts,
+            personal,
             homes,
             web,
         })
@@ -678,10 +681,10 @@ async fn desktop_run_can_find_and_message_a_teammate_only_after_review() -> Resu
         wait(Status::Asking).await?;
         let events = app.all_events(&run.id).await?;
         assert!(events.iter().any(|e| matches!(e, Event::Asked{call_id,scope,reason,..} if call_id == "send" && reason.contains("as you") && scope.contains("U2") && scope.contains("When will the migration be ready?"))));
-        assert!(slack.posts.try_recv().is_err());
+        assert!(slack.personal.try_recv().is_err());
         app.answer(&run.id,"send",Answer::Once).await?;
         wait(Status::Done).await?;
-        let post = slack.posts.recv().await.context("no Slack message")?;
+        let post = slack.personal.recv().await.context("no Slack message")?;
         assert_eq!(post["channel"],"U2");
         assert_eq!(post["text"],"When will the migration be ready?");
         assert!(post.get("thread_ts").is_none());
@@ -711,12 +714,115 @@ async fn desktop_run_can_find_and_message_a_teammate_only_after_review() -> Resu
         assert!(!serde_json::to_string(&app.all_events(&run.id).await?)?.contains("xoxp-owner"));
         app.delete_slack(bot_only.version).await?;
         closed(bot_socket).await?;
-        assert!(slack.posts.try_recv().is_err());
+        assert!(slack.personal.try_recv().is_err());
         drop(watch);
         drop(app);
         host.await??;
         Ok(())
     }).await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn personal_slack_drops_cached_access_for_a_different_owner_or_installation() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let app = Service::open(tmp.path(), unused()).await?;
+    let db = &app.0.db;
+    let run = db
+        .create_run("/tmp", "gpt-test", None, &"Find Rahul".into(), None)
+        .await?;
+    let slack = Slack::new().await?;
+    *crate::lock(&app.0.slack) = Some(Arc::new(super::Personal {
+        version: 1,
+        installation: "here".into(),
+        owner: "U1".into(),
+        token: "xoxp-owner".into(),
+        url: format!("{}/mcp", slack.base),
+    }));
+    let servers = runner_core::mcp::Servers::default();
+    for (installation, requester) in [("here", "U2"), ("elsewhere", "U1")] {
+        super::add_to_run(&app.0, &run.id, &servers).await;
+        assert_eq!(servers.status().len(), 1);
+        sqlx::query("INSERT INTO slack_runs(run_id,installation,requester,channel,thread) VALUES(?,?,?,'D1','1.1')")
+            .bind(&run.id).bind(installation).bind(requester).execute(db.pool()).await?;
+        super::add_to_run(&app.0, &run.id, &servers).await;
+        assert!(servers.status().is_empty());
+        sqlx::query("DELETE FROM slack_runs")
+            .execute(db.pool())
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_owner_can_request_and_approve_a_personal_slack_send() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let home = tmp.path().canonicalize()?.join("home");
+        sign_in(&home)?;
+        let tool = "mcp__slack--mac-2__slack_send_message";
+        let args = json!({"channel":"U2","text":"Ready?"});
+        let call = json!({"type":"function_call","id":"fc_1","call_id":"send","name":tool,
+            "arguments":args.to_string(),"status":"completed"});
+        let model = Script::new(
+            [
+                response(call),
+                says(r#"{"decision":"ask","reason":"Check the recipient."}"#),
+                says("Sent."),
+            ],
+            &[],
+        );
+        let mut slack = Slack::new().await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
+        let bot = slack.configure(&app, None).await?;
+        let first = slack.live(&app).await?;
+        let saved = app
+            .save_slack(&Update {
+                version: bot.version,
+                config: bot.config.unwrap(),
+                tokens: Tokens {
+                    personal: Some("xoxp-owner".into()),
+                    ..Default::default()
+                },
+            })
+            .await?;
+        closed(first).await?;
+        let mut socket = slack.live(&app).await?;
+        deliver(&mut socket, "U2", "10.1", "<@U1> send a message as me").await?;
+        deliver(&mut socket, "U1", "10.2", "DM U2: Ready?").await?;
+        let card = slack.post("needs your permission").await?;
+        assert_eq!(card["channel"], "D1");
+        assert_eq!(card["thread_ts"], "10.0");
+        assert!(card.to_string().contains("Ready?") && card.to_string().contains("as you"));
+        let allow = &card["blocks"].as_array().unwrap().last().unwrap()["elements"][0];
+        assert_eq!(allow["action_id"], "allow");
+        let click = |user: &str, ts: &str| {
+            json!({"type":"interactive","envelope_id":ts,"payload":{
+                "type":"block_actions","api_app_id":"A1","user":{"id":user},"team":{"id":"T1"},
+                "channel":{"id":"D1"},"container":{"message_ts":"90.2"},
+                "actions":[{"action_id":"allow","value":allow["value"],"action_ts":ts}]
+            }})
+        };
+        deliver(&mut socket, "U2", "10.3", "!stop").await?;
+        exchange(&mut socket, click("U2", "10.4")).await?;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM slack_inbox")
+            .fetch_one(app.0.db.pool())
+            .await?;
+        assert_eq!(count, 1);
+        let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
+        assert!(sent["tools"].to_string().contains(tool));
+        assert!(!sent.to_string().contains("xoxp-"));
+        assert!(slack.personal.try_recv().is_err());
+
+        exchange(&mut socket, click("U1", "10.5")).await?;
+        assert_eq!(slack.personal.recv().await.as_ref(), Some(&args));
+        slack.reply("10.0", "Sent.").await?;
+        assert_eq!(app.0.db.runs().await?.len(), 1);
+        app.delete_slack(saved.version).await?;
+        drop(app);
+        host.await??;
+        Ok(())
+    })
+    .await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -920,18 +1026,26 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
         assert!(app.slack().await?.connected);
         update.config.commanders.clear();
         update.config.channels.push("C1".into());
+        update.tokens.personal = Some("xoxp-owner".into());
         let changed = app.save_slack(&update).await?;
         closed(first).await?;
         let mut socket = slack.live(&app).await?;
         assert_eq!(changed.channels[0].name, "general");
         assert_eq!(saved_files(&app).len(), 1);
         assert!(!before[0].exists());
-        exchange(&mut socket, json!({"type":"events_api","envelope_id":"mention","payload":{
+        let mention = |user: &str, ts: &str| json!({"type":"events_api","envelope_id":ts,"payload":{
             "team_id":"T1","api_app_id":"A1","authorizations":[{"is_bot":true,"user_id":"UB"}],
-            "event":{"type":"app_mention","user":"U1","channel":"C1","ts":"20.1","text":"<@UB> Check the fix"}
-        }})).await?;
+            "event":{"type":"app_mention","user":user,"channel":"C1","ts":ts,"text":"<@UB> Check the fix"}
+        }});
+        exchange(&mut socket, mention("U2", "20.0")).await?;
+        exchange(&mut socket, mention("U1", "20.1")).await?;
         let draft = slack.posts.recv().await.context("no private draft")?;
         assert_eq!(draft["channel"], "D1");
+        let sent: Value = serde_json::from_slice(&model.requests()[0].body)?;
+        assert!(sent["tools"].to_string().contains("mcp__slack--mac-2__slack_search_users"));
+        let mut intruder = mention("U2", "20.2");
+        intruder["payload"]["event"]["thread_ts"] = json!("20.1");
+        exchange(&mut socket, intruder).await?;
         let blocks = draft["blocks"].as_array().context("missing draft")?;
         let send = &blocks.last().unwrap()["elements"][0];
         assert_eq!(send["action_id"], "publish");

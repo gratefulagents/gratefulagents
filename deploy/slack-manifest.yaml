@@ -3,7 +3,7 @@
 display_information:
   name: gratefulagents
   description: Start coding runs, steer them in Slack threads, and review changes from Home.
-  long_description: Start runs on your Mac or in the cloud, follow progress and approve replies privately. With a separate Slack sign-in, runs in the app can find people, search public channels and send messages as you. These results are saved in runs. The optional !search command returns private links without saving results.
+  long_description: Start runs on your Mac or in the cloud, follow progress and approve replies privately. With a separate Slack sign-in, runs you start in Slack or the app can find people, search public channels and send messages as you. These results are saved in runs. The optional !search command returns private links without saving results.
 
 features:
   bot_user:

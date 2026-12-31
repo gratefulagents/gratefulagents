@@ -217,11 +217,7 @@ impl Slack<'_> {
     }
 
     fn can_use(&self, user: &str, channel: &str) -> bool {
-        if channel == self.im {
-            return user == self.owner;
-        }
-        self.channels.iter().any(|c| c == channel)
-            && (user == self.owner || self.commanders.iter().any(|c| c == user))
+        slack_kit::input::can_use(&self.config, &self.im, user, channel)
     }
 
     fn repo(&self, requested: &str) -> Option<&str> {

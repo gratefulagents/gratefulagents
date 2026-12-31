@@ -204,6 +204,8 @@ impl Manager {
         *crate::lock(&service.0.slack) = secret.tokens.personal.take().map(|token| {
             Arc::new(super::Personal {
                 version: saved.status.version,
+                installation: saved.installation.clone(),
+                owner: config.owner.clone(),
                 token,
                 #[cfg(test)]
                 url: format!("{}/mcp", store.slack_base),

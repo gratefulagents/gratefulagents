@@ -61,7 +61,8 @@ impl Connection {
     }
 
     fn open(&self, version: i64, sealed: &[u8]) -> Result<Saved> {
-        self.seal
+        let mut saved: Saved = self
+            .seal
             .open(&format!("slack.settings:{version}"), sealed)
             .and_then(|s| serde_json::from_str(&s).ok())
             .ok_or_else(|| {
@@ -69,7 +70,12 @@ impl Connection {
                     Code::Internal,
                     "Can't read the Slack settings. Check the server token key.",
                 )
-            })
+            })?;
+        // Older versions allowed teammate requests and a personal sign-in together.
+        if saved.tokens.personal.is_some() {
+            saved.config.commanders.clear();
+        }
+        Ok(saved)
     }
 }
 
@@ -227,29 +233,45 @@ pub(crate) async fn status(server: &PgServer) -> Result<Status> {
     })
 }
 
-// Only app runs, never a conversation the bot is answering. Check this
-// again on every relay; a pod can outlive the grant it started with.
+// Check the original requester and the connection on every relay. A pod
+// can outlive the sign-in it started with.
 async fn personal(server: &PgServer, run: &str) -> Result<Option<(String, String)>> {
     let connection = &server.0.slack;
     if connection.managed.is_some() {
         return Ok(None);
     }
-    let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT revision,sealed FROM slack_settings WHERE sealed IS NOT NULL
-         AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id=$1)",
+    #[derive(sqlx::FromRow)]
+    struct Access {
+        revision: i64,
+        sealed: Vec<u8>,
+        team: Option<String>,
+        bot: Option<String>,
+        owner: Option<String>,
+    }
+    let row = sqlx::query_as::<_, Access>(
+        "SELECT revision, sealed, s.team, s.bot, s.owner FROM slack_settings
+         LEFT JOIN slack_runs s ON s.run_id=$1
+         WHERE sealed IS NOT NULL AND (s.run_id IS NULL OR s.requester=s.owner)",
     )
     .bind(run_id(run)?)
     .fetch_optional(&server.0.pool)
     .await
     .map_err(db)?;
-    let Some((version, sealed)) = row else {
+    let Some(row) = row else {
         return Ok(None);
     };
-    let saved = connection.open(version, &sealed)?;
+    let saved = connection.open(row.revision, &row.sealed)?;
+    if let Some(team) = row.team
+        && (team != saved.config.team
+            || row.bot.as_ref() != Some(&saved.bot_id)
+            || row.owner.as_ref() != Some(&saved.config.owner))
+    {
+        return Ok(None);
+    }
     Ok(saved
         .tokens
         .personal
-        .map(|token| (slack::cloud(version), token)))
+        .map(|token| (slack::cloud(row.revision), token)))
 }
 
 pub(crate) async fn mcp_name(server: &PgServer, run: &str) -> Option<String> {
@@ -393,9 +415,14 @@ pub(crate) async fn save(server: &PgServer, update: Update) -> Result<Status> {
         config.model = runner_core::chatgpt::DEFAULT_MODEL.into();
     }
     config.effort = config.effort.filter(|e| !e.is_empty());
+    let signing_out = tokens.personal.as_deref() == Some("");
     let (tokens, checked, web) = candidate(server, version, &config.owner, tokens, false).await?;
     if config.team != checked.team {
         return Err(invalid("The workspace changed. Test the connection again."));
+    }
+    // Signing out from an older client must not restore its previous list.
+    if signing_out || tokens.personal.is_some() {
+        config.commanders.clear();
     }
     let channels = probe::channels(&web, &config.channels).await?;
     let saved = Saved {

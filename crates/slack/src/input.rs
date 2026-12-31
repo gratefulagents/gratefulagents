@@ -248,9 +248,10 @@ impl Admission<'_> {
             || event["app_id"].is_string()
             || event["hidden"] == true
             || event["is_bot"] == true
-            || event["user_team"]
-                .as_str()
-                .is_some_and(|t| t != config.team)
+            || event["user_profile"]["is_bot"] == true
+            || ["team", "user_team", "source_team"]
+                .iter()
+                .any(|&key| event[key].as_str().is_some_and(|t| t != config.team))
             || !matches!(
                 field(event, "subtype"),
                 "" | "file_share" | "thread_broadcast"
