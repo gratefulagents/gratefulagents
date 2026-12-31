@@ -13,7 +13,7 @@ use runner_core::Provider;
 use runner_core::event::Place;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
 use runner_core::model::ModelChoice;
-use runner_core::project::{Action, Notes};
+use runner_core::project::{Action, Notes, Workspace};
 use runner_core::rules::Rule;
 use runner_core::setup::{Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
@@ -27,6 +27,8 @@ pub struct PodSetup {
     status: Mutex<RunnerSetup>,
     run: Run,
     project_notes: Option<Notes>,
+    /// Where the project's conversation can start workers.
+    project_workspaces: Vec<Workspace>,
     /// Where the skills are written out, for the agent to read.
     skills: PathBuf,
     /// The folder servers start in.
@@ -48,6 +50,7 @@ impl PodSetup {
             status: Mutex::new(RunnerSetup::default()),
             run: loaded.run.clone(),
             project_notes: loaded.project_notes.clone(),
+            project_workspaces: loaded.project_workspaces.clone(),
             skills: work.join("skills"),
             work: work.into(),
             about,
@@ -120,6 +123,10 @@ impl Setup for PodSetup {
 
     fn project_notes(&self) -> Option<&Notes> {
         self.project_notes.as_ref()
+    }
+
+    fn project_workspaces(&self) -> &[Workspace] {
+        &self.project_workspaces
     }
 
     async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {

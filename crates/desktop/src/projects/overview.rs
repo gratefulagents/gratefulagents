@@ -1,6 +1,6 @@
 //! Where a project stands: its conversation, and its runs by what they need.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
 
 use api::automation::Target;
 use gpui_kit::assets::IconName as Extra;
@@ -14,7 +14,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use service::Status;
 
-use super::{Open, Page};
+use super::{Open, Page, WORKSPACES};
 use crate::app::App as Main;
 use crate::runs::{Listed, Place, RunId};
 use crate::{sidebar, theme};
@@ -73,7 +73,7 @@ impl Page {
             Some(app.list.iter().find(lead)?.id.id.clone())
         })?;
         Some(RunId {
-            place: self.anchor.place,
+            place: self.store.place,
             id,
         })
     }
@@ -81,7 +81,7 @@ impl Page {
     /// The finished runs whose diff is their own. Of those that share the
     /// folder it is only the latest, as an older one would count later edits.
     fn reviewable<'a>(&self, app: &'a Main) -> Vec<&'a Listed> {
-        let mut shared = false;
+        let mut shared = HashSet::new();
         app.list
             .iter()
             .filter(|run| {
@@ -91,7 +91,7 @@ impl Page {
                     && run.commands.is_empty()
             })
             .filter(|run| {
-                self.in_cloud() || run.worktree.is_some() || !std::mem::replace(&mut shared, true)
+                self.in_cloud() || run.worktree.is_some() || shared.insert(run.folder.as_deref())
             })
             .collect()
     }
@@ -113,8 +113,8 @@ impl Page {
             return;
         };
         let app = main.read(cx);
-        let service = self.service.clone();
-        let client = self.client.clone().filter(|_| self.in_cloud());
+        let service = self.store.service.clone();
+        let client = self.store.client.clone().filter(|_| self.in_cloud());
         if self.in_cloud() && client.is_none() {
             return;
         }
@@ -266,16 +266,17 @@ impl Page {
     /// The first message, in a box like the one every run has.
     fn first_message(&self, app: &Main, cx: &Context<Self>) -> Div {
         let theme = cx.theme();
-        let model = match self.anchor.place {
-            Place::Here => self.service.available_model(&app.model),
+        let model = match self.store.place {
+            Place::Here => self.store.service.available_model(&app.model),
             Place::Cloud => app
                 .cloud
                 .model_for_cloud(&app.model)
                 .unwrap_or("Sign in under Cloud first"),
         };
-        let model = app.models.read(cx).at(self.anchor.place).name(model);
-        let from = match &self.target {
-            Target::Repository { branch, .. } => format!("They start from {branch}."),
+        let model = app.models.read(cx).at(self.store.place).name(model);
+        let from = match self.targets.as_slice() {
+            [Target::Repository { branch, .. }] => format!("They start from {branch}."),
+            [_, _, ..] => "Each proposal names one workspace. Runs work in separate copies.".into(),
             _ => "They start from your last commit, in a copy of their own.".into(),
         };
         v_flex()
@@ -362,6 +363,14 @@ impl Page {
                 Some(format!("{count} commands are still running"))
             }
             _ => None,
+        };
+        let detail = if self.targets.len() > 1 {
+            Some(match detail {
+                Some(detail) => format!("{} · {detail}", run.source),
+                None => run.source.clone(),
+            })
+        } else {
+            detail
         };
         let label = match words {
             Some(words) => format!("{}, {words}", run.title),
@@ -513,26 +522,18 @@ impl Page {
             .small()
             .outline()
             .icon(IconName::Plus)
-            .label("New run")
+            .label(if self.targets.len() > 1 {
+                "New run…"
+            } else {
+                "New run"
+            })
             .accessibility_label(format!("Start a run in {}", self.name))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.main
-                    .update(cx, |main, cx| match &this.target {
-                        Target::Worktree { folder, .. } | Target::Folder { folder } => {
-                            main.start_in(Some(PathBuf::from(folder)), window, cx);
-                        }
-                        Target::Repository { repo, branch } => {
-                            main.repository.update(cx, |picker, cx| {
-                                picker.use_project(repo.clone(), branch.clone(), cx);
-                            });
-                            main.place = Place::Cloud;
-                            main.new_run(window, cx);
-                            main.read_limits(cx);
-                        }
-                        Target::Empty => {}
-                    })
-                    .ok();
-            }));
+            .on_click(
+                cx.listener(|this, _, window, cx| match this.targets.as_slice() {
+                    [one] => this.new_in(one, window, cx),
+                    _ => this.select(WORKSPACES, window, cx),
+                }),
+            );
         let mut list = v_flex().gap_4().child(
             h_flex()
                 .gap_2()

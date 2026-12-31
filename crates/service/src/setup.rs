@@ -10,7 +10,7 @@ use runner_core::connectors;
 use runner_core::event::Place;
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::model::ModelChoice;
-use runner_core::project::{Action, Notes, Project};
+use runner_core::project::{Action, Notes, Project, Workspace};
 use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
@@ -243,6 +243,11 @@ impl Setup for RunSetup {
 
     fn project_notes(&self) -> Option<&Notes> {
         self.context.as_ref().map(|p| &p.notes)
+    }
+
+    fn project_workspaces(&self) -> &[Workspace] {
+        let project = self.context.as_ref();
+        project.map(|p| p.workspaces.as_slice()).unwrap_or_default()
     }
 
     async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {

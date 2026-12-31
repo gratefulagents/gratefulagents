@@ -1308,15 +1308,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             &self.model.model,
             self.model.effort.as_deref(),
         );
-        if self
-            .tools
-            .setup
-            .as_ref()
-            .is_some_and(|s| s.project_notes().is_some())
+        if let Some(setup) = &self.tools.setup
+            && setup.project_notes().is_some()
         {
             tools.extend(project::definitions(
                 self.tools.coordinator(),
                 self.store.works_for().is_some(),
+                setup.project_workspaces(),
             ));
         }
         if self.tools.coordinator() {

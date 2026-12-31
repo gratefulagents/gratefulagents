@@ -318,15 +318,7 @@ impl NewRun {
             return bad("The run's id must be a UUID.");
         }
         if !repo.is_empty() || !branch.is_empty() {
-            let host = repo
-                .strip_prefix("https://")
-                .and_then(|rest| rest.split('/').next());
-            if !plain(repo) || host.is_none_or(str::is_empty) || repo.len() > 2048 {
-                return bad("The repository must be a Git address starting with https://.");
-            }
-            if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
-                return bad("That is not a branch name.");
-            }
+            check_place(repo, branch)?;
         }
         if self.prompt.trim().is_empty() && self.images.is_empty() {
             return bad("Say what you want done.");
@@ -353,6 +345,21 @@ impl NewRun {
 
 fn plain(text: &str) -> bool {
     !text.is_empty() && !text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Whether a run could work on `branch` of `repo`.
+pub(crate) fn check_place(repo: &str, branch: &str) -> Result<()> {
+    let bad = |message: &str| Err(Error::new(Code::BadRequest, message));
+    let host = repo
+        .strip_prefix("https://")
+        .and_then(|rest| rest.split('/').next());
+    if !plain(repo) || host.is_none_or(str::is_empty) || repo.len() > 2048 {
+        return bad("The repository must be a Git address starting with https://.");
+    }
+    if !plain(branch) || branch.starts_with('-') || branch.contains("..") {
+        return bad("That is not a branch name.");
+    }
+    Ok(())
 }
 
 fn valid_model(model: &str) -> bool {
@@ -686,6 +693,10 @@ pub struct Loaded {
     /// None without a repository, or on a server from before projects.
     #[serde(default)]
     pub project_notes: Option<runner_core::project::Notes>,
+    /// Where the project's conversation can start workers. Empty for every
+    /// other run, or on a server from before projects had several.
+    #[serde(default)]
+    pub project_workspaces: Vec<runner_core::project::Workspace>,
     /// Whether the run moved here from the Mac, with files to fetch.
     #[serde(default)]
     pub moved: bool,

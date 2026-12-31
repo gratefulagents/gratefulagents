@@ -501,22 +501,30 @@ impl Db {
     }
 
     pub async fn runs(&self) -> Result<Vec<Run>> {
+        let mut connection = self.0.acquire().await?;
+        Self::runs_in(&mut connection).await
+    }
+
+    pub(crate) async fn runs_in(connection: &mut SqliteConnection) -> Result<Vec<Run>> {
         sqlx::query("SELECT * FROM runs ORDER BY updated_at DESC, id DESC")
-            .fetch_all(&self.0)
+            .fetch_all(connection)
             .await?
             .iter()
             .map(read_run)
             .collect()
     }
 
-    pub(crate) async fn for_look_back(&self, run: &str) -> Result<Vec<Run>> {
+    pub(crate) async fn for_look_back_in(
+        connection: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<Vec<Run>> {
         sqlx::query(
             "SELECT * FROM runs WHERE NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = ?)
              AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = runs.id)
              ORDER BY updated_at DESC, id DESC",
         )
         .bind(run)
-        .fetch_all(&self.0)
+        .fetch_all(connection)
         .await?
         .iter()
         .map(read_run)

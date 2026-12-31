@@ -354,7 +354,14 @@ impl Line {
             },
             crate::project::START => Self {
                 verbs: ("Starting", "Started", "start"),
-                ..Self::new(Kind::Use, "a new run", Some(argument(call, "prompt")))
+                ..Self::new(
+                    Kind::Use,
+                    match argument(call, "workspace") {
+                        workspace if !workspace.is_empty() => format!("a run in {workspace}"),
+                        _ => "a new run".into(),
+                    },
+                    Some(argument(call, "prompt")),
+                )
             },
             crate::project::MESSAGE => Self {
                 verbs: ("Messaging", "Messaged", "message"),

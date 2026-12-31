@@ -1,7 +1,10 @@
 use runner_core::Store;
 use runner_core::event::{Answer, Answerer, Call, Event, Outcome};
 use runner_core::past::Look;
-use runner_core::project::{self, Action, Decision, MAX_WORKERS, Notes, Project};
+use runner_core::project::{
+    self, Action, Decision, Listing, MAX_WORKERS, MAX_WORKSPACES, Notes, Organize, Project,
+    Workspace,
+};
 use serde_json::json;
 use tokio::time::timeout;
 
@@ -247,7 +250,10 @@ pub async fn a_project_conversation_is_unique_and_stays_in_the_cloud(subject: &i
 
 fn proposal(id: &str, action: &Action) -> [Event; 2] {
     let (tool, arguments) = match action {
-        Action::Start { prompt } => (project::START, json!({"prompt":prompt})),
+        Action::Start { prompt, workspace } => (
+            project::START,
+            json!({"prompt":prompt, "workspace":workspace}),
+        ),
         Action::Message { run, prompt } => (project::MESSAGE, json!({"run":run,"prompt":prompt})),
         Action::Stop { run } => (project::STOP, json!({"run":run})),
         Action::Remember { text } => (project::REMEMBER, json!({"text":text})),
@@ -346,6 +352,7 @@ pub async fn a_run_remembers_only_the_exact_decision_allowed_once(subject: &impl
     );
     let start = Action::Start {
         prompt: "Another".into(),
+        workspace: None,
     };
     allow(&client, &pod, "start", &start).await;
     assert_eq!(
@@ -452,6 +459,7 @@ pub async fn a_coordinator_cannot_start_or_resume_a_fifth_worker(subject: &impl 
         .unwrap();
     let action = Action::Start {
         prompt: "Review".into(),
+        workspace: None,
     };
     let mut workers = Vec::new();
     for n in 0..MAX_WORKERS {
@@ -520,4 +528,450 @@ pub async fn a_coordinator_cannot_start_or_resume_a_fifth_worker(subject: &impl 
         code(pod.project_action("adopt", &adopt).await),
         Code::Conflict
     );
+}
+
+fn at(name: &str, branch: &str) -> Workspace {
+    Workspace {
+        location: format!("https://example.com/team/{name}"),
+        branch: branch.into(),
+    }
+}
+
+fn on(workspace: &Workspace, prompt: &str) -> NewRun {
+    NewRun::new(&workspace.location, &workspace.branch, prompt, "gpt-test")
+}
+
+fn create(name: &str, workspace: Option<&Workspace>) -> Organize {
+    Organize::Create {
+        name: name.into(),
+        workspace: workspace.cloned(),
+    }
+}
+
+fn attach(id: &str, workspace: &Workspace) -> Organize {
+    Organize::Attach {
+        id: id.into(),
+        workspace: workspace.clone(),
+    }
+}
+
+fn detach(id: &str, workspace: &Workspace) -> Organize {
+    Organize::Detach {
+        id: id.into(),
+        workspace: workspace.clone(),
+    }
+}
+
+fn rename(id: &str, name: &str) -> Organize {
+    Organize::Rename {
+        id: id.into(),
+        name: name.into(),
+    }
+}
+
+/// A project with these repositories, and its id.
+async fn named(client: &Client, name: &str, workspaces: &[Workspace]) -> (String, Project) {
+    let change = create(name, None);
+    let mut project = client.organize_project(&change).await.unwrap();
+    let id = project.id.clone().unwrap();
+    for workspace in workspaces {
+        let change = attach(&id, workspace);
+        project = client.organize_project(&change).await.unwrap();
+    }
+    (id, project)
+}
+
+pub async fn a_named_project_needs_no_run_and_has_several_repositories(subject: &impl Subject) {
+    let client = app(subject);
+    assert_eq!(client.projects().await.unwrap(), []);
+    let (id, empty) = named(&client, "Website", &[]).await;
+    uuid::Uuid::parse_str(&id).unwrap();
+    assert_eq!(
+        empty,
+        Project {
+            id: Some(id.clone()),
+            name: "Website".into(),
+            ..Project::default()
+        }
+    );
+    let notes = Notes {
+        brief: "Keep both in step.".into(),
+        ..Notes::default()
+    };
+    let saved = client.save_project_by_id(&id, 0, &notes).await.unwrap();
+    assert_eq!((saved.version, &saved.notes), (1, &notes));
+    let stale = client.save_project_by_id(&id, 0, &Notes::default()).await;
+    assert_eq!(code(stale), Code::Conflict);
+    let bad = Notes {
+        pins: vec!["../private".into()],
+        ..Notes::default()
+    };
+    let bad = client.save_project_by_id(&id, 1, &bad).await;
+    assert_eq!(code(bad), Code::BadRequest);
+
+    let (web, api) = (at("web", "main"), at("api.git", "release"));
+    for change in [attach(&id, &web), attach(&id, &api), rename(&id, "Shop")] {
+        client.organize_project(&change).await.unwrap();
+    }
+    let project = client.project_by_id(&id).await.unwrap();
+    assert_eq!(
+        project,
+        Project {
+            name: "Shop".into(),
+            workspaces: vec![web.clone(), api.clone()],
+            ..saved
+        }
+    );
+    let (second, _) = named(&client, "Other", &[]).await;
+    assert_eq!(
+        client.projects().await.unwrap(),
+        [
+            Listing {
+                id: id.clone(),
+                name: "Shop".into(),
+                workspaces: vec![web.clone(), api.clone()],
+            },
+            Listing {
+                id: second.clone(),
+                name: "Other".into(),
+                workspaces: vec![],
+            },
+        ]
+    );
+
+    // However it is written, a repository is in one project only.
+    let mut spelled = at("api/", "main");
+    spelled.location = spelled.location.replace("example", "EXAMPLE");
+    for change in [
+        attach(&second, &spelled),
+        attach(&id, &spelled),
+        create("Mine", Some(&spelled)),
+    ] {
+        let taken = client.organize_project(&change).await;
+        assert_eq!(code(taken), Code::Conflict);
+    }
+    assert_eq!(client.projects().await.unwrap().len(), 2);
+
+    // A run on any branch of any of them shares the notes.
+    let run = client.create_run(&on(&at("api", "fix"), "Fix")).await;
+    let run = run.unwrap();
+    let pod = runner(subject, &subject.launches().next().await.0);
+    let loaded = pod.load().await.unwrap();
+    assert_eq!(loaded.project_notes, Some(notes));
+    assert_eq!(loaded.project_workspaces, []);
+    assert_eq!(client.project(&run.id).await.unwrap(), project);
+
+    let unknown = uuid::Uuid::now_v7().to_string();
+    for id in [unknown.as_str(), "not-an-id"] {
+        assert_eq!(code(client.project_by_id(id).await), Code::NotFound);
+        let save = client.save_project_by_id(id, 0, &Notes::default()).await;
+        assert_eq!(code(save), Code::NotFound);
+        let free = at("free", "main");
+        for change in [rename(id, "New"), attach(id, &free), detach(id, &free)] {
+            let changed = client.organize_project(&change).await;
+            assert_eq!(code(changed), Code::NotFound);
+        }
+    }
+}
+
+pub async fn a_project_takes_only_plain_repository_addresses(subject: &impl Subject) {
+    let client = app(subject);
+    let (id, project) = named(&client, "Website", &[]).await;
+    for (location, branch) in [
+        ("", ""),
+        ("", "main"),
+        ("/Users/me/code", ""),
+        ("/Users/me/code", "main"),
+        ("https://example.com/team/repo", ""),
+        ("https://example.com/team/repo", "--upload-pack=x"),
+        ("https://example.com/team/repo", "a..b"),
+        ("https://example.com/team/repo", "a b"),
+        ("http://example.com/team/repo", "main"),
+        ("ssh://git@example.com/team/repo", "main"),
+        ("git@example.com:team/repo", "main"),
+        ("file:///etc", "main"),
+        ("https://example.com", "main"),
+        ("https://user@example.com/team/repo", "main"),
+        ("https://user:hunter2@example.com/team/repo", "main"),
+        ("https://example.com/team/repo?token=hunter2", "main"),
+        ("https://example.com/team/repo#main", "main"),
+        ("https://example.com/team/repo\nmore", "main"),
+        ("https://example.com/team/../team/repo", "main"),
+        ("https://example.com//team/repo", "main"),
+        ("https://example.com:443/team/repo", "main"),
+    ] {
+        let workspace = Workspace {
+            location: location.into(),
+            branch: branch.into(),
+        };
+        for change in [attach(&id, &workspace), create("New", Some(&workspace))] {
+            let error = client.organize_project(&change).await.unwrap_err();
+            assert_eq!(error.code, Code::BadRequest, "{location} {branch}");
+            assert!(!error.message.contains("hunter2"), "{}", error.message);
+        }
+    }
+    for name in ["", "  ", "Two\nlines", &"n".repeat(121)] {
+        for change in [create(name, None), rename(&id, name)] {
+            let refused = client.organize_project(&change).await;
+            assert_eq!(code(refused), Code::BadRequest, "{name:?}");
+        }
+    }
+    let token = subject.install_token();
+    for body in [
+        json!({"op":"attach", "id":id}),
+        json!({"op":"delete", "id":id}),
+        json!({"op":"rename", "id":id, "name":"New", "version":7}),
+    ] {
+        let (post, token) = (reqwest::Method::POST, Some(token.as_str()));
+        let (status, _) = raw(subject, post, routes::PROJECTS, token, Some(body)).await;
+        assert_eq!(status, 400);
+    }
+    assert_eq!(
+        client.projects().await.unwrap(),
+        [project.listing().unwrap()]
+    );
+
+    for n in 0..MAX_WORKSPACES {
+        let change = attach(&id, &at(&format!("repo{n}"), "main"));
+        client.organize_project(&change).await.unwrap();
+    }
+    let more = attach(&id, &at("more", "main"));
+    let more = client.organize_project(&more).await;
+    assert_eq!(code(more), Code::Conflict);
+    let full = client.project_by_id(&id).await.unwrap();
+    assert_eq!(full.workspaces.len(), MAX_WORKSPACES);
+}
+
+pub async fn a_repository_with_runs_stays_in_its_project(subject: &impl Subject) {
+    let client = app(subject);
+    // Runs with no project of their own can be given one.
+    let (run, _) = start(subject, "First").await;
+    let repo = at("repo", "feature");
+    let tools = create("Tools", Some(&repo));
+    let made = client.organize_project(&tools).await.unwrap();
+    let id = made.id.clone().unwrap();
+    assert_eq!(made.workspaces, std::slice::from_ref(&repo));
+    assert_eq!(client.project(&run.id).await.unwrap(), made);
+
+    // One made by saving notes from a run has no name until it is given one.
+    let outside = client.create_run(&other()).await.unwrap();
+    subject.launches().next().await;
+    let notes = Notes {
+        brief: "Mine".into(),
+        ..Notes::default()
+    };
+    let old = client.save_project(&outside.id, 0, &notes).await.unwrap();
+    let elsewhere = at("other", "main");
+    assert_eq!(old.name, "");
+    assert_eq!(old.workspaces, std::slice::from_ref(&elsewhere));
+    for change in [attach(&id, &elsewhere), create("New", Some(&elsewhere))] {
+        let stolen = client.organize_project(&change).await;
+        assert_eq!(code(stolen), Code::Conflict);
+    }
+    let old_id = old.id.clone().unwrap();
+    let renamed = client.organize_project(&rename(&old_id, "Old")).await;
+    let expected = Project {
+        name: "Old".into(),
+        ..old
+    };
+    assert_eq!(renamed.unwrap(), expected);
+
+    // The branch says where workers start, not which runs these are.
+    let unused = at("unused", "main");
+    client
+        .organize_project(&attach(&id, &unused))
+        .await
+        .unwrap();
+    for change in [
+        detach(&id, &repo),
+        detach(&id, &at("repo.git", "main")),
+        detach(&id, &elsewhere),
+        detach(&old_id, &unused),
+        detach(&id, &at("absent", "main")),
+    ] {
+        let refused = client.organize_project(&change).await;
+        assert_eq!(code(refused), Code::Conflict, "{change:?}");
+    }
+    let left = client.organize_project(&detach(&id, &unused)).await;
+    assert_eq!(left.unwrap(), made);
+    client
+        .organize_project(&attach(&old_id, &unused))
+        .await
+        .unwrap();
+
+    // The conversation counts too, and only a deleted run is gone.
+    client.delete_run(&run.id).await.unwrap();
+    let plan = on(&repo, "Plan");
+    let plan = client.create_project_coordinator(&id, &plan).await.unwrap();
+    let refused = client.organize_project(&detach(&id, &repo)).await;
+    assert_eq!(code(refused), Code::Conflict);
+    client.delete_run(&plan.id).await.unwrap();
+    let empty = client.organize_project(&detach(&id, &repo)).await.unwrap();
+    assert_eq!(empty.workspaces, []);
+    assert_eq!(empty.name, "Tools");
+}
+
+pub async fn a_project_conversation_starts_only_in_the_project_shown(subject: &impl Subject) {
+    let client = app(subject);
+    let (web, api) = (at("web", "main"), at("api", "release"));
+    let (id, _) = named(&client, "Shop", &[web.clone(), api.clone()]).await;
+    let (second, _) = named(&client, "Other", &[]).await;
+    let new = on(&web, "Plan");
+    let unknown = uuid::Uuid::now_v7().to_string();
+    for (project, expected) in [
+        (second.as_str(), Code::Conflict),
+        (unknown.as_str(), Code::NotFound),
+        ("not-an-id", Code::NotFound),
+    ] {
+        let refused = client.create_project_coordinator(project, &new).await;
+        assert_eq!(code(refused), expected);
+    }
+    let absent = client.create_project_coordinator(&id, &other()).await;
+    assert_eq!(code(absent), Code::Conflict);
+    assert_eq!(client.runs().await.unwrap(), []);
+    assert_eq!(client.projects().await.unwrap().len(), 2);
+
+    let run = client.create_project_coordinator(&id, &new).await.unwrap();
+    assert!(run.coordinator);
+    let again = client.create_project_coordinator(&id, &new).await;
+    assert_eq!(again.unwrap(), run);
+    let project = client.project_by_id(&id).await.unwrap();
+    assert_eq!(project.coordinator.as_ref(), Some(&run.id));
+    assert_eq!(project.version, 0);
+    // One for the project, not one for each of its repositories.
+    let another = on(&api, "Plan");
+    let refused = client.create_project_coordinator(&id, &another).await;
+    assert_eq!(code(refused), Code::Conflict);
+    let refused = client.create_coordinator(&another).await;
+    assert_eq!(code(refused), Code::Conflict);
+    assert_eq!(client.runs().await.unwrap().len(), 1);
+}
+
+pub async fn a_coordinator_works_across_the_repositories_of_its_project(subject: &impl Subject) {
+    let client = app(subject);
+    let (web, api) = (at("web", "main"), at("api", "release"));
+    let (id, _) = named(&client, "Shop", &[web.clone(), api.clone()]).await;
+    named(&client, "Other", &[at("other", "main")]).await;
+    let plan = on(&web, "Plan");
+    let plan = client.create_project_coordinator(&id, &plan).await.unwrap();
+    let pod = runner(subject, &subject.launches().next().await.0);
+    let loaded = pod.load().await.unwrap();
+    assert_eq!(loaded.project_workspaces, [web.clone(), api.clone()]);
+
+    let begin = |workspace: Option<String>| Action::Start {
+        prompt: "Review".into(),
+        workspace,
+    };
+    for (call, workspace) in [
+        ("none", None),
+        ("outside", Some(at("other", "main").label())),
+        ("branch", Some(at("api", "main").label())),
+        ("bare", Some(api.location.clone())),
+        ("folder", Some("/Users/me/code".into())),
+    ] {
+        let action = begin(workspace);
+        allow(&client, &pod, call, &action).await;
+        let refused = pod.project_action(call, &action).await;
+        assert_eq!(code(refused), Code::BadRequest, "{call}");
+    }
+    let action = begin(Some(api.label()));
+    allow(&client, &pod, "start", &action).await;
+    for forged in [begin(Some(web.label())), begin(None)] {
+        let refused = pod.project_action("start", &forged).await;
+        assert_eq!(code(refused), Code::Forbidden);
+    }
+    assert_eq!(client.runs().await.unwrap().len(), 1);
+    pod.project_action("start", &action).await.unwrap();
+    let (first, worker) = subject.launches().next().await;
+    assert_eq!(worker.repo, api.location);
+    assert_eq!(worker.branch, api.branch);
+    let hired = runner(subject, &first);
+    let loaded = hired.load().await.unwrap();
+    assert!(!loaded.run.coordinator);
+    assert_eq!(loaded.project_workspaces, []);
+
+    // The branch of a run doesn't keep it out, only its repository does.
+    let near = client.create_run(&on(&at("web", "fix"), "Near")).await;
+    let near = near.unwrap();
+    let beside = runner(subject, &subject.launches().next().await.0);
+    let outside = client.create_run(&other()).await.unwrap();
+    subject.launches().next().await;
+    let list = Look::List { from: 1 };
+    let read = |run: &Run| Look::Read {
+        run: Some(run.id.clone()),
+        from: 1,
+    };
+    let seen = pod.look_back(&list).await.unwrap();
+    for part in [
+        &worker.id,
+        &near.id,
+        &format!("Review in {}", api.label()),
+        &format!("Near in {}", web.label()),
+    ] {
+        assert!(seen.contains(part), "{part} is not in: {seen}");
+    }
+    assert!(!seen.contains(&outside.id), "{seen}");
+    hired.take_inputs().await.unwrap();
+    let report = reply("Reviewed the endpoints.");
+    hired.append(&[report], &[]).await.unwrap();
+    let told = pod.look_back(&read(&worker)).await.unwrap();
+    assert!(told.contains("Reviewed the endpoints."), "{told}");
+    let told = pod.look_back(&read(&outside)).await.unwrap();
+    assert!(told.contains("no other run with that id"), "{told}");
+
+    // Other runs see their own repository, and never the conversation.
+    for (one, hidden) in [(&hired, [&near, &plan]), (&beside, [&worker, &plan])] {
+        let seen = one.look_back(&list).await.unwrap();
+        for run in hidden {
+            assert!(!seen.contains(&run.id), "{seen}");
+            let told = one.look_back(&read(run)).await.unwrap();
+            assert!(told.contains("no other run with that id"), "{told}");
+        }
+        let action = begin(Some(api.label()));
+        allow(&client, one, "own", &action).await;
+        let refused = one.project_action("own", &action).await;
+        assert_eq!(code(refused), Code::Forbidden);
+    }
+
+    let stop = |run: &Run| Action::Stop {
+        run: run.id.clone(),
+    };
+    let refuse = stop(&outside);
+    allow(&client, &pod, "refuse", &refuse).await;
+    let refused = pod.project_action("refuse", &refuse).await;
+    assert_eq!(code(refused), Code::Forbidden);
+    let cancel = stop(&worker);
+    allow(&client, &pod, "cancel", &cancel).await;
+    pod.project_action("cancel", &cancel).await.unwrap();
+    let told = timeout(PATIENCE, hired.stopped()).await.unwrap();
+    assert_eq!(told.unwrap(), Told::Stop);
+}
+
+pub async fn a_run_never_looks_back_in_the_project_conversation(subject: &impl Subject) {
+    let client = app(subject);
+    let (own, pod) = conversation(subject).await;
+    let (regular, first) = start(subject, "Regular").await;
+    let ordinary = runner(subject, &first);
+    pod.take_inputs().await.unwrap();
+    let quoted = reply("Quoted from elsewhere.");
+    pod.append(&[quoted], &[]).await.unwrap();
+    for look in [
+        Look::List { from: 1 },
+        Look::Search {
+            query: "Quoted".into(),
+        },
+        Look::Read {
+            run: Some(own.id.clone()),
+            from: 1,
+        },
+    ] {
+        let told = ordinary.look_back(&look).await.unwrap();
+        assert!(!told.contains("from elsewhere"), "{told}");
+        assert!(!told.contains("Project conversation"), "{told}");
+    }
+    // It still sees them, named as before while there is one repository.
+    let seen = pod.look_back(&Look::List { from: 1 }).await.unwrap();
+    assert!(seen.contains(&regular.id), "{seen}");
+    assert!(!seen.contains(" in https://"), "{seen}");
+    assert_eq!(client.runs().await.unwrap().len(), 2);
 }

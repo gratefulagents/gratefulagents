@@ -3,8 +3,12 @@
 
 mod common;
 
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
 use common::{Ask, Thinking, Who, call, finished, hands, reply, result, saved, says, waits};
 use runner_core::event::ToolStatus;
+use runner_core::project::{Organize, Workspace};
 use serde_json::{Value, json};
 
 /// The id of the first run that the search `call_id` told of.
@@ -84,6 +88,97 @@ async fn the_project_conversation_reads_reports_but_cannot_run_commands() -> any
     assert!(tools.contains(&"message_run") && tools.contains(&"stop_run"));
     assert!(!tools.contains(&"shell") && !tools.contains(&"change_setup"));
     assert!(fixture.brain.asked(&Who::Reviewer).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_project_conversation_looks_back_in_every_folder() -> anyhow::Result<()> {
+    let known = Arc::new(OnceLock::<[String; 2]>::new());
+    let ids = known.clone();
+    let fixture = Thinking::new(move |ask| {
+        let leads = ask.tools().contains(&"start_run");
+        match ask.results {
+            0 if leads => reply(&[
+                call("list", "list_project_runs", json!({})),
+                search("find", "webhook retries"),
+            ]),
+            2 if leads => {
+                let run = first_found(ask, "find");
+                reply(&[call("read", "read_run", json!({"run": run}))])
+            }
+            0 if ask.knows("Look around") => {
+                let [far, lead] = ids.get().unwrap();
+                reply(&[
+                    search("latest", ""),
+                    call("far", "read_run", json!({"run": far})),
+                    call("lead", "read_run", json!({"run": lead})),
+                ])
+            }
+            0 if ask.knows("Set the retries") => says("The webhook retries three times."),
+            _ => says("Done."),
+        }
+    })
+    .await;
+    let app = &fixture.service;
+    let web = fixture.workspace.path();
+    let (api, other) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let on = |folder: &Path| Workspace {
+        location: folder.to_str().unwrap().into(),
+        branch: String::new(),
+    };
+    let create = Organize::Create {
+        name: "Shop".into(),
+        workspace: Some(on(web)),
+    };
+    let id = app.organize_project(&create).await?.id.unwrap();
+    let attach = Organize::Attach {
+        id: id.clone(),
+        workspace: on(api.path()),
+    };
+    app.organize_project(&attach).await?;
+    let outside = app
+        .create_run(other.path(), "gpt-test", "Set the retries elsewhere")
+        .await?;
+    finished(app, &outside).await;
+    let far = app
+        .create_run(api.path(), "gpt-test", "Set the retries")
+        .await?;
+    finished(app, &far).await;
+    let near = fixture.start("Work on the pages").await;
+    finished(app, &near).await;
+
+    let lead = app
+        .create_project_coordinator(&id, web, "gpt-test", "Collect reports")
+        .await?;
+    let updates = finished(app, &lead).await;
+    let events = saved(&updates);
+    let (status, listed) = result(&events, "list");
+    assert_eq!(status, ToolStatus::Ok, "{listed}");
+    for (run, folder) in [(&near, web), (&far, api.path())] {
+        let line = listed.lines().find(|line| line.contains(&run.id));
+        let place = format!(" in {}", folder.display());
+        assert!(line.unwrap().contains(&place), "{listed}");
+    }
+    let (_, found) = result(&events, "find");
+    assert!(found.contains(&far.id), "{found}");
+    for told in [listed, found] {
+        assert!(!told.contains(&outside.id), "{told}");
+    }
+    let (_, read) = result(&events, "read");
+    assert!(read.contains("The webhook retries three times."), "{read}");
+
+    // The conversation quotes the other folder, so it is kept from them too.
+    known.set([far.id.clone(), lead.id.clone()]).unwrap();
+    let run = fixture.start("Look around").await;
+    let updates = finished(app, &run).await;
+    let events = saved(&updates);
+    let (_, latest) = result(&events, "latest");
+    assert!(latest.contains(&near.id), "{latest}");
+    assert!(!latest.contains(&far.id) && !latest.contains(&lead.id));
+    for id in ["far", "lead"] {
+        let (_, read) = result(&events, id);
+        assert!(read.contains("no other run with that id"), "{read}");
+    }
     Ok(())
 }
 

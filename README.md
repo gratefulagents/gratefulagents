@@ -15,10 +15,15 @@ Run it once. The app offers signed updates when they’re ready.
 
 ## Work on a project
 
-Click a folder or repository in the sidebar to see its runs, what needs your
-answer, and its automations. Copies share the project of the original folder.
-Cloud runs share a project across branches of the same repository, separate
-from your Mac.
+Click **+** beside **Projects** to name a project, even before its first run.
+You can also open an existing folder or repository in the sidebar and save a
+name under **Workspaces**. Add folders on this Mac or repositories on your
+server. Local and cloud projects stay separate.
+
+Each workspace belongs to just one project. Adding it brings its existing runs
+and automations into the overview. Copies follow their original folder; all
+branches of a repository belong together. You can remove an unused workspace
+without deleting any files. One with runs stays put to keep its history private.
 
 In **Context**, write a brief, save decisions, and pin paths or public HTTPS
 links. These notes stay out of Git. Runs get the brief and an index of decisions
@@ -26,11 +31,13 @@ and references with their next turn. The model can ask for a full decision.
 Don’t put secrets in the notes.
 
 Ask the project conversation what changed or give it work to split up. It can
-read reports and conversations, not edit files. You approve each task, follow-up,
-stop, or proposed decision. It can start up to four workers at a time. Each gets
+read reports and conversations across workspaces, not edit files. You approve
+each task, follow-up, stop, or proposed decision. With multiple workspaces,
+each new task names one. Up to four workers can be active at a time. Each gets
 its own conversation, permission checks, and a fresh Git worktree from `HEAD`
 on your Mac or a clone of the selected branch in the cloud. Uncommitted edits
-don’t come along. You can open and steer any worker directly.
+don’t come along. You can open and steer any worker directly. Sharing notes
+doesn’t share access to other workspaces’ run histories or command permissions.
 
 If you run your own cluster, update all server replicas and runners before using
 project conversations. Older versions treat them like ordinary runs.

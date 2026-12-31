@@ -12,6 +12,7 @@ use runner_core::event::{
     Answerer, Event, Live, Outcome, Place, asks, goes_on, last_own, to_subagent, unread,
 };
 use runner_core::picture::Picture;
+use runner_core::project::{Project, Workspace};
 use runner_core::subagents;
 use serde::Serialize;
 use sqlx::postgres::PgRow;
@@ -57,8 +58,13 @@ pub(crate) struct State {
 impl State {
     /// A worker inherits the settings this turn started with, not the ones
     /// the user may already have chosen for the next turn.
-    pub(crate) fn new_worker(&self, prompt: &str) -> Result<NewRun> {
-        let mut new = api::project::worker(&self.run, prompt)?;
+    pub(crate) fn new_worker(
+        &self,
+        project: &Project,
+        workspace: Option<&str>,
+        prompt: &str,
+    ) -> Result<NewRun> {
+        let mut new = api::project::worker(&self.run, project, workspace, prompt)?;
         if let Some(model) = &self.turn_model {
             new.model.clone_from(model);
             new.effort.clone_from(&self.turn_effort);
@@ -193,19 +199,34 @@ pub(crate) async fn list(executor: impl PgExecutor<'_>) -> Result<Vec<Run>> {
         .collect()
 }
 
-pub(crate) async fn for_look_back(pool: &PgPool, id: Uuid) -> Result<Vec<Run>> {
-    sqlx::query(
+/// The runs that `id` may look back in if their repository allows it and,
+/// for a project's conversation, the repositories it may do so in.
+pub(crate) async fn for_look_back(pool: &PgPool, id: Uuid) -> Result<(Vec<Workspace>, Vec<Run>)> {
+    // A repository could be detached and used elsewhere between the two
+    // reads. Never pair yesterday's membership with another project's runs.
+    let mut tx = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .map_err(db)?;
+    let own = read(&mut *tx, id).await?.run;
+    let members = if own.coordinator {
+        let key = api::project::key(&own.repo)?;
+        projects::read(&mut tx, &key).await?.workspaces
+    } else {
+        Vec::new()
+    };
+    let runs = sqlx::query(
         "SELECT * FROM runs WHERE NOT EXISTS (SELECT FROM slack_runs WHERE run_id = $1) \
          AND NOT EXISTS (SELECT FROM slack_runs WHERE run_id = runs.id) \
          ORDER BY updated_at DESC, id DESC",
     )
     .bind(id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
-    .map_err(db)?
-    .iter()
-    .map(|row| Ok(read_state(row)?.run))
-    .collect()
+    .map_err(db)?;
+    commit(tx).await?;
+    let runs: Result<Vec<Run>> = runs.iter().map(|row| Ok(read_state(row)?.run)).collect();
+    Ok((members, runs?))
 }
 
 /// Tell every copy that `run` changed: `run`, `live` or `launch`. Postgres
@@ -674,6 +695,9 @@ pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
     let moved = moved(&mut tx, id).await?;
     let project = projects::context(&mut tx, &state).await?;
     commit(tx).await?;
+    let workspaces = project
+        .as_ref()
+        .map(|p| api::project::choices(p, &state.run));
     Ok(Loaded {
         run: state.run,
         events: events.into_iter().map(|(_, event)| event).collect(),
@@ -681,6 +705,7 @@ pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
         setup: None,
         environment: None,
         project_notes: project.map(|p| p.notes),
+        project_workspaces: workspaces.unwrap_or_default(),
         moved,
     })
 }

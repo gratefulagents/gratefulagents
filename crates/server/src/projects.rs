@@ -1,74 +1,161 @@
 //! A project follows the repository on the locked run. Edits lock the
 //! project too. The one coordinator's run lock serializes worker starts.
+//!
+//! Locks are taken on runs first, then on repositories, then on the project.
+//! Whoever acts on which project a repository is in keeps it there until its
+//! transaction ends. So a removal, which takes that lock for itself before it
+//! looks for runs, misses none that read the notes or that work for it.
 
-use api::{Code, Error, Message, NewRun, Result, Run, Runner, Status, project};
-use runner_core::project::{Action, Project};
+use std::collections::HashMap;
+
+use api::{Code, Error, Message, NewRun, Result, Run, Runner, Status, project, repository};
+use runner_core::project::{Action, Listing, Organize, Project, Workspace};
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::runs::{self, State, Tx};
 use crate::{db, run_id};
 
-/// Only a write gives a project an identity. The unique repository decides
-/// which concurrent creator supplies it, even across server copies.
-async fn get_or_create(tx: &mut Tx, repo: &str) -> Result<Uuid> {
-    let id = Uuid::now_v7();
+fn project_id(id: &str) -> Result<Uuid> {
+    Uuid::parse_str(id).map_err(|_| project::gone())
+}
+
+/// The project of the repository, which stays in it until `tx` ends.
+async fn owner(tx: &mut Tx, repo: &str) -> Result<Option<Uuid>> {
+    sqlx::query_scalar("SELECT project FROM project_repositories WHERE repo = $1 FOR SHARE")
+        .bind(repo)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)
+}
+
+/// Whether the repository was in no project yet.
+async fn attach(tx: &mut Tx, project: Uuid, workspace: &Workspace) -> Result<bool> {
     let made = sqlx::query(
-        "INSERT INTO project_repositories (repo, project) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        "INSERT INTO project_repositories (repo, project, location, branch) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
     )
-    .bind(repo)
-    .bind(id)
+    .bind(repository(&workspace.location))
+    .bind(project)
+    .bind(&workspace.location)
+    .bind(&workspace.branch)
     .execute(&mut **tx)
     .await
     .map_err(db)?;
-    if made.rows_affected() == 0 {
-        return sqlx::query_scalar("SELECT project FROM project_repositories WHERE repo = $1")
-            .bind(repo)
-            .fetch_one(&mut **tx)
-            .await
-            .map_err(db);
-    }
-    sqlx::query("INSERT INTO projects (id) VALUES ($1)")
+    Ok(made.rows_affected() == 1)
+}
+
+async fn add(tx: &mut Tx, id: Uuid, name: &str) -> Result<()> {
+    sqlx::query("INSERT INTO projects (id, name) VALUES ($1, $2)")
         .bind(id)
+        .bind(name)
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-    Ok(id)
+    Ok(())
 }
 
-pub(crate) async fn read(tx: &mut Tx, repo: &str) -> Result<Project> {
-    let row: Option<(Uuid, i64, String, Option<Uuid>)> = sqlx::query_as(
-        "SELECT p.id, p.version, p.notes, r.id FROM projects p \
-         JOIN project_repositories pr ON pr.project = p.id \
-         LEFT JOIN runs r ON r.coordinates = p.id WHERE pr.repo = $1",
+/// Only a write gives a project an identity. The unique repository decides
+/// which concurrent creator supplies it, even across server copies.
+async fn get_or_create(tx: &mut Tx, run: &Run) -> Result<Uuid> {
+    let key = project::key(&run.repo)?;
+    let id = Uuid::now_v7();
+    let workspace = Workspace {
+        location: run.repo.clone(),
+        branch: run.branch.clone(),
+    };
+    if attach(tx, id, &workspace).await? {
+        add(tx, id, "").await?;
+        return Ok(id);
+    }
+    // Gone only if it was removed from its project in this very moment.
+    owner(tx, &key).await?.ok_or_else(project::not_member)
+}
+
+/// The repositories of one project, or of all, in the order they were added.
+async fn members(tx: &mut Tx, project: Option<Uuid>) -> Result<Vec<(Uuid, Workspace)>> {
+    let rows: Vec<(Uuid, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT project, repo, location, branch FROM project_repositories \
+         WHERE $1::uuid IS NULL OR project = $1 ORDER BY position",
     )
-    .bind(repo)
+    .bind(project)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    let mut members = Vec::with_capacity(rows.len());
+    for (project, repo, location, branch) in rows {
+        let workspace = match (location, branch) {
+            (Some(location), Some(branch)) => Workspace { location, branch },
+            _ => place(tx, project, repo).await?,
+        };
+        members.push((project, workspace));
+    }
+    Ok(members)
+}
+
+/// Where a project from before 0046 works: where its conversation does or,
+/// without one, the latest run on its repository.
+async fn place(tx: &mut Tx, project: Uuid, repo: String) -> Result<Workspace> {
+    let runs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT repo, branch FROM runs WHERE repo <> '' \
+         ORDER BY (coordinates IS NOT DISTINCT FROM $1) DESC, created_at DESC",
+    )
+    .bind(project)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(db)?;
+    let found = runs.into_iter().find(|(run, _)| repository(run) == repo);
+    // Its runs were all deleted. A workspace needs a branch, and the user can
+    // remove this one and add it again with another.
+    let (location, branch) = found.unwrap_or_else(|| (repo, "main".into()));
+    Ok(Workspace { location, branch })
+}
+
+async fn by_id(tx: &mut Tx, id: Uuid) -> Result<Project> {
+    let row: Option<(String, i64, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT p.name, p.version, p.notes, r.id FROM projects p \
+         LEFT JOIN runs r ON r.coordinates = p.id WHERE p.id = $1",
+    )
+    .bind(id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(db)?;
-    let Some((id, version, notes, coordinator)) = row else {
-        return Ok(Project::default());
-    };
+    let (name, version, notes, coordinator) = row.ok_or_else(project::gone)?;
+    let members = members(tx, Some(id)).await?;
     Ok(Project {
         id: Some(id.to_string()),
+        name,
+        workspaces: members.into_iter().map(|(_, one)| one).collect(),
         version,
         notes: serde_json::from_str(&notes).map_err(Error::internal)?,
         coordinator: coordinator.map(|id| id.to_string()),
     })
 }
 
-async fn edit(
-    tx: &mut Tx,
-    repo: &str,
-    change: impl FnOnce(&mut Project) -> Result<()>,
-) -> Result<Project> {
-    let id = get_or_create(tx, repo).await?;
+pub(crate) async fn read(tx: &mut Tx, repo: &str) -> Result<Project> {
+    match owner(tx, repo).await? {
+        Some(id) => by_id(tx, id).await,
+        None => Ok(Project::default()),
+    }
+}
+
+/// The project, locked until `tx` ends.
+async fn lock(tx: &mut Tx, id: Uuid) -> Result<Project> {
     sqlx::query("SELECT id FROM projects WHERE id = $1 FOR UPDATE")
         .bind(id)
-        .fetch_one(&mut **tx)
+        .fetch_optional(&mut **tx)
         .await
         .map_err(db)?;
-    let mut project = read(tx, repo).await?;
+    by_id(tx, id).await
+}
+
+/// Change the notes alone. The name and the repositories have no version.
+async fn edit(
+    tx: &mut Tx,
+    id: Uuid,
+    change: impl FnOnce(&mut Project) -> Result<()>,
+) -> Result<Project> {
+    let mut project = lock(tx, id).await?;
     change(&mut project)?;
     sqlx::query("UPDATE projects SET version = $2, notes = $3 WHERE id = $1")
         .bind(id)
@@ -92,16 +179,148 @@ pub(crate) async fn get(pool: &PgPool, id: Uuid) -> Result<Project> {
 pub(crate) async fn save(pool: &PgPool, id: Uuid, update: project::Update) -> Result<Project> {
     let mut tx = runs::begin(pool).await?;
     let state = runs::lock(&mut tx, id).await?;
-    let key = project::key(&state.run.repo)?;
-    let project = edit(&mut tx, &key, |project| update.apply(project)).await?;
+    let id = get_or_create(&mut tx, &state.run).await?;
+    let project = edit(&mut tx, id, |project| update.apply(project)).await?;
     runs::commit(tx).await?;
     Ok(project)
 }
 
-pub(crate) async fn create(pool: &PgPool, new: NewRun) -> Result<Run> {
+/// Every project, the oldest first, without its private notes.
+pub(crate) async fn list(pool: &PgPool) -> Result<Vec<Listing>> {
+    let mut tx = runs::begin(pool).await?;
+    let projects: Vec<(Uuid, String)> = sqlx::query_as("SELECT id, name FROM projects ORDER BY id")
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(db)?;
+    let mut workspaces: HashMap<Uuid, Vec<Workspace>> = HashMap::new();
+    for (project, workspace) in members(&mut tx, None).await? {
+        workspaces.entry(project).or_default().push(workspace);
+    }
+    runs::commit(tx).await?;
+    let listing = |(id, name): (Uuid, String)| Listing {
+        id: id.to_string(),
+        name,
+        workspaces: workspaces.remove(&id).unwrap_or_default(),
+    };
+    Ok(projects.into_iter().map(listing).collect())
+}
+
+pub(crate) async fn get_by_id(pool: &PgPool, id: &str) -> Result<Project> {
+    let mut tx = runs::begin(pool).await?;
+    let project = by_id(&mut tx, project_id(id)?).await?;
+    runs::commit(tx).await?;
+    Ok(project)
+}
+
+pub(crate) async fn save_by_id(
+    pool: &PgPool,
+    id: &str,
+    update: project::Update,
+) -> Result<Project> {
+    let mut tx = runs::begin(pool).await?;
+    let project = edit(&mut tx, project_id(id)?, |project| update.apply(project)).await?;
+    runs::commit(tx).await?;
+    Ok(project)
+}
+
+pub(crate) async fn organize(pool: &PgPool, change: Organize) -> Result<Project> {
+    let mut tx = runs::begin(pool).await?;
+    let id = match project::organized(change)? {
+        Organize::Create { name, workspace } => {
+            let id = Uuid::now_v7();
+            add(&mut tx, id, &name).await?;
+            if let Some(workspace) = workspace
+                && !attach(&mut tx, id, &workspace).await?
+            {
+                return Err(project::taken());
+            }
+            id
+        }
+        Organize::Rename { id, name } => {
+            let id = project_id(&id)?;
+            sqlx::query("UPDATE projects SET name = $2 WHERE id = $1")
+                .bind(id)
+                .bind(name)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            id
+        }
+        Organize::Attach { id, workspace } => {
+            let id = project_id(&id)?;
+            // The next conversation may be in another repository, and then
+            // it no longer tells where this one worked.
+            for (_, one) in members(&mut tx, Some(id)).await? {
+                sqlx::query(
+                    "UPDATE project_repositories SET location = $2, branch = $3 \
+                     WHERE repo = $1 AND location IS NULL",
+                )
+                .bind(repository(&one.location))
+                .bind(&one.location)
+                .bind(&one.branch)
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+            }
+            project::extends(&lock(&mut tx, id).await?)?;
+            if !attach(&mut tx, id, &workspace).await? {
+                return Err(project::taken());
+            }
+            id
+        }
+        Organize::Detach { id, workspace } => {
+            let id = project_id(&id)?;
+            detach(&mut tx, id, &repository(&workspace.location)).await?;
+            id
+        }
+    };
+    let project = by_id(&mut tx, id).await?;
+    runs::commit(tx).await?;
+    Ok(project)
+}
+
+async fn detach(tx: &mut Tx, id: Uuid, repo: &str) -> Result<()> {
+    let member = sqlx::query(
+        "SELECT repo FROM project_repositories WHERE repo = $1 AND project = $2 FOR UPDATE",
+    )
+    .bind(repo)
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db)?;
+    if member.is_none() {
+        by_id(tx, id).await?;
+        return Err(project::not_member());
+    }
+    // Only now, as the lock may have waited for one to be saved.
+    let used: Vec<String> = sqlx::query_scalar("SELECT DISTINCT repo FROM runs")
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(db)?;
+    if used.iter().any(|run| repository(run) == repo) {
+        return Err(project::in_use());
+    }
+    sqlx::query("DELETE FROM project_repositories WHERE repo = $1")
+        .bind(repo)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
+/// `expected` is the project the app shows. It may have lost the repository
+/// since, and the conversation must not begin in another one then.
+pub(crate) async fn create(pool: &PgPool, new: NewRun, expected: Option<&str>) -> Result<Run> {
     let key = project::key(&new.repo)?;
+    let expected = expected.map(project_id).transpose()?;
     let mut tx = runs::begin(pool).await?;
     let (mut run, made) = runs::create_in(&mut tx, new, String::new()).await?;
+    if let Some(expected) = expected
+        && owner(&mut tx, &key).await? != Some(expected)
+    {
+        by_id(&mut tx, expected).await?;
+        return Err(project::not_member());
+    }
     if !made {
         // Only the same creation sent again. Never adopt an existing run.
         let project = read(&mut tx, &key).await?;
@@ -111,7 +330,7 @@ pub(crate) async fn create(pool: &PgPool, new: NewRun) -> Result<Run> {
         return Ok(run);
     }
     let id = run_id(&run.id)?;
-    let project = get_or_create(&mut tx, &key).await?;
+    let project = get_or_create(&mut tx, &run).await?;
     run.coordinator = true;
     run.title = project::TITLE.into();
     sqlx::query("UPDATE runs SET coordinates = $2, title = $3 WHERE id = $1")
@@ -179,7 +398,7 @@ async fn room(tx: &mut Tx, project: Uuid) -> Result<()> {
     project::room(active as usize)
 }
 
-async fn target(tx: &mut Tx, own: &Run, run: &str) -> Result<State> {
+async fn target(tx: &mut Tx, project: Uuid, own: &Run, run: &str) -> Result<State> {
     let id = run_id(run).map_err(|_| project::unavailable())?;
     // Do not lock two coordinators in opposite orders.
     if coordinator(tx, id).await? {
@@ -192,7 +411,8 @@ async fn target(tx: &mut Tx, own: &Run, run: &str) -> Result<State> {
     if linked(tx, id).await? {
         return Err(project::unavailable());
     }
-    project::target(own, &state.run)?;
+    let member = owner(tx, &repository(&state.run.repo)).await? == Some(project);
+    project::target(own, &state.run, member)?;
     Ok(state)
 }
 
@@ -232,16 +452,22 @@ pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> 
     }
     let reply = match call.action {
         Action::Remember { text } => {
-            edit(&mut tx, &key, |project| {
+            let project = get_or_create(&mut tx, &state.run).await?;
+            edit(&mut tx, project, |project| {
                 project::remember(project, &text, &state.run.id)
             })
             .await?;
             "Saved the decision.".to_owned()
         }
-        Action::Start { prompt } => {
+        Action::Start { prompt, workspace } => {
             let project = leads.ok_or_else(project::unavailable)?;
             room(&mut tx, project).await?;
-            let new = state.new_worker(&prompt)?;
+            let now = by_id(&mut tx, project).await?;
+            let new = state.new_worker(&now, workspace.as_deref(), &prompt)?;
+            // It may have been removed since `now`.
+            if owner(&mut tx, &repository(&new.repo)).await? != Some(project) {
+                return Err(project::unavailable());
+            }
             let (worker, made) = runs::create_in(&mut tx, new, String::new()).await?;
             if !made {
                 return Err(project::id_taken());
@@ -255,9 +481,9 @@ pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> 
             format!("Started run {}.", worker.id)
         }
         Action::Message { run, prompt } => {
-            let target = target(&mut tx, &state.run, &run).await?;
+            let project = leads.ok_or_else(project::unavailable)?;
+            let target = target(&mut tx, project, &state.run, &run).await?;
             if target.run.status != Status::Running {
-                let project = leads.ok_or_else(project::unavailable)?;
                 if !target.worker || target.run.commands.is_empty() {
                     room(&mut tx, project).await?;
                 }
@@ -275,7 +501,8 @@ pub(crate) async fn act(pool: &PgPool, runner: &Runner, call: project::Call) -> 
             format!("Sent the message to run {run}.")
         }
         Action::Stop { run } => {
-            let target = target(&mut tx, &state.run, &run).await?;
+            let project = leads.ok_or_else(project::unavailable)?;
+            let target = target(&mut tx, project, &state.run, &run).await?;
             runs::cancel_in(&mut tx, &target).await?;
             format!("Asked run {run} to stop.")
         }

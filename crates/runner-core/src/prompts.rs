@@ -80,7 +80,7 @@ impl Prompt {
                     .map(|rule| format!("\n- {}", rule.shown()))
                     .collect();
                 system.push(Section::private("Allowed commands", format!(
-                    "In this project the user always lets these run outside the sandbox, so run \
+                    "In this workspace the user always lets these run outside the sandbox, so run \
                      them plainly, without sandbox_permissions. … stands for any more arguments. \
                      One joined to other commands, or with variables, patterns or files it \
                      prints to, is not covered.{rules}"

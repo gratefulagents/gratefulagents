@@ -14,8 +14,13 @@ mod projects;
 pub use projects::{
     a_coordinator_cannot_start_or_resume_a_fifth_worker,
     a_coordinator_directs_only_other_runs_in_its_project,
+    a_coordinator_works_across_the_repositories_of_its_project,
+    a_named_project_needs_no_run_and_has_several_repositories,
     a_project_conversation_is_unique_and_stays_in_the_cloud,
+    a_project_conversation_starts_only_in_the_project_shown,
     a_project_follows_the_repository_not_the_branch,
+    a_project_takes_only_plain_repository_addresses, a_repository_with_runs_stays_in_its_project,
+    a_run_never_looks_back_in_the_project_conversation,
     a_run_remembers_only_the_exact_decision_allowed_once,
 };
 
@@ -29,6 +34,7 @@ use runner_core::event::{
 };
 use runner_core::past::Look;
 use runner_core::picture::{MAX_IMAGES, Picture};
+use runner_core::project::Organize;
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -129,6 +135,12 @@ macro_rules! contract_tests {
             a_run_remembers_only_the_exact_decision_allowed_once,
             a_coordinator_directs_only_other_runs_in_its_project,
             a_coordinator_cannot_start_or_resume_a_fifth_worker,
+            a_named_project_needs_no_run_and_has_several_repositories,
+            a_project_takes_only_plain_repository_addresses,
+            a_repository_with_runs_stays_in_its_project,
+            a_project_conversation_starts_only_in_the_project_shown,
+            a_coordinator_works_across_the_repositories_of_its_project,
+            a_run_never_looks_back_in_the_project_conversation,
             a_run_moves_between_the_mac_and_the_cloud,
             work_on_the_files_goes_to_the_runner_and_back,
         );
@@ -173,6 +185,39 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     assert_eq!(
         code(pod_as_app.create_coordinator(&new_run("Manage")).await),
         Code::Forbidden
+    );
+    // A project's id is no secret, so only the kind of caller protects it.
+    let named = Organize::Create {
+        name: "Tools".into(),
+        workspace: None,
+    };
+    assert_eq!(
+        code(stranger.organize_project(&named).await),
+        Code::Unauthorized
+    );
+    assert_eq!(code(stranger.projects().await), Code::Unauthorized);
+    let project = app(subject).organize_project(&named).await.unwrap();
+    let id = project.id.as_deref().unwrap();
+    assert_eq!(code(pod_as_app.projects().await), Code::Forbidden);
+    assert_eq!(code(pod_as_app.project_by_id(id).await), Code::Forbidden);
+    let notes = Default::default();
+    let save = pod_as_app.save_project_by_id(id, 0, &notes).await;
+    assert_eq!(code(save), Code::Forbidden);
+    let rename = Organize::Rename {
+        id: id.into(),
+        name: "Mine".into(),
+    };
+    assert_eq!(
+        code(pod_as_app.organize_project(&rename).await),
+        Code::Forbidden
+    );
+    let manage = new_run("Manage");
+    let manage = pod_as_app.create_project_coordinator(id, &manage).await;
+    assert_eq!(code(manage), Code::Forbidden);
+    assert_eq!(
+        app(subject).project_by_id(id).await.unwrap(),
+        project,
+        "a pod changed the project"
     );
     let (status, _) = raw(
         subject,

@@ -117,6 +117,8 @@ enum Request {
     },
     /// Only a helper that knows to restrict the conversation may start one.
     CheckProjects,
+    /// And only one that asks which folder a worker is for may have several.
+    CheckWorkspaces,
     /// The app changed the run in the database.
     Changed {
         run: String,
@@ -617,7 +619,7 @@ impl Host {
                     service.0.connection.watch(self.lost);
                 }
             }
-            Request::CheckProjects => {}
+            Request::CheckProjects | Request::CheckWorkspaces => {}
             Request::Launch { run, stopped } => {
                 // Unless it is no longer running, which would be the app's
                 // mistake.
@@ -843,6 +845,18 @@ impl Background {
             true => anyhow!(
                 "Runs from before gratefulagents was updated are still at work. This is ready once \
                  they are done."
+            ),
+            false => error,
+        })
+    }
+
+    // An older one still knows only the conversation's own folder, and would
+    // start workers there without saying so.
+    pub(crate) async fn check_workspaces(&self) -> Result<()> {
+        let answer = self.ask(Request::CheckWorkspaces).await;
+        answer.map(drop).map_err(|error| match error.to_string() == UNKNOWN {
+            true => anyhow!(
+                "Wait for runs from before the update to finish before adding a folder to a project."
             ),
             false => error,
         })

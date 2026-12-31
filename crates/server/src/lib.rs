@@ -53,7 +53,7 @@ use runner_core::event::Event;
 use runner_core::github::GitHub;
 use runner_core::model::{self, Catalog, ModelChoice};
 use runner_core::picture::Picture;
-use runner_core::project::Project;
+use runner_core::project::{Listing, Organize, Project, Workspace};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -402,10 +402,30 @@ impl api::Server for PgServer {
     }
 
     async fn create_coordinator(&self, new: NewRun) -> Result<Run> {
-        projects::create(&self.0.pool, new.checked()?).await
+        projects::create(&self.0.pool, new.checked()?, None).await
     }
 
-    async fn for_look_back(&self, run: &str) -> Result<Vec<Run>> {
+    async fn create_project_coordinator(&self, project: &str, new: NewRun) -> Result<Run> {
+        projects::create(&self.0.pool, new.checked()?, Some(project)).await
+    }
+
+    async fn projects(&self) -> Result<Vec<Listing>> {
+        projects::list(&self.0.pool).await
+    }
+
+    async fn project_by_id(&self, id: &str) -> Result<Project> {
+        projects::get_by_id(&self.0.pool, id).await
+    }
+
+    async fn save_project_by_id(&self, id: &str, update: api::project::Update) -> Result<Project> {
+        projects::save_by_id(&self.0.pool, id, update).await
+    }
+
+    async fn organize_project(&self, change: Organize) -> Result<Project> {
+        projects::organize(&self.0.pool, change).await
+    }
+
+    async fn for_look_back(&self, run: &str) -> Result<(Vec<Workspace>, Vec<Run>)> {
         runs::for_look_back(&self.0.pool, run_id(run)?).await
     }
 

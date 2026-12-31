@@ -276,6 +276,88 @@ async fn a_project_worker_starts_only_after_approval_in_a_fresh_copy_of_head() -
 }
 
 #[tokio::test]
+async fn a_worker_starts_in_the_folder_the_user_approved() -> anyhow::Result<()> {
+    use runner_core::project::{Organize, Workspace};
+
+    let beside = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let api = beside.path().canonicalize()?.join("api");
+    repository(&api);
+    write(api.join("README.md"), "api\n");
+    git(&api, "commit -qam two");
+    let on = |folder: &Path| Workspace {
+        location: folder.to_str().unwrap().into(),
+        branch: String::new(),
+    };
+    let label = on(&api).label();
+    let start = |id: &str, arguments: Value| {
+        reply(json!({
+            "type":"function_call", "id":format!("fc_{id}"), "call_id":id, "name":"start_run",
+            "arguments":arguments.to_string(), "status":"completed"
+        }))
+    };
+    let fixture = Fixture::new([
+        start("vague", json!({"prompt":"Check the login"})),
+        start(
+            "copy",
+            json!({"prompt":"Check the login", "workspace":label}),
+        ),
+    ])
+    .await;
+    let (app, web) = (&fixture.service, fixture.web());
+    let create = Organize::Create {
+        name: "Shop".into(),
+        workspace: Some(on(&web)),
+    };
+    let id = app.organize_project(&create).await?.id.unwrap();
+    let attach = Organize::Attach {
+        id: id.clone(),
+        workspace: on(&api),
+    };
+    let project = app.organize_project(&attach).await?;
+    let lead = app
+        .create_project_coordinator(&id, &web, "gpt-test", "Start a worker")
+        .await?;
+    assert_eq!(fixture.over(&lead).await.status, Status::Asking);
+    let mut updates = app.watch_run(&lead.id, 0);
+    let mut refused = false;
+    let (asked, scope) = loop {
+        let Some(update) = updates.recv().await else {
+            panic!("it never asked");
+        };
+        let Update::Saved { event, .. } = update else {
+            continue;
+        };
+        match event {
+            Event::ToolResult {
+                call_id, status, ..
+            } => refused |= call_id == "vague" && status == ToolStatus::Error,
+            Event::Asked { call_id, scope, .. } => break (call_id, scope),
+            _ => {}
+        }
+    };
+    assert!(refused, "with two folders, it has to say which");
+    assert_eq!(asked, "copy");
+    assert!(scope.contains(&label), "{scope}");
+    assert!(fixture.copies().is_empty());
+    app.answer(&lead.id, "copy", runner_core::event::Answer::Once)
+        .await?;
+    assert_eq!(fixture.over(&lead).await.status, Status::Done);
+    let runs = app.watch_runs().recv().await.unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let worker = runs.iter().find(|run| run.id != lead.id).unwrap();
+    assert_eq!(fixture.over(worker).await.status, Status::Done);
+    assert_eq!(worker.folder(), Some(api.as_path()));
+    assert_eq!(worktree(worker).start, git(&api, "rev-parse HEAD"));
+    let copy = Path::new(&worker.workspace);
+    assert_ne!(copy, api);
+    assert_eq!(read(copy.join("README.md")), "api\n");
+    let shared = app.project(&worker.id).await?;
+    assert_eq!(shared.workspaces, project.workspaces);
+    assert_eq!(shared.coordinator.as_ref(), Some(&lead.id));
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_automation_in_a_copy_uses_the_original_repository() {
     let arguments = json!({
         "change":"create_automation", "name":"Tests", "prompt":"Run the tests.",

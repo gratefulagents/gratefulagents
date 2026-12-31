@@ -1205,7 +1205,7 @@ async fn a_command_is_always_allowed_only_as_the_user_was_shown_it() {
     };
     assert_eq!(scope, "cargo test …");
     for words in [
-        "every run in this project",
+        "every run in this workspace",
         "agent can change",
         "no sandbox at all",
     ] {

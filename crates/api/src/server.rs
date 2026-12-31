@@ -18,7 +18,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::{self, About, Look};
 use runner_core::picture::Picture;
-use runner_core::project::Project;
+use runner_core::project::{Listing, Organize, Project, Workspace};
 use runner_core::{Provider, RejectedToken};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -33,7 +33,7 @@ use crate::{
     MoveOut, MovedOut, NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin,
     PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved,
     SetupChange, SetupStatus, Status, Stop, StopSubagent, Unsend, Update, WAKE_TIME, checked,
-    gone_from, moved_away, project, repository, routes, setup, slack,
+    gone_from, moved_away, project, routes, setup, slack,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -173,6 +173,23 @@ pub trait Server: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Project>> + Send;
     /// Start a new project conversation, never promote an existing run.
     fn create_coordinator(&self, new: NewRun) -> impl Future<Output = Result<Run>> + Send;
+    /// The same if, in the same step, the repository is in `project`.
+    fn create_project_coordinator(
+        &self,
+        project: &str,
+        new: NewRun,
+    ) -> impl Future<Output = Result<Run>> + Send;
+    /// Every project, the oldest first.
+    fn projects(&self) -> impl Future<Output = Result<Vec<Listing>>> + Send;
+    fn project_by_id(&self, id: &str) -> impl Future<Output = Result<Project>> + Send;
+    fn save_project_by_id(
+        &self,
+        id: &str,
+        update: project::Update,
+    ) -> impl Future<Output = Result<Project>> + Send;
+    /// Make `change`, checked with [`project::organized`]. A repository is in
+    /// one project at most, and leaves it only while no run is on it.
+    fn organize_project(&self, change: Organize) -> impl Future<Output = Result<Project>> + Send;
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
     fn create_run(&self, new: NewRun) -> impl Future<Output = Result<Run>> + Send;
@@ -256,11 +273,14 @@ pub trait Server: Send + Sync + 'static {
     fn load(&self, runner: &Runner) -> impl Future<Output = Result<Loaded>> + Send;
     /// The run that `runner` is in charge of.
     fn leads(&self, runner: &Runner) -> impl Future<Output = Result<Run>> + Send;
-    /// Candidates for looking back, before matching the repository. Leave
-    /// out runs linked to Slack, and return none for a linked caller.
-    fn for_look_back(&self, _run: &str) -> impl Future<Output = Result<Vec<Run>>> + Send {
-        self.runs()
-    }
+    /// Candidates for looking back, before [`project::look_back`] matches
+    /// the repository, with those of the project if `run` is its
+    /// conversation. Leave out runs linked to Slack, and return none for a
+    /// linked caller.
+    fn for_look_back(
+        &self,
+        run: &str,
+    ) -> impl Future<Output = Result<(Vec<Workspace>, Vec<Run>)>> + Send;
     /// Check the user's approval and make the change once, in the same step.
     fn project_action(
         &self,
@@ -433,6 +453,18 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::RUNS, get(runs::<S>).post(create_run::<S>))
         .route(routes::COORDINATORS, post(create_coordinator::<S>))
         .route(routes::PROJECT, get(project::<S>).put(save_project::<S>))
+        .route(
+            routes::PROJECTS,
+            get(projects::<S>).post(organize_project::<S>),
+        )
+        .route(
+            routes::PROJECT_BY_ID,
+            get(project_by_id::<S>).put(save_project_by_id::<S>),
+        )
+        .route(
+            routes::PROJECT_COORDINATORS,
+            post(create_project_coordinator::<S>),
+        )
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
         .route(
             routes::RUN,
@@ -650,6 +682,45 @@ async fn create_coordinator<S: Server>(
     Ok(ok(&server.create_coordinator(new.checked()?).await?))
 }
 
+async fn create_project_coordinator<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    ProjectId(id): ProjectId,
+    Json(new): Json<NewRun>,
+) -> Result<Response> {
+    let new = new.checked()?;
+    Ok(ok(&server.create_project_coordinator(&id, new).await?))
+}
+
+async fn projects<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> {
+    Ok(ok(&server.projects().await?))
+}
+
+async fn organize_project<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(change): Json<Organize>,
+) -> Result<Response> {
+    Ok(ok(&server.organize_project(change).await?))
+}
+
+async fn project_by_id<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    ProjectId(id): ProjectId,
+) -> Result<Response> {
+    Ok(ok(&server.project_by_id(&id).await?))
+}
+
+async fn save_project_by_id<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    ProjectId(id): ProjectId,
+    Json(update): Json<project::Update>,
+) -> Result<Response> {
+    Ok(ok(&server.save_project_by_id(&id, update).await?))
+}
+
 async fn create_run<S: Server>(
     State(server): Shared<S>,
     _: User,
@@ -863,28 +934,28 @@ async fn next<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<R
     Ok(ok(&NextWork { work }))
 }
 
-/// Look back for the runner's agent in the other runs on its repository.
+/// Look back for the runner's agent in the other runs on its repository or,
+/// for the project's conversation, on every repository of the project.
 async fn look_back<S: Server>(
     State(server): Shared<S>,
     Own(runner): Own,
     Json(look): Json<Look>,
 ) -> Result<Response> {
     let own = server.leads(&runner).await.map_err(deleted)?;
-    let repo = repository(&own.repo);
-    let runs = server.for_look_back(&own.id).await?.into_iter();
-    // Those without a repository are about no project, so not about the same.
-    let others = runs
-        .filter(|run| !own.repo.is_empty() && run.id != own.id && repository(&run.repo) == repo);
-    let others: Vec<About> = others
-        .map(|run| About {
-            id: run.id,
-            title: run.title,
-            status: if run.asks.is_some() || run.status == Status::Asking {
-                "needs your answer".into()
-            } else {
-                format!("{:?}", run.status).to_lowercase()
-            },
-            updated_at: run.updated_at,
+    let (members, runs) = server.for_look_back(&own.id).await?;
+    let others: Vec<About> = runs
+        .into_iter()
+        .filter_map(|run| {
+            Some(About {
+                title: project::look_back(&own, &members, &run)?,
+                id: run.id,
+                status: if run.asks.is_some() || run.status == Status::Asking {
+                    "needs your answer".into()
+                } else {
+                    format!("{:?}", run.status).to_lowercase()
+                },
+                updated_at: run.updated_at,
+            })
         })
         .collect();
     let load = |id: String| {
@@ -1213,6 +1284,16 @@ impl<S: Send + Sync> FromRequestParts<S> for RunId {
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
         named(parts, state, "run").await.map(Self)
+    }
+}
+
+struct ProjectId(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for ProjectId {
+    type Rejection = Error;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self> {
+        named(parts, state, "project").await.map(Self)
     }
 }
 

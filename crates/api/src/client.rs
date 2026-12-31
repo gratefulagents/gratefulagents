@@ -12,7 +12,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::Look;
 use runner_core::picture::Picture;
-use runner_core::project::{Action, Notes, Project};
+use runner_core::project::{Action, Listing, Notes, Organize, Project};
 use runner_core::subagents::Stops;
 use runner_core::{Provider, RejectedToken, Store, Tokens};
 use serde::Serialize;
@@ -329,18 +329,57 @@ impl Client {
             .await
     }
 
+    /// Every project on the server, the oldest first.
+    pub async fn projects(&self) -> Result<Vec<Listing>> {
+        self.http.get(routes::PROJECTS, None).await
+    }
+
+    pub async fn project_by_id(&self, id: &str) -> Result<Project> {
+        self.http.get(routes::PROJECT_BY_ID, Some(id)).await
+    }
+
+    pub async fn save_project_by_id(
+        &self,
+        id: &str,
+        version: i64,
+        notes: &Notes,
+    ) -> Result<Project> {
+        let url = self.http.url(routes::PROJECT_BY_ID, Some(id));
+        let update = project::Update {
+            version,
+            notes: notes.clone(),
+        };
+        self.http
+            .send(Method::PUT, url, Some(&update), Repeat::Never)
+            .await
+    }
+
+    /// Make a project, or change its name or repositories, never its notes.
+    pub async fn organize_project(&self, change: &Organize) -> Result<Project> {
+        let url = self.http.url(routes::PROJECTS, None);
+        self.http
+            .send(Method::POST, url, Some(change), Repeat::Never)
+            .await
+    }
+
     pub async fn create_coordinator(&self, new: &NewRun) -> Result<Run> {
-        self.create(routes::COORDINATORS, new).await
+        self.create(routes::COORDINATORS, None, new).await
+    }
+
+    /// The same, but only if the repository is still in `project`.
+    pub async fn create_project_coordinator(&self, project: &str, new: &NewRun) -> Result<Run> {
+        self.create(routes::PROJECT_COORDINATORS, Some(project), new)
+            .await
     }
 
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
-        self.create(routes::RUNS, new).await
+        self.create(routes::RUNS, None, new).await
     }
 
-    async fn create(&self, route: &str, new: &NewRun) -> Result<Run> {
+    async fn create(&self, route: &str, project: Option<&str>, new: &NewRun) -> Result<Run> {
         self.check_model(&new.model).await?;
         self.takes(&new.id, &new.images).await?;
-        let url = self.http.url(route, None);
+        let url = self.http.url(route, project);
         self.http
             .send(Method::POST, url, Some(new), Repeat::Safe)
             .await
@@ -1081,14 +1120,15 @@ impl Http {
     }
 
     /// The URL of `route`, for `run` if it names one.
-    fn url(&self, route: &str, run: Option<&str>) -> Url {
+    /// `id` is the run's or the project's, whichever `route` is about.
+    fn url(&self, route: &str, id: Option<&str>) -> Url {
         let mut url = self.base.clone();
         url.set_query(None);
         if let Ok(mut segments) = url.path_segments_mut() {
             segments.pop_if_empty();
             for part in route.trim_start_matches('/').split('/') {
-                segments.push(if part == "{run}" {
-                    run.unwrap_or_default()
+                segments.push(if ["{run}", "{project}"].contains(&part) {
+                    id.unwrap_or_default()
                 } else {
                     part
                 });

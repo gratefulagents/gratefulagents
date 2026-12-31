@@ -57,7 +57,7 @@ pub(crate) struct Page {
     main: WeakEntity<Main>,
     focus: FocusHandle,
     place: Place,
-    project: Option<Target>,
+    project: Option<Vec<Target>>,
     list: Option<Vec<Automation>>,
     expanded: Option<String>,
     examples_open: bool,
@@ -160,9 +160,23 @@ impl Page {
         self.place == Place::Cloud
     }
 
-    pub(crate) fn for_project(mut self, target: Target) -> Self {
-        self.project = Some(target);
-        self
+    pub(crate) fn for_project(&mut self, targets: Vec<Target>, cx: &mut Context<Self>) {
+        if self.project.as_ref() != Some(&targets) {
+            self.project = Some(targets);
+            self.list = None;
+            if self.editor.is_none() && !self.busy {
+                self.reload(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn includes(&self, target: &Target) -> bool {
+        self.project.as_ref().is_none_or(|members| {
+            members
+                .iter()
+                .any(|member| crate::projects::same(member, target))
+        })
     }
 
     /// Whether the form holds something that isn't saved.
@@ -234,9 +248,7 @@ impl Page {
                 this.busy = false;
                 match list {
                     Ok(mut list) => {
-                        if let Some(target) = &this.project {
-                            list.retain(|saved| crate::projects::same(target, &saved.spec.target));
-                        }
+                        list.retain(|saved| this.includes(&saved.spec.target));
                         list.sort_by_key(|saved| saved.next_at.unwrap_or(i64::MAX));
                         this.list = Some(list);
                         this.load_error = None;
@@ -271,11 +283,10 @@ impl Page {
         let client = app.cloud.client();
         let service = app.runs.service().clone();
         let editing = matches!(change.action, Action::Save { .. });
-        if let Some(target) = &self.project
-            && let Action::Save { spec } = &change.action
-            && !crate::projects::same(target, &spec.target)
+        if let Action::Save { spec } = &change.action
+            && !self.includes(&spec.target)
         {
-            self.error = Some("Choose this project, or use Automations in the sidebar to schedule work elsewhere.".into());
+            self.error = Some("Choose a workspace in this project, or use Automations in the sidebar to schedule work elsewhere.".into());
             cx.notify();
             return;
         }
@@ -328,25 +339,30 @@ impl Page {
         };
         let app = main.read(cx);
         let spec = saved.map(|s| s.spec.clone()).unwrap_or_else(|| {
-            let target = self.project.clone().unwrap_or_else(|| match self.place {
-                Place::Here => app
-                    .folder
-                    .as_deref()
-                    .and_then(Path::to_str)
-                    .map(|folder| Target::Worktree {
-                        folder: folder.to_owned(),
-                        branch: "HEAD".into(),
-                    })
-                    .unwrap_or(Target::Empty),
-                Place::Cloud => {
-                    let (repo, branch) = app.repository.read(cx).value();
-                    if repo.is_empty() {
-                        Target::Empty
-                    } else {
-                        Target::Repository { repo, branch }
+            let target = self
+                .project
+                .as_ref()
+                .and_then(|members| members.first())
+                .cloned()
+                .unwrap_or_else(|| match self.place {
+                    Place::Here => app
+                        .folder
+                        .as_deref()
+                        .and_then(Path::to_str)
+                        .map(|folder| Target::Worktree {
+                            folder: folder.to_owned(),
+                            branch: "HEAD".into(),
+                        })
+                        .unwrap_or(Target::Empty),
+                    Place::Cloud => {
+                        let (repo, branch) = app.repository.read(cx).value();
+                        if repo.is_empty() {
+                            Target::Empty
+                        } else {
+                            Target::Repository { repo, branch }
+                        }
                     }
-                }
-            });
+                });
             let model = match self.place {
                 Place::Here => app.runs.service().available_model(&app.model),
                 Place::Cloud => app.cloud.model_for_cloud(&app.model).unwrap_or(&app.model),
@@ -558,13 +574,19 @@ impl Page {
                             .min_w_0()
                             .gap_1p5()
                             .child(theme::icon(IconName::Folder, cx))
-                            .child(theme::note(cx).min_w_0().truncate().child(
-                                if self.project.is_some() {
-                                    location_in_project(&spec.target)
-                                } else {
-                                    location(&spec.target)
-                                },
-                            )),
+                            .child(
+                                theme::note(cx).min_w_0().truncate().child(
+                                    if self
+                                        .project
+                                        .as_ref()
+                                        .is_some_and(|members| members.len() == 1)
+                                    {
+                                        location_in_project(&spec.target)
+                                    } else {
+                                        location(&spec.target)
+                                    },
+                                ),
+                            ),
                     ),
             )
             .children(saved.last_error.as_ref().map(|error| {
