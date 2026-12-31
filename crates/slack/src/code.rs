@@ -15,6 +15,7 @@ const DIFF_BYTES: usize = 1_000_000;
 
 pub const TESTS: &str = "Run the checks relevant to these changes and report which passed and which failed. Don't push anything.";
 pub const PR: &str = "Review the diff, run the relevant checks, and open or update a draft pull request for these changes. Use a feature branch, never push to the base branch, and return the PR URL.";
+pub const INVALID_TASK: &str = "Shorten the Slack Code request and remove any credentials.";
 
 pub fn task(command: &str) -> Option<&'static str> {
     match command {
