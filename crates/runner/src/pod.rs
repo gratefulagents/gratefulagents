@@ -454,8 +454,9 @@ async fn run(
         }
     };
     let plain = repo::plain(&loaded.run);
+    let coordinator = loaded.run.coordinator;
     // The files a run that moved here came with, for its first clone.
-    let pack = match !plain && loaded.moved && !repo::prepared(&settings.work) {
+    let pack = match !plain && !coordinator && loaded.moved && !repo::prepared(&settings.work) {
         true => match client.pack().await {
             Ok(pack) => pack,
             Err(error) if error.code == Code::Replaced => return Ok(()),
@@ -474,14 +475,19 @@ async fn run(
         settings.test_git(),
         pack.as_ref(),
     );
-    let workspace = tokio::select! {
-        biased;
-        // The agent then records that the user stopped the run.
-        () = cancel.cancelled() => None,
-        prepared = prepare => match prepared {
-            Ok(workspace) => Some(workspace),
-            Err(why) => return failed(client, why).await,
-        },
+    // Only workers need a checkout or run repository setup commands.
+    let workspace = if coordinator {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            // The agent then records that the user stopped the run.
+            () = cancel.cancelled() => None,
+            prepared = prepare => match prepared {
+                Ok(workspace) => Some(workspace),
+                Err(why) => return failed(client, why).await,
+            },
+        }
     };
     let note = workspace
         .as_ref()
@@ -502,7 +508,7 @@ async fn run(
     let workspace = workspace.map_or_else(|| repo::path(&settings.work), |w| w.path);
     let said = Said::default();
     // A clone the agent makes does not get a repository's setup or secrets.
-    let environment = match plain {
+    let environment = match plain || coordinator {
         true => Environment::default(),
         false => loaded.environment.clone().unwrap_or_default(),
     };
@@ -515,10 +521,14 @@ async fn run(
         bearer.clone(),
     );
     let setup = Arc::new(setup);
-    let personal = loaded.setup.as_ref().and_then(|s| s.reviewer.clone());
-    let reviewer = match runner_core::review::guidance(&workspace, personal).await {
-        Ok(reviewer) => reviewer,
-        Err(error) => return failed(client, format!("{error:#}")).await,
+    let reviewer = if coordinator {
+        None
+    } else {
+        let personal = loaded.setup.as_ref().and_then(|s| s.reviewer.clone());
+        match runner_core::review::guidance(&workspace, personal).await {
+            Ok(reviewer) => reviewer,
+            Err(error) => return failed(client, format!("{error:#}")).await,
+        }
     };
     // Commands reach GitHub through the gate, which alone holds the token.
     let mut env = match &loaded.github {
@@ -571,7 +581,7 @@ async fn run(
             reviewer,
             // The user's own servers. Nobody has looked at what the
             // repository would start, so none of its own.
-            mcp: Arc::new(match cancel.is_cancelled() {
+            mcp: Arc::new(match coordinator || cancel.is_cancelled() {
                 false => Servers::start(setup.servers(), &settings.work),
                 true => Servers::default(),
             }),

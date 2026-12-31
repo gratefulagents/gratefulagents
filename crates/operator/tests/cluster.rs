@@ -662,6 +662,7 @@ fn run(runner: &Runner) -> Run {
     Run {
         id: runner.run.clone(),
         title: "test".into(),
+        coordinator: false,
         repo: "https://example.com/repo".into(),
         branch: "main".into(),
         model: "gpt-5".into(),

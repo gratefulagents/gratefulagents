@@ -213,6 +213,8 @@ mod tests {
             source: source.into(),
             plain: false,
             folder: None,
+            repository: None,
+            coordinator: false,
             workspace: None,
             worktree: None,
             model: String::new(),

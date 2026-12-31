@@ -11,6 +11,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::computer;
 use runner_core::event::{Answer, Call};
+use runner_core::project;
 use runner_core::rules::{self, Rule};
 use runner_core::tools::visible;
 use runner_core::words::Reason;
@@ -128,6 +129,26 @@ pub fn answers(buttons: Div, aside: bool, cx: &App) -> Div {
     )
 }
 
+/// How a change to the user's project is asked: its sign, what the text to be
+/// allowed is, and what the button that allows it does.
+fn proposal(name: &str) -> Option<(Extra, &'static str, &'static str)> {
+    Some(match name {
+        project::START => (Extra::GitBranchPlus, "The new run’s task:", "Start run"),
+        project::MESSAGE => (
+            Extra::MessageSquare,
+            "The run, and your message to it:",
+            "Send message",
+        ),
+        project::STOP => (Extra::CircleStop, "The run to stop:", "Stop run"),
+        project::REMEMBER => (
+            Extra::BookmarkPlus,
+            "The decision, as every run here would read it:",
+            "Save decision",
+        ),
+        _ => return None,
+    })
+}
+
 /// A question about anything but the setup, with its answers. `place` is
 /// where the run works, `plain` is for one that is in no project, and `aside`
 /// for one in a pane the user is not in.
@@ -161,10 +182,13 @@ pub fn question(
     };
     // Exactly what the service saves for "always", which is for a project.
     let rules = rules::always(call).filter(|_| !plain);
-    let icon = Icon::new(match is_tool {
-        true => Extra::Plug,
-        false => Extra::ShieldAlert,
+    let proposal = proposal(&call.name);
+    let icon = Icon::new(match (proposal, is_tool) {
+        (Some((icon, ..)), _) => icon,
+        (None, true) => Extra::Plug,
+        (None, false) => Extra::ShieldAlert,
     });
+    let allow = proposal.map_or("Allow", |(_, _, does)| does);
     let always = match &rules {
         _ if runner_core::mcp::parts(&call.name)
             .is_some_and(|(server, _)| runner_core::mcp::slack::personal(server)) =>
@@ -177,14 +201,18 @@ pub fn question(
     };
     card(sign(icon, cx), asks.to_owned(), cx)
         .children(reviewer.map(|text| quote("The reviewer says", text)))
-        .when(!is_tool && !place.is_empty(), |this| {
-            let place = visible(place);
-            let place = match is_patch {
-                true => format!("These files, for a run in {place}:"),
-                false => format!("In {place}:"),
-            };
-            this.child(theme::note(cx).child(place))
-        })
+        .children(proposal.map(|(_, what, _)| theme::note(cx).child(what)))
+        .when(
+            proposal.is_none() && !is_tool && !place.is_empty(),
+            |this| {
+                let place = visible(place);
+                let place = match is_patch {
+                    true => format!("These files, for a run in {place}:"),
+                    false => format!("In {place}:"),
+                };
+                this.child(theme::note(cx).child(place))
+            },
+        )
         .child(exactly(call, question.scope.clone()))
         // The question names the files; this is what would change in them.
         .when(is_patch, |this| {
@@ -217,8 +245,12 @@ pub fn question(
             h_flex()
                 .gap_2()
                 .flex_wrap()
-                .child(answer(call, "allow", "Allow", Answer::Once, None, cx).primary())
-                .child(answer(call, "always", always, Answer::Always, None, cx).outline())
+                .child(answer(call, "allow", allow, Answer::Once, None, cx).primary())
+                // The user decides about each change to their project.
+                .when(!project::is_action(&call.name), |buttons| {
+                    buttons
+                        .child(answer(call, "always", always, Answer::Always, None, cx).outline())
+                })
                 .child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline()),
             aside,
             cx,
@@ -285,4 +317,27 @@ pub fn window(
         .when(!share, |card| card.child(exactly(call, question.scope.clone())))
         .child(answers(buttons, aside, cx))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use runner_core::project;
+
+    use super::proposal;
+
+    #[test]
+    fn each_project_change_says_what_its_button_does() {
+        for name in [
+            project::START,
+            project::MESSAGE,
+            project::STOP,
+            project::REMEMBER,
+        ] {
+            assert!(project::is_action(name) && proposal(name).is_some());
+        }
+        // Looking changes nothing, so it is never asked this way.
+        for name in [project::LIST, project::READ, "shell"] {
+            assert!(proposal(name).is_none());
+        }
+    }
 }

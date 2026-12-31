@@ -13,6 +13,7 @@ use runner_core::Provider;
 use runner_core::event::Place;
 use runner_core::mcp::{Bearer, Server, Start, ToStart};
 use runner_core::model::ModelChoice;
+use runner_core::project::{Action, Notes};
 use runner_core::rules::Rule;
 use runner_core::setup::{Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
@@ -25,6 +26,7 @@ pub struct PodSetup {
     client: RunnerClient,
     status: Mutex<RunnerSetup>,
     run: Run,
+    project_notes: Option<Notes>,
     /// Where the skills are written out, for the agent to read.
     skills: PathBuf,
     /// The folder servers start in.
@@ -45,6 +47,7 @@ impl PodSetup {
             client,
             status: Mutex::new(RunnerSetup::default()),
             run: loaded.run.clone(),
+            project_notes: loaded.project_notes.clone(),
             skills: work.join("skills"),
             work: work.into(),
             about,
@@ -111,6 +114,18 @@ impl PodSetup {
 
 #[async_trait::async_trait]
 impl Setup for PodSetup {
+    fn coordinator(&self) -> bool {
+        self.run.coordinator
+    }
+
+    fn project_notes(&self) -> Option<&Notes> {
+        self.project_notes.as_ref()
+    }
+
+    async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {
+        Ok(self.client.project_action(call_id, action).await?)
+    }
+
     async fn show(&self) -> Result<String> {
         let status = self.now();
         let mut text = String::from(

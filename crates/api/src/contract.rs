@@ -10,6 +10,15 @@
 //! starts and stops runners through a [`Launches`]. The calling crate needs
 //! tokio with the `macros` and `rt-multi-thread` features.
 
+mod projects;
+pub use projects::{
+    a_coordinator_cannot_start_or_resume_a_fifth_worker,
+    a_coordinator_directs_only_other_runs_in_its_project,
+    a_project_conversation_is_unique_and_stays_in_the_cloud,
+    a_project_follows_the_repository_not_the_branch,
+    a_run_remembers_only_the_exact_decision_allowed_once,
+};
+
 use std::time::Duration;
 
 use runner_core::Provider::ChatGpt;
@@ -113,6 +122,11 @@ macro_rules! contract_tests {
             a_pods_call_to_a_web_server_is_signed_in_on_the_way,
             a_repositorys_environment_goes_to_its_runs_alone,
             a_run_looks_back_only_in_those_on_its_repository,
+            a_project_follows_the_repository_not_the_branch,
+            a_project_conversation_is_unique_and_stays_in_the_cloud,
+            a_run_remembers_only_the_exact_decision_allowed_once,
+            a_coordinator_directs_only_other_runs_in_its_project,
+            a_coordinator_cannot_start_or_resume_a_fifth_worker,
             a_run_moves_between_the_mac_and_the_cloud,
             work_on_the_files_goes_to_the_runner_and_back,
         );
@@ -149,6 +163,15 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     let pod_as_app = Client::new(&url, &pod).unwrap();
     assert_eq!(code(pod_as_app.runs().await), Code::Forbidden);
     assert_eq!(code(pod_as_app.automations().await), Code::Forbidden);
+    assert_eq!(code(pod_as_app.project(&a.id).await), Code::Forbidden);
+    assert_eq!(
+        code(pod_as_app.save_project(&a.id, 0, &Default::default()).await),
+        Code::Forbidden
+    );
+    assert_eq!(
+        code(pod_as_app.create_coordinator(&new_run("Manage")).await),
+        Code::Forbidden
+    );
     let (status, _) = raw(
         subject,
         reqwest::Method::POST,
@@ -169,6 +192,15 @@ pub async fn callers_reach_only_what_is_theirs(subject: &impl Subject) {
     // A pod for one run on another.
     let elsewhere = RunnerClient::new(&url, &b.id, &pod).unwrap();
     assert_eq!(code(elsewhere.load().await), Code::Forbidden);
+    let action = runner_core::project::Action::Remember {
+        text: "Not mine".into(),
+    };
+    for forbidden in [&app_as_pod, &elsewhere] {
+        assert_eq!(
+            code(forbidden.project_action("c1", &action).await),
+            Code::Forbidden
+        );
+    }
     let take = Save {
         after: 0,
         change: Change::TAKE_INPUTS,

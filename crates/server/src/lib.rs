@@ -21,6 +21,7 @@ mod github;
 mod launch;
 mod login;
 mod pods;
+mod projects;
 mod runs;
 mod seal;
 mod setup;
@@ -50,6 +51,7 @@ use axum::routing::get;
 use runner_core::event::Event;
 use runner_core::github::GitHub;
 use runner_core::picture::Picture;
+use runner_core::project::Project;
 use runner_core::{ByProvider, Provider, RejectedToken};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -387,6 +389,26 @@ impl api::Server for PgServer {
         automations::change(&self.0.pool, change.checked_cloud()?).await
     }
 
+    async fn project(&self, run: &str) -> Result<Project> {
+        projects::get(&self.0.pool, run_id(run)?).await
+    }
+
+    async fn save_project(&self, run: &str, update: api::project::Update) -> Result<Project> {
+        projects::save(&self.0.pool, run_id(run)?, update).await
+    }
+
+    async fn create_coordinator(&self, new: NewRun) -> Result<Run> {
+        projects::create(&self.0.pool, new.checked()?).await
+    }
+
+    async fn for_look_back(&self, run: &str) -> Result<Vec<Run>> {
+        runs::for_look_back(&self.0.pool, run_id(run)?).await
+    }
+
+    async fn project_action(&self, runner: &Runner, call: api::project::Call) -> Result<String> {
+        projects::act(&self.0.pool, runner, call).await
+    }
+
     async fn create_run(&self, new: NewRun) -> Result<Run> {
         runs::create(self, new.checked()?).await
     }
@@ -458,8 +480,12 @@ impl api::Server for PgServer {
 
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut loaded = runs::load(&self.0.pool, runner).await?;
-        loaded.github = self.0.github.lend(&self.0.pool).await?;
         loaded.setup = self.0.setup.loaded(&self.0.pool).await?;
+        if loaded.run.coordinator {
+            loaded.setup = loaded.setup.map(api::RunnerSetup::instructions_only);
+            return Ok(loaded);
+        }
+        loaded.github = self.0.github.lend(&self.0.pool).await?;
         if let Some(name) = slack::mcp_name(self, &runner.run).await {
             let setup = loaded.setup.get_or_insert_default();
             setup.servers.insert(

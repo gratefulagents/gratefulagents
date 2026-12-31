@@ -641,6 +641,7 @@ mod tests {
         let run = |repo: &str, branch: &str| Run {
             id: String::new(),
             title: String::new(),
+            coordinator: false,
             repo: repo.into(),
             branch: branch.into(),
             model: String::new(),

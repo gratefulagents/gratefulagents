@@ -96,6 +96,28 @@ impl Prompt {
     }
 
     pub(crate) async fn load(tools: &Tools, child: bool) -> Self {
+        let notes = tools
+            .setup
+            .as_ref()
+            .and_then(|s| s.project_notes())
+            .and_then(|notes| notes.context())
+            .map(|text| Section::private("Private project notes", text));
+        if tools.coordinator() {
+            let mut prompt = Self::default();
+            prompt.system.push(Section::template(
+                "Project conversation",
+                include_str!("prompts/coordinator.md"),
+            ));
+            if let Some(setup) = &tools.setup
+                && let Ok(Some(standing)) = setup.instructions().await
+            {
+                prompt
+                    .context
+                    .push(Section::private("Standing instructions", standing));
+            }
+            prompt.context.extend(notes);
+            return prompt;
+        }
         let rules = tools.sandbox.as_ref().map(|_| tools.rules.as_slice());
         let mut prompt = Self::new(&tools.workspace, rules, child);
         let system = &mut prompt.system;
@@ -141,6 +163,7 @@ impl Prompt {
             }
         };
         prompt.add_context(&tools.workspace, standing, &user).await;
+        prompt.context.extend(notes);
         prompt
     }
 

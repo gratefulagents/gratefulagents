@@ -71,6 +71,23 @@ pub trait Setup: Send + Sync {
     /// project.
     async fn rules(&self) -> Result<Vec<Rule>>;
 
+    /// This run's project, never the user's global or synced settings.
+    fn project_notes(&self) -> Option<&crate::project::Notes> {
+        None
+    }
+
+    fn coordinator(&self) -> bool {
+        false
+    }
+
+    async fn project_action(
+        &self,
+        _call_id: &str,
+        _action: &crate::project::Action,
+    ) -> Result<String> {
+        bail!("This run has no project.")
+    }
+
     /// What the agent and the reviewer have to know of the folder this run
     /// works in, if it is not simply the user's own.
     fn about_workspace(&self) -> Option<String> {

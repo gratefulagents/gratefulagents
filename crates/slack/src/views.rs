@@ -417,6 +417,7 @@ mod tests {
         Run {
             id: "run-1".into(),
             title: "Fix <@U123> sign-in".into(),
+            coordinator: false,
             repo: "https://hidden-auth@github.com/acme/site.git?hidden-query".into(),
             branch: "main".into(),
             model: "hidden-model".into(),

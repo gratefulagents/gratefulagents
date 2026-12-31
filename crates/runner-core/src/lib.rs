@@ -23,6 +23,7 @@ pub mod past;
 pub mod patch;
 pub mod picture;
 pub mod plan;
+pub mod project;
 pub mod prompts;
 mod provider;
 pub mod public;

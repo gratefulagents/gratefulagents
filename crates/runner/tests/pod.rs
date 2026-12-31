@@ -1381,6 +1381,59 @@ async fn a_cloud_run_has_the_users_own_setup() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_project_pod_starts_a_worker_only_after_approval() {
+    use runner_core::event::Answer;
+    use runner_core::project::{Notes, START};
+
+    let world = World::new().await;
+    let client = world.server.client();
+    // A project conversation doesn't need to clone or set up a workspace.
+    let new = NewRun::new("https://repos.test/absent.git", "main", "Plan", "gpt-test");
+    let run = client.create_coordinator(&new).await.unwrap();
+    let (first, _) = world.server.launches().next().await;
+    let notes = Notes {
+        brief: "Prefer a small parser.".into(),
+        ..Notes::default()
+    };
+    client.save_project(&run.id, 0, &notes).await.unwrap();
+    world.model.script([
+        reply(&[call("start", START, json!({"prompt":"Review the parser"}))]),
+        reply(&[says("Started.")]),
+    ]);
+    let _pod = world.pod(&first, "work");
+    let changes = until(&client, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Asked { .. },
+                ..
+            }
+        ) || finished(update)
+    })
+    .await;
+    assert!(matches!(saved(&changes).last(), Some(Event::Asked { tool, .. }) if tool == START));
+    let request: Value = serde_json::from_str(&world.model.requests()[0]).unwrap();
+    assert!(request.to_string().contains(&notes.brief));
+    let tools = request["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == START));
+    assert!(!tools.iter().any(|tool| tool["name"] == "shell"));
+    assert_eq!(client.runs().await.unwrap().len(), 1);
+
+    world.server.faults().lose_next_reply("/project-action");
+    client.answer(&run.id, "start", Answer::Once).await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let _again = world.pod(&second, "work");
+    let events = world.finished(&run).await;
+    let (runner, worker) = world.server.launches().next().await;
+    assert_eq!(worker.title, "Review the parser");
+    assert_eq!(client.runs().await.unwrap().len(), 2);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult { status: ToolStatus::Ok, output, .. } if output.contains(&worker.id))));
+    let loaded = world.server.runner_client(&runner).load().await.unwrap();
+    assert!(!loaded.run.coordinator);
+    assert_eq!(loaded.project_notes, Some(notes));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pod_schedules_an_automation_in_its_repository() {
     let world = World::new().await;
     let client = world.server.client();

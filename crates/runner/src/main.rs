@@ -510,7 +510,8 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     secrets,
                 } => {
                     writeln!(out, "\n{reason}\n\n{scope}\n")?;
-                    let change = tool == runner_core::setup::CHANGE;
+                    let change = tool == runner_core::setup::CHANGE
+                        || runner_core::project::is_action(&tool);
                     tokio::select! {
                         answer = ask(change, secrets) => {
                             let (answer, values) = answer;

@@ -21,7 +21,7 @@ use std::time::Duration;
 use tracing::error;
 use uuid::Uuid;
 
-use crate::{PgServer, db, plain, run_id};
+use crate::{PgServer, db, plain, projects, run_id};
 
 pub(crate) type Tx = Transaction<'static, Postgres>;
 
@@ -37,6 +37,7 @@ const REUSED_FOR: Duration = Duration::from_secs(api::pod::LIFE.as_secs() / 2);
 pub(crate) struct State {
     pub(crate) id: Uuid,
     pub(crate) run: Run,
+    pub(crate) worker: bool,
     turn_model: Option<String>,
     turn_effort: Option<String>,
     /// The latest runner's.
@@ -54,6 +55,17 @@ pub(crate) struct State {
 }
 
 impl State {
+    /// A worker inherits the settings this turn started with, not the ones
+    /// the user may already have chosen for the next turn.
+    pub(crate) fn new_worker(&self, prompt: &str) -> Result<NewRun> {
+        let mut new = api::project::worker(&self.run, prompt)?;
+        if let Some(model) = &self.turn_model {
+            new.model.clone_from(model);
+            new.effort.clone_from(&self.turn_effort);
+        }
+        Ok(new)
+    }
+
     /// Whether `runner` may act for the run.
     pub(crate) fn leads(&self, runner: &Runner) -> Result<()> {
         if runner.attempt != self.attempt || self.run.status != Status::Running {
@@ -97,9 +109,17 @@ fn read_state(row: &PgRow) -> Result<State> {
     };
     Ok(State {
         id,
+        worker: row
+            .try_get::<Option<Uuid>, _>("worker_for")
+            .map_err(db)?
+            .is_some(),
         run: Run {
             id: id.to_string(),
             title: get("title")?,
+            coordinator: row
+                .try_get::<Option<Uuid>, _>("coordinates")
+                .map_err(db)?
+                .is_some(),
             repo: get("repo")?,
             branch: get("branch")?,
             model: get("model")?,
@@ -173,6 +193,21 @@ pub(crate) async fn list(executor: impl PgExecutor<'_>) -> Result<Vec<Run>> {
         .collect()
 }
 
+pub(crate) async fn for_look_back(pool: &PgPool, id: Uuid) -> Result<Vec<Run>> {
+    sqlx::query(
+        "SELECT * FROM runs WHERE NOT EXISTS (SELECT FROM slack_runs WHERE run_id = $1) \
+         AND NOT EXISTS (SELECT FROM slack_runs WHERE run_id = runs.id) \
+         ORDER BY updated_at DESC, id DESC",
+    )
+    .bind(id)
+    .fetch_all(pool)
+    .await
+    .map_err(db)?
+    .iter()
+    .map(|row| Ok(read_state(row)?.run))
+    .collect()
+}
+
 /// Tell every copy that `run` changed: `run`, `live` or `launch`. Postgres
 /// sends it once `tx` commits.
 pub(crate) async fn notify(connection: &mut PgConnection, kind: &str, run: Uuid) -> Result<()> {
@@ -212,8 +247,22 @@ pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> R
     .await
     .map_err(db)?;
     let Some(made) = made else {
-        return Ok((read(&mut **tx, id).await?.run, false));
+        let run = read(&mut **tx, id).await?.run;
+        if api::repository(&run.repo) != api::repository(&new.repo) {
+            return Err(api::project::id_taken());
+        }
+        return Ok((run, false));
     };
+    // Do this after inserting: the insert may have waited for a deletion.
+    let retired: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT FROM retired_runs WHERE id = $1)")
+            .bind(id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(db)?;
+    if retired {
+        return Err(api::project::id_taken());
+    }
     let state = read_state(&made)?;
     insert_images(tx, id, &prompt.images).await?;
     insert_input(tx, id, &prompt.with_background(background)).await?;
@@ -258,6 +307,7 @@ pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
     // Nothing that was still due matters now. A start underway comes before
     // the stop.
     for gone in [
+        "INSERT INTO retired_runs (id) VALUES ($1)",
         "DELETE FROM launches WHERE run_id = $1",
         "DELETE FROM replies WHERE run_id = $1",
         "DELETE FROM runs WHERE id = $1",
@@ -285,6 +335,16 @@ pub(crate) async fn send_in(
     background: String,
 ) -> Result<()> {
     let state = lock(tx, id).await?;
+    send_locked(tx, &state, message, background).await
+}
+
+pub(crate) async fn send_locked(
+    tx: &mut Tx,
+    state: &State,
+    message: Message,
+    background: String,
+) -> Result<()> {
+    let id = state.id;
     let events = last_event(tx, id).await?;
     if api::moved_away(events.as_slice(), Place::Cloud) {
         return Err(api::gone_from(Place::Cloud));
@@ -295,7 +355,7 @@ pub(crate) async fn send_in(
         .execute(&mut **tx)
         .await
         .map_err(db)?;
-    leave(tx, &state, &message.with_background(background)).await
+    leave(tx, state, &message.with_background(background)).await
 }
 
 pub(crate) async fn unsend(
@@ -479,35 +539,40 @@ pub(crate) async fn answer_in(tx: &mut Tx, state: &State, answer: AnswerTo) -> R
 pub(crate) async fn cancel(server: &PgServer, id: Uuid) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
     let state = lock(&mut tx, id).await?;
+    cancel_in(&mut tx, &state).await?;
+    commit(tx).await
+}
+
+pub(crate) async fn cancel_in(tx: &mut Tx, state: &State) -> Result<()> {
+    let id = state.id;
     match state.run.status {
         Status::Running if !state.stop => {
             sqlx::query("UPDATE runs SET stop_asked_at = now_ms() WHERE id = $1")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(db)?;
         }
         // Nothing works on a run that is asking, so set a runner going that
         // is told to stop: it records how the run ended.
-        Status::Asking => resume(&mut tx, &state, true).await?,
+        Status::Asking => resume(tx, state, true).await?,
         // It asks again what is next, and is told to go.
         _ if !state.run.commands.is_empty() => {
             sqlx::query("UPDATE runs SET waits_until = 0 WHERE id = $1")
                 .bind(id)
-                .execute(&mut *tx)
+                .execute(&mut **tx)
                 .await
                 .map_err(db)?;
-            let events = events_after(&mut tx, id, 0).await?;
+            let events = events_after(tx, id, 0).await?;
             let last = events.last().map_or(0, |(seq, _)| *seq);
             let events: Vec<Event> = events.into_iter().map(|(_, event)| event).collect();
             let stopped = stopped_by_user(&events, &state.run.commands);
-            insert_events(&mut tx, id, last, &stopped).await?;
-            touch(&mut tx, id).await?;
+            insert_events(tx, id, last, &stopped).await?;
+            touch(tx, id).await?;
         }
         _ => return Ok(()),
     }
-    notify(&mut tx, "run", id).await?;
-    commit(tx).await
+    notify(tx, "run", id).await
 }
 
 /// Have the conversation say that the user stopped the command that went on as
@@ -605,6 +670,7 @@ pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
     let id = state.id;
     let events = events_after(&mut tx, id, 0).await?;
     let moved = moved(&mut tx, id).await?;
+    let project = projects::context(&mut tx, &state).await?;
     commit(tx).await?;
     Ok(Loaded {
         run: state.run,
@@ -612,6 +678,7 @@ pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
         github: None,
         setup: None,
         environment: None,
+        project_notes: project.map(|p| p.notes),
         moved,
     })
 }

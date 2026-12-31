@@ -44,6 +44,8 @@ pub(super) struct Editor {
     id: String,
     version: i64,
     paused: bool,
+    /// What it held at first.
+    base: Spec,
     name: Field,
     prompt: Entity<TextareaState>,
     repeat: Repeat,
@@ -78,6 +80,7 @@ impl Editor {
         cx: &mut Context<Page>,
     ) -> Self {
         let (repeat, time, day) = Repeat::from_cron(&spec.cron);
+        let base = spec.clone();
         let (id, version) = match saved {
             Some(saved) => (saved.id.clone(), saved.version),
             None => (Change::create(spec.clone()).id, 0),
@@ -96,7 +99,9 @@ impl Editor {
             area
         });
         cx.subscribe(&prompt, |this, _, event, cx| {
-            if matches!(event, InputEvent::Change) && this.error.take().is_some() {
+            if matches!(event, InputEvent::Change) {
+                this.error = None;
+                this.discarding = false;
                 cx.notify();
             }
         })
@@ -110,6 +115,7 @@ impl Editor {
             cx.subscribe(&input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.error = None;
+                    this.discarding = false;
                     cx.notify();
                 }
             })
@@ -120,6 +126,7 @@ impl Editor {
             id,
             version,
             paused: saved.is_some_and(|s| s.next_at.is_none()),
+            base,
             name: field(spec.name, "Morning change review"),
             prompt,
             repeat,
@@ -150,13 +157,7 @@ impl Editor {
             .ok_or_else(|| anyhow::anyhow!("Use a 24-hour time such as 09:00 or 17:30."))
     }
 
-    fn save(&self, app: &Main, place: Place, cx: &App) -> anyhow::Result<Change> {
-        let provider = Provider::for_model(&self.model);
-        anyhow::ensure!(
-            app.can_use(place, provider),
-            "Sign in to {} before scheduling a run here.",
-            provider.name()
-        );
+    fn spec(&self, cx: &App) -> anyhow::Result<Spec> {
         let folder = self.project.read(cx).value().to_string();
         let branch = text(&self.branch, cx);
         let target = match self.work {
@@ -168,7 +169,7 @@ impl Editor {
                 branch,
             },
         };
-        let spec = Spec {
+        Ok(Spec {
             name: text(&self.name, cx),
             prompt: self.prompt.read(cx).value().to_string(),
             target,
@@ -176,7 +177,21 @@ impl Editor {
             effort: self.effort.clone(),
             cron: self.cron(cx)?,
             timezone: text(&self.zone, cx),
-        };
+        })
+    }
+
+    pub(super) fn dirty(&self, cx: &App) -> bool {
+        self.spec(cx).map_or(true, |spec| spec != self.base)
+    }
+
+    fn save(&self, app: &Main, place: Place, cx: &App) -> anyhow::Result<Change> {
+        let provider = Provider::for_model(&self.model);
+        anyhow::ensure!(
+            app.can_use(place, provider),
+            "Sign in to {} before scheduling a run here.",
+            provider.name()
+        );
+        let spec = self.spec(cx)?;
         spec.next_after(sidebar::now())?;
         let change = Change {
             id: self.id.clone(),
@@ -314,15 +329,20 @@ impl Editor {
     }
 
     fn workspace(&self, page: &Page, cx: &Context<Page>) -> Div {
-        let choices: &[_] = match page.place {
-            Place::Here => &[Where::Copy, Where::Folder, Where::None],
-            Place::Cloud => &[Where::Repository, Where::None],
+        // In a project only how it works there is left to choose.
+        let scoped = page.project.is_some();
+        let choices: &[_] = match (page.place, scoped) {
+            (Place::Here, true) => &[Where::Copy, Where::Folder],
+            (Place::Here, false) => &[Where::Copy, Where::Folder, Where::None],
+            (Place::Cloud, true) => &[Where::Repository],
+            (Place::Cloud, false) => &[Where::Repository, Where::None],
         };
         let weak = cx.weak_entity();
         let work = self.work;
         let choose = Button::new("where-automation")
             .outline()
             .label(work.label())
+            .accessibility_label(format!("Works in: {}", work.label()))
             .dropdown_caret(true)
             .disabled(page.busy)
             .dropdown_menu(move |mut menu, _, _| {
@@ -353,8 +373,11 @@ impl Editor {
                 }
                 menu
             });
-        let mut row = h_flex().flex_wrap().gap_2().child(choose);
-        if work != Where::None {
+        let mut row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .when(choices.len() > 1, |row| row.child(choose));
+        if work != Where::None && !scoped {
             let input = Input::new(&self.project).disabled(page.busy);
             let input = if work == Where::Repository {
                 input.aria_label("Repository address")
@@ -400,7 +423,7 @@ impl Editor {
         }
         if matches!(work, Where::Copy | Where::Repository) {
             row = row.child(
-                div().w(px(112.)).child(
+                div().w(px(if scoped { 200. } else { 112. })).child(
                     Input::new(&self.branch)
                         .aria_label("Branch")
                         .disabled(page.busy),
@@ -415,14 +438,18 @@ impl Editor {
             Where::Folder => {
                 "The agent can change files in this folder, including work you haven’t committed."
             }
+            Where::Repository if scoped => {
+                "Each run gets a fresh checkout of this branch on the server."
+            }
             Where::Repository => {
                 "Use an https repository address and branch. Each run gets a fresh checkout on the server."
             }
         };
-        let title = if page.place == Place::Here {
-            "On this Mac"
-        } else {
-            "In the cloud"
+        let title = match (page.place, scoped) {
+            (Place::Here, true) => "Where it works",
+            (Place::Cloud, true) => "Branch",
+            (Place::Here, false) => "On this Mac",
+            (Place::Cloud, false) => "In the cloud",
         };
         label(title).child(row).child(theme::note(cx).child(about))
     }
@@ -509,7 +536,8 @@ impl Editor {
         } else {
             "Each run starts a new conversation. If a run is still working or needs your answer, the next one is skipped."
         };
-        let parts = settings::pane(title, about, None, cx)
+        let parts = page
+            .pane(title, about, None, cx)
             .gap_4()
             .child(
                 label("Name").child(
@@ -533,6 +561,27 @@ impl Editor {
             .small()
             .label("Cancel")
             .disabled(page.busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                if this.unsaved(cx) {
+                    this.discarding = true;
+                    cx.notify();
+                } else {
+                    this.reset(window, cx);
+                }
+            }));
+        let keep = Button::new("keep-automation")
+            .ghost()
+            .small()
+            .label("Keep editing")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.discarding = false;
+                cx.notify();
+            }));
+        let discard = Button::new("discard-automation")
+            .danger()
+            .small()
+            .label("Discard")
+            .accessibility_label("Discard unsaved changes")
             .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)));
         let save = Button::new("save-automation")
             .primary()
@@ -556,11 +605,30 @@ impl Editor {
                     }
                 }
             }));
+        let buttons = h_flex().flex_none().gap_2();
+        let row = if page.discarding && self.dirty(cx) {
+            h_flex()
+                .gap_3()
+                .justify_between()
+                .child(
+                    theme::note(cx)
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(cx.theme().foreground)
+                        .child(if creating {
+                            "Discard this automation? It isn’t saved."
+                        } else {
+                            "Discard your changes? The saved automation stays as it is."
+                        }),
+                )
+                .child(buttons.child(keep).child(discard))
+        } else {
+            h_flex()
+                .justify_end()
+                .child(buttons.child(cancel).child(save))
+        };
         let footer = v_flex()
-            .flex_none()
             .w_full()
-            .border_t_1()
-            .border_color(cx.theme().border)
             .max_w(theme::COLUMN)
             .mx_auto()
             .px(px(28.))
@@ -574,7 +642,7 @@ impl Editor {
                     cx,
                 )
             }))
-            .child(h_flex().gap_2().justify_end().child(cancel).child(save));
+            .child(row);
         v_flex()
             .size_full()
             .child(div().flex_1().min_h_0().child(settings::scroll(
@@ -582,7 +650,13 @@ impl Editor {
                 &page.scroll,
                 parts,
             )))
-            .child(footer)
+            .child(
+                div()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(footer),
+            )
     }
 }
 
@@ -597,6 +671,7 @@ impl Page {
         {
             change(editor, cx);
             self.error = None;
+            self.discarding = false;
             cx.notify();
         }
     }

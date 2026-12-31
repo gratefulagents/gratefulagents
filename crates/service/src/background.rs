@@ -113,6 +113,8 @@ enum Request {
         run: String,
         stopped: bool,
     },
+    /// Only a helper that knows to restrict the conversation may start one.
+    CheckProjects,
     /// The app changed the run in the database.
     Changed {
         run: String,
@@ -586,6 +588,7 @@ impl Host {
                     service.0.connection.watch(self.lost);
                 }
             }
+            Request::CheckProjects => {}
             Request::Launch { run, stopped } => {
                 // Unless it is no longer running, which would be the app's
                 // mistake.
@@ -787,6 +790,18 @@ impl Background {
         };
         self.ask(request).await?;
         Ok(())
+    }
+
+    // An older helper finishing its runs would otherwise accept Launch and
+    // give this conversation all the tools of an ordinary run.
+    pub(crate) async fn check_projects(&self) -> Result<()> {
+        self.ask(Request::CheckProjects).await.map(drop).map_err(|error| {
+            if error.to_string() == UNKNOWN {
+                anyhow!("Wait for runs from before the update to finish before starting the project conversation.")
+            } else {
+                error
+            }
+        })
     }
 
     pub(crate) async fn phones(&self, request: crate::phones::Request) -> Result<Value> {

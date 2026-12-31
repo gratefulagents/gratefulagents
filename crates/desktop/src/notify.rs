@@ -298,6 +298,8 @@ mod tests {
             source: String::new(),
             plain: false,
             folder: None,
+            repository: None,
+            coordinator: false,
             workspace: None,
             worktree: None,
             model: String::new(),

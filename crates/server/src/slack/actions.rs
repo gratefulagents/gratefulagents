@@ -483,6 +483,13 @@ impl Slack<'_> {
                 && state.run.status != Status::Moved,
             "Checkout unavailable"
         );
+        // A turn in progress may have private notes in its prompt.
+        if state.run.status == Status::Running {
+            runs::commit(tx).await?;
+            return self
+                .dm("Wait for the run to finish or stop it before linking it to Slack.")
+                .await;
+        }
         let seq = runs::last_seq(&mut tx, run).await?;
         let added=sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread,seen) VALUES($1,$2,$3,$4,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
             .bind(run).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(&self.im).bind(thread).bind(seq).execute(&mut *tx).await?;

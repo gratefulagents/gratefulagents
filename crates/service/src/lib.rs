@@ -18,6 +18,7 @@ mod moving;
 mod past;
 pub mod phones;
 mod plain;
+mod project;
 mod rules;
 mod setup;
 mod ship;
@@ -47,6 +48,7 @@ use runner_core::mcp::Servers;
 use runner_core::model::{self, Allowance, ModelChoice, RunModel};
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::Sandbox;
+use runner_core::setup::Setup;
 use runner_core::subagents::{self, Stops};
 use runner_core::tools::Tools;
 use runner_core::{ByProvider, Provider, RejectedToken, Tokens};
@@ -159,6 +161,7 @@ struct Inner {
     _lock: Option<File>,
 }
 
+#[derive(Default)]
 struct Running {
     cancel: CancellationToken,
     /// The reply being written, for anyone who starts watching midway.
@@ -845,12 +848,7 @@ impl Service {
         }
         let running = Arc::new(Running {
             cancel: cancel.clone(),
-            reply: Mutex::default(),
-            asking: AtomicBool::new(false),
-            stops: Stops::default(),
-            wrote: Notify::new(),
-            hurried: Notify::new(),
-            over: CancellationToken::new(),
+            ..Running::default()
         });
         lock(&self.0.running).insert(run.id.clone(), running.clone());
         self.0.changed(&run.id);
@@ -860,7 +858,7 @@ impl Service {
             run: run.id.clone(),
             picker: false,
             running: running.clone(),
-            tracked: (!run.plain).then(|| PathBuf::from(&run.workspace)),
+            tracked: (!run.plain && !run.coordinator).then(|| PathBuf::from(&run.workspace)),
             noted: Arc::default(),
         };
         let model = RunModel {
@@ -878,46 +876,64 @@ impl Service {
             let _ = create_private(&workspace);
         }
         let outputs = home.join("outputs").join(&run.id);
-        // An agent told to stop only records that it did.
-        let mcp = match cancel.is_cancelled() {
-            true => Arc::default(),
-            false => self.run_servers(run),
-        };
-        let commands = self.run_commands(&run.id);
-        // If they cannot be read, the agent asks as if there were none.
-        let rules = run.folder().and_then(|folder| self.rules(folder).ok());
-        let rules = rules.unwrap_or_default();
-        let past = run.folder().map(|folder| {
-            let others = past::Others {
-                service: self.clone(),
-                run: run.id.clone(),
-                folder: folder.to_owned(),
-            };
-            Arc::new(others) as runner_core::past::Shared
-        });
-        let setup: runner_core::setup::Shared = Arc::new(setup::RunSetup {
-            service: self.clone(),
-            run: run.clone(),
-        });
-        let subagent_names = run.subagent_names.clone();
         let agent = {
-            let personal = self.reviewer_instructions();
+            let service = self.clone();
+            let run = run.clone();
             let mut store = store.clone();
             async move {
-                if store.inner.pickers.load(Ordering::Acquire) > 0 {
+                // Resolve project context afresh at the start of each turn.
+                let context = service.run_project(&run).await?;
+                let past = run.folder().filter(|_| context.is_some()).map(|folder| {
+                    let others = past::Others {
+                        service: service.clone(),
+                        run: run.id.clone(),
+                        folder: folder.to_owned(),
+                    };
+                    Arc::new(others) as runner_core::past::Shared
+                });
+                let subagent_names = run.subagent_names.clone();
+                let setup = Arc::new(setup::RunSetup {
+                    service: service.clone(),
+                    run,
+                    context,
+                    running: store.running.clone(),
+                });
+                let coordinator = setup.coordinator();
+                if !coordinator && store.inner.pickers.load(Ordering::Acquire) > 0 {
                     store.picker = store.inner.can_pick(&store.run).await;
                 }
                 let sandbox = Some(Sandbox::new(&workspace, &home, &outputs)?);
-                if !cancel.is_cancelled() {
+                let mcp = if coordinator || cancel.is_cancelled() {
+                    Arc::default()
+                } else {
+                    let mcp = service.run_servers(&setup.run);
                     slack::add_to_run(&store.inner, &store.run, &mcp).await;
-                }
+                    mcp
+                };
+                let commands = if coordinator {
+                    Arc::default()
+                } else {
+                    service.run_commands(&store.run)
+                };
+                // If they cannot be read, the agent asks as if there were none.
+                let rules = setup
+                    .run
+                    .folder()
+                    .filter(|_| !coordinator)
+                    .and_then(|folder| service.rules(folder).ok());
+                let reviewer = if coordinator {
+                    None
+                } else {
+                    runner_core::review::guidance(&workspace, service.reviewer_instructions()?)
+                        .await?
+                };
                 let tools = Tools {
-                    reviewer: runner_core::review::guidance(&workspace, personal?).await?,
+                    reviewer,
                     workspace,
                     outputs,
                     commands,
                     sandbox,
-                    rules,
+                    rules: rules.unwrap_or_default(),
                     mcp,
                     setup: Some(setup),
                     past,
@@ -973,7 +989,8 @@ impl Inner {
     async fn can_pick(&self, run: &str) -> bool {
         let allowed = sqlx::query_scalar::<_, bool>(
             "SELECT automation_id IS NULL AND NOT EXISTS
-            (SELECT 1 FROM slack_runs WHERE run_id = runs.id) FROM runs WHERE id = ?",
+            (SELECT 1 FROM slack_runs WHERE run_id = runs.id) AND coordinates IS NULL
+            FROM runs WHERE id = ?",
         )
         .bind(run)
         .fetch_one(self.db.pool())

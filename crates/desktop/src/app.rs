@@ -179,6 +179,8 @@ pub struct App {
     pub(crate) undone: Option<String>,
     /// A page, with its name, when one is shown instead.
     pub(crate) page: Option<(&'static str, AnyView)>,
+    /// Keep unfinished automation forms, including invalid schedules, until closed or saved.
+    pub(crate) schedule_drafts: HashMap<String, Entity<crate::automations::Page>>,
     /// Whether the sidebar is out of the way.
     pub(crate) sidebar_hidden: bool,
     pub(crate) panel: Panel,
@@ -204,6 +206,7 @@ pub struct App {
     _changed: Option<Subscription>,
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
+    _decision: Option<Subscription>,
     _open: Option<Subscription>,
     _showed: Option<Subscription>,
     /// The folder for the next new run here, or none for one without.
@@ -413,6 +416,7 @@ impl App {
             reviewing: false,
             undone: None,
             page: None,
+            schedule_drafts: HashMap::new(),
             sidebar_hidden: false,
             panel: Panel::new(&home),
             panel_focus: cx.focus_handle(),
@@ -429,6 +433,7 @@ impl App {
             _changed: None,
             _answers: None,
             _undo: None,
+            _decision: None,
             _open: None,
             _showed: None,
             folder: None,
@@ -603,10 +608,18 @@ impl App {
                 .any(|p| state.accounts[p] != self.cloud.accounts[p]);
         self.cloud = state;
         if server_changed {
-            // Never submit an open automation form to a different server.
+            // Never submit an open form to a different server.
+            self.schedule_drafts
+                .retain(|_, page| !page.read(cx).in_cloud());
             if let Some((_, page)) = &self.page
-                && let Ok(form) = page.clone().downcast::<crate::automations::Page>()
-                && form.read(cx).in_cloud()
+                && (page
+                    .clone()
+                    .downcast::<crate::automations::Page>()
+                    .is_ok_and(|p| p.read(cx).in_cloud())
+                    || page
+                        .clone()
+                        .downcast::<crate::projects::Page>()
+                        .is_ok_and(|p| p.read(cx).in_cloud()))
             {
                 self.page = None;
             }
@@ -744,6 +757,16 @@ impl App {
             cx.subscribe_in(shown, window, |this, _, undo: &Undo, window, cx| {
                 this.undo_asked(undo, window, cx);
             })
+        });
+        self._decision = self.shown.as_ref().map(|shown| {
+            cx.subscribe_in(
+                shown,
+                window,
+                |this, shown, decision: &crate::transcript::SaveDecision, window, cx| {
+                    let run = shown.read(cx).run.clone();
+                    this.show_project(&run, Some(decision.0.to_string()), window, cx);
+                },
+            )
         });
         self._open = self.shown.as_ref().map(|shown| {
             cx.subscribe_in(
@@ -996,7 +1019,7 @@ impl App {
         cx.notify();
     }
 
-    fn show_page(&mut self, title: &'static str, page: AnyView, cx: &mut Context<Self>) {
+    pub(crate) fn show_page(&mut self, title: &'static str, page: AnyView, cx: &mut Context<Self>) {
         self.page = Some((title, page));
         self.finder = None;
         cx.notify();
@@ -1011,7 +1034,7 @@ impl App {
             return;
         }
         let app = cx.entity();
-        let page = cx.new(|cx| crate::automations::Page::new(&app, self, window, cx));
+        let page = cx.new(|cx| crate::automations::Page::new(&app, self.place, window, cx));
         cx.subscribe_in(&page, window, |this, _, run: &RunId, window, cx| {
             this.show(Some(run.clone()), window, cx);
         })
@@ -1851,6 +1874,7 @@ impl App {
                     .when(home, |this| this.pl_2())
                     .line_height(px(17.))
                     .child(match in_copy {
+                        _ if run.is_some_and(|r| r.coordinator) => "The coordinator reads project history and proposes work. You approve each action. Only workers can change files.",
                         _ if in_cloud && plain => "gratefulagents works in a folder of its own in the cloud. It cannot touch this Mac.",
                         _ if in_cloud => IN_CLOUD,
                         true => IN_A_COPY,
@@ -2084,8 +2108,7 @@ impl App {
         let split = self.split();
         let run = self.shown_run(cx).filter(|_| self.page.is_none() && !split);
         let title = run.map(|run| {
-            // Nobody keeps track of them without a folder.
-            let changes = (!run.plain).then(|| self.render_changes_button(cx));
+            let changes = (!run.plain && !run.coordinator).then(|| self.render_changes_button(cx));
             let changes = changes.flatten();
             let alone = changes.is_none();
             let place = SharedString::from(run.source.clone());

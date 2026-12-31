@@ -123,6 +123,14 @@ pub struct RunnerServer {
 }
 
 impl RunnerSetup {
+    /// The project conversation has no workspace or connected tools.
+    pub fn instructions_only(self) -> Self {
+        Self {
+            instructions: self.instructions,
+            ..Self::default()
+        }
+    }
+
     /// What a runner gets of `setup`, whose `values` and sign-ins (by
     /// address) only the server holds.
     pub fn of(setup: &Setup, values: &BTreeMap<String, String>, signed_in: &[String]) -> Self {
