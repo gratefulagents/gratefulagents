@@ -524,6 +524,7 @@ impl Window {
             self.click("id:computer-on").await?;
             self.click("id:computer-control").await?;
             self.wait("id:computer-test").await?;
+            self.click("id:computer-desktop").await?;
             self.send("wait 200").await?;
             self.capture("computer").await?;
         }
@@ -1074,12 +1075,28 @@ impl Window {
 
         #[cfg(target_os = "macos")]
         {
-            // Never open the actual Mac picker in an automated test.
+            // Change only this fixture's settings. Never start a capture.
             self.click("id:share-window").await?;
             self.wait("id:window-mode").await?;
             self.capture("share-window").await?;
             self.click("id:window-mode").await?;
             self.wait(r#""label:Guide only""#).await?;
+            self.click("id:desktop-share").await?;
+            self.send("wait 400").await?;
+            self.send("target Settings").await?;
+            self.click("id:computer-desktop").await?;
+            self.send("key secondary-w").await?;
+            self.send("target gratefulagents").await?;
+            ensure!(service.computer_use().desktop);
+            self.click("id:share-window").await?;
+            self.wait(r#""label:Allow control""#).await?;
+            self.capture("share-desktop").await?;
+            self.click("id:window-mode").await?;
+            self.click("id:one-window").await?;
+            self.wait(r#""label:Allow control""#).await?;
+            self.click("id:window-mode").await?;
+            self.click("id:desktop-share").await?;
+            self.wait(r#""label:Allow control""#).await?;
             self.click("id:window-cancel").await?;
             self.count("id:window-mode", 0).await?;
         }

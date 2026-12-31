@@ -256,14 +256,6 @@ mod postgres {
             .collect()
     }
 
-    async fn due(database: &Database) -> i64 {
-        let mut connection = database.connect().await;
-        sqlx::query_scalar("SELECT count(*) FROM launches")
-            .fetch_one(&mut connection)
-            .await
-            .unwrap()
-    }
-
     #[tokio::test(flavor = "multi_thread")]
     async fn a_launch_cut_short_by_a_crash_still_happens() {
         let (database, openai) = (Database::new().await, OpenAi::start().await);
@@ -290,13 +282,16 @@ mod postgres {
                 .any(|runner| runner.run == asked.id)
         })
         .await;
-        assert_eq!(due(&database).await, 2);
+        assert_eq!(database.launches_due().await, 2);
 
         let (addr, _) = server.kill().await;
         holder.close().await.unwrap();
         operator.hold(false);
         let server = Process::start(&database, &openai, &operator, &addr, "info").await;
-        eventually("both are launched", || async { due(&database).await == 0 }).await;
+        eventually("both are launched", || async {
+            database.launches_due().await == 0
+        })
+        .await;
         let first = |run: &str| Runner {
             run: run.into(),
             attempt: 1,

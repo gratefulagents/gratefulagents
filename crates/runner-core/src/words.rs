@@ -244,16 +244,20 @@ impl Line {
                 ),
                 ..Self::new(Kind::See, quoted(&argument(call, "purpose")), None)
             },
+            computer::DESKTOP => Self {
+                verbs: (
+                    "Requesting the desktop for",
+                    "Requested the desktop for",
+                    "request the desktop for",
+                ),
+                ..Self::new(Kind::See, quoted(&argument(call, "purpose")), None)
+            },
             computer::OPEN => Self {
                 verbs: ("Opening", "Opened", "open"),
                 ..Self::new(Kind::Show, quoted(&argument(call, "app")), None)
             },
             computer::TOOL => Self {
-                verbs: (
-                    "In the shared window:",
-                    "In the shared window:",
-                    "use the shared window to",
-                ),
+                verbs: ("Computer Use:", "Computer Use:", "use the Mac to"),
                 ..Self::new(
                     Kind::Use,
                     quoted(&computer::describe(call)),

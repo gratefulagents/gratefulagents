@@ -1,5 +1,5 @@
-//! Computer Use is local to this Mac. Settings limit what the user can
-//! offer; only the system picker can grant access to an actual window.
+//! Settings limit what the user can share. A message or a local approval,
+//! never a saved setting, grants access for one turn on this Mac.
 
 use std::sync::Arc;
 
@@ -7,7 +7,8 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -80,12 +81,12 @@ impl Computer {
         cx.notify();
     }
 
-    fn test(&mut self, cx: &mut Context<Self>) {
+    fn test(&mut self, desktop: bool, cx: &mut Context<Self>) {
         self.testing = true;
         self.note = None;
         self.error = None;
         cx.notify();
-        let worked = tokio::spawn(mac_window::test(self.service.clone()));
+        let worked = tokio::spawn(mac_window::test(self.service.clone(), desktop));
         cx.spawn(async move |this, cx| {
             let result = worked.await.map_err(anyhow::Error::from).flatten();
             this.update(cx, |this, cx| {
@@ -148,6 +149,19 @@ impl Render for Computer {
                     cx,
                 );
             }));
+        let desktop = Switch::new("computer-desktop")
+            .checked(limit.desktop)
+            .disabled(!enabled)
+            .accessibility_label("Desktop sharing")
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                this.save(
+                    ComputerUse {
+                        desktop: *on,
+                        ..limit
+                    },
+                    cx,
+                );
+            }));
         let mode = if limit.control {
             "You choose each time. Clicks, scrolling and typing still go through review."
         } else {
@@ -157,9 +171,18 @@ impl Render for Computer {
             .child(
                 row(
                     "Enable Computer Use",
-                    "Turning this off stops sharing and removes window tools from local runs.",
+                    "Turn off to stop sharing and remove these tools from local runs.",
                 )
                 .child(enable),
+            )
+            .child(
+                row(
+                    "Desktop sharing",
+                    "Work across apps and displays without a window picker. You still choose when to share.",
+                )
+                .border_t_1()
+                .border_color(theme.border)
+                .child(desktop),
             )
             .child(
                 row("Offer control when sharing", mode)
@@ -178,18 +201,26 @@ impl Render for Computer {
                 .child(theme::dot(color))
                 .child(theme::note(cx).child(label))
         };
-        let recording = row(
-            "Screen capture",
-            "You choose one window. Full screen recording isn’t required.",
-        )
-        .child(status(
-            self.permissions.recording,
-            if supported {
-                "Picker only"
-            } else {
-                "Unavailable"
-            },
-        ));
+        let recording = row("Screen Recording", if limit.desktop && !self.permissions.recording {
+            "Allow gratefulagents under Screen & System Audio Recording, then quit and reopen it. No audio is recorded."
+        } else {
+            "Needed for Desktop, not for one window. No audio is recorded."
+        })
+        .child(status(self.permissions.recording, if supported { "Picker only" } else { "Unavailable" }))
+        .when(enabled && limit.desktop && !self.permissions.recording, |row| {
+            row.child(Button::new("computer-recording")
+                .small()
+                .outline()
+                .label("Set Up…")
+                .accessibility_label("Set up Screen Recording")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if !mac_window::request_recording() {
+                        cx.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture");
+                    }
+                    this.permissions = mac_window::permissions();
+                    cx.notify();
+                })))
+        });
         let open = Button::new("computer-accessibility")
             .small()
             .outline()
@@ -200,14 +231,11 @@ impl Render for Computer {
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                 );
             });
-        let accessibility = row(
-            "Accessibility",
-            "Only needed to control a window, not to guide you.",
-        )
-        .border_t_1()
-        .border_color(theme.border)
-        .child(status(self.permissions.accessibility, "Not allowed"))
-        .child(open);
+        let accessibility = row("Accessibility", "Needed for control, not for guidance.")
+            .border_t_1()
+            .border_color(theme.border)
+            .child(status(self.permissions.accessibility, "Not allowed"))
+            .child(open);
         let stop = if self.permissions.listening {
             "Press Esc twice within a second, or click Stop on the floating bar."
         } else {
@@ -230,20 +258,26 @@ impl Render for Computer {
         let test = Button::new("computer-test")
             .small()
             .outline()
-            .disabled(!enabled || self.testing)
+            .disabled(!enabled || self.testing || (limit.desktop && !self.permissions.recording))
             .label(if self.testing {
                 "Testing…"
+            } else if limit.desktop {
+                "Test Desktop"
             } else {
                 "Test Window…"
             })
-            .on_click(cx.listener(|this, _, _, cx| this.test(cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.test(limit.desktop, cx)));
         let about = if supported {
-            "Use Share Window beside your message on This Mac. The model sees just the window you choose, for one turn."
+            "Use Share Screen beside your message on This Mac. Share one window or your desktop for one turn."
         } else {
-            "Window sharing needs macOS 15.2 or later."
+            "Computer Use needs macOS 15.2 or later."
         };
         let test_note = self.note.clone().unwrap_or_else(|| {
-            "Test Window captures one image on this Mac and discards it. Nothing goes to a model.".into()
+            if limit.desktop {
+                "Test Desktop captures the main display once and discards the image. Nothing goes to a model.".into()
+            } else {
+                "Test Window captures one image on this Mac and discards it. Nothing goes to a model.".into()
+            }
         });
         let content = settings::pane("Computer Use", about, Some(test), cx)
             .child(access)
@@ -275,25 +309,32 @@ impl Render for Computer {
 
 /// Only for the current composer, never a saved draft or a queued turn.
 pub(crate) enum Share {
-    Choose { control: bool },
-    Picking { control: bool, id: tokio::task::Id },
+    Choose {
+        desktop: bool,
+        control: bool,
+    },
+    Picking {
+        desktop: bool,
+        control: bool,
+        id: tokio::task::Id,
+    },
     Selected(Arc<mac_window::Window>, Message),
 }
 
 impl Main {
     fn cannot_share(&self, cx: &App) -> Option<&'static str> {
         if !mac_window::available() {
-            Some("Window sharing needs macOS 15.2 or later.")
+            Some("Computer Use needs macOS 15.2 or later.")
         } else if !cx.global::<Limit>().0.enabled {
             Some("Enable Computer Use in Settings first.")
         } else if !matches!(self.selection(cx), Some((Place::Here, _))) {
-            Some("Choose This Mac to share a window.")
+            Some("Choose This Mac to share.")
         } else if self.blind_model(cx).is_some() {
             Some("Choose a model that can see images.")
         } else if self.shown_run(cx).is_some_and(at_work) {
-            Some("Wait for this turn to finish before sharing a window.")
+            Some("Wait for this turn to finish before sharing.")
         } else if self.shown.is_none() && self.copies.chosen().is_some() {
-            Some("Start the run in its separate copy first, then share a window.")
+            Some("Start the run in its separate copy first, then share.")
         } else if self.shown.is_none() && (self.folders.is_cloning() || self.copies.is_making()) {
             Some("Wait for the folder to be ready.")
         } else {
@@ -311,16 +352,17 @@ impl Main {
             Button::new("share-window")
                 .small()
                 .ghost()
-                .icon(theme::icon(Extra::AppWindow, cx).small())
-                .when(!compact, |button| button.label("Share Window"))
-                .accessibility_label("Share Window")
-                .tooltip(why.unwrap_or("Choose one window to share with your next message"))
+                .icon(theme::icon(Extra::Monitor, cx).small())
+                .when(!compact, |button| button.label("Share Screen"))
+                .accessibility_label("Share Screen")
+                .selected(open)
+                .tooltip(why.unwrap_or("Share one window or your desktop with your next message"))
                 .disabled(why.is_some())
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.share = this
-                        .share
-                        .is_none()
-                        .then_some(Share::Choose { control: false });
+                    this.share = this.share.is_none().then_some(Share::Choose {
+                        desktop: cx.global::<Limit>().0.desktop,
+                        control: false,
+                    });
                     this.composer
                         .update(cx, |composer, cx| composer.focus(window, cx));
                     cx.notify();
@@ -332,14 +374,22 @@ impl Main {
         let share = self.share.as_ref()?;
         let (_, model) = self.selection(cx)?;
         let provider = Provider::for_model(model).name();
-        let control = matches!(
-            share,
-            Share::Choose { control: true } | Share::Picking { control: true, .. }
-        );
+        let (desktop, control) = match share {
+            Share::Choose { desktop, control }
+            | Share::Picking {
+                desktop, control, ..
+            } => (*desktop, *control),
+            Share::Selected(..) => return None,
+        };
+        let limit = cx.global::<Limit>().0;
         let picking = matches!(share, Share::Picking { .. });
         let info = match (self.cannot_share(cx), picking) {
             (Some(why), _) => why.to_owned(),
+            (_, true) if desktop => "Starting desktop sharing…".into(),
             (_, true) => "Choose a window in the Mac picker. Cancel to keep your draft.".into(),
+            _ if desktop => format!(
+                "Send shares app windows on all displays with {provider} for this turn, including windows behind gratefulagents. Hide private information first."
+            ),
             _ => format!(
                 "Send opens the Mac picker. {provider} sees one window for this turn. Hide private details first."
             ),
@@ -348,15 +398,50 @@ impl Main {
             .xsmall()
             .ghost()
             .icon(IconName::Close)
-            .accessibility_label("Don’t share a window")
+            .accessibility_label("Cancel sharing")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.share = None;
                 cx.notify();
             }));
-        let allow = cx.global::<Limit>().0.control && !picking;
+        let scope = |id: &'static str, label: &'static str, screen: bool| {
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .selected(screen == desktop)
+                .disabled(picking)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if screen && !limit.desktop {
+                        this.computer_settings(window, cx);
+                    } else if desktop != screen {
+                        // Consent to control a window never carries over to the desktop.
+                        this.share = Some(Share::Choose {
+                            desktop: screen,
+                            control: false,
+                        });
+                        cx.notify();
+                    }
+                }))
+        };
+        let scopes = h_flex()
+            .gap_1()
+            .child(scope("one-window", "One window", false))
+            .child(scope(
+                "desktop-share",
+                if limit.desktop {
+                    "Desktop"
+                } else {
+                    "Set up Desktop…"
+                },
+                true,
+            ));
+        let allow = limit.control && !picking;
         let choice = h_flex()
+            .flex_wrap()
             .gap_2()
-            .child(div().text_sm().font_medium().child(if control {
+            .child(scopes)
+            .child(div().flex_1())
+            .child(theme::note(cx).child(if control {
                 "Control after review"
             } else {
                 "Guide only"
@@ -372,12 +457,14 @@ impl Main {
                             "Allow control"
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.share = Some(Share::Choose { control: !control });
+                            this.share = Some(Share::Choose {
+                                desktop,
+                                control: !control,
+                            });
                             cx.notify();
                         })),
                 )
             })
-            .child(div().flex_1())
             .child(close);
         Some(
             v_flex()
@@ -405,12 +492,12 @@ impl Main {
             cx.notify();
             return false;
         }
-        let control = match &self.share {
-            Some(Share::Choose { control }) => *control,
+        let (desktop, control) = match &self.share {
+            Some(Share::Choose { desktop, control }) => (*desktop, *control),
             Some(Share::Selected(_, original)) if original == message => return true,
             Some(Share::Selected(..)) => {
                 self.share = None;
-                self.error = Some("Your message changed. Choose Share Window again.".into());
+                self.error = Some("Your message changed. Choose Share Screen again.".into());
                 cx.notify();
                 return false;
             }
@@ -419,9 +506,17 @@ impl Main {
         let model = self.selection(cx).unwrap().1.to_owned();
         let folder = self.folder.clone();
         let original = message.clone();
-        let pick = tokio::spawn(mac_window::pick(self.runs.service().clone(), control));
+        let pick = tokio::spawn(mac_window::pick(
+            self.runs.service().clone(),
+            desktop,
+            control,
+        ));
         let id = pick.id();
-        self.share = Some(Share::Picking { control, id });
+        self.share = Some(Share::Picking {
+            desktop,
+            control,
+            id,
+        });
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = pick.await.map_err(anyhow::Error::from).flatten();
@@ -436,7 +531,7 @@ impl Main {
                 };
                 if this.selection(cx) != Some((Place::Here, &model)) || this.folder != folder {
                     this.error =
-                        Some("The model or folder changed. Choose Share Window again.".into());
+                        Some("The model or folder changed. Choose Share Screen again.".into());
                     return;
                 }
                 this.share = Some(Share::Selected(picked, original));

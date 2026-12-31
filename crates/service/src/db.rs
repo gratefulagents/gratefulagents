@@ -300,7 +300,7 @@ impl Db {
             .bind(new.model)
             .fetch_optional(&mut *tx)
             .await?
-            .context("This run or its model changed, or it can't share a window.")?;
+            .context("This run or its model changed, or it can't use Computer Use.")?;
             let run = read_run(&row)?;
             Self::add_input_in(&mut tx, &run.id, &new.prompt.event(), &new.prompt.images)
                 .await?
@@ -671,7 +671,7 @@ impl Db {
             .await?;
             anyhow::ensure!(
                 !tool.as_deref().is_some_and(runner_core::computer::is_tool),
-                "Review this window request in the Mac app."
+                "Review this Computer Use request in the Mac app."
             );
         }
         let started = Self::answer_in(&mut tx, run, call_id, answer).await?;

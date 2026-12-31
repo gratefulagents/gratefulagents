@@ -62,6 +62,7 @@ extern NSRect NSInsetRect(NSRect, CGFloat, CGFloat);
 @end
 @interface NSNumber : NSObject
 + (instancetype)numberWithInt:(int)i;
++ (instancetype)numberWithUnsignedInt:(unsigned int)i;
 + (instancetype)numberWithBool:(BOOL)b;
 @property (readonly) unsigned short unsignedShortValue;
 @property (readonly) unsigned int unsignedIntValue;
@@ -79,9 +80,15 @@ extern NSRect NSInsetRect(NSRect, CGFloat, CGFloat);
 @property (readonly) NSUInteger count;
 @property (readonly) T firstObject, lastObject;
 @end
+@interface NSMutableArray<T> : NSArray<T>
+- (void)addObject:(T)object;
+@end
 @interface NSDictionary : NSObject
 + (instancetype)dictionaryWithObjects:(const id [])objects forKeys:(const id [])keys count:(NSUInteger)n;
 - (id)objectForKeyedSubscript:(id)key;
+@end
+@interface NSMutableDictionary : NSDictionary
+- (void)setObject:(id)value forKeyedSubscript:(id)key;
 @end
 @interface NSMutableSet : NSObject
 + (instancetype)setWithObject:(id)object;
@@ -262,15 +269,18 @@ extern const CGFloat NSFontWeightSemibold, NSFontWeightMedium, NSFontWeightRegul
 @property (readonly) pid_t processIdentifier;
 @property (readonly) NSInteger activationPolicy;
 @property (readonly) NSString *bundleIdentifier, *localizedName;
+@property (readonly) NSURL *bundleURL;
 @end
 @interface NSApplication : NSObject
 - (void)yieldActivationToApplication:(NSRunningApplication *)app;
+- (NSWindow *)windowWithWindowNumber:(NSInteger)number;
 @property (readonly, getter=isActive) BOOL active;
 @property (readonly) NSArray *windows;
 @end
 extern NSApplication *NSApp;
 @interface NSWorkspaceOpenConfiguration : NSObject
 + (instancetype)configuration;
+@property BOOL activates, createsNewApplicationInstance;
 @property BOOL allowsRunningApplicationSubstitution, addsToRecentItems, promptsUserIfNeeded;
 @end
 @interface NSWorkspace : NSObject
@@ -288,7 +298,7 @@ typedef struct CGImage *CGImageRef;
 typedef struct CGColorSpace *CGColorSpaceRef;
 typedef struct CGContext *CGContextRef;
 typedef struct CGImageDestination *CGImageDestinationRef;
-typedef uint32_t CGWindowID, CGMouseButton, CGEventType;
+typedef uint32_t CGWindowID, CGMouseButton, CGEventType, CGDirectDisplayID;
 typedef uint64_t CGEventFlags;
 typedef int32_t CGEventSourceStateID;
 typedef struct __CGEventSource *CGEventSourceRef;
@@ -301,13 +311,24 @@ extern const CGRect CGRectNull;
 extern CGFloat CGRectGetMaxY(CGRect);
 extern bool CGRectIsNull(CGRect), CGRectIsInfinite(CGRect), CGRectIsEmpty(CGRect);
 extern bool CGRectEqualToRect(CGRect, CGRect), CGRectContainsPoint(CGRect, CGPoint);
+extern bool CGRectIntersectsRect(CGRect, CGRect);
 extern bool CGRectMakeWithDictionaryRepresentation(CFDictionaryRef, CGRect *);
 extern const CFStringRef kCGWindowNumber, kCGWindowOwnerPID, kCGWindowLayer, kCGWindowBounds, kCGWindowIsOnscreen;
+extern const CFStringRef kCGWindowAlpha, kCGWindowName, kCGWindowSharingState;
 extern CFTypeRef CGWindowListCopyWindowInfo(uint32_t, CGWindowID);
+extern int32_t CGGetActiveDisplayList(uint32_t, CGDirectDisplayID *, uint32_t *);
+extern CGRect CGDisplayBounds(CGDirectDisplayID);
+extern double CGDisplayRotation(CGDirectDisplayID);
+extern CFDictionaryRef CGSessionCopyCurrentDictionary(void);
+#define kCGSessionOnConsoleKey CFSTR("kCGSSessionOnConsoleKey")
+#define kCGSessionUserIDKey CFSTR("kCGSSessionUserIDKey")
+#define kCGSessionLoginDoneKey CFSTR("kCGSessionLoginDoneKey")
 extern const CFStringRef kCGColorSpaceSRGB;
 extern CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef);
 extern void CGColorSpaceRelease(CGColorSpaceRef);
 extern CGContextRef CGBitmapContextCreate(void *, size_t, size_t, size_t, size_t, CGColorSpaceRef, uint32_t);
+extern CGImageRef CGBitmapContextCreateImage(CGContextRef);
+extern void CGContextClearRect(CGContextRef, CGRect);
 extern void CGContextDrawImage(CGContextRef, CGRect, CGImageRef);
 extern void CGContextRelease(CGContextRef);
 extern size_t CGImageGetWidth(CGImageRef), CGImageGetHeight(CGImageRef);
@@ -327,7 +348,7 @@ enum {
     kCGEventFlagMaskAlternate = 1 << 19, kCGEventFlagMaskCommand = 1 << 20,
 };
 #define kCGAnyInputEventType UINT32_MAX
-extern bool CGPreflightScreenCaptureAccess(void);
+extern bool CGPreflightScreenCaptureAccess(void), CGRequestScreenCaptureAccess(void);
 extern bool CGPreflightListenEventAccess(void), CGPreflightPostEventAccess(void), CGRequestPostEventAccess(void);
 extern double CGEventSourceSecondsSinceLastEventType(CGEventSourceStateID, CGEventType);
 extern bool CGEventSourceButtonState(CGEventSourceStateID, CGMouseButton);
@@ -390,7 +411,7 @@ enum {
 // ScreenCaptureKit is absent on macOS 12.0. Keep every class reference weak.
 enum {
     SCContentSharingPickerModeSingleWindow = 1, SCShareableContentStyleWindow = 1,
-    SCStreamErrorUserStopped = -3817, SCStreamErrorSystemStoppedStream = -3821,
+    SCStreamErrorUserDeclined = -3801, SCStreamErrorUserStopped = -3817, SCStreamErrorSystemStoppedStream = -3821,
 };
 @class SCStream, SCContentSharingPicker, SCContentFilter;
 @protocol SCContentSharingPickerObserver <NSObject>
@@ -408,9 +429,27 @@ __attribute__((weak_import))
 @interface SCWindow : NSObject
 @property (readonly) CGWindowID windowID;
 @property (readonly) SCRunningApplication *owningApplication;
+@property (readonly) NSString *title;
+@property (readonly) CGRect frame;
+@property (readonly) NSInteger windowLayer;
+@property (readonly, getter=isOnScreen) BOOL onScreen;
+@end
+__attribute__((weak_import))
+@interface SCDisplay : NSObject
+@property (readonly) CGDirectDisplayID displayID;
+@property (readonly) CGRect frame;
+@end
+__attribute__((weak_import))
+@interface SCShareableContent : NSObject
++ (void)getShareableContentExcludingDesktopWindows:(BOOL)exclude onScreenWindowsOnly:(BOOL)visible
+                                 completionHandler:(void (^)(SCShareableContent *, NSError *))handler;
+@property (readonly) NSArray<SCDisplay *> *displays;
+@property (readonly) NSArray<SCWindow *> *windows;
 @end
 __attribute__((weak_import))
 @interface SCContentFilter : NSObject
+- (instancetype)initWithDisplay:(SCDisplay *)display includingWindows:(NSArray<SCWindow *> *)windows;
+@property BOOL includeMenuBar;
 @property (readonly) NSInteger style;
 @property (readonly) float pointPixelScale;
 @property (readonly) NSArray<SCWindow *> *includedWindows;
@@ -434,7 +473,7 @@ __attribute__((weak_import))
 __attribute__((weak_import))
 @interface SCStreamConfiguration : NSObject
 @property size_t width, height;
-@property BOOL ignoreShadowsSingleWindow, ignoreGlobalClipSingleWindow, showsCursor, includeChildWindows;
+@property BOOL ignoreShadowsSingleWindow, ignoreGlobalClipSingleWindow, showsCursor, includeChildWindows, ignoreShadowsDisplay;
 @property BOOL shouldBeOpaque, scalesToFit, preservesAspectRatio;
 @end
 __attribute__((weak_import))

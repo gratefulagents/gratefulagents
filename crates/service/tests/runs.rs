@@ -1,5 +1,6 @@
 //! Whole runs: the real loop, tools and database, with a scripted model.
 
+mod common;
 mod script;
 
 use std::path::Path;
@@ -28,6 +29,10 @@ use tokio::sync::Notify;
 const TOKEN: &str = "e30.eyJleHAiOjQxMDI0NDQ4MDAsImh0dHBzOi8vYXBpLm9wZW5haS5jb20vYXV0aCI6eyJjaGF0Z3B0X2FjY291bnRfaWQiOiJhY2N0XzEifX0.sig";
 
 fn reply(output: &[Value]) -> MockHttpResponse {
+    stream(output, "")
+}
+
+fn stream(output: &[Value], before_completion: &str) -> MockHttpResponse {
     let mut events = Vec::new();
     for (index, item) in output.iter().enumerate() {
         events.push(
@@ -43,12 +48,13 @@ fn reply(output: &[Value]) -> MockHttpResponse {
             json!({"type": "response.output_item.done", "output_index": index, "item": item}),
         );
     }
-    events.push(json!({"type": "response.completed", "response": {
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let done = json!({"type": "response.completed", "response": {
         "id": "resp_1", "object": "response", "created_at": 0, "status": "completed",
         "model": "gpt-test", "output": output,
         "usage": {"input_tokens": 3, "output_tokens": 1, "total_tokens": 4},
-    }}));
-    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    }});
+    let body = format!("{body}{before_completion}data: {done}\n\n");
     MockHttpResponse::success_typed(body, "text/event-stream")
 }
 
@@ -144,6 +150,8 @@ async fn open(home: &Path, http: &Script) -> Service {
         .unwrap()
 }
 
+const WAIT: Duration = Duration::from_secs(20);
+
 /// Every update until `done` accepts one, that one included.
 async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
     let mut updates = service.watch_run(&run.id, 0);
@@ -158,10 +166,7 @@ async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> 
         }
         panic!("the run's updates ended early");
     };
-    if tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
         panic!("timed out");
     }
     seen
@@ -902,7 +907,11 @@ async fn a_command_waits_to_be_allowed() {
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     let make = |id: &str, command: &str, permissions: &str| {
-        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        // Keep make in the foreground until the test's deadline. An exit in the
+        // background would wake this run and use the next run's scripted reply.
+        let arguments = json!({
+            "command": command, "sandbox_permissions": permissions, "yield_time_ms": WAIT.as_millis()
+        });
         reply(&[calls(id, "shell", arguments)])
     };
     let fixture = Fixture::new([
@@ -934,7 +943,9 @@ async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     service.answer(&run.id, "c9", Answer::Always).await.unwrap();
     assert_eq!(service.rules(project).unwrap(), []);
     service.answer(&run.id, "c1", Answer::Always).await.unwrap();
-    until(service, &run, finished).await;
+    let updates = until(service, &run, finished).await;
+    let (first, output) = result(&updates, "c1");
+    assert_eq!(first, ToolStatus::Ok, "{output}");
     let rules = service.rules(project).unwrap();
     let shown: Vec<String> = rules.iter().map(|rule| rule.shown()).collect();
     assert_eq!(shown, ["make check …"]);
@@ -2355,15 +2366,24 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
         item["id"] = id.into();
         item
     };
-    let fixture = Fixture::new([reply(&[
-        item("msg_1", "Looking."),
-        search,
-        item("msg_2", "Found."),
-    ])])
-    .await;
+    let output = [item("msg_1", "Looking."), search, item("msg_2", "Found.")];
+    // Once the whole reply is saved, the watcher skips any pending live text.
+    let fixture = common::Thinking::new(move |_| stream(&output, common::PAUSE)).await;
     let run = fixture.start("Look it up").await;
-    let updates = until(&fixture.service, &run, finished).await;
-    let at = |wanted: fn(&Update) -> bool| updates.iter().position(wanted).unwrap();
+    let found = |update: &Update| matches!(update, Update::Live(Live::Text(t)) if t == "Found.");
+    let updates = until(&fixture.service, &run, |update| {
+        if found(update) {
+            fixture.brain.goes_on.notify_one();
+        }
+        finished(update)
+    })
+    .await;
+    let at = |wanted: fn(&Update) -> bool| {
+        updates
+            .iter()
+            .position(wanted)
+            .unwrap_or_else(|| panic!("{updates:#?}"))
+    };
     let browsed = at(|update| {
         matches!(
             update,
@@ -2373,7 +2393,7 @@ async fn text_after_a_look_at_the_web_is_shown_live() {
             }
         )
     });
-    let after = at(|update| *update == Update::Live(Live::Text("Found.".into())));
+    let after = at(found);
     let whole = at(|update| {
         matches!(update, Update::Saved { event: Event::Assistant { text, .. }, .. }
             if text == "Looking.Found.")

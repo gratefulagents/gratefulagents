@@ -28,7 +28,7 @@ gpui_kit::actions!([OpenSettings, CloseSettings]);
 
 #[derive(Default)]
 pub(crate) struct Settings {
-    window: Option<AnyWindowHandle>,
+    window: Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)>,
     opening: bool,
     labels: ByProvider<Option<SharedString>>,
     reading: ByProvider<Option<Task<()>>>,
@@ -104,14 +104,39 @@ struct SettingsWindow {
 
 impl Main {
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_at(None, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn computer_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_at(Some(Pane::Computer), window, cx);
+    }
+
+    fn settings_at(&mut self, pane: Option<Pane>, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.opening {
             return;
         }
-        if let Some(handle) = self.settings.window
+        // Selecting a pane reads the main view, after this update has finished.
+        let show =
+            move |handle: AnyWindowHandle, settings: WeakEntity<SettingsWindow>, cx: &mut App| {
+                if let Some(pane) = pane {
+                    cx.defer(move |cx| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                settings
+                                    .update(cx, |settings, cx| settings.show(pane, window, cx))
+                                    .ok();
+                            })
+                            .ok();
+                    });
+                }
+            };
+        if let Some((handle, view)) = self.settings.window.clone()
             && handle
                 .update(cx, |_, window, _| window.activate_window())
                 .is_ok()
         {
+            show(handle, view, cx);
             self.read_accounts(false, cx);
             return;
         }
@@ -181,8 +206,9 @@ impl Main {
             this.update(cx, |this, cx| {
                 this.settings.opening = false;
                 match opened {
-                    Ok((handle, _)) => {
-                        this.settings.window = Some(handle);
+                    Ok((handle, view)) => {
+                        this.settings.window = Some((handle, view.downgrade()));
+                        show(handle, view.downgrade(), cx);
                         this.read_accounts(false, cx);
                     }
                     Err(error) => {
@@ -696,7 +722,7 @@ impl SettingsWindow {
             Pane::Computer,
             "settings-computer",
             "Computer Use",
-            IconName::AppWindow,
+            IconName::Monitor,
         ));
         let nav = nav.child(item(
             Pane::Panes,

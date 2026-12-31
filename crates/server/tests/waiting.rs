@@ -314,15 +314,17 @@ mod postgres {
         let (run, first) = finished(&a, &launches, "go").await;
         let (kept, _) = finished(&a, &launches, "kept").await;
         a.client().delete_run(&run.id).await.unwrap();
-        eventually("the disk is deleted", || async {
-            launches.forgotten() == std::slice::from_ref(&run.id)
+        // The launcher reports success before the server commits the deletion.
+        eventually("the disk deletion is committed", || async {
+            !launches.forgotten().is_empty() && database.launches_due().await == 0
         })
         .await;
+        assert_eq!(launches.forgotten(), std::slice::from_ref(&run.id));
         // Stopped each time, which is safe to repeat.
         assert!(launches.stopped().iter().all(|stopped| *stopped == first));
 
         let mut connection = database.connect().await;
-        for (table, left) in [("runs", 1), ("events", 2), ("inputs", 0), ("launches", 0)] {
+        for (table, left) in [("runs", 1), ("events", 2), ("inputs", 0)] {
             let count = format!("SELECT COUNT(*) FROM {table}");
             let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count))
                 .fetch_one(&mut connection)

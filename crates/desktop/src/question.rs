@@ -226,7 +226,7 @@ pub fn question(
         .into_any_element()
 }
 
-/// Choose a window here, never by answering on a phone or in a cloud run.
+/// Approve sharing here, never by answering on a phone or in a cloud run.
 pub fn window(
     call: &Call,
     question: &Question,
@@ -234,16 +234,18 @@ pub fn window(
     local: bool,
     cx: &Context<Transcript>,
 ) -> AnyElement {
-    let share = call.name == computer::SHARE;
+    let share = computer::asks_to_share(&call.name);
+    let desktop = call.name == computer::DESKTOP;
     #[cfg(target_os = "macos")]
     let limit = cx.global::<crate::computer::Limit>().0;
     #[cfg(not(target_os = "macos"))]
     let limit = service::ComputerUse {
         enabled: false,
         control: false,
+        desktop: false,
     };
     let control = share && limit.control && call.arguments["control"] == true;
-    let blocked = limit.check(call.name == computer::TOOL).err();
+    let blocked = limit.check(desktop, call.name == computer::TOOL).err();
     let mut buttons = h_flex().flex_wrap().gap_2();
     if local && blocked.is_none() {
         let allow = |label: &'static str, control: bool| {
@@ -260,7 +262,13 @@ pub fn window(
                     })
                 }))
         };
-        buttons = if control {
+        buttons = if desktop && control {
+            buttons
+                .child(allow("Share desktop with control", true).primary())
+                .child(allow("Share for guidance only", false).outline())
+        } else if desktop {
+            buttons.child(allow("Share desktop for guidance", false).primary())
+        } else if control {
             buttons
                 .child(allow("Choose window to control…", true).primary())
                 .child(allow("Guide only…", false).outline())
@@ -274,7 +282,14 @@ pub fn window(
     }
     let buttons =
         buttons.child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline());
-    let icon = sign(Icon::new(Extra::AppWindow), cx);
+    let icon = sign(
+        Icon::new(if desktop {
+            Extra::Monitor
+        } else {
+            Extra::AppWindow
+        }),
+        cx,
+    );
     card(icon, question.reason.clone(), cx)
         .when(local, |card| card.children(blocked.map(|why| theme::note(cx).child(why.to_string()))))
         .when(share, |card| {
@@ -286,10 +301,13 @@ pub fn window(
             card.child(theme::note(cx).child("The agent asks for"))
                 .child(div().text_sm().child(question.scope.clone()))
                 .child(div().text_sm().child(access))
-                .child(theme::note(cx).child(
+                .child(theme::note(cx).child(if desktop {
+                    "App windows across all displays, including those behind gratefulagents, can go to the model. \
+                     No picker will open. Hide private information first. Use Stop to end sharing."
+                } else {
                     "Window images go to the model but aren’t saved in this chat. \
-                     Hide private details first. Use Stop to end sharing.",
-                ))
+                     Hide private details first. Use Stop to end sharing."
+                }))
         })
         .when(!share, |card| card.child(exactly(call, question.scope.clone())))
         .child(answers(buttons, aside, cx))

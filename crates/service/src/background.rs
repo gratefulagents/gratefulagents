@@ -172,7 +172,8 @@ enum Request {
     ShareWindow {
         run: String,
         seq: i64,
-        app: String,
+        #[serde(rename = "app")]
+        target: runner_core::computer::Target,
         control: bool,
     },
     StartWindow {
@@ -549,11 +550,11 @@ impl Host {
             Request::ShareWindow {
                 run,
                 seq,
-                app,
+                target,
                 control,
             } => {
                 drop(pending);
-                let picked = self.pick(&run, seq, &app, control).await;
+                let picked = self.pick(&run, seq, target, control).await;
                 let _ = self.share(picked, false, lines, write).await;
                 return;
             }
