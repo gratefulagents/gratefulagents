@@ -62,9 +62,9 @@
 //!   live text, or a Slack check or change. Any other code answers the same
 //!   every time.
 //! - The desktop hands off refresh tokens through `PUT /v1/login` for
-//!   ChatGPT and `PUT /v1/claude/login` for Claude Code. After that, only
-//!   the server refreshes. A runner can only get an access token for the
-//!   provider of its run.
+//!   ChatGPT, `PUT /v1/claude/login` for Claude Code and `PUT /v1/copilot/login`
+//!   for GitHub Copilot. After that, only the server refreshes. A runner can
+//!   only get an access token for the provider of its run.
 //! - **The user's setup**, as the app keeps it on the Mac, goes in with
 //!   `PUT /v1/setup`. The values its servers' `${NAME}`s stand for, and the
 //!   cloud's sign-ins to servers, never come out: a runner's call to one of
@@ -530,12 +530,33 @@ pub struct LoginStatus {
 /// A sign-in made on the desktop, handed to the server for good.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PushLogin {
+    /// For Copilot, the short-lived session token.
     pub access_token: String,
+    /// For Copilot, the GitHub OAuth grant, separate from repository access.
     pub refresh_token: String,
     pub id_token: Option<String>,
     /// When the access token expires, in seconds since 1970.
     pub expires_at: i64,
     pub account_id: Option<String>,
+}
+
+impl PushLogin {
+    pub fn check(&self, provider: runner_core::Provider) -> Result<()> {
+        let access = self.access_token.trim();
+        let refresh = self.refresh_token.trim();
+        if access.is_empty() || refresh.is_empty() {
+            let message = "The sign-in needs both an access token and a refresh token.";
+            return Err(Error::new(Code::BadRequest, message));
+        }
+        // Both the session and account id can go to a pod. The grant cannot.
+        if provider == runner_core::Provider::Copilot
+            && (access == refresh || self.account_id.as_deref().map(str::trim) == Some(refresh))
+        {
+            let message = "The Copilot session must be separate from the GitHub grant.";
+            return Err(Error::new(Code::BadRequest, message));
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for PushLogin {

@@ -1,5 +1,5 @@
 //! A local sign-in. A refresh token is kept by exactly one machine at a
-//! time. The same handover protocol applies to both providers.
+//! time. The same handover protocol applies to all providers.
 
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use rig_core::providers::auth::{AuthContext, FileTokenStore, TokenStore};
 use serde::{Deserialize, Serialize};
 
 use crate::chatgpt::{SignInMethod, SignInPrompt, SignedOut};
-use crate::{Provider, RejectedToken, chatgpt, claude};
+use crate::{Provider, RejectedToken, chatgpt, claude, copilot};
 
 #[derive(Clone)]
 pub struct Login {
@@ -39,6 +39,7 @@ impl Login {
         match self.provider {
             Provider::ChatGpt => "chatgpt-handover",
             Provider::Claude => "claude-handover",
+            Provider::Copilot => "copilot-handover",
         }
     }
 
@@ -47,11 +48,17 @@ impl Login {
         method: SignInMethod,
         prompt: impl Fn(SignInPrompt) + Send + Sync + 'static,
     ) -> Result<()> {
-        ensure!(
-            self.provider == Provider::ChatGpt,
-            "Use a Claude sign-in code for this account."
-        );
-        chatgpt::sign_in(self.store.clone(), &self.http, method, prompt).await
+        match self.provider {
+            Provider::ChatGpt => {
+                chatgpt::sign_in(self.store.clone(), &self.http, method, prompt).await
+            }
+            Provider::Claude => anyhow::bail!("Use a Claude sign-in code for this account."),
+            Provider::Copilot => {
+                let credential = copilot::sign_in(&self.http, prompt).await?;
+                let _held = self.store.lock(self.key()).await.map_err(store)?;
+                self.save(&credential).await
+            }
+        }
     }
 
     /// A label for the settings window, never a credential or an auth decision.
@@ -70,18 +77,7 @@ impl Login {
         );
         let _held = self.store.lock(self.key()).await.map_err(store)?;
         let credential = pending.complete(&self.http, code).await?;
-        self.save_claude(credential).await?;
-        Ok(())
-    }
-
-    async fn save_claude(&self, credential: Credential) -> Result<AuthContext> {
-        let text = serde_json::to_string(&credential)?;
-        self.store.save(self.key(), &text).await.map_err(store)?;
-        Ok(AuthContext {
-            api_key: credential.access_token.into(),
-            account_id: credential.account_id,
-            api_base: None,
-        })
+        self.save(&credential).await
     }
 
     /// Ask before each call. Re-read under the same lock as handover, so
@@ -98,17 +94,18 @@ impl Login {
             return tokio::spawn(async move { login.chatgpt_access(rejected).await }).await?;
         }
         let _held = self.store.lock(self.key()).await.map_err(store)?;
+        let name = self.provider.name();
         let mut record = self
             .read(self.key())
             .await?
-            .context("Sign in to Claude Code first.")?;
+            .with_context(|| format!("Sign in to {name} first."))?;
         let access = record
             .access_token
             .as_deref()
             .filter(|a| !a.trim().is_empty());
         let refused = access.is_some_and(|a| rejected.is_some_and(|bad| bad.matches(a)));
         let expires = record.expires_at.unwrap_or_default();
-        let usable = || !refused && expires > claude::now();
+        let usable = || !refused && expires > jiff::Timestamp::now().as_second();
         let context = |token: &str| AuthContext {
             api_key: token.to_owned().into(),
             account_id: record.account_id.clone(),
@@ -122,14 +119,29 @@ impl Login {
         // its expiry while the server is unavailable.
         if let Some(token) = access
             && usable()
-            && (expires > claude::now() + 120 || refresh.is_none())
+            && (expires > jiff::Timestamp::now().as_second() + 120 || refresh.is_none())
         {
             return Ok(context(token));
         }
-        let refresh = refresh.context("The Claude Code sign-in has expired. Sign in again.")?;
-        match claude::refresh(&self.http, refresh, record.account_id.as_deref()).await {
-            Ok(updated) => self.save_claude(updated).await,
-            Err(error) if error.is::<claude::Refused>() => {
+        let refresh =
+            refresh.with_context(|| format!("The {name} sign-in has expired. Sign in again."))?;
+        let result = match self.provider {
+            Provider::Claude => {
+                claude::refresh(&self.http, refresh, record.account_id.as_deref()).await
+            }
+            Provider::Copilot => copilot::refresh(&self.http, refresh).await,
+            Provider::ChatGpt => unreachable!("handled above"),
+        };
+        match result {
+            Ok(updated) => {
+                self.save(&updated).await?;
+                Ok(AuthContext {
+                    api_key: updated.access_token.into(),
+                    account_id: updated.account_id,
+                    api_base: None,
+                })
+            }
+            Err(error) if error.is::<claude::Refused>() || error.is::<copilot::Refused>() => {
                 self.store.delete(self.key()).await.map_err(store)?;
                 Err(error)
             }
@@ -140,7 +152,7 @@ impl Login {
                 {
                     return Ok(context(token));
                 }
-                if refused && expires > claude::now() {
+                if refused && expires > jiff::Timestamp::now().as_second() {
                     record.expires_at = Some(0);
                     self.store
                         .save(self.key(), &serde_json::to_string(&record)?)
@@ -441,7 +453,7 @@ impl Record {
     }
 }
 
-/// The two issuers send OAuth failures in several shapes. Only a
+/// Issuers send OAuth failures in several shapes. Only a
 /// definitive rejection ends the sign-in. Never echo a provider's body.
 pub fn refresh_refused(status: http::StatusCode, body: &str) -> bool {
     use serde_json::Value;

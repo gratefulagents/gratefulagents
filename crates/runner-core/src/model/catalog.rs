@@ -40,10 +40,7 @@ impl Catalog {
         refresh: bool,
         access: impl Fn(Provider, Option<RejectedToken>) -> F,
     ) -> Result<Vec<ModelChoice>> {
-        ensure!(
-            available.chatgpt || available.claude,
-            "sign in to list models"
-        );
+        ensure!(available.any(), "sign in to list models");
         let read = async |provider| {
             if !available[provider] {
                 return Ok(Vec::new());
@@ -51,16 +48,20 @@ impl Catalog {
             let access = |rejected| access(provider, rejected);
             self.provider(provider, refresh, access).await
         };
-        let (chatgpt, claude) =
-            tokio::join!(biased; read(Provider::ChatGpt), read(Provider::Claude));
-        let choices = match (chatgpt, claude) {
-            (Ok(mut chatgpt), Ok(claude)) => {
-                chatgpt.extend(claude);
-                chatgpt
+        let lists = futures_util::future::join_all(Provider::ALL.map(read)).await;
+        let mut choices = Vec::new();
+        let mut failed = None;
+        for list in lists {
+            match list {
+                Ok(list) => choices.extend(list),
+                Err(error) => failed = Some(error),
             }
-            (Ok(list), Err(_)) | (Err(_), Ok(list)) if !list.is_empty() => list,
-            (Err(error), _) | (_, Err(error)) => return Err(error),
-        };
+        }
+        if choices.is_empty()
+            && let Some(error) = failed
+        {
+            return Err(error);
+        }
         ensure!(!choices.is_empty(), "no models were listed");
         Ok(choices)
     }

@@ -1,7 +1,7 @@
 # gratefulagents
 
 Run coding agents side by side on your Mac or in your own Kubernetes cluster.
-Sign in with ChatGPT or Claude Code, give each run a task, then review the diff and commit.
+Sign in with ChatGPT, Claude Code or GitHub Copilot, give each run a task, then review the diff and commit.
 
 ## Install on a Mac with Apple silicon and macOS 12 or later
 

@@ -5,7 +5,7 @@
 use runner_core::Provider;
 
 // The app's, with the install token. Keep the original ChatGPT paths for
-// older clients. Separate paths make a Claude request fail on older servers
+// older clients. Separate paths make a new provider fail on older servers
 // instead of silently replacing or returning a ChatGPT credential.
 
 /// GET: [`crate::LoginStatus`]. PUT [`crate::PushLogin`]: the same. DELETE:
@@ -145,6 +145,15 @@ pub const CLAUDE_LIMITS: &str = "/v1/claude/limits";
 /// As [`CLAUDE_LOGIN_TOKEN`], limited to a pod running a Claude model.
 pub const CLAUDE_RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/claude-token";
 
+/// GET and PUT work like [`LOGIN`]. DELETE forgets Copilot's sign-in.
+pub const COPILOT_LOGIN: &str = "/v1/copilot/login";
+/// As [`LOGIN_TOKEN`], for a Copilot session, never the GitHub grant.
+pub const COPILOT_LOGIN_TOKEN: &str = "/v1/copilot/login/token";
+/// GET: [`crate::Allowance`] for the GitHub Copilot subscription.
+pub const COPILOT_LIMITS: &str = "/v1/copilot/limits";
+/// As [`COPILOT_LOGIN_TOKEN`], limited to a pod running a Copilot model.
+pub const COPILOT_RUNNER_TOKEN: &str = "/v1/runner/runs/{run}/copilot-token";
+
 pub(crate) struct SignInRoutes {
     pub login: &'static str,
     pub limits: &'static str,
@@ -165,6 +174,12 @@ pub(crate) fn sign_in(provider: Provider) -> SignInRoutes {
             limits: CLAUDE_LIMITS,
             token: CLAUDE_LOGIN_TOKEN,
             runner_token: CLAUDE_RUNNER_TOKEN,
+        },
+        Provider::Copilot => SignInRoutes {
+            login: COPILOT_LOGIN,
+            limits: COPILOT_LIMITS,
+            token: COPILOT_LOGIN_TOKEN,
+            runner_token: COPILOT_RUNNER_TOKEN,
         },
     }
 }

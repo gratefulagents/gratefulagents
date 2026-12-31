@@ -574,6 +574,40 @@ async fn a_phone_reads_commits_and_pushes_what_a_run_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_phone_can_use_copilot_as_the_only_subscription() {
+    let mac = Mac::new(|_| panic!("listing models must not start a turn"));
+    std::fs::rename(mac.home.join("chatgpt.json"), mac.home.join("copilot.json")).unwrap();
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let offered = read(phone.get("/remote/models").await).await;
+    let default = runner_core::Provider::Copilot.default_model();
+    assert_eq!(offered["model"], default);
+    let models = offered["models"].as_array().unwrap();
+    assert!(models.iter().any(|model| model["id"] == default));
+    assert!(models.iter().all(|model| model["from"] == "GitHub Copilot"));
+    let quota = SequencedHttpClient::new([MockHttpResponse::success(
+        r#"{"quota_snapshots":{"premium_interactions":{"percent_remaining":22.5}}}"#,
+    )]);
+    *mac.brain.models.lock().unwrap() = quota.clone();
+    let usage = read(phone.get("/remote/usage").await).await;
+    assert_eq!(usage["plans"][0]["name"], "GitHub Copilot");
+    assert_eq!(
+        usage["plans"][0]["windows"],
+        json!([
+            {"name":"Premium requests", "used":77.5, "resets_at":null}
+        ])
+    );
+    assert!(usage["plans"][0]["problem"].is_null());
+    let requests = quota.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].uri,
+        "https://api.github.com/copilot_internal/user"
+    );
+    assert_eq!(requests[0].headers["authorization"], "token r");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_phone_chooses_what_a_run_thinks_with() {
     let mac = Mac::new(|_| types("Hel", "lo."));
     let level = |effort: &str| json!({"effort": effort, "description": effort});

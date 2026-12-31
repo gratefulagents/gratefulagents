@@ -111,7 +111,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `team`, `owner` | `TEAM`, `OWNER` | Required workspace and owner IDs. Verify the owner carefully: this person can operate the installation. |
 | `repos` | `REPOS` | Optional, up to 100 GitHub `owner/name` pairs. The first is the default checkout. Leave the list empty or omit the variable to start in an empty folder. |
 | `branch` | `BRANCH` | Default base branch, `main` unless set. Must exist in the selected repo. |
-| `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` model needs a shared Claude sign-in on the server. |
+| `model`, `effort` | `MODEL`, `EFFORT` | Defaults for new Slack runs. Omit to use the default ChatGPT model and its default effort. A `claude-` or `copilot/` model needs the corresponding shared sign-in on the server. |
 | `channels` | `CHANNELS` | Internal channel IDs (`C…` or `G…`) where the app may work. Invite the bot as well. No Slack Connect or group DMs. |
 | `channelRepos` | `CHANNEL_REPOS` | By channel, the repository to use there instead of the first, such as `C0123: acme/web`. As a variable, `C0123=acme/web,C0456=acme/api`. Both must be listed above. |
 | `commanders` | `COMMANDERS` | Teammates who may **propose** work in those channels. Each task needs owner approval. |
@@ -149,7 +149,7 @@ Add these to the message that starts a run, in any order. Inside backticks they 
 | --- | --- |
 | `repo=acme/web` | Pick a configured repository instead of the channel's repository or the default. A bare name works when only one repository has it. To clone a different project, ask in the task instead. |
 | `branch=release/v2` | Start from this branch of a configured repository. |
-| `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-` or `claude-` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
+| `model=opus` | Use this model. Give its whole ID, or a part between dashes such as `opus`. For an unknown name you get a list to choose from, but a whole ID that starts with `gpt-`, `claude-` or `copilot/` is always tried. You need to be signed in to its provider at that destination. The reasoning effort in the settings is for the model in the settings, so it isn't used here. Only the owner can choose a model. |
 | `effort=high` | Owner only. Set reasoning effort for this run, with or without `model=`. Use a level shown by `!models`, or `effort=default` to use the model’s own level. |
 
 ### What gets shared

@@ -35,7 +35,7 @@ pub enum Event {
         calls: Vec<Call>,
         #[serde(default)]
         usage: Usage,
-        /// The provider condensed the conversation so far into items that
+        /// The earlier conversation was condensed into items that
         /// `native` holds. Only that model can resume from those items.
         #[serde(default)]
         compacted: bool,
@@ -661,34 +661,58 @@ pub fn stopped_to_ask(events: &[Event]) -> bool {
 }
 
 /// When replaying without a new model choice, continue on the last model.
-fn last_model(events: &[Event]) -> &str {
+fn last_model(events: &[Event]) -> std::borrow::Cow<'_, str> {
     events
         .iter()
         .rev()
         .find_map(|event| match event {
-            Event::Assistant { native, .. } => native["origin"]["model"].as_str(),
+            Event::Assistant { native, .. } => {
+                let origin = &native["origin"];
+                let model = origin["model"].as_str()?;
+                Some(
+                    if origin["provider"] == rig_core::providers::copilot::PROVIDER_NAME {
+                        format!("{}{model}", crate::copilot::PREFIX).into()
+                    } else {
+                        model.into()
+                    },
+                )
+            }
             _ => None,
         })
-        .unwrap_or(crate::chatgpt::DEFAULT_MODEL)
+        .unwrap_or(crate::chatgpt::DEFAULT_MODEL.into())
 }
 
 /// Those of `events` still in the conversation on its last model.
 pub fn current(events: &[Event]) -> &[Event] {
-    history(events, last_model(events))
+    history(events, &last_model(events))
 }
 
 /// Rig drops opaque items on a change of wire, provider *or model*. Never
 /// drop the original history unless the condensed item will actually replay.
 fn same_model(turn: &AssistantMessage, model: &str) -> bool {
-    let (api, provider) = match Provider::for_model(model) {
+    let (api, provider, model) = match Provider::for_model(model) {
         Provider::ChatGpt => (
             "openai.responses",
             rig_core::providers::chatgpt::PROVIDER_NAME,
+            model,
         ),
         Provider::Claude => (
             "anthropic.messages",
             rig_core::providers::anthropic::PROVIDER_NAME,
+            model,
         ),
+        Provider::Copilot => {
+            use rig_core::providers::openai::wire::OpenAiWire;
+            let api = match crate::copilot::offline(model) {
+                OpenAiWire::Chat(_) => "openai.chat",
+                OpenAiWire::Responses(_) => "openai.responses",
+            };
+            (
+                api,
+                rig_core::providers::copilot::PROVIDER_NAME,
+                crate::copilot::bare(model),
+            )
+        }
     };
     turn.origin
         .as_ref()
@@ -712,14 +736,25 @@ pub(crate) fn history<'a>(events: &'a [Event], model: &str) -> &'a [Event] {
             // Pre-provider records can hold the summary itself as plain text.
             return Provider::for_model(model) == Provider::ChatGpt && !turn.text().is_empty();
         }
-        same_model(&turn, model)
-            && !turn.stop.is_some_and(|stop| stop.is_failure())
-            && turn.content.iter().any(|block| {
+        if !same_model(&turn, model) || turn.stop.is_some_and(|stop| stop.is_failure()) {
+            return false;
+        }
+        copilot_summary(native, model).is_some()
+            || turn.content.iter().any(|block| {
                 matches!(block, AssistantContent::Opaque(item)
                 if item.replay && item.kind() == Some("compaction"))
             })
     });
     &events[start.unwrap_or_else(|| import_start(events))..]
+}
+
+fn copilot_summary<'a>(native: &'a Value, model: &str) -> Option<&'a str> {
+    if Provider::for_model(model) != Provider::Copilot {
+        return None;
+    }
+    native["copilot_summary"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
 }
 
 /// A Claude Code session can span many context windows. Replay recent whole
@@ -764,7 +799,7 @@ const RESULT_IMAGE: &str = "[An image was here, which you cannot see now.]";
 /// its images that are in `pictures`.
 pub fn messages(events: &[Event], pictures: &Pictures) -> Vec<Message> {
     let model = last_model(events);
-    messages_for(history(events, model), pictures, model)
+    messages_for(history(events, &model), pictures, &model)
 }
 
 /// Turn the selected history into messages. Keep each provider's native
@@ -834,11 +869,18 @@ pub(crate) fn messages_for(events: &[Event], pictures: &Pictures, model: &str) -
             Event::Assistant {
                 text,
                 calls: own,
+                compacted,
                 native,
                 ..
             } => {
                 let message = match Message::deserialize(native) {
                     Ok(Message::Assistant(turn)) if same_model(&turn, model) => {
+                        if *compacted
+                            && messages.is_empty()
+                            && let Some(summary) = copilot_summary(native, model)
+                        {
+                            messages.push(Message::assistant(summary));
+                        }
                         Message::Assistant(turn)
                     }
                     // `text` includes a Sources footer for display only.

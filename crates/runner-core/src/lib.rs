@@ -12,6 +12,7 @@ pub mod claude;
 pub mod commands;
 pub mod computer;
 pub mod connectors;
+pub mod copilot;
 pub mod event;
 pub mod github;
 pub mod login;

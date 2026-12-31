@@ -232,8 +232,9 @@ impl Place for Runs {
 
     async fn models(&self) -> Result<Models> {
         let available = ByProvider::new(|provider| self.service.signed_in(provider));
-        if !available.chatgpt && !available.claude {
-            let message = "Sign in to ChatGPT or Claude Code in gratefulagents on your Mac first.";
+        if !available.any() {
+            let message = "Sign in to ChatGPT, Claude Code, or GitHub Copilot \
+                           in gratefulagents on your Mac first.";
             return Err(Error::new(Code::SignedOut, message));
         }
         let defaults = self.service.defaults().map_err(failed)?;

@@ -116,6 +116,22 @@ fn prompt_inspection_is_offline_redacted_and_role_specific() {
     for name in ["change_setup", "subagent", "update_plan", "show_page"] {
         assert!(!tools.as_array().unwrap().iter().any(|t| t == name));
     }
+    for (id, input) in [("gpt-5.3-codex", "input"), ("claude-test", "messages")] {
+        let model = format!("copilot/{id}");
+        let view: serde_json::Value =
+            serde_json::from_str(&inspect(&["--json", "--model", &model])).unwrap();
+        assert_eq!(view["model"], model);
+        assert_eq!(view["request"]["model"], id);
+        assert!(view["request"][input].is_array());
+        let tools = view["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|name| name == "shell"));
+        assert!(tools.iter().any(|name| name == "web_search"));
+        assert!(tools.iter().any(|name| name == "web_open"));
+        assert_eq!(
+            view["request"]["context_management"].is_array(),
+            input == "input"
+        );
+    }
     assert!(!home.join("grateful.db").exists());
     assert!(!home.join("lock").exists());
 }
@@ -155,5 +171,5 @@ fn the_cli_keeps_tools_in_its_own_home_and_asks_for_a_sign_in() {
     ] {
         assert!(run(&args, false).contains("terminal to paste the sign-in code from Claude"));
     }
-    assert!(run(&["login", "claude", "--device-code"], false).contains("only for ChatGPT"));
+    assert!(run(&["login", "claude", "--device-code"], false).contains("pasted sign-in code"));
 }

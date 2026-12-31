@@ -112,6 +112,11 @@ pub trait TokenSource: Send + Sync + 'static {
         true
     }
 
+    /// Ask the server for usage, not for the GitHub grant it needs to read it.
+    fn copilot_limits(&self) -> Pin<Box<dyn Future<Output = Result<Allowance>> + Send + '_>> {
+        Box::pin(async { anyhow::bail!("The server cannot check Copilot usage.") })
+    }
+
     fn access_token(
         &self,
         rejected: Option<RejectedToken>,
@@ -299,6 +304,16 @@ impl Service {
 
     /// What is left of the selected subscription.
     pub async fn limits(&self, provider: Provider) -> Result<Allowance> {
+        if provider == Provider::Copilot {
+            // As for model calls, a separate sign-in here takes precedence.
+            if let Some(login) = self.login(provider).whole().await? {
+                return runner_core::copilot::limits(&self.0.http, &login.refresh_token).await;
+            }
+            let owner = lock(&self.0.tokens[provider])
+                .clone()
+                .context("No Copilot sign-in here to check usage with.")?;
+            return owner.copilot_limits().await;
+        }
         let tokens = RunTokens(self.0.clone());
         let access = |rejected| tokens.access_token(provider, rejected);
         model::limits(provider, access, &self.0.http).await

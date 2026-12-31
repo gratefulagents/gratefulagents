@@ -1,4 +1,4 @@
-//! The shared streaming, retry and cancellation loop for both providers.
+//! The shared streaming, retry and cancellation loop for all providers.
 
 mod catalog;
 mod failure;
@@ -20,7 +20,7 @@ use rig_core::streaming::{Item, StreamEvent, Streamed};
 use tokio_util::sync::CancellationToken;
 
 use crate::event::{Browse, Call, Event, Live, Usage};
-use crate::{ByProvider, Provider, RejectedToken, Tokens, chatgpt, claude};
+use crate::{ByProvider, Provider, RejectedToken, Tokens, chatgpt, claude, copilot};
 pub use catalog::Catalog;
 pub(crate) use failure::Failure;
 
@@ -56,8 +56,7 @@ pub struct Window {
     pub resets_at: Option<i64>,
 }
 
-/// [`Limits`], and what only ChatGPT has besides them. An older server or app
-/// leaves the rest out.
+/// [`Limits`] and any named allowances or extra credits the plan reports.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Allowance {
     #[serde(flatten)]
@@ -296,6 +295,9 @@ pub fn choices(
     if missing(Provider::Claude) {
         choices.extend(claude::models());
     }
+    if missing(Provider::Copilot) {
+        choices.extend(copilot::models());
+    }
     if !now.is_empty() && !choices.iter().any(|choice| choice.id == now) {
         let unlisted = ModelChoice {
             id: now.into(),
@@ -354,6 +356,7 @@ pub async fn models(
         Provider::Claude => Ok(claude::list_models(access.api_key.expose(), http)
             .await
             .unwrap_or_else(|_| claude::models())),
+        Provider::Copilot => Ok(copilot::list_models(access, http).await),
     }
 }
 
@@ -420,6 +423,7 @@ impl<T> RunModel<T> {
                 };
                 claude::messages::configure(choice, self.effort.as_deref(), request)
             }
+            Provider::Copilot => copilot::configure(request, &self.model, self.effort.as_deref()),
         }
     }
 }
@@ -446,6 +450,7 @@ impl<T: Tokens> RunModel<T> {
             let http = self.http.clone();
             let stream = match provider {
                 Provider::ChatGpt => chatgpt::stream(&access, &self.model, http, request.clone()),
+                Provider::Copilot => copilot::stream(&access, &self.model, http, request.clone()),
                 Provider::Claude => claude::messages::stream(
                     &access,
                     &self.model,
@@ -470,10 +475,7 @@ impl<T: Tokens> RunModel<T> {
                 anyhow::ensure!(
                     !refreshed,
                     "{} rejected the refreshed sign-in. Sign in again.",
-                    match provider {
-                        Provider::ChatGpt => "ChatGPT",
-                        Provider::Claude => "Claude",
-                    }
+                    provider.name()
                 );
                 rejected = Some(RejectedToken::of(access.api_key.expose()));
                 refreshed = true;
@@ -484,33 +486,59 @@ impl<T: Tokens> RunModel<T> {
                 if let Some(reason) = chatgpt::limit_reached(&error) {
                     anyhow::bail!(reason);
                 }
-            } else {
+            } else if provider == Provider::Claude {
                 if claude::messages::rejected(&failure, &mut request)? {
                     continue;
                 }
                 if let Some(reason) = claude::messages::limit_reached(&error) {
                     anyhow::bail!(reason);
                 }
+            } else if error.provider_response_status() == Some(http::StatusCode::BAD_REQUEST)
+                && (failure.why.contains("context_management")
+                    || failure.why.contains("compact_threshold"))
+                && request
+                    .additional_params
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|params| params.remove("context_management"))
+                    .is_some()
+            {
+                // Some Copilot deployments reject native compaction. The
+                // agent can still condense the turn from its saved events.
+                continue;
             }
             let wait = match provider {
-                Provider::ChatGpt => chatgpt::retry_delay(&error, retries),
+                Provider::ChatGpt | Provider::Copilot => chatgpt::retry_delay(&error, retries),
                 Provider::Claude => claude::messages::retry_delay(&error, retries),
             };
             let Some(wait) = wait else {
                 // The provider error can include the entire response. A run
                 // stores this message and shares it with other clients.
-                if provider == Provider::Claude {
+                if provider != Provider::ChatGpt {
+                    let name = provider.name();
+                    if provider == Provider::Copilot
+                        && (error.report().is_context_overflow()
+                            || failure.code() == Some("context_length_exceeded"))
+                    {
+                        return Err(copilot::Full.into());
+                    }
+                    if provider == Provider::Copilot
+                        && failure.why.contains("image")
+                        && error.provider_response_status() == Some(http::StatusCode::BAD_REQUEST)
+                    {
+                        anyhow::bail!("GitHub Copilot rejected the image input.");
+                    }
                     if error.report().is_context_overflow() {
                         anyhow::bail!(
-                            "The conversation exceeds Claude's context window. Start a shorter run."
+                            "The conversation exceeds {name}'s context window. Start a shorter run."
                         );
                     }
                     if let Some(status) =
                         error.provider_response_status().filter(|s| !s.is_success())
                     {
-                        anyhow::bail!("Claude Code request failed ({status}).");
+                        anyhow::bail!("{name} request failed ({status}).");
                     }
-                    anyhow::bail!("Claude Code did not return a complete response.");
+                    anyhow::bail!("{name} did not return a complete response.");
                 }
                 anyhow::bail!(chatgpt::failed(&error));
             };
@@ -638,11 +666,19 @@ pub async fn limits<F: Future<Output = Result<AuthContext>>>(
     access: impl Fn(Option<RejectedToken>) -> F,
     http: &DynHttpClient,
 ) -> Result<Allowance> {
-    asked(access, async |access| match provider {
-        Provider::ChatGpt => chatgpt::limits(&access, http).await,
-        Provider::Claude => Ok(claude::limits(access.api_key.expose(), http).await?.into()),
-    })
-    .await
+    match provider {
+        Provider::ChatGpt => asked(access, async |a| chatgpt::limits(&a, http).await).await,
+        Provider::Claude => {
+            asked(access, async |a| {
+                Ok(claude::limits(a.api_key.expose(), http).await?.into())
+            })
+            .await
+        }
+        // Do not request or renew a model session for an account-only API.
+        Provider::Copilot => {
+            anyhow::bail!("Only the owner of the Copilot sign-in can check usage.")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -708,7 +744,7 @@ mod tests {
 
     #[test]
     fn there_is_a_way_back_to_an_account_whose_list_did_not_come_through() {
-        let both = ByProvider::new(|_| true);
+        let both = ByProvider::new(|p| p != Provider::Copilot);
         let mut listed = claude::models();
         let offered = choices(&listed, &both, claude::DEFAULT_MODEL);
         assert_eq!(offered[0].id, Provider::ChatGpt.default_model());

@@ -151,15 +151,8 @@ fn validate(config: &Config) -> Result<()> {
             "Thread timeout must be between 1 and 525600 minutes.",
         ));
     }
-    for s in std::iter::once(&config.model).chain(&config.effort) {
-        if s.len() > 128
-            || sensitive(s)
-            || !s
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
-        {
-            return Err(invalid("Check the model name and reasoning effort."));
-        }
+    if !slack_kit::input::valid_model(config) {
+        return Err(invalid("Check the model name and reasoning effort."));
     }
     Ok(())
 }
@@ -618,6 +611,7 @@ mod tests {
             team: "T1".into(),
             owner: "U1".into(),
             repos: vec!["team/api".into()],
+            model: runner_core::Provider::Copilot.default_model().into(),
             ..Config::default()
         };
         assert!(validate(&start).is_ok());
@@ -660,6 +654,14 @@ mod tests {
             },
             Config {
                 idle_minutes: 0,
+                ..start.clone()
+            },
+            Config {
+                model: "copilot/".into(),
+                ..start.clone()
+            },
+            Config {
+                effort: Some("copilot/high".into()),
                 ..start.clone()
             },
             Config {

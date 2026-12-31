@@ -98,6 +98,7 @@ macro_rules! contract_tests {
             a_message_is_taken_back_until_it_is_read,
             a_watch_carries_on_from_any_event,
             the_refresh_token_never_comes_out,
+            copilot_lends_only_the_session_to_its_own_pod,
             the_github_token_goes_only_to_the_runs_pod_and_the_app,
             slack_requires_the_app_and_never_echoes_bad_input,
             automations_start_ordinary_runs_without_changing_the_schedule,
@@ -1514,6 +1515,76 @@ pub async fn runs_only_receive_their_own_providers_token(subject: &impl Subject)
         gpt.token_for(ChatGpt).await.unwrap().access_token,
         "chatgpt"
     );
+}
+
+pub async fn copilot_lends_only_the_session_to_its_own_pod(subject: &impl Subject) {
+    use runner_core::Provider::{Claude, Copilot};
+
+    const GRANT: &str = "github-grant-for-copilot-only";
+    let client = app(subject);
+    let pushed = PushLogin {
+        refresh_token: GRANT.into(),
+        account_id: None,
+        ..login("session")
+    };
+    let wrong = PushLogin {
+        access_token: GRANT.into(),
+        ..pushed.clone()
+    };
+    assert_eq!(
+        code(client.push_login(Copilot, &wrong).await),
+        Code::BadRequest
+    );
+    assert_eq!(code(client.limits(Copilot).await), Code::SignedOut);
+    client.push_login(Copilot, &pushed).await.unwrap();
+    assert!(client.login(Copilot).await.unwrap().signed_in);
+    assert!(client.github_token().await.unwrap().is_none());
+    let (_, other) = start(subject, "one").await;
+    let other = runner(subject, &other);
+    assert_eq!(code(other.token_for(Copilot).await), Code::Forbidden);
+
+    let mut new = new_run("two");
+    new.model = Copilot.default_model().into();
+    client.create_run(&new).await.unwrap();
+    let (own, _) = subject.launches().next().await;
+    let pod = runner(subject, &own);
+    assert_eq!(code(pod.token_for(ChatGpt).await), Code::Forbidden);
+    assert_eq!(code(pod.token_for(Claude).await), Code::Forbidden);
+    assert_eq!(
+        pod.token_for(Copilot).await.unwrap().access_token,
+        "session"
+    );
+
+    // Inspect the wire too: deserializing an AccessToken ignores extra fields.
+    let install = subject.install_token();
+    let token = subject.runner_token(&own);
+    let (status, reply) = raw(
+        subject,
+        reqwest::Method::GET,
+        routes::COPILOT_LIMITS,
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403);
+    assert!(!reply.contains(GRANT));
+    let path = routes::COPILOT_RUNNER_TOKEN.replace("{run}", &new.id);
+    let stale = serde_json::to_value(runner_core::RejectedToken::of("old")).unwrap();
+    for (route, caller) in [
+        (routes::COPILOT_LOGIN_TOKEN, &install),
+        (path.as_str(), &token),
+    ] {
+        for (method, body) in [
+            (reqwest::Method::GET, None),
+            (reqwest::Method::POST, Some(stale.clone())),
+        ] {
+            let (status, reply) = raw(subject, method, route, Some(caller), body).await;
+            assert_eq!(status, 200);
+            assert!(reply.contains("session") && !reply.contains(GRANT));
+        }
+    }
+    client.delete_login(Copilot).await.unwrap();
+    assert_eq!(code(pod.token_for(Copilot).await), Code::SignedOut);
 }
 
 pub async fn slack_requires_the_app_and_never_echoes_bad_input(subject: &impl Subject) {

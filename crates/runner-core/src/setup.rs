@@ -665,8 +665,9 @@ pub fn parse(call: &Call) -> Result<Change> {
         }
         Change::SetDefaults { model } => {
             let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+            let id = model.strip_prefix(crate::copilot::PREFIX).unwrap_or(model);
             ensure!(
-                !model.is_empty() && model.len() <= 64 && model.chars().all(plain),
+                !id.is_empty() && id.len() <= 64 && id.chars().all(plain),
                 "{model:?} cannot name a model"
             );
         }

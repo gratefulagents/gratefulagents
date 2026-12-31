@@ -400,6 +400,7 @@ fn models() -> Models {
         },
     ];
     list.extend(claude::models());
+    list.extend(runner_core::copilot::models());
     Models {
         list,
         model: "gpt-6.2-sol".into(),
@@ -459,6 +460,7 @@ fn limits() -> Vec<(Provider, api::Result<Allowance>)> {
     vec![
         (Provider::ChatGpt, Ok(chatgpt)),
         (Provider::Claude, Ok(claude)),
+        (Provider::Copilot, Ok(Allowance::default())),
     ]
 }
 

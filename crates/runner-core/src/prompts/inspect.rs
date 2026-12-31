@@ -17,7 +17,7 @@ use crate::rules::Rule;
 use crate::setup::Defaults;
 use crate::skills::Skill;
 use crate::tools::Tools;
-use crate::{Provider, chatgpt, claude, setup, subagents};
+use crate::{Provider, chatgpt, claude, copilot, setup, subagents};
 
 #[derive(Serialize)]
 pub struct Inspection {
@@ -91,12 +91,28 @@ pub async fn inspect(
             let body = encode(wire, claude::messages::stream_request(request))?;
             ("Claude Messages", body, claude::messages::IDENTITY.len())
         }
+        Provider::Copilot => {
+            let wire = copilot::offline(model);
+            let label = match wire {
+                OpenAiWire::Responses(_) => "GitHub Copilot Responses",
+                OpenAiWire::Chat(_) => "GitHub Copilot Chat Completions",
+            };
+            (
+                label,
+                encode(wire, copilot::configure(request, model, effort))?,
+                0,
+            )
+        }
     };
     let definitions = &request["tools"];
     let mut names = Vec::new();
     let mut delegation = 0;
     for tool in definitions.as_array().into_iter().flatten() {
-        if let Some(name) = tool["name"].as_str().or_else(|| tool["type"].as_str()) {
+        if let Some(name) = tool["name"]
+            .as_str()
+            .or_else(|| tool["function"]["name"].as_str())
+            .or_else(|| tool["type"].as_str())
+        {
             names.push(name.to_owned());
             if subagents::is_tool(name) {
                 delegation += tool.to_string().len();

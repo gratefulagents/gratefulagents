@@ -1,7 +1,7 @@
 //! Each provider’s sign-in: kept sealed, and refreshed here only, one refresh at
 //! a time across every copy.
 //!
-//! Refresh tokens work once. A refresh holds the login row's lock
+//! Some refresh tokens work once. A refresh holds the login row's lock
 //! from before it asks the provider until the answer is saved, in one
 //! transaction, so no two copies spend the same token. Once begun it runs to
 //! its end, whether its caller hangs up or the server is told to stop. If
@@ -14,14 +14,15 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use api::{AccessToken, Code, Error, LoginStatus, PushLogin, Result};
+use rig_core::http_client::DynHttpClient;
 use runner_core::login::Credential;
-use runner_core::{Provider, RejectedToken, chatgpt, claude};
+use runner_core::{Provider, RejectedToken, chatgpt, claude, copilot};
 use sqlx::{PgExecutor, PgPool};
 use tracing::{error, info, warn};
 
 use crate::runs::{begin, commit};
-use crate::seal::{Sealer, TokenKey};
-use crate::{cause, db, digest};
+use crate::seal::Sealer;
+use crate::{Config, cause, db, digest};
 
 /// Refresh once fewer seconds than this are left, so that a token handed
 /// out works for at least another minute, whatever the clocks say.
@@ -32,11 +33,14 @@ pub(crate) const REFRESH_TIME: Duration = Duration::from_secs(30);
 const TRY_AGAIN: Duration = Duration::from_secs(10);
 const REVOKE_TIME: Duration = Duration::from_secs(10);
 
+enum Issuer {
+    ChatGpt { http: reqwest::Client, base: String },
+    Claude { http: reqwest::Client, url: String },
+    Copilot(DynHttpClient),
+}
+
 pub(crate) struct Login {
-    provider: Provider,
-    http: reqwest::Client,
-    refresh_url: String,
-    revoke_url: String,
+    issuer: Issuer,
     sealer: Sealer,
     /// One caller on this copy waits for the row's lock; the rest wait here.
     /// It holds the refresh token that last failed to refresh, by its digest,
@@ -70,6 +74,12 @@ impl Tokens {
             expires_at: self.expires_at,
         }
     }
+
+    async fn copilot_limits(&self, http: &DynHttpClient) -> Result<api::Allowance> {
+        copilot::limits(http, &self.refresh)
+            .await
+            .map_err(|error| Error::new(Code::Unavailable, error.to_string()))
+    }
 }
 
 /// How a refresh failed.
@@ -81,29 +91,43 @@ enum Refresh {
 }
 
 impl Login {
-    pub(crate) fn new(provider: Provider, endpoint: &str, key: &TokenKey) -> anyhow::Result<Self> {
-        let http = reqwest::Client::builder()
-            // What is sent holds tokens, so it goes nowhere else.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let endpoint = endpoint.trim_end_matches('/');
-        Ok(Self {
-            provider,
-            http,
-            refresh_url: match provider {
-                Provider::ChatGpt => format!("{endpoint}/oauth/token"),
-                Provider::Claude => endpoint.to_owned(),
+    pub(crate) fn new(provider: Provider, config: &Config) -> anyhow::Result<Self> {
+        let http = || {
+            reqwest::Client::builder()
+                // What is sent holds tokens, so it goes nowhere else.
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        };
+        let issuer = match provider {
+            Provider::ChatGpt => Issuer::ChatGpt {
+                http: http()?,
+                base: config.openai.trim_end_matches('/').into(),
             },
-            revoke_url: format!("{endpoint}/oauth/revoke"),
-            sealer: Sealer::new(key)?,
+            Provider::Claude => Issuer::Claude {
+                http: http()?,
+                url: config.claude_token_url.trim_end_matches('/').into(),
+            },
+            Provider::Copilot => Issuer::Copilot(runner_core::model::http()?),
+        };
+        Ok(Self {
+            issuer,
+            sealer: Sealer::new(&config.token_key)?,
             refreshing: tokio::sync::Mutex::new(None),
         })
+    }
+
+    fn provider(&self) -> Provider {
+        match self.issuer {
+            Issuer::ChatGpt { .. } => Provider::ChatGpt,
+            Issuer::Claude { .. } => Provider::Claude,
+            Issuer::Copilot(_) => Provider::Copilot,
+        }
     }
 
     pub(crate) async fn status(&self, pool: &PgPool) -> Result<LoginStatus> {
         let account: Option<Option<String>> =
             sqlx::query_scalar("SELECT account_id FROM provider_logins WHERE provider = $1")
-                .bind(self.provider.key())
+                .bind(self.provider().key())
                 .fetch_optional(pool)
                 .await
                 .map_err(db)?;
@@ -114,16 +138,13 @@ impl Login {
     }
 
     pub(crate) async fn push(&self, pool: &PgPool, login: PushLogin) -> Result<LoginStatus> {
-        if login.access_token.trim().is_empty() || login.refresh_token.trim().is_empty() {
-            let message = "The sign-in needs both an access token and a refresh token.";
-            return Err(Error::new(Code::BadRequest, message));
-        }
-        let account_id = match self.provider {
+        login.check(self.provider())?;
+        let account_id = match self.provider() {
             Provider::ChatGpt => login
                 .account_id
                 .or_else(|| chatgpt::account_of(login.id_token.as_deref()))
                 .or_else(|| chatgpt::account_of(Some(&login.access_token))),
-            Provider::Claude => login.account_id,
+            Provider::Claude | Provider::Copilot => login.account_id,
         };
         let tokens = Tokens {
             access: login.access_token,
@@ -143,7 +164,7 @@ impl Login {
             ),
             error => error,
         })?;
-        info!("kept a new {} sign-in", self.provider.name());
+        info!("kept a new {} sign-in", self.provider().name());
         Ok(LoginStatus {
             signed_in: true,
             account_id: tokens.account_id,
@@ -157,27 +178,39 @@ impl Login {
             "SELECT access_token, refresh_token, expires_at, account_id \
              FROM provider_logins WHERE provider = $1 FOR UPDATE",
         )
-        .bind(self.provider.key())
+        .bind(self.provider().key())
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
         let Some(kept) = kept else {
             return Ok(());
         };
-        if self.provider == Provider::ChatGpt {
+        if let Issuer::ChatGpt { http, base } = &self.issuer {
             match self.open_row(kept) {
-                Ok(tokens) => self.revoke(&tokens.refresh).await,
+                Ok(tokens) => Self::revoke(http, base, &tokens.refresh).await,
                 Err(_) => warn!("forgetting a ChatGPT sign-in this key cannot open, unrevoked"),
             }
         }
         sqlx::query("DELETE FROM provider_logins WHERE provider = $1")
-            .bind(self.provider.key())
+            .bind(self.provider().key())
             .execute(&mut *tx)
             .await
             .map_err(db)?;
         commit(tx).await?;
-        info!("forgot the {} sign-in", self.provider.name());
+        info!("forgot the {} sign-in", self.provider().name());
         Ok(())
+    }
+
+    /// Even if the session expired, the GitHub grant can still read usage.
+    pub(crate) async fn copilot_limits(&self, pool: &PgPool) -> Result<api::Allowance> {
+        let Issuer::Copilot(http) = &self.issuer else {
+            unreachable!("only the Copilot login holds a GitHub grant");
+        };
+        let tokens = self
+            .read(pool)
+            .await?
+            .ok_or_else(|| signed_out("The server has no GitHub Copilot sign-in."))?;
+        tokens.copilot_limits(http).await
     }
 
     /// The access token kept, if it works for at least another minute.
@@ -207,14 +240,14 @@ impl Login {
             "SELECT access_token, refresh_token, expires_at, account_id \
              FROM provider_logins WHERE provider = $1 FOR UPDATE",
         )
-        .bind(self.provider.key())
+        .bind(self.provider().key())
         .fetch_optional(&mut *tx)
         .await
         .map_err(db)?;
         let Some(tokens) = kept.map(|row| self.open_row(row)).transpose()? else {
             return Err(signed_out(&format!(
                 "The server has no {} sign-in.",
-                self.provider.name()
+                self.provider().name()
             )));
         };
         // Another copy refreshed it while this one waited for the lock.
@@ -234,23 +267,23 @@ impl Login {
                 *failed = None;
                 self.keep(&mut tx, &fresh).await?;
                 commit(tx).await?;
-                info!("refreshed the {} sign-in", self.provider.name());
+                info!("refreshed the {} sign-in", self.provider().name());
                 Ok(fresh.access_token())
             }
             Err(Refresh::Refused(why)) => {
                 sqlx::query("DELETE FROM provider_logins WHERE provider = $1")
-                    .bind(self.provider.key())
+                    .bind(self.provider().key())
                     .execute(&mut *tx)
                     .await
                     .map_err(db)?;
                 commit(tx).await?;
                 warn!(
                     "The provider refused to refresh the {} sign-in ({why}), so it is forgotten",
-                    self.provider.name()
+                    self.provider().name()
                 );
                 Err(signed_out(&format!(
                     "{} no longer accepts the server's sign-in. Sign in again.",
-                    self.provider.name()
+                    self.provider().name()
                 )))
             }
             Err(Refresh::Failed(why)) => {
@@ -258,14 +291,14 @@ impl Login {
                     *failed = Some((spent, Instant::now()));
                     warn!(
                         "could not refresh the {} sign-in: {why}",
-                        self.provider.name()
+                        self.provider().name()
                     );
                 }
                 if rejected.is_some_and(|bad| bad.matches(&tokens.access)) {
                     // A 401 invalidates this token on every copy, even
                     // when the issuer cannot refresh it just now.
                     sqlx::query("UPDATE provider_logins SET expires_at = 0 WHERE provider = $1")
-                        .bind(self.provider.key())
+                        .bind(self.provider().key())
                         .execute(&mut *tx)
                         .await
                         .map_err(db)?;
@@ -277,7 +310,7 @@ impl Login {
                 }
                 let message = format!(
                     "Could not refresh the {} sign-in just now: {why}",
-                    self.provider.name()
+                    self.provider().name()
                 );
                 Err(Error::new(Code::Unavailable, message))
             }
@@ -289,7 +322,7 @@ impl Login {
             "SELECT access_token, refresh_token, expires_at, account_id \
              FROM provider_logins WHERE provider = $1",
         )
-        .bind(self.provider.key())
+        .bind(self.provider().key())
         .fetch_optional(executor)
         .await
         .map_err(db)?;
@@ -304,7 +337,7 @@ impl Login {
              access_token = EXCLUDED.access_token, refresh_token = EXCLUDED.refresh_token, \
              expires_at = EXCLUDED.expires_at, account_id = EXCLUDED.account_id",
         )
-        .bind(self.provider.key())
+        .bind(self.provider().key())
         .bind(self.sealer.seal(self.aad(ACCESS), &tokens.access))
         .bind(self.sealer.seal(self.aad(REFRESH), &tokens.refresh))
         .bind(tokens.expires_at)
@@ -323,11 +356,11 @@ impl Login {
         let Some((access, refresh)) = opened else {
             error!(
                 "the {} sign-in cannot be opened: GRATEFUL_TOKEN_KEY is not the key it was sealed with",
-                self.provider.name()
+                self.provider().name()
             );
             return Err(signed_out(&format!(
                 "The server cannot read its {} sign-in. Sign in again.",
-                self.provider.name()
+                self.provider().name()
             )));
         };
         Ok(Tokens {
@@ -341,69 +374,60 @@ impl Login {
     // Bind ciphertext to its provider as well as to the token's purpose.
     // The ChatGPT values predate the second provider and must stay unchanged.
     fn aad<'a>(&self, what: &'a str) -> &'a str {
-        match (self.provider, what) {
+        match (self.provider(), what) {
             (Provider::Claude, ACCESS) => "claude.access_token",
             (Provider::Claude, REFRESH) => "claude.refresh_token",
+            (Provider::Copilot, ACCESS) => "copilot.access_token",
+            (Provider::Copilot, REFRESH) => "copilot.refresh_token",
             _ => what,
         }
     }
 
     /// Exchange the refresh token with its issuer.
     async fn refresh(&self, tokens: &Tokens) -> Result<Tokens, Refresh> {
-        let body = match self.provider {
-            Provider::ChatGpt => chatgpt::refresh_body(&tokens.refresh),
-            Provider::Claude => claude::refresh_body(&tokens.refresh),
+        let fresh = match &self.issuer {
+            Issuer::Copilot(http) => {
+                let mut fresh = copilot::refresh(http, &tokens.refresh)
+                    .await
+                    .map_err(|error| {
+                        // Neither logs nor callers should see the issuer's response body.
+                        if error.is::<copilot::Refused>() {
+                            Refresh::Refused("GitHub refused the sign-in".into())
+                        } else {
+                            Refresh::Failed("GitHub could not issue a Copilot session".into())
+                        }
+                    })?;
+                fresh.account_id = fresh.account_id.or_else(|| tokens.account_id.clone());
+                fresh
+            }
+            Issuer::Claude { http, url } => {
+                let request = http.post(url).json(&claude::refresh_body(&tokens.refresh));
+                self.exchange(request)
+                    .await?
+                    .json::<claude::TokenResponse>()
+                    .await
+                    .map_err(|_| Refresh::Failed("Claude's answer could not be read".into()))?
+                    .credential(Some((&tokens.refresh, tokens.account_id.as_deref())))
+                    .map_err(|_| Refresh::Failed("Claude returned incomplete tokens".into()))?
+            }
+            Issuer::ChatGpt { http, base } => {
+                let request = http
+                    .post(format!("{base}/oauth/token"))
+                    .json(&chatgpt::refresh_body(&tokens.refresh));
+                self.exchange(request)
+                    .await?
+                    .json::<chatgpt::TokenResponse>()
+                    .await
+                    .map_err(|_| Refresh::Failed("OpenAI's answer could not be read".into()))?
+                    .credential(Credential {
+                        access_token: tokens.access.clone(),
+                        refresh_token: tokens.refresh.clone(),
+                        id_token: None,
+                        expires_at: tokens.expires_at,
+                        account_id: tokens.account_id.clone(),
+                    })
+            }
         };
-        let reply = self
-            .http
-            .post(&self.refresh_url)
-            .json(&body)
-            .timeout(REFRESH_TIME)
-            .send()
-            .await
-            .map_err(|error| {
-                Refresh::Failed(format!(
-                    "{} did not answer ({})",
-                    self.provider.name(),
-                    cause(&error)
-                ))
-            })?;
-        let status = reply.status();
-        if !status.is_success() {
-            // Never the body itself, which may repeat a token.
-            let body = reply.text().await.unwrap_or_default();
-            let refused = runner_core::login::refresh_refused(status, &body);
-            let why = format!("{} answered {status}", self.provider.name());
-            return Err(match refused {
-                true => Refresh::Refused(why),
-                false => Refresh::Failed(why),
-            });
-        }
-        if self.provider == Provider::Claude {
-            let fresh = reply
-                .json::<claude::TokenResponse>()
-                .await
-                .map_err(|_| Refresh::Failed("Claude's answer could not be read".into()))?
-                .credential(Some((&tokens.refresh, tokens.account_id.as_deref())))
-                .map_err(|_| Refresh::Failed("Claude returned incomplete tokens".into()))?;
-            return Ok(Tokens {
-                access: fresh.access_token,
-                refresh: fresh.refresh_token,
-                expires_at: fresh.expires_at,
-                account_id: fresh.account_id,
-            });
-        }
-        let fresh = reply
-            .json::<chatgpt::TokenResponse>()
-            .await
-            .map_err(|_| Refresh::Failed("OpenAI's answer could not be read".into()))?
-            .credential(Credential {
-                access_token: tokens.access.clone(),
-                refresh_token: tokens.refresh.clone(),
-                id_token: None,
-                expires_at: tokens.expires_at,
-                account_id: tokens.account_id.clone(),
-            });
         Ok(Tokens {
             access: fresh.access_token,
             refresh: fresh.refresh_token,
@@ -412,12 +436,40 @@ impl Login {
         })
     }
 
+    async fn exchange(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, Refresh> {
+        let reply = request
+            .timeout(REFRESH_TIME)
+            .send()
+            .await
+            .map_err(|error| {
+                Refresh::Failed(format!(
+                    "{} did not answer ({})",
+                    self.provider().name(),
+                    cause(&error)
+                ))
+            })?;
+        let status = reply.status();
+        if !status.is_success() {
+            // Never the body itself, which may repeat a token.
+            let body = reply.text().await.unwrap_or_default();
+            let refused = runner_core::login::refresh_refused(status, &body);
+            let why = format!("{} answered {status}", self.provider().name());
+            return Err(match refused {
+                true => Refresh::Refused(why),
+                false => Refresh::Failed(why),
+            });
+        }
+        Ok(reply)
+    }
+
     /// Ask OpenAI to revoke `refresh`, as Codex does when signing out. Its
     /// failing does not keep the sign-in.
-    async fn revoke(&self, refresh: &str) {
-        let sent = self
-            .http
-            .post(&self.revoke_url)
+    async fn revoke(http: &reqwest::Client, base: &str, refresh: &str) {
+        let sent = http
+            .post(format!("{base}/oauth/revoke"))
             .json(&chatgpt::revoke_body(refresh))
             .timeout(REVOKE_TIME)
             .send()
@@ -452,7 +504,87 @@ fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use reqwest::StatusCode;
+    use rig_core::http_client::DynHttpClient;
+    use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
     use runner_core::login::refresh_refused;
+
+    use super::{Issuer, Login, Refresh, Tokens};
+    use crate::seal::{Sealer, TokenKey};
+
+    #[tokio::test]
+    async fn copilot_usage_uses_only_the_grant_and_never_returns_it() {
+        let mock = SequencedHttpClient::new([
+            MockHttpResponse::success(
+                r#"{"login":"private-grant","quota_snapshots":{"chat":{"percent_remaining":15}}}"#,
+            ),
+            MockHttpResponse::error(StatusCode::FORBIDDEN, "private-grant"),
+        ]);
+        let http = DynHttpClient::new(mock.clone());
+        let tokens = Tokens {
+            access: "expired".into(),
+            refresh: "private-grant".into(),
+            expires_at: 0,
+            account_id: None,
+        };
+        let plan = tokens.copilot_limits(&http).await.unwrap();
+        assert_eq!(plan.named[0].1.used_percent, 85.0);
+        assert!(
+            !serde_json::to_string(&plan)
+                .unwrap()
+                .contains("private-grant")
+        );
+        let error = tokens.copilot_limits(&http).await.unwrap_err();
+        assert_eq!(error.code, api::Code::Unavailable);
+        assert!(!error.message.contains("private-grant"));
+        let requests = mock.requests();
+        assert_eq!(requests.len(), 2);
+        for request in requests {
+            assert_eq!(request.uri, "https://api.github.com/copilot_internal/user");
+            assert_eq!(request.headers["authorization"], "token private-grant");
+        }
+    }
+
+    #[tokio::test]
+    async fn copilot_renews_the_session_without_lending_the_grant() {
+        let http = SequencedHttpClient::new([
+            MockHttpResponse::success(r#"{"token":"session","expires_at":4102444800}"#),
+            MockHttpResponse::error(StatusCode::SERVICE_UNAVAILABLE, "private-grant"),
+            MockHttpResponse::error(StatusCode::UNAUTHORIZED, "private-grant"),
+        ]);
+        let key = TokenKey::from_base64("KioqKioqKioqKioqKioqKioqKioqKioqKioqKioqKio=").unwrap();
+        let login = Login {
+            issuer: Issuer::Copilot(DynHttpClient::new(http.clone())),
+            sealer: Sealer::new(&key).unwrap(),
+            refreshing: Default::default(),
+        };
+        let old = Tokens {
+            access: "expired".into(),
+            refresh: "private-grant".into(),
+            expires_at: 0,
+            account_id: Some("account".into()),
+        };
+        let Ok(fresh) = login.refresh(&old).await else {
+            panic!("expected a new session");
+        };
+        assert_eq!(fresh.refresh, old.refresh);
+        let access = fresh.access_token();
+        assert_eq!(access.access_token, "session");
+        assert_eq!(access.account_id, old.account_id);
+        assert_eq!(access.expires_at, 4_102_444_800);
+        assert!(matches!(
+            login.refresh(&fresh).await,
+            Err(Refresh::Failed(why)) if !why.contains(&old.refresh)
+        ));
+        assert!(matches!(
+            login.refresh(&fresh).await,
+            Err(Refresh::Refused(why)) if !why.contains(&old.refresh)
+        ));
+        let requests = http.requests();
+        assert_eq!(requests.len(), 3);
+        for request in requests {
+            assert_eq!(request.headers["authorization"], "token private-grant");
+        }
+    }
 
     #[test]
     fn only_definitive_oauth_failures_end_the_sign_in() {

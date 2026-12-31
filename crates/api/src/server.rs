@@ -380,9 +380,9 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
             )
             .layer(Extension(provider))
     };
-    Router::new()
-        .merge(sign_in(Provider::ChatGpt))
-        .merge(sign_in(Provider::Claude))
+    Provider::ALL
+        .into_iter()
+        .fold(Router::new(), |router, p| router.merge(sign_in(p)))
         .route(routes::GITHUB_TOKEN, get(github_token::<S>))
         .route(
             routes::GITHUB,

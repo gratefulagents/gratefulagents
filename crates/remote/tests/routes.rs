@@ -15,7 +15,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use runner_core::Provider;
 use runner_core::changes::{Changed, Changes};
 use runner_core::event::{Event, Outcome, ToolStatus};
-use runner_core::model::{Allowance, Limits, Window};
+use runner_core::model::{Allowance, Limits, ModelChoice, Window};
 use serde_json::{Value, json};
 
 /// All that a phone needs a sign-in for.
@@ -477,12 +477,17 @@ async fn a_phone_follows_a_run_and_steers_it() {
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
 }
 
-/// Let runs start in one folder, with one of two models.
+/// Let runs start in one folder, with a model from each subscription.
 fn offer(memory: &Memory) {
     let models = Models {
         list: vec![
             model("gpt-test", "GPT Test", &["medium", "xhigh"], "medium"),
             model("claude-test", "Claude Test", &["high"], "high"),
+            ModelChoice {
+                id: "copilot/gpt-test".into(),
+                name: "GPT Test (Copilot)".into(),
+                ..ModelChoice::default()
+            },
         ],
         model: "gpt-test".into(),
         effort: Some("xhigh".into()),
@@ -513,9 +518,13 @@ async fn a_phone_is_told_what_a_run_can_start_with() {
         "id": "claude-test", "name": "Claude Test", "from": "Claude Code",
         "levels": [{"id": "high", "name": "High"}], "usual": null, "own": "high",
     });
+    let copilot = json!({
+        "id": "copilot/gpt-test", "name": "GPT Test (Copilot)", "from": "GitHub Copilot",
+        "levels": [], "usual": null, "own": null,
+    });
     assert_eq!(
         read(phone.get("/remote/models").await).await,
-        json!({"models": [gpt, claude], "model": "gpt-test", "effort": "xhigh"})
+        json!({"models": [gpt, claude, copilot], "model": "gpt-test", "effort": "xhigh"})
     );
     assert_eq!(
         read(phone.get("/remote/folders").await).await,

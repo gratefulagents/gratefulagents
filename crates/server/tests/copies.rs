@@ -19,7 +19,7 @@ mod postgres {
         Change, Code, Ended, Launcher, LiveItem, LiveText, NewRun, PushGitHub, PushLogin, Run,
         Runner, RunnerClient, Save, Server, Status, Told, Update, pod,
     };
-    use runner_core::Provider::{ChatGpt, Claude};
+    use runner_core::Provider::{ChatGpt, Claude, Copilot};
     use runner_core::event::{Event, Live};
     use server::{Config, PgServer, Pods, TokenKey, fake_token};
     use tokio::sync::{Notify, mpsc};
@@ -68,7 +68,7 @@ mod postgres {
     }
 
     #[tokio::test]
-    async fn legacy_login_survives_migration_and_cannot_touch_claude() {
+    async fn legacy_login_survives_migration_and_cannot_touch_other_providers() {
         let database = Database::new().await;
         let mut conn = database.connect().await;
         sqlx::raw_sql(concat!(
@@ -79,6 +79,8 @@ mod postgres {
             "INSERT INTO login (access_token,refresh_token,expires_at,account_id) VALUES ('access','refresh',123,'acct');",
             include_str!("../migrations/0038_provider_logins.sql"),
             "INSERT INTO provider_logins (provider,access_token,refresh_token,expires_at) VALUES ('claude','other','separate',456);",
+            include_str!("../migrations/0043_copilot_login.sql"),
+            "INSERT INTO provider_logins (provider,access_token,refresh_token,expires_at) VALUES ('copilot','session','grant',789);",
         )).execute(&mut conn).await.unwrap();
         let preserved: bool = sqlx::query_scalar(
             "SELECT access_token = 'access' AND refresh_token = 'refresh' AND expires_at = 123 AND account_id = 'acct'
@@ -94,11 +96,12 @@ mod postgres {
         .execute(&mut conn)
         .await
         .unwrap();
-        let remaining: Vec<String> = sqlx::query_scalar("SELECT provider FROM provider_logins")
-            .fetch_all(&mut conn)
-            .await
-            .unwrap();
-        assert_eq!(remaining, ["claude"]);
+        let remaining: Vec<String> =
+            sqlx::query_scalar("SELECT provider FROM provider_logins ORDER BY provider")
+                .fetch_all(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!(remaining, ["claude", "copilot"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -663,6 +666,12 @@ mod postgres {
             .push_login(Claude, &login(claude_access, claude_refresh, now() + 3600))
             .await
             .unwrap();
+        let session = "copilot-session-secret";
+        let grant = "github-grant-secret";
+        a.client()
+            .push_login(Copilot, &login(session, grant, now() + 3600))
+            .await
+            .unwrap();
         let github = "github_pat_secret_77aa";
         let pushed = PushGitHub {
             token: github.into(),
@@ -696,6 +705,8 @@ mod postgres {
                     "access-secret-8d1f",
                     claude_access,
                     claude_refresh,
+                    session,
+                    grant,
                     github,
                 ] {
                     assert!(!row.contains(secret), "{table}: {row}");
@@ -707,6 +718,18 @@ mod postgres {
             a.server.access_token(ChatGpt).await.unwrap().access_token,
             access
         );
+
+        // Even with the same key, a grant cannot be substituted for a session.
+        sqlx::query(
+            "UPDATE provider_logins SET access_token = refresh_token WHERE provider = 'copilot'",
+        )
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        let error = a.server.access_token(Copilot).await.unwrap_err();
+        assert_eq!(error.code, Code::SignedOut);
+        let error = a.client().limits(Copilot).await.unwrap_err();
+        assert_eq!(error.code, Code::SignedOut);
 
         // Changing the label on a sealed credential cannot move it from
         // one subscription to the other, even under the same token key.

@@ -299,7 +299,7 @@ impl Cloud {
             let state = self.0.state.borrow();
             let account = &state.accounts[provider];
             // With no server to ask, a copy it left is all there is to sign out of.
-            let left = provider == Provider::ChatGpt && state.client.is_none();
+            let left = state.client.is_none();
             ensure!(
                 left || (whole && (!account.on_server() || account.kept_here())),
                 "Your server keeps this sign-in, so this Mac cannot sign out alone. Check the \
@@ -570,7 +570,7 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
         let Some(this) = inner.upgrade() else { return };
         let one = this.sharing.lock().await;
         let mut accounts = this.state.borrow().accounts.clone();
-        let (github, probe, _) = tokio::join!(
+        let (github, probe, _, _) = tokio::join!(
             quick.github(),
             check_account(
                 this.service.login(Provider::ChatGpt),
@@ -585,6 +585,13 @@ async fn check(inner: Weak<Inner>, poke: Arc<Notify>, client: Client) {
                 &quick,
                 &mut accounts.claude,
                 &mut stuck.claude
+            ),
+            check_account(
+                this.service.login(Provider::Copilot),
+                &client,
+                &quick,
+                &mut accounts.copilot,
+                &mut stuck.copilot
             ),
         );
         // The original login path works on older servers too.
@@ -771,6 +778,10 @@ impl TokenSource for ServerTokens {
         )
     }
 
+    fn copilot_limits(&self) -> Pin<Box<dyn Future<Output = Result<api::Allowance>> + Send + '_>> {
+        Box::pin(async { Ok(self.client.limits(Provider::Copilot).await?) })
+    }
+
     fn access_token(
         &self,
         rejected: Option<RejectedToken>,
@@ -809,28 +820,38 @@ mod tests {
 
     #[test]
     fn cloud_defaults_follow_only_the_sign_ins_on_the_server() {
-        use Provider::{ChatGpt, Claude};
+        use Provider::{ChatGpt, Claude, Copilot};
 
-        for chatgpt in [false, true] {
-            for claude in [false, true] {
-                let mut state = State::default();
-                for (provider, signed_in) in [(ChatGpt, chatgpt), (Claude, claude)] {
-                    // Both work here, even if one could not be handed over.
-                    state.accounts[provider].signed_in = true;
-                    state.accounts[provider].login = Some(LoginStatus {
-                        signed_in,
-                        account_id: None,
-                    });
-                }
-                let gpt = state.model_for_cloud("custom");
-                let other = state.model_for_cloud("claude-custom");
-                let expected = match (chatgpt, claude) {
-                    (false, false) => (None, None),
-                    (true, false) => (Some("custom"), Some(ChatGpt.default_model())),
-                    (false, true) => (Some(Claude.default_model()), Some("claude-custom")),
-                    (true, true) => (Some("custom"), Some("claude-custom")),
+        for signed_in in [
+            &[][..],
+            &[ChatGpt],
+            &[Claude],
+            &[Copilot],
+            &[ChatGpt, Claude],
+            &[ChatGpt, Copilot],
+            &[Claude, Copilot],
+            &[ChatGpt, Claude, Copilot],
+        ] {
+            let mut state = State::default();
+            for provider in Provider::ALL {
+                // All work here, even if one could not be handed over.
+                state.accounts[provider].signed_in = true;
+                state.accounts[provider].login = Some(LoginStatus {
+                    signed_in: signed_in.contains(&provider),
+                    account_id: None,
+                });
+            }
+            for (provider, preferred) in [
+                (ChatGpt, "custom"),
+                (Claude, "claude-custom"),
+                (Copilot, "copilot/custom"),
+            ] {
+                let expected = if signed_in.contains(&provider) {
+                    Some(preferred)
+                } else {
+                    signed_in.first().map(|p| p.default_model())
                 };
-                assert_eq!((gpt, other), expected);
+                assert_eq!(state.model_for_cloud(preferred), expected);
             }
         }
     }
@@ -917,33 +938,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn copilot_usage_follows_the_grant_without_renewing_the_session() {
+        use Provider::Copilot;
+        use rig_core::test_utils::MockHttpResponse;
+
+        let fixture = Fixture::new([MockHttpResponse::success(
+            r#"{"quota_snapshots":{"chat":{"percent_remaining":80}}}"#,
+        )])
+        .await;
+        let path = fixture.home.path().join("copilot.json");
+        let local = serde_json::json!({
+            "access_token": "expired", "refresh_token": "local-grant", "expires_at": 1
+        });
+        std::fs::write(&path, local.to_string()).unwrap();
+        let mut plan = fixture.service.limits(Copilot).await.unwrap();
+        assert_eq!(plan.named[0].1.used_percent, 20.0);
+        let sent = fixture.model.requests();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].headers["authorization"], "token local-grant");
+
+        // Once the server holds the grant, even runs here ask it for usage.
+        fixture.connect().await;
+        assert!(
+            fixture
+                .service
+                .login(Copilot)
+                .whole()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        plan.named[0].1.used_percent = 36.0;
+        fixture.server.set_limits(Copilot, plan.clone());
+        assert_eq!(fixture.service.limits(Copilot).await.unwrap(), plan);
+        assert_eq!(fixture.model.requests().len(), 1);
+    }
+
+    #[tokio::test]
     async fn handing_over_and_signing_out_are_independent_for_each_plan() {
         let fixture = Fixture::new([]).await;
-        let record = serde_json::json!({
-            "access_token": "claude-access", "refresh_token":"claude-refresh",
-            "expires_at": FAR_OFF, "account_id": "claude-uuid"
-        });
-        std::fs::write(fixture.home.path().join("claude.json"), record.to_string()).unwrap();
+        for (key, account) in [("claude", Some("claude-uuid")), ("copilot", None)] {
+            let record = serde_json::json!({
+                "access_token": format!("{key}-access"), "refresh_token": format!("{key}-refresh"),
+                "expires_at": FAR_OFF, "account_id": account
+            });
+            let path = fixture.home.path().join(format!("{key}.json"));
+            std::fs::write(path, record.to_string()).unwrap();
+        }
         fixture.connect().await;
         let state = fixture.settled().await;
-        assert!(state.accounts.chatgpt.signed_in && state.accounts.claude.signed_in);
         let client = fixture.server.client();
         for provider in Provider::ALL {
+            assert!(state.accounts[provider].signed_in);
+            assert!(state.accounts[provider].on_server());
             let login = fixture.service.login(provider);
             assert!(login.whole().await.unwrap().is_none());
             assert!(login.handing().await.unwrap().is_none());
         }
-        assert_eq!(
-            client
-                .access_token(Provider::Claude)
-                .await
-                .unwrap()
-                .access_token,
-            "claude-access"
-        );
-        fixture.cloud.sign_out(Provider::Claude).await.unwrap();
-        assert!(!fixture.service.login(Provider::Claude).is_signed_in());
-        assert!(!client.login(Provider::Claude).await.unwrap().signed_in);
+        for provider in [Provider::Copilot, Provider::Claude] {
+            let token = client.access_token(provider).await.unwrap();
+            assert_eq!(token.access_token, format!("{}-access", provider.key()));
+            fixture.cloud.sign_out(provider).await.unwrap();
+            assert!(!fixture.service.login(provider).is_signed_in());
+            assert!(!client.login(provider).await.unwrap().signed_in);
+        }
         assert_eq!(
             client
                 .access_token(Provider::ChatGpt)
@@ -1523,28 +1581,30 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_older_server_does_not_take_or_claim_a_local_claude_login() {
+    async fn an_older_server_does_not_take_or_claim_an_unsupported_login() {
         let fixture = Fixture::new([]).await;
-        let login = fixture.service.login(Provider::Claude);
         let reply = "HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n\
                      {\"code\":\"not_found\",\"message\":\"There is no such route.\"}";
         let client = Client::new(&odd_server(Some(reply)).await, "t").unwrap();
-        let mut account = Account::default();
-        for signed_in in [false, true] {
-            if signed_in {
-                let record = serde_json::json!({
-                    "access_token":"access", "refresh_token":"refresh", "expires_at":FAR_OFF
-                });
-                std::fs::write(fixture.home.path().join("claude.json"), record.to_string())
-                    .unwrap();
+        for provider in [Provider::Claude, Provider::Copilot] {
+            let login = fixture.service.login(provider);
+            let mut account = Account::default();
+            for signed_in in [false, true] {
+                if signed_in {
+                    let record = serde_json::json!({
+                        "access_token":"access", "refresh_token":"refresh", "expires_at":FAR_OFF
+                    });
+                    let file = fixture.home.path().join(format!("{}.json", provider.key()));
+                    std::fs::write(file, record.to_string()).unwrap();
+                }
+                let mut stuck = false;
+                let result = check_account(login, &client, &client, &mut account, &mut stuck).await;
+                assert_eq!(result.unwrap_err().code, Code::NotFound);
+                assert_eq!(account.sharing, Sharing::Unsupported);
+                assert!(!account.on_server());
+                assert_eq!(account.signed_in, signed_in);
+                assert_eq!(login.whole().await.unwrap().is_some(), signed_in);
             }
-            let mut stuck = false;
-            let result = check_account(login, &client, &client, &mut account, &mut stuck).await;
-            assert_eq!(result.unwrap_err().code, Code::NotFound);
-            assert_eq!(account.sharing, Sharing::Unsupported);
-            assert!(!account.on_server());
-            assert_eq!(account.signed_in, signed_in);
-            assert_eq!(login.whole().await.unwrap().is_some(), signed_in);
         }
     }
 
