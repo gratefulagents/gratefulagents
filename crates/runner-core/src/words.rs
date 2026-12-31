@@ -25,6 +25,8 @@ const LATEST: usize = 4;
 
 /// What a command that would leave the sandbox asks, unless the agent says why.
 pub const COMMAND: &str = "Run this command with your full permissions?";
+pub(crate) const SANDBOX_COMMAND: &str = "Run this command in the sandbox?";
+pub(crate) const CLOUD_COMMAND: &str = "Run this command on the cloud machine?";
 
 /// What kind of thing a call does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -694,7 +696,10 @@ impl<'a> Reason<'a> {
     /// For a command, the `reason` starts with the agent's own words, if it
     /// gave any.
     pub fn of(call: &Call, reason: &'a str) -> Self {
-        if !matches!(call.name.as_str(), "shell" | "monitor") {
+        if !matches!(call.name.as_str(), "shell" | "monitor")
+            || (matches!(reason, SANDBOX_COMMAND | CLOUD_COMMAND)
+                && crate::tools::wants_out(call).is_none())
+        {
             let (asks, reviewer) = match reason.rsplit_once(REVIEWER) {
                 Some((asks, text)) if crate::mcp::is_tool(&call.name) => (asks, Some(text)),
                 _ => (reason, None),

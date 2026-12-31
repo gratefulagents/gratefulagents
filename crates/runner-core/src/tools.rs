@@ -108,6 +108,8 @@ pub struct Tools {
     pub sandbox: Option<Sandbox>,
     /// The commands the user always lets run outside it in this project.
     pub rules: Vec<Rule>,
+    /// This turn's folder instructions for the reviewer alone.
+    pub reviewer: Option<Arc<str>>,
     /// The run's MCP servers.
     pub mcp: Arc<Servers>,
     /// The gratefulagents setup, where the agent may change it.
@@ -142,6 +144,8 @@ pub enum Reach {
 pub enum Decider {
     /// The reviewer, or the user when it says so or cannot decide.
     Reviewer,
+    /// The same review, but even a yes leaves the usual limits in place.
+    WithinLimits,
     /// Only the user, and each time: what it allows would steer every later
     /// run too, so "always" covers no other call.
     UserEachTime,
@@ -162,6 +166,14 @@ pub struct Question {
 }
 
 impl Question {
+    /// An "always" inside the sandbox must never allow the same command outside it.
+    pub(crate) fn tool(&self, call: &Call) -> String {
+        match self.decider {
+            Decider::WithinLimits => format!("{} (no extra permissions)", call.name),
+            _ => call.name.clone(),
+        }
+    }
+
     /// What the user must have always allowed before for that to cover this
     /// call: the same scope, or for a tool whose every call asks, anything.
     pub fn always(&self) -> Option<&str> {
@@ -186,10 +198,56 @@ impl Tools {
         }
     }
 
+    /// A folder can ask for review even when the call needs no extra access.
+    /// A shell can write, whatever the agent says the command is for.
+    pub(crate) fn within_limits(&self, call: &Call) -> Option<Question> {
+        let (scope, reason) = match call.name.as_str() {
+            "shell" | "monitor" => {
+                let shell: Shell = arguments(call).ok()?;
+                if self.by_rule(call).is_some() {
+                    return None;
+                }
+                let reason = if self.sandbox.is_some() {
+                    crate::words::SANDBOX_COMMAND
+                } else {
+                    crate::words::CLOUD_COMMAND
+                };
+                (shell.command, reason)
+            }
+            "write_stdin" => {
+                let input: WriteStdin = arguments(call).ok()?;
+                let chars = input.chars.filter(|s| !s.is_empty() && s != INTERRUPT)?;
+                let session = self.commands.get(input.session_id)?;
+                (
+                    format!("{}\n\nType into it:\n{chars}", session.command),
+                    "Type this into the running command?",
+                )
+            }
+            "apply_patch" => {
+                let edit: ApplyPatch = arguments(call).ok()?;
+                (
+                    patch::files(&edit.patch).ok()?.join("\n"),
+                    "Change these files?",
+                )
+            }
+            _ => return None,
+        };
+        Some(Question {
+            scope: visible(&scope),
+            reason: reason.into(),
+            whole_tool: false,
+            decider: Decider::WithinLimits,
+            secrets: Vec::new(),
+        })
+    }
+
     /// What has to be allowed before running `call`, if anything, except a
     /// change to the gratefulagents setup.
     pub fn question(&self, call: &Call) -> Option<Question> {
-        let question = self.limits(call)?;
+        let Some(question) = self.limits(call) else {
+            self.reviewer.as_ref()?;
+            return self.within_limits(call);
+        };
         Some(Question {
             scope: visible(&question.scope),
             reason: visible(&question.reason),
@@ -1236,6 +1294,7 @@ mod tests {
             commands: Default::default(),
             sandbox: None,
             rules: Vec::new(),
+            reviewer: None,
             mcp: Default::default(),
             setup: None,
             past: None,

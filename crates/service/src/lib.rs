@@ -905,6 +905,7 @@ impl Service {
                 }
                 let sandbox = Some(Sandbox::new(&workspace, &home, &outputs)?);
                 let tools = Tools {
+                    reviewer: runner_core::review::folder(&workspace).await?,
                     workspace,
                     outputs,
                     commands,

@@ -906,6 +906,41 @@ async fn a_subagent_keeps_its_model_in_a_new_pod() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_folder_can_review_cloud_commands_and_github_writes() {
+    let world = World::new().await;
+    world.lend_github(GITHUB);
+    let source = world.path("source-private");
+    let policy = "Do not create the branch experiment.";
+    std::fs::create_dir(source.join(".grateful")).unwrap();
+    std::fs::write(source.join(".grateful/reviewer.md"), policy).unwrap();
+    git(&source, &["add", ".grateful/reviewer.md"]);
+    git(&source, &["commit", "-qm", "reviewer instructions"]);
+    git(&source, &["push", "../repos/private.git", "main"]);
+    world.model.script([
+        reply(&[shell(
+            "c1",
+            "git push origin HEAD:refs/heads/experiment 2>&1",
+        )]),
+        reply(&[allow("Check the push itself at the gate.")]),
+        reply(&[says(
+            r#"{"decision":"deny","reason":"Branch not allowed."}"#,
+        )]),
+        reply(&[says("Stopped.")]),
+    ]);
+    let (run, runner) = world.start("private", "Push a branch").await;
+    let mut pod = world.pod(&runner, "work");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let events = world.finished(&run).await;
+    assert!(events.iter().any(|event| matches!(event, Event::ToolResult { output, .. } if output.contains("Branch not allowed."))));
+    let requests = world.model.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(!requests[0].contains(policy));
+    assert!(requests[1].contains(policy));
+    assert!(requests[2].contains(policy));
+    assert!(!requests[3].contains(policy));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_pod_works_on_a_private_repository_and_pushes_a_branch() {
     let world = World::new().await;
     world.lend_github(GITHUB);
