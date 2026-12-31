@@ -14,6 +14,7 @@ use api::slack::{Config, Probe, Status as SlackStatus, Tokens, Update};
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Uri};
+use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
@@ -145,13 +146,52 @@ impl Slack {
         let base = format!("http://{}", web.local_addr()?);
         let (sent, replies) = mpsc::unbounded_channel();
         let (posted, posts) = mpsc::unbounded_channel();
+        let messages = posted.clone();
+        let mcp = axum::routing::post(move |headers: HeaderMap, bytes: Bytes| {
+            let messages = messages.clone();
+            async move {
+                if headers
+                    .get("authorization")
+                    .is_none_or(|v| v != "Bearer xoxp-owner")
+                {
+                    return axum::http::StatusCode::UNAUTHORIZED.into_response();
+                }
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                let params = &body["params"];
+                let result = match body["method"].as_str().unwrap() {
+                    "initialize" => {
+                        json!({"protocolVersion":params["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"Slack","version":"1"}})
+                    }
+                    "tools/list" => json!({"tools":[
+                        {"name":"slack_search_users","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}},
+                        {"name":"slack_send_message","inputSchema":{"type":"object","properties":{"channel":{"type":"string"},"text":{"type":"string"}}}}
+                    ]}),
+                    "tools/call" if params["name"] == "slack_search_users" => {
+                        assert_eq!(params["arguments"]["query"], "Rahul");
+                        json!({"content":[{"type":"text","text":"Rahul (U2)"}]})
+                    }
+                    "tools/call" if params["name"] == "slack_send_message" => {
+                        messages.send(params["arguments"].clone()).unwrap();
+                        json!({"content":[{"type":"text","text":"Sent"}]})
+                    }
+                    _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+                };
+                (
+                    [("content-type", "application/json")],
+                    json!({"jsonrpc":"2.0","id":body["id"],"result":result}).to_string(),
+                )
+                    .into_response()
+            }
+        });
         let (published, homes) = mpsc::unbounded_channel();
-        let api = Router::new().fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
+        let api = Router::new().route("/mcp", mcp).fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
             let method = uri.path().trim_start_matches('/');
             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
             let token = if method == "apps.connections.open" { "Bearer xapp-test" } else { "Bearer xoxb-test" };
             let channel = json!({"id":"C1","name":"general","is_member":true,"is_private":false,"is_ext_shared":false});
             let reply = match method {
+                "auth.test" if headers.get("authorization").is_some_and(|v|v == "Bearer xoxp-owner") => json!({"ok":true,"team_id":"T1","user_id":"U1"}),
+                "auth.test" if headers.get("authorization").is_some_and(|v|v == "Bearer xoxp-other") => json!({"ok":true,"team_id":"T1","user_id":"U2"}),
                 _ if headers.get("authorization").is_none_or(|h| h != token) => json!({"ok":false}),
                 "auth.test" => json!({"ok":true,"team_id":"T1","team":"Test","user_id":"UB","bot_id":"B1"}),
                 "bots.info" => json!({"ok":true,"bot":{"app_id":"A1"}}),
@@ -586,6 +626,97 @@ async fn only_the_installation_that_started_a_plain_run_can_use_it() -> Result<(
         Ok(())
     })
     .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_run_can_find_and_message_a_teammate_only_after_review() -> Result<()> {
+    timeout(Duration::from_secs(30), async {
+        let tmp = tempfile::tempdir_in("/tmp")?;
+        let home = tmp.path().canonicalize()?.join("home");
+        sign_in(&home)?;
+        let call = |id:&str, name:&str, args:Value| response(json!({
+            "type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":name,
+            "arguments":args.to_string(),"status":"completed"}));
+        let model = Script::new([
+            call("find", "mcp__slack--mac-2__slack_search_users",json!({"query":"Rahul"})),
+            says(r#"{"decision":"allow","reason":"Requested lookup."}"#),
+            call("send","mcp__slack--mac-2__slack_send_message",json!({"channel":"U2","text":"When will the migration be ready?"})),
+            says(r#"{"decision":"ask","reason":"Check the message."}"#),
+            says("Sent."),
+            call("late", "mcp__slack--mac-2__slack_send_message", json!({"channel":"U2","text":"Second message"})),
+            says(r#"{"decision":"ask","reason":"Check again."}"#),
+            says("Disconnected."),
+        ], &[]);
+        let mut slack = Slack::new().await?;
+        let (app, host) = start(&home, &slack, model.clone()).await?;
+        let saved = slack.configure(&app, None).await?;
+        let first = slack.live(&app).await?;
+        assert_eq!(saved.personal, Some(false));
+        let mut change = Update {
+            version: saved.version,
+            config: saved.config.unwrap(),
+            tokens: Tokens { personal: Some("xoxp-other".into()), ..Default::default() },
+        };
+        let error = app.save_slack(&change).await.unwrap_err();
+        assert_eq!(error.code, api::Code::BadRequest);
+        assert!(!error.message.contains("xoxp-"));
+        change.tokens.personal = Some("xoxp-owner".into());
+        let saved = app.save_slack(&change).await?;
+        assert_eq!(saved.personal, Some(true));
+        assert!(!saved.has_user_token);
+        assert!(!serde_json::to_string(&saved)?.contains("xoxp-"));
+        closed(first).await?;
+        let socket = slack.live(&app).await?;
+        let run = app.create_plain_run("gpt-test", "Find Rahul in Slack and DM him asking when the migration will be ready.").await?;
+        let mut watch = app.watch_runs();
+        let mut wait = async |status| -> Result<()> {
+            loop {
+                let runs = watch.recv().await.context("run watch ended")?;
+                if runs.iter().any(|r| r.id == run.id && r.status == status) { return Ok(()) }
+            }
+        };
+        wait(Status::Asking).await?;
+        let events = app.all_events(&run.id).await?;
+        assert!(events.iter().any(|e| matches!(e, Event::Asked{call_id,scope,reason,..} if call_id == "send" && reason.contains("as you") && scope.contains("U2") && scope.contains("When will the migration be ready?"))));
+        assert!(slack.posts.try_recv().is_err());
+        app.answer(&run.id,"send",Answer::Once).await?;
+        wait(Status::Done).await?;
+        let post = slack.posts.recv().await.context("no Slack message")?;
+        assert_eq!(post["channel"],"U2");
+        assert_eq!(post["text"],"When will the migration be ready?");
+        assert!(post.get("thread_ts").is_none());
+
+        // Signing out must also revoke a send that's waiting for approval.
+        app.send_message(&run.id,"Send Rahul another DM: Second message").await?;
+        wait(Status::Asking).await?;
+        change.version = saved.version;
+        change.tokens.personal = Some(String::new());
+        let bot_only = app.save_slack(&change).await?;
+        assert_eq!(bot_only.personal, Some(false));
+        closed(socket).await?;
+        let bot_socket = slack.live(&app).await?;
+        app.answer(&run.id,"late",Answer::Once).await?;
+        wait(Status::Done).await?;
+        let requests = model.requests();
+        let tools = |n: usize| -> Result<String> {
+            let v:Value = serde_json::from_slice(&requests[n].body)?;
+            Ok(v["tools"].to_string())
+        };
+        assert!(tools(0)?.contains("mcp__slack--mac-2__slack_send_message"));
+        assert!(!tools(7)?.contains("slack_send_message"));
+        for request in requests {
+            let body = String::from_utf8_lossy(&request.body);
+            assert!(!body.contains("xoxb-test") && !body.contains("xapp-test") && !body.contains("xoxp-"));
+        }
+        assert!(!serde_json::to_string(&app.all_events(&run.id).await?)?.contains("xoxp-owner"));
+        app.delete_slack(bot_only.version).await?;
+        closed(bot_socket).await?;
+        assert!(slack.posts.try_recv().is_err());
+        drop(watch);
+        drop(app);
+        host.await??;
+        Ok(())
+    }).await?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

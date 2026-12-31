@@ -70,6 +70,9 @@ pub struct Status {
     pub needs_tokens: bool,
     pub config: Option<Config>,
     pub has_user_token: bool,
+    /// None on older servers. Separate from the optional !search token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal: Option<bool>,
     pub workspace: String,
     pub owner_name: String,
     /// Names at the last save, for display only. IDs in `config` govern access.
@@ -89,6 +92,9 @@ pub struct Tokens {
     pub bot: String,
     pub user: String,
     pub remove_user: bool,
+    /// None keeps the owner's MCP sign-in; an empty string removes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub personal: Option<String>,
 }
 
 /// Check the tokens and owner without saving them. With no owner yet, the

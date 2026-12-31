@@ -1,4 +1,4 @@
-# Work on a gratefulagents run in Slack
+# Use Slack with gratefulagents
 
 Use Slack with **This Mac** or **Cloud**. Each connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A gratefulagents server isn’t required for local work.
 
@@ -34,7 +34,29 @@ Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try
 
 If Settings says **Managed by your server deployment**, the deployment controls Slack. You can still check its status and test the connection. The deployment override does not erase a setup saved from the app; removing the override can reactivate it. Disconnect the desktop-managed setup before switching to deployment management if you don't want to keep it.
 
-## Try a task
+## Use Slack from a run in gratefulagents
+
+The bot above lets you work **in Slack**. To use Slack **as yourself** from the app, go to the same destination in **Settings → Integrations → Slack**. Under **Send as yourself**, choose **Sign in with Slack**. This is optional and separate from the bot and the `!search` command.
+
+1. Choose **Open Slack app settings**. In **Agents**, enable **Slack Model Context Protocol (MCP) Server**. Use the same internal app, with non-rotating tokens. Your workspace may require admin approval.
+2. In **OAuth & Permissions**, add `http://127.0.0.1` as a redirect URL (no port or path). Add these **user** token scopes: `search:read.users`, `im:write`, `chat:write`, `search:read.public` and `channels:history`.
+3. Copy the **Client ID** and **Client Secret** from **Basic Information** into Settings, not a run. Choose **Continue to Slack** and approve as the owner of this connection. The Mac uses the secret once and doesn't save it. Only the resulting user token goes to the selected destination, stored with its Slack credentials. See [Slack’s setup guide](https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/) and [permission list](https://docs.slack.dev/ai/slack-mcp-server/).
+
+Start a new run on that Mac or Cloud server, with or without a repository. For example:
+
+> Find Rahul from Payments on Slack and DM him asking when the migration will be ready.
+
+The agent uses [Slack's official MCP server](https://docs.slack.dev/ai/slack-mcp-server/), not a bot DM. Messages come from you and replies go to you in Slack. If several people match, give the agent the intended person's Slack member ID. You can also ask:
+
+> Search #incidents for recent messages about timeouts. Draft an update for #engineering, but don't post it yet.
+
+The bot's channel list and draft settings don't restrict your personal account. The sign-in requests public channel history and search, not private channel or DM history. Slack can combine permissions you granted the same app earlier. Tool results and outgoing messages are visible to the model and saved in the run, unlike `!search` links.
+
+The usual tool reviewer checks requests and asks you when needed. Review the recipient and message before approving. If delivery is uncertain, check Slack before asking again.
+
+Runs linked to Slack threads and subagents don’t get this sign-in. **Sign out of personal Slack** forgets it without disconnecting the bot. **Disconnect Slack** forgets both. Neither revokes access at Slack. Deployment-managed connections remain bot-only.
+
+## Try a task in Slack
 
 **Without a repository:** DM `Clone https://github.com/acme/api and explain how to run its tests.` Replace the example URL with your own. Reply in the same thread to keep working in that folder. The clone belongs to that run, not the Slack settings. It doesn't automatically load repository-specific setup or secrets, enable the built-in diff or track PRs. Ask for a diff in the thread if you need one. The usual permissions apply. Never paste a token into a prompt.
 

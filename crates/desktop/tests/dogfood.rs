@@ -560,9 +560,17 @@ impl Window {
         self.wait(r#""label:Remove acme/api""#).await?;
         self.click("id:next-slack").await?;
         self.wait("id:test-slack").await?;
+        self.send("resize 840 925").await?;
         self.capture("connected").await?;
+        self.click("id:personal-slack").await?;
+        self.wait("id:authorize-slack").await?;
+        self.capture("personal-slack").await?;
+        self.click("id:cancel-personal-slack").await?;
+        self.wait("id:test-slack").await?;
+        self.send("resize 840 610").await?;
         let saved = server.client().slack().await?;
         ensure!(saved.connected);
+        ensure!(saved.personal == Some(false));
         let config = saved.config.context("No Slack settings saved")?;
         ensure!(config.owner == "U1");
         ensure!(config.model == "gpt-lab" && config.effort.as_deref() == Some("very_high"));

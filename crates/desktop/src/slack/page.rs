@@ -161,6 +161,9 @@ impl Integrations {
     }
 
     fn connected(&self, status: &Status, config: &Config, cx: &Cx) -> Div {
+        if let Some(form) = &self.personal {
+            return form.render(status, self.place(), cx);
+        }
         let mut parts = v_flex().gap_4();
         if status.needs_tokens {
             parts = parts.child(words(
@@ -184,6 +187,10 @@ impl Integrations {
         parts
             .child(facts(self.place(), status, config, cx))
             .child(actions)
+            .children(
+                (!status.managed && !status.needs_tokens && !self.confirming)
+                    .then(|| self.personal_access(status, cx)),
+            )
     }
 
     fn actions(&self, status: &Status, config: &Config, cx: &Cx) -> Div {
@@ -381,13 +388,18 @@ impl Render for Integrations {
                         .small()
                         .outline()
                         .label("Refresh")
-                        .disabled(self.busy || current.reading.is_some() || self.confirming)
+                        .disabled(
+                            self.busy
+                                || current.reading.is_some()
+                                || self.confirming
+                                || self.personal.is_some(),
+                        )
                         .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
                 )
         });
         let parts = settings::pane(
             "Slack",
-            "Start runs, review changes and answer approval requests without leaving Slack.",
+            "Start and review runs in Slack. Sign in separately to send messages as yourself from the app.",
             None,
             cx,
         )
@@ -399,7 +411,7 @@ impl Render for Integrations {
     }
 }
 
-fn words(text: impl Into<SharedString>) -> Div {
+pub(super) fn words(text: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(13.))
         .line_height(px(20.))

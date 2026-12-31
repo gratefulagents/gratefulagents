@@ -761,6 +761,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 model,
                 tools: Tools {
                     commands: Arc::new(self.tools.commands.of(&store.id())),
+                    mcp: self.tools.mcp.for_subagent(),
                     ..self.tools.clone()
                 },
                 subagent_names: BTreeMap::new(),

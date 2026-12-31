@@ -460,6 +460,17 @@ impl api::Server for PgServer {
         let mut loaded = runs::load(&self.0.pool, runner).await?;
         loaded.github = self.0.github.lend(&self.0.pool).await?;
         loaded.setup = self.0.setup.loaded(&self.0.pool).await?;
+        if let Some(name) = slack::mcp_name(self, &runner.run).await {
+            let setup = loaded.setup.get_or_insert_default();
+            setup.servers.insert(
+                name,
+                api::RunnerServer {
+                    address: Some(runner_core::mcp::slack::URL.into()),
+                    signed_in: true,
+                    ..Default::default()
+                },
+            );
+        }
         if !loaded.run.repo.is_empty() {
             loaded.environment = self
                 .0
@@ -552,6 +563,9 @@ impl api::Server for PgServer {
     }
 
     async fn relay(&self, runner: &Runner, name: &str) -> Result<Relay> {
+        if runner_core::mcp::slack::personal(name) {
+            return slack::relay(self, runner, name).await;
+        }
         self.0.setup.relay(&self.0.pool, runner, name).await
     }
 

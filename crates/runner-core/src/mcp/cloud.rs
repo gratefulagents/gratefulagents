@@ -39,12 +39,6 @@ pub(super) struct Signed {
     pub(super) bearer: Bearer,
 }
 
-impl Signed {
-    fn token(&self) -> Option<String> {
-        (self.bearer)().ok()
-    }
-}
-
 type Failed = StreamableHttpError<reqwest::Error>;
 
 impl StreamableHttpClient for Signed {
@@ -58,7 +52,7 @@ impl StreamableHttpClient for Signed {
         _: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, Failed> {
-        let token = self.token();
+        let token = Some((self.bearer)()?);
         self.http
             .post_message(uri, message, session_id, token, headers)
             .await
@@ -71,7 +65,7 @@ impl StreamableHttpClient for Signed {
         _: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), Failed> {
-        let token = self.token();
+        let token = Some((self.bearer)()?);
         self.http
             .delete_session(uri, session_id, token, headers)
             .await
@@ -85,7 +79,7 @@ impl StreamableHttpClient for Signed {
         _: Option<String>,
         headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, Failed> {
-        let token = self.token();
+        let token = Some((self.bearer)()?);
         self.http
             .get_stream(uri, session_id, last_event_id, token, headers)
             .await

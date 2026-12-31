@@ -197,10 +197,18 @@ impl Manager {
     async fn listen(&self, saved: Saved) -> Option<JoinHandle<()>> {
         let config = saved.status.config.as_ref()?.clone();
         // Retrying a connection can't recover a missing token or inbox key.
-        let secret = saved.secret(&self.store).await.ok()?;
+        let mut secret = saved.secret(&self.store).await.ok()?;
         let service = self.service.clone();
         let store = self.store.clone();
         let connected = self.connected.clone();
+        *crate::lock(&service.0.slack) = secret.tokens.personal.take().map(|token| {
+            Arc::new(super::Personal {
+                version: saved.status.version,
+                token,
+                #[cfg(test)]
+                url: format!("{}/mcp", store.slack_base),
+            })
+        });
         Some(tokio::spawn(async move {
             let mut delay = 1;
             loop {
@@ -246,6 +254,14 @@ impl Manager {
     }
 
     async fn halt(&self, worker: &mut Option<JoinHandle<()>>) {
+        let previous = crate::lock(&self.service.0.slack).take();
+        if let Some(previous) = previous {
+            let name = runner_core::mcp::slack::mac(previous.version);
+            drop(previous);
+            for servers in crate::lock(&self.service.0.servers).values() {
+                servers.set(&name, None);
+            }
+        }
         if let Some(task) = worker.take() {
             task.abort();
             let _ = task.await;
@@ -273,6 +289,11 @@ impl Manager {
         let mut worker = self.worker.lock().await;
         let mut old = Saved::read(&self.service).await?;
         old.status.connected = self.connected.load(Ordering::Acquire);
+        old.status.personal = old
+            .status
+            .config
+            .as_ref()
+            .map(|_| crate::lock(&self.service.0.slack).is_some());
         old.status.needs_tokens = old.status.config.is_some() && worker.is_none();
         old.status.lists_people = true;
         let next = old.status.version + 1;
@@ -323,6 +344,7 @@ impl Manager {
                     app_id: check.app_id,
                     bot_id: check.bot_id,
                     has_user_token: !secret.tokens.user.is_empty(),
+                    personal: Some(secret.tokens.personal.is_some()),
                     channels,
                     lists_people: true,
                 };
@@ -380,6 +402,7 @@ impl Manager {
             ));
         }
         let mut socket = true;
+        let mut personal = None;
         let mut inbox = [0; 32];
         if let Some(config) = &old.status.config {
             if owner != config.owner {
@@ -388,6 +411,7 @@ impl Manager {
             let saved = old.secret(&self.store).await?;
             inbox = saved.inbox;
             let previous = saved.tokens;
+            personal = previous.personal;
             if tokens.app.is_empty() {
                 tokens.app.clone_from(&previous.app);
             }
@@ -412,6 +436,7 @@ impl Manager {
         }) {
             return Err(invalid(SWITCH));
         }
+        tokens.personal = probe::personal(&web, &check, tokens.personal, personal).await?;
         Ok((Secret { tokens, inbox }, check, web))
     }
 }

@@ -298,6 +298,7 @@ impl Editor {
                     text(&self.user, cx)
                 },
                 remove_user: self.remove_user,
+                personal: None,
             },
         }
     }
@@ -1179,7 +1180,7 @@ impl Editor {
 }
 
 /// Instructions, in which `*what to look for in Slack*` stands out.
-fn guide(words: &'static str, cx: &App) -> Div {
+pub(super) fn guide(words: &'static str, cx: &App) -> Div {
     let mut shown = String::new();
     let mut marked = Vec::new();
     for (at, part) in words.split('*').enumerate() {
@@ -1201,7 +1202,7 @@ fn guide(words: &'static str, cx: &App) -> Div {
         .child(StyledText::new(shown).with_highlights(marked))
 }
 
-fn field(label: &'static str, state: &Field, disabled: bool) -> Div {
+pub(super) fn field(label: &'static str, state: &Field, disabled: bool) -> Div {
     labeled(label, Input::new(state).disabled(disabled))
 }
 
