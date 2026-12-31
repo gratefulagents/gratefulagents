@@ -433,6 +433,23 @@ impl Local {
             return self.dm("Copy a local worktree run ID from !runs.").await;
         }
         let mut tx = run::claim(&self.service.0.db, &self.key, id).await?;
+        // An active turn may already have private project notes in its prompt.
+        // Link between turns, while the writer lock keeps a new one from starting.
+        let active =
+            sqlx::query_scalar::<_, bool>("SELECT status = 'running' FROM runs WHERE id = ?")
+                .bind(target)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if active == Some(true) {
+            tx.commit().await?;
+            return self
+                .private(
+                    &self.im,
+                    thread,
+                    "Wait for the run to finish or stop it before linking it to Slack.",
+                )
+                .await;
+        }
         let linked=sqlx::query("INSERT INTO slack_runs(run_id,installation,requester,channel,thread,seen)
              SELECT id,?,?,?, ?,coalesce((SELECT max(seq) FROM events WHERE run_id=r.id),0)
              FROM runs r WHERE id=? AND status<>'moved' AND worktree IS NOT NULL AND NOT plain ON CONFLICT DO NOTHING")

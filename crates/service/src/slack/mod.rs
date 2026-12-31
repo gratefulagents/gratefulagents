@@ -289,6 +289,7 @@ impl Local {
         Ok(api::Run {
             id: run.id,
             title: run.title,
+            coordinator: run.coordinator,
             repo,
             branch,
             model: run.model,

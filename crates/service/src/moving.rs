@@ -90,6 +90,7 @@ pub fn https_of(url: &str) -> Option<String> {
 impl Service {
     /// Pack `run` to go on in the cloud. Nothing here changes.
     pub async fn leaving(&self, run: &str) -> Result<Leaving> {
+        self.stays_local(run).await?;
         let found = self.0.db.run(run).await?.context("there is no such run")?;
         ensure!(found.status != Status::Running, AT_WORK);
         ensure!(found.status != Status::Asking, ANSWER_FIRST);
@@ -174,6 +175,7 @@ impl Service {
     /// End `run` here, as the cloud has it now as `leaving` packed it. The
     /// commands it left running stop.
     pub async fn left(&self, run: &str, leaving: &Leaving) -> Result<()> {
+        self.stays_local(run).await?;
         let events = self.all_events(run).await?;
         let Some(moved) = leaving.events.last() else {
             bail!("the move has no events");

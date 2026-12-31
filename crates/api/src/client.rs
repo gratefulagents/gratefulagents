@@ -12,6 +12,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::Look;
 use runner_core::picture::Picture;
+use runner_core::project::{Action, Notes, Project};
 use runner_core::subagents::Stops;
 use runner_core::{Provider, RejectedToken, Store, Tokens};
 use serde::Serialize;
@@ -28,6 +29,7 @@ use crate::{
     StopSubagent, SubagentName, Unsend, Update, routes, slack,
 };
 
+use crate::project;
 use crate::server::{NO_METHOD, NO_ROUTE};
 use crate::work::{Asked, Did, NextAsked, WORK_TIME, Work, Worked};
 
@@ -312,10 +314,33 @@ impl Client {
             .map(|Empty {}| ())
     }
 
+    pub async fn project(&self, run: &str) -> Result<Project> {
+        self.http.get(routes::PROJECT, Some(run)).await
+    }
+
+    pub async fn save_project(&self, run: &str, version: i64, notes: &Notes) -> Result<Project> {
+        let url = self.http.url(routes::PROJECT, Some(run));
+        let update = project::Update {
+            version,
+            notes: notes.clone(),
+        };
+        self.http
+            .send(Method::PUT, url, Some(&update), Repeat::Never)
+            .await
+    }
+
+    pub async fn create_coordinator(&self, new: &NewRun) -> Result<Run> {
+        self.create(routes::COORDINATORS, new).await
+    }
+
     pub async fn create_run(&self, new: &NewRun) -> Result<Run> {
+        self.create(routes::RUNS, new).await
+    }
+
+    async fn create(&self, route: &str, new: &NewRun) -> Result<Run> {
         self.check_model(&new.model).await?;
         self.takes(&new.id, &new.images).await?;
-        let url = self.http.url(routes::RUNS, None);
+        let url = self.http.url(route, None);
         self.http
             .send(Method::POST, url, Some(new), Repeat::Safe)
             .await
@@ -636,9 +661,19 @@ impl RunnerClient {
         self
     }
 
+    fn project_aware(&self, route: &str) -> Url {
+        let mut url = self.http.url(route, Some(&self.run));
+        url.set_query(Some(routes::PROJECT_SUPPORT));
+        url
+    }
+
     /// The run, and everything saved so far.
     pub async fn load(&self) -> Result<Loaded> {
-        let loaded: Loaded = self.http.get(routes::RUNNER, Some(&self.run)).await?;
+        let url = self.project_aware(routes::RUNNER);
+        let loaded: Loaded = self
+            .http
+            .send(Method::GET, url, None::<&Empty>, Repeat::Safe)
+            .await?;
         let last = loaded.events.len() as i64;
         *lock(&self.last) = Some((last, last_own(&loaded.events, last).unwrap_or(0)));
         Ok(loaded)
@@ -646,7 +681,7 @@ impl RunnerClient {
 
     /// Make one change, sending it again until it is answered.
     pub async fn save(&self, save: &Save) -> Result<Saved> {
-        let url = self.http.url(routes::SAVE, Some(&self.run));
+        let url = self.project_aware(routes::SAVE);
         self.http
             .send(Method::POST, url, Some(save), Repeat::Safe)
             .await
@@ -759,6 +794,18 @@ impl RunnerClient {
             .send(Method::POST, url, Some(look), Repeat::Safe)
             .await?;
         Ok(found.text)
+    }
+
+    /// A lost reply can be fetched again by the same call.
+    pub async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {
+        let url = self.http.url(routes::PROJECT_ACTION, Some(&self.run));
+        let call = project::Call {
+            call_id: call_id.into(),
+            action: action.clone(),
+        };
+        self.http
+            .send(Method::POST, url, Some(&call), Repeat::Safe)
+            .await
     }
 
     /// A ChatGPT access token, while this runner is in charge of its run.

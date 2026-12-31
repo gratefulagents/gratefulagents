@@ -340,7 +340,31 @@ impl Line {
                 }
             }
             "find_tools" => Self::new(Kind::Find, argument(call, "query"), None),
-            past::SEARCH | past::READ => {
+            crate::project::READ => Self {
+                verbs: ("Reading", "Read", "read"),
+                ..Self::new(Kind::Past, "a project decision", None)
+            },
+            crate::project::REMEMBER => Self {
+                verbs: ("Saving", "Saved", "save"),
+                ..Self::new(
+                    Kind::Use,
+                    "a project decision",
+                    Some(argument(call, "text")),
+                )
+            },
+            crate::project::START => Self {
+                verbs: ("Starting", "Started", "start"),
+                ..Self::new(Kind::Use, "a new run", Some(argument(call, "prompt")))
+            },
+            crate::project::MESSAGE => Self {
+                verbs: ("Messaging", "Messaged", "message"),
+                ..Self::new(Kind::Use, "a project run", Some(arguments()))
+            },
+            crate::project::STOP => Self {
+                verbs: ("Stopping", "Stopped", "stop"),
+                ..Self::new(Kind::Use, "a project run", Some(argument(call, "run")))
+            },
+            past::SEARCH | past::READ | crate::project::LIST => {
                 let (query, run) = (argument(call, "query"), argument(call, "run"));
                 let verbs = match call.name == past::READ {
                     true if run.trim().is_empty() => (

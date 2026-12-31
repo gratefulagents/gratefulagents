@@ -20,14 +20,24 @@ pub(crate) struct Others {
 #[async_trait]
 impl Past for Others {
     async fn look(&self, look: &Look) -> Result<String> {
-        let runs = self.service.0.db.runs().await?.into_iter();
+        let runs = self
+            .service
+            .0
+            .db
+            .for_look_back(&self.run)
+            .await?
+            .into_iter();
         let folder = Some(self.folder.as_path());
         let others = runs.filter(|run| run.id != self.run && run.folder() == folder);
         let others: Vec<About> = others
             .map(|run| About {
                 id: run.id,
                 title: run.title,
-                status: run.status.as_str().into(),
+                status: if run.asks.is_some() {
+                    "needs your answer".into()
+                } else {
+                    run.status.as_str().into()
+                },
                 updated_at: run.updated_at,
             })
             .collect();

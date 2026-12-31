@@ -16,6 +16,7 @@ use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::computer::Target as Screen;
 use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::project::{Notes, Project};
 use runner_core::sandbox::Sandbox;
 use script::Script;
 use serde_json::{Value, json};
@@ -977,6 +978,124 @@ async fn listed(app: &Service, run: &Run, wanted: impl Fn(&Run) -> bool) -> Run 
     tokio::time::timeout(Duration::from_secs(20), wait)
         .await
         .expect("timed out")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_project_conversation_and_notes_survive_a_background_restart() -> anyhow::Result<()> {
+    let remember = reply(&[json!({
+        "type":"function_call", "id":"fc_save", "call_id":"save", "name":"save_project_memory",
+        "arguments":json!({"text":"Use a local cache."}).to_string(), "status":"completed"
+    })]);
+    let fixture = Fixture::new(
+        [
+            says("Ready."),
+            remember,
+            says("Saved."),
+            says("Still here."),
+            says("New conversation."),
+        ],
+        Duration::from_millis(400),
+    );
+    let app = fixture.app().await;
+    let folder = fixture.workspace.path();
+    let run = app
+        .create_run(folder, "gpt-test", "Project conversation")
+        .await?;
+    until(&app, &run, finished).await;
+    assert_eq!(app.project(&run.id).await?, Project::default());
+    let mut notes = Notes {
+        brief: "Share the offline guide.".into(),
+        pins: vec!["../elsewhere".into()],
+        ..Notes::default()
+    };
+    assert!(app.save_project(&run.id, 0, &notes).await.is_err());
+    notes.pins = vec!["docs/guide.md".into()];
+    let (first, second) = tokio::join!(
+        app.save_project(&run.id, 0, &notes),
+        app.save_project(&run.id, 0, &notes)
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    let (first, second) = tokio::join!(
+        app.create_coordinator(folder, "gpt-test", "Save a decision"),
+        app.create_coordinator(folder, "gpt-test", "Save a decision"),
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    let lead = first.or(second)?;
+    assert_eq!(lead.title, "Project conversation");
+    assert!(lead.coordinator);
+    assert_eq!(lead.folder(), Some(folder));
+    assert!(lead.worktree.is_none());
+    listed(&app, &lead, |r| r.status == Status::Asking).await;
+    let before = app.project(&run.id).await?;
+    assert!(before.id.is_some());
+    assert_eq!(before.version, 1);
+    assert_eq!(before.notes, notes);
+    assert_eq!(before.coordinator.as_ref(), Some(&lead.id));
+    app.rename_run(&lead.id, "Overview").await?;
+    assert!(
+        listed(&app, &lead, |r| r.title == "Overview")
+            .await
+            .coordinator
+    );
+    assert!(app.changes(&lead.id).await.is_err());
+    drop(app);
+    fixture.ended().await;
+
+    let app = fixture.app().await;
+    assert_eq!(app.project(&lead.id).await?, before);
+    app.answer(&lead.id, "save", runner_core::event::Answer::Once)
+        .await?;
+    until(&app, &lead, finished).await;
+    let saved = app.project(&run.id).await?;
+    assert_eq!(saved.id, before.id);
+    assert_eq!(saved.version, 2);
+    notes.remember("Use a local cache.", &lead.id)?;
+    assert_eq!(saved.notes, notes);
+    assert!(
+        app.save_project(&lead.id, before.version, &before.notes)
+            .await
+            .is_err()
+    );
+    assert!(
+        app.leaving(&lead.id)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("project conversation")
+    );
+    app.send_message(&lead.id, "What did we decide?").await?;
+    listed(&app, &lead, |r| r.status == Status::Done).await;
+    let requests = fixture.model.requests();
+    let request: Value = serde_json::from_slice(&requests.last().unwrap().body)?;
+    assert!(request["input"].to_string().contains(&notes.brief));
+    assert!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "start_run")
+    );
+    assert_eq!(app.watch_runs().recv().await.unwrap().len(), 2);
+    app.delete_run(&lead.id, false).await?;
+    assert!(app.project(&lead.id).await.is_err());
+    assert_eq!(
+        app.project(&run.id).await?,
+        Project {
+            coordinator: None,
+            ..saved
+        }
+    );
+    let next = app
+        .create_coordinator(folder, "gpt-test", "Start over")
+        .await?;
+    until(&app, &next, finished).await;
+    assert_ne!(next.id, lead.id);
+    let reopened = app.project(&run.id).await?;
+    assert_eq!(reopened.id, before.id);
+    assert_eq!(reopened.coordinator, Some(next.id));
+    drop(app);
+    fixture.ended().await;
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

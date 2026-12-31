@@ -31,6 +31,7 @@ mod patch;
 mod picker;
 mod plugins;
 mod preview;
+mod projects;
 mod pulls;
 mod question;
 mod queue;
@@ -78,6 +79,7 @@ gpui_kit::assets::icon_assets!(
         Ban,
         BellOff,
         BookOpen,
+        BookmarkPlus,
         Bot,
         Circle,
         CircleDashed,
@@ -94,6 +96,7 @@ gpui_kit::assets::icon_assets!(
         FolderGit2,
         FlaskConical,
         GitBranch,
+        GitBranchPlus,
         GitCompare,
         GitPullRequest,
         Image,
@@ -104,7 +107,9 @@ gpui_kit::assets::icon_assets!(
         LayoutGrid,
         Lock,
         Maximize2,
+        MessageSquare,
         MessageSquareText,
+        MessagesSquare,
         Minimize2,
         Monitor,
         Pencil,

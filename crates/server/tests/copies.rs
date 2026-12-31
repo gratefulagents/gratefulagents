@@ -68,6 +68,75 @@ mod postgres {
     }
 
     #[tokio::test]
+    async fn project_actions_and_notes_stay_out_of_slack_even_if_linked_after_approval() {
+        use runner_core::Store;
+        use runner_core::event::{Answer, Call};
+        use runner_core::past::Look;
+        use runner_core::project::{Action, Notes, STOP};
+
+        let (database, issuer) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &issuer).await;
+        let b = Replica::start(&database, &issuer).await;
+        let client = a.client();
+        let own = client.create_coordinator(&new_run("Plan")).await.unwrap();
+        let other = client.create_run(&new_run("Check")).await.unwrap();
+        let notes = Notes {
+            brief: "Private context".into(),
+            ..Notes::default()
+        };
+        let project = client.save_project(&own.id, 0, &notes).await.unwrap();
+        assert_eq!(b.client().project(&other.id).await.unwrap(), project);
+        let pod = b.runner(&Runner {
+            run: own.id,
+            attempt: 1,
+        });
+        let target = a.runner(&Runner {
+            run: other.id.clone(),
+            attempt: 1,
+        });
+        assert_eq!(target.load().await.unwrap().project_notes, Some(notes));
+        let action = Action::Stop {
+            run: other.id.clone(),
+        };
+        let question = action.question();
+        let mut made = reply("");
+        let Event::Assistant { calls, .. } = &mut made else {
+            unreachable!()
+        };
+        calls.push(Call {
+            id: "stop".into(),
+            name: STOP.into(),
+            arguments: serde_json::json!({"run":other.id}),
+        });
+        let asked = Event::Asked {
+            call_id: "stop".into(),
+            tool: STOP.into(),
+            reason: question.reason,
+            scope: question.scope,
+            secrets: vec![],
+        };
+        pod.take_inputs().await.unwrap();
+        pod.append(&[made, asked], &[]).await.unwrap();
+        client
+            .answer(&pod.id(), "stop", Answer::Once)
+            .await
+            .unwrap();
+        pod.take_inputs().await.unwrap();
+
+        let mut sql = database.connect().await;
+        sqlx::query("INSERT INTO slack_runs(run_id,team,bot,owner,requester,channel,thread) VALUES ($1,'T1','UB','U1','U2','C1','10.5')")
+            .bind(uuid::Uuid::parse_str(&other.id).unwrap()).execute(&mut sql).await.unwrap();
+        assert_eq!(target.load().await.unwrap().project_notes, None);
+        let list = Look::List { from: 1 };
+        assert!(!pod.look_back(&list).await.unwrap().contains(&other.id));
+        assert!(!target.look_back(&list).await.unwrap().contains(&pod.id()));
+        assert_eq!(
+            pod.project_action("stop", &action).await.unwrap_err().code,
+            Code::Forbidden
+        );
+    }
+
+    #[tokio::test]
     async fn legacy_login_survives_migration_and_cannot_touch_other_providers() {
         let database = Database::new().await;
         let mut conn = database.connect().await;

@@ -515,6 +515,10 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     let probe = slack::Probe::default();
     let update = slack::Update::default();
     for refused in [
+        client
+            .create_coordinator(&new_run("Coordinate"))
+            .await
+            .unwrap_err(),
         client.slack().await.unwrap_err(),
         client.check_slack(&probe).await.unwrap_err(),
         client.save_slack(&update).await.unwrap_err(),

@@ -21,8 +21,8 @@ pub(crate) async fn ask(server: &PgServer, run: &str, work: Work) -> Result<Work
     let work = serde_json::to_string(&work).map_err(Error::internal)?;
     let mut signals = server.0.signals.subscribe();
     let mut tx = runs::begin(&server.0.pool).await?;
-    let there: Option<bool> = sqlx::query_scalar(
-        "SELECT COALESCE(work_asked_at > now_ms() - $2, FALSE) FROM runs WHERE id = $1",
+    let there: Option<(bool, bool)> = sqlx::query_as(
+        "SELECT coordinates IS NOT NULL, COALESCE(work_asked_at > now_ms() - $2, FALSE) FROM runs WHERE id = $1",
     )
     .bind(id)
     .bind(THERE.as_millis() as i64)
@@ -31,14 +31,15 @@ pub(crate) async fn ask(server: &PgServer, run: &str, work: Work) -> Result<Work
     .map_err(db)?;
     match there {
         None => return Err(Error::not_found(run)),
-        Some(false) => {
+        Some((true, _)) => return Err(api::project::unavailable()),
+        Some((false, false)) => {
             return Err(Error::new(
                 Code::Unavailable,
                 "The run’s machine in the cloud has stopped, as it waited long for you. Send a \
                  message to start it again, then look once more.",
             ));
         }
-        Some(true) => {}
+        Some((false, true)) => {}
     }
     let asked: i64 =
         sqlx::query_scalar("INSERT INTO work (run_id, work) VALUES ($1, $2) RETURNING id")

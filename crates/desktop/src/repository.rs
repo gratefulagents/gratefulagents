@@ -94,6 +94,19 @@ impl Repository {
         (self.repo.clone(), self.branch.clone())
     }
 
+    /// The project already knows the branch. Only look up alternatives if
+    /// the user opens the picker, and don't let a pending folder replace it.
+    pub(crate) fn use_project(&mut self, repo: String, branch: String, cx: &mut Context<Self>) {
+        self._checking = Task::ready(());
+        self.offered = None;
+        self.reading = None;
+        self.branches = None;
+        self.open = None;
+        self.repo = repo;
+        self.branch = branch;
+        cx.notify();
+    }
+
     /// Offer what `folder` has, unless something else was chosen.
     pub fn offer_from(&mut self, folder: Option<PathBuf>, cx: &mut Context<Self>) {
         if folder == self.folder {

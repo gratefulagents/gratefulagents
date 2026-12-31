@@ -14,6 +14,7 @@ use runner_core::event::{
 use runner_core::github::{self, GitHub};
 use runner_core::model::ModelChoice;
 use runner_core::picture::{Picture, Pictures};
+use runner_core::project::{Action as ProjectAction, Project};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use runner_core::{setup, subagents};
 use tokio::sync::{mpsc, watch};
@@ -27,8 +28,8 @@ use crate::{
     LiveItem, LiveText, Loaded, LoginStatus, Message, MessageSubagent, MoveIn, MovedOut, NewRun,
     Pack, PushEnvironment, PushLogin, PushSetup, PushSignIn, Relay, Result, Run, Runner,
     RunnerSetup, Save, Saved, Server, Setup, SetupChange, SetupStatus, Status, Stop, SubagentName,
-    Unsend, Update, approved, catch_up, gone_from, message_to, moved_away, no_server, reachable,
-    repository, slack, title,
+    Unsend, Update, approved, catch_up, gone_from, message_to, moved_away, no_server, project,
+    reachable, repository, slack, title,
 };
 
 pub(crate) struct Memory {
@@ -57,6 +58,9 @@ struct State {
     limits: ByProvider<Option<Allowance>>,
     models: ByProvider<Vec<ModelChoice>>,
     runs: HashMap<String, Entry>,
+    /// A deleted run's token must never name another run.
+    retired: HashSet<String>,
+    projects: HashMap<String, Project>,
     automations: BTreeMap<String, Automation>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
@@ -101,6 +105,8 @@ impl Kept {
 
 struct Entry {
     run: Run,
+    worker: bool,
+    project_calls: HashMap<String, String>,
     turn_model: Option<(String, Option<String>)>,
     events: Vec<Event>,
     /// When each was saved, as far as a watch has seen them.
@@ -217,12 +223,16 @@ impl Memory {
         change: impl FnOnce(&mut Entry) -> Result<(T, Option<Launch>)>,
     ) -> Result<T> {
         let (value, launch) = change(self.shared.lock().entry(run)?)?;
+        self.changed(launch);
+        Ok(value)
+    }
+
+    fn changed(&self, launch: Option<Launch>) {
         self.shared.changes.send_replace(());
         if let Some(launch) = launch {
             // Fails only once the server is going away.
             let _ = self.launches.send(launch);
         }
-        Ok(value)
     }
 }
 
@@ -233,11 +243,15 @@ impl Shared {
 }
 
 impl State {
-    fn create(&mut self, new: NewRun, name: Option<String>) {
+    fn create(&mut self, new: NewRun, name: Option<String>) -> Result<&mut Entry> {
+        if self.runs.contains_key(&new.id) || self.retired.contains(&new.id) {
+            return Err(project::id_taken());
+        }
         let prompt = new.message();
         let run = Run {
             id: new.id.clone(),
             title: name.unwrap_or_else(|| title(&prompt.title())),
+            coordinator: false,
             repo: new.repo,
             branch: new.branch,
             model: new.model,
@@ -251,6 +265,8 @@ impl State {
         };
         let mut entry = Entry {
             run,
+            worker: false,
+            project_calls: HashMap::new(),
             turn_model: None,
             events: Vec::new(),
             times: Vec::new(),
@@ -267,11 +283,97 @@ impl State {
             woken: false,
         };
         entry.keep(new.images);
-        self.runs.insert(new.id, entry);
+        Ok(self.runs.entry(new.id).or_insert(entry))
     }
 
     fn entry(&mut self, run: &str) -> Result<&mut Entry> {
         self.runs.get_mut(run).ok_or_else(|| Error::not_found(run))
+    }
+
+    fn project(&self, run: &str) -> Result<Project> {
+        let entry = self.runs.get(run).ok_or_else(|| Error::not_found(run))?;
+        let key = project::key(&entry.run.repo)?;
+        Ok(self.projects.get(&key).cloned().unwrap_or_default())
+    }
+
+    fn edit_project(
+        &mut self,
+        key: String,
+        change: impl FnOnce(&mut Project) -> Result<()>,
+    ) -> Result<Project> {
+        let project = self.projects.entry(key).or_default();
+        change(project)?;
+        project
+            .id
+            .get_or_insert_with(|| uuid::Uuid::now_v7().to_string());
+        Ok(project.clone())
+    }
+
+    fn room(&self, key: &str) -> Result<()> {
+        let active = self
+            .runs
+            .values()
+            .filter(|entry| entry.worker && repository(&entry.run.repo) == key && entry.active());
+        project::room(active.count())
+    }
+
+    fn act(&mut self, runner: &Runner, call: project::Call) -> Result<(String, Option<Launch>)> {
+        let entry = self
+            .runs
+            .get(&runner.run)
+            .ok_or_else(|| Error::not_found(&runner.run))?;
+        entry.leads(runner)?;
+        if entry.stop {
+            return Err(Error::replaced());
+        }
+        let mut own = entry.run.clone();
+        if let Some((model, effort)) = &entry.turn_model {
+            own.model = model.clone();
+            own.effort = effort.clone();
+        }
+        let key = project::key(&own.repo).map_err(|_| project::unavailable())?;
+        call.check(&entry.events, own.coordinator)?;
+        if let Some(reply) = entry.project_calls.get(&call.call_id) {
+            return Ok((reply.clone(), None));
+        }
+        let (reply, launch) = match &call.action {
+            ProjectAction::Remember { text } => {
+                self.edit_project(key, |project| project::remember(project, text, &own.id))?;
+                ("Saved the decision.".to_owned(), None)
+            }
+            ProjectAction::Start { prompt } => {
+                self.room(&key)?;
+                let worker = self.create(project::worker(&own, prompt)?, None)?;
+                worker.worker = true;
+                (
+                    format!("Started run {}.", worker.run.id),
+                    worker.relaunch(false),
+                )
+            }
+            ProjectAction::Message { run, .. } | ProjectAction::Stop { run } => {
+                let target = self.runs.get(run).ok_or_else(project::unavailable)?;
+                project::target(&own, &target.run())?;
+                if let ProjectAction::Message { prompt, .. } = &call.action {
+                    let resume = target.run.status != Status::Running;
+                    if resume && !(target.worker && target.active()) {
+                        self.room(&key)?;
+                    }
+                    let target = self.entry(run)?;
+                    let launch = target.send(crate::checked(prompt.as_str().into())?)?;
+                    target.worker |= resume;
+                    (format!("Sent the message to run {run}."), launch)
+                } else {
+                    (
+                        format!("Asked run {run} to stop."),
+                        self.entry(run)?.cancel(),
+                    )
+                }
+            }
+        };
+        self.entry(&own.id)?
+            .project_calls
+            .insert(call.call_id, reply.clone());
+        Ok((reply, launch))
     }
 
     fn slack_version(&self, version: i64) -> Result<()> {
@@ -410,6 +512,41 @@ impl Entry {
             return Err(Error::replaced());
         }
         Ok(())
+    }
+
+    fn active(&self) -> bool {
+        matches!(self.run.status, Status::Running | Status::Asking)
+            || (self.waits != Waits::Over && !self.run.commands.is_empty())
+    }
+
+    fn send(&mut self, message: Message) -> Result<Option<Launch>> {
+        if moved_away(&self.events, Place::Cloud) {
+            return Err(gone_from(Place::Cloud));
+        }
+        self.inputs.push(message.event());
+        self.changes += 1;
+        self.keep(message.images);
+        self.touch();
+        Ok(if self.run.status != Status::Running {
+            self.resume(false)
+        } else {
+            None
+        })
+    }
+
+    fn cancel(&mut self) -> Option<Launch> {
+        match self.run.status {
+            Status::Running => self.stop = true,
+            Status::Asking => return self.resume(true),
+            _ if !self.run.commands.is_empty() && self.waits != Waits::Over => {
+                let stopped = stopped_by_user(&self.events, &self.run.commands);
+                self.events.extend(stopped);
+                self.waits = Waits::Over;
+                self.touch();
+            }
+            _ => {}
+        }
+        None
     }
 
     /// Mark the run running, with the runner that waits for it or else a
@@ -852,6 +989,7 @@ impl Server for Memory {
             let mut new = saved.spec.cloud_run()?;
             new.id = run.clone();
             let name = saved.spec.name.clone();
+            let launch = state.create(new, Some(name))?.relaunch(false);
             let recent = &mut state.automations.get_mut(&change.id).unwrap().recent;
             recent.insert(
                 0,
@@ -861,9 +999,8 @@ impl Server for Memory {
                     manual: true,
                 },
             );
-            state.create(new, Some(name));
-            drop(state);
-            return self.change(run, |entry| Ok(((), entry.relaunch(false))));
+            self.changed(launch);
+            return Ok(());
         }
         match change.apply(current, now())? {
             Some(saved) => {
@@ -876,18 +1013,59 @@ impl Server for Memory {
         Ok(())
     }
 
+    async fn project(&self, run: &str) -> Result<Project> {
+        self.shared.lock().project(run)
+    }
+
+    async fn save_project(&self, run: &str, update: project::Update) -> Result<Project> {
+        let mut state = self.shared.lock();
+        let key = project::key(&state.entry(run)?.run.repo)?;
+        state.edit_project(key, |project| update.apply(project))
+    }
+
+    async fn create_coordinator(&self, new: NewRun) -> Result<Run> {
+        let key = project::key(&new.repo)?;
+        let mut state = self.shared.lock();
+        if let Some(id) = state
+            .projects
+            .get(&key)
+            .and_then(|p| p.coordinator.as_ref())
+        {
+            if id != &new.id {
+                return Err(project::exists());
+            }
+            return Ok(state.runs[id].run());
+        }
+        let entry = state.create(new, Some(project::TITLE.into()))?;
+        entry.run.coordinator = true;
+        let launch = entry.relaunch(false);
+        let run = entry.run();
+        state.edit_project(key, |project| {
+            project.coordinator = Some(run.id.clone());
+            Ok(())
+        })?;
+        self.changed(launch);
+        Ok(run)
+    }
+
+    async fn project_action(&self, runner: &Runner, call: project::Call) -> Result<String> {
+        let mut state = self.shared.lock();
+        let (reply, launch) = state.act(runner, call)?;
+        self.changed(launch);
+        Ok(reply)
+    }
+
     async fn create_run(&self, new: NewRun) -> Result<Run> {
         let mut state = self.shared.lock();
         if let Some(entry) = state.runs.get(&new.id) {
+            if repository(&entry.run.repo) != repository(&new.repo) {
+                return Err(project::id_taken());
+            }
             return Ok(entry.run.clone());
         }
-        let id = new.id.clone();
-        state.create(new, None);
-        drop(state);
-        self.change(&id, |entry| {
-            let launch = entry.relaunch(false);
-            Ok((entry.run.clone(), launch))
-        })
+        let entry = state.create(new, None)?;
+        self.changed(entry.relaunch(false));
+        Ok(entry.run.clone())
     }
 
     async fn runs(&self) -> Result<Vec<Run>> {
@@ -913,6 +1091,7 @@ impl Server for Memory {
         let run = Run {
             id: id.clone(),
             title: title(&moved.title),
+            coordinator: false,
             repo: moved.repo,
             branch: moved.branch,
             model: moved.model,
@@ -926,6 +1105,8 @@ impl Server for Memory {
         };
         let mut entry = Entry {
             run: run.clone(),
+            worker: false,
+            project_calls: HashMap::new(),
             turn_model: None,
             times: vec![None; moved.events.len()],
             events: moved.events,
@@ -958,33 +1139,34 @@ impl Server for Memory {
     }
 
     async fn moved_out(&self, run: &str, moved: MovedOut) -> Result<()> {
-        self.change(run, |entry| {
-            entry.run.check_move_out()?;
-            let ended = Event::Moved {
-                to: Place::Mac,
-                left: moved.left,
-            };
-            if entry.events.len() == moved.seq + 1 && entry.events.last() == Some(&ended) {
-                return Ok(((), None));
-            }
-            if entry.run.status == Status::Asking {
-                return Err(Error::new(Code::Conflict, ANSWER_FIRST));
-            }
-            if entry.events.len() != moved.seq
-                || entry.run.status == Status::Running
-                || !entry.inputs.is_empty()
-            {
-                return Err(Error::new(
-                    Code::Conflict,
-                    "The run went on in the cloud while it moved. Move it again once it is done.",
-                ));
-            }
-            entry.events.push(ended);
-            entry.waits = Waits::Over;
-            entry.run.status = Status::Moved;
-            entry.touch();
-            Ok(((), None))
-        })
+        let mut state = self.shared.lock();
+        let entry = state.entry(run)?;
+        entry.run.check_move_out()?;
+        let ended = Event::Moved {
+            to: Place::Mac,
+            left: moved.left,
+        };
+        if entry.events.len() == moved.seq + 1 && entry.events.last() == Some(&ended) {
+            return Ok(());
+        }
+        if entry.run.status == Status::Asking {
+            return Err(Error::new(Code::Conflict, ANSWER_FIRST));
+        }
+        if entry.events.len() != moved.seq
+            || entry.run.status == Status::Running
+            || !entry.inputs.is_empty()
+        {
+            return Err(Error::new(
+                Code::Conflict,
+                "The run went on in the cloud while it moved. Move it again once it is done.",
+            ));
+        }
+        entry.events.push(ended);
+        entry.waits = Waits::Over;
+        entry.run.status = Status::Moved;
+        entry.touch();
+        self.changed(None);
+        Ok(())
     }
 
     async fn unmove(&self, run: &str) -> Result<()> {
@@ -998,6 +1180,7 @@ impl Server for Memory {
             ));
         }
         state.runs.remove(run);
+        state.retired.insert(run.to_owned());
         state.packs.remove(run);
         state.moved.retain(|_, id| id != run);
         drop(state);
@@ -1038,6 +1221,12 @@ impl Server for Memory {
         let Some(entry) = state.runs.remove(run) else {
             return Ok(());
         };
+        state.retired.insert(run.to_owned());
+        if let Some(project) = state.projects.get_mut(&repository(&entry.run.repo))
+            && project.coordinator.as_deref() == Some(run)
+        {
+            project.coordinator = None;
+        }
         for saved in state.automations.values_mut() {
             saved.recent.retain(|item| item.run != run);
         }
@@ -1075,17 +1264,7 @@ impl Server for Memory {
     }
 
     async fn send_message(&self, run: &str, message: Message) -> Result<()> {
-        self.change(run, |entry| {
-            if moved_away(&entry.events, Place::Cloud) {
-                return Err(gone_from(Place::Cloud));
-            }
-            entry.inputs.push(message.event());
-            entry.changes += 1;
-            entry.keep(message.images);
-            entry.touch();
-            let idle = entry.run.status != Status::Running;
-            Ok(((), if idle { entry.resume(false) } else { None }))
-        })
+        self.change(run, |entry| Ok(((), entry.send(message)?)))
     }
 
     async fn unsend(&self, run: &str, Unsend { at, text }: Unsend) -> Result<Option<Message>> {
@@ -1137,22 +1316,7 @@ impl Server for Memory {
     }
 
     async fn cancel_run(&self, run: &str) -> Result<()> {
-        self.change(run, |entry| match entry.run.status {
-            Status::Running => {
-                entry.stop = true;
-                Ok(((), None))
-            }
-            Status::Asking => Ok(((), entry.resume(true))),
-            _ => {
-                if !entry.run.commands.is_empty() && entry.waits != Waits::Over {
-                    let stopped = stopped_by_user(&entry.events, &entry.run.commands);
-                    entry.events.extend(stopped);
-                    entry.waits = Waits::Over;
-                    entry.touch();
-                }
-                Ok(((), None))
-            }
-        })
+        self.change(run, |entry| Ok(((), entry.cancel())))
     }
 
     async fn read_now(&self, run: &str) -> Result<()> {
@@ -1204,11 +1368,18 @@ impl Server for Memory {
 
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut state = self.shared.lock();
-        let github = state.github.clone();
-        let setup = state.kept.setup.is_some().then(|| state.kept.runner());
-        let entry = state.runs.get(&runner.run);
-        let repo = entry.map(|entry| repository(&entry.run.repo));
-        let environment = repo.and_then(|repo| state.environments.get(&repo).cloned());
+        let mut setup = state.kept.setup.is_some().then(|| state.kept.runner());
+        let run = &state.entry(&runner.run)?.run;
+        let repo = repository(&run.repo);
+        let (github, environment) = if run.coordinator {
+            setup = setup.map(RunnerSetup::instructions_only);
+            (None, None)
+        } else {
+            (state.github.clone(), state.environments.get(&repo).cloned())
+        };
+        let project = state.projects.get(&repo);
+        let project_notes =
+            (!repo.is_empty()).then(|| project.map(|p| p.notes.clone()).unwrap_or_default());
         let moved = state.packs.contains_key(&runner.run);
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
@@ -1227,6 +1398,7 @@ impl Server for Memory {
             github,
             setup,
             environment,
+            project_notes,
             moved,
         })
     }
@@ -1510,7 +1682,9 @@ impl Server for Memory {
     }
 
     async fn ask_work(&self, run: &str, work: Work) -> Result<Worked> {
-        self.shared.lock().entry(run).map(drop)?;
+        if self.shared.lock().entry(run)?.run.coordinator {
+            return Err(project::unavailable());
+        }
         let session = work.stops();
         let worked = self.work.ask(run, work).await?;
         if let (Some(session), Worked::Done) = (session, &worked) {

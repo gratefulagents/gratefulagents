@@ -33,6 +33,12 @@ pub const LIMITS: &str = "/v1/limits";
 pub const GITHUB_TOKEN: &str = "/v1/github/token";
 /// GET: the runs, newest activity first. POST [`crate::NewRun`]: the [`crate::Run`].
 pub const RUNS: &str = "/v1/runs";
+/// POST [`crate::NewRun`]: create the project conversation. Never fall back
+/// to starting a regular run on an older server.
+pub const COORDINATORS: &str = "/v1/coordinators";
+/// GET: [`runner_core::project::Project`]. PUT [`crate::project::Update`]:
+/// the project after saving its notes, if the version still matches.
+pub const PROJECT: &str = "/v1/runs/{run}/project";
 /// GET: the runs now, and again whenever one changes.
 pub const WATCH_RUNS: &str = "/v1/runs/watch";
 /// GET: the [`crate::Run`]. PATCH [`crate::ChangeRun`]: the same, changed.
@@ -86,9 +92,13 @@ pub const ENVIRONMENTS: &str = "/v1/environments";
 
 // A runner's, with its pod's token, for its own run only.
 
-/// GET: [`crate::Loaded`].
+pub(crate) const PROJECT_SUPPORT: &str = "project=1";
+
+/// GET: [`crate::Loaded`]. Only a runner that says `?project=1` can load a
+/// coordinator: an older one would treat it as an ordinary run.
 pub const RUNNER: &str = "/v1/runner/runs/{run}";
-/// POST [`crate::Save`]: [`crate::Saved`].
+/// POST [`crate::Save`]: [`crate::Saved`]. As for [`RUNNER`], a coordinator
+/// requires `?project=1`, including when taking the first prompt.
 pub const SAVE: &str = "/v1/runner/runs/{run}/save";
 /// GET: as [`IMAGE`].
 pub const RUNNER_IMAGE: &str = "/v1/runner/runs/{run}/images/{image}";
@@ -113,6 +123,8 @@ pub const RUNNER_MODELS: &str = "/v1/runner/runs/{run}/models";
 /// POST [`crate::MakeChange`]: [`crate::SetupStatus`], once the change the
 /// user allowed is made. Making it again changes nothing.
 pub const RUNNER_SETUP: &str = "/v1/runner/runs/{run}/setup";
+/// POST [`crate::project::Call`]: what came of the approved action, as text.
+pub const PROJECT_ACTION: &str = "/v1/runner/runs/{run}/project-action";
 /// Any method: passed on to the user's web server `{server}`, with what
 /// signs the user in to it, and its answer passed back.
 pub const RUNNER_MCP: &str = "/v1/runner/runs/{run}/mcp/{server}";

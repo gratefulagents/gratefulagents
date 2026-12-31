@@ -45,7 +45,14 @@ fn projects(runs: &[Listed]) -> Vec<Project<'_>> {
             Place::Here => &*run.source,
             Place::Cloud => run.source.split(" · ").next().unwrap_or(&run.source),
         };
-        match projects.iter_mut().find(|project| project.key == key) {
+        match projects.iter_mut().find(|project| {
+            let first = project.runs[0];
+            if let (Some((repo, _)), Some((other, _))) = (&first.repository, &run.repository) {
+                api::repository(repo) == api::repository(other)
+            } else {
+                first.id.place == run.id.place && project.key == key
+            }
+        }) {
             Some(project) => project.runs.push(run),
             None => projects.push(Project {
                 key,
@@ -190,6 +197,7 @@ impl App {
     ) -> impl IntoElement {
         let shown = self.shown.as_ref().map(|shown| shown.read(cx).run.clone());
         let shown = shown.filter(|_| self.page.is_none());
+        let opened = self.open_project(cx);
         let now = now();
         let groups: Vec<Group> = projects(&self.list)
             .into_iter()
@@ -197,13 +205,18 @@ impl App {
                 let key = SharedString::from(project.key.to_owned());
                 let folded = self.folded.contains(&key);
                 let most = self.listed_more.get(&key).copied().unwrap_or(FEW);
-                // One that works, or needs the user, is always listed.
+                let here = opened
+                    .as_ref()
+                    .is_some_and(|id| project.runs.iter().any(|run| run.id == *id));
+                // One that works, or needs the user, is always listed, as is
+                // the project's conversation.
                 let listed = |(at, run): &(usize, &Listed)| {
                     *at < most
+                        || run.coordinator
                         || matches!(run.status, Status::Running | Status::Asking)
                         || shown.as_ref() == Some(&run.id)
                 };
-                let runs: Vec<&Listed> = project
+                let mut runs: Vec<&Listed> = project
                     .runs
                     .iter()
                     .copied()
@@ -211,6 +224,8 @@ impl App {
                     .filter(listed)
                     .map(|(_, run)| run)
                     .collect();
+                // It stays on top, however long ago it was used.
+                runs.sort_by_key(|run| !run.coordinator);
                 let left = project.runs.len() - runs.len();
                 let mut items: Vec<SidebarMenuItem> = runs
                     .into_iter()
@@ -229,7 +244,7 @@ impl App {
                     );
                 }
                 Group {
-                    heading: self.render_project(&project, key, folded, cx),
+                    heading: self.render_project(&project, key, folded, here, cx),
                     menu: (!folded).then(|| SidebarMenu::new().gap(px(1.)).children(items)),
                 }
             })
@@ -258,7 +273,9 @@ impl App {
             None => run.title.clone(),
         };
         let marked = run.clone();
-        let (app, managed, plain) = (cx.entity().downgrade(), run.id.clone(), run.plain);
+        // Neither has a checkout that could go elsewhere.
+        let fixed = run.plain || run.coordinator;
+        let (app, managed) = (cx.entity().downgrade(), run.id.clone());
         let theme = cx.theme();
         let several = self.panes.on;
         // A thin line marks those in a pane.
@@ -272,6 +289,9 @@ impl App {
             .id(SharedString::from(run.id.id.clone()))
             .accessibility_label(how)
             .active(active)
+            .when(run.coordinator, |this| {
+                this.icon(Icon::new(Extra::MessagesSquare).xsmall())
+            })
             .when(asking, |this| {
                 this.text_color(theme.sidebar_accent_foreground)
             })
@@ -293,25 +313,34 @@ impl App {
                     true => panes::beside_menu(menu, &app, &managed),
                     false => menu,
                 };
-                manage::run_menu(menu, &app, &managed, plain)
+                manage::run_menu(menu, &app, &managed, fixed)
             })
             .suffix(move |_, cx| signs(&marked, now, cx))
     }
 
-    /// The name of a folder, which folds its runs away, and a way to start
-    /// another one in it.
+    /// Open a project, fold its runs away or start another one in it. `here`
+    /// is whether its page is what the window shows.
     fn render_project(
         &self,
         project: &Project,
         key: SharedString,
         folded: bool,
+        here: bool,
         cx: &mut Context<Self>,
     ) -> Draw {
         let name = SharedString::from(project.name.clone());
         let full = SharedString::from(project.key.to_owned());
         // Another one here is for the same folder, or for none as these are.
-        let here = project.runs.iter().find(|run| run.id.place == Place::Here);
-        let folder = here.map(|run| run.folder.clone());
+        let local = project.runs.iter().find(|run| run.id.place == Place::Here);
+        let folder = local.map(|run| run.folder.clone());
+        let anchor = project.runs[0];
+        let open = (!anchor.plain).then(|| anchor.id.clone());
+        // What is folded away must not hide that a run waits for the user.
+        let waiting = project.runs.iter().filter(|run| run.asks).count();
+        let waiting = (folded && waiting > 0).then(|| match waiting {
+            1 => SharedString::from("1 run needs you"),
+            _ => format!("{waiting} runs need you").into(),
+        });
         let (runs, new, hint) = match folder {
             Some(None) => (
                 "Runs without a folder".into(),
@@ -329,49 +358,97 @@ impl App {
         Rc::new(move |_, cx| {
             let theme = cx.theme();
             let (fold, start) = (app.clone(), app.clone());
+            let (show, open) = (app.clone(), open.clone());
             let (key, folder, full) = (key.clone(), folder.clone(), full.clone());
+            let waiting = waiting.clone();
+            // A project can be opened, so its name reads as one of the places.
+            let color = match (here, open.is_some()) {
+                (true, _) => theme.sidebar_accent_foreground,
+                (false, true) => theme.sidebar_foreground,
+                (false, false) => theme.muted_foreground,
+            };
+            let opens = open.is_some();
+            let fold_key = key.clone();
+            let collapse = move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
+                fold.update(cx, |this, cx| {
+                    if !this.folded.remove(&fold_key) {
+                        this.folded.insert(fold_key.clone());
+                    }
+                    cx.notify();
+                })
+                .ok();
+            };
             h_flex()
                 .group("project")
                 .h(px(26.))
                 .w_full()
                 .pr_2()
                 .gap_1()
+                .rounded(theme.radius)
+                .when(here, |row| row.bg(theme.sidebar_accent))
+                .when(opens, |row| {
+                    row.child(
+                        Button::new(SharedString::from(format!("fold-{full}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(if folded {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            })
+                            .accessibility_label(runs.clone())
+                            .tooltip(if folded { "Show runs" } else { "Hide runs" })
+                            .on_click(collapse.clone()),
+                    )
+                })
                 .child(
-                    h_flex()
-                        .id(SharedString::from(format!("project-{key}")))
-                        .role(Role::Button)
-                        .aria_label(runs.clone())
-                        .aria_expanded(!folded)
-                        .tab_index(0)
+                    Button::new(SharedString::from(format!("project-{key}")))
+                        .ghost()
+                        .xsmall()
+                        .accessibility_label(if opens {
+                            SharedString::from(format!("Open project: {name}"))
+                        } else {
+                            runs.clone()
+                        })
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .px(px(7.))
-                        .gap_1()
-                        .rounded(theme.radius)
-                        .border_1()
-                        .border_color(transparent_black())
-                        .text_size(theme::SMALL)
-                        .text_color(theme.muted_foreground)
-                        .cursor_pointer()
-                        .hover(|this| this.text_color(theme.sidebar_accent_foreground))
-                        .focus_visible(|this| this.border_color(theme.ring))
-                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
-                        .on_click(move |_, _, cx| {
-                            let key = key.clone();
-                            fold.update(cx, |this, cx| {
-                                if !this.folded.remove(&key) {
-                                    this.folded.insert(key);
-                                }
-                                cx.notify();
-                            })
-                            .ok();
+                        .px(px(2.))
+                        .tooltip(full.clone())
+                        .on_click(move |click, window, cx| {
+                            if let Some(run) = &open {
+                                show.update(cx, |this, cx| {
+                                    this.show_project(run, None, window, cx)
+                                })
+                                .ok();
+                            } else {
+                                collapse(click, window, cx);
+                            }
                         })
-                        .child(div().min_w_0().truncate().child(name.clone()))
-                        .when(folded, |this| {
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(theme::SMALL)
+                                .text_color(color)
+                                .when(opens, |this| this.font_medium())
+                                .child(name.clone()),
+                        )
+                        .when(folded && folder == Some(None), |this| {
                             this.child(Icon::new(IconName::ChevronRight).xsmall())
                         }),
                 )
+                .children(waiting.map(|words| {
+                    let label = words.clone();
+                    div()
+                        .id(SharedString::from(format!("waiting-{key}")))
+                        .flex_none()
+                        .role(Role::Status)
+                        .aria_label(label)
+                        .tooltip(move |window, cx| Tooltip::new(words.clone()).build(window, cx))
+                        .child(theme::dot(theme.warning))
+                }))
                 .children(folder.map(|folder| {
                     div()
                         .invisible()
@@ -619,6 +696,8 @@ mod tests {
             source: source.into(),
             plain: source == NO_FOLDER,
             folder: (place == Place::Here && source != NO_FOLDER).then_some(folder),
+            repository: None,
+            coordinator: false,
             workspace: None,
             worktree: None,
             model: String::new(),

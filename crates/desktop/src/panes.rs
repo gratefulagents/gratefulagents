@@ -973,7 +973,7 @@ impl App {
                     .child(close),
             );
         let (app, managed) = (cx.entity().downgrade(), run.clone());
-        let plain = listed.is_some_and(|run| run.plain);
+        let fixed = listed.is_some_and(|run| run.plain || run.coordinator);
         h_flex()
             .id("head")
             .group("head")
@@ -1039,7 +1039,7 @@ impl App {
                     )
                     .item(PopupMenuItem::new("Close the pane").on_click(to(App::close_pane)));
                 match &managed {
-                    Some(run) => run_menu(menu.separator(), &app, run, plain),
+                    Some(run) => run_menu(menu.separator(), &app, run, fixed),
                     None => menu,
                 }
             })

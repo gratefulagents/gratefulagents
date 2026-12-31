@@ -257,8 +257,8 @@ pub(crate) fn effort_menu(
     menu
 }
 
-/// Moving a run requires a repository at both ends.
-pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, plain: bool) -> PopupMenu {
+/// Only runs with a checkout can move.
+pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, fixed: bool) -> PopupMenu {
     let ask = |ask: fn(&mut App, RunId, &mut Window, &mut Context<App>)| {
         let (app, run) = (app.clone(), run.clone());
         move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
@@ -267,7 +267,7 @@ pub fn run_menu(menu: PopupMenu, app: &WeakEntity<App>, run: &RunId, plain: bool
         }
     };
     let moving = match run.place {
-        _ if plain => None,
+        _ if fixed => None,
         Place::Here => Some("Move to the cloud…"),
         Place::Cloud => Some("Move to this Mac…"),
     };
@@ -777,14 +777,15 @@ impl App {
 
     /// The menu beside the name of the run that is shown.
     pub(crate) fn render_run_menu(&self, run: &Listed, cx: &mut Context<Self>) -> AnyElement {
-        let (app, run, plain) = (cx.entity().downgrade(), run.id.clone(), run.plain);
+        let fixed = run.plain || run.coordinator;
+        let (app, run) = (cx.entity().downgrade(), run.id.clone());
         let button = Button::new("run-menu")
             .ghost()
             .small()
             .icon(theme::icon(IconName::Ellipsis, cx))
             .accessibility_label("Rename or delete this run")
             .tooltip("Rename or delete")
-            .dropdown_menu(move |menu, _, _| run_menu(menu, &app, &run, plain));
+            .dropdown_menu(move |menu, _, _| run_menu(menu, &app, &run, fixed));
         div().flex_none().child(button).into_any_element()
     }
 }
@@ -908,6 +909,8 @@ mod tests {
             source: "~/web".into(),
             plain: false,
             folder: Some("/code/web".into()),
+            repository: None,
+            coordinator: false,
             workspace: None,
             worktree: None,
             model: "gpt-test".into(),

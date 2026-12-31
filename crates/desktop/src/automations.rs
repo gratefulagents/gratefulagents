@@ -57,12 +57,15 @@ pub(crate) struct Page {
     main: WeakEntity<Main>,
     focus: FocusHandle,
     place: Place,
+    project: Option<Target>,
     list: Option<Vec<Automation>>,
     expanded: Option<String>,
     examples_open: bool,
     editor: Option<Editor>,
     confirming: Option<String>,
     busy: bool,
+    /// Whether to drop what was changed in the form.
+    discarding: bool,
     error: Option<SharedString>,
     load_error: Option<SharedString>,
     scroll: ScrollHandle,
@@ -93,10 +96,21 @@ fn location(target: &Target) -> String {
     }
 }
 
+/// The same in a project, whose name is already above.
+fn location_in_project(target: &Target) -> String {
+    match target {
+        Target::Empty => "No folder".into(),
+        Target::Folder { .. } => "In the folder".into(),
+        Target::Worktree { branch, .. } if branch == "HEAD" => "Separate copy".into(),
+        Target::Worktree { branch, .. } => format!("Separate copy from {branch}"),
+        Target::Repository { branch, .. } => format!("On {branch}"),
+    }
+}
+
 impl Page {
     pub fn new(
         main: &Entity<Main>,
-        app: &Main,
+        place: Place,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -125,13 +139,15 @@ impl Page {
         Self {
             main: main.downgrade(),
             focus,
-            place: app.place,
+            place,
+            project: None,
             list: None,
             expanded: None,
             examples_open: false,
             editor: None,
             confirming: None,
             busy: false,
+            discarding: false,
             error: None,
             load_error: None,
             scroll: ScrollHandle::new(),
@@ -142,6 +158,51 @@ impl Page {
 
     pub(crate) fn in_cloud(&self) -> bool {
         self.place == Place::Cloud
+    }
+
+    pub(crate) fn for_project(mut self, target: Target) -> Self {
+        self.project = Some(target);
+        self
+    }
+
+    /// Whether the form holds something that isn't saved.
+    pub(crate) fn unsaved(&self, cx: &App) -> bool {
+        self.editor.as_ref().is_some_and(|editor| editor.dirty(cx))
+    }
+
+    /// The column of this page. A project has its own title above, so there
+    /// this one is as small as those of the other tabs.
+    fn pane(
+        &self,
+        title: &'static str,
+        about: &'static str,
+        action: Option<Button>,
+        cx: &App,
+    ) -> Div {
+        if self.project.is_none() {
+            return settings::pane(title, about, action, cx);
+        }
+        v_flex()
+            .w_full()
+            .max_w(theme::COLUMN)
+            .mx_auto()
+            .px(px(28.))
+            .pt_3()
+            .pb_8()
+            .gap_5()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .min_h(px(28.))
+                            .gap_2()
+                            .justify_between()
+                            .child(div().text_sm().font_semibold().child(title))
+                            .children(action),
+                    )
+                    .child(theme::note(cx).child(about)),
+            )
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -173,6 +234,9 @@ impl Page {
                 this.busy = false;
                 match list {
                     Ok(mut list) => {
+                        if let Some(target) = &this.project {
+                            list.retain(|saved| crate::projects::same(target, &saved.spec.target));
+                        }
                         list.sort_by_key(|saved| saved.next_at.unwrap_or(i64::MAX));
                         this.list = Some(list);
                         this.load_error = None;
@@ -189,6 +253,7 @@ impl Page {
         self.error = None;
         self.confirming = None;
         self.editor = None;
+        self.discarding = false;
         self.scroll.set_offset(Point::default());
         self.focus.focus(window, cx);
         cx.notify();
@@ -206,9 +271,18 @@ impl Page {
         let client = app.cloud.client();
         let service = app.runs.service().clone();
         let editing = matches!(change.action, Action::Save { .. });
+        if let Some(target) = &self.project
+            && let Action::Save { spec } = &change.action
+            && !crate::projects::same(target, &spec.target)
+        {
+            self.error = Some("Choose this project, or use Automations in the sidebar to schedule work elsewhere.".into());
+            cx.notify();
+            return;
+        }
         let id = change.id.clone();
         self.reading = None;
         self.busy = true;
+        self.discarding = false;
         self.error = None;
         cx.notify();
         let saving = tokio::spawn(async move {
@@ -254,7 +328,7 @@ impl Page {
         };
         let app = main.read(cx);
         let spec = saved.map(|s| s.spec.clone()).unwrap_or_else(|| {
-            let target = match self.place {
+            let target = self.project.clone().unwrap_or_else(|| match self.place {
                 Place::Here => app
                     .folder
                     .as_deref()
@@ -272,7 +346,7 @@ impl Page {
                         Target::Repository { repo, branch }
                     }
                 }
-            };
+            });
             let model = match self.place {
                 Place::Here => app.runs.service().available_model(&app.model),
                 Place::Cloud => app.cloud.model_for_cloud(&app.model).unwrap_or(&app.model),
@@ -323,10 +397,11 @@ impl Page {
         v_flex()
             .gap_1()
             .child(div().text_sm().font_medium().child("Start from an example"))
-            .child(
-                theme::note(cx)
-                    .child("Choose one to edit the prompt, project and schedule before saving."),
-            )
+            .child(theme::note(cx).child(if self.project.is_some() {
+                "Choose one to edit the prompt and schedule before saving."
+            } else {
+                "Choose one to edit the prompt, project and schedule before saving."
+            }))
             .child(v_flex().mt_2().children(rows))
     }
 
@@ -483,12 +558,13 @@ impl Page {
                             .min_w_0()
                             .gap_1p5()
                             .child(theme::icon(IconName::Folder, cx))
-                            .child(
-                                theme::note(cx)
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(location(&spec.target)),
-                            ),
+                            .child(theme::note(cx).min_w_0().truncate().child(
+                                if self.project.is_some() {
+                                    location_in_project(&spec.target)
+                                } else {
+                                    location(&spec.target)
+                                },
+                            )),
                     ),
             )
             .children(saved.last_error.as_ref().map(|error| {
@@ -553,11 +629,17 @@ impl Page {
     }
 
     fn overview(&self, app: &Main, cx: &Context<Self>) -> Div {
-        let about = match self.place {
-            Place::Here => {
+        let about = match (self.place, self.project.is_some()) {
+            (Place::Here, true) => {
+                "Each one starts fresh runs in this project on this Mac, even with the app closed. After sleep, each catches up once."
+            }
+            (Place::Cloud, true) => {
+                "Your server starts fresh runs in this project on schedule, even when this Mac is off."
+            }
+            (Place::Here, false) => {
                 "Start a fresh run on this Mac, even with the app closed. After sleep, each automation catches up once."
             }
-            Place::Cloud => {
+            (Place::Cloud, false) => {
                 "Your server starts a fresh run on schedule, even when this Mac is off."
             }
         };
@@ -568,8 +650,8 @@ impl Page {
             .label("New automation")
             .disabled(self.busy || self.load_error.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.edit(None, None, window, cx)));
-        let mut parts = settings::pane("Automations", about, Some(new), cx);
-        if app.cloud.server.is_some() {
+        let mut parts = self.pane("Automations", about, Some(new), cx);
+        if self.project.is_none() && app.cloud.server.is_some() {
             parts = parts.child(
                 h_flex().child(
                     TabBar::new("automation-place")

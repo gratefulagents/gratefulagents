@@ -89,6 +89,12 @@ pub struct MoveOut {
 impl Run {
     /// A repository cloned during a run has no starting commit to pack against.
     pub fn check_move_out(&self) -> Result<()> {
+        if self.coordinator {
+            return Err(Error::new(
+                Code::Conflict,
+                "The project conversation stays in the cloud.",
+            ));
+        }
         if self.repo.is_empty() {
             return Err(Error::new(
                 Code::BadRequest,

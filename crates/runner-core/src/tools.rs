@@ -32,6 +32,7 @@ use crate::past;
 use crate::patch;
 use crate::picture::{self, Picture};
 use crate::plan;
+use crate::project;
 use crate::rules::{self, Rule};
 use crate::sandbox::{self, Sandbox};
 use crate::setup;
@@ -182,10 +183,19 @@ impl Question {
 }
 
 impl Tools {
+    pub(crate) fn coordinator(&self) -> bool {
+        self.setup.as_ref().is_some_and(|setup| setup.coordinator())
+    }
+
     /// What has to be allowed before running `call`, if anything, including
     /// a change to the gratefulagents setup, which only the user may allow.
     pub async fn asks(&self, call: &Call) -> Option<Question> {
         match (&self.setup, call.name.as_str()) {
+            (Some(setup), name) if project::is_action(name) => {
+                project::Action::for_run(call, setup.as_ref())
+                    .ok()
+                    .map(|action| action.question())
+            }
             (Some(setup), setup::CHANGE) => {
                 let question = setup::question(setup.as_ref(), call).await.ok()?;
                 Some(Question {
@@ -375,6 +385,17 @@ impl Tools {
             let why = halt.not_started(self.commands.are_a_subagents());
             return (ToolStatus::Interrupted, why.into(), Vec::new());
         }
+        if call.name == project::READ || project::is_action(&call.name) {
+            let result = self.project_tool(call, reach).await;
+            return match result {
+                Ok(output) => (ToolStatus::Ok, self.hide(output), Vec::new()),
+                Err(error) => (
+                    ToolStatus::Error,
+                    self.hide(format!("{error:#}")),
+                    Vec::new(),
+                ),
+            };
+        }
         if let (Some(setup), setup::SHOW | setup::CHANGE) = (&self.setup, call.name.as_str()) {
             // Never the reviewer: it does not answer for changes.
             let allowed = reach == Reach::Full;
@@ -410,6 +431,22 @@ impl Tools {
         let (status, output) =
             result.unwrap_or_else(|error| (ToolStatus::Error, format!("{error:#}")));
         (status, self.hide(output), pictures)
+    }
+
+    async fn project_tool(&self, call: &Call, reach: Reach) -> Result<String> {
+        let setup = self.setup.as_ref().context("No project in this run.")?;
+        if call.name == project::READ {
+            return setup
+                .project_notes()
+                .context("No project in this run.")?
+                .read(call);
+        }
+        let action = project::Action::for_run(call, setup.as_ref())?;
+        ensure!(
+            reach == Reach::Full && !self.commands.are_a_subagents(),
+            "This needs the user's approval."
+        );
+        setup.project_action(&call.id, &action).await
     }
 
     /// `output` without the GitHub token or the secrets, which a command can

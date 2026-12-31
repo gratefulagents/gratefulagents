@@ -10,6 +10,7 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
@@ -156,7 +157,7 @@ enum Row {
     Task(SharedString),
     /// What the user wrote to the run, passed on to a subagent.
     Wrote(SharedString),
-    Reply(Entity<TextViewState>),
+    Reply(Entity<TextViewState>, SharedString),
     /// The model's summary of its thinking before a reply.
     Thought(String),
     Tool(Box<Tool>),
@@ -225,6 +226,9 @@ impl EventEmitter<Undo> for Transcript {}
 pub struct Open(pub String);
 
 impl EventEmitter<Open> for Transcript {}
+
+pub struct SaveDecision(pub SharedString);
+impl EventEmitter<SaveDecision> for Transcript {}
 
 /// The agent just showed the page of this call.
 pub struct Showed(pub String);
@@ -391,7 +395,7 @@ impl Transcript {
                 self.hurried &= !self.waiting.is_empty();
             }
             Update::Live(Live::Text(text)) => match self.rows.last() {
-                Some(Row::Reply(reply)) if self.live => {
+                Some(Row::Reply(reply, _)) if self.live => {
                     reply.update(cx, |reply, cx| reply.push_str(&text, cx));
                     self.resized(self.rows.len() - 1, cx);
                 }
@@ -510,9 +514,10 @@ impl Transcript {
                 self.count(usage);
                 self.thought(&event::thinking(&native), cx);
                 // Keep the row the user is reading, now with its final text.
-                match self.rows.last() {
-                    Some(Row::Reply(reply)) if self.live && !text.is_empty() => {
+                match self.rows.last_mut() {
+                    Some(Row::Reply(reply, source)) if self.live && !text.is_empty() => {
                         reply.update(cx, |reply, cx| reply.set_text(&text, cx));
+                        *source = text.into();
                         self.live = false;
                         self.resized(self.rows.len() - 1, cx);
                     }
@@ -729,7 +734,7 @@ impl Transcript {
 
     fn push_reply(&mut self, text: &str, cx: &mut Context<Self>) {
         let reply = cx.new(|cx| TextViewState::markdown(text, cx));
-        self.push(Row::Reply(reply), cx);
+        self.push(Row::Reply(reply, text.to_owned().into()), cx);
     }
 
     /// Add the tokens of a model call. One the user stopped counts none.
@@ -1069,26 +1074,50 @@ impl Transcript {
             .py_1()
             .into_any_element(),
             Row::Thought(thought) => self.render_thought(at, thought, cx),
-            Row::Reply(reply) => div()
-                .py_2()
-                .text_size(theme::READING)
-                .line_height(relative(1.6))
-                .child(
-                    TextView::new(reply)
-                        .selectable(true)
-                        .stream_fade(self.live && at + 1 == self.rows.len())
-                        .style(reading(cx))
-                        // A page the agent read may have put a link there, so
-                        // none opens anything on this machine.
-                        .link(|link, _| is_web(&link.url).then(|| link.clone()))
-                        .code_block_actions(|code, _, _| {
-                            let code = code.code();
-                            Clipboard::new("copy-code")
-                                .accessibility_label("Copy the code")
-                                .value(code)
-                        }),
-                )
-                .into_any_element(),
+            Row::Reply(reply, text) => {
+                let row = div()
+                    .py_2()
+                    .text_size(theme::READING)
+                    .line_height(relative(1.6))
+                    .child(
+                        TextView::new(reply)
+                            .selectable(true)
+                            .stream_fade(self.live && at + 1 == self.rows.len())
+                            .style(reading(cx))
+                            // A page the agent read may have put a link there, so
+                            // none opens anything on this machine.
+                            .link(|link, _| is_web(&link.url).then(|| link.clone()))
+                            .code_block_actions(|code, _, _| {
+                                let code = code.code();
+                                Clipboard::new("copy-code")
+                                    .accessibility_label("Copy the code")
+                                    .value(code)
+                            }),
+                    );
+                if self.plain
+                    || self.of.is_some()
+                    || self.aside
+                    || self.live && at + 1 == self.rows.len()
+                {
+                    row.into_any_element()
+                } else {
+                    let owner = cx.entity().downgrade();
+                    let text = text.clone();
+                    row.id(("reply", at))
+                        .context_menu(move |menu, _, _| {
+                            let owner = owner.clone();
+                            let text = text.clone();
+                            menu.item(PopupMenuItem::new("Save as project decision…").on_click(
+                                move |_, _, cx| {
+                                    owner
+                                        .update(cx, |_, cx| cx.emit(SaveDecision(text.clone())))
+                                        .ok();
+                                },
+                            ))
+                        })
+                        .into_any_element()
+                }
+            }
             Row::Tool(tool) => match &tool.question {
                 Some(question) if setup::is_change(&tool.call.name) => {
                     setup::question(&tool.call, question, self.aside, cx)

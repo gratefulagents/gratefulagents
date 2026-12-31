@@ -10,6 +10,7 @@ use runner_core::connectors;
 use runner_core::event::Place;
 use runner_core::mcp::{self, Config, Server, Start};
 use runner_core::model::ModelChoice;
+use runner_core::project::{Action, Notes, Project};
 use runner_core::rules::Rule;
 use runner_core::setup::{self as agent, Change, Defaults, Schedule, Setup};
 use runner_core::skills::{self, Skill};
@@ -58,9 +59,12 @@ fn read_instructions(file: &Path) -> Result<Option<String>> {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct RunSetup {
     pub(crate) service: Service,
     pub(crate) run: crate::Run,
+    pub(crate) context: Option<Project>,
+    pub(crate) running: Arc<crate::Running>,
 }
 
 const NO_PROJECT: &str = "this run has no folder, so there is no project to allow a command in";
@@ -233,6 +237,18 @@ pub(crate) fn browse(page: String) {
 
 #[async_trait::async_trait]
 impl Setup for RunSetup {
+    fn coordinator(&self) -> bool {
+        self.run.coordinator
+    }
+
+    fn project_notes(&self) -> Option<&Notes> {
+        self.context.as_ref().map(|p| &p.notes)
+    }
+
+    async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {
+        self.dispatch(call_id, action).await
+    }
+
     async fn show(&self) -> Result<String> {
         let service = &self.service;
         let project = self.project();
@@ -366,6 +382,10 @@ impl Setup for RunSetup {
     }
 
     async fn change(&self, change: &Change, call_id: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.coordinator(),
+            "The project conversation can’t change your setup."
+        );
         let service = &self.service;
         match change {
             Change::Connect { name } => {
@@ -468,6 +488,9 @@ impl Setup for RunSetup {
     }
 
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
+        if self.coordinator() {
+            return Ok(None);
+        }
         let usable = self.service.usable(self.project(), self.run.folder());
         Ok(usable
             .into_iter()

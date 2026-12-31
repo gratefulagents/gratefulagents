@@ -101,6 +101,10 @@ impl Service {
     /// started from.
     pub(crate) async fn started(&self, run: &str) -> Result<(Run, Repo, Vec<Snapshot>, String)> {
         let run = self.0.db.run(run).await?.context("there is no such run")?;
+        ensure!(
+            !run.coordinator,
+            "The project conversation has no files to review."
+        );
         if let Some(worktree) = &run.worktree {
             let root = &worktree.root;
             ensure!(
@@ -177,6 +181,7 @@ impl Service {
         let runs = self.0.db.runs().await?;
         let other = runs.iter().find(|other| {
             other.id != run
+                && !other.coordinator
                 && other.status == Status::Running
                 && Path::new(&other.workspace).starts_with(top)
         });

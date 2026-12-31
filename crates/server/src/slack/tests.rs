@@ -835,6 +835,9 @@ async fn private_link_skips_old_answers_and_blocks_credentials() -> Result<()> {
             "gpt-test",
         ))
         .await?;
+    accept(&slack, dm("1.0", &format!("!link {}", run.id))).await?;
+    drain(&slack).await?;
+    assert!(slack.link(run.id.parse()?).await?.is_none());
     finish(&test.server, &run.id, 0, "Not for Slack").await?;
     accept(&slack, dm("1.1", &format!("!link {}", run.id))).await?;
     drain(&slack).await?;

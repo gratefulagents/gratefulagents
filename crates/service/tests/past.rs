@@ -22,6 +22,72 @@ fn search(id: &str, query: &str) -> Value {
 }
 
 #[tokio::test]
+async fn the_project_conversation_reads_reports_but_cannot_run_commands() -> anyhow::Result<()> {
+    let fixture = Thinking::new(|ask| {
+        if !ask.tools().contains(&"start_run") {
+            return if ask.knows("Keep a decision") && ask.results == 0 {
+                reply(&[call(
+                    "decision",
+                    "save_project_memory",
+                    json!({"text":"Use a queue."}),
+                )])
+            } else {
+                says("The webhook retries three times.")
+            };
+        }
+        match ask.results {
+            0 => reply(&[
+                call("list", "list_project_runs", json!({})),
+                search("find", "webhook retries"),
+            ]),
+            2 => reply(&[
+                call("read", "read_run", json!({"run":first_found(ask, "find")})),
+                call("edit", "shell", json!({"command":"touch unexpected"})),
+            ]),
+            _ => says("Three times."),
+        }
+    })
+    .await;
+    let app = &fixture.service;
+    let other = tempfile::tempdir()?;
+    let outside = app
+        .create_run(other.path(), "gpt-test", "Elsewhere")
+        .await?;
+    finished(app, &outside).await;
+    let done = fixture.start("Project conversation").await;
+    finished(app, &done).await;
+    let waiting = fixture.start("Keep a decision").await;
+    let events = common::settled(&fixture, &waiting).await;
+    assert!(matches!(
+        events.last(),
+        Some(runner_core::event::Event::Asked { .. })
+    ));
+    let run = app
+        .create_coordinator(fixture.workspace.path(), "gpt-test", "Collect reports")
+        .await?;
+    let updates = finished(app, &run).await;
+    let events = saved(&updates);
+    let (status, listed) = result(&events, "list");
+    assert_eq!(status, ToolStatus::Ok, "{listed}");
+    assert!(listed.contains(&done.id) && listed.contains(&waiting.id));
+    assert!(listed.contains("needs your answer"));
+    assert!(!listed.contains(&outside.id) && !listed.contains(&run.id));
+    assert!(
+        result(&events, "read")
+            .1
+            .contains("The webhook retries three times.")
+    );
+    assert_eq!(result(&events, "edit").0, ToolStatus::Error);
+    assert!(!fixture.workspace.path().join("unexpected").exists());
+    let requests = fixture.brain.asked(&Who::Agent);
+    let tools = requests.last().unwrap().tools();
+    assert!(tools.contains(&"message_run") && tools.contains(&"stop_run"));
+    assert!(!tools.contains(&"shell") && !tools.contains(&"change_setup"));
+    assert!(fixture.brain.asked(&Who::Reviewer).is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_agent_looks_back_in_the_other_runs_of_its_folder() {
     let fixture = Thinking::new(|ask| match ask.results {
         _ if !ask.knows("How often") => says("The webhook retries three times."),
@@ -95,6 +161,18 @@ async fn a_run_without_a_folder_is_in_no_project() {
     let plain = service.create_plain_run("gpt-test", "Is the teapot red?");
     let plain = plain.await.unwrap();
     finished(service, &plain).await;
+    assert!(service.project(&plain.id).await.is_err());
+    assert!(
+        service
+            .save_project(&plain.id, 0, &Default::default())
+            .await
+            .is_err()
+    );
+    assert!(
+        !fixture.brain.asked(&Who::Agent)[1]
+            .tools()
+            .contains(&"save_project_memory")
+    );
 
     // It sees neither of them, nor does one in a folder see it.
     let looks = service.create_plain_run("gpt-test", "Look around");

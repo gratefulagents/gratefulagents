@@ -689,8 +689,7 @@ impl App {
             .child(item(theme::icon(icon, cx), place, cx))
             .child(item(theme::icon(sign, cx), folder, cx))
             .children(branch.map(|branch| item(theme::icon(Extra::GitBranch, cx), branch, cx)))
-            // Nobody keeps track of them without a folder.
-            .children((!run.plain).then_some(changes))
+            .children((!run.plain && !run.coordinator).then_some(changes))
     }
 
     fn render_pulls(&self, cx: &gpui_kit::App) -> Option<Div> {

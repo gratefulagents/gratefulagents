@@ -32,6 +32,8 @@ use tokio::time::timeout;
 
 const TASK: &str = "Fix addition and run the test";
 const TEST: &str = "rustc --test add.rs -o test-add && ./test-add";
+const PATCH: &str =
+    "*** Begin Patch\n*** Update File: add.rs\n@@\n-    a - b\n+    a + b\n*** End Patch";
 const WAIT: Duration = Duration::from_secs(30);
 /// In place of Tailscale. Says how it is with what is in the file beside it, and
 /// does as it is told unless there is another one.
@@ -133,8 +135,6 @@ fn certified(door: &Door, names: &[&str]) -> Result<()> {
 
 /// What the model says to [`TASK`].
 fn fixes() -> Vec<MockHttpResponse> {
-    let patch =
-        "*** Begin Patch\n*** Update File: add.rs\n@@\n-    a - b\n+    a + b\n*** End Patch";
     vec![
         call("read", "read_file", json!({"path": "add.rs"})),
         call(
@@ -142,7 +142,7 @@ fn fixes() -> Vec<MockHttpResponse> {
             "shell",
             json!({"command": TEST, "description": "Reproduce the failure"}),
         ),
-        call("fix", "apply_patch", json!({"patch": patch})),
+        call("fix", "apply_patch", json!({"patch": PATCH})),
         call(
             "test",
             "shell",
@@ -150,6 +150,18 @@ fn fixes() -> Vec<MockHttpResponse> {
         ),
         testing::says("Fixed `add` in `add.rs`. The addition test passed."),
         testing::says("This is an offline test run."),
+    ]
+}
+
+/// A conversation that suggests one run. Both then say the same, as either can
+/// be first, and one more message has the run edit its copy.
+fn coordinates() -> Vec<MockHttpResponse> {
+    vec![
+        call("start", "start_run", json!({"prompt": "Check addition"})),
+        testing::says("Done."),
+        testing::says("Done."),
+        call("fix", "apply_patch", json!({"patch": PATCH})),
+        testing::says("Fixed `add` in `add.rs`."),
     ]
 }
 
@@ -974,6 +986,170 @@ impl Window {
         Ok(())
     }
 
+    /// The three parts of a project: what its runs are told, what runs by
+    /// itself, and a conversation whose run is allowed, works and is reviewed.
+    async fn projects(&mut self, service: &Service) -> Result<()> {
+        let mut runs = service.watch_runs();
+        let seed = listed(&mut runs, "Inspect the project").await?;
+        let open = r#""label:Open project: calculator""#;
+        let overview = r#""label:Project: Overview""#;
+        let context = r#""label:Project: Context""#;
+        let schedules = r#""label:Project: Automations""#;
+        let brief = r#""label:Project brief""#;
+        self.send("appearance light").await?;
+        self.send("resize 1120 825").await?;
+        self.click(open).await?;
+        self.wait(r#""label:Project message""#).await?;
+        self.send("wait 200").await?;
+        self.capture("overview").await?;
+
+        self.click(context).await?;
+        self.click(brief).await?;
+        self.send(r#"type "Keep the calculator small.""#).await?;
+        self.click(r#""label:New reference""#).await?;
+        self.send("type add.rs").await?;
+        self.click("id:add-reference").await?;
+        self.wait(r#""label:Remove add.rs""#).await?;
+        self.click("id:add-decision").await?;
+        self.click(r#""label:Decision 1""#).await?;
+        self.send(r#"type "Use integers for addition.""#).await?;
+        self.click("id:save-project").await?;
+        while service.project(&seed.id).await?.version == 0 {
+            self.send("wait 50").await?;
+        }
+        let notes = service.project(&seed.id).await?.notes;
+        ensure!(
+            notes.brief == "Keep the calculator small."
+                && notes.pins == ["add.rs"]
+                && notes.decisions[0].text == "Use integers for addition.",
+            "{notes:?}"
+        );
+        self.wait(context).await?;
+        self.capture("context").await?;
+
+        // What isn't saved is still there after a look at another page.
+        self.click(brief).await?;
+        self.send("key secondary-a").await?;
+        self.send(r#"type "Round to cents.""#).await?;
+        self.click("label:Automations").await?;
+        self.click(open).await?;
+        self.click(r#""label:Project: Context, unsaved changes""#)
+            .await?;
+        self.wait(brief).await?;
+        let found = self.send(&format!("find {brief}")).await?;
+        ensure!(
+            found["elements"][0]["value"] == "Round to cents.",
+            "{found}"
+        );
+        self.click("id:discard-project").await?;
+        self.wait("id:confirm-discard").await?;
+        self.capture("unsaved").await?;
+        self.click("id:confirm-discard").await?;
+        self.wait(context).await?;
+        ensure!(service.project(&seed.id).await?.notes == notes);
+
+        self.click(schedules).await?;
+        self.wait("id:new-automation").await?;
+        self.capture("schedules").await?;
+        self.click("id:new-automation").await?;
+        self.click("label:Name").await?;
+        self.send(r#"type "Weekly check""#).await?;
+        self.wait(r#""label:Project: Automations, unsaved changes""#)
+            .await?;
+        self.capture("new-schedule").await?;
+        self.click("label:Automations").await?;
+        self.click(open).await?;
+        self.click(r#""label:Project: Automations, unsaved changes""#)
+            .await?;
+        let name = self.send("find label:Name").await?;
+        ensure!(name["elements"][0]["value"] == "Weekly check", "{name}");
+        self.click("id:cancel-automation").await?;
+        self.click("id:discard-automation").await?;
+        self.wait("id:new-automation").await?;
+        ensure!(service.automations().await?.is_empty());
+
+        // A key isn't sent before the user has been told.
+        self.click(overview).await?;
+        self.click(r#""label:Project message""#).await?;
+        self.send(&format!("type \"Use ghp_{}\"", "a".repeat(36)))
+            .await?;
+        self.wait("id:start-coordinator").await?;
+        self.send("key enter").await?;
+        // The driver sees the button inside the alert, not its container.
+        self.wait("label:Dismiss").await?;
+        self.capture("secret").await?;
+        ensure!(service.project(&seed.id).await?.coordinator.is_none());
+        self.send("key secondary-a").await?;
+        self.send(r#"type "Ask a new run to check addition.""#)
+            .await?;
+        self.count("label:Dismiss", 0).await?;
+        self.click("id:start-coordinator").await?;
+        let lead = listed(&mut runs, "Project conversation").await?;
+        self.wait("id:allow-start").await?;
+        self.count("id:always-start", 0).await?;
+        self.capture("proposed").await?;
+
+        // The project says that it waits, and leads back to the question.
+        self.click(open).await?;
+        self.wait(r#""label:Project: Overview, 1 run needs you""#)
+            .await?;
+        self.wait("id:open-coordinator").await?;
+        self.capture("needs-you").await?;
+        self.click("id:open-coordinator").await?;
+        self.click("id:allow-start").await?;
+        let worker = listed(&mut runs, "Check addition").await?;
+        ensure!(worker.worktree.is_some() && worker.folder() == seed.folder());
+        // Both have to be over before the model is asked for the edit, as its
+        // replies come in order.
+        let mut talk = service.watch_run(&lead.id, 0);
+        until(&mut talk, "the conversation to rest", saved(over)).await?;
+        let mut work = service.watch_run(&worker.id, 0);
+        until(&mut work, "the first check", saved(over)).await?;
+        ensure!(service.project(&worker.id).await?.coordinator == Some(lead.id));
+        service.send_message(&worker.id, "Fix it").await?;
+        until(&mut work, "the edit", saved(calls)).await?;
+        until(&mut work, "the fix", saved(over)).await?;
+        let add = |run: &Run| std::fs::read_to_string(Path::new(&run.workspace).join("add.rs"));
+        ensure!(add(&worker)?.contains("a + b") && add(&seed)?.contains("a - b"));
+
+        // Its changes were read, so it asks for a review.
+        self.click(open).await?;
+        self.wait(&format!("id:project-run-{}", worker.id)).await?;
+        let review = format!("id:review-{}", worker.id);
+        self.wait(&review).await?;
+        self.capture("workers").await?;
+        self.click(&review).await?;
+        self.wait(r#""label:Show the conversation""#).await?;
+        self.send("wait 250").await?;
+        self.capture("review").await?;
+
+        self.send("appearance dark").await?;
+        self.click(open).await?;
+        self.wait(&review).await?;
+        self.send("wait 250").await?;
+        self.capture("workers-dark").await?;
+        self.click(context).await?;
+        self.wait(brief).await?;
+        self.capture("context-dark").await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 250").await?;
+        self.capture("context-small").await?;
+        self.click(schedules).await?;
+        self.wait("id:new-automation").await?;
+        self.capture("schedules-small").await?;
+        self.send("appearance light").await?;
+        self.click(overview).await?;
+        self.wait("id:open-coordinator").await?;
+        self.send("wait 250").await?;
+        self.capture("workers-small").await?;
+        self.click("id:open-coordinator").await?;
+        self.wait("role:multilinetextinput").await?;
+        // It has no files of its own.
+        self.count("id:changes", 0).await?;
+        self.capture("conversation-small").await?;
+        Ok(())
+    }
+
     async fn automations(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.click("label:Automations").await?;
@@ -1051,6 +1227,29 @@ impl Window {
         self.wait(r#""label:Weekly release notes""#).await?;
         ensure!(service.automations().await?.is_empty());
         ensure!(server.client().automations().await?.len() == 1);
+
+        // Both the local folder and the cloud repository are named calculator.
+        self.click(r#""label:Open project: example.invalid/calculator""#)
+            .await?;
+        self.click(r#""label:Project: Context""#).await?;
+        self.click(r#""label:Project brief""#).await?;
+        self.send(r#"type "Check rounding in the cloud.""#).await?;
+        self.send("key secondary-s").await?;
+        let client = server.client();
+        while client.project(&run.id).await?.version == 0 {
+            self.send("wait 50").await?;
+        }
+        ensure!(client.project(&run.id).await?.notes.brief == "Check rounding in the cloud.");
+        self.click(r#""label:Project: Automations""#).await?;
+        self.wait(&format!("id:result-{}", run.id)).await?;
+        self.capture("cloud-project-schedule").await?;
+        self.click(r#""label:Project: Overview""#).await?;
+        self.wait(&format!("id:project-run-{}", run.id)).await?;
+        self.capture("cloud-project").await?;
+        self.click("id:project-new-run").await?;
+        self.wait(r#""label:Repository: example.invalid/calculator""#)
+            .await?;
+        self.wait(r#""label:Branch: main""#).await?;
         Ok(())
     }
 
@@ -1354,6 +1553,12 @@ async fn settings() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; edit private notes and approve a separate worker"]
+async fn projects() -> Result<()> {
+    drive(Exercise::Projects).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; edit a schedule and run it in a clean copy"]
 async fn automations() -> Result<()> {
     drive(Exercise::Automations).await
@@ -1422,6 +1627,7 @@ enum Exercise {
     Import,
     Skills,
     Settings,
+    Projects,
     Automations,
     CloudAutomations,
     Queue,
@@ -1443,6 +1649,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Queue => holds(),
         Exercise::Panes => several(),
         Exercise::Plain => writes(),
+        Exercise::Projects => coordinates(),
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
         Exercise::Pulls => vec![
@@ -1583,6 +1790,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             }
             Some(server) => window.settings(server, &service).await,
             None if matches!(exercise, Exercise::Import) => window.import(&service, &folder).await,
+            None if matches!(exercise, Exercise::Projects) => window.projects(&service).await,
             None if matches!(exercise, Exercise::Automations) => {
                 window.automations(&service, &folder).await
             }

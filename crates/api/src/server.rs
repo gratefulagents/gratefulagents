@@ -18,6 +18,7 @@ use runner_core::github::GitHub;
 use runner_core::model::ModelChoice;
 use runner_core::past::{self, About, Look};
 use runner_core::picture::Picture;
+use runner_core::project::Project;
 use runner_core::{Provider, RejectedToken};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -32,7 +33,7 @@ use crate::{
     MoveOut, MovedOut, NewRun, NextWork, Pack, Packed, PushEnvironment, PushGitHub, PushLogin,
     PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, STOP_POLL, Save, Saved,
     SetupChange, SetupStatus, Status, Stop, StopSubagent, Unsend, Update, WAKE_TIME, checked,
-    gone_from, moved_away, repository, routes, setup, slack,
+    gone_from, moved_away, project, repository, routes, setup, slack,
 };
 
 /// What a server says to a route, or a method on one, that it does not have.
@@ -163,6 +164,15 @@ pub trait Server: Send + Sync + 'static {
         change: automation::Change,
     ) -> impl Future<Output = Result<()>> + Send;
 
+    /// Only a run with a repository identifies a project.
+    fn project(&self, run: &str) -> impl Future<Output = Result<Project>> + Send;
+    fn save_project(
+        &self,
+        run: &str,
+        update: project::Update,
+    ) -> impl Future<Output = Result<Project>> + Send;
+    /// Start a new project conversation, never promote an existing run.
+    fn create_coordinator(&self, new: NewRun) -> impl Future<Output = Result<Run>> + Send;
     /// Save `new`, already checked, with its prompt waiting for its agent,
     /// and start its first runner. If a run with its id exists, return that.
     fn create_run(&self, new: NewRun) -> impl Future<Output = Result<Run>> + Send;
@@ -246,6 +256,17 @@ pub trait Server: Send + Sync + 'static {
     fn load(&self, runner: &Runner) -> impl Future<Output = Result<Loaded>> + Send;
     /// The run that `runner` is in charge of.
     fn leads(&self, runner: &Runner) -> impl Future<Output = Result<Run>> + Send;
+    /// Candidates for looking back, before matching the repository. Leave
+    /// out runs linked to Slack, and return none for a linked caller.
+    fn for_look_back(&self, _run: &str) -> impl Future<Output = Result<Vec<Run>>> + Send {
+        self.runs()
+    }
+    /// Check the user's approval and make the change once, in the same step.
+    fn project_action(
+        &self,
+        runner: &Runner,
+        call: project::Call,
+    ) -> impl Future<Output = Result<String>> + Send;
     /// Apply `save`, already checked, by the rule in the crate's comment.
     fn save(&self, runner: &Runner, save: Save) -> impl Future<Output = Result<Saved>> + Send;
     /// Show `live` to watchers if it follows the run's last event. It may be
@@ -410,6 +431,8 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
             get(automations::<S>).post(change_automation::<S>),
         )
         .route(routes::RUNS, get(runs::<S>).post(create_run::<S>))
+        .route(routes::COORDINATORS, post(create_coordinator::<S>))
+        .route(routes::PROJECT, get(project::<S>).put(save_project::<S>))
         .route(routes::WATCH_RUNS, get(watch_runs::<S>))
         .route(
             routes::RUN,
@@ -432,6 +455,7 @@ pub fn router<S: Server>(server: Arc<S>) -> Router {
         .route(routes::STOP, get(stopped::<S>))
         .route(routes::NEXT, post(next::<S>))
         .route(routes::LOOK_BACK, post(look_back::<S>))
+        .route(routes::PROJECT_ACTION, post(project_action::<S>))
         .route(routes::SETUP, get(setup::<S>).put(push_setup::<S>))
         .route(
             routes::SETUP_CHANGES,
@@ -601,6 +625,31 @@ async fn runs<S: Server>(State(server): Shared<S>, _: User) -> Result<Response> 
     Ok(ok(&server.runs().await?))
 }
 
+async fn project<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+) -> Result<Response> {
+    Ok(ok(&server.project(&run).await?))
+}
+
+async fn save_project<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    RunId(run): RunId,
+    Json(update): Json<project::Update>,
+) -> Result<Response> {
+    Ok(ok(&server.save_project(&run, update).await?))
+}
+
+async fn create_coordinator<S: Server>(
+    State(server): Shared<S>,
+    _: User,
+    Json(new): Json<NewRun>,
+) -> Result<Response> {
+    Ok(ok(&server.create_coordinator(new.checked()?).await?))
+}
+
 async fn create_run<S: Server>(
     State(server): Shared<S>,
     _: User,
@@ -720,15 +769,48 @@ async fn stop_subagent<S: Server>(
     Ok(ok(&Empty {}))
 }
 
-async fn load<S: Server>(State(server): Shared<S>, Own(runner): Own) -> Result<Response> {
+/// Old pods ignore new fields. A regular run can never become a coordinator,
+/// so this check need not hold the lock through the load or save.
+async fn check_pod(server: &impl Server, run: &str, uri: &axum::http::Uri) -> Result<()> {
+    if uri.query() == Some(routes::PROJECT_SUPPORT) {
+        return Ok(());
+    }
+    if server.run(run).await.map_err(deleted)?.coordinator {
+        return Err(Error::new(
+            Code::Conflict,
+            "Update the cloud runner to use the project conversation.",
+        ));
+    }
+    Ok(())
+}
+
+async fn load<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    uri: axum::http::Uri,
+) -> Result<Response> {
+    check_pod(server.as_ref(), &runner.run, &uri).await?;
     Ok(ok(&server.load(&runner).await.map_err(deleted)?))
+}
+
+async fn project_action<S: Server>(
+    State(server): Shared<S>,
+    Own(runner): Own,
+    Json(call): Json<project::Call>,
+) -> Result<Response> {
+    Ok(ok(&server
+        .project_action(&runner, call)
+        .await
+        .map_err(deleted)?))
 }
 
 async fn save<S: Server>(
     State(server): Shared<S>,
     Own(runner): Own,
+    uri: axum::http::Uri,
     Json(save): Json<Save>,
 ) -> Result<Response> {
+    check_pod(server.as_ref(), &runner.run, &uri).await?;
     save.change.check()?;
     let saved: Saved = server.save(&runner, save).await.map_err(deleted)?;
     Ok(ok(&saved))
@@ -789,7 +871,7 @@ async fn look_back<S: Server>(
 ) -> Result<Response> {
     let own = server.leads(&runner).await.map_err(deleted)?;
     let repo = repository(&own.repo);
-    let runs = server.runs().await?.into_iter();
+    let runs = server.for_look_back(&own.id).await?.into_iter();
     // Those without a repository are about no project, so not about the same.
     let others = runs
         .filter(|run| !own.repo.is_empty() && run.id != own.id && repository(&run.repo) == repo);
@@ -797,7 +879,11 @@ async fn look_back<S: Server>(
         .map(|run| About {
             id: run.id,
             title: run.title,
-            status: format!("{:?}", run.status).to_lowercase(),
+            status: if run.asks.is_some() || run.status == Status::Asking {
+                "needs your answer".into()
+            } else {
+                format!("{:?}", run.status).to_lowercase()
+            },
             updated_at: run.updated_at,
         })
         .collect();

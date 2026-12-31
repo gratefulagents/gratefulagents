@@ -45,8 +45,12 @@ pub struct Listed {
     pub source: String,
     /// The run started in its own empty folder, without an attached project.
     pub plain: bool,
+    /// A project conversation has no files to review or move.
+    pub coordinator: bool,
     /// The folder of a run here. None if the user chose none.
     pub folder: Option<PathBuf>,
+    /// The cloud checkout, before shortening the URL for display.
+    pub repository: Option<(String, String)>,
     /// Where its agent works, which is in a copy of that folder if it has one,
     /// and in an empty one of its own without a folder.
     pub workspace: Option<PathBuf>,
@@ -660,7 +664,9 @@ fn listed_here(run: &service::Run) -> Listed {
         title: run.title.clone(),
         source: folder.map_or(NO_FOLDER.into(), crate::app::short),
         plain: run.plain,
+        coordinator: run.coordinator,
         folder: folder.map(Path::to_owned),
+        repository: None,
         workspace: Some(run.workspace.clone().into()),
         worktree: run.worktree.clone(),
         model: run.model.clone(),
@@ -703,7 +709,9 @@ fn listed_in_cloud(run: &api::Run) -> Listed {
             format!("{repo} · {}", run.branch)
         },
         plain: run.repo.is_empty(),
+        coordinator: run.coordinator,
         folder: None,
+        repository: (!run.repo.is_empty()).then(|| (run.repo.clone(), run.branch.clone())),
         workspace: None,
         worktree: None,
         model: run.model.clone(),

@@ -210,6 +210,72 @@ async fn gone(path: &Path) {
 }
 
 #[tokio::test]
+async fn a_project_worker_starts_only_after_approval_in_a_fresh_copy_of_head() -> anyhow::Result<()>
+{
+    let start = reply(json!({
+        "type":"function_call", "id":"fc_copy", "call_id":"copy", "name":"start_run",
+        "arguments":json!({"prompt":"Check the login"}).to_string(), "status":"completed"
+    }));
+    let fixture = Fixture::new([start]).await;
+    let app = &fixture.service;
+    let web = fixture.web();
+    let head = git(&web, "rev-parse HEAD");
+    write(web.join("README.md"), "still editing");
+    write(web.join(".env"), "local");
+    write(web.join(".worktreeinclude"), ".env\n");
+    let lead = app
+        .create_coordinator(&web, "gpt-test", "Start a worker")
+        .await?;
+    assert_eq!(fixture.over(&lead).await.status, Status::Asking);
+    assert!(fixture.copies().is_empty());
+    let notes = runner_core::project::Notes {
+        brief: "Preserve old links.".into(),
+        ..Default::default()
+    };
+    let project = app.save_project(&lead.id, 0, &notes).await?;
+    app.set_run_effort(&lead.id, "high").await?;
+    app.answer(&lead.id, "copy", runner_core::event::Answer::Once)
+        .await?;
+    assert_eq!(fixture.over(&lead).await.status, Status::Done);
+    let runs = app.watch_runs().recv().await.unwrap();
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    let worker = runs.iter().find(|r| r.id != lead.id).unwrap();
+    assert_eq!(fixture.over(worker).await.status, Status::Done);
+    assert_eq!(worker.title, "Check the login");
+    assert_eq!(worker.model, lead.model);
+    assert_eq!(worker.effort.as_deref(), Some("high"));
+    assert_eq!(worker.folder(), Some(web.as_path()));
+    assert_eq!(app.project(&worker.id).await?, project);
+    let made = worktree(worker);
+    assert_eq!(made.start, head);
+    assert!(!made.changes);
+    let copy = Path::new(&worker.workspace);
+    assert_ne!(copy, web);
+    assert_eq!(read(copy.join("README.md")), "one\n");
+    assert!(!copy.join(".env").exists());
+    assert_eq!(read(web.join("README.md")), "still editing");
+    let requests = fixture.http.requests();
+    let worker_request = requests
+        .iter()
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap())
+        .find(|r| {
+            r["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "shell")
+        })
+        .unwrap();
+    assert!(worker_request.to_string().contains(&notes.brief));
+    assert!(
+        !worker_request["input"]
+            .to_string()
+            .contains("Start a worker")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_automation_in_a_copy_uses_the_original_repository() {
     let arguments = json!({
         "change":"create_automation", "name":"Tests", "prompt":"Run the tests.",

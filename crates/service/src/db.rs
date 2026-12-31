@@ -30,6 +30,8 @@ pub struct Run {
     /// made for this run.
     #[serde(default)]
     pub plain: bool,
+    #[serde(default)]
+    pub coordinator: bool,
     pub model: String,
     /// How hard its model thinks, or None for as it does by default.
     pub effort: Option<String>,
@@ -255,6 +257,7 @@ impl Db {
             workspace: new.workspace.to_owned(),
             worktree: new.worktree.cloned(),
             plain: new.plain,
+            coordinator: false,
             model: new.model.to_owned(),
             effort: new.effort.map(Into::into),
             status: Status::Running,
@@ -327,6 +330,7 @@ impl Db {
             workspace: workspace.to_owned(),
             worktree: worktree.cloned(),
             plain: false,
+            coordinator: false,
             model: arriving.model.clone(),
             effort: arriving.effort.clone(),
             status: Status::Done,
@@ -481,9 +485,17 @@ impl Db {
     }
 
     pub async fn run(&self, run: &str) -> Result<Option<Run>> {
+        let mut connection = self.0.acquire().await?;
+        Self::run_in(&mut connection, run).await
+    }
+
+    pub(crate) async fn run_in(
+        connection: &mut SqliteConnection,
+        run: &str,
+    ) -> Result<Option<Run>> {
         let row = sqlx::query("SELECT * FROM runs WHERE id = $1")
             .bind(run)
-            .fetch_optional(&self.0)
+            .fetch_optional(connection)
             .await?;
         row.as_ref().map(read_run).transpose()
     }
@@ -495,6 +507,20 @@ impl Db {
             .iter()
             .map(read_run)
             .collect()
+    }
+
+    pub(crate) async fn for_look_back(&self, run: &str) -> Result<Vec<Run>> {
+        sqlx::query(
+            "SELECT * FROM runs WHERE NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = ?)
+             AND NOT EXISTS (SELECT 1 FROM slack_runs WHERE run_id = runs.id)
+             ORDER BY updated_at DESC, id DESC",
+        )
+        .bind(run)
+        .fetch_all(&self.0)
+        .await?
+        .iter()
+        .map(read_run)
+        .collect()
     }
 
     /// The events after `after`, each with its number.
@@ -512,12 +538,21 @@ impl Db {
         run: &str,
         after: i64,
     ) -> Result<Vec<(i64, Event, Option<i64>)>> {
+        let mut connection = self.0.acquire().await?;
+        Self::timed_events_in(&mut connection, run, after).await
+    }
+
+    pub(crate) async fn timed_events_in(
+        connection: &mut SqliteConnection,
+        run: &str,
+        after: i64,
+    ) -> Result<Vec<(i64, Event, Option<i64>)>> {
         sqlx::query(
             "SELECT seq, body, saved_at FROM events WHERE run_id = $1 AND seq > $2 ORDER BY seq",
         )
         .bind(run)
         .bind(after)
-        .fetch_all(&self.0)
+        .fetch_all(connection)
         .await?
         .iter()
         .map(|row| {
@@ -996,6 +1031,7 @@ fn read_run(row: &SqliteRow) -> Result<Run> {
             .transpose()
             .context("could not read where a run works")?,
         plain: row.try_get("plain")?,
+        coordinator: row.try_get::<Option<&str>, _>("coordinates")?.is_some(),
         model: row.try_get("model")?,
         effort: row.try_get("effort")?,
         status: Status::ALL

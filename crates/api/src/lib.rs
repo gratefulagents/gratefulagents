@@ -11,6 +11,9 @@
 //!   answers [`Code::Replaced`], after which the runner must stop.
 //! - **Looking back.** Of other runs, a runner learns only what its agent looks
 //!   for in those on the same repository ([`RunnerClient::look_back`]).
+//! - **Projects** follow the run's repository, not its branch. A runner gets
+//!   its notes and whether it coordinates. Each action needs the user's own
+//!   answer to that call, and takes effect at most once.
 //! - **Waiting.** A runner whose run is no longer running may ask for what is
 //!   next ([`RunnerClient::next`]) instead of going away. From then on the
 //!   user's next message, answer or Stop is for that same runner. The server
@@ -92,6 +95,7 @@ mod error;
 mod memory;
 mod moving;
 pub mod pod;
+pub mod project;
 pub mod routes;
 mod server;
 mod setup;
@@ -140,6 +144,9 @@ pub const HEARTBEAT: Duration = Duration::from_secs(10);
 pub struct Run {
     pub id: String,
     pub title: String,
+    /// Assigned at creation, never by changing a run's title or setup.
+    #[serde(default)]
+    pub coordinator: bool,
     /// A Git repository by its https URL, or empty with `branch` when the
     /// run starts in an empty workspace.
     pub repo: String,
@@ -676,6 +683,9 @@ pub struct Loaded {
     /// What the user set for the run's repository, if anything.
     #[serde(default)]
     pub environment: Option<Environment>,
+    /// None without a repository, or on a server from before projects.
+    #[serde(default)]
+    pub project_notes: Option<runner_core::project::Notes>,
     /// Whether the run moved here from the Mac, with files to fetch.
     #[serde(default)]
     pub moved: bool,

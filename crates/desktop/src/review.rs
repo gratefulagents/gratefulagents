@@ -694,6 +694,9 @@ fn what_goes(file: &Changed, part: Option<usize>) -> (SharedString, SharedString
 impl App {
     /// The review of the run that is shown, made when first wanted.
     pub(crate) fn review(&mut self, cx: &mut Context<Self>) -> Option<Entity<Review>> {
+        if self.shown_run(cx).is_some_and(|run| run.coordinator) {
+            return None;
+        }
         let run = self.shown.as_ref()?.read(cx).run.clone();
         if let Some(review) = self
             .review
@@ -718,6 +721,9 @@ impl App {
 
     /// Show what the run changed, or the conversation again.
     pub(crate) fn toggle_review(&mut self, cx: &mut Context<Self>) {
+        if self.shown_run(cx).is_some_and(|run| run.coordinator) {
+            return;
+        }
         self.zoom_in(cx);
         self.reviewing = !self.reviewing;
         if self.reviewing

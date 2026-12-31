@@ -1,0 +1,751 @@
+//! Open the project of a run, without making its workspace the new-run default.
+//! Its page has three parts: where it stands, what its runs are told, and what
+//! runs by itself.
+
+mod context;
+mod overview;
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context as _, Result, ensure};
+use api::automation::Target;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use runner_core::Provider;
+use runner_core::project::{Notes, Project};
+use service::Service;
+use tokio::task::JoinHandle;
+
+use crate::app::App as Main;
+use crate::runs::{Listed, Place, RunId};
+use crate::{automations, settings, setup, theme};
+
+use context::{Editor, Field};
+
+const OVERVIEW: usize = 0;
+const CONTEXT: usize = 1;
+const AUTOMATIONS: usize = 2;
+
+fn location(run: &Listed) -> Option<Target> {
+    match run.id.place {
+        Place::Here => Some(Target::Worktree {
+            folder: run.folder.as_ref()?.to_str()?.to_owned(),
+            branch: "HEAD".into(),
+        }),
+        Place::Cloud => {
+            let (repo, branch) = run.repository.clone()?;
+            Some(Target::Repository { repo, branch })
+        }
+    }
+}
+
+/// An automation can work directly in the folder or in its own copy.
+pub(crate) fn same(a: &Target, b: &Target) -> bool {
+    match (a, b) {
+        (Target::Repository { repo: a, .. }, Target::Repository { repo: b, .. }) => {
+            api::repository(a) == api::repository(b)
+        }
+        (
+            Target::Folder { folder: a } | Target::Worktree { folder: a, .. },
+            Target::Folder { folder: b } | Target::Worktree { folder: b, .. },
+        ) => Path::new(a) == Path::new(b),
+        _ => false,
+    }
+}
+
+/// Where the notes of a project are kept. The store finds the project itself,
+/// from a run that is in it.
+#[derive(Clone)]
+struct Store {
+    anchor: RunId,
+    service: Service,
+    client: Option<api::Client>,
+}
+
+impl Store {
+    fn server(&self) -> Result<&api::Client> {
+        self.client
+            .as_ref()
+            .context("Connect to your server to open this project.")
+    }
+
+    async fn read(&self) -> Result<Project> {
+        match self.anchor.place {
+            Place::Here => self.service.project(&self.anchor.id).await,
+            Place::Cloud => told(self.server()?.project(&self.anchor.id).await),
+        }
+    }
+
+    async fn write(&self, version: i64, notes: &Notes) -> Result<Project> {
+        let id = &self.anchor.id;
+        match self.anchor.place {
+            Place::Here => self.service.save_project(id, version, notes).await,
+            Place::Cloud => told(self.server()?.save_project(id, version, notes).await),
+        }
+    }
+}
+
+fn told(result: Result<Project, api::Error>) -> Result<Project> {
+    match result {
+        Err(error) if error.code == api::Code::NotFound => anyhow::bail!(
+            "Your server doesn’t know this project. The run may have been deleted, or the \
+             server needs an update."
+        ),
+        other => Ok(other?),
+    }
+}
+
+pub(crate) struct Page {
+    main: WeakEntity<Main>,
+    anchor: RunId,
+    target: Target,
+    name: String,
+    source: String,
+    /// What the user's unsaved edits are kept under.
+    key: String,
+    focus: FocusHandle,
+    tab: usize,
+    scroll: ScrollHandle,
+    service: Service,
+    client: Option<api::Client>,
+    project: Option<Project>,
+    editor: Option<Editor>,
+    /// A reply to save as a decision, until there is an editor for it.
+    reply: Option<String>,
+    prompt: Field,
+    /// A message that looked like it held a key, said once.
+    warned: Option<String>,
+    busy: bool,
+    starting: bool,
+    /// Why the project wasn't read or saved.
+    error: Option<SharedString>,
+    /// Why the conversation didn't start.
+    refused: Option<SharedString>,
+    /// What happened to the user's edits.
+    notice: Option<SharedString>,
+    saved: bool,
+    discarding: bool,
+    all_finished: bool,
+    schedules: Option<Entity<automations::Page>>,
+    // When the run changes, its last diff is no longer a reason to review it.
+    changes: HashMap<String, (i64, Option<usize>)>,
+    checking: Option<Task<()>>,
+}
+
+struct Open {
+    run: RunId,
+    review: bool,
+}
+impl EventEmitter<Open> for Page {}
+
+impl Main {
+    /// A run of the project whose page is open.
+    pub(crate) fn open_project(&self, cx: &App) -> Option<RunId> {
+        let (_, page) = self.page.as_ref()?;
+        let page = page.clone().downcast::<Page>().ok()?;
+        Some(page.read(cx).anchor.clone())
+    }
+
+    pub(crate) fn show_project(
+        &mut self,
+        id: &RunId,
+        reply: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(run) = self.list.iter().find(|run| run.id == *id) else {
+            return;
+        };
+        let Some(target) = location(run) else { return };
+        let source = match &target {
+            Target::Repository { repo, .. } => repo
+                .trim_start_matches("https://")
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_owned(),
+            _ => run.source.clone(),
+        };
+        let name = source.rsplit('/').next().unwrap_or(&source).to_owned();
+        // The same repository on another server is another project.
+        let key = match &target {
+            Target::Repository { repo, .. } => {
+                format!(
+                    "{} {}",
+                    self.cloud.server.as_deref().unwrap_or(""),
+                    api::repository(repo)
+                )
+            }
+            Target::Folder { folder } | Target::Worktree { folder, .. } => folder.clone(),
+            Target::Empty => return,
+        };
+        let main = cx.entity();
+        let page = cx.new(|cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            cx.observe(&main, |this: &mut Page, _, cx| {
+                if this.tab == OVERVIEW {
+                    this.check_changes(false, cx);
+                }
+                cx.notify();
+            })
+            .detach();
+            let left = context::left(&key, cx).unwrap_or_default();
+            let prompt = context::field(
+                &left.prompt,
+                "What should happen next in this project?",
+                (2, 8),
+                window,
+                cx,
+            );
+            // Enter sends it, as in every run.
+            prompt.update(cx, |input, cx| input.set_submit_on_enter(true, cx));
+            cx.subscribe_in(
+                &prompt,
+                window,
+                |this: &mut Page, _, event, window, cx| match event {
+                    InputEvent::Change => {
+                        this.refused = None;
+                        this.warned = None;
+                    }
+                    InputEvent::PressEnter { shift: false, .. } => this.start(window, cx),
+                    _ => {}
+                },
+            )
+            .detach();
+            let mut page = Page {
+                main: main.downgrade(),
+                anchor: id.clone(),
+                target,
+                name,
+                source,
+                key,
+                focus,
+                tab: if reply.is_some() { CONTEXT } else { OVERVIEW },
+                scroll: ScrollHandle::new(),
+                client: self.cloud.client(),
+                service: self.runs.service().clone(),
+                project: None,
+                editor: None,
+                reply,
+                prompt,
+                warned: None,
+                busy: false,
+                starting: false,
+                error: None,
+                refused: None,
+                notice: None,
+                saved: false,
+                discarding: false,
+                all_finished: false,
+                schedules: None,
+                changes: HashMap::new(),
+                checking: None,
+            };
+            page.open(window, cx);
+            page
+        });
+        cx.subscribe_in(&page, window, |this, _, open: &Open, window, cx| {
+            this.show(Some(open.run.clone()), window, cx);
+            if open.review {
+                this.toggle_review(cx);
+            }
+        })
+        .detach();
+        self.show_page("Project", page.into(), cx);
+    }
+}
+
+impl Page {
+    pub(crate) fn in_cloud(&self) -> bool {
+        self.anchor.place == Place::Cloud
+    }
+
+    fn contains(&self, run: &Listed) -> bool {
+        run.id.place == self.anchor.place
+            && location(run).is_some_and(|target| same(&target, &self.target))
+    }
+
+    fn store(&self) -> Store {
+        Store {
+            anchor: self.anchor.clone(),
+            service: self.service.clone(),
+            client: self.client.clone(),
+        }
+    }
+
+    fn select(&mut self, tab: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.discarding = false;
+        self.scroll.set_offset(Point::default());
+        self.focus.focus(window, cx);
+        if tab == OVERVIEW {
+            self.check_changes(false, cx);
+        }
+        if tab == AUTOMATIONS
+            && self.schedules.is_none()
+            && let Some(main) = self.main.upgrade()
+        {
+            let draft = main.read(cx).schedule_drafts.get(&self.key).cloned();
+            let schedules = draft.unwrap_or_else(|| {
+                cx.new(|cx| {
+                    automations::Page::new(&main, self.anchor.place, window, cx)
+                        .for_project(self.target.clone())
+                })
+            });
+            cx.subscribe(&schedules, |_, _, run: &RunId, cx| {
+                cx.emit(Open {
+                    run: run.clone(),
+                    review: false,
+                })
+            })
+            .detach();
+            // Keep only dirty forms alive when the user visits another page.
+            cx.observe(&schedules, |this, page, cx| {
+                let dirty = page.read(cx).unsaved(cx);
+                this.main
+                    .update(cx, |main, _| {
+                        if dirty {
+                            main.schedule_drafts.insert(this.key.clone(), page);
+                        } else {
+                            main.schedule_drafts.remove(&this.key);
+                        }
+                    })
+                    .ok();
+                cx.notify();
+            })
+            .detach();
+            self.schedules = Some(schedules);
+        }
+        cx.notify();
+    }
+
+    /// Read the project, and put what the user left unsaved back into it.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.notify();
+        let store = self.store();
+        let reading = tokio::spawn(async move { store.read().await });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reading.await.map_err(anyhow::Error::from).flatten();
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(project) => this.opened(project, window, cx),
+                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn opened(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+        let left = context::left(&self.key, cx).filter(|left| left.notes != left.base);
+        let (notes, other) = match &left {
+            Some(left) => context::merge(&left.base, &left.notes, &project.notes),
+            None => (project.notes.clone(), None),
+        };
+        self.notice = left.filter(|_| notes != project.notes).map(|left| {
+            if left.base == project.notes {
+                "These are your edits from before. They aren’t saved yet.".into()
+            } else {
+                "These are your edits from before, with what was saved since. They aren’t \
+                 saved yet."
+                    .into()
+            }
+        });
+        let mut editor = Editor::new(&notes, other, window, cx);
+        if let Some(reply) = self.reply.take() {
+            let run = Some(self.anchor.id.clone());
+            let text = editor.decide(&reply, run, window, cx);
+            text.update(cx, |input, cx| input.focus(window, cx));
+            self.notice = Some(
+                "The reply is now a decision below. Cut it down to what was decided, then save."
+                    .into(),
+            );
+        }
+        self.editor = Some(editor);
+        self.project = Some(project);
+        self.touched(cx);
+        if self.tab == OVERVIEW {
+            self.check_changes(false, cx);
+        }
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let (Some(project), Some(editor)) = (&self.project, &mut self.editor) else {
+            return;
+        };
+        let mine = editor.notes(cx);
+        if mine == project.notes {
+            return;
+        }
+        if let Err(error) = mine.check() {
+            editor.checked = true;
+            self.error = Some(error.to_string().into());
+            cx.notify();
+            return;
+        }
+        let (version, base) = (project.version, project.notes.clone());
+        self.busy = true;
+        self.discarding = false;
+        self.error = None;
+        cx.notify();
+        let store = self.store();
+        let notes = mine.clone();
+        let writing = tokio::spawn(async move {
+            let error = match store.write(version, &notes).await {
+                Ok(project) => return Ok(project),
+                Err(error) => error,
+            };
+            // Someone else saved first, or the answer to this save was lost.
+            match store.read().await {
+                Ok(project) if project.version != version => Ok(project),
+                _ => Err(error),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = writing.await.map_err(anyhow::Error::from).flatten();
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                match result {
+                    Ok(project) if project.notes == mine => {
+                        if let Some(editor) = &mut this.editor {
+                            editor.settle(&project.notes, window, cx);
+                        }
+                        this.project = Some(project);
+                        this.notice = None;
+                        this.saved = true;
+                        this.touched(cx);
+                    }
+                    Ok(project) => {
+                        let (notes, other) = context::merge(&base, &mine, &project.notes);
+                        this.editor = Some(Editor::new(&notes, other, window, cx));
+                        this.project = Some(project);
+                        this.notice = Some(
+                            "This project was changed elsewhere while you were writing. Your \
+                             edits and the other ones are both below. Check them, then save."
+                                .into(),
+                        );
+                        this.scroll.set_offset(Point::default());
+                        this.touched(cx);
+                    }
+                    Err(error) => this.error = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(project) = self.project.as_ref().filter(|_| !self.busy) else {
+            return;
+        };
+        let notes = project.notes.clone();
+        self.editor = Some(Editor::new(&notes, None, window, cx));
+        self.discarding = false;
+        self.notice = None;
+        self.focus.focus(window, cx);
+        self.touched(cx);
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.prompt.read(cx).value().trim().to_owned();
+        if self.busy || self.project.is_none() || text.is_empty() {
+            return;
+        }
+        // Once, before it goes to the model; sending it again sends it.
+        if setup::holds_secret(&text) && self.warned.as_ref() != Some(&text) {
+            self.refused = Some(setup::SECRET_IN_MESSAGE.into());
+            self.warned = Some(text);
+            cx.notify();
+            return;
+        }
+        let creating = match self.create(text, cx) {
+            Ok(creating) => creating,
+            Err(error) => {
+                self.refused = Some(format!("{error:#}").into());
+                cx.notify();
+                return;
+            }
+        };
+        let place = self.anchor.place;
+        self.busy = true;
+        self.starting = true;
+        self.refused = None;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = creating.await.map_err(anyhow::Error::from).flatten();
+            this.update_in(cx, |this, window, cx| {
+                this.busy = false;
+                this.starting = false;
+                match result {
+                    Ok(id) => {
+                        this.prompt
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.touched(cx);
+                        cx.emit(Open {
+                            run: RunId { place, id },
+                            review: false,
+                        });
+                    }
+                    Err(error) => this.refused = Some(format!("{error:#}").into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn create(&self, text: String, cx: &App) -> Result<JoinHandle<Result<String>>> {
+        let main = self.main.upgrade().context("The project closed.")?;
+        let app = main.read(cx);
+        match &self.target {
+            Target::Worktree { folder, .. } => {
+                let service = self.service.clone();
+                let model = service.available_model(&app.model).to_owned();
+                ensure!(
+                    app.can_use(Place::Here, Provider::for_model(&model)),
+                    "Sign in under Settings before you start a conversation."
+                );
+                let folder = folder.clone();
+                Ok(tokio::spawn(async move {
+                    let run = service
+                        .create_coordinator(Path::new(&folder), &model, &text)
+                        .await?;
+                    Ok(run.id)
+                }))
+            }
+            Target::Repository { repo, branch } => {
+                let client = self
+                    .client
+                    .clone()
+                    .context("Connect to your server first.")?;
+                let new = app.runs.new_in_cloud(repo, branch, text)?;
+                Ok(tokio::spawn(async move {
+                    Ok(client.create_coordinator(&new).await?.id)
+                }))
+            }
+            _ => anyhow::bail!("Choose a project first."),
+        }
+    }
+
+    fn heading(&self, app: &Main, cx: &Context<Self>) -> Div {
+        let waiting = self.waiting(app);
+        let dirty = self.dirty(cx);
+        let drafting = app.schedule_drafts.contains_key(&self.key);
+        // What a tab holds is also said where it can't be seen.
+        let tabs = [
+            match waiting {
+                0 => ("Overview".into(), "Project: Overview".into()),
+                1 => (
+                    "Overview · 1".into(),
+                    "Project: Overview, 1 run needs you".into(),
+                ),
+                _ => (
+                    format!("Overview · {waiting}"),
+                    format!("Project: Overview, {waiting} runs need you"),
+                ),
+            },
+            match dirty {
+                true => (
+                    "Context · unsaved".to_owned(),
+                    "Project: Context, unsaved changes".to_owned(),
+                ),
+                false => ("Context".into(), "Project: Context".into()),
+            },
+            match drafting {
+                true => (
+                    "Automations · unsaved".into(),
+                    "Project: Automations, unsaved changes".into(),
+                ),
+                false => ("Automations".into(), "Project: Automations".into()),
+            },
+        ];
+        let tabs = TabBar::new("project-tabs")
+            .segmented()
+            .selected_index(self.tab)
+            .children(tabs.map(|(label, spoken)| Tab::new().label(label).aria_label(spoken)))
+            .on_click(cx.listener(|this, at: &usize, window, cx| this.select(*at, window, cx)));
+        column()
+            .flex_none()
+            .pt_3()
+            .pb_3()
+            .gap_3()
+            .child(
+                v_flex()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_semibold()
+                            .text_size(px(20.))
+                            .child(self.name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                theme::note(cx)
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(self.source.clone()),
+                            )
+                            .when(self.in_cloud(), |row| row.child(settings::cloud_mark(cx))),
+                    ),
+            )
+            .child(h_flex().child(tabs))
+    }
+
+    /// What went wrong, where the user was when it did.
+    fn problem(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let error = self.error.clone()?;
+        Some(theme::problem(
+            "project-error",
+            error,
+            cx.listener(|this, _, _, cx| {
+                this.error = None;
+                cx.notify();
+            }),
+            cx,
+        ))
+    }
+
+    /// The project before it is read, or why it wasn't.
+    fn unread(&self, cx: &Context<Self>) -> Div {
+        let Some(error) = self.error.clone() else {
+            return v_flex().child(theme::note(cx).child("Opening the project…"));
+        };
+        v_flex()
+            .gap_3()
+            .child(theme::notice(
+                Icon::new(IconName::CircleAlert),
+                cx.theme().warning,
+                error,
+                cx,
+            ))
+            .child(
+                h_flex().child(
+                    Button::new("retry-project")
+                        .small()
+                        .outline()
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, window, cx| this.open(window, cx))),
+                ),
+            )
+    }
+}
+
+fn column() -> Div {
+    v_flex().w_full().max_w(theme::COLUMN).mx_auto().px(px(28.))
+}
+
+impl Render for Page {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(main) = self.main.upgrade() else {
+            return div();
+        };
+        let app = main.read(cx);
+        let editing = self.tab == CONTEXT && self.editor.is_some();
+        let body = match (self.tab, &self.schedules) {
+            (AUTOMATIONS, Some(schedules)) => div()
+                .size_full()
+                .child(schedules.clone())
+                .into_any_element(),
+            _ => {
+                let parts = column()
+                    .pt_3()
+                    .pb_8()
+                    .gap_5()
+                    .when(self.project.is_none(), |parts| parts.child(self.unread(cx)))
+                    .when(self.project.is_some() && !editing, |parts| {
+                        parts.children(self.problem(cx))
+                    })
+                    .child(match self.tab {
+                        CONTEXT => self.context(app, cx),
+                        _ => self.overview(app, cx),
+                    });
+                settings::scroll("project-content", &self.scroll, parts).into_any_element()
+            }
+        };
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let keys = &event.keystroke;
+                if this.tab == CONTEXT && keys.modifiers.secondary(cx) && keys.key == "s" {
+                    cx.stop_propagation();
+                    this.save(window, cx);
+                }
+            }))
+            .child(self.heading(app, cx))
+            .child(div().min_h_0().flex_1().child(body))
+            .when(editing, |page| {
+                page.child(
+                    div()
+                        .flex_none()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            column()
+                                .py_2()
+                                .gap_2()
+                                .children(self.problem(cx))
+                                .child(self.save_bar(cx)),
+                        ),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use api::automation::Target;
+
+    use super::same;
+
+    #[test]
+    fn a_project_is_its_folder_or_its_repository() {
+        let folder = |folder: &str| Target::Folder {
+            folder: folder.into(),
+        };
+        let copy = |folder: &str| Target::Worktree {
+            folder: folder.into(),
+            branch: "HEAD".into(),
+        };
+        let repo = |repo: &str, branch: &str| Target::Repository {
+            repo: repo.into(),
+            branch: branch.into(),
+        };
+        let site = "https://github.com/you/site";
+        assert!(same(&folder("/code/site"), &copy("/code/site/")));
+        assert!(!same(&folder("/code/site"), &copy("/old/site")));
+        assert!(same(&repo(site, "main"), &repo(site, "next")));
+        assert!(!same(
+            &repo(site, "main"),
+            &repo("https://github.com/me/site", "main")
+        ));
+        assert!(!same(&folder(site), &repo(site, "main")));
+    }
+}

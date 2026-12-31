@@ -24,7 +24,7 @@ use crate::review::Review;
 use crate::sandbox::Sandbox;
 use crate::subagents::{self, Choice, Kept, Models, Save, Shared, Subagent, Work};
 use crate::tools::{Decider, Halt, Question, Reach, Tools, VIEW_IMAGE};
-use crate::{Provider, Store, Tokens, computer, mcp, page, plan, prompts, review, words};
+use crate::{Provider, Store, Tokens, computer, mcp, page, plan, project, prompts, review, words};
 
 /// How often in a row the agent may do the same with the same result before
 /// its turn ends. Other than that a turn may be as long as it takes: the user
@@ -447,6 +447,20 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let helps = self.store.works_for().is_none();
         let mut calls = calls.into_iter().peekable();
         while let Some(call) = calls.peek() {
+            // Check before every fast path, even for a call the model wasn't offered.
+            if (self.tools.coordinator() && !project::coordinator_tool(&call.name))
+                || (!self.tools.coordinator() && call.name == project::LIST)
+                || (!helps && project::is_action(&call.name))
+            {
+                let call = calls.next().expect("peeked above");
+                let result = (
+                    ToolStatus::Error,
+                    "This tool isn't available in this run.".into(),
+                    vec![],
+                );
+                self.save_result(run, call.id, result).await?;
+                continue;
+            }
             let read = |call: &Call| {
                 matches!(call.name.as_str(), "read_file" | VIEW_IMAGE)
                     && self.tools.question(call).is_none()
@@ -1294,7 +1308,20 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             &self.model.model,
             self.model.effort.as_deref(),
         );
-        if self.store.can_share_window()
+        if self
+            .tools
+            .setup
+            .as_ref()
+            .is_some_and(|s| s.project_notes().is_some())
+        {
+            tools.extend(project::definitions(
+                self.tools.coordinator(),
+                self.store.works_for().is_some(),
+            ));
+        }
+        if self.tools.coordinator() {
+            tools.retain(|tool| project::coordinator_tool(tool.name.as_str()));
+        } else if self.store.can_share_window()
             && self.store.works_for().is_none()
             && sight.sees != Some(false)
             && !models.iter().any(|m| m.id == self.model.model && !m.images)

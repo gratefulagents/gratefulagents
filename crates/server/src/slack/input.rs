@@ -612,6 +612,9 @@ impl Slack<'_> {
     /// Check a run already linked to this installation. Adding a repository
     /// later doesn't change a thread that started without one.
     pub(super) fn permitted(&self, run: &api::Run) -> bool {
+        if run.coordinator {
+            return false;
+        }
         if [&run.title, &run.branch, &run.model]
             .iter()
             .any(|text| super::sensitive(text))
