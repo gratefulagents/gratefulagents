@@ -326,6 +326,7 @@ impl Slack<'_> {
             inbox,
             Start {
                 id: Uuid::now_v7(),
+                question: None,
                 channel: &p.channel,
                 thread: &p.thread,
                 requester: &p.requester,

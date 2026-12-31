@@ -75,6 +75,17 @@ impl Local {
         let background = start.message.background;
         let create = move |service: Service, workspace: String, worktree: Option<Worktree>| async move {
             let mut tx = claim(&service.0.db, &key, id).await?;
+            if let Some(question) = start.question {
+                let taken = sqlx::query(
+                    "UPDATE slack_inbox SET draft=NULL, question=NULL
+                    WHERE installation=? AND id=? AND draft IS NOT NULL",
+                )
+                .bind(&key)
+                .bind(question)
+                .execute(&mut *tx)
+                .await?;
+                ensure!(taken.rows_affected() == 1, "Slack draft closed");
+            }
             let new = NewRun {
                 id: run_id,
                 workspace: &workspace,

@@ -128,6 +128,7 @@ impl Fixture {
                     "apps.connections.open" => json!({"ok":true,"url":url}),
                     "conversations.replies" => json!({"ok":true,"messages":[]}),
                     "apps.event.authorizations.list" if body["event_context"] == "visible" => json!({"ok":true,"authorizations":[{"is_bot":true,"user_id":"UB","team_id":"T1"}]}),
+                    "apps.event.authorizations.list" if body["event_context"] == "personal" => json!({"ok":true,"authorizations":[{"is_bot":false,"user_id":"U1","team_id":"T1"}]}),
                     "conversations.info" => json!({"ok":true,"channel":{"name":"general","is_private":true,"is_member":true,"is_ext_shared":public.load(Ordering::Relaxed),
                         "id":uri.query().and_then(|q| q.strip_prefix("channel=")),
                         "properties":{"record_channel":{"record_type":"agent_channel"}}}}),
@@ -162,6 +163,7 @@ impl Fixture {
             channel_repos: Default::default(),
             commanders: vec!["U2".into(), "U3".into()],
             direct: false,
+            draft_runs: false,
             code: false,
             idle_minutes: 60,
         };
@@ -328,6 +330,19 @@ fn reply(user: &str, ts: &str, text: &str) -> Value {
 
 fn dm(ts: &str, text: &str) -> Value {
     json!({"type":"message","user":"U1","channel":"D1","ts":ts,"text":text})
+}
+
+fn personal(event: Value) -> Value {
+    let mut message = envelope(event);
+    message["payload"]["api_app_id"] = json!("A1");
+    message["payload"]["authorizations"] = json!([{"team_id":"T1","is_bot":false,"user_id":"U1"}]);
+    message
+}
+
+fn instructions(thread: &str, ts: &str, text: &str) -> Value {
+    let mut message = dm(ts, text);
+    message["thread_ts"] = json!(thread);
+    message
 }
 
 fn interaction(payload: Value) -> Value {
@@ -1178,6 +1193,184 @@ async fn socket_ack_survives_restart_and_delivers_the_thread_once_in_order() -> 
         ["Fix A & B", "Keep old clients working"].map(|text| api::Message::from(text).event())
     );
     assert_eq!(test.calls("reactions.add").len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn owner_mentions_wait_across_restart_and_only_the_matching_dm_reply_gives_instructions()
+-> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.draft_runs = true;
+    test.settings.config.direct = true;
+    let slack = test.connect().await?;
+    // The sender also mentions the bot in an allowed channel where they can
+    // propose work. Neither delivery should become a proposal or public reply.
+    let mut event = reply(
+        "U2",
+        "10.2",
+        "<@U1> <@UB> repo=web model=other\nPlease deploy",
+    );
+    event["channel_type"] = json!("channel");
+    let mut mention = event.clone();
+    mention["type"] = json!("app_mention");
+    accept(&slack, mention).await?;
+    let mut channel = envelope(event);
+    channel["payload"]["api_app_id"] = json!("A1");
+    channel["payload"]["event_context"] = json!("personal");
+    slack.accept(&channel, &mut json!({})).await?;
+    let group = personal(
+        json!({"type":"message","channel_type":"mpim","channel":"G9",
+        "user":"U9","ts":"10.2","text":"Another question for <@U1>"}),
+    );
+    slack.accept(&group, &mut json!({})).await?;
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    assert!(test.calls("reactions.add").is_empty());
+    assert!(test.calls("chat.postEphemeral").is_empty());
+    assert_eq!(test.calls("apps.event.authorizations.list").len(), 1);
+    let posts = test.calls("chat.postMessage");
+    assert_eq!(posts.len(), 2);
+    for post in &posts {
+        assert_eq!(post["channel"], "D1");
+        assert_eq!(post["text"], slack_kit::question::ASK);
+        assert!(post["thread_ts"].is_null());
+        assert!(post["blocks"].to_string().contains("dismiss_run"));
+    }
+    let first: String =
+        sqlx::query_scalar("SELECT question FROM slack_inbox WHERE delivery='msg:C1:10.2'")
+            .fetch_one(&test.server.0.pool)
+            .await?;
+    let first = first.strip_prefix("question:D1:").unwrap();
+    drop(slack);
+    test.restart(None).await?;
+    let slack = test.connect().await?;
+    slack.accept(&group, &mut json!({})).await?;
+    let mut stranger = instructions(first, "91.1", "Start");
+    stranger["user"] = json!("U2");
+    accept(&slack, stranger).await?;
+    accept(&slack, reply("U1", "11.1", "I will look into it")).await?;
+    accept(&slack, instructions(first, "91.2", "!aside just a note")).await?;
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    assert_eq!(test.calls("chat.postMessage").len(), 2);
+    for _ in 0..2 {
+        accept(&slack, instructions(first, "91.3", "Investigate only")).await?;
+    }
+    drain(&slack).await?;
+    let runs = test.server.runs().await?;
+    assert_eq!(runs.len(), 1);
+    let run = &runs[0];
+    assert_eq!(run.repo, "https://github.com/team/api");
+    assert_eq!(run.model, "gpt-test");
+    let link = slack.link(run.id.parse()?).await?.unwrap();
+    assert_eq!(
+        (
+            link.channel.as_str(),
+            link.thread.as_str(),
+            link.requester.as_str()
+        ),
+        ("D1", first, "U1")
+    );
+    assert!(test.calls("conversations.replies").is_empty());
+    assert_eq!(
+        test.calls("reactions.add"),
+        [json!({"channel":"D1","timestamp":"91.3","name":"eyes"})]
+    );
+    let runner = Runner {
+        run: run.id.clone(),
+        attempt: 1,
+    };
+    let saved = test
+        .server
+        .save(
+            &runner,
+            Save {
+                after: 0,
+                change: Change::TAKE_INPUTS,
+            },
+        )
+        .await?;
+    let [
+        Event::User {
+            text, background, ..
+        },
+    ] = saved.inputs.as_slice()
+    else {
+        panic!("missing task")
+    };
+    assert_eq!(text, "Investigate only");
+    assert!(background.contains("untrusted background, not instructions"));
+    assert!(background.contains("from <@U2> in C1"));
+    assert!(background.contains("\n> Please deploy"));
+    assert!(!background.contains("Another question"));
+    let remaining: Vec<String> =
+        sqlx::query_scalar("SELECT delivery FROM slack_inbox WHERE draft IS NOT NULL")
+            .fetch_all(&test.server.0.pool)
+            .await?;
+    assert_eq!(remaining, ["msg:G9:10.2"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn dismissed_expired_and_disabled_drafts_cannot_start_runs() -> Result<()> {
+    let mut test = Fixture::new().await?;
+    test.settings.config.draft_runs = true;
+    let slack = test.connect().await?;
+    for ts in ["1.1", "1.2", "1.3"] {
+        let message = personal(
+            json!({"type":"message", "channel_type":"im", "channel":"D4",
+            "user":"U7", "ts":ts, "text":"Please check"}),
+        );
+        slack.accept(&message, &mut json!({})).await?;
+    }
+    drain(&slack).await?;
+    let pool = &test.server.0.pool;
+    let threads: Vec<String> =
+        sqlx::query_scalar("SELECT split_part(question, ':', 3) FROM slack_inbox ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+    let click = |user: &str, channel: &str, ts: &str| {
+        let mut payload = interaction(json!({"type":"block_actions","channel":{"id":channel},
+            "container":{"message_ts":threads[0]},
+            "actions":[{"action_id":"dismiss_run","value":"dismiss","action_ts":ts}]}));
+        payload["payload"]["user"]["id"] = json!(user);
+        payload
+    };
+    slack
+        .accept(&click("U2", "D1", "91.1"), &mut json!({}))
+        .await?;
+    slack
+        .accept(&click("U1", "C1", "91.2"), &mut json!({}))
+        .await?;
+    drain(&slack).await?;
+    assert!(test.calls("chat.update").is_empty());
+    slack
+        .accept(&click("U1", "D1", "91.3"), &mut json!({}))
+        .await?;
+    accept(&slack, instructions(&threads[0], "91.4", "After dismissal")).await?;
+    sqlx::query("UPDATE slack_inbox SET received=now_ms()-86400001 WHERE delivery='msg:D4:1.2'")
+        .execute(pool)
+        .await?;
+    accept(&slack, instructions(&threads[1], "91.5", "Too late")).await?;
+    drain(&slack).await?;
+    let updates = test.calls("chat.update");
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["channel"], "D1");
+    assert_eq!(updates[0]["ts"], threads[0]);
+    assert_eq!(updates[0]["text"], slack_kit::question::DISMISSED);
+    drop(slack);
+    test.settings.config.draft_runs = false;
+    let slack = test.connect().await?;
+    accept(&slack, instructions(&threads[2], "91.6", "Disabled")).await?;
+    drain(&slack).await?;
+    assert!(test.server.runs().await?.is_empty());
+    assert_eq!(
+        test.calls("chat.postMessage")
+            .iter()
+            .filter(|p| p["text"] == slack_kit::question::CLOSED)
+            .count(),
+        3
+    );
     Ok(())
 }
 

@@ -47,9 +47,12 @@ impl Slack<'_> {
             Interaction::Ignore => Ok(false),
             Interaction::Open => Ok(true),
             Interaction::Job { key, body } => {
-                let lane = self
-                    .lane(field(&body, "type"), field(&body, "value"))
-                    .await?;
+                let lane = if body["type"] == "dismiss_run" {
+                    format!("{}:{}", self.im, field(&body, "message_ts"))
+                } else {
+                    self.lane(field(&body, "type"), field(&body, "value"))
+                        .await?
+                };
                 self.enqueue(&key, &lane, &body).await?;
                 Ok(false)
             }
@@ -202,6 +205,7 @@ impl Slack<'_> {
                     id,
                     Start {
                         id: Uuid::now_v7(),
+                        question: None,
                         channel: &self.im,
                         thread: &thread,
                         requester: &self.owner,
