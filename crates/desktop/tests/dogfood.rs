@@ -468,7 +468,7 @@ impl Window {
         self.send("resize 675 455").await?;
         self.send("wait 200").await?;
         self.capture("compact").await?;
-        self.click("id:settings-reviewer").await?;
+        self.click("label:Reviewer").await?;
         self.click(r#""label:Reviewer instructions""#).await?;
         let personal = "Allow safe reads. Ask me before each write.";
         self.send(&format!("type {personal:?}")).await?;
@@ -481,6 +481,24 @@ impl Window {
             anyhow::Ok(())
         })
         .await??;
+        #[cfg(target_os = "macos")]
+        {
+            self.click(r#""label:Computer Use""#).await?;
+            self.wait("id:computer-on").await?;
+            self.capture("compact-computer").await?;
+            self.send("resize 840 610").await?;
+            self.click("id:computer-control").await?;
+            self.send("wait 200").await?;
+            self.capture("computer-guide").await?;
+            self.click("id:computer-on").await?;
+            self.send("wait 200").await?;
+            ensure!(self.send("find id:computer-test").await?["elements"][0]["disabled"] == true);
+            self.click("id:computer-on").await?;
+            self.click("id:computer-control").await?;
+            self.wait("id:computer-test").await?;
+            self.send("wait 200").await?;
+            self.capture("computer").await?;
+        }
         self.send("resize 840 610").await?;
         self.click("label:Cloud").await?;
         self.wait("id:disconnect").await?;
@@ -1026,6 +1044,17 @@ impl Window {
         self.send("wait 300").await?;
         self.capture("new").await?;
 
+        #[cfg(target_os = "macos")]
+        {
+            // Never open the actual Mac picker in an automated test.
+            self.click("id:share-window").await?;
+            self.wait("id:window-mode").await?;
+            self.capture("share-window").await?;
+            self.click("id:window-mode").await?;
+            self.wait(r#""label:Guide only""#).await?;
+            self.click("id:window-cancel").await?;
+            self.count("id:window-mode", 0).await?;
+        }
         let mut runs = service.watch_runs();
         self.write("Write a haiku").await?;
         let run = listed(&mut runs, "Write a haiku").await?;

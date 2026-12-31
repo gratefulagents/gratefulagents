@@ -82,6 +82,8 @@ enum Pane {
     Cloud,
     Integrations,
     Remote,
+    #[cfg(target_os = "macos")]
+    Computer,
     Panes,
 }
 
@@ -95,6 +97,8 @@ struct SettingsWindow {
     cloud: Option<Entity<CloudSettings>>,
     integrations: Option<Entity<Integrations>>,
     remote: Option<Entity<Remote>>,
+    #[cfg(target_os = "macos")]
+    computer: Option<Entity<crate::computer::Computer>>,
     panes_scroll: ScrollHandle,
 }
 
@@ -166,6 +170,8 @@ impl Main {
                     cloud: None,
                     integrations: None,
                     remote: None,
+                    #[cfg(target_os = "macos")]
+                    computer: None,
                     panes_scroll: ScrollHandle::new(),
                 }
             })
@@ -621,6 +627,13 @@ impl SettingsWindow {
                 let service = app.runs.service().clone();
                 self.remote = Some(cx.new(|cx| Remote::new(service, window, cx)));
             }
+            #[cfg(target_os = "macos")]
+            Pane::Computer if self.computer.is_none() => {
+                let service = app.runs.service().clone();
+                let main = self.main.clone();
+                self.computer =
+                    Some(cx.new(|cx| crate::computer::Computer::new(service, main, window, cx)));
+            }
             _ => {}
         }
         self.pane = pane;
@@ -677,13 +690,20 @@ impl SettingsWindow {
                 "settings-remote",
                 "Remote",
                 IconName::Smartphone,
-            ))
-            .child(item(
-                Pane::Panes,
-                "settings-side-by-side",
-                "Panes",
-                IconName::Columns2,
             ));
+        #[cfg(target_os = "macos")]
+        let nav = nav.child(item(
+            Pane::Computer,
+            "settings-computer",
+            "Computer Use",
+            IconName::AppWindow,
+        ));
+        let nav = nav.child(item(
+            Pane::Panes,
+            "settings-side-by-side",
+            "Panes",
+            IconName::Columns2,
+        ));
         v_flex()
             .id("settings-sidebar")
             .flex_none()
@@ -728,6 +748,8 @@ impl Render for SettingsWindow {
                 Pane::Cloud => area.children(self.cloud.clone()),
                 Pane::Integrations => area.children(self.integrations.clone()),
                 Pane::Remote => area.children(self.remote.clone()),
+                #[cfg(target_os = "macos")]
+                Pane::Computer => area.children(self.computer.clone()),
                 Pane::Panes => {
                     let parts = self
                         .main

@@ -6,6 +6,8 @@ mod app;
 mod automations;
 mod cloud;
 mod commands;
+#[cfg(target_os = "macos")]
+mod computer;
 mod copies;
 mod drafts;
 mod environments;
