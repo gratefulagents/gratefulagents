@@ -12,6 +12,7 @@ use crate::tools::{Decider, Question, arguments, visible};
 use crate::{past, plan};
 
 pub const MAX_WORKERS: usize = 4;
+pub const MAX_WORKSPACES: usize = 32;
 pub const LIST: &str = "list_project_runs";
 pub const START: &str = "start_run";
 pub const MESSAGE: &str = "message_run";
@@ -24,9 +25,142 @@ pub const READ: &str = "read_project_memory";
 pub struct Project {
     /// Assigned on first save, independent of how a run finds this project.
     pub id: Option<String>,
+    pub name: String,
+    pub workspaces: Vec<Workspace>,
     pub version: i64,
     pub notes: Notes,
     pub coordinator: Option<String>,
+}
+
+/// Enough for the sidebar, without fetching everyone's private notes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listing {
+    pub id: String,
+    pub name: String,
+    pub workspaces: Vec<Workspace>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Workspace {
+    /// The original folder on this Mac, or the repository on this server.
+    pub location: String,
+    /// Empty for folders. The branch for new workers, not a history filter.
+    pub branch: String,
+}
+
+impl Workspace {
+    /// The exact same words go in the model's options and the user's question.
+    pub fn label(&self) -> String {
+        if self.branch.is_empty() {
+            self.location.clone()
+        } else {
+            format!("{} @ {}", self.location, self.branch)
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.branch.is_empty() {
+            single_line(&self.location, 4096)?;
+            ensure!(
+                self.location.starts_with('/'),
+                "Choose an absolute folder path."
+            );
+        } else {
+            single_line(&self.location, 2048)?;
+            single_line(&self.branch, 512)?;
+            ensure!(
+                self.location
+                    .strip_prefix("https://")
+                    .is_some_and(|rest| !rest.starts_with('/'))
+                    && !self.location.contains('\\')
+                    && !self.location.chars().any(char::is_whitespace)
+                    && url::Url::parse(&self.location).is_ok_and(|url| {
+                        url.has_host()
+                            && url.path() != "/"
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                            && url.query().is_none()
+                            && url.fragment().is_none()
+                    }),
+                "Use an HTTPS repository address without credentials, query or fragment."
+            );
+            ensure!(
+                !self.branch.chars().any(char::is_whitespace)
+                    && !self.branch.starts_with('-')
+                    && !self.branch.contains(".."),
+                "Choose a branch name."
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Only the app can change which runs share a project, never a model or pod.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Organize {
+    Create {
+        name: String,
+        workspace: Option<Workspace>,
+    },
+    Rename {
+        id: String,
+        name: String,
+    },
+    Attach {
+        id: String,
+        workspace: Workspace,
+    },
+    Detach {
+        id: String,
+        workspace: Workspace,
+    },
+}
+
+impl Organize {
+    pub fn check(&self) -> Result<()> {
+        if let Self::Create { name, .. } | Self::Rename { name, .. } = self {
+            single_line(name, 120)?;
+        }
+        match self {
+            Self::Create {
+                workspace: Some(workspace),
+                ..
+            }
+            | Self::Attach { workspace, .. }
+            | Self::Detach { workspace, .. } => workspace.check(),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl Project {
+    pub fn listing(&self) -> Option<Listing> {
+        Some(Listing {
+            id: self.id.clone()?,
+            name: self.name.clone(),
+            workspaces: self.workspaces.clone(),
+        })
+    }
+
+    /// Resolve against current membership, not the snapshot the model saw.
+    pub fn destination(&self, workspace: Option<&str>) -> Result<&Workspace> {
+        destination(&self.workspaces, workspace)
+    }
+}
+
+fn destination<'a>(workspaces: &'a [Workspace], workspace: Option<&str>) -> Result<&'a Workspace> {
+    let target = match (workspace, workspaces) {
+        (None, [only]) => only,
+        (None, _) => anyhow::bail!("Choose one workspace for this task."),
+        (Some(label), _) => workspaces
+            .iter()
+            .find(|w| w.label() == label)
+            .context("Choose a workspace listed in this project.")?,
+    };
+    target.check()?;
+    Ok(target)
 }
 
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +188,15 @@ fn check_text(text: &str, limit: usize) -> Result<()> {
     ensure!(
         !looks_secret(text),
         "Remove what looks like a secret first."
+    );
+    Ok(())
+}
+
+fn single_line(text: &str, limit: usize) -> Result<()> {
+    check_text(text, limit)?;
+    ensure!(
+        text.trim() == text && !text.contains(['\n', '\t']),
+        "Use one line without leading or trailing spaces."
     );
     Ok(())
 }
@@ -181,10 +324,21 @@ impl Notes {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
-    Start { prompt: String },
-    Message { run: String, prompt: String },
-    Stop { run: String },
-    Remember { text: String },
+    Start {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
+    },
+    Message {
+        run: String,
+        prompt: String,
+    },
+    Stop {
+        run: String,
+    },
+    Remember {
+        text: String,
+    },
 }
 
 pub fn is_action(name: &str) -> bool {
@@ -217,7 +371,13 @@ impl Action {
             check_run(run)?;
         }
         match &action {
-            Self::Start { prompt } | Self::Message { prompt, .. } => check_text(prompt, 8192)?,
+            Self::Start { prompt, workspace } => {
+                check_text(prompt, 8192)?;
+                if let Some(label) = workspace {
+                    single_line(label, 4096)?;
+                }
+            }
+            Self::Message { prompt, .. } => check_text(prompt, 8192)?,
             Self::Remember { text } => check_text(text, 4096)?,
             Self::Stop { .. } => {}
         }
@@ -234,12 +394,26 @@ impl Action {
             setup.coordinator() || matches!(action, Self::Remember { .. }),
             "Only the project conversation can manage runs."
         );
+        if let Self::Start { workspace, .. } = &action {
+            let choices = setup.project_workspaces();
+            // Older servers send notes but no workspace list.
+            if workspace.is_some() || !choices.is_empty() {
+                destination(choices, workspace.as_deref())?;
+            }
+        }
         Ok(action)
     }
 
     pub fn question(&self) -> Question {
         let (reason, scope) = match self {
-            Self::Start { prompt } => (
+            Self::Start {
+                prompt,
+                workspace: Some(target),
+            } => (
+                "Start an independent run in a fresh copy of this workspace? It uses this conversation’s model and has its own permission checks.",
+                format!("Workspace: {target}\n\n{prompt}"),
+            ),
+            Self::Start { prompt, .. } => (
                 "Start an independent run in a fresh copy with this task? It uses this conversation’s model and has its own permission checks.",
                 prompt.clone(),
             ),
@@ -335,7 +509,11 @@ pub fn approved(events: &[Event], call_id: &str, action: &Action) -> bool {
     allowed
 }
 
-pub(crate) fn definitions(coordinator: bool, child: bool) -> Vec<ToolDefinition> {
+pub(crate) fn definitions(
+    coordinator: bool,
+    child: bool,
+    workspaces: &[Workspace],
+) -> Vec<ToolDefinition> {
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         ToolDefinition::new(
             name.try_into().expect("a valid name"),
@@ -360,9 +538,22 @@ pub(crate) fn definitions(coordinator: bool, child: bool) -> Vec<ToolDefinition>
     if coordinator && !child {
         let run = json!({"type":"string", "description":"Exact run id from list_project_runs or search_runs."});
         let prompt = json!({"type":"string", "description":"The exact task the user will see. Include constraints and relevant context, never secrets."});
+        let mut start = json!({"prompt":prompt});
+        let mut required = vec!["prompt"];
+        let labels: Vec<_> = workspaces
+            .iter()
+            .filter(|w| w.check().is_ok())
+            .map(Workspace::label)
+            .collect();
+        if !labels.is_empty() {
+            start["workspace"] = json!({"type":"string", "enum":labels, "description":"Choose the workspace for this task. Ask the user if unclear."});
+            if workspaces.len() > 1 {
+                required.push("workspace");
+            }
+        }
         tools.extend([
             tool(LIST, "Get the latest runs in this project, their status and short reports. Use from to page, starting at 1.",json!({"from":{"type":"integer","minimum":1}}),&[]),
-            tool(START, "Propose an independent task in a fresh copy. Only starts once the user approves.",json!({"prompt":prompt}), &["prompt"]),
+            tool(START, "Propose an independent task in a fresh copy. Only starts once the user approves.",start, &required),
             tool(MESSAGE, "Propose a follow-up to a run in this project. Never answers a permission request.",json!({"run":run, "prompt":prompt}), &["run","prompt"]),
             tool(STOP, "Ask to stop a run in this project.",json!({"run":run}), &["run"]),
         ]);
@@ -373,6 +564,108 @@ pub(crate) fn definitions(coordinator: bool, child: bool) -> Vec<ToolDefinition>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_chooses_one_exact_workspace_and_shows_it_before_approval() {
+        let mut project = Project {
+            workspaces: vec![Workspace {
+                location: "https://example.org/team/web".into(),
+                branch: "develop".into(),
+            }],
+            ..Project::default()
+        };
+        let old: Action =
+            serde_json::from_value(json!({"action":"start","prompt":"Test"})).unwrap();
+        assert_eq!(old.question().scope, "Test");
+        assert_eq!(project.destination(None).unwrap().branch, "develop");
+        project.workspaces.push(Workspace {
+            location: "https://example.org/team/api".into(),
+            branch: "main".into(),
+        });
+        let label = "https://example.org/team/api @ main";
+        assert!(project.destination(None).is_err());
+        assert!(
+            project
+                .destination(Some("https://example.org/team/api @ next"))
+                .is_err()
+        );
+        assert_eq!(
+            project.destination(Some(label)).unwrap(),
+            &project.workspaces[1]
+        );
+        let start = definitions(true, false, &project.workspaces)
+            .into_iter()
+            .find(|tool| tool.name.as_str() == START)
+            .unwrap();
+        assert_eq!(
+            start.parameters["properties"]["workspace"]["enum"][1],
+            label
+        );
+        assert_eq!(start.parameters["required"], json!(["prompt", "workspace"]));
+        for (coordinator, child) in [(false, false), (false, true), (true, true)] {
+            let tools = definitions(coordinator, child, &project.workspaces);
+            assert!(tools.iter().all(|tool| tool.name.as_str() != START));
+        }
+        let call = Call {
+            id: "1".into(),
+            name: START.into(),
+            arguments: json!({"prompt":"Test", "workspace":label}),
+        };
+        let action = Action::parse(&call).unwrap();
+        let question = action.question();
+        assert_eq!(question.scope, format!("Workspace: {label}\n\nTest"));
+        let events = [
+            serde_json::from_value(json!({"type":"assistant", "text":"", "calls":[call]})).unwrap(),
+            Event::Asked {
+                call_id: "1".into(),
+                tool: START.into(),
+                reason: question.reason,
+                scope: question.scope,
+                secrets: vec![],
+            },
+            Event::Answered {
+                call_id: "1".into(),
+                answer: Answer::Once,
+                by: Answerer::User,
+                reason: None,
+            },
+        ];
+        assert!(approved(&events, "1", &action));
+        assert!(!approved(&events, "1", &old));
+        let other = Action::Start {
+            prompt: "Test".into(),
+            workspace: Some(project.workspaces[0].label()),
+        };
+        assert!(!approved(&events, "1", &other));
+    }
+
+    #[test]
+    fn names_and_destinations_are_safe_to_display() {
+        for name in ["", "  ", "two\nlines", "a\u{202e}b", "ghp_0123456789abcdef"] {
+            let change = Organize::Create {
+                name: name.into(),
+                workspace: None,
+            };
+            assert!(change.check().is_err());
+        }
+        for (location, branch) in [
+            ("relative", ""),
+            ("/projects/code\nother", ""),
+            ("https:///example.org/a", "main"),
+            ("https://example.org", "main"),
+            ("https://user:password@example.org/a", "main"),
+            ("https://example.org/a?secret=something", "main"),
+            ("https://example.org/a", "main\nother"),
+            ("https://example.org/a", "-b"),
+            ("https://example.org/a", "main..other"),
+        ] {
+            let workspace = Workspace {
+                location: location.into(),
+                branch: branch.into(),
+            };
+            assert!(workspace.check().is_err());
+        }
+    }
 
     #[test]
     fn only_an_index_of_decisions_goes_in_every_request() {

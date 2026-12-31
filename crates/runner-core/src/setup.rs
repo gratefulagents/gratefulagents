@@ -76,6 +76,11 @@ pub trait Setup: Send + Sync {
         None
     }
 
+    /// The project conversation's choices for starting a worker.
+    fn project_workspaces(&self) -> &[crate::project::Workspace] {
+        &[]
+    }
+
     fn coordinator(&self) -> bool {
         false
     }
@@ -194,7 +199,7 @@ pub enum Change {
         model: String,
     },
     CreateAutomation(Schedule),
-    /// Always let a command run outside the sandbox in this project.
+    /// Always let a command run outside the sandbox in this workspace.
     AllowCommand {
         command: String,
         /// With none at all, for one that makes a sandbox of its own.
@@ -277,7 +282,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                         "description": "write_skill: other files, by path in its folder.",
                     },
                     "model": {"type": "string"},
-                    "command": {"type": "string", "description": "allow_command: always runs outside the sandbox in this project. forget_command: as listed."},
+                    "command": {"type": "string", "description": "allow_command: always runs outside the sandbox in this workspace. forget_command: as listed."},
                     "no_sandbox": {"type": "boolean", "description": "allow_command: it makes its own."},
                 },
                 "required": ["change"],
@@ -463,10 +468,10 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
         Change::AllowCommand { no_sandbox, .. } => {
             let rules = change.rules().context(CANNOT_ALLOW)?;
             let mut reason = "Always let this run outside the sandbox, in every run in this \
-                              project? Nobody is asked about it any more."
+                              workspace? Nobody is asked about it any more."
                 .to_owned();
             if rules.iter().any(|rule| rule.more) {
-                reason.push_str(" It runs the project's own code, which the agent can change.");
+                reason.push_str(" It runs the workspace's own code, which the agent can change.");
             }
             if *no_sandbox {
                 reason.push_str(
@@ -481,9 +486,9 @@ pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
             let rules = setup.rules().await?;
             ensure!(
                 rules.iter().any(|rule| rule.shown() == *command),
-                "this project has no such command that always runs outside the sandbox"
+                "this workspace has no such command that always runs outside the sandbox"
             );
-            let reason = "Ask again before this runs outside the sandbox in this project?";
+            let reason = "Ask again before this runs outside the sandbox in this workspace?";
             (command.clone(), reason.to_owned(), Vec::new())
         }
         Change::RemoveSkill { name } => {

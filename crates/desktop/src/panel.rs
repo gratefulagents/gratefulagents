@@ -649,6 +649,11 @@ impl App {
             Place::Here => ("This Mac", settings::here_icon()),
             Place::Cloud => ("Cloud", settings::cloud_icon()),
         };
+        if let Some(project) = self.projects.conversation(run) {
+            return section(None, None, cx)
+                .child(item(theme::icon(icon, cx), place, cx))
+                .child(item(theme::icon(IconName::Folder, cx), project, cx));
+        }
         // A cloud run's source is its repository and branch.
         let (folder, branch) = match run.id.place {
             Place::Cloud => match run.source.split_once(" · ") {

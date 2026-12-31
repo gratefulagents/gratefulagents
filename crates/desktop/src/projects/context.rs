@@ -37,6 +37,13 @@ pub(super) fn left(key: &str, cx: &App) -> Option<Draft> {
     cx.try_global::<Drafts>()?.0.get(key).cloned()
 }
 
+pub(super) fn rekey(old: &str, new: &str, cx: &mut App) {
+    let drafts = &mut cx.default_global::<Drafts>().0;
+    if let Some(draft) = drafts.remove(old) {
+        drafts.insert(new.into(), draft);
+    }
+}
+
 fn keep(key: &str, draft: Draft, cx: &mut App) {
     let drafts = &mut cx.default_global::<Drafts>().0;
     if draft.notes == draft.base && draft.prompt.trim().is_empty() {

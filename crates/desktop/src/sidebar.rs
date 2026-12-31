@@ -1,4 +1,4 @@
-//! The left side of the window: where to go, and the runs by folder.
+//! The left side of the window: where to go, and the runs by project.
 
 use std::rc::Rc;
 
@@ -15,9 +15,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::project::Listing;
 use service::Status;
 
 use crate::app::{App, FindRun, NewRun, ToggleSidebar};
+use crate::projects::Catalog;
 use crate::runs::{Listed, Place};
 use crate::theme::{self, Spinner};
 use crate::{manage, panes, settings};
@@ -26,46 +28,88 @@ use crate::{manage, panes, settings};
 const FEW: usize = 6;
 const MORE: usize = 20;
 
-/// The runs of one folder, of one repository in the cloud, or those here
-/// without a folder.
+/// Unsaved folders and repositories still open just like projects.
 struct Project<'a> {
-    /// What tells it from the others: its folder or repository.
-    key: &'a str,
-    /// Its short name.
+    place: Place,
+    listing: Option<&'a Listing>,
+    key: String,
+    source: String,
     name: String,
     runs: Vec<&'a Listed>,
 }
 
-/// `runs`, newest first, by folder or repository, the latest one used first.
-fn projects(runs: &[Listed]) -> Vec<Project<'_>> {
+/// Newest activity first; also show saved projects with no runs.
+fn projects<'a>(runs: &'a [Listed], catalog: &'a Catalog) -> Vec<Project<'a>> {
     let mut projects: Vec<Project> = Vec::new();
     for run in runs {
-        // A cloud run's source is its repository and branch.
-        let key = match run.id.place {
-            Place::Here => &*run.source,
-            Place::Cloud => run.source.split(" · ").next().unwrap_or(&run.source),
+        let place = run.id.place;
+        let listing = catalog.for_run(run);
+        let source = match &run.repository {
+            Some((repo, _)) => api::repository(repo)
+                .trim_start_matches("https://")
+                .to_owned(),
+            None if place == Place::Cloud => run
+                .source
+                .split(" · ")
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            None => run.source.clone(),
         };
-        match projects.iter_mut().find(|project| {
-            let first = project.runs[0];
-            if let (Some((repo, _)), Some((other, _))) = (&first.repository, &run.repository) {
-                api::repository(repo) == api::repository(other)
-            } else {
-                first.id.place == run.id.place && project.key == key
-            }
-        }) {
+        let key = listing.map_or(&source, |p| &p.id);
+        match projects
+            .iter_mut()
+            .find(|p| p.place == place && p.key == *key)
+        {
             Some(project) => project.runs.push(run),
             None => projects.push(Project {
-                key,
-                name: key.rsplit('/').next().unwrap_or(key).to_owned(),
+                place,
+                listing,
+                key: key.clone(),
+                name: listing.filter(|p| !p.name.is_empty()).map_or_else(
+                    || source.rsplit('/').next().unwrap_or(&source).to_owned(),
+                    |p| p.name.clone(),
+                ),
+                source,
                 runs: vec![run],
             }),
+        }
+    }
+    for place in [Place::Here, Place::Cloud] {
+        for saved in catalog.at(place) {
+            if projects
+                .iter()
+                .any(|p| p.place == place && p.key == saved.id)
+            {
+                continue;
+            }
+            let source = saved
+                .workspaces
+                .first()
+                .map(|w| w.location.clone())
+                .unwrap_or_default();
+            let name = if saved.name.is_empty() {
+                source.rsplit('/').next().unwrap_or(&source).to_owned()
+            } else {
+                saved.name.clone()
+            };
+            projects.push(Project {
+                place,
+                listing: Some(saved),
+                key: saved.id.clone(),
+                name,
+                source,
+                runs: vec![],
+            });
         }
     }
     // Two of the same name also say what they are in.
     let names: Vec<String> = projects.iter().map(|one| one.name.clone()).collect();
     for project in &mut projects {
-        if names.iter().filter(|name| **name == project.name).count() > 1 {
-            let mut parts: Vec<&str> = project.key.rsplit('/').take(2).collect();
+        if names.iter().filter(|name| **name == project.name).count() > 1
+            && project.listing.is_none_or(|p| p.name.is_empty())
+        {
+            let mut parts: Vec<&str> = project.source.rsplit('/').take(2).collect();
             parts.reverse();
             project.name = parts.join("/");
         }
@@ -199,15 +243,13 @@ impl App {
         let shown = shown.filter(|_| self.page.is_none());
         let opened = self.open_project(cx);
         let now = now();
-        let groups: Vec<Group> = projects(&self.list)
+        let groups: Vec<Group> = projects(&self.list, &self.projects)
             .into_iter()
             .map(|project| {
-                let key = SharedString::from(project.key.to_owned());
+                let key = SharedString::from(self.project_key(project.place, &project.key));
                 let folded = self.folded.contains(&key);
                 let most = self.listed_more.get(&key).copied().unwrap_or(FEW);
-                let here = opened
-                    .as_ref()
-                    .is_some_and(|id| project.runs.iter().any(|run| run.id == *id));
+                let here = opened.as_deref() == Some(&*key);
                 // One that works, or needs the user, is always listed, as is
                 // the project's conversation.
                 let listed = |(at, run): &(usize, &Listed)| {
@@ -329,12 +371,33 @@ impl App {
         cx: &mut Context<Self>,
     ) -> Draw {
         let name = SharedString::from(project.name.clone());
-        let full = SharedString::from(project.key.to_owned());
-        // Another one here is for the same folder, or for none as these are.
-        let local = project.runs.iter().find(|run| run.id.place == Place::Here);
-        let folder = local.map(|run| run.folder.clone());
-        let anchor = project.runs[0];
-        let open = (!anchor.plain).then(|| anchor.id.clone());
+        let place = project.place;
+        let listing = project.listing.cloned();
+        let full = SharedString::from(match &listing {
+            Some(p) if !p.name.is_empty() => match place {
+                Place::Here => format!("{} on this Mac", p.name),
+                Place::Cloud => format!("{} in the cloud", p.name),
+            },
+            _ => project.source.clone(),
+        });
+        let folder = match &listing {
+            Some(p) if place == Place::Here && p.workspaces.len() == 1 => {
+                Some(Some(p.workspaces[0].location.clone().into()))
+            }
+            Some(_) => None,
+            None => project
+                .runs
+                .first()
+                .filter(|_| place == Place::Here)
+                .map(|run| run.folder.clone()),
+        };
+        let open = project
+            .runs
+            .first()
+            .filter(|run| !run.plain)
+            .map(|run| run.id.clone());
+        let opens = open.is_some() || listing.is_some();
+        let no_runs = project.runs.is_empty();
         // What is folded away must not hide that a run waits for the user.
         let waiting = project.runs.iter().filter(|run| run.asks).count();
         let waiting = (folded && waiting > 0).then(|| match waiting {
@@ -359,15 +422,15 @@ impl App {
             let theme = cx.theme();
             let (fold, start) = (app.clone(), app.clone());
             let (show, open) = (app.clone(), open.clone());
+            let listing = listing.clone();
             let (key, folder, full) = (key.clone(), folder.clone(), full.clone());
             let waiting = waiting.clone();
             // A project can be opened, so its name reads as one of the places.
-            let color = match (here, open.is_some()) {
+            let color = match (here, opens) {
                 (true, _) => theme.sidebar_accent_foreground,
                 (false, true) => theme.sidebar_foreground,
                 (false, false) => theme.muted_foreground,
             };
-            let opens = open.is_some();
             let fold_key = key.clone();
             let collapse = move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
                 fold.update(cx, |this, cx| {
@@ -386,9 +449,16 @@ impl App {
                 .gap_1()
                 .rounded(theme.radius)
                 .when(here, |row| row.bg(theme.sidebar_accent))
-                .when(opens, |row| {
+                .when(no_runs, |row| {
+                    let icon = match place {
+                        Place::Cloud => settings::cloud_icon(),
+                        Place::Here => Icon::new(IconName::Folder),
+                    };
+                    row.child(div().px_1().child(theme::icon(icon, cx)))
+                })
+                .when(opens && !no_runs, |row| {
                     row.child(
-                        Button::new(SharedString::from(format!("fold-{full}")))
+                        Button::new(SharedString::from(format!("fold-{key}")))
                             .ghost()
                             .xsmall()
                             .icon(if folded {
@@ -416,7 +486,12 @@ impl App {
                         .px(px(2.))
                         .tooltip(full.clone())
                         .on_click(move |click, window, cx| {
-                            if let Some(run) = &open {
+                            if let Some(saved) = &listing {
+                                show.update(cx, |this, cx| {
+                                    this.show_named_project(place, saved, window, cx)
+                                })
+                                .ok();
+                            } else if let Some(run) = &open {
                                 show.update(cx, |this, cx| {
                                     this.show_project(run, None, window, cx)
                                 })
@@ -576,8 +651,27 @@ impl App {
                     .h_px()
                     .bg(theme.sidebar_border),
             )
+            .child(
+                h_flex()
+                    .pt_2()
+                    .pl_2()
+                    .pr_1()
+                    .justify_between()
+                    .child(theme::note(cx).font_medium().child("Projects"))
+                    .child(
+                        Button::new("new-project")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Plus)
+                            .accessibility_label("New project")
+                            .tooltip("New project")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_project(window, cx)),
+                            ),
+                    ),
+            )
             .when(none, |this| {
-                this.child(theme::note(cx).pt_3().px_2().child("No runs yet"))
+                this.child(theme::note(cx).pt_1().px_2().child("No runs yet"))
             })
     }
 
@@ -679,9 +773,10 @@ impl App {
 mod tests {
     use std::path::PathBuf;
 
+    use runner_core::project::{Listing, Workspace};
     use service::Status;
 
-    use super::{ago, projects};
+    use super::{Catalog, ago, projects};
     use crate::folders::NO_FOLDER;
     use crate::runs::{Listed, Place, RunId};
 
@@ -723,7 +818,8 @@ mod tests {
             run("6", Place::Here, NO_FOLDER),
             run("7", Place::Here, NO_FOLDER),
         ];
-        let projects = projects(&runs);
+        let catalog = Catalog::default();
+        let projects = projects(&runs, &catalog);
         let seen: Vec<(&str, Vec<&str>)> = projects
             .iter()
             .map(|one| {
@@ -740,6 +836,61 @@ mod tests {
                 ("No folder", vec!["6", "7"]),
             ]
         );
+    }
+
+    #[test]
+    fn a_named_project_includes_all_its_workspaces_even_before_the_first_run() {
+        let folder = |path: &str| Workspace {
+            location: path.into(),
+            branch: String::new(),
+        };
+        let mut catalog = Catalog::default();
+        catalog.replace(
+            Place::Here,
+            vec![
+                Listing {
+                    id: "local".into(),
+                    name: "Release".into(),
+                    workspaces: vec![folder("/code/api"), folder("/code/web")],
+                },
+                Listing {
+                    id: "new".into(),
+                    name: "Research".into(),
+                    workspaces: vec![],
+                },
+            ],
+        );
+        catalog.replace(
+            Place::Cloud,
+            vec![Listing {
+                id: "server".into(),
+                name: "Site".into(),
+                workspaces: vec![Workspace {
+                    location: "https://example.org/code/web".into(),
+                    branch: "main".into(),
+                }],
+            }],
+        );
+        let mut cloud = run("3", Place::Cloud, "example.org/code/web · feature");
+        cloud.repository = Some(("https://EXAMPLE.ORG/code/web.git".into(), "feature".into()));
+        let runs = [
+            run("1", Place::Here, "/code/web/"),
+            run("2", Place::Here, "/other/web"),
+            cloud,
+            run("4", Place::Here, "/code/api"),
+        ];
+        let groups = projects(&runs, &catalog);
+        assert_eq!(groups.len(), 4);
+        assert_eq!(groups[0].name, "Release");
+        assert_eq!(groups[0].runs, [&runs[0], &runs[3]]);
+        assert_eq!(groups[1].runs, [&runs[1]]);
+        assert_eq!(groups[2].name, "Site");
+        assert_eq!(groups[2].runs, [&runs[2]]);
+        assert_eq!(groups[3].name, "Research");
+        assert!(groups[3].runs.is_empty());
+        catalog.clear_cloud();
+        assert!(catalog.for_run(&runs[2]).is_none());
+        assert_eq!(catalog.for_run(&runs[0]).unwrap().id, "local");
     }
 
     #[test]

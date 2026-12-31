@@ -1472,6 +1472,72 @@ async fn a_project_pod_starts_a_worker_only_after_approval() {
     assert_eq!(loaded.project_notes, Some(notes));
 }
 
+/// The agent can only choose among the project's repositories, and the user
+/// reads which one before anything starts there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_pod_starts_a_worker_in_the_repository_it_names() {
+    use runner_core::event::Answer;
+    use runner_core::project::{Organize, START, Workspace};
+
+    let world = World::new().await;
+    let client = world.server.client();
+    let at = |name: &str, branch: &str| Workspace {
+        location: format!("https://repos.test/{name}"),
+        branch: branch.into(),
+    };
+    let (site, backend) = (at("site", "main"), at("backend", "release"));
+    let create = Organize::Create {
+        name: "Shop".into(),
+        workspace: Some(site.clone()),
+    };
+    let id = client.organize_project(&create).await.unwrap().id.unwrap();
+    let attach = Organize::Attach {
+        id: id.clone(),
+        workspace: backend.clone(),
+    };
+    client.organize_project(&attach).await.unwrap();
+    let new = NewRun::new(&site.location, &site.branch, "Plan", "gpt-test");
+    let run = client.create_project_coordinator(&id, &new).await.unwrap();
+    let (first, _) = world.server.launches().next().await;
+    let task = json!({"prompt":"Review the endpoints", "workspace":backend.label()});
+    world.model.script([
+        reply(&[call("start", START, task)]),
+        reply(&[says("Started.")]),
+    ]);
+    let _pod = world.pod(&first, "work");
+    let changes = until(&client, &run, |update| {
+        matches!(
+            update,
+            Update::Saved {
+                event: Event::Asked { .. },
+                ..
+            }
+        ) || finished(update)
+    })
+    .await;
+    let events = saved(&changes);
+    let Some(Event::Asked { scope, .. }) = events.last() else {
+        panic!("{events:#?}")
+    };
+    assert!(scope.contains(&backend.label()), "{scope}");
+    let request: Value = serde_json::from_str(&world.model.requests()[0]).unwrap();
+    let tools = request["tools"].as_array().unwrap();
+    let start = tools.iter().find(|tool| tool["name"] == START).unwrap();
+    assert_eq!(
+        start["parameters"]["properties"]["workspace"]["enum"],
+        json!([site.label(), backend.label()])
+    );
+    assert_eq!(client.runs().await.unwrap().len(), 1);
+
+    client.answer(&run.id, "start", Answer::Once).await.unwrap();
+    let (second, _) = world.server.launches().next().await;
+    let _again = world.pod(&second, "work");
+    world.finished(&run).await;
+    let (_, worker) = world.server.launches().next().await;
+    assert_eq!(worker.repo, backend.location);
+    assert_eq!(worker.branch, backend.branch);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pod_schedules_an_automation_in_its_repository() {
     let world = World::new().await;

@@ -157,10 +157,10 @@ impl Editor {
             .ok_or_else(|| anyhow::anyhow!("Use a 24-hour time such as 09:00 or 17:30."))
     }
 
-    fn spec(&self, cx: &App) -> anyhow::Result<Spec> {
+    fn target(&self, cx: &App) -> Target {
         let folder = self.project.read(cx).value().to_string();
         let branch = text(&self.branch, cx);
-        let target = match self.work {
+        match self.work {
             Where::None => Target::Empty,
             Where::Copy => Target::Worktree { folder, branch },
             Where::Folder => Target::Folder { folder },
@@ -168,11 +168,14 @@ impl Editor {
                 repo: folder,
                 branch,
             },
-        };
+        }
+    }
+
+    fn spec(&self, cx: &App) -> anyhow::Result<Spec> {
         Ok(Spec {
             name: text(&self.name, cx),
             prompt: self.prompt.read(cx).value().to_string(),
-            target,
+            target: self.target(cx),
             model: self.model.clone(),
             effort: self.effort.clone(),
             cron: self.cron(cx)?,
@@ -329,7 +332,7 @@ impl Editor {
     }
 
     fn workspace(&self, page: &Page, cx: &Context<Page>) -> Div {
-        // In a project only how it works there is left to choose.
+        // Project schedules can only use a workspace that belongs to it.
         let scoped = page.project.is_some();
         let choices: &[_] = match (page.place, scoped) {
             (Place::Here, true) => &[Where::Copy, Where::Folder],
@@ -377,6 +380,63 @@ impl Editor {
             .flex_wrap()
             .gap_2()
             .when(choices.len() > 1, |row| row.child(choose));
+        let target = self.target(cx);
+        // A draft can outlive its workspace. Keep the picker until the user
+        // chooses a replacement, even if only one workspace remains.
+        let choose_workspace = page
+            .project
+            .as_ref()
+            .is_some_and(|members| members.len() > 1 || !page.includes(&target));
+        if choose_workspace && let Some(members) = &page.project {
+            let members = members.clone();
+            let selected = text(&self.project, cx);
+            let weak = cx.weak_entity();
+            let label = crate::app::end_of(selected.trim_start_matches("https://"), 28);
+            row = row.child(
+                Button::new("automation-workspace")
+                    .outline()
+                    .label(label)
+                    .dropdown_caret(true)
+                    .accessibility_label(format!("Workspace: {selected}"))
+                    .disabled(page.busy)
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for member in &members {
+                            let checked = crate::projects::same(member, &target);
+                            let (location, branch) = match member {
+                                Target::Repository { repo, branch } => {
+                                    (repo.clone(), branch.clone())
+                                }
+                                Target::Worktree { folder, branch } => {
+                                    (folder.clone(), branch.clone())
+                                }
+                                _ => continue,
+                            };
+                            let weak = weak.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(crate::projects::source(member))
+                                    .checked(checked)
+                                    .on_click(move |_, window, cx| {
+                                        if checked {
+                                            return;
+                                        }
+                                        weak.update(cx, |page, cx| {
+                                            page.update_form(cx, |form, cx| {
+                                                form.project.update(cx, |input, cx| {
+                                                    input.set_value(location.clone(), window, cx)
+                                                });
+                                                form.branch.update(cx, |input, cx| {
+                                                    input.set_value(branch.clone(), window, cx)
+                                                });
+                                            })
+                                        })
+                                        .ok();
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            );
+        }
         if work != Where::None && !scoped {
             let input = Input::new(&self.project).disabled(page.busy);
             let input = if work == Where::Repository {
@@ -446,6 +506,7 @@ impl Editor {
             }
         };
         let title = match (page.place, scoped) {
+            (Place::Cloud, true) if choose_workspace => "Repository and branch",
             (Place::Here, true) => "Where it works",
             (Place::Cloud, true) => "Branch",
             (Place::Here, false) => "On this Mac",

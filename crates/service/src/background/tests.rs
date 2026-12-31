@@ -56,6 +56,56 @@ fn only_a_newer_build_is_put_in_place() -> Result<()> {
     Ok(())
 }
 
+/// An older one would start workers in the conversation's own folder, whatever
+/// the user approved.
+#[tokio::test]
+async fn no_folder_joins_a_project_while_an_older_helper_works() -> Result<()> {
+    use runner_core::project::{Organize, Workspace};
+
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    std::fs::create_dir(&home)?;
+    let listener = UnixListener::bind(home.join(SOCKET))?;
+    let older = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            let Ok(Some(line)) = lines.next_line().await else {
+                continue;
+            };
+            let answer = match line.contains("check_workspaces") {
+                true => Err(UNKNOWN),
+                false => Ok(Value::Null),
+            };
+            let _ = write_line(&mut write, &answer).await;
+        }
+    });
+    let http = DynHttpClient::new(SequencedHttpClient::default());
+    let app = Service::attach(&home, http, || Ok(())).await?;
+    let on = |name: &str| {
+        let folder = root.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        Workspace {
+            location: folder.to_str().unwrap().into(),
+            branch: String::new(),
+        }
+    };
+    let create = Organize::Create {
+        name: "Shop".into(),
+        workspace: Some(on("web")),
+    };
+    let project = app.organize_project(&create).await?;
+    let attach = Organize::Attach {
+        id: project.id.clone().unwrap(),
+        workspace: on("api"),
+    };
+    let error = app.organize_project(&attach).await.unwrap_err();
+    assert!(error.to_string().contains("before the update"), "{error}");
+    assert_eq!(app.projects().await?, [project.listing().unwrap()]);
+    older.abort();
+    Ok(())
+}
+
 /// The same build takes over, including a launch sent just as the old
 /// helper discovers the loss. The test process itself may have no bootstrap.
 #[tokio::test]
@@ -95,6 +145,7 @@ async fn a_disconnected_helper_is_replaced_and_the_watch_goes_on() -> Result<()>
     let mut list = app.watch_runs();
     let wait = Duration::from_secs(10);
     assert_eq!(tokio::time::timeout(wait, list.recv()).await?, Some(vec![]));
+    background.check_workspaces().await?;
     // Another request is still pending when the session dies.
     let pending = UnixStream::connect(home.path().join(SOCKET)).await?;
     background

@@ -63,6 +63,52 @@ async fn link(app: &Service, id: &str) -> Result<()> {
     Ok(())
 }
 
+fn workspace(folder: &Path) -> Workspace {
+    here(folder.to_str().unwrap().into())
+}
+
+async fn created(app: &Service, name: &str, folder: Option<&Path>) -> Result<Project> {
+    let change = Organize::Create {
+        name: name.into(),
+        workspace: folder.map(workspace),
+    };
+    app.organize_project(&change).await
+}
+
+async fn attached(app: &Service, id: &str, folder: &Path) -> Result<Project> {
+    let change = Organize::Attach {
+        id: id.into(),
+        workspace: workspace(folder),
+    };
+    app.organize_project(&change).await
+}
+
+async fn detached(app: &Service, id: &str, folder: &Path) -> Result<Project> {
+    let change = Organize::Detach {
+        id: id.into(),
+        workspace: workspace(folder),
+    };
+    app.organize_project(&change).await
+}
+
+/// A repository with one commit.
+fn repository(folder: &Path) {
+    std::fs::create_dir(folder).unwrap();
+    std::fs::write(folder.join("README.md"), "one\n").unwrap();
+    let mut commit = vec![
+        "-c",
+        "user.name=Someone",
+        "-c",
+        "user.email=someone@example.com",
+    ];
+    commit.extend(["-c", "commit.gpgsign=false", "commit", "-qm", "one"]);
+    for args in [vec!["init", "-q", "-b", "main"], vec!["add", "-A"], commit] {
+        let mut git = std::process::Command::new("git");
+        let done = git.args(&args).current_dir(folder).output().unwrap();
+        assert!(done.status.success(), "git {args:?}: {done:?}");
+    }
+}
+
 fn approval(id: &str, action: &Action) -> [Event; 3] {
     let name = match action {
         Action::Remember { .. } => REMEMBER,
@@ -227,13 +273,10 @@ async fn only_the_current_coordinator_can_reach_another_local_run_of_this_folder
     assert!(db.mark(&moved.id, &[sent], Status::Moved).await?);
     link(&app, &slack.id).await?;
     assert!(app.run_project(&slack).await?.is_none());
-    assert!(db.for_look_back(&slack.id).await?.is_empty());
-    assert!(
-        !db.for_look_back(&lead.run.id)
-            .await?
-            .iter()
-            .any(|r| r.id == slack.id)
-    );
+    let (_, seen) = app.look_back(&slack.id, folder.path()).await?;
+    assert!(seen.is_empty());
+    let (_, seen) = app.look_back(&lead.run.id, folder.path()).await?;
+    assert!(!seen.is_empty() && !seen.iter().any(|r| r.id == slack.id));
     let message = |id: &str| Action::Message {
         run: id.into(),
         prompt: "Continue".into(),
@@ -294,6 +337,7 @@ async fn a_full_project_cannot_start_or_reactivate_another_worker() -> Result<()
     let db = &app.0.db;
     let start = Action::Start {
         prompt: "Fix the build.".into(),
+        workspace: None,
     };
     // No Git repository: never fall back to the original folder.
     approve(&lead, "copy", &start).await?;
@@ -332,5 +376,380 @@ async fn a_full_project_cannot_start_or_reactivate_another_worker() -> Result<()
     };
     approve(&lead, "adopt", &adopt).await?;
     assert!(lead.project_action("adopt", &adopt).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_project_can_start_empty_and_its_name_is_apart_from_its_notes() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let folder = tempfile::tempdir()?;
+    let old = tempfile::tempdir()?;
+    let app = open(home.path()).await?;
+    assert!(app.projects().await?.is_empty());
+    let empty = created(&app, "Shop", None).await?;
+    assert_eq!(empty.name, "Shop");
+    assert!(empty.workspaces.is_empty());
+    let web = created(&app, "Web", Some(folder.path())).await?;
+    assert_eq!(web.workspaces, [workspace(folder.path())]);
+    let worker = run(&app, folder.path()).await?;
+    assert_eq!(app.project(&worker.id).await?, web);
+
+    let id = web.id.clone().unwrap();
+    let notes = Notes {
+        brief: "Release on Monday.".into(),
+        ..Notes::default()
+    };
+    let saved = app.save_project_by_id(&id, 0, &notes).await?;
+    assert_eq!((saved.version, &saved.notes), (1, &notes));
+    let rename = |id: &str, name: &str| Organize::Rename {
+        id: id.into(),
+        name: name.into(),
+    };
+    // Whoever has the notes open can still save them, but only once.
+    let renamed = app.organize_project(&rename(&id, "Site")).await?;
+    assert_eq!(
+        renamed,
+        Project {
+            name: "Site".into(),
+            ..saved
+        }
+    );
+    app.save_project_by_id(&id, 1, &Notes::default()).await?;
+    assert!(app.save_project_by_id(&id, 1, &notes).await.is_err());
+    assert_eq!(app.project(&worker.id).await?.name, "Site");
+
+    let key = format!("ghp_{}", "a".repeat(36));
+    for name in ["", " ", "Two\nlines", &key] {
+        assert!(app.organize_project(&rename(&id, name)).await.is_err());
+        assert!(created(&app, name, None).await.is_err());
+    }
+    let missing = "no-such-project";
+    assert!(app.project_by_id(missing).await.is_err());
+    assert!(app.save_project_by_id(missing, 0, &notes).await.is_err());
+    let nowhere = app.organize_project(&rename(missing, "Lost")).await;
+    assert!(nowhere.is_err());
+    assert!(attached(&app, missing, old.path()).await.is_err());
+    assert!(detached(&app, missing, folder.path()).await.is_err());
+
+    // As before, notes alone make a project of a folder. It has no name yet.
+    let before = run(&app, old.path()).await?;
+    let before = app.save_project(&before.id, 0, &notes).await?;
+    assert_eq!(before.name, "");
+    let all = [empty, app.project_by_id(&id).await?, before].map(|p| p.listing().unwrap());
+    assert_eq!(app.projects().await?, all);
+    drop(app);
+    assert_eq!(open(home.path()).await?.projects().await?, all);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_a_folder_of_the_users_own_on_this_mac_can_be_added() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (home, web) = (path("home"), path("web"));
+    let app = open(&home).await?;
+    let copy = app.0.copies.join("1a2b").join("web");
+    for dir in [&web, &copy, &home.join("inside"), &path("two\tparts")] {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path("file"), "")?;
+    std::os::unix::fs::symlink(&copy, path("link"))?;
+    let empty = created(&app, "Shop", None).await?;
+    let id = empty.id.clone().unwrap();
+    let on = |location: &str, branch: &str| Workspace {
+        location: location.into(),
+        branch: branch.into(),
+    };
+    let mut wrong: Vec<_> = ["file", "missing", "link", "web/../web", "two\tparts"]
+        .iter()
+        .map(|name| workspace(&path(name)))
+        .collect();
+    wrong.extend([&home, &home.join("inside"), &copy].map(|dir| workspace(dir)));
+    wrong.extend([
+        Workspace::default(),
+        on("web", ""),
+        on("https://github.com/acme/web", "main"),
+        on("https://github.com/acme/web", ""),
+        on(web.to_str().unwrap(), "main"),
+    ]);
+    for workspace in wrong {
+        let attach = Organize::Attach {
+            id: id.clone(),
+            workspace: workspace.clone(),
+        };
+        assert!(app.organize_project(&attach).await.is_err(), "{attach:?}");
+        let create = Organize::Create {
+            name: "Another".into(),
+            workspace: Some(workspace),
+        };
+        assert!(app.organize_project(&create).await.is_err(), "{create:?}");
+    }
+    assert_eq!(app.projects().await?, [empty.listing().unwrap()]);
+    // The same folder, however it is written.
+    let slash = web.join("");
+    assert!(slash.to_str().unwrap().ends_with('/'));
+    let project = attached(&app, &id, &slash).await?;
+    assert_eq!(project.workspaces, [workspace(&web)]);
+    assert!(attached(&app, &id, &web).await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_is_never_taken_from_its_project_and_there_is_a_limit() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let home = root.path().join("home");
+    let app = open(&home).await?;
+    let folders: Vec<_> = (0..=MAX_WORKSPACES)
+        .map(|n| root.path().join(format!("part-{n}")))
+        .collect();
+    for folder in &folders {
+        std::fs::create_dir(folder)?;
+    }
+    let one = created(&app, "One", None).await?.id.unwrap();
+    let two = created(&app, "Two", None).await?.id.unwrap();
+    let (first, second) = tokio::join!(
+        attached(&app, &one, &folders[0]),
+        attached(&app, &two, &folders[0])
+    );
+    assert_ne!(first.is_ok(), second.is_ok());
+    let (full, other) = if first.is_ok() {
+        (one, two)
+    } else {
+        (two, one)
+    };
+    assert!(
+        created(&app, "Three", Some(&folders[0])).await.is_err(),
+        "it would take the folder"
+    );
+    assert_eq!(app.projects().await?.len(), 2);
+    for folder in &folders[1..MAX_WORKSPACES] {
+        attached(&app, &full, folder).await?;
+    }
+    let last = folders.last().unwrap();
+    let error = attached(&app, &full, last).await.unwrap_err();
+    assert!(error.to_string().contains("up to"), "{error}");
+    let kept: Vec<_> = folders[..MAX_WORKSPACES]
+        .iter()
+        .map(|folder| workspace(folder))
+        .collect();
+    assert_eq!(app.project_by_id(&full).await?.workspaces, kept);
+    assert_eq!(
+        attached(&app, &other, last).await?.workspaces,
+        [workspace(last)]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_the_agent_must_not_see_stays_alone_in_its_project() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let (odd, web) = (root.path().join("two\tparts"), root.path().join("web"));
+    std::fs::create_dir(&odd)?;
+    std::fs::create_dir(&web)?;
+    let app = open(&root.path().join("home")).await?;
+    let before = run(&app, &odd).await?;
+    let project = app.save_project(&before.id, 0, &Notes::default()).await?;
+    assert_eq!(project.workspaces, [workspace(&odd)]);
+    let id = project.id.unwrap();
+    assert!(attached(&app, &id, &web).await.is_err());
+    let told = app.run_project(&before).await?.unwrap();
+    assert_eq!(told.id, Some(id));
+    assert!(told.workspaces.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_folder_leaves_its_project_only_without_runs() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = |name: &str| root.path().join(name);
+    let (web, api, made) = (path("web"), path("api"), path("made"));
+    for dir in [&web, &api, &made] {
+        std::fs::create_dir(dir)?;
+    }
+    let app = open(&path("home")).await?;
+    let db = &app.0.db;
+    let id = created(&app, "Shop", Some(&web)).await?.id.unwrap();
+    attached(&app, &id, &api).await?;
+    let other = created(&app, "Other", None).await?.id.unwrap();
+    let lead = coordinator(&app, &web).await?;
+    assert_eq!(lead.context.as_ref().unwrap().id.as_ref(), Some(&id));
+    let tree = crate::Worktree {
+        folder: key(&api)?,
+        root: key(&made)?,
+        from: "main".into(),
+        start: "head".into(),
+        changes: false,
+        empty: vec![],
+        branch: None,
+    };
+    let copy = db
+        .create_run(&tree.root, "gpt-test", None, &"Work".into(), Some(&tree))
+        .await?;
+    db.finish(&copy.id, runner_core::event::Outcome::Done)
+        .await?;
+    // The conversation is a run in its folder, and a copy is one of the
+    // original, also when it is long done.
+    for used in [&web, &api] {
+        let error = detached(&app, &id, used).await.unwrap_err();
+        assert!(error.to_string().contains("has runs"), "{error}");
+        assert!(attached(&app, &other, used).await.is_err());
+    }
+    db.delete_run(&copy.id).await?;
+    assert!(
+        detached(&app, &other, &api).await.is_err(),
+        "it is in another project"
+    );
+    assert_eq!(app.project_by_id(&id).await?.workspaces.len(), 2);
+
+    let left = detached(&app, &id, &api).await?;
+    assert_eq!(left.workspaces, [workspace(&web)]);
+    assert!(detached(&app, &id, &api).await.is_err());
+    attached(&app, &other, &api).await?;
+    // A window that is still open on the old project must not go on there.
+    let stale = app
+        .create_project_coordinator(&id, &api, "gpt-test", "Hello")
+        .await;
+    assert!(stale.unwrap_err().to_string().contains("no longer"));
+    assert_eq!(db.runs().await?.len(), 1);
+
+    // One that is gone from the disk can still be removed.
+    std::fs::remove_dir(&api)?;
+    assert!(detached(&app, &other, &api).await?.workspaces.is_empty());
+    let stale = app
+        .create_project_coordinator(&other, &api, "gpt-test", "Hello")
+        .await;
+    assert!(stale.is_err());
+    assert_eq!(app.projects().await?.len(), 2, "none was made for it");
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_coordinator_reaches_runs_in_the_folders_there_are_now() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let (web, api, docs) = (
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+        tempfile::tempdir()?,
+    );
+    let app = open(home.path()).await?;
+    let db = &app.0.db;
+    let id = created(&app, "Shop", Some(web.path())).await?.id.unwrap();
+    let lead = coordinator(&app, web.path()).await?;
+    let message = |run: &Run| Action::Message {
+        run: run.id.clone(),
+        prompt: "Continue".into(),
+    };
+    // The folder joins after this turn of the conversation began.
+    let far = turn(&app, run(&app, api.path()).await?).await?;
+    let send = message(&far.run);
+    approve(&lead, "early", &send).await?;
+    assert!(lead.project_action("early", &send).await.is_err());
+    attached(&app, &id, api.path()).await?;
+    approve(&lead, "send", &send).await?;
+    lead.project_action("send", &send).await?;
+    assert_eq!(db.inputs(&far.run.id).await?, [Event::user("Continue")]);
+    let stop = Action::Stop {
+        run: far.run.id.clone(),
+    };
+    approve(&lead, "stop", &stop).await?;
+    lead.project_action("stop", &stop).await?;
+    assert!(far.running.cancel.is_cancelled());
+
+    let outside = run(&app, docs.path()).await?;
+    let slack = run(&app, api.path()).await?;
+    link(&app, &slack.id).await?;
+    for (n, target) in [&outside, &slack].into_iter().enumerate() {
+        let (call, send) = (format!("no-{n}"), message(target));
+        approve(&lead, &call, &send).await?;
+        assert!(lead.project_action(&call, &send).await.is_err());
+        assert!(db.inputs(&target.id).await?.is_empty());
+    }
+    // An approval from when there was one folder doesn't say which it is now.
+    let count = db.runs().await?.len();
+    let elsewhere = Some(docs.path().to_str().unwrap().to_owned());
+    for (call, workspace) in [("which", None), ("elsewhere", elsewhere)] {
+        let start = Action::Start {
+            prompt: "Fix the build.".into(),
+            workspace,
+        };
+        approve(&lead, call, &start).await?;
+        let error = lead.project_action(call, &start).await.unwrap_err();
+        assert!(error.to_string().contains("workspace"), "{error}");
+    }
+    assert_eq!(db.runs().await?.len(), count);
+    Ok(())
+}
+
+/// Git takes a while, and the user can change the project meanwhile.
+#[tokio::test]
+async fn a_worker_is_dropped_if_the_project_changed_while_git_copied() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().canonicalize()?;
+    let (web, api) = (path.join("web"), path.join("api"));
+    repository(&web);
+    repository(&api);
+    let app = open(&path.join("home")).await?;
+    let id = created(&app, "Shop", Some(&web)).await?.id.unwrap();
+    let lead = coordinator(&app, &web).await?;
+    let approved = Some(workspace(&api).label());
+    let gone = lead.start_worker(&api, approved.clone(), "Fix it").await;
+    let error = gone.unwrap_err().to_string();
+    assert!(error.contains("listed in this project"), "{error}");
+    attached(&app, &id, &api).await?;
+    let vague = lead.start_worker(&web, None, "Fix it").await;
+    let error = vague.unwrap_err().to_string();
+    assert!(error.contains("Choose one workspace"), "{error}");
+    let mixed = lead.start_worker(&web, approved, "Fix it").await;
+    let error = mixed.unwrap_err().to_string();
+    assert!(error.contains("folder changed"), "{error}");
+    assert_eq!(app.0.db.runs().await?.len(), 1);
+    // The copies go away too.
+    for _ in 0..200 {
+        if std::fs::read_dir(&app.0.copies)?.next().is_none() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("a copy is still there");
+}
+
+#[tokio::test]
+async fn a_project_from_before_keeps_its_folder_and_can_have_more() -> Result<()> {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await?;
+    // Each connection has a database of its own there.
+    let mut db = pool.acquire().await?;
+    let all = sqlx::migrate!();
+    let mut before = sqlx::migrate!();
+    let migrations = all.migrations.iter().filter(|one| one.version < 26);
+    before.migrations = migrations.cloned().collect();
+    before.run(&mut *db).await?;
+    let notes = Notes {
+        brief: "Keep old links.".into(),
+        ..Notes::default()
+    };
+    sqlx::query("INSERT INTO projects (id, version, notes) VALUES ('old', 3, ?)")
+        .bind(serde_json::to_string(&notes)?)
+        .execute(&mut *db)
+        .await?;
+    let more = "INSERT INTO project_folders (folder, project) VALUES (?, 'old')";
+    sqlx::query(more)
+        .bind("/work/web")
+        .execute(&mut *db)
+        .await?;
+    all.run(&mut *db).await?;
+    let mut project = Project {
+        id: Some("old".into()),
+        workspaces: vec![here("/work/web".into())],
+        version: 3,
+        notes,
+        ..Project::default()
+    };
+    assert_eq!(by_id(&mut db, "old").await?, project);
+    sqlx::query(more)
+        .bind("/work/api")
+        .execute(&mut *db)
+        .await?;
+    project.workspaces.push(here("/work/api".into()));
+    assert_eq!(by_id(&mut db, "old").await?, project);
     Ok(())
 }

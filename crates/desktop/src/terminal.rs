@@ -61,7 +61,10 @@ pub struct Terminals {
 impl App {
     /// The run shown and the folder it works in, if that is on this Mac.
     fn run_folder(&self, cx: &gpui_kit::App) -> Option<(RunId, PathBuf)> {
-        let run = self.shown_run(cx).filter(|_| self.page.is_none())?;
+        // A project conversation has no checkout of its own.
+        let run = self
+            .shown_run(cx)
+            .filter(|run| self.page.is_none() && !run.coordinator)?;
         Some((run.id.clone(), run.workspace.clone()?))
     }
 

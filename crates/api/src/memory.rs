@@ -14,7 +14,7 @@ use runner_core::event::{
 use runner_core::github::{self, GitHub};
 use runner_core::model::ModelChoice;
 use runner_core::picture::{Picture, Pictures};
-use runner_core::project::{Action as ProjectAction, Project};
+use runner_core::project::{Action as ProjectAction, Listing, Organize, Project, Workspace};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use runner_core::{setup, subagents};
 use tokio::sync::{mpsc, watch};
@@ -60,7 +60,8 @@ struct State {
     runs: HashMap<String, Entry>,
     /// A deleted run's token must never name another run.
     retired: HashSet<String>,
-    projects: HashMap<String, Project>,
+    /// By id, so the oldest first.
+    projects: BTreeMap<String, Project>,
     automations: BTreeMap<String, Automation>,
     /// Each runner's token.
     tokens: HashMap<String, Runner>,
@@ -292,28 +293,133 @@ impl State {
 
     fn project(&self, run: &str) -> Result<Project> {
         let entry = self.runs.get(run).ok_or_else(|| Error::not_found(run))?;
-        let key = project::key(&entry.run.repo)?;
-        Ok(self.projects.get(&key).cloned().unwrap_or_default())
+        project::key(&entry.run.repo)?;
+        Ok(self.owner(&entry.run.repo).cloned().unwrap_or_default())
     }
 
+    /// The project that the repository is in.
+    fn owner(&self, repo: &str) -> Option<&Project> {
+        let key = repository(repo);
+        self.projects.values().find(|project| {
+            let mut members = project.workspaces.iter();
+            members.any(|w| repository(&w.location) == key)
+        })
+    }
+
+    fn owns(&self, project: &str, repo: &str) -> bool {
+        let owner = self.owner(repo);
+        owner.is_some_and(|p| p.id.as_deref() == Some(project))
+    }
+
+    fn by_id(&mut self, id: &str) -> Result<&mut Project> {
+        self.projects.get_mut(id).ok_or_else(project::gone)
+    }
+
+    /// Change the project of `run`, made for it if there is none yet.
     fn edit_project(
         &mut self,
-        key: String,
+        run: &Run,
         change: impl FnOnce(&mut Project) -> Result<()>,
     ) -> Result<Project> {
-        let project = self.projects.entry(key).or_default();
-        change(project)?;
-        project
-            .id
-            .get_or_insert_with(|| uuid::Uuid::now_v7().to_string());
-        Ok(project.clone())
+        project::key(&run.repo)?;
+        let mut project = self.owner(&run.repo).cloned().unwrap_or_else(|| Project {
+            workspaces: vec![Workspace {
+                location: run.repo.clone(),
+                branch: run.branch.clone(),
+            }],
+            ..Project::default()
+        });
+        change(&mut project)?;
+        Ok(self.keep_project(project))
     }
 
-    fn room(&self, key: &str) -> Result<()> {
+    fn keep_project(&mut self, mut project: Project) -> Project {
+        let new = || uuid::Uuid::now_v7().to_string();
+        let id = project.id.get_or_insert_with(new).clone();
+        self.projects.insert(id, project.clone());
+        project
+    }
+
+    fn organize(&mut self, change: Organize) -> Result<Project> {
+        match project::organized(change)? {
+            Organize::Create { name, workspace } => {
+                if workspace
+                    .as_ref()
+                    .is_some_and(|w| self.owner(&w.location).is_some())
+                {
+                    return Err(project::taken());
+                }
+                Ok(self.keep_project(Project {
+                    name,
+                    workspaces: workspace.into_iter().collect(),
+                    ..Project::default()
+                }))
+            }
+            Organize::Rename { id, name } => {
+                let project = self.by_id(&id)?;
+                project.name = name;
+                Ok(project.clone())
+            }
+            Organize::Attach { id, workspace } => {
+                project::extends(self.by_id(&id)?)?;
+                if self.owner(&workspace.location).is_some() {
+                    return Err(project::taken());
+                }
+                let project = self.by_id(&id)?;
+                project.workspaces.push(workspace);
+                Ok(project.clone())
+            }
+            Organize::Detach { id, workspace } => {
+                self.by_id(&id)?;
+                if !self.owns(&id, &workspace.location) {
+                    return Err(project::not_member());
+                }
+                let key = repository(&workspace.location);
+                let mut runs = self.runs.values();
+                if runs.any(|entry| repository(&entry.run.repo) == key) {
+                    return Err(project::in_use());
+                }
+                let project = self.by_id(&id)?;
+                project
+                    .workspaces
+                    .retain(|w| repository(&w.location) != key);
+                Ok(project.clone())
+            }
+        }
+    }
+
+    /// Start the conversation of the project that the repository is in,
+    /// which has to be `expected` if that is given.
+    fn coordinate(&mut self, new: NewRun, expected: Option<&str>) -> Result<(Run, Option<Launch>)> {
+        project::key(&new.repo)?;
+        if let Some(expected) = expected {
+            self.by_id(expected)?;
+            if !self.owns(expected, &new.repo) {
+                return Err(project::not_member());
+            }
+        }
+        if let Some(id) = self.owner(&new.repo).and_then(|p| p.coordinator.as_ref()) {
+            if id != &new.id {
+                return Err(project::exists());
+            }
+            return Ok((self.runs[id].run(), None));
+        }
+        let entry = self.create(new, Some(project::TITLE.into()))?;
+        entry.run.coordinator = true;
+        let launch = entry.relaunch(false);
+        let run = entry.run();
+        self.edit_project(&run, |project| {
+            project.coordinator = Some(run.id.clone());
+            Ok(())
+        })?;
+        Ok((run, launch))
+    }
+
+    fn room(&self, project: &str) -> Result<()> {
         let active = self
             .runs
             .values()
-            .filter(|entry| entry.worker && repository(&entry.run.repo) == key && entry.active());
+            .filter(|entry| entry.worker && entry.active() && self.owns(project, &entry.run.repo));
         project::room(active.count())
     }
 
@@ -331,19 +437,22 @@ impl State {
             own.model = model.clone();
             own.effort = effort.clone();
         }
-        let key = project::key(&own.repo).map_err(|_| project::unavailable())?;
+        project::key(&own.repo).map_err(|_| project::unavailable())?;
         call.check(&entry.events, own.coordinator)?;
         if let Some(reply) = entry.project_calls.get(&call.call_id) {
             return Ok((reply.clone(), None));
         }
+        let now = self.owner(&own.repo).cloned().unwrap_or_default();
+        let id = now.id.clone().unwrap_or_default();
         let (reply, launch) = match &call.action {
             ProjectAction::Remember { text } => {
-                self.edit_project(key, |project| project::remember(project, text, &own.id))?;
+                self.edit_project(&own, |project| project::remember(project, text, &own.id))?;
                 ("Saved the decision.".to_owned(), None)
             }
-            ProjectAction::Start { prompt } => {
-                self.room(&key)?;
-                let worker = self.create(project::worker(&own, prompt)?, None)?;
+            ProjectAction::Start { prompt, workspace } => {
+                self.room(&id)?;
+                let new = project::worker(&own, &now, workspace.as_deref(), prompt)?;
+                let worker = self.create(new, None)?;
                 worker.worker = true;
                 (
                     format!("Started run {}.", worker.run.id),
@@ -352,11 +461,12 @@ impl State {
             }
             ProjectAction::Message { run, .. } | ProjectAction::Stop { run } => {
                 let target = self.runs.get(run).ok_or_else(project::unavailable)?;
-                project::target(&own, &target.run())?;
+                let member = self.owns(&id, &target.run.repo);
+                project::target(&own, &target.run(), member)?;
                 if let ProjectAction::Message { prompt, .. } = &call.action {
                     let resume = target.run.status != Status::Running;
                     if resume && !(target.worker && target.active()) {
-                        self.room(&key)?;
+                        self.room(&id)?;
                     }
                     let target = self.entry(run)?;
                     let launch = target.send(crate::checked(prompt.as_str().into())?)?;
@@ -1019,31 +1129,44 @@ impl Server for Memory {
 
     async fn save_project(&self, run: &str, update: project::Update) -> Result<Project> {
         let mut state = self.shared.lock();
-        let key = project::key(&state.entry(run)?.run.repo)?;
-        state.edit_project(key, |project| update.apply(project))
+        let run = state.entry(run)?.run.clone();
+        state.edit_project(&run, |project| update.apply(project))
+    }
+
+    async fn projects(&self) -> Result<Vec<Listing>> {
+        let state = self.shared.lock();
+        Ok(state
+            .projects
+            .values()
+            .filter_map(|p| p.listing())
+            .collect())
+    }
+
+    async fn project_by_id(&self, id: &str) -> Result<Project> {
+        self.shared.lock().by_id(id).cloned()
+    }
+
+    async fn save_project_by_id(&self, id: &str, update: project::Update) -> Result<Project> {
+        let mut state = self.shared.lock();
+        let project = state.by_id(id)?;
+        update.apply(project)?;
+        Ok(project.clone())
+    }
+
+    async fn organize_project(&self, change: Organize) -> Result<Project> {
+        self.shared.lock().organize(change)
     }
 
     async fn create_coordinator(&self, new: NewRun) -> Result<Run> {
-        let key = project::key(&new.repo)?;
         let mut state = self.shared.lock();
-        if let Some(id) = state
-            .projects
-            .get(&key)
-            .and_then(|p| p.coordinator.as_ref())
-        {
-            if id != &new.id {
-                return Err(project::exists());
-            }
-            return Ok(state.runs[id].run());
-        }
-        let entry = state.create(new, Some(project::TITLE.into()))?;
-        entry.run.coordinator = true;
-        let launch = entry.relaunch(false);
-        let run = entry.run();
-        state.edit_project(key, |project| {
-            project.coordinator = Some(run.id.clone());
-            Ok(())
-        })?;
+        let (run, launch) = state.coordinate(new, None)?;
+        self.changed(launch);
+        Ok(run)
+    }
+
+    async fn create_project_coordinator(&self, project: &str, new: NewRun) -> Result<Run> {
+        let mut state = self.shared.lock();
+        let (run, launch) = state.coordinate(new, Some(project))?;
         self.changed(launch);
         Ok(run)
     }
@@ -1222,10 +1345,8 @@ impl Server for Memory {
             return Ok(());
         };
         state.retired.insert(run.to_owned());
-        if let Some(project) = state.projects.get_mut(&repository(&entry.run.repo))
-            && project.coordinator.as_deref() == Some(run)
-        {
-            project.coordinator = None;
+        for project in state.projects.values_mut() {
+            project.coordinator.take_if(|id| id == run);
         }
         for saved in state.automations.values_mut() {
             saved.recent.retain(|item| item.run != run);
@@ -1369,7 +1490,7 @@ impl Server for Memory {
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
         let mut state = self.shared.lock();
         let mut setup = state.kept.setup.is_some().then(|| state.kept.runner());
-        let run = &state.entry(&runner.run)?.run;
+        let run = state.entry(&runner.run)?.run.clone();
         let repo = repository(&run.repo);
         let (github, environment) = if run.coordinator {
             setup = setup.map(RunnerSetup::instructions_only);
@@ -1377,9 +1498,8 @@ impl Server for Memory {
         } else {
             (state.github.clone(), state.environments.get(&repo).cloned())
         };
-        let project = state.projects.get(&repo);
-        let project_notes =
-            (!repo.is_empty()).then(|| project.map(|p| p.notes.clone()).unwrap_or_default());
+        let project = (!repo.is_empty()).then(|| state.owner(&repo).cloned().unwrap_or_default());
+        let choices = project.as_ref().map(|p| project::choices(p, &run));
         let moved = state.packs.contains_key(&runner.run);
         let entry = state.entry(&runner.run)?;
         entry.leads(runner)?;
@@ -1398,9 +1518,18 @@ impl Server for Memory {
             github,
             setup,
             environment,
-            project_notes,
+            project_notes: project.map(|p| p.notes),
+            project_workspaces: choices.unwrap_or_default(),
             moved,
         })
+    }
+
+    async fn for_look_back(&self, run: &str) -> Result<(Vec<Workspace>, Vec<Run>)> {
+        let mut state = self.shared.lock();
+        let own = state.entry(run)?.run.clone();
+        let project = state.owner(&own.repo).filter(|_| own.coordinator);
+        let members = project.map(|p| p.workspaces.clone()).unwrap_or_default();
+        Ok((members, state.runs()))
     }
 
     async fn leads(&self, runner: &Runner) -> Result<Run> {

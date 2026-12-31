@@ -180,7 +180,7 @@ pub fn question(
             .child(theme::note(cx).child(who))
             .child(div().text_sm().child(text.to_owned()))
     };
-    // Exactly what the service saves for "always", which is for a project.
+    // Command rules stay with the folder or repository, not the whole project.
     let rules = rules::always(call).filter(|_| !plain);
     let proposal = proposal(&call.name);
     let icon = Icon::new(match (proposal, is_tool) {
@@ -196,7 +196,7 @@ pub fn question(
             "Always allow these arguments in this run"
         }
         _ if is_tool => "Always allow this tool in this run",
-        Some(_) => "Always allow in this project",
+        Some(_) => "Always allow in this workspace",
         None => "Always allow in this run",
     };
     card(sign(icon, cx), asks.to_owned(), cx)
@@ -230,10 +230,10 @@ pub fn question(
                 .gap_1()
                 .child(theme::note(cx).child(match code {
                     true => {
-                        "“Always” covers this in every run in this project. It runs the \
-                         project’s own code, which the agent can change:"
+                        "“Always” covers this in every run in this workspace. It runs the \
+                         workspace’s own code, which the agent can change:"
                     }
-                    false => "“Always” covers this in every run in this project:",
+                    false => "“Always” covers this in every run in this workspace:",
                 }))
                 .children(
                     rules

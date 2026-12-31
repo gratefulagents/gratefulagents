@@ -39,6 +39,15 @@ pub const COORDINATORS: &str = "/v1/coordinators";
 /// GET: [`runner_core::project::Project`]. PUT [`crate::project::Update`]:
 /// the project after saving its notes, if the version still matches.
 pub const PROJECT: &str = "/v1/runs/{run}/project";
+/// GET: every project's [`runner_core::project::Listing`], without its
+/// notes. POST [`runner_core::project::Organize`]: the
+/// [`runner_core::project::Project`] as it is then.
+pub const PROJECTS: &str = "/v1/projects";
+/// The same as [`PROJECT`], for one that need not have a run.
+pub const PROJECT_BY_ID: &str = "/v1/projects/{project}";
+/// POST [`crate::NewRun`]: like [`COORDINATORS`], if its repository is still
+/// in this project.
+pub const PROJECT_COORDINATORS: &str = "/v1/projects/{project}/coordinators";
 /// GET: the runs now, and again whenever one changes.
 pub const WATCH_RUNS: &str = "/v1/runs/watch";
 /// GET: the [`crate::Run`]. PATCH [`crate::ChangeRun`]: the same, changed.

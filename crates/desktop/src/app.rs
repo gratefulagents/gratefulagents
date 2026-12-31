@@ -140,6 +140,7 @@ const IN_CLOUD: &str = "gratefulagents works by itself in its own copy of the re
 pub struct App {
     pub(crate) runs: Runs,
     pub(crate) list: Vec<Listed>,
+    pub(crate) projects: crate::projects::Catalog,
     /// When each run at work started, if that was seen.
     pub(crate) since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
@@ -401,6 +402,7 @@ impl App {
         let mut this = Self {
             runs,
             list: Vec::new(),
+            projects: Default::default(),
             since: HashMap::new(),
             shown: None,
             panes: Panes::new(&home),
@@ -469,6 +471,7 @@ impl App {
             _note: Task::ready(()),
             _clock: clock,
         };
+        this.read_projects(cx);
         this.read_model();
         this.read_models(cx);
         this.read_limits(cx);
@@ -594,6 +597,9 @@ impl App {
             .shown_run(cx)
             .is_some_and(|run| run.status == Status::Running);
         let minute = crate::sidebar::now() / 1000 % 60 == 0;
+        if minute {
+            self.read_projects(cx);
+        }
         if at_work && self.reviewing {
             self.review_changed(false, cx);
         }
@@ -617,6 +623,8 @@ impl App {
                 .any(|p| state.accounts[p] != self.cloud.accounts[p]);
         self.cloud = state;
         if server_changed {
+            self.projects.clear_cloud();
+            self.read_projects(cx);
             // Never submit an open form to a different server.
             self.schedule_drafts
                 .retain(|_, page| !page.read(cx).in_cloud());
@@ -2163,7 +2171,11 @@ impl App {
             let changes = (!run.plain && !run.coordinator).then(|| self.render_changes_button(cx));
             let changes = changes.flatten();
             let alone = changes.is_none();
-            let place = SharedString::from(run.source.clone());
+            let place = self
+                .projects
+                .conversation(run)
+                .unwrap_or_else(|| run.source.clone());
+            let place = SharedString::from(place);
             // With panes the bar has more to hold, so little is left of it.
             let least = match self.panes.on {
                 true => px(28.),
@@ -2186,7 +2198,24 @@ impl App {
                         .child(run.title.clone()),
                 )
                 .child(self.render_run_menu(run, cx))
-                .children((!run.plain).then(|| {
+                .when(run.coordinator, |bar| {
+                    let id = run.id.clone();
+                    bar.child(
+                        Button::new("back-to-project")
+                            .ghost()
+                            .small()
+                            .flex_shrink(1000.)
+                            .min_w(least)
+                            .icon(theme::icon(mark.clone(), cx))
+                            .accessibility_label(format!("Return to project: {place}"))
+                            .tooltip("Open project overview")
+                            .child(theme::note(cx).min_w_0().truncate().child(place.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.show_project(&id, None, window, cx)
+                            })),
+                    )
+                })
+                .children((!run.plain && !run.coordinator).then(|| {
                     h_flex()
                         .id("place")
                         // Gives way before the title does, down to its end.

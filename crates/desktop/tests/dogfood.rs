@@ -1150,6 +1150,92 @@ impl Window {
         Ok(())
     }
 
+    /// Start before the first run, attach existing work, then approve a task
+    /// in a different folder. Neither the initial run nor its folder moves.
+    async fn workspaces(&mut self, service: &Service, folder: &Path) -> Result<()> {
+        let mut runs = service.watch_runs();
+        let seed = listed(&mut runs, "Inspect the project").await?;
+        let other = folder.with_file_name("library");
+        project(&other)?;
+        let open = r#""label:Open project: Numbers""#;
+        let input = r#""label:Folder path""#;
+        self.send("appearance light").await?;
+        self.send("resize 1100 800").await?;
+        self.click("id:new-project").await?;
+        self.click(r#""label:Project name""#).await?;
+        self.send("type Numbers").await?;
+        self.send("wait 250").await?;
+        self.capture("new-project").await?;
+        self.click("id:create-project").await?;
+        self.wait(open).await?;
+        // The dialog keeps taking clicks until its closing animation ends.
+        self.count("id:create-project", 0).await?;
+        self.wait("id:first-workspace").await?;
+        self.capture("empty").await?;
+        self.click(r#""label:Project: Context""#).await?;
+        self.click(r#""label:Project brief""#).await?;
+        self.send(r#"type "Keep the library independent.""#).await?;
+        self.click("id:save-project").await?;
+        self.wait(r#""label:Project: Context""#).await?;
+        self.click("id:project-workspaces").await?;
+        for path in [folder, &other] {
+            self.click(input).await?;
+            self.send(&format!("type {path:?}")).await?;
+            self.click("id:attach-workspace").await?;
+            self.wait(&format!(
+                "\"label:New run in {}\"",
+                path.file_name().unwrap().to_string_lossy()
+            ))
+            .await?;
+        }
+        self.count(r#""label:Open project: calculator""#, 0).await?;
+        let numbers = service.project(&seed.id).await?;
+        ensure!(numbers.name == "Numbers" && numbers.workspaces.len() == 2);
+        ensure!(numbers.notes.brief == "Keep the library independent.");
+        self.capture("two-folders").await?;
+        self.click(r#""label:Remove library from the project""#)
+            .await?;
+        self.click("id:keep-workspace").await?;
+        self.send("resize 675 455").await?;
+        self.send("wait 200").await?;
+        self.capture("two-folders-small").await?;
+        self.send("resize 1100 800").await?;
+        self.send("appearance dark").await?;
+        self.click(r#""label:Project: Automations""#).await?;
+        self.click("id:new-automation").await?;
+        self.wait("id:automation-workspace").await?;
+        self.capture("schedule-workspace").await?;
+        self.click("id:cancel-automation").await?;
+        self.click(open).await?;
+        self.click(r#""label:Project message""#).await?;
+        self.send(r#"type "Check addition in the library.""#)
+            .await?;
+        self.click("id:start-coordinator").await?;
+        let lead = listed(&mut runs, "Project conversation").await?;
+        self.wait("id:allow-target").await?;
+        self.count("id:toggle-terminal", 0).await?;
+        let back = "id:back-to-project";
+        self.wait(back).await?;
+        self.capture("workspace-approval").await?;
+        self.click(back).await?;
+        self.click("id:open-coordinator").await?;
+        self.click("id:allow-target").await?;
+        let worker = listed(&mut runs, "Check library addition").await?;
+        ensure!(worker.worktree.is_some() && worker.folder() == Some(other.as_path()));
+        finished(service, &worker.id).await?;
+        let mut conversation = service.watch_run(&lead.id, 0);
+        until(&mut conversation, "the conversation to rest", saved(over)).await?;
+        ensure!(service.project(&worker.id).await?.coordinator == Some(lead.id));
+        self.click(open).await?;
+        self.wait(&format!("id:project-run-{}", worker.id)).await?;
+        self.wait(&format!("id:project-run-{}", seed.id)).await?;
+        self.capture("both-workspaces").await?;
+        self.click("id:project-new-run").await?;
+        self.click(r#""label:New run in library""#).await?;
+        self.wait(r#""label:Folder: library""#).await?;
+        Ok(())
+    }
+
     async fn automations(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         self.click("label:Automations").await?;
@@ -1250,6 +1336,32 @@ impl Window {
         self.wait(r#""label:Repository: example.invalid/calculator""#)
             .await?;
         self.wait(r#""label:Branch: main""#).await?;
+        self.click(r#""label:Open project: example.invalid/calculator""#)
+            .await?;
+        self.click("id:project-workspaces").await?;
+        self.click(r#""label:Project name""#).await?;
+        self.send("key secondary-a").await?;
+        self.send(r#"type "Cloud tools""#).await?;
+        self.click("id:rename-project").await?;
+        self.wait(r#""label:Open project: Cloud tools""#).await?;
+        self.click(r#""label:Repository address""#).await?;
+        self.send(r#"type "https://example.invalid/library""#)
+            .await?;
+        self.click(r#""label:Worker branch""#).await?;
+        self.send("key secondary-a").await?;
+        self.send("type develop").await?;
+        self.click("id:attach-workspace").await?;
+        self.wait(r#""label:New run in library""#).await?;
+        self.capture("cloud-workspaces").await?;
+        let project = client.project(&run.id).await?;
+        ensure!(project.name == "Cloud tools" && project.workspaces.len() == 2);
+        self.click(r#""label:Project: Automations""#).await?;
+        self.wait(&format!("id:result-{}", run.id)).await?;
+        self.click("id:project-workspaces").await?;
+        self.click(r#""label:New run in library""#).await?;
+        self.wait(r#""label:Repository: example.invalid/library""#)
+            .await?;
+        self.wait(r#""label:Branch: develop""#).await?;
         Ok(())
     }
 
@@ -1559,6 +1671,12 @@ async fn projects() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; create a project and dispatch to a second folder"]
+async fn workspaces() -> Result<()> {
+    drive(Exercise::Workspaces).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; edit a schedule and run it in a clean copy"]
 async fn automations() -> Result<()> {
     drive(Exercise::Automations).await
@@ -1628,6 +1746,7 @@ enum Exercise {
     Skills,
     Settings,
     Projects,
+    Workspaces,
     Automations,
     CloudAutomations,
     Queue,
@@ -1650,6 +1769,18 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Panes => several(),
         Exercise::Plain => writes(),
         Exercise::Projects => coordinates(),
+        Exercise::Workspaces => vec![
+            call(
+                "target",
+                "start_run",
+                json!({
+                    "prompt":"Check library addition",
+                    "workspace":root_path.join("library"),
+                }),
+            ),
+            testing::says("Done."),
+            testing::says("Done."),
+        ],
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
         Exercise::Pulls => vec![
@@ -1791,6 +1922,9 @@ async fn drive(exercise: Exercise) -> Result<()> {
             Some(server) => window.settings(server, &service).await,
             None if matches!(exercise, Exercise::Import) => window.import(&service, &folder).await,
             None if matches!(exercise, Exercise::Projects) => window.projects(&service).await,
+            None if matches!(exercise, Exercise::Workspaces) => {
+                window.workspaces(&service, &folder).await
+            }
             None if matches!(exercise, Exercise::Automations) => {
                 window.automations(&service, &folder).await
             }

@@ -28,6 +28,8 @@ It drives a real window, local service and sandbox. The first task in the tempor
 
 For the user's own terminals beside a run, replace the standalone `desktop` **after** `--test dogfood` above with `terminal`, for several runs side by side with `panes`, for a run without a folder with `plain`, and for HTML pages that the agent shows with `page`. Screenshots leave out the page itself, which macOS draws.
 
+Use `projects` for project notes, approval and review, `workspaces` to create a project and dispatch to another folder, and `cloud_automations` for multiple repositories and schedules on the in-memory server.
+
 For exploratory QA use `make explore`, or replace the standalone `desktop` **after** `--test dogfood` above with `explore`. Start it with `tty: true` and a short yield time. Send lines with `write_stdin`, checking the JSON replies. For example:
 
 ```text

@@ -137,6 +137,167 @@ mod postgres {
     }
 
     #[tokio::test]
+    async fn projects_from_before_names_keep_their_notes_and_say_where_they_work() {
+        use runner_core::project::{Organize, Workspace};
+
+        let (database, issuer) = (Database::new().await, OpenAi::start().await);
+        let mut sql = database.connect().await;
+        let mut before = sqlx::migrate!();
+        let migrations = before.migrations.iter().filter(|one| one.version < 46);
+        before.migrations = migrations.cloned().collect();
+        before.run(&mut sql).await.unwrap();
+        let id = |n: u128| uuid::Uuid::from_u128(n);
+        for (project, repo) in [
+            (id(1), "https://example.com/team/repo"),
+            (id(2), "https://me:hunter2@example.com/team/private"),
+            (id(3), "https://example.com/team/empty"),
+        ] {
+            sqlx::query(
+                "INSERT INTO projects (id, version, notes) VALUES ($1, 3, '{\"brief\":\"Kept.\"}')",
+            )
+            .bind(project)
+            .execute(&mut sql)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO project_repositories (repo, project) VALUES ($1, $2)")
+                .bind(repo)
+                .bind(project)
+                .execute(&mut sql)
+                .await
+                .unwrap();
+        }
+        for (run, repo, branch, coordinates) in [
+            (
+                id(11),
+                "https://Example.com/team/repo.git",
+                "release",
+                Some(id(1)),
+            ),
+            (id(12), "https://example.com/team/repo", "later", None),
+            (
+                id(13),
+                "https://me:hunter2@example.com/team/private",
+                "main",
+                None,
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
+                 updated_at, coordinates) VALUES ($1, 'Old', $2, $3, 'gpt-test', 'done', 1, $4, \
+                 1, $5)",
+            )
+            .bind(run)
+            .bind(repo)
+            .bind(branch)
+            .bind(run.as_u128() as i64)
+            .bind(coordinates)
+            .execute(&mut sql)
+            .await
+            .unwrap();
+        }
+
+        let a = Replica::start(&database, &issuer).await;
+        let client = a.client();
+        let at = |location: &str, branch: &str| Workspace {
+            location: location.into(),
+            branch: branch.into(),
+        };
+        let own = at("https://Example.com/team/repo.git", "release");
+        let old = client.project_by_id(&id(1).to_string()).await.unwrap();
+        assert_eq!((old.name.as_str(), old.version), ("", 3));
+        assert_eq!(old.notes.brief, "Kept.");
+        assert_eq!(old.coordinator, Some(id(11).to_string()));
+        assert_eq!(old.workspaces, std::slice::from_ref(&own));
+        assert_eq!(client.project(&id(12).to_string()).await.unwrap(), old);
+        let listed = client.projects().await.unwrap();
+        let ids: Vec<_> = listed.iter().map(|one| one.id.clone()).collect();
+        assert_eq!(ids, [1, 2, 3].map(|n| id(n).to_string()));
+        let empty = at("https://example.com/team/empty", "main");
+        assert_eq!(listed[2].workspaces, [empty]);
+
+        // It is still known once the conversation is gone.
+        let more = at("https://example.com/team/more", "main");
+        let attach = |project: u128, workspace: &Workspace| Organize::Attach {
+            id: id(project).to_string(),
+            workspace: workspace.clone(),
+        };
+        client.organize_project(&attach(1, &more)).await.unwrap();
+        client.delete_run(&id(11).to_string()).await.unwrap();
+        let now = client.project_by_id(&id(1).to_string()).await.unwrap();
+        assert_eq!(now.workspaces, [own, more.clone()]);
+        assert_eq!((now.version, now.notes), (old.version, old.notes));
+
+        // The agent would have to be shown the address with the password.
+        let free = at("https://example.com/team/free", "main");
+        let refused = client.organize_project(&attach(2, &free)).await;
+        let refused = refused.unwrap_err();
+        assert_eq!(refused.code, Code::Conflict);
+        assert!(!refused.message.contains("hunter2"), "{}", refused.message);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn copies_agree_on_which_project_a_repository_is_in() {
+        use runner_core::project::{Organize, Workspace};
+
+        let (database, issuer) = (Database::new().await, OpenAi::start().await);
+        let a = Replica::start(&database, &issuer).await;
+        let b = Replica::start(&database, &issuer).await;
+        let (one, two) = (a.client(), b.client());
+        let new = new_run("Plan");
+        let workspace = Workspace {
+            location: new.repo.clone(),
+            branch: new.branch.clone(),
+        };
+        let mut ids = Vec::new();
+        for name in ["First", "Second"] {
+            let create = Organize::Create {
+                name: name.into(),
+                workspace: None,
+            };
+            ids.push(one.organize_project(&create).await.unwrap().id.unwrap());
+        }
+        let attach = |id: &str| Organize::Attach {
+            id: id.into(),
+            workspace: workspace.clone(),
+        };
+        let detach = |id: &str| Organize::Detach {
+            id: id.into(),
+            workspace: workspace.clone(),
+        };
+        for _ in 0..5 {
+            let (first, second) = (attach(&ids[0]), attach(&ids[1]));
+            let (first, second) =
+                tokio::join!(one.organize_project(&first), two.organize_project(&second));
+            let (owner, refused) = match (first, second) {
+                (Ok(_), Err(refused)) => (&ids[0], refused),
+                (Err(refused), Ok(_)) => (&ids[1], refused),
+                both => panic!("one project should have it: {both:?}"),
+            };
+            assert_eq!(refused.code, Code::Conflict);
+
+            // Either the conversation keeps it there, or it never begins.
+            let (new, remove) = (new_run("Plan"), detach(owner));
+            let (began, removed) = tokio::join!(
+                one.create_project_coordinator(owner, &new),
+                two.organize_project(&remove)
+            );
+            match (began, removed) {
+                (Ok(run), Err(refused)) => {
+                    assert_eq!(refused.code, Code::Conflict);
+                    one.delete_run(&run.id).await.unwrap();
+                    two.organize_project(&remove).await.unwrap();
+                }
+                (Err(refused), Ok(project)) => {
+                    assert_eq!(refused.code, Code::Conflict);
+                    assert_eq!(project.workspaces, []);
+                }
+                both => panic!("only one of them should happen: {both:?}"),
+            }
+            assert_eq!(one.runs().await.unwrap(), []);
+        }
+    }
+
+    #[tokio::test]
     async fn legacy_login_survives_migration_and_cannot_touch_other_providers() {
         let database = Database::new().await;
         let mut conn = database.connect().await;

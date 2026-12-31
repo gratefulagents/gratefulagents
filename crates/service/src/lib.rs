@@ -946,6 +946,7 @@ impl Service {
                         service: service.clone(),
                         run: run.id.clone(),
                         folder: folder.to_owned(),
+                        coordinator: run.coordinator,
                     };
                     Arc::new(others) as runner_core::past::Shared
                 });
