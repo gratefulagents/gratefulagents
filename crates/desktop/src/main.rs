@@ -106,6 +106,7 @@ gpui_kit::assets::icon_assets!(
         Maximize2,
         MessageSquareText,
         Minimize2,
+        Monitor,
         Pencil,
         Plug,
         RotateCcwClock,

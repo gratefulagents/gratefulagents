@@ -1188,12 +1188,19 @@ impl runner_core::Store for RunStore {
             && self.inner.computer_use().enabled
     }
 
+    fn can_share_desktop(&self) -> bool {
+        self.can_share_window() && self.inner.computer_use().desktop
+    }
+
     fn window(&self) -> Option<Arc<Window>> {
         let window = lock(&self.inner.windows)
             .get(&self.run)
             .filter(|w| !w.closed.is_cancelled())
             .cloned()?;
-        self.inner.computer_use().check(window.control()).ok()?;
+        self.inner
+            .computer_use()
+            .check(window.target.desktop(), window.control())
+            .ok()?;
         Some(window)
     }
 

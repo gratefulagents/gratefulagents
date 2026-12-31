@@ -1,19 +1,21 @@
-//! A private, short-lived connection from the desktop that picked the window.
+//! A private, short-lived connection from the Mac app that started sharing.
 //! There's no reconnect: repeating an input after a lost reply is unsafe.
 
-use runner_core::computer::{self, Step, Window};
+use runner_core::computer::{self, Step, Target, Window};
 use runner_core::event::{Answer, Call, Event};
 use runner_core::picture::{Message, Picture};
 
 use super::*;
 
-const OVER: &str = "This window request is no longer open.";
+const OVER: &str = "This Computer Use request is no longer open.";
 
-/// A limit, never a grant. Every share still needs the Mac's window picker.
+/// A limit, never a grant. Older installations offered only the picker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputerUse {
     pub enabled: bool,
     pub control: bool,
+    #[serde(default)]
+    pub desktop: bool,
 }
 
 impl Default for ComputerUse {
@@ -21,13 +23,18 @@ impl Default for ComputerUse {
         Self {
             enabled: true,
             control: true,
+            desktop: false,
         }
     }
 }
 
 impl ComputerUse {
-    pub fn check(self, control: bool) -> Result<()> {
+    pub fn check(self, desktop: bool, control: bool) -> Result<()> {
         ensure!(self.enabled, "Computer Use is off in Settings.");
+        ensure!(
+            !desktop || self.desktop,
+            "Turn on Desktop sharing in Settings → Computer Use first."
+        );
         ensure!(
             !control || self.control,
             "Computer Use is set to Guide only."
@@ -42,6 +49,7 @@ impl crate::Inner {
         let off = ComputerUse {
             enabled: false,
             control: false,
+            desktop: false,
         };
         match std::fs::read(self.home.join("computer-use.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or(off),
@@ -51,7 +59,7 @@ impl crate::Inner {
     }
 }
 
-/// One message sent from the composer's Share Window button. Only the
+/// One message sent from the composer's Share Screen button. Only the
 /// message goes into the run's history. The frame stays on this connection.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct WindowTurn {
@@ -59,7 +67,8 @@ pub struct WindowTurn {
     pub folder: Option<PathBuf>,
     pub model: String,
     pub message: Message,
-    pub app: String,
+    #[serde(rename = "app")]
+    pub target: Target,
     pub control: bool,
     pub frame: Picture,
 }
@@ -109,7 +118,7 @@ async fn pending(tx: &mut sqlx::SqliteConnection, run: &str, seq: i64) -> Result
         bail!(OVER)
     };
     ensure!(call.id == id && call.name == tool, OVER);
-    if tool == computer::SHARE {
+    if computer::asks_to_share(&tool) {
         let expected = computer::share_question(call, &model)?;
         ensure!(expected.reason == reason && expected.scope == scope, OVER);
     }
@@ -129,7 +138,8 @@ impl Service {
     }
 
     pub async fn check_window_request(&self, run: &str, seq: i64, call: &Call) -> Result<()> {
-        self.computer_use().check(call.name == computer::TOOL)?;
+        self.computer_use()
+            .check(call.name == computer::DESKTOP, call.name == computer::TOOL)?;
         let mut tx = self.0.db.pool().begin().await?;
         ensure!(pending(&mut tx, run, seq).await?.0 == *call, OVER);
         Ok(())
@@ -143,12 +153,13 @@ impl Service {
         answer: Answer,
     ) -> Result<()> {
         if answer != Answer::No {
-            self.computer_use().check(call.name == computer::TOOL)?;
+            self.computer_use()
+                .check(call.name == computer::DESKTOP, call.name == computer::TOOL)?;
         }
         let mut tx = self.0.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         ensure!(
             answer != Answer::Always
-                && (answer == Answer::No || call.name != computer::SHARE)
+                && (answer == Answer::No || !computer::asks_to_share(&call.name))
                 && pending(&mut tx, run, seq).await?.0 == *call,
             OVER
         );
@@ -168,20 +179,20 @@ impl Service {
         }
     }
 
-    /// Answer the exact request `seq` and serve just this window. Dropping
+    /// Answer the exact request `seq` and serve only that scope. Dropping
     /// the future (Stop, double Escape, quit) closes the connection.
     pub async fn share_window<F: Future<Output = Result<Picture>>>(
         &self,
         run: &str,
         seq: i64,
-        app: String,
+        target: Target,
         control: bool,
         step: impl Fn(Value) -> F,
     ) -> Result<()> {
         let request = Request::ShareWindow {
             run: run.into(),
             seq,
-            app,
+            target,
             control,
         };
         let (_, session) = self.connect_window::<()>(request).await?;
@@ -205,7 +216,7 @@ impl Service {
             .0
             .background
             .as_ref()
-            .context("Open the Mac app to share a window.")?;
+            .context("Open the Mac app to share.")?;
         let (read, mut write) = background.0.connect().await?.into_split();
         write_line(&mut write, &request).await?;
         drop(request);
@@ -213,7 +224,7 @@ impl Service {
         let ready = lines
             .next_line()
             .await?
-            .context("Window sharing could not start.")?;
+            .context("Sharing could not start.")?;
         let ready =
             serde_json::from_str::<Result<T, String>>(&ready)?.map_err(anyhow::Error::msg)?;
         Ok((ready, WindowSession { lines, write }))
@@ -252,14 +263,14 @@ impl Host {
             folder,
             model,
             message,
-            app,
+            target,
             control,
             frame,
         } = turn;
-        inner.computer_use().check(control)?;
+        inner.computer_use().check(target.desktop(), control)?;
         ensure!(
             inner.pickers.load(Ordering::Acquire) > 0 && !inner.connection.lost(),
-            "Reopen the Mac app to share a window."
+            "Reopen the Mac app to share."
         );
         ensure!(!model.trim().is_empty(), "Choose a model.");
         let message = crate::checked(folder.as_deref(), message)?;
@@ -291,7 +302,7 @@ impl Host {
             (None, None) => self.service.prepare_without_folder(prepare).await?,
             _ => bail!("Choose a new run or an existing one."),
         };
-        let (window, steps) = Window::new(uuid::Uuid::now_v7().to_string(), model, &app, control);
+        let (window, steps) = Window::new(uuid::Uuid::now_v7().to_string(), model, target, control);
         let window = Arc::new(window.with_frame(frame));
         lock(&inner.windows).insert(run.id.clone(), window.clone());
         self.service.launch(&run, CancellationToken::new());
@@ -302,29 +313,31 @@ impl Host {
         &self,
         run: &str,
         seq: i64,
-        app: &str,
+        target: Target,
         control: bool,
     ) -> Result<Picked> {
         let inner = &self.service.0;
-        inner.computer_use().check(control)?;
+        inner.computer_use().check(target.desktop(), control)?;
         ensure!(
             inner.pickers.load(Ordering::Acquire) > 0 && inner.can_pick(run).await,
-            "This run can't share a window."
+            "This run can't use Computer Use."
         );
         let mut tx = inner.db.pool().begin_with("BEGIN IMMEDIATE").await?;
         let (call, model) = pending(&mut tx, run, seq).await?;
         ensure!(
-            call.name == computer::SHARE && (!control || call.arguments["control"] == true),
+            computer::asks_to_share(&call.name)
+                && (call.name == computer::DESKTOP) == target.desktop()
+                && (!control || call.arguments["control"] == true),
             OVER
         );
         let start = Db::answer_in(&mut tx, run, &call.id, Answer::Once).await?;
-        let (window, steps) = Window::new(call.id, model, app, control);
+        let (window, steps) = Window::new(call.id, model, target, control);
         let window = Arc::new(window);
         {
             let mut all = lock(&inner.windows);
             ensure!(
                 all.get(run).is_none_or(|w| w.closed.is_cancelled()),
-                "A window is already shared."
+                "Sharing is already active."
             );
             all.insert(run.into(), window.clone());
         }
@@ -359,7 +372,11 @@ impl Host {
                     step = steps.recv() => step.context("The run ended.")?,
                 };
                 if step.reply.is_closed()
-                    || self.service.computer_use().check(window.control()).is_err()
+                    || self
+                        .service
+                        .computer_use()
+                        .check(window.target.desktop(), window.control())
+                        .is_err()
                 {
                     break;
                 }
@@ -367,7 +384,7 @@ impl Host {
                 let image = tokio::select! {
                     biased;
                     () = step.reply.closed() => break,
-                    line = lines.next_line() => line?.context("The window closed.")?,
+                    line = lines.next_line() => line?.context("Sharing ended.")?,
                 };
                 let result: Result<Picture, String> = serde_json::from_str(&image)?;
                 if step.reply.send(result).is_err() {

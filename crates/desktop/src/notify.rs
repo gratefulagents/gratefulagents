@@ -248,7 +248,7 @@ pub fn badge(_count: usize) {}
 /// Whether this Mac's screen and keys are this user's now, rather than those of
 /// another who is signed in as well.
 #[cfg(target_os = "macos")]
-fn has_screen() -> bool {
+pub(crate) fn has_screen() -> bool {
     use std::os::unix::fs::MetadataExt as _;
 
     unsafe extern "C" {
