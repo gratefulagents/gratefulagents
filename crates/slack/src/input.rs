@@ -8,7 +8,7 @@ use api::slack::Config;
 use runner_core::model::ModelChoice;
 use serde_json::{Value, json};
 
-use crate::{Web, field, identifier, valid_branch};
+use crate::{Web, field, identifier, question, valid_branch};
 
 pub fn root(event: &Value) -> &str {
     event["thread_ts"]
@@ -208,14 +208,35 @@ pub struct Delivery {
 }
 
 impl Admission<'_> {
-    fn authorized(&self, payload: &Value) -> bool {
+    // Slack can show just one installation even when several saw the event.
+    // The bot's visibility never proves the owner was in a conversation.
+    fn visible(&self, payload: &Value, bot: bool) -> bool {
+        let member = if bot { self.bot_id } else { &self.config.owner };
         payload["authorizations"].as_array().is_some_and(|items| {
             items.iter().any(|a| {
-                a["is_bot"] == true
-                    && a["user_id"] == self.bot_id
-                    && a["team_id"].as_str().is_none_or(|t| t == self.config.team)
+                a["is_bot"] == bot
+                    && a["user_id"] == member
+                    && (a["team_id"] == self.config.team || (bot && a["team_id"].is_null()))
             })
         })
+    }
+
+    async fn authorized(&self, payload: &Value, bot: bool) -> Result<bool> {
+        if self.visible(payload, bot) {
+            return Ok(true);
+        }
+        let context = field(payload, "event_context");
+        if context.is_empty() {
+            return Ok(false);
+        }
+        let list = self
+            .web
+            .call(
+                "apps.event.authorizations.list",
+                json!({"event_context":context,"limit":100}),
+            )
+            .await?;
+        Ok(self.visible(&list, bot))
     }
 
     /// Admit an `events_api` payload. `route(channel, thread, lane)` returns
@@ -248,18 +269,38 @@ impl Admission<'_> {
             || event["app_id"].is_string()
             || event["hidden"] == true
             || event["is_bot"] == true
+            || event["user_profile"]["is_bot"] == true
             || event["user_team"]
                 .as_str()
                 .is_some_and(|t| t != config.team)
-            || !matches!(
-                field(event, "subtype"),
-                "" | "file_share" | "thread_broadcast"
-            )
         {
             return Ok(None);
         }
         let stop = kind == "agent_session_stopped";
         let ts = field(event, if stop { "event_ts" } else { "ts" });
+        let direct = channel == self.im;
+        if config.draft_runs
+            && !owner
+            && !direct
+            && !stop
+            && question::addressed(event, &config.owner)
+        {
+            // A co-mention can also arrive as app_mention. Wait for the
+            // owner's message event, never a second proposal or command.
+            if kind != "message" || payload["api_app_id"] != self.app_id {
+                return Ok(None);
+            }
+            let Some(job) = question::delivery(event) else {
+                return Ok(None);
+            };
+            return Ok(self.authorized(payload, false).await?.then_some(job));
+        }
+        if !matches!(
+            field(event, "subtype"),
+            "" | "file_share" | "thread_broadcast"
+        ) {
+            return Ok(None);
+        }
         let allowed = can_use(config, self.im, user, channel);
         if !home
             && (channel.is_empty()
@@ -268,7 +309,6 @@ impl Admission<'_> {
         {
             return Ok(None);
         }
-        let direct = channel == self.im;
         let mentioned =
             kind == "app_mention" || field(event, "text").contains(&format!("<@{}>", self.bot_id));
         let thread = root(event);
@@ -285,26 +325,17 @@ impl Admission<'_> {
                 _ => return Ok(None),
             }
         }
-        // Slack sometimes includes only one user's installation. Resolve
-        // ambiguous deliveries only after the cheap routing checks above.
-        // An App Home event can name the person opening the tab, without
-        // event_context. It only redraws the verified owner's private Home.
+        // These can arrive with only the user's installation and no event_context.
+        // The DM must be the one we opened with the verified bot, never another IM.
         let own_home = home && payload["api_app_id"] == self.app_id && direct;
-        if !own_home && !self.authorized(payload) {
-            let context = field(payload, "event_context");
-            if context.is_empty() {
-                return Ok(None);
-            }
-            let list = self
-                .web
-                .call(
-                    "apps.event.authorizations.list",
-                    json!({"event_context":context,"limit":100}),
-                )
-                .await?;
-            if !self.authorized(&list) {
-                return Ok(None);
-            }
+        let own_dm = config.draft_runs
+            && direct
+            && owner
+            && kind == "message"
+            && payload["api_app_id"] == self.app_id
+            && self.visible(payload, false);
+        if !own_home && !own_dm && !self.authorized(payload, true).await? {
+            return Ok(None);
         }
         if home {
             return Ok(Some(Delivery {

@@ -557,6 +557,8 @@ impl Window {
         // Only the in-memory server gets a probe.
         self.click("id:slack-cloud").await?;
         self.click("id:setup-slack").await?;
+        self.click("id:slack-draft-runs").await?;
+        self.capture("slack-draft-runs").await?;
         self.click("id:next-slack").await?;
         self.click(r#""label:App token""#).await?;
         self.send("type xapp-fake").await?;
@@ -620,6 +622,7 @@ impl Window {
         ensure!(saved.personal == Some(false));
         let config = saved.config.context("No Slack settings saved")?;
         ensure!(config.owner == "U1");
+        ensure!(config.draft_runs);
         ensure!(config.model == "gpt-lab" && config.effort.as_deref() == Some("very_high"));
         ensure!(config.repos == ["acme/api"] && config.channels == ["C1"] && !config.direct);
         self.click("id:setup-slack").await?;
@@ -647,6 +650,7 @@ impl Window {
         let saved = server.client().slack().await?.config;
         let saved = saved.context("No Slack settings saved")?;
         ensure!(saved.repo_for("C1") == Some("acme/web") && saved.repos[0] == "acme/api");
+        ensure!(saved.draft_runs);
         ensure!(saved.model == "gpt-test" && saved.effort.is_none());
         self.click("id:setup-slack").await?;
         self.click(r#""label:Remove acme/web""#).await?;

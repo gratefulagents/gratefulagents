@@ -117,7 +117,7 @@ fn viewed(event: &Value) -> Option<&str> {
 
 // Compare timestamps in microseconds, without floating point or assuming
 // equal widths for the seconds.
-fn timestamp(ts: &str) -> Option<u64> {
+pub(crate) fn timestamp(ts: &str) -> Option<u64> {
     let (seconds, fraction) = ts.split_once('.').unwrap_or((ts, "0"));
     if fraction.len() > 6
         || !seconds
@@ -241,7 +241,7 @@ fn background(out: &mut String, replies: &BTreeMap<u64, String>, partial: bool) 
 }
 
 // Every continuation line stays inside the quote, even a pasted end marker.
-fn quote(text: &str, limit: usize) -> String {
+pub(crate) fn quote(text: &str, limit: usize) -> String {
     let mut quoted = text[..text.floor_char_boundary(limit)]
         .replace('\0', "\u{fffd}")
         .replace("\r\n", "\n")

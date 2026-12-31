@@ -2,7 +2,7 @@
 
 Use Slack with **This Mac** or **Cloud**. Each connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A gratefulagents server isn’t required for local work.
 
-Start with the owner's DM. Channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
+Start with the owner's DM with the bot. [Draft runs from personal DMs and mentions](#draft-runs-from-personal-dms-and-mentions), channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
 
 ## Connect from the Mac
 
@@ -33,6 +33,29 @@ Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try
 **Upgrading from Keychain:** The app leaves the old tokens and inbox key in Keychain and doesn't read them. If **This Mac** shows **Needs tokens**, disconnect Slack and connect it again with your tokens. This starts a new inbox and drops waiting requests. Existing runs and the Cloud connection are unchanged.
 
 If Settings says **Managed by your server deployment**, the deployment controls Slack. You can still check its status and test the connection. The deployment override does not erase a setup saved from the app; removing the override can reactivate it. Disconnect the desktop-managed setup before switching to deployment management if you don't want to keep it.
+
+## Draft runs from personal DMs and mentions
+
+If Alice DMs you “Can you check why login timed out?”, gratefulagents sends **you** a separate DM quoting Alice, with **Open original** and **What should I do about this message?** No run starts and no model sees the draft yet.
+
+Reply **in the bot’s question thread** within 24 hours, for example “Find the cause and draft a reply. Don’t change code.” Only your instructions choose the work, repository and model. Alice’s message becomes quoted background in the saved run. The answer stays in that private thread, even if direct channel replies are on. Replying to Alice doesn’t start the draft. **Dismiss** it or leave it unanswered to do nothing.
+
+### Turn it on
+
+- **New Slack app:** In **Settings → Integrations → Connect Slack**, turn on **Draft runs from my DMs and @mentions** before **Create app in Slack**. Install as the person you’ll select as owner. The generated manifest includes the permissions below only when you opt in.
+- **Existing app:** In **Edit settings → New runs**, turn on the same switch. Open the Slack app settings. In **Event Subscriptions → Subscribe to events on behalf of users**, add the events below, leaving the existing **bot events** in place. Check the **User Token Scopes** under **OAuth & Permissions**, then reinstall the app as the owner and save your settings in gratefulagents. No user token needs to be copied into gratefulagents for drafts.
+- **Deployment-managed Cloud:** Enable `slack.draftRuns` and uncomment both the `user` and `user_events` blocks in the [manifest](../deploy/slack-manifest.yaml) before installing or updating the app as the owner.
+
+| [Slack user event](https://docs.slack.dev/apis/events-api/) | User scope | What becomes a draft |
+| --- | --- | --- |
+| [`message.im`](https://docs.slack.dev/reference/events/message.im/) | `im:history` | Incoming one-to-one DMs from people |
+| [`message.mpim`](https://docs.slack.dev/reference/events/message.mpim/) | `mpim:history` | Personal @mentions in group DMs |
+| [`message.channels`](https://docs.slack.dev/reference/events/message.channels/) | `channels:history` | Personal @mentions in public channels |
+| [`message.groups`](https://docs.slack.dev/reference/events/message.groups/) | `groups:history` | Personal @mentions in private channels |
+
+**Access:** Slack sends all new messages visible to the authorizing member for the subscribed types, not just mentions. You can omit event/scope pairs you don’t want. The listener checks [the owner’s authorization](https://docs.slack.dev/reference/methods/apps.event.authorizations.list/) and filters unrelated messages before saving a draft. This is independent of the bot’s connected channels and doesn’t give anyone permission to start runs. Your own messages, bot posts, edits, Slack Connect and group-wide mentions like `@channel` don’t create drafts. DMs **to the bot** still work as usual.
+
+Only the preview is kept as background (up to 2,900 characters; suspected credentials are hidden). No source attachments or surrounding conversation are fetched. Pending quotes are encrypted and cleared on use, dismissal, expiry or disabling drafts in Settings. The DM in Slack follows Slack’s retention rules. To stop Slack sending user events, also remove those subscriptions and unneeded scopes in Slack and reinstall. Slack may combine permissions you’ve granted the same app for other features.
 
 ## Use Slack from a run in gratefulagents
 
@@ -90,6 +113,7 @@ slack:
   channelRepos: {}
   commanders: []
   directReplies: false
+  draftRuns: false
   code: false
   idleMinutes: 720
 ```
@@ -117,6 +141,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `commanders` | `COMMANDERS` | Teammates who may **propose** work in those channels. Each task needs owner approval. |
 | `idleMinutes` | `IDLE_MINUTES` | Thread reuse window, 1–525600 minutes. Default 720 (12 hours). Independent of runner idle time and disk retention. |
 | `directReplies` | `DIRECT_REPLIES` | `false` by default. `true` sends progress and final answers straight to ordinary connected channels. |
+| `draftRuns` | `DRAFT_RUNS` | `false` by default. With [user events](#draft-runs-from-personal-dms-and-mentions), ask privately about DMs and personal mentions. |
 | `code` | `CODE` | `false` by default. `true` lets the owner create Slack Code channels. |
 
 ## In Slack

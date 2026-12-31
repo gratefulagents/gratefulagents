@@ -8,6 +8,7 @@ use runner_core::{ByProvider, Provider};
 use serde_json::{Value, json};
 pub(super) use slack_kit::input::root;
 use slack_kit::input::{self, Admission, command, options, task};
+use slack_kit::question;
 use sqlx::FromRow;
 use tokio::time::{Duration, sleep};
 use tracing::warn;
@@ -39,6 +40,7 @@ impl Link {
 
 pub(super) struct Start<'a> {
     pub id: Uuid,
+    pub question: Option<i64>,
     pub channel: &'a str,
     pub thread: &'a str,
     pub requester: &'a str,
@@ -241,6 +243,8 @@ impl Slack<'_> {
         let body: Value = serde_json::from_str(&text)?;
         let result = match field(&body, "type") {
             "message" | "app_mention" | "agent_session_stopped" => self.incoming(id, &body).await,
+            "question" => self.ask(id, &body).await,
+            "dismiss_run" => self.dismiss_run(field(&body, "message_ts")).await,
             "home" => self.home().await,
             _ => self.action(id, &body).await,
         };
@@ -264,6 +268,70 @@ impl Slack<'_> {
             .bind(id)
             .execute(&self.server.0.pool)
             .await?;
+        Ok(())
+    }
+
+    async fn ask(&self, id: i64, source: &Value) -> Result<()> {
+        if !self.draft_runs {
+            return Ok(());
+        }
+        // An immediate reply or click must wait for Slack's timestamp to be saved.
+        let _guard = self.asking.lock().await;
+        let ts = question::ask(&self.web, &self.im, source).await?;
+        let key = question::key(&self.im, &ts);
+        let draft = self.seal.seal(&self.aad(&key), &source.to_string());
+        sqlx::query(
+            "UPDATE slack_inbox SET sealed=NULL, question=$1, draft=$2, received=now_ms()
+             WHERE id=$3 AND sealed IS NOT NULL",
+        )
+        .bind(key)
+        .bind(draft)
+        .bind(id)
+        .execute(&self.server.0.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn draft_run(&self, thread: &str) -> Result<Option<question::Draft>> {
+        let _guard = self.asking.lock().await;
+        let key = question::key(&self.im, thread);
+        let row: Option<(i64, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT id, CASE WHEN received>=now_ms()-86400000 THEN draft END FROM slack_inbox
+             WHERE team=$1 AND bot=$2 AND owner=$3 AND question=$4",
+        )
+        .bind(&self.team)
+        .bind(&self.bot_id)
+        .bind(&self.owner)
+        .bind(&key)
+        .fetch_optional(&self.server.0.pool)
+        .await?;
+        Ok(row.map(|(id, draft)| question::Draft {
+            id,
+            source: draft
+                .filter(|_| self.draft_runs)
+                .and_then(|data| self.seal.open(&self.aad(&key), &data))
+                .and_then(|s| serde_json::from_str(&s).ok()),
+        }))
+    }
+
+    async fn dismiss_run(&self, thread: &str) -> Result<()> {
+        let guard = self.asking.lock().await;
+        // Keep the question key so a rate-limited update can be retried.
+        let closed = sqlx::query(
+            "UPDATE slack_inbox SET draft=NULL WHERE team=$1 AND bot=$2 AND owner=$3 AND question=$4",
+        )
+        .bind(&self.team)
+        .bind(&self.bot_id)
+        .bind(&self.owner)
+        .bind(question::key(&self.im, thread))
+        .execute(&self.server.0.pool)
+        .await?;
+        drop(guard);
+        if closed.rows_affected() == 1 {
+            self.web
+                .update(&self.im, thread, question::DISMISSED, vec![])
+                .await?;
+        }
         Ok(())
     }
 
@@ -309,8 +377,22 @@ impl Slack<'_> {
             field(event, "thread_ts")
         };
         let reply = |s| self.private(channel, dest, user, s);
+        if matches!(cmd, "!aside" | "(aside)") {
+            return Ok(());
+        }
+        let draft = if direct
+            && link.is_none()
+            && thread != ts
+            && let Some(draft) = self.draft_run(thread).await?
+        {
+            match draft.answer(cmd) {
+                Ok(source) => Some(source),
+                Err(why) => return reply(why).await,
+            }
+        } else {
+            None
+        };
         match cmd {
-            "!aside" | "(aside)" => return Ok(()),
             "!help" => return reply(&self.help()).await,
             "!status" | "!stop" | "!changes" | "!archive" => {
                 let Some(link) = link else {
@@ -368,6 +450,9 @@ impl Slack<'_> {
         let has_files = event["files"]
             .as_array()
             .is_some_and(|files| !files.is_empty());
+        if params.task.is_empty() && draft.is_some() {
+            return reply(question::REPLY).await;
+        }
         if params.task.is_empty() && !has_files {
             return self.dm(&self.help()).await;
         }
@@ -443,7 +528,9 @@ impl Slack<'_> {
                 json!({"channel":channel,"timestamp":ts,"name":"eyes"}),
             )
             .await;
-        let message = if cmd == "!read" {
+        let message = if let Some((_, source)) = &draft {
+            question::message(&self.web, event, &params.task, source).await
+        } else if cmd == "!read" {
             match read::request(&self.web, &self.channels, &params.task).await {
                 Ok(message) => message,
                 Err(why) => return self.dm(why).await,
@@ -481,6 +568,7 @@ impl Slack<'_> {
                 id,
                 Start {
                     id: run,
+                    question: draft.as_ref().map(|(id, _)| *id),
                     channel,
                     thread,
                     requester: user,
@@ -492,6 +580,9 @@ impl Slack<'_> {
                 },
             )
             .await?;
+            if let Some((_, source)) = draft {
+                question::started(&self.web, &self.im, thread, &source).await;
+            }
             if cmd == "!code" {
                 let mut text = format!("I’m working in <#{channel}>.");
                 if !repo.is_empty() {
@@ -551,6 +642,7 @@ impl Slack<'_> {
     pub(super) async fn start_run(&self, id: i64, start: Start<'_>) -> Result<()> {
         let Start {
             id: run,
+            question,
             channel,
             thread,
             requester,
@@ -574,6 +666,16 @@ impl Slack<'_> {
         new.effort = effort;
         new.images = message.request.images;
         let mut tx = self.claim(id).await?;
+        if let Some(question) = question {
+            let taken = sqlx::query(
+                "UPDATE slack_inbox SET draft=NULL, question=NULL
+                WHERE id=$1 AND draft IS NOT NULL",
+            )
+            .bind(question)
+            .execute(&mut *tx)
+            .await?;
+            ensure!(taken.rows_affected() == 1, "Slack draft closed");
+        }
         let previous: Option<Uuid> = sqlx::query_scalar(
             "SELECT run_id FROM slack_runs WHERE team=$1 AND bot=$2 AND owner=$3 AND channel=$4 AND thread=$5 AND current_run",
         ).bind(&self.team).bind(&self.bot_id).bind(&self.owner).bind(channel).bind(thread).fetch_optional(&mut *tx).await?;

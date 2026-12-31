@@ -20,6 +20,8 @@ pub struct Config {
     pub model: String,
     pub effort: Option<String>,
     pub direct: bool,
+    /// Ask privately before starting work on the owner's DMs and mentions.
+    pub draft_runs: bool,
     pub code: bool,
     pub idle_minutes: i64,
 }
@@ -37,6 +39,7 @@ impl Default for Config {
             model: String::new(),
             effort: None,
             direct: false,
+            draft_runs: false,
             code: false,
             idle_minutes: 720,
         }
@@ -158,6 +161,7 @@ mod tests {
         assert_eq!(update.version, 7);
         assert_eq!(update.config.branch, "main");
         assert_eq!(update.config.idle_minutes, 720);
+        assert!(!update.config.draft_runs);
         assert!(update.config.model.is_empty());
         assert!(update.tokens == Tokens::default());
         assert!(serde_json::from_str::<Update>(r#"{"config":{},"tokens":{}}"#).is_err());

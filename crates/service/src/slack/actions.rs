@@ -57,6 +57,7 @@ impl Local {
                 let value = field(&body, "value");
                 let lane = match action {
                     "accept_task" | "reject_task" => return Ok(false),
+                    "dismiss_run" => Some(format!("{}:{}", self.im, field(&body, "message_ts"))),
                     "publish" | "dismiss" | "edit" => sqlx::query_scalar::<_,String>(
                         "SELECT d.channel || ':' || d.thread FROM slack_drafts d JOIN slack_runs s USING(run_id)
                          WHERE s.installation=? AND d.id=? AND d.resolved IS NULL")
@@ -198,6 +199,7 @@ impl Local {
                     id,
                     Start {
                         run_id: Uuid::now_v7().to_string(),
+                        question: None,
                         channel: &self.im,
                         thread: &thread,
                         ts: None,

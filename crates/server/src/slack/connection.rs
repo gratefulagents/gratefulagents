@@ -415,7 +415,7 @@ pub(crate) async fn save(server: &PgServer, update: Update) -> Result<Status> {
     // The version is checked again when it is replaced, so this cannot greet
     // the owner of a connection that someone else just made.
     let new = read(server).await?.sealed.is_none();
-    let status = replace(server, version, Some(sealed)).await?;
+    let status = replace(server, version, Some(sealed), saved.config.draft_runs).await?;
     if new {
         // The connection is saved whether or not this arrives.
         tokio::spawn(async move {
@@ -431,10 +431,15 @@ pub(crate) async fn disconnect(server: &PgServer, version: i64) -> Result<Status
     if server.0.slack.managed.is_some() {
         return Err(managed());
     }
-    replace(server, version, None).await
+    replace(server, version, None, false).await
 }
 
-async fn replace(server: &PgServer, version: i64, sealed: Option<Vec<u8>>) -> Result<Status> {
+async fn replace(
+    server: &PgServer,
+    version: i64,
+    sealed: Option<Vec<u8>>,
+    draft_runs: bool,
+) -> Result<Status> {
     let mut tx = server.0.pool.begin().await.map_err(db)?;
     sqlx::query("SET LOCAL lock_timeout = '6s'")
         .execute(&mut *tx)
@@ -466,6 +471,12 @@ async fn replace(server: &PgServer, version: i64, sealed: Option<Vec<u8>>) -> Re
         .bind(&sealed).bind(version).execute(&mut *tx).await.map_err(db)?;
     if changed.rows_affected() != 1 {
         return Err(conflict());
+    }
+    if !draft_runs {
+        sqlx::query("UPDATE slack_inbox SET sealed=NULL, draft=NULL WHERE lane='questions' AND (sealed IS NOT NULL OR draft IS NOT NULL)")
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
     }
     if sealed.is_none() {
         // Reconnecting the same app must not run commands left in the queue.
