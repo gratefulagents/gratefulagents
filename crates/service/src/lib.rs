@@ -56,8 +56,8 @@ use tokio_util::task::TaskTracker;
 
 use background::Background;
 pub use background::{
-    ComputerUse, LINGER, Server, WindowSession, WindowTurn, hand_over, offer_background, serve,
-    serve_with_slack, start_background,
+    ComputerUse, DesktopRequest, LINGER, Server, WindowSession, WindowTurn, hand_over,
+    offer_background, serve, serve_with_slack, start_background,
 };
 pub use claude_import::ClaudeSession;
 pub use credentials::Credentials;
@@ -162,6 +162,10 @@ struct Inner {
 
 struct Running {
     cancel: CancellationToken,
+    /// Only the Mac app that sent this message can serve the reviewer's request.
+    desktop: Mutex<Option<WindowSession>>,
+    /// Also interrupts a request that has already taken the socket.
+    desktop_closed: CancellationToken,
     /// The reply being written, for anyone who starts watching midway.
     reply: Mutex<Reply>,
     /// The agent left the run waiting for the user's answer.
@@ -844,8 +848,19 @@ impl Service {
         if let Some(background) = &self.0.background {
             return background.launch(self, &run.id, cancel.is_cancelled());
         }
+        self.launch_with_desktop(run, cancel, None);
+    }
+
+    fn launch_with_desktop(
+        &self,
+        run: &Run,
+        cancel: CancellationToken,
+        desktop: Option<WindowSession>,
+    ) {
         let running = Arc::new(Running {
             cancel: cancel.clone(),
+            desktop: Mutex::new(desktop),
+            desktop_closed: cancel.child_token(),
             reply: Mutex::default(),
             asking: AtomicBool::new(false),
             stops: Stops::default(),
@@ -1192,15 +1207,25 @@ impl runner_core::Store for RunStore {
         self.can_share_window() && self.inner.computer_use().desktop
     }
 
+    fn automatic_desktop(&self) -> Option<bool> {
+        if !self.picker || lock(&self.running.desktop).is_none() {
+            return None;
+        }
+        let limit = self.inner.computer_use();
+        limit.check_automatic(false).ok()?;
+        Some(limit.control)
+    }
+
+    async fn start_desktop(&self, call: &runner_core::event::Call, model: &str) -> Result<()> {
+        self.request_desktop(call, model).await
+    }
+
     fn window(&self) -> Option<Arc<Window>> {
         let window = lock(&self.inner.windows)
             .get(&self.run)
             .filter(|w| !w.closed.is_cancelled())
             .cloned()?;
-        self.inner
-            .computer_use()
-            .check(window.target.desktop(), window.control())
-            .ok()?;
+        self.inner.computer_use().check_window(&window).ok()?;
         Some(window)
     }
 
@@ -1221,7 +1246,7 @@ impl runner_core::Store for RunStore {
     async fn take_inputs(&self) -> Result<Vec<Event>> {
         let (last, taken) = self.inner.db.take_inputs(&self.run, false).await?;
         if taken.iter().any(|e| matches!(e, Event::User { .. })) {
-            self.inner.close_window(&self.run);
+            self.stop_sharing();
         }
         if !taken.is_empty() {
             self.note_messages(None, last, &taken).await;
@@ -1237,7 +1262,7 @@ impl runner_core::Store for RunStore {
         }
         let waiting = self.inner.db.inputs(&self.run).await?;
         if waiting.iter().any(|e| matches!(e, Event::User { .. })) {
-            self.inner.close_window(&self.run);
+            self.stop_sharing();
         }
         Ok((taken, waiting))
     }
@@ -1270,7 +1295,7 @@ impl runner_core::Store for RunStore {
         let mut new = Vec::from_iter(question.clone());
         let (last, more) = self.inner.db.wait(&self.run, question).await?;
         if more.iter().any(|e| matches!(e, Event::User { .. })) {
-            self.inner.close_window(&self.run);
+            self.stop_sharing();
         }
         new.extend(more.iter().cloned());
         match more.is_empty() {
@@ -1285,7 +1310,7 @@ impl runner_core::Store for RunStore {
     }
 
     async fn finish(&self, outcome: Outcome) -> Result<Vec<Event>> {
-        self.inner.close_window(&self.run);
+        self.stop_sharing();
         let tree = self.keep().await;
         let finished = Event::Finished {
             outcome: outcome.clone(),

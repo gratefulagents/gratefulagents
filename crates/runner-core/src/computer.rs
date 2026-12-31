@@ -31,7 +31,11 @@ pub fn asks_to_share(name: &str) -> bool {
     matches!(name, SHARE | DESKTOP)
 }
 
-pub(crate) fn definitions(window: Option<&Window>, desktop: bool) -> Vec<ToolDefinition> {
+pub(crate) fn definitions(
+    window: Option<&Window>,
+    desktop: bool,
+    automatic: Option<bool>,
+) -> Vec<ToolDefinition> {
     let tool = |name: &str, description: &str, parameters| {
         ToolDefinition::new(
             name.try_into().expect("valid name"),
@@ -46,8 +50,9 @@ pub(crate) fn definitions(window: Option<&Window>, desktop: bool) -> Vec<ToolDef
                 "purpose":{"type":"string","description":"Which apps and why, in a few words.","maxLength":160}
             },"required":["purpose","control"],"additionalProperties":false
         });
-        let mut tools = vec![
-            tool(
+        let mut tools = Vec::new();
+        if automatic.is_none() {
+            tools.push(tool(
                 SHARE,
                 "When the user asks for one Mac window, ask them to pick it \
                  for this turn. Use control=false to explain, point, draw or preview without input; \
@@ -55,24 +60,34 @@ pub(crate) fn definitions(window: Option<&Window>, desktop: bool) -> Vec<ToolDef
                  Mac. For cross-app tasks, if desktop sharing is unavailable, tell the user about \
                  Desktop sharing in Settings → Computer Use. Use one Mac tool alone per reply.",
                 request.clone(),
-            ),
-            tool(
+            ));
+        }
+        if automatic != Some(false) {
+            tools.push(tool(
                 OPEN,
                 "Open or bring forward an installed Mac app by name, only if asked. Does not share it. No paths, URLs or arguments.",
                 json!({
                     "type":"object","properties":{"app":{"type":"string","maxLength":80}},"required":["app"],"additionalProperties":false
                 }),
-            ),
-        ];
+            ));
+        }
         if desktop {
-            tools.push(tool(
-                DESKTOP,
+            let description = if automatic.is_some() {
+                "Use the Mac desktop after review when the user asks you to see or operate their \
+                 Mac, even for one app. No picker. All displays are in scope. Use control=false \
+                 for guidance, true only to act. Never handle secrets or permissions. Use this tool alone."
+            } else {
                 "Ask to share the Mac desktop for this turn when the user asks for their screen or \
                  needs several windows or apps. All connected displays are in scope. Prefer share_window \
                  for one window. Use control=false for guidance, true only to act. Never handle secrets \
-                 or permissions. Use this tool alone.",
-                request,
-            ));
+                 or permissions. Use this tool alone."
+            };
+            let mut request = request;
+            if automatic == Some(false) {
+                request["properties"]["control"] =
+                    json!({"type":"boolean","enum":[false],"description":"Guide only."});
+            }
+            tools.push(tool(DESKTOP, description, request));
         }
         return tools;
     };
@@ -97,7 +112,7 @@ pub(crate) fn definitions(window: Option<&Window>, desktop: bool) -> Vec<ToolDef
                 .as_array_mut()
                 .unwrap()
                 .push(json!("open"));
-            properties["app"] = json!({"type":"string","maxLength":80,"description":"Only on open. Installed app name, no path, URL or arguments. Asks the user before opening or bringing it forward."});
+            properties["app"] = json!({"type":"string","maxLength":80,"description":"Only on open. Installed app name, no path, URL or arguments."});
         }
         "Use the shared desktop. Work across visible app windows. Keys go to the focused window. Switch displays with view(display) before acting."
     } else {
@@ -149,6 +164,7 @@ pub struct Window {
     pub call: String,
     pub model: String,
     pub target: Target,
+    pub automatic: bool,
     control: bool,
     steps: mpsc::Sender<Step>,
     pub closed: CancellationToken,
@@ -189,6 +205,7 @@ impl Window {
                 call,
                 model,
                 control,
+                automatic: false,
                 steps,
                 target,
                 closed: CancellationToken::new(),
@@ -366,7 +383,22 @@ fn number(value: &Value, max: u32) -> Result<u32> {
 }
 
 impl Action {
-    pub(crate) fn read(call: &Call, model: &str, window: Option<&Window>) -> Result<Self> {
+    /// Only the reviewer gets the draft, never the saved call or approval card.
+    pub(crate) fn review_call(&self, call: &Call, window: Option<&Window>) -> Option<Call> {
+        if self.input && self.args["action"] == "type" && window?.automatic {
+            let mut proposal = call.clone();
+            proposal.arguments["text"] = self.args["text"].clone();
+            return Some(proposal);
+        }
+        None
+    }
+
+    pub(crate) fn read(
+        call: &Call,
+        model: &str,
+        window: Option<&Window>,
+        automatic: Option<bool>,
+    ) -> Result<Self> {
         let args = &call.arguments;
         let mut step = Self {
             question: None,
@@ -381,16 +413,36 @@ impl Action {
                 ),
                 "Sharing is already active."
             );
-            step.question = Some(share_question(call, model)?);
+            let mut question = share_question(call, model)?;
+            if let Some(control) = automatic {
+                ensure!(
+                    call.name == DESKTOP,
+                    "For just one window, have the user select it in Share Screen. Otherwise use share_desktop."
+                );
+                ensure!(
+                    control || args["control"] == false,
+                    "Computer Use is set to Guide only."
+                );
+                question.decider = Decider::Reviewer;
+            }
+            step.question = Some(question);
             step.args = json!({"action":"view"});
             return Ok(step);
         }
         if call.name == OPEN {
             ensure!(window.is_none(), "Finish sharing first.");
+            ensure!(
+                automatic != Some(false),
+                "Computer Use is set to Guide only."
+            );
             step.question = Some(question(
                 "Open this app on your Mac?".into(),
                 app_name(call)?.into(),
-                Decider::UserEachTime,
+                if automatic.is_some() {
+                    Decider::Reviewer
+                } else {
+                    Decider::UserEachTime
+                },
             ));
             return Ok(step);
         }
@@ -489,7 +541,11 @@ impl Action {
                 step.question = Some(question(
                     "Open or bring this app forward on your shared desktop?".into(),
                     app.into(),
-                    Decider::UserEachTime,
+                    if window.automatic {
+                        Decider::Reviewer
+                    } else {
+                        Decider::UserEachTime
+                    },
                 ));
             }
             "click" => {
@@ -557,7 +613,7 @@ impl Action {
                             | "end"
                             | "escape"
                     );
-            let decider = if force {
+            let decider = if force && !window.automatic {
                 Decider::UserEachTime
             } else {
                 Decider::Reviewer
@@ -592,13 +648,17 @@ impl Action {
                 return Ok("The app opened. No window is shared.".into());
             }
             let window = window.context("Sharing ended. No input was sent.")?;
+            let reviewed = window.automatic && window.target.desktop() && reach == Reach::Reviewed;
             ensure!(
                 window.model == model
                     && (!asks_to_share(&call.name)
-                        || (window.call == call.id && reach == Reach::Full))
-                    && (self.args["action"] != "open" || reach == Reach::Full),
+                        || (window.call == call.id && (reach == Reach::Full || reviewed)))
+                    && (self.args["action"] != "open" || reach == Reach::Full || reviewed),
                 "Sharing does not cover this request."
             );
+            if reviewed && self.input && self.args["action"] == "type" {
+                self.args["reviewed"] = json!(true);
+            }
             tokio::select! {
                 biased;
                 () = window.closed.cancelled() => bail!("Sharing ended."),
@@ -741,7 +801,7 @@ pub fn describe(call: &Call) -> String {
             a["dx"].as_i64().unwrap_or(0),
             a["dy"].as_i64().unwrap_or(0)
         ),
-        "type" => "type text (confirm the text on your Mac)".into(),
+        "type" => "type text".into(),
         "press" => format!("press {}", a["key"].as_str().unwrap_or_default()),
         "arrow" | "highlight" | "inspect" => format!("{} {}", a["action"].as_str().unwrap(), to()),
         "point" | "circle" | "move" => format!("{} at {}", a["action"].as_str().unwrap(), at()),
@@ -785,7 +845,7 @@ mod tests {
     }
 
     fn action(args: Value, window: &Window) -> Result<Action> {
-        Action::read(&call(args), "model", Some(window))
+        Action::read(&call(args), "model", Some(window), None)
     }
 
     #[tokio::test]
@@ -796,17 +856,17 @@ mod tests {
         assert!(action(switch.clone(), &w).is_err());
         assert!(action(open.clone(), &w).is_err());
         assert!(
-            definitions(None, false)
+            definitions(None, false, None)
                 .iter()
                 .all(|t| t.name.as_str() != DESKTOP)
         );
         assert!(
-            definitions(None, true)
+            definitions(None, true, None)
                 .iter()
                 .any(|t| t.name.as_str() == DESKTOP)
         );
         assert!(
-            definitions(Some(&w), true)[0].parameters["properties"]
+            definitions(Some(&w), true, None)[0].parameters["properties"]
                 .get("display")
                 .is_none()
         );
@@ -817,7 +877,7 @@ mod tests {
         w.control = false;
         assert!(action(open.clone(), &w).is_err());
         assert!(
-            definitions(Some(&w), true)[0].parameters["properties"]
+            definitions(Some(&w), true, None)[0].parameters["properties"]
                 .get("app")
                 .is_none()
         );
@@ -913,6 +973,7 @@ mod tests {
             ("y", json!(2.1)),
             ("width", json!(40)),
             ("pid", json!(22)),
+            ("reviewed", json!(true)),
             ("button", json!("submit")),
             ("count", json!(8)),
             ("preview", json!(1)),
@@ -921,15 +982,15 @@ mod tests {
             invalid[key] = value;
             assert!(action(invalid, &w).is_err(), "{key}");
         }
-        assert!(Action::read(&call(args.clone()), "other model", Some(&w)).is_err());
-        assert!(Action::read(&call(args.clone()), "model", None).is_err());
+        assert!(Action::read(&call(args.clone()), "other model", Some(&w), None).is_err());
+        assert!(Action::read(&call(args.clone()), "model", None, None).is_err());
         w.closed.cancel();
         assert!(action(args, &w).is_err());
         assert!(w.show().is_none());
     }
 
     #[test]
-    fn shortcuts_and_foreground_need_the_user_no_matter_what() {
+    fn manual_shares_require_the_user_for_shortcuts_and_foreground() {
         let (w, _steps) = window(true);
         for args in [
             json!({"action":"press","key":"cmd+w","frame":1}),

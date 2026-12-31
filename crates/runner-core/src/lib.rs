@@ -107,6 +107,20 @@ pub trait Store: Send + Sync {
         false
     }
 
+    /// A local message can offer on-demand desktop access, with or without control.
+    fn automatic_desktop(&self) -> Option<bool> {
+        None
+    }
+
+    /// Contact the Mac only after the reviewer allowed this exact request.
+    fn start_desktop(
+        &self,
+        _call: &event::Call,
+        _model: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async { anyhow::bail!("Automatic desktop access is unavailable.") }
+    }
+
     /// The window or desktop shared for this turn. Never inherited by a subagent.
     fn window(&self) -> Option<Arc<computer::Window>> {
         None

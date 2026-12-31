@@ -516,7 +516,12 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     } else if call.name == computer::DESKTOP && !self.store.can_share_desktop() {
                         Err(anyhow::anyhow!("Desktop sharing is off in Settings → Computer Use."))
                     } else {
-                        computer::Action::read(&call, model, window.as_deref())
+                        computer::Action::read(
+                            &call,
+                            model,
+                            window.as_deref(),
+                            self.store.automatic_desktop(),
+                        )
                     };
                     match action {
                         Ok(mut action) => {
@@ -543,8 +548,26 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     }
                 }),
             };
+            let proposal = mac
+                .as_ref()
+                .and_then(|(action, window)| action.review_call(&call, window.as_deref()));
             let perform = async |reach| match (mac, web) {
-                (Some((action, window)), _) => {
+                (Some((action, mut window)), _) => {
+                    if reach == Reach::Reviewed
+                        && matches!(call.name.as_str(), computer::DESKTOP | computer::OPEN)
+                    {
+                        if let Err(error) = self.store.start_desktop(&call, model).await {
+                            return (ToolStatus::Error, error.to_string(), vec![]);
+                        }
+                        if call.name == computer::OPEN {
+                            return (
+                                ToolStatus::Ok,
+                                "The app opened. No window is shared.".into(),
+                                vec![],
+                            );
+                        }
+                        window = self.store.window();
+                    }
                     action
                         .run(&call, model, window.as_deref(), reach, halt)
                         .await
@@ -555,7 +578,14 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             let result = match question {
                 None => perform(Reach::Sandbox).await,
                 Some(question) => match self
-                    .allowed(run, &call, question, wrote, halt, reviewer)
+                    .allowed(
+                        run,
+                        proposal.as_ref().unwrap_or(&call),
+                        question,
+                        wrote,
+                        halt,
+                        reviewer,
+                    )
                     .await?
                 {
                     Allowed::Yes(reach) => perform(reach).await,
@@ -879,7 +909,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let tool = question.tool(call);
         let permission = |events: &[Event]| match question.decider {
             Decider::UserEachTime => event::permission(&own(events, call), &call.id, &tool, None),
-            Decider::Reviewer if call.name == computer::TOOL => {
+            Decider::Reviewer if computer::is_tool(&call.name) => {
                 // A previous click, even with the same ID, is not permission.
                 event::permission(
                     event::since_reply(events),
@@ -1250,6 +1280,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             tools.extend(computer::definitions(
                 window.as_deref(),
                 self.store.can_share_desktop(),
+                self.store.automatic_desktop(),
             ));
             if !paused {
                 history.extend(window.and_then(|w| w.show()));

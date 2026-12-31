@@ -16,13 +16,25 @@ Run it once. The app offers signed updates when they’re ready.
 ## Use your Mac across apps
 
 On macOS 15.2 or later, choose **This Mac** and a model that can see images.
-Click **Share Screen** beside the message box. Choose what to share:
+To skip the picker, turn on **Settings → Computer Use → Automatic desktop
+access** once. This also enables **Desktop sharing**. Use **Set Up…** to allow
+gratefulagents under **Privacy & Security → Screen & System Audio Recording**,
+then quit and reopen it. For control, also allow **Accessibility**.
+
+Now just type what you want. The reviewer checks your request before the
+app shares any images, then checks each input, including shortcuts and the
+exact text to type. It can allow or deny the action, or ask you if it’s
+unclear or hard to undo. Opening an app by name doesn’t share your screen.
+Automatic access is off by default and applies only to messages you send
+from the Mac app to start a turn, not queued messages, phone requests,
+Slack or scheduled runs. Turning it off stops an automatic share.
+
+To choose what to share yourself, click **Share Screen** beside the message
+box. This overrides automatic access for that turn:
 
 - **Desktop** lets the agent work across apps and displays without a window
   picker. First turn on **Settings → Computer Use → Desktop sharing**.
-  Use **Set Up…** to allow gratefulagents under **Privacy & Security → Screen
-  & System Audio Recording**, then quit and reopen it. No audio is captured.
-  Enabling this setting alone never sends an image. With Desktop selected,
+  Allow Screen Recording as above. No audio is captured. With Desktop selected,
   **Send** shares your desktop for this turn, starting on the main display.
 - **One window** opens the Mac picker when you send. This works without
   Screen Recording. Cancel the picker to keep your draft without sending it.
@@ -30,7 +42,8 @@ Click **Share Screen** beside the message box. Choose what to share:
 
 **Test Desktop** or **Test Window** in Settings checks one image locally
 and discards it without contacting a model.
-If you’re starting in a separate copy, start the run before using the button.
+If you’re starting in a separate copy, send your Mac request after the copy
+is ready. The first message that creates the copy doesn’t offer automatic access.
 
 You can also just type a request and let the agent ask to share. No
 microphone or separate sign-in is needed. For example:
@@ -44,8 +57,8 @@ microphone or separate sign-in is needed. For example:
 control** also lets it click, drag, scroll, type and use keyboard shortcuts.
 Control needs Accessibility permission. Turn off **Offer control when sharing**
 to limit sharing to guidance. The reviewer checks input against the image.
-Opening an app by name, typing the exact text and shortcuts such as Return
-and ⌘W need your approval.
+With manual sharing, opening an app by name, typing the exact text and
+shortcuts such as Return and ⌘W need your approval.
 
 **Hide private information first.** The selected window, even when covered,
 or app windows on any connected display can go to the run’s provider for the

@@ -20,7 +20,7 @@ mod bootstrap;
 mod tests;
 mod window;
 
-pub use window::{ComputerUse, WindowSession, WindowTurn};
+pub use window::{ComputerUse, DesktopRequest, WindowSession, WindowTurn};
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -178,6 +178,12 @@ enum Request {
     },
     StartWindow {
         turn: Box<WindowTurn>,
+    },
+    DesktopTurn {
+        run: Option<String>,
+        folder: Option<PathBuf>,
+        model: String,
+        message: runner_core::picture::Message,
     },
     WatchRun {
         run: String,
@@ -555,13 +561,23 @@ impl Host {
             } => {
                 drop(pending);
                 let picked = self.pick(&run, seq, target, control).await;
-                let _ = self.share(picked, false, lines, write).await;
+                let _ = self.service.share(picked, false, lines, write).await;
                 return;
             }
             Request::StartWindow { turn } => {
                 drop(pending);
                 let picked = self.start_window(*turn).await;
-                let _ = self.share(picked, true, lines, write).await;
+                let _ = self.service.share(picked, true, lines, write).await;
+                return;
+            }
+            Request::DesktopTurn {
+                run,
+                folder,
+                model,
+                message,
+            } => {
+                let prepared = self.prepare_turn(run, folder, &model, message).await;
+                let _ = self.desktop_turn(prepared, lines, write).await;
                 return;
             }
             Request::WatchRun { run, after } => (Some(run), after),
@@ -641,6 +657,7 @@ impl Host {
             Request::WatchRuns { .. }
             | Request::ShareWindow { .. }
             | Request::StartWindow { .. }
+            | Request::DesktopTurn { .. }
             | Request::WatchRun { .. } => {
                 bail!("not a question")
             }

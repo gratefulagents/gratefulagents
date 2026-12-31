@@ -12,7 +12,7 @@ use runner_core::computer::{self, Target};
 use runner_core::event::{Answer, Call};
 use runner_core::picture::{MAX_FILE, Picture};
 use serde_json::{Value, json};
-use service::{ComputerUse, Service, WindowTurn};
+use service::{ComputerUse, DesktopRequest, Service, WindowSession, WindowTurn};
 
 unsafe extern "C" {
     fn ga_window_available() -> bool;
@@ -130,6 +130,7 @@ pub struct Window {
     handle: *mut c_void,
     desktop: bool,
     control: bool,
+    automatic: bool,
 }
 
 // The bridge allows just one share at a time. Never keep a share alive
@@ -138,7 +139,8 @@ static ACTIVE: Mutex<Weak<Window>> = Mutex::new(Weak::new());
 
 pub fn restrict(limit: ComputerUse) {
     if let Some(window) = ACTIVE.lock().unwrap().upgrade()
-        && limit.check(window.desktop, window.control).is_err()
+        && (limit.check(window.desktop, window.control).is_err()
+            || window.automatic && !limit.automatic)
     {
         // SAFETY: the Arc retains the window while the bridge marks it stopped.
         unsafe { ga_window_stop(window.handle) };
@@ -146,8 +148,18 @@ pub fn restrict(limit: ComputerUse) {
 }
 
 pub async fn pick(service: Service, desktop: bool, control: bool) -> Result<Option<Arc<Window>>> {
+    start(&service, desktop, control, false).await
+}
+
+async fn start(
+    service: &Service,
+    desktop: bool,
+    control: bool,
+    automatic: bool,
+) -> Result<Option<Arc<Window>>> {
     service.computer_use().check(desktop, control)?;
-    let picked = tokio::task::spawn_blocking(move || Window::pick(desktop, control)).await??;
+    let picked =
+        tokio::task::spawn_blocking(move || Window::pick(desktop, control, automatic)).await??;
     let Some(window) = picked.map(Arc::new) else {
         return Ok(None);
     };
@@ -155,6 +167,45 @@ pub async fn pick(service: Service, desktop: bool, control: bool) -> Result<Opti
     // Settings may have changed while the picker was up.
     service.computer_use().check(desktop, control)?;
     Ok(Some(window))
+}
+
+/// An ordinary chat closes this connection without a single request. Only a
+/// reviewed share starts a session, and only its first view takes a picture.
+pub async fn automatic(service: Service, mut session: WindowSession) -> Result<()> {
+    while let Some(request) = session.request().await? {
+        let prepare = async {
+            ensure!(crate::notify::has_screen(), "Unlock this Mac first.");
+            match request {
+                DesktopRequest::Open { app } => {
+                    service.computer_use().check_automatic(true)?;
+                    open(app).await?;
+                    Ok(None)
+                }
+                DesktopRequest::Share { control } => {
+                    service.computer_use().check_automatic(control)?;
+                    let Some(window) = start(&service, true, control, true).await? else {
+                        bail!("Desktop sharing was canceled.");
+                    };
+                    service.computer_use().check_automatic(control)?;
+                    let Target::Desktop { displays } = window.target()? else {
+                        bail!("Desktop sharing is unavailable.");
+                    };
+                    Ok(Some((window, displays)))
+                }
+            }
+        };
+        match prepare.await {
+            Err(error) => return session.respond(Err(error)).await,
+            Ok(None) => session.respond(Ok(None)).await?,
+            Ok(Some((window, displays))) => {
+                session.respond(Ok(Some(displays))).await?;
+                return window
+                    .until_stopped(session.serve(|args| window.frame(args)))
+                    .await;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub async fn test(service: Service, desktop: bool) -> Result<bool> {
@@ -178,7 +229,7 @@ impl Drop for Window {
 }
 
 impl Window {
-    fn pick(desktop: bool, control: bool) -> Result<Option<Self>> {
+    fn pick(desktop: bool, control: bool, automatic: bool) -> Result<Option<Self>> {
         ensure!(
             !desktop || crate::notify::has_screen(),
             "Unlock this Mac first."
@@ -198,11 +249,16 @@ impl Window {
                 handle,
                 desktop,
                 control,
+                automatic,
             }))
         }
     }
 
     fn step(&self, args: Value) -> Result<Vec<u8>> {
+        ensure!(
+            self.automatic || args.get("reviewed").is_none(),
+            "This share needs confirmation."
+        );
         let args = CString::new(serde_json::to_vec(&args)?)?;
         let mut error = ptr::null_mut();
         let mut len = 0;
