@@ -517,6 +517,10 @@ async fn run(
     let setup = Arc::new(setup);
     let instructions = loaded.setup.as_ref();
     let instructions = instructions.and_then(|status| status.instructions.clone());
+    let reviewer = match runner_core::review::folder(&workspace).await {
+        Ok(reviewer) => reviewer,
+        Err(error) => return failed(client, format!("{error:#}")).await,
+    };
     // Commands reach GitHub through the gate, which alone holds the token.
     let mut env = match &loaded.github {
         Some(github) => {
@@ -528,6 +532,7 @@ async fn run(
                 branch: loaded.run.branch.clone(),
                 said: said.clone(),
                 instructions,
+                reviewer: reviewer.clone(),
             });
             gate.variables(github)
         }
@@ -564,6 +569,7 @@ async fn run(
             // The pod is the limit.
             sandbox: None,
             rules: Vec::new(),
+            reviewer,
             // The user's own servers. Nobody has looked at what the
             // repository would start, so none of its own.
             mcp: Arc::new(match cancel.is_cancelled() {

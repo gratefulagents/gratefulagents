@@ -90,6 +90,8 @@ pub struct Turn {
     pub said: Said,
     /// The user's standing instructions.
     pub instructions: Option<String>,
+    /// The same folder instructions as for tool calls.
+    pub reviewer: Option<Arc<str>>,
 }
 
 struct Shared {
@@ -445,7 +447,9 @@ impl Shared {
                     ..Memory::default()
                 };
             }
-            if action.keys.iter().all(|key| memory.allowed.contains(key)) {
+            // Folder instructions can ask about every write, even to the same branch.
+            if turn.reviewer.is_none() && action.keys.iter().all(|key| memory.allowed.contains(key))
+            {
                 return Ok(None);
             }
             if memory.refused >= MAX_REFUSED {
@@ -472,6 +476,8 @@ impl Shared {
             data: None,
             user: turn.instructions.as_deref(),
             project: project.as_deref().ok(),
+            reviewer: turn.reviewer.as_deref(),
+            within_limits: false,
         };
         // A change cut off with its command is never made, so nothing stops this.
         let never = CancellationToken::new();
@@ -499,7 +505,9 @@ impl Shared {
                 }
                 if fresh {
                     memory.refused = 0;
-                    memory.allowed.extend(action.keys);
+                    if turn.reviewer.is_none() {
+                        memory.allowed.extend(action.keys);
+                    }
                 }
                 Ok(Some(reason))
             }
@@ -1199,6 +1207,7 @@ mod tests {
             branch: "main".into(),
             said: Said::default(),
             instructions: None,
+            reviewer: None,
         });
         gate
     }

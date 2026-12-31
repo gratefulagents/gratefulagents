@@ -1,11 +1,7 @@
-//! The reviewer: a separate model call answers the agent's requests to go
-//! beyond the sandbox in place of the user.
+//! The reviewer: a separate model call answers tool requests in place of the user.
 //!
-//! It is shown what the user said, their standing instructions and the
-//! project's AGENTS.md, all as the user's own, and the exact action, marked
-//! as the agent's. Nothing else the
-//! agent wrote or read reaches it, so text in a file or a command's output
-//! cannot pass for the user's permission. The user is asked when it says they
+//! The user's words, editable instructions and the exact action are kept
+//! apart: a file is never permission. The user is asked when it says they
 //! should be, and when it cannot decide; an action never runs by default.
 //!
 //! `POLICY` is adapted from OpenAI Codex's auto-review policy, copyright 2025
@@ -14,10 +10,15 @@
 //! https://github.com/openai/codex/blob/58c431d/codex-rs/prompts/templates/guardian/policy_template.md
 //! and policy.md beside it.
 
+use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, open, openat};
+use nix::sys::stat::Mode;
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::message::{Message, UserContent};
 use serde::Deserialize;
@@ -46,6 +47,28 @@ const MAX_INPUT: usize = 256 * 1024;
 const MAX_REASON: usize = 600;
 
 const POLICY: &str = include_str!("prompts/reviewer.md");
+
+/// Take one copy before the agent or any of its subagents can edit it.
+pub async fn folder(workspace: &Path) -> Result<Option<Arc<str>>> {
+    let dir = workspace.join(".grateful");
+    tokio::task::spawn_blocking(move || {
+        // Neither a checkout nor an agent may point us at a private file.
+        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK;
+        let file = open(&dir, flags | OFlag::O_DIRECTORY, Mode::empty())
+            .and_then(|dir| openat(dir, "reviewer.md", flags, Mode::empty()));
+        let file = match file {
+            Err(Errno::ENOENT) => return Ok(None),
+            other => std::fs::File::from(other?),
+        };
+        ensure!(file.metadata()?.is_file(), "expected a regular file");
+        let mut text = String::new();
+        file.take(MAX_INPUT as u64 + 1).read_to_string(&mut text)?;
+        ensure!(text.len() <= MAX_INPUT, "the file is larger than 256 KiB");
+        Ok((!text.trim().is_empty()).then(|| Arc::from(text)))
+    })
+    .await?
+    .context("Could not read .grateful/reviewer.md")
+}
 
 #[derive(Deserialize)]
 struct Verdict {
@@ -190,6 +213,10 @@ pub struct Instructions<'a> {
     pub user: Option<&'a str>,
     /// The project's AGENTS.md.
     pub project: Option<&'a str>,
+    /// The folder's .grateful/reviewer.md, never sent as system instructions.
+    pub reviewer: Option<&'a str>,
+    /// An extra check, not a request to leave the sandbox.
+    pub within_limits: bool,
 }
 
 /// What the reviewer is shown: the user's own words, and the action. JSON
@@ -252,6 +279,7 @@ fn input(
         "arguments": call.arguments,
         "needs_permission_for": scope,
         "workspace": workspace,
+        "within_limits": instructions.within_limits,
     });
     if let Some((server, tool)) = mcp::parts(&call.name) {
         action["mcp_server"] = json!(server);
@@ -262,6 +290,7 @@ fn input(
         "user_answers": answers,
         "user_instructions": instructions.user,
         "project_instructions": instructions.project,
+        "reviewer_instructions": instructions.reviewer,
         "about_workspace": instructions.workspace,
         "gratefulagents_data": instructions.data,
         "action": action,
@@ -273,6 +302,36 @@ fn input(
 mod tests {
     use super::*;
     use crate::event::{Browse, ToolStatus};
+
+    #[tokio::test]
+    async fn only_a_regular_file_in_this_folder_configures_the_reviewer() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path();
+        let dir = workspace.join(".grateful");
+        let file = dir.join("reviewer.md");
+        assert!(folder(workspace).await.unwrap().is_none());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(folder(workspace).await.unwrap().is_none());
+        std::fs::write(&file, " \n").unwrap();
+        assert!(folder(workspace).await.unwrap().is_none());
+        std::fs::write(&file, "Ask before writes.").unwrap();
+        let snapshot = folder(workspace).await.unwrap();
+        std::fs::write(&file, vec![b'x'; MAX_INPUT + 1]).unwrap();
+        assert_eq!(snapshot.as_deref(), Some("Ask before writes."));
+        assert!(folder(workspace).await.is_err());
+
+        let other = tempfile::tempdir().unwrap();
+        let private = other.path().join("reviewer.md");
+        std::fs::write(&private, "private").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        symlink(&private, &file).unwrap();
+        assert!(folder(workspace).await.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        symlink(other.path(), dir).unwrap();
+        assert!(folder(workspace).await.is_err());
+    }
 
     fn answered(answer: Answer, by: Answerer) -> Event {
         Event::Answered {
@@ -387,6 +446,8 @@ mod tests {
             data: Some(Path::new("/home/ours")),
             user: Some("Never push to main."),
             project: Some("Be careful."),
+            reviewer: Some("Ask before writing."),
+            within_limits: false,
         };
         let text = input(&events, &call, "git push", Path::new("/p"), instructions);
         let input: Value = serde_json::from_str(&text).unwrap();
@@ -394,6 +455,7 @@ mod tests {
         assert_eq!(input["user_messages"], said);
         assert_eq!(input["user_answers"][0]["action"], "npm install");
         assert_eq!(input["project_instructions"], "Be careful.");
+        assert_eq!(input["reviewer_instructions"], "Ask before writing.");
         assert_eq!(input["user_instructions"], "Never push to main.");
         assert_eq!(input["about_workspace"], "It is a copy.");
         assert_eq!(input["gratefulagents_data"], "/home/ours");

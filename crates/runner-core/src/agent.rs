@@ -46,7 +46,7 @@ pub struct Agent<S, T> {
 
 /// Whether a call that needs permission may run.
 enum Allowed {
-    Yes,
+    Yes(Reach),
     No(ToolStatus, String),
     /// The user is asked. True if they answered or wrote since, false if the
     /// run is idle until they do.
@@ -529,7 +529,17 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                         }
                     }
                 }
-                None => self.tools.asks(&call).await,
+                None => self.tools.asks(&call).await.or_else(|| {
+                    // A pending answer still counts if the file was removed while we waited.
+                    let asked = |event: &Event| {
+                        matches!(event, Event::Asked { call_id, .. } if *call_id == call.id)
+                    };
+                    if run.read(|events| event::since_reply(events).iter().any(asked)) {
+                        self.tools.within_limits(&call)
+                    } else {
+                        None
+                    }
+                }),
             };
             let perform = async |reach| match (mac, web) {
                 (Some((action, window)), _) => {
@@ -546,10 +556,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     .allowed(run, &call, question, wrote, halt, reviewer)
                     .await?
                 {
-                    Allowed::Yes if run.read(|events| reviewed(events, &call)) => {
-                        perform(Reach::Reviewed).await
-                    }
-                    Allowed::Yes => perform(Reach::Full).await,
+                    Allowed::Yes(reach) => perform(reach).await,
                     Allowed::No(status, why) => (status, why, Vec::new()),
                     Allowed::Waiting(answered) => return Ok(answered),
                 },
@@ -866,27 +873,29 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
         let helps = self.store.works_for();
         // What counts for the run as a whole, also while this works for it.
         let of_run = || self.store.works_for().unwrap_or_else(|| run.said());
+        let tool = question.tool(call);
         let permission = |events: &[Event]| match question.decider {
-            Decider::UserEachTime => event::permission(&own(events, call), call, None),
+            Decider::UserEachTime => event::permission(&own(events, call), &call.id, &tool, None),
             Decider::Reviewer if call.name == computer::TOOL => {
                 // A previous click, even with the same ID, is not permission.
-                let at = events
-                    .iter()
-                    .rposition(|e| matches!(e, Event::Assistant { .. }))
-                    .unwrap_or(0);
-                event::permission(&events[at..], call, question.always())
+                event::permission(
+                    event::since_reply(events),
+                    &call.id,
+                    &tool,
+                    question.always(),
+                )
             }
-            Decider::Reviewer => match &helps {
-                Some(theirs) if event::always_allowed(theirs, call, question.always()) => {
+            Decider::Reviewer | Decider::WithinLimits => match &helps {
+                Some(theirs) if event::always_allowed(theirs, &tool, question.always()) => {
                     Permission::Granted
                 }
-                _ => event::permission(events, call, question.always()),
+                _ => event::permission(events, &call.id, &tool, question.always()),
             },
         };
         let mut permission_now = run.read(permission);
         let mut unreachable = false;
         if permission_now == Permission::Unasked
-            && question.decider == Decider::Reviewer
+            && question.decider != Decider::UserEachTime
             // All the agents of a run count together.
             && !review::refused_too_often(&of_run())
         {
@@ -906,6 +915,8 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     data: self.tools.sandbox.as_ref().map(Sandbox::private),
                     user: standing.as_deref(),
                     project: project.as_deref().ok(),
+                    reviewer: self.tools.reviewer.as_deref(),
+                    within_limits: question.decider == Decider::WithinLimits,
                 };
                 // They may have said more by now.
                 let said = of_run();
@@ -948,7 +959,15 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             }
         }
         Ok(match permission_now {
-            Permission::Granted => Allowed::Yes,
+            Permission::Granted if question.decider == Decider::WithinLimits => {
+                Allowed::Yes(Reach::Sandbox)
+            }
+            Permission::Granted
+                if run.read(|events| reviewed(event::since_reply(events), call)) =>
+            {
+                Allowed::Yes(Reach::Reviewed)
+            }
+            Permission::Granted => Allowed::Yes(Reach::Full),
             Permission::Refused(why) => Allowed::No(ToolStatus::Error, why),
             Permission::Waiting | Permission::Unasked if helps.is_some() && unreachable => {
                 Allowed::No(
@@ -970,7 +989,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 let open = run.read(|events| event::asks(events) == Some(&call.id));
                 let mut question = (!open).then(|| Event::Asked {
                     call_id: call.id.clone(),
-                    tool: call.name.clone(),
+                    tool,
                     scope: question.scope,
                     reason: question.reason,
                     secrets: question.secrets,
@@ -1424,7 +1443,9 @@ mod tests {
             by,
             reason: None,
         };
-        let allowed = |events: &[Event]| event::permission(&own(events, &change), &change, None);
+        let allowed = |events: &[Event]| {
+            event::permission(&own(events, &change), &change.id, &change.name, None)
+        };
         let once = [
             user(),
             turn.clone(),

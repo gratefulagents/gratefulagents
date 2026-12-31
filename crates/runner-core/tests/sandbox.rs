@@ -40,6 +40,7 @@ impl Fixture {
             commands: Default::default(),
             sandbox,
             rules: Vec::new(),
+            reviewer: None,
             mcp: Default::default(),
             setup: None,
             past: None,
@@ -314,6 +315,10 @@ async fn monitors_follow_the_same_rules_as_shell() {
     assert!(fixture.tools.question(&covered).is_none());
     if ENFORCED {
         let args = json!({"command":"echo x > ../other/new.txt"});
+        fixture.tools.reviewer = Some("Ask before writes.".into());
+        let monitor = call("monitor", args.clone());
+        let check = fixture.tools.question(&monitor).unwrap();
+        assert_eq!(check.decider, runner_core::tools::Decider::WithinLimits);
         let (status, output) = fixture.run("monitor", args, Reach::Sandbox).await;
         assert_eq!(status, ToolStatus::Running, "{output}");
         tokio::time::timeout(
@@ -530,6 +535,14 @@ async fn typing_into_a_command_outside_the_sandbox_asks_again() {
         let write = typed("echo x > ../other/new.txt && echo done\n");
         let asked = question(write.clone());
         assert_eq!(asked.as_ref().map(|question| question.decider), decider);
+        let mut configured = fixture.tools.clone();
+        configured.reviewer = Some("Ask before writes.".into());
+        let check = |args| configured.question(&call("write_stdin", args));
+        assert_eq!(
+            check(write.clone()).unwrap().decider,
+            decider.unwrap_or(Decider::WithinLimits)
+        );
+        assert!(check(typed("")).is_none());
         let file = fixture.path("other/new.txt");
         let (status, output) = fixture
             .run("write_stdin", write.clone(), Reach::Sandbox)
