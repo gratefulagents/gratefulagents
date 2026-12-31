@@ -484,7 +484,7 @@ impl Window {
         Ok(())
     }
 
-    async fn settings(&mut self, server: &TestServer) -> Result<()> {
+    async fn settings(&mut self, server: &TestServer, service: &Service) -> Result<()> {
         // Settings is available before sign-in and the last folder are loaded.
         self.wait("id:settings").await?;
         self.send("key secondary-,").await?;
@@ -524,9 +524,14 @@ impl Window {
             self.click("id:computer-on").await?;
             self.click("id:computer-control").await?;
             self.wait("id:computer-test").await?;
+            self.click("id:computer-automatic").await?;
+            self.send("wait 200").await?;
+            service.computer_use().check_automatic(true)?;
+            self.capture("computer").await?;
             self.click("id:computer-desktop").await?;
             self.send("wait 200").await?;
-            self.capture("computer").await?;
+            let limit = service.computer_use();
+            ensure!(!limit.desktop && !limit.automatic);
         }
         self.send("resize 840 610").await?;
         self.click("label:Cloud").await?;
@@ -1576,7 +1581,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             Some(server) if matches!(exercise, Exercise::CloudAutomations) => {
                 window.cloud_automations(server, &service).await
             }
-            Some(server) => window.settings(server).await,
+            Some(server) => window.settings(server, &service).await,
             None if matches!(exercise, Exercise::Import) => window.import(&service, &folder).await,
             None if matches!(exercise, Exercise::Automations) => {
                 window.automations(&service, &folder).await

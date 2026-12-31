@@ -1,5 +1,4 @@
-//! Settings limit what the user can share. A message or a local approval,
-//! never a saved setting, grants access for one turn on this Mac.
+//! A local message can offer reviewer-led access or share a narrower scope.
 
 use std::sync::Arc;
 
@@ -131,6 +130,7 @@ impl Render for Computer {
                 this.save(
                     ComputerUse {
                         enabled: *on,
+                        automatic: *on && limit.automatic,
                         ..limit
                     },
                     cx,
@@ -157,12 +157,29 @@ impl Render for Computer {
                 this.save(
                     ComputerUse {
                         desktop: *on,
+                        automatic: *on && limit.automatic,
                         ..limit
                     },
                     cx,
                 );
             }));
-        let mode = if limit.control {
+        let automatic = Switch::new("computer-automatic")
+            .checked(limit.automatic)
+            .disabled(!enabled)
+            .accessibility_label("Automatic desktop access")
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                this.save(
+                    ComputerUse {
+                        desktop: *on || limit.desktop,
+                        automatic: *on,
+                        ..limit
+                    },
+                    cx,
+                );
+            }));
+        let mode = if limit.automatic && limit.control {
+            "The reviewer decides whether to allow clicks, typing, shortcuts and opening apps. It asks you when needed."
+        } else if limit.control {
             "You choose each time. Clicks, scrolling and typing still go through review."
         } else {
             "Guide only. The agent can look and point, but can’t click, scroll or type."
@@ -178,11 +195,20 @@ impl Render for Computer {
             .child(
                 row(
                     "Desktop sharing",
-                    "Work across apps and displays without a window picker. You still choose when to share.",
+                    "Make all displays available in Share Screen. Turning this off also stops automatic access.",
                 )
                 .border_t_1()
                 .border_color(theme.border)
                 .child(desktop),
+            )
+            .child(
+                row(
+                    "Automatic desktop access",
+                    "Just ask in a chat on This Mac. After review, the app can send images from any display to your model for that turn, without asking you to pick a window.",
+                )
+                .border_t_1()
+                .border_color(theme.border)
+                .child(automatic),
             )
             .child(
                 row("Offer control when sharing", mode)
@@ -267,7 +293,9 @@ impl Render for Computer {
                 "Test Window…"
             })
             .on_click(cx.listener(move |this, _, _, cx| this.test(limit.desktop, cx)));
-        let about = if supported {
+        let about = if supported && limit.automatic {
+            "Ask in chat, or choose Share Screen → One window to limit what the agent sees."
+        } else if supported {
             "Use Share Screen beside your message on This Mac. Share one window or your desktop for one turn."
         } else {
             "Computer Use needs macOS 15.2 or later."
@@ -322,6 +350,10 @@ pub(crate) enum Share {
 }
 
 impl Main {
+    pub(crate) fn automatic_desktop(&self, cx: &App) -> bool {
+        cx.global::<Limit>().0.check_automatic(false).is_ok() && self.cannot_share(cx).is_none()
+    }
+
     fn cannot_share(&self, cx: &App) -> Option<&'static str> {
         if !mac_window::available() {
             Some("Computer Use needs macOS 15.2 or later.")
@@ -550,9 +582,7 @@ impl Main {
         message: Message,
         cx: &mut Context<Self>,
     ) -> tokio::task::JoinHandle<anyhow::Result<Option<RunId>>> {
-        let Some(Share::Selected(window, _)) = self.share.take() else {
-            unreachable!()
-        };
+        let share = self.share.take();
         let model = self.selection(cx).unwrap().1.to_owned();
         let run = self.shown.as_ref().map(|shown| {
             shown.update(cx, |shown, cx| shown.sent(cx));
@@ -562,7 +592,21 @@ impl Main {
         let folder = self.folder.clone().filter(|_| new);
         let service = self.runs.service().clone();
         tokio::spawn(async move {
-            let id = window.send(service, run, folder, model, message).await?;
+            let id = match share {
+                Some(Share::Selected(window, _)) => {
+                    window.send(service, run, folder, model, message).await?
+                }
+                None => {
+                    let (id, session) = service
+                        .start_desktop_turn(run, folder, model, message)
+                        .await?;
+                    if let Some(session) = session {
+                        tokio::spawn(mac_window::automatic(service, session));
+                    }
+                    id
+                }
+                _ => unreachable!(),
+            };
             Ok(new.then_some(RunId {
                 place: Place::Here,
                 id,

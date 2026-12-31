@@ -20,7 +20,7 @@ use runner_core::sandbox::Sandbox;
 use script::Script;
 use serde_json::{Value, json};
 use service::phones::Door;
-use service::{ComputerUse, Run, Service, Status, Update, WindowTurn};
+use service::{ComputerUse, DesktopRequest, Run, Service, Status, Update, WindowTurn};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
@@ -66,6 +66,7 @@ fn window_step(id: &str, args: Value) -> MockHttpResponse {
     let tool = match id {
         "pick" => "share_window",
         "desktop" => "share_desktop",
+        "launch" => "open_app",
         _ => "computer",
     };
     reply(&[
@@ -85,6 +86,269 @@ fn desktop() -> Screen {
     Screen::Desktop {
         displays: 2.try_into().unwrap(),
     }
+}
+
+fn automatic() -> ComputerUse {
+    ComputerUse {
+        desktop: true,
+        automatic: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_desktop_reviews_each_action_before_contacting_the_mac() {
+    let allow = || says(r#"{"decision":"allow","reason":"Routine navigation."}"#);
+    let fixture = Fixture::new(
+        [
+            window_step("launch", json!({"app":"Notes"})),
+            allow(),
+            window_step("desktop", json!({"purpose":"Use Notes","control":true})),
+            allow(),
+            window_step("open", json!({"action":"open","app":"Notes","frame":1})),
+            allow(),
+            window_step("key", json!({"action":"press","key":"cmd+f","frame":2})),
+            allow(),
+            window_step("key", json!({"action":"press","key":"return","frame":3})),
+            says(r#"{"decision":"deny","reason":"Not requested."}"#),
+            window_step(
+                "type",
+                json!({"action":"type","text":"private draft","frame":3}),
+            ),
+            says(r#"{"decision":"allow","reason":"Type private draft"}"#),
+            says("Done."),
+            says("Just text."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    let old = r#"{"enabled":true,"control":true,"desktop":true}"#;
+    std::fs::write(fixture.home.path().join("computer-use.json"), old).unwrap();
+    assert!(!app.computer_use().automatic);
+    let start =
+        || app.start_desktop_turn(None, None, "gpt-test".into(), "Find a note in Notes".into());
+    assert!(start().await.is_err());
+    app.set_computer_use(automatic()).unwrap();
+    let (id, session) = start().await.unwrap();
+    let mut session = session.unwrap();
+    let run = list
+        .recv()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    let steps = Mutex::new(Vec::new());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        assert!(matches!(session.request().await.unwrap(), Some(DesktopRequest::Open { app }) if app == "Notes"));
+        assert_eq!(fixture.model.requests().len(), 2);
+        session.respond(Ok(None)).await.unwrap();
+        assert!(matches!(session.request().await.unwrap(), Some(DesktopRequest::Share { control: true })));
+        assert_eq!(fixture.model.requests().len(), 4);
+        session.respond(Ok(Some(2.try_into().unwrap()))).await.unwrap();
+        session.serve(|args| {
+            steps.lock().unwrap().push(args);
+            async { Ok(serde_json::from_value(json!(PIXEL))?) }
+        }).await.unwrap();
+    }).await.unwrap();
+    let seen = until(&app, &run, finished).await;
+    let events = saved(&seen);
+    assert!(!events.iter().any(|e| matches!(e, Event::Asked { .. })));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e, Event::Answered { .. }))
+            .count(),
+        6
+    );
+    let history = serde_json::to_string(&events).unwrap();
+    assert!(!history.contains(PIXEL) && !history.contains("private draft"));
+    let steps = steps.into_inner().unwrap();
+    assert_eq!(
+        steps.iter().map(|s| &s["action"]).collect::<Vec<_>>(),
+        ["view", "open", "press", "type"]
+    );
+    assert_eq!(steps[3]["text"], "private draft");
+    assert_eq!(steps[3]["reviewed"], true);
+    let (same, session) = app
+        .start_desktop_turn(Some(id.clone()), None, "gpt-test".into(), "Hello".into())
+        .await
+        .unwrap();
+    assert_eq!(id, same);
+    assert!(session.unwrap().request().await.unwrap().is_none());
+    let requests = fixture.model.requests();
+    let sent = |n: usize| String::from_utf8_lossy(&requests[n].body);
+    let first: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let tools = first["tools"].as_array().unwrap();
+    assert!(!tools.iter().any(|t| t["name"] == "share_window"));
+    assert!(tools.iter().any(|t| t["name"] == "share_desktop"));
+    assert!((0..4).all(|i| !sent(i).contains(PIXEL)));
+    assert!(
+        sent(11).contains(PIXEL)
+            && sent(11).contains("private draft")
+            && sent(11).contains("user_messages")
+    );
+    assert!(!sent(12).contains("private draft"));
+    assert!(!sent(13).contains(PIXEL));
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn automatic_desktop_respects_guide_only_refusal_and_manual_fallback() {
+    let share = |control| window_step("desktop", json!({"purpose":"Read Notes","control":control}));
+    let fixture = Fixture::new(
+        [
+            window_step("launch", json!({"app":"Notes"})),
+            share(true),
+            share(false),
+            says(r#"{"decision":"deny","reason":"Not requested."}"#),
+            says("No access."),
+            share(false),
+            says(r#"{"decision":"ask","reason":"Which display?"}"#),
+            says("No thanks."),
+            share(false),
+            says("Not shared."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    app.set_computer_use(ComputerUse {
+        control: false,
+        ..automatic()
+    })
+    .unwrap();
+    let start =
+        |run| app.start_desktop_turn(run, None, "gpt-test".into(), "What can you see?".into());
+    let (id, session) = start(None).await.unwrap();
+    let run = list
+        .recv()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == id)
+        .unwrap();
+    assert!(session.unwrap().request().await.unwrap().is_none());
+    let seen = until(&app, &run, finished).await;
+    assert_eq!(
+        saved(&seen)
+            .iter()
+            .filter(|e| matches!(
+                e,
+                Event::ToolResult {
+                    status: ToolStatus::Error,
+                    ..
+                }
+            ))
+            .count(),
+        3
+    );
+    assert_eq!(fixture.model.requests().len(), 5);
+    let (_, session) = start(Some(id.clone())).await.unwrap();
+    assert!(session.unwrap().request().await.unwrap().is_none());
+    let first = listed(&app, &run, |r| r.status == Status::Asking).await;
+    assert_eq!(first.asks.as_deref(), Some("desktop"));
+    assert_eq!(fixture.model.requests().len(), 7);
+    app.answer(&id, "desktop", runner_core::event::Answer::No)
+        .await
+        .unwrap();
+    listed(&app, &run, |r| r.status == Status::Done).await;
+    // A regular (including remote) submission cannot use the Mac's opt-in.
+    app.send_message(&id, "Another look").await.unwrap();
+    listed(&app, &run, |r| r.status == Status::Asking).await;
+    assert_eq!(fixture.model.requests().len(), 9);
+    app.answer(&id, "desktop", runner_core::event::Answer::No)
+        .await
+        .unwrap();
+    listed(&app, &run, |r| r.status == Status::Done).await;
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_automatic_access_during_startup_prevents_the_first_view() {
+    let fixture = Fixture::new(
+        [
+            window_step("desktop", json!({"purpose":"Read Notes","control":false})),
+            says(r#"{"decision":"allow","reason":"Requested."}"#),
+            says("Sharing was turned off."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    app.set_computer_use(automatic()).unwrap();
+    let (_, session) = app
+        .start_desktop_turn(None, None, "gpt-test".into(), "Read Notes".into())
+        .await
+        .unwrap();
+    let mut session = session.unwrap();
+    assert!(matches!(
+        session.request().await.unwrap(),
+        Some(DesktopRequest::Share { control: false })
+    ));
+    app.set_computer_use(ComputerUse {
+        automatic: false,
+        ..automatic()
+    })
+    .unwrap();
+    session
+        .respond(Ok(Some(1.try_into().unwrap())))
+        .await
+        .unwrap();
+    session
+        .serve(|_| async { panic!("access was revoked") })
+        .await
+        .unwrap();
+    drop(list);
+    drop(app);
+    fixture.ended().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_message_revokes_an_unanswered_desktop_request() {
+    let fixture = Fixture::new(
+        [
+            window_step("desktop", json!({"purpose":"Read Notes","control":false})),
+            says(r#"{"decision":"allow","reason":"Requested."}"#),
+            says("No access."),
+        ],
+        Duration::from_millis(300),
+    );
+    let app = fixture.app().await;
+    app.offer_windows();
+    let mut list = app.watch_runs();
+    list.recv().await.unwrap();
+    app.set_computer_use(automatic()).unwrap();
+    let (id, session) = app
+        .start_desktop_turn(None, None, "gpt-test".into(), "Read Notes".into())
+        .await
+        .unwrap();
+    let mut session = session.unwrap();
+    assert!(matches!(
+        session.request().await.unwrap(),
+        Some(DesktopRequest::Share { .. })
+    ));
+    app.send_message(&id, "Never mind").await.unwrap();
+    // Don't reply. The background process must drop the offer on its own,
+    // without waiting for a timeout or carrying it into the next message.
+    let closed = tokio::time::timeout(Duration::from_secs(5), session.request())
+        .await
+        .unwrap();
+    assert!(closed.unwrap().is_none());
+    drop(list);
+    drop(app);
+    fixture.ended().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -116,6 +380,7 @@ async fn a_window_sent_with_a_message_lasts_for_only_that_turn() {
         enabled: true,
         control: false,
         desktop: false,
+        automatic: false,
     };
     app.set_computer_use(guide).unwrap();
     assert_eq!(fixture.app().await.computer_use(), guide);
@@ -392,6 +657,7 @@ async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() 
             enabled,
             control: false,
             desktop: false,
+            automatic: false,
         })
         .unwrap();
         let blocked = app.share_window(&run.id, seq, calculator(), control, |_| async {
@@ -457,6 +723,7 @@ async fn shared_window_steps_are_reviewed_but_pixels_and_typing_are_not_saved() 
         ["view", "click", "type", "press"]
     );
     assert_eq!(steps[2]["text"], "private draft");
+    assert!(steps[2].get("reviewed").is_none());
     let events = saved(&seen);
     assert!(events.iter().all(|e| e.images().is_empty()));
     let history = serde_json::to_string(&events).unwrap();

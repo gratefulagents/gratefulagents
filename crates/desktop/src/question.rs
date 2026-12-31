@@ -243,6 +243,7 @@ pub fn window(
         enabled: false,
         control: false,
         desktop: false,
+        automatic: false,
     };
     let control = share && limit.control && call.arguments["control"] == true;
     let blocked = limit.check(desktop, call.name == computer::TOOL).err();

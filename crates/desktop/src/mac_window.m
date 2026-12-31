@@ -82,7 +82,7 @@ typedef enum {
 
 typedef struct {
     Action action;
-    BOOL foreground;
+    BOOL foreground, reviewed;
     CGPoint start, end; // In points from the image's top left.
     CGMouseButton button;
     int count, dx, dy;
@@ -192,7 +192,12 @@ static NSString *parse(NSDictionary *args, BOOL control, BOOL desktop, CGSize pi
 
     if (s->action == GAOpen) return line(args[@"app"], 80) ? nil : @"Give the exact name of an installed app.";
     if (s->action == GAPress) return keyChord(args[@"key"], s) ? nil : @"Unsupported key or shortcut.";
-    if (s->action == GAType) return line(args[@"text"], 2000) ? nil : @"Type one line of at most 2000 characters.";
+    if (s->action == GAType) {
+        id reviewed = args[@"reviewed"];
+        s->reviewed = desktop && reviewed && CFGetTypeID((__bridge CFTypeRef)reviewed) == CFBooleanGetTypeID()
+            && [reviewed boolValue];
+        return line(args[@"text"], 2000) ? nil : @"Type one line of at most 2000 characters.";
+    }
     BOOL pair = s->action == GADrag || s->action == GAHighlight || s->action == GAArrow;
     if (!point(args[@"x"], args[@"y"], pixels, points, &s->start) ||
         (pair && !point(args[@"x2"], args[@"y2"], pixels, points, &s->end)))
@@ -1035,7 +1040,7 @@ static BOOL matches(id window, CGRect frame) {
 }
 
 - (NSString *)keys:(Step)s text:(NSString *)text source:(CGEventSourceRef)source {
-    if (s.action == GAType) {
+    if (s.action == GAType && !s.reviewed) {
         NSString *error = [self guard:s at:CGPointZero] ?: [self confirm:text];
         if (error) return error;
     }

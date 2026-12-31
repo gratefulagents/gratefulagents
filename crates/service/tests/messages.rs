@@ -444,7 +444,8 @@ async fn typing_into_a_command_with_no_sandbox_is_the_reviewers_to_allow() {
     const COMMAND: &str = "make explore";
     let types = |id: &str, ask: &Ask, chars: &str| {
         let session = session_of(&ask.output("start")).unwrap();
-        let arguments = json!({"session_id": session, "chars": chars, "yield_time_ms": 5000});
+        // Wait for make to exit, not just the terminal echo. ended() bounds the test.
+        let arguments = json!({"session_id": session, "chars": chars, "yield_time_ms": 60_000});
         reply(&[call(id, "write_stdin", arguments)])
     };
     let fixture = Thinking::new(move |ask| match (&ask.who, ask.results) {

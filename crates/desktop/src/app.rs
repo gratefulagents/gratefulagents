@@ -868,7 +868,9 @@ impl App {
         let mut lookout = None;
         let work = match &self.shown {
             #[cfg(target_os = "macos")]
-            _ if self.share.is_some() => self.send_window(message.clone(), cx),
+            _ if self.share.is_some() || self.automatic_desktop(cx) => {
+                self.send_window(message.clone(), cx)
+            }
             Some(shown) => {
                 let run = shown.read(cx).run.clone();
                 let wanted = said(message.text.trim(), message.images.len());
