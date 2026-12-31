@@ -2218,6 +2218,8 @@ async fn what_a_cloud_run_changed_is_seen_and_taken_back() {
     let (run, runner) = world.start("demo", "Change things").await;
     let _pod = world.pod(&runner, "work");
     world.finished(&run).await;
+    // The server saves Finished before the pod clears its busy flag.
+    world.server.waits(&run.id).await;
 
     let files = client.changes(&run.id).await.unwrap().files;
     let paths: Vec<&str> = files.iter().map(|file| &*file.path).collect();

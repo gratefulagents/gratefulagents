@@ -144,6 +144,8 @@ async fn open(home: &Path, http: &Script) -> Service {
         .unwrap()
 }
 
+const WAIT: Duration = Duration::from_secs(20);
+
 /// Every update until `done` accepts one, that one included.
 async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> Vec<Update> {
     let mut updates = service.watch_run(&run.id, 0);
@@ -158,10 +160,7 @@ async fn until(service: &Service, run: &Run, done: impl Fn(&Update) -> bool) -> 
         }
         panic!("the run's updates ended early");
     };
-    if tokio::time::timeout(Duration::from_secs(20), wait)
-        .await
-        .is_err()
-    {
+    if tokio::time::timeout(WAIT, wait).await.is_err() {
         panic!("timed out");
     }
     seen
@@ -902,7 +901,11 @@ async fn a_command_waits_to_be_allowed() {
 #[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
 async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     let make = |id: &str, command: &str, permissions: &str| {
-        let arguments = json!({"command": command, "sandbox_permissions": permissions});
+        // Keep make in the foreground until the test's deadline. An exit in the
+        // background would wake this run and use the next run's scripted reply.
+        let arguments = json!({
+            "command": command, "sandbox_permissions": permissions, "yield_time_ms": WAIT.as_millis()
+        });
         reply(&[calls(id, "shell", arguments)])
     };
     let fixture = Fixture::new([
@@ -934,7 +937,9 @@ async fn a_command_always_allowed_is_not_asked_about_in_this_project_again() {
     service.answer(&run.id, "c9", Answer::Always).await.unwrap();
     assert_eq!(service.rules(project).unwrap(), []);
     service.answer(&run.id, "c1", Answer::Always).await.unwrap();
-    until(service, &run, finished).await;
+    let updates = until(service, &run, finished).await;
+    let (first, output) = result(&updates, "c1");
+    assert_eq!(first, ToolStatus::Ok, "{output}");
     let rules = service.rules(project).unwrap();
     let shown: Vec<String> = rules.iter().map(|rule| rule.shown()).collect();
     assert_eq!(shown, ["make check …"]);
