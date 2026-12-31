@@ -361,6 +361,8 @@ impl Main {
             Some("Enable Computer Use in Settings first.")
         } else if !matches!(self.selection(cx), Some((Place::Here, _))) {
             Some("Choose This Mac to share.")
+        } else if self.shown_run(cx).is_some_and(|run| run.coordinator) {
+            Some("The project conversation can’t use your screen.")
         } else if self.blind_model(cx).is_some() {
             Some("Choose a model that can see images.")
         } else if self.shown_run(cx).is_some_and(at_work) {
@@ -375,7 +377,9 @@ impl Main {
     }
 
     pub(crate) fn share_button(&self, compact: bool, cx: &Context<Self>) -> Option<Button> {
-        if !matches!(self.selection(cx), Some((Place::Here, _))) {
+        if !matches!(self.selection(cx), Some((Place::Here, _)))
+            || self.shown_run(cx).is_some_and(|run| run.coordinator)
+        {
             return None;
         }
         let open = self.share.is_some();

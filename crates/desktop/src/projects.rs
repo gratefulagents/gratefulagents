@@ -2,13 +2,14 @@
 //! a run in a workspace changes the new-run default.
 
 mod context;
+mod models;
 mod overview;
 mod workspaces;
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use api::automation::Target;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::InputEvent;
@@ -19,7 +20,6 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::Provider;
 use runner_core::project::{Listing, Notes, Organize, Project, Workspace};
 use service::Service;
 use tokio::task::JoinHandle;
@@ -29,6 +29,7 @@ use crate::runs::{Listed, Place, RunId};
 use crate::{automations, settings, setup, theme};
 
 use context::{Editor, Field};
+pub(crate) use models::DraftModels;
 pub(crate) use workspaces::Catalog;
 
 const OVERVIEW: usize = 0;
@@ -275,6 +276,7 @@ impl Main {
             service: self.runs.service().clone(),
             client: self.cloud.client(),
         };
+        self.read_models(cx);
         let main = cx.entity();
         let page = cx.new(|cx| {
             let focus = cx.focus_handle();
@@ -565,6 +567,15 @@ impl Page {
         if self.busy || self.project.is_none() || text.is_empty() {
             return;
         }
+        let Some(main) = self.main.upgrade() else {
+            return;
+        };
+        let app = main.read(cx);
+        let (model, issue) = self.first_model(app, cx);
+        if issue.is_some() {
+            cx.notify();
+            return;
+        }
         // Once, before it goes to the model; sending it again sends it.
         if setup::holds_secret(&text) && self.warned.as_ref() != Some(&text) {
             self.refused = Some(setup::SECRET_IN_MESSAGE.into());
@@ -572,7 +583,7 @@ impl Page {
             cx.notify();
             return;
         }
-        let creating = match self.create(text, cx) {
+        let creating = match self.create(app, model, text) {
             Ok(creating) => creating,
             Err(error) => {
                 self.refused = Some(format!("{error:#}").into());
@@ -592,6 +603,7 @@ impl Page {
                 this.starting = false;
                 match result {
                     Ok(id) => {
+                        this.forget_model(cx);
                         this.prompt
                             .update(cx, |input, cx| input.set_value("", window, cx));
                         this.touched(cx);
@@ -609,38 +621,26 @@ impl Page {
         .detach();
     }
 
-    fn create(&self, text: String, cx: &App) -> Result<JoinHandle<Result<String>>> {
-        let main = self.main.upgrade().context("The project closed.")?;
-        let app = main.read(cx);
+    fn create(&self, app: &Main, model: &str, text: String) -> Result<JoinHandle<Result<String>>> {
         let project = match &self.store.address {
             Address::Project(id) => Some(id.clone()),
             Address::Run(_) => None,
         };
         match self.targets.first() {
             Some(Target::Worktree { folder, .. }) => {
-                let service = self.store.service.clone();
-                let model = service.available_model(&app.model).to_owned();
-                ensure!(
-                    app.can_use(Place::Here, Provider::for_model(&model)),
-                    "Sign in under Settings before you start a conversation."
-                );
+                let runs = app.runs.clone();
+                let model = model.to_owned();
                 let folder = folder.clone();
                 Ok(tokio::spawn(async move {
-                    let folder = Path::new(&folder);
-                    let run = match project {
-                        Some(id) => {
-                            service
-                                .create_project_coordinator(&id, folder, &model, &text)
-                                .await?
-                        }
-                        None => service.create_coordinator(folder, &model, &text).await?,
-                    };
-                    Ok(run.id)
+                    runs.coordinate_here(project.as_deref(), Path::new(&folder), &model, &text)
+                        .await
                 }))
             }
             Some(Target::Repository { repo, branch }) => {
                 let client = self.store.server()?.clone();
-                let new = app.runs.new_in_cloud(repo, branch, text)?;
+                let new = app
+                    .runs
+                    .cloud_request(repo, branch, text.into(), Some(model))?;
                 Ok(tokio::spawn(async move {
                     let run = match project {
                         Some(id) => client.create_project_coordinator(&id, &new).await?,

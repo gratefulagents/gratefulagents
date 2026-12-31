@@ -7,7 +7,9 @@ use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
-use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, WindowExt as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::model::{self, Level, ModelChoice, level_name};
@@ -33,6 +35,8 @@ pub struct Models {
 #[derive(Default)]
 pub(crate) struct Menu {
     list: Vec<ModelChoice>,
+    /// Local capability hints aren't evidence that an account offers a model.
+    hints: ByProvider<bool>,
     /// Why they could not be read, if that failed last time.
     problem: Option<SharedString>,
     reading: Option<Task<()>>,
@@ -103,13 +107,17 @@ impl Models {
                 menu.problem = match read {
                     Ok(list) => {
                         menu.list = list;
+                        menu.hints = ByProvider::default();
                         // A partial list still works. Offer a retry for the missing plan.
                         Provider::ALL
                             .into_iter()
                             .find(|&p| accounts[p] && !menu.has(p))
                             .map(|p| format!("{}’s model list is unavailable.", p.name()).into())
                     }
-                    Err(_) => Some("Could not refresh the model list.".into()),
+                    Err(_) => {
+                        menu.hints = accounts.clone();
+                        Some("Could not refresh the model list.".into())
+                    }
                 };
                 menu.fallbacks(&accounts);
                 cx.notify();
@@ -124,6 +132,44 @@ impl Menu {
         self.list.iter().find(|choice| choice.id == model)
     }
 
+    /// Unlike an ordinary run, the coordinator must not offer a removed model
+    /// just because it was selected last time.
+    fn offered<'a>(
+        &'a self,
+        accounts: &'a ByProvider<bool>,
+    ) -> impl Iterator<Item = &'a ModelChoice> {
+        self.list.iter().filter(move |m| {
+            let provider = Provider::for_model(&m.id);
+            accounts[provider] && !self.hints[provider]
+        })
+    }
+
+    fn coordinator_issue(
+        &self,
+        place: Place,
+        signed_in: bool,
+        model: &str,
+        saved: bool,
+    ) -> Option<&'static str> {
+        if !signed_in {
+            return Some(match place {
+                Place::Here => "Sign in to this provider in Settings or choose another model.",
+                Place::Cloud if model.is_empty() => "Sign in under Cloud to start a conversation.",
+                Place::Cloud => {
+                    "Sign in to this provider in Cloud settings or choose another model."
+                }
+            });
+        }
+        if saved && (self.hints[Provider::for_model(model)] || self.choice(model).is_none()) {
+            return Some(if self.reading.is_some() {
+                "Checking whether this model is available…"
+            } else {
+                "This model is unavailable. Refresh the model list or choose another model."
+            });
+        }
+        None
+    }
+
     fn has(&self, provider: Provider) -> bool {
         self.list
             .iter()
@@ -133,9 +179,11 @@ impl Menu {
     /// Keep model capabilities available while a list is loading or incomplete.
     fn fallbacks(&mut self, accounts: &ByProvider<bool>) {
         if accounts.claude && !self.has(Provider::Claude) {
+            self.hints.claude = true;
             self.list.extend(claude::models());
         }
         if accounts.copilot && !self.has(Provider::Copilot) {
+            self.hints.copilot = true;
             self.list.extend(copilot::models());
         }
     }
@@ -177,27 +225,41 @@ pub(crate) fn model_menu(
     choose: impl Fn(String, &mut Window, &mut gpui_kit::App) + Clone + 'static,
 ) -> PopupMenu {
     let listed = models.read(cx).at(place);
+    let choices = model::choices(&listed.list, available, now);
+    model_items(menu, models, listed, available.any(), now, &choices, choose)
+}
+
+fn model_items<'a>(
+    menu: PopupMenu,
+    models: &Entity<Models>,
+    listed: &Menu,
+    signed_in: bool,
+    now: &str,
+    choices: impl IntoIterator<Item = &'a ModelChoice>,
+    choose: impl Fn(String, &mut Window, &mut gpui_kit::App) + Clone + 'static,
+) -> PopupMenu {
     let mut menu = menu
         .accessibility_label("Model")
         .min_w(px(280.))
         .max_w(px(560.))
         .scrollable(true);
     let mut last = None;
-    for choice in model::choices(&listed.list, available, now) {
+    for choice in choices {
         let provider = Provider::for_model(&choice.id);
         if last != Some(provider) {
             menu = menu.label(provider.name());
             last = Some(provider);
         }
         let choose = choose.clone();
+        let id = choice.id.clone();
         menu = menu.item(
-            model_item(&choice)
+            model_item(choice)
                 .checked(choice.id == now)
-                .on_click(move |_, window, cx| choose(choice.id.clone(), window, cx)),
+                .on_click(move |_, window, cx| choose(id.clone(), window, cx)),
         );
     }
     menu = menu.separator();
-    if !available.any() {
+    if !signed_in {
         return menu.label("Sign in to list models.");
     }
     if listed.reading.is_some() {
@@ -454,12 +516,108 @@ impl App {
         self.models.read(cx).at(place).blind(model)
     }
 
+    pub(crate) fn coordinator_issue(
+        &self,
+        place: Place,
+        model: &str,
+        saved: bool,
+        cx: &gpui_kit::App,
+    ) -> Option<&'static str> {
+        let signed_in = self.can_use(place, Provider::for_model(model));
+        self.models
+            .read(cx)
+            .at(place)
+            .coordinator_issue(place, signed_in, model, saved)
+    }
+
+    pub(crate) fn coordinator_picker(
+        &self,
+        place: Place,
+        model: &str,
+        busy: bool,
+        cx: &gpui_kit::App,
+        choose: impl Fn(String, &mut gpui_kit::App) + Clone + 'static,
+    ) -> AnyElement {
+        let models = self.models.clone();
+        let now = model.to_owned();
+        let provider = Provider::for_model(model).name();
+        let name = models.read(cx).at(place).name(model);
+        let label = if model.is_empty() {
+            "Choose a model".into()
+        } else {
+            format!("{provider} · {name}")
+        };
+        let available = ByProvider::new(|p| self.can_use(place, p));
+        Button::new("coordinator-model")
+            .ghost()
+            .small()
+            .text_color(cx.theme().muted_foreground)
+            .accessibility_label(format!("Coordinator model: {label}"))
+            .tooltip(format!("Project conversation: {label}"))
+            .max_w(rems(18.))
+            .label(label)
+            .dropdown_caret(true)
+            .disabled(busy)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                let listed = models.read(cx).at(place);
+                let choose = choose.clone();
+                model_items(
+                    menu.label("For this project conversation"),
+                    &models,
+                    listed,
+                    available.any(),
+                    &now,
+                    listed.offered(&available),
+                    move |id, _, cx| choose(id, cx),
+                )
+            })
+            .into_any_element()
+    }
+
+    pub(crate) fn conversation_picker(
+        &self,
+        run: &Listed,
+        app: WeakEntity<Self>,
+        cx: &gpui_kit::App,
+    ) -> AnyElement {
+        let id = run.id.clone();
+        let pending = self.switching.get(&id);
+        self.coordinator_picker(
+            id.place,
+            pending.unwrap_or(&run.model),
+            // A queued message would still be read by the active turn's
+            // model. Don't promise a switch until the next turn can start.
+            pending.is_some() || run.status == Status::Running,
+            cx,
+            move |model, cx| {
+                app.update(cx, |this, cx| {
+                    this.choose_model(Some(id.clone()), model, cx)
+                })
+                .ok();
+            },
+        )
+    }
+
+    pub(crate) fn conversation_issue(
+        &self,
+        run: &Listed,
+        cx: &gpui_kit::App,
+    ) -> Option<&'static str> {
+        if self.switching.contains_key(&run.id) {
+            return Some("Switching models…");
+        }
+        self.coordinator_issue(run.id.place, &run.model, true, cx)
+    }
+
     /// The model in use, and the others to choose from: for the run that is
     /// shown, or for new ones.
     pub(crate) fn render_model(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let (place, now) = self.selection(cx)?;
-        let now = now.to_owned();
         let run = self.shown_run(cx);
+        if let Some(run) = run.filter(|run| run.coordinator) {
+            return Some(self.conversation_picker(run, cx.weak_entity(), cx));
+        }
+        let now = now.to_owned();
         let about = match run.map(|run| run.status) {
             None => "For new runs",
             Some(Status::Running) => "For this run, after what it does now",
@@ -519,8 +677,20 @@ impl App {
                     .at(run.place)
                     .effort(&model, now.as_deref());
                 let effort = effort.filter(|effort| Some(effort) != now.as_ref());
-                let set = async move { runs.set_model(&run, &model, effort.as_deref()).await };
-                self.start(set, cx);
+                if let Some(lead) = listed.filter(|listed| listed.coordinator) {
+                    if lead.status == Status::Running
+                        || self.switching.contains_key(&run)
+                        || lead.model == model
+                    {
+                        return;
+                    }
+                    self.switch_coordinator(run, model, effort, cx);
+                } else {
+                    self.start(
+                        async move { runs.set_model(&run, &model, effort.as_deref()).await },
+                        cx,
+                    );
+                }
             }
             None => {
                 let chosen = runs.service().defaults().map(|defaults| Defaults {
@@ -536,11 +706,51 @@ impl App {
         }
     }
 
+    fn switch_coordinator(
+        &mut self,
+        run: RunId,
+        model: String,
+        effort: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(issue) = self.coordinator_issue(run.place, &model, true, cx) {
+            self.error = Some(issue.into());
+            cx.notify();
+            return;
+        }
+        // A list update can arrive on either side of the write response.
+        // Only a matching listing confirms which model the composer can send to.
+        self.switching.insert(run.clone(), model.clone());
+        cx.notify();
+        let runs = self.runs.clone();
+        let (id, choice) = (run.clone(), model.clone());
+        let set =
+            tokio::spawn(async move { runs.set_model(&id, &choice, effort.as_deref()).await });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = set.await.map_err(anyhow::Error::from).flatten() {
+                this.update(cx, |this, cx| {
+                    if this.switching.get(&run) == Some(&model) {
+                        this.switching.remove(&run);
+                        this.error = Some(
+                            format!("Couldn’t change the coordinator model. {error:#}").into(),
+                        );
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     /// How hard the model thinks, and the other levels it has: for the run
     /// that is shown, or for new ones. Nothing for a model that has no
     /// levels to choose from.
     pub(crate) fn render_effort(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let run = self.shown_run(cx);
+        if run.is_some_and(|r| self.switching.contains_key(&r.id)) {
+            return None;
+        }
         let (place, model) = self.selection(cx)?;
         let models = self.models.clone();
         let listed = models.read(cx).at(place);
@@ -843,11 +1053,63 @@ mod tests {
     use super::{Choice, Listed, Menu, ModelChoice, Place, RunId, Status, what_goes};
 
     #[test]
+    fn coordinator_only_offers_signed_in_models_and_never_replaces_a_saved_choice() {
+        let mut menu = Menu::default();
+        for id in ["gpt-test", "claude-test", "copilot/gpt-test"] {
+            menu.list.push(ModelChoice {
+                id: id.into(),
+                ..Default::default()
+            });
+        }
+        let here = ByProvider::new(|p| p != Provider::Claude);
+        let cloud = ByProvider::new(|p| p == Provider::Claude);
+        let ids = |accounts: &ByProvider<bool>| {
+            menu.offered(accounts)
+                .map(|m| m.id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&here), ["gpt-test", "copilot/gpt-test"]);
+        assert_eq!(ids(&cloud), ["claude-test"]);
+        assert!(ids(&ByProvider::default()).is_empty());
+        assert!(
+            menu.coordinator_issue(Place::Cloud, true, "claude-test", true)
+                .is_none()
+        );
+        assert!(
+            menu.coordinator_issue(Place::Here, false, "claude-test", true)
+                .is_some()
+        );
+        assert!(
+            menu.coordinator_issue(Place::Cloud, false, "gpt-test", false)
+                .is_some()
+        );
+        assert!(
+            menu.coordinator_issue(Place::Here, true, "custom", false)
+                .is_none()
+        );
+        menu.list.remove(0);
+        assert!(
+            menu.coordinator_issue(Place::Here, true, "gpt-test", true)
+                .is_some()
+        );
+        assert!(
+            menu.coordinator_issue(Place::Here, true, "copilot/gpt-test", true)
+                .is_none()
+        );
+        assert_eq!(menu.offered(&here).next().unwrap().id, "copilot/gpt-test");
+    }
+
+    #[test]
     fn copilot_alone_offers_its_default_before_the_list_arrives() {
         let accounts = ByProvider::new(|p| p == Provider::Copilot);
         let mut menu = Menu::default();
         menu.fallbacks(&accounts);
         assert!(menu.choice(Provider::Copilot.default_model()).is_some());
+        assert!(menu.offered(&accounts).next().is_none());
+        assert!(
+            menu.coordinator_issue(Place::Here, true, Provider::Copilot.default_model(), true)
+                .is_some()
+        );
         assert!(!menu.has(Provider::ChatGpt));
         assert!(!menu.has(Provider::Claude));
 

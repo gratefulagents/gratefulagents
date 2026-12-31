@@ -141,6 +141,9 @@ pub struct App {
     pub(crate) runs: Runs,
     pub(crate) list: Vec<Listed>,
     pub(crate) projects: crate::projects::Catalog,
+    pub(crate) project_models: crate::projects::DraftModels,
+    /// Coordinator choices waiting for confirmation in the run list.
+    pub(crate) switching: HashMap<RunId, String>,
     /// When each run at work started, if that was seen.
     pub(crate) since: HashMap<RunId, Option<Instant>>,
     /// The run being shown, or none while writing a new one.
@@ -403,6 +406,8 @@ impl App {
             runs,
             list: Vec::new(),
             projects: Default::default(),
+            project_models: crate::projects::DraftModels::open(&home),
+            switching: HashMap::new(),
             since: HashMap::new(),
             shown: None,
             panes: Panes::new(&home),
@@ -518,6 +523,8 @@ impl App {
         let was_working = was_working.map(|run| run.id.clone());
         self.notice(&list, window, cx);
         self.others_changed(&list, cx);
+        self.switching
+            .retain(|id, model| list.iter().any(|run| run.id == *id && run.model != *model));
         self.list = list;
         // Those of a run that was deleted end with it.
         let list = &self.list;
@@ -623,6 +630,7 @@ impl App {
                 .any(|p| state.accounts[p] != self.cloud.accounts[p]);
         self.cloud = state;
         if server_changed {
+            self.switching.retain(|id, _| id.place == Place::Here);
             self.projects.clear_cloud();
             self.read_projects(cx);
             // Never submit an open form to a different server.
@@ -1306,9 +1314,10 @@ impl App {
             && self
                 .selection(cx)
                 .is_some_and(|(place, model)| self.can_use(place, Provider::for_model(model)))
-            && self
-                .shown_run(cx)
-                .is_none_or(|run| run.status != Status::Moved)
+            && self.shown_run(cx).is_none_or(|run| {
+                run.status != Status::Moved
+                    && (!run.coordinator || self.conversation_issue(run, cx).is_none())
+            })
     }
 
     /// Whether there is something to send, and nothing it has to wait for.
@@ -1919,6 +1928,9 @@ impl App {
                                     .child(
                                         h_flex()
                                             .flex_none()
+                                            .when(run.is_some_and(|r| r.coordinator), |row| {
+                                                row.min_w_0().flex_shrink(1.).flex_wrap().justify_end()
+                                            })
                                             .children(self.render_usage(cx))
                                             .children(self.render_model(cx))
                                             .children(self.render_effort(cx)),
@@ -2071,7 +2083,12 @@ impl App {
             .filter(|(place, _)| *place == Place::Cloud)
             .map(|(_, model)| Provider::for_model(model));
         let mut notes = Vec::new();
-        if let Some(provider) = in_cloud
+        if let Some(issue) = run
+            .filter(|run| run.coordinator)
+            .and_then(|run| self.conversation_issue(run, cx))
+        {
+            notes.push(theme::notice(Icon::new(IconName::Info), muted, issue, cx));
+        } else if let Some(provider) = in_cloud
             && !self.can_use(Place::Cloud, provider)
         {
             let name = provider.name();
@@ -2312,6 +2329,8 @@ impl Render for App {
             .is_some_and(|run| run.status == Status::Moved);
         let signed_in = idle
             && (moved
+                // Keep the coordinator's picker visible after a sign-out.
+                || self.shown_run(cx).is_some_and(|run| run.coordinator)
                 || self.selection(cx).is_none_or(|(place, model)| {
                     let provider = Provider::for_model(model);
                     self.signed_in(provider) || self.can_use(place, provider)
