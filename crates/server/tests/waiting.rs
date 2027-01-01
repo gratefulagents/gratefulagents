@@ -147,7 +147,7 @@ mod postgres {
         let launches = Launches::default();
         let a = Replica::launching(&database, &openai, launches.clone()).await;
         let (run, first) = finished(&a, &launches, "go").await;
-        wait(a.runner(&first)).await.abort();
+        a.server.wait_then_disconnect(&first).await;
         a.client().send_message(&run.id, "more").await.unwrap();
         a.client().cancel_run(&run.id).await.unwrap();
         let none = launches.next_within(Duration::from_millis(300)).await;

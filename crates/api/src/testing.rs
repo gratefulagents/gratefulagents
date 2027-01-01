@@ -104,6 +104,14 @@ impl TestServer {
         &self.0.launches
     }
 
+    pub(crate) async fn wait_then_disconnect(&self, runner: &Runner) {
+        use crate::Server;
+        tokio::select! {
+            result = self.0.memory.next(runner) => panic!("expected a wait, got {result:?}"),
+            () = self.waits(&runner.run) => {}
+        }
+    }
+
     /// Tell the server that `runner` is gone, as a launcher would.
     pub async fn ended(&self, runner: &Runner, why: &str) {
         let told = self.0.memory.ended(runner, why).await;
