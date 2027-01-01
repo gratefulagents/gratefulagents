@@ -21,11 +21,12 @@
 //!   that none keeps where a photo was taken or is larger than a run can use.
 //! - **Rows.** A phone is sent what is shown of a run ([`Conversation`]), not
 //!   its events, which carry the provider's own copy of each reply and long
-//!   outputs. What a call came to, and what was done in a turn that is over,
-//!   go out when they are opened.
+//!   outputs. What a call came to, what was done in a turn that is over, what a
+//!   subagent said and what a command left running printed go out when they are
+//!   opened.
 //! - **Commits and pushes** happen only as the user was shown them, at their
 //!   own tap: the phone says what it showed, and nothing is done if that is no
-//!   longer so.
+//!   longer so. The same goes for undoing, and for an automation.
 //! - **Pages** that an agent made open in a frame that is cut off from all
 //!   else, as if they came from another site: they have no sign-in, load
 //!   nothing, and cannot lead anywhere.
@@ -39,6 +40,7 @@
 //!   ([`Place::seen`]) or on a page that is open and touched. What was answered
 //!   or read before a phone could be told is not told any more.
 
+mod beside;
 mod gist;
 mod news;
 mod page;
@@ -46,8 +48,10 @@ mod push;
 mod routes;
 mod rows;
 
+use std::collections::BTreeMap;
 use std::future::Future;
 
+use api::automation::{self, Occurrence};
 use api::{Code, Error, Result, Status, Update};
 use aws_lc_rs::{digest::SHA256, rand};
 use runner_core::Provider;
@@ -59,6 +63,7 @@ use runner_core::setup;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
+pub use beside::{Command, How, Pull, Subagent, When};
 pub use gist::Gist;
 pub use news::tell;
 pub use push::{Push, SERVICES, Subscription};
@@ -120,6 +125,38 @@ pub trait Place: Send + Sync + 'static {
     /// Note that the user looked at a run, which then is no longer unread.
     fn saw(&self, run: &str) -> impl Future<Output = Result<()>> + Send;
 
+    /// Say `text` to the subagent that the call `call` of the run started. One
+    /// that ended goes on with that.
+    fn tell_subagent(
+        &self,
+        run: &str,
+        call: &str,
+        text: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn stop_subagent(&self, run: &str, call: &str) -> impl Future<Output = Result<()>> + Send;
+    /// Give a subagent another name, or with an empty one that of its task.
+    fn rename_subagent(
+        &self,
+        run: &str,
+        call: &str,
+        name: &str,
+    ) -> impl Future<Output = Result<()>> + Send;
+    /// The end of what the command of the call `call` printed so far. None if
+    /// that is not kept.
+    fn printed(&self, run: &str, call: &str)
+    -> impl Future<Output = Result<Option<String>>> + Send;
+    /// Stop the command that goes on as `session`, and leave the rest be.
+    fn stop_command(&self, run: &str, session: u32) -> impl Future<Output = Result<()>> + Send;
+
+    /// What undoing the user's last message to a run would do.
+    fn undoing(&self, run: &str) -> impl Future<Output = Result<Undoing>> + Send;
+    /// Undo it and all that followed, and give it back. [`Code::Conflict`] if
+    /// it is not number `from`, as they were shown.
+    fn undo(&self, run: &str, from: i64) -> impl Future<Output = Result<Message>> + Send;
+    /// Bring back what was undone last. Returns what the user is to know of
+    /// the files that did not come back, if there are any.
+    fn redo(&self, run: &str) -> impl Future<Output = Result<Option<String>>> + Send;
+
     /// What a run changed in its folder.
     fn changes(&self, run: &str) -> impl Future<Output = Result<Changes>> + Send;
     fn shipping(&self, run: &str) -> impl Future<Output = Result<Shipping>> + Send;
@@ -130,6 +167,14 @@ pub trait Place: Send + Sync + 'static {
 
     /// How much is used of each subscription the user is signed in to.
     fn usage(&self) -> impl Future<Output = Vec<(Provider, Result<Allowance>)>> + Send;
+
+    fn projects(&self) -> impl Future<Output = Result<Vec<Project>>> + Send;
+    fn automations(&self) -> impl Future<Output = Result<Vec<Automation>>> + Send;
+    /// Start a run of an automation, or pause or resume it.
+    fn change_automation(
+        &self,
+        change: automation::Change,
+    ) -> impl Future<Output = Result<()>> + Send;
 
     /// Use up the pairing `code`, and let in a phone called `name` that has the
     /// sign-in with this `digest`. [`Code::Unauthorized`] if the code is not good.
@@ -179,6 +224,13 @@ pub struct Run {
     pub effort: Option<String>,
     /// Milliseconds since 1970.
     pub updated_at: i64,
+    /// The commands its agents left running, each in a line, and what the user
+    /// calls its subagents, by the calls that started them. Its conversation
+    /// has more on both.
+    #[serde(skip)]
+    pub commands: Vec<String>,
+    #[serde(skip)]
+    pub subagents: BTreeMap<String, String>,
 }
 
 /// What runs can think with.
@@ -265,6 +317,60 @@ pub struct Commit {
     pub message: String,
     pub branch: Option<String>,
     pub files: Vec<String>,
+}
+
+/// What the user is told before they undo their last message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Undoing {
+    /// The number of its event.
+    pub from: i64,
+    pub about: String,
+}
+
+/// What several runs are part of: their folders and what all of them know.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    /// Where they are, as the user is shown it.
+    pub folders: Vec<String>,
+    /// The ids of its runs, and of the one that steers the others, if any.
+    pub runs: Vec<String>,
+    pub coordinator: Option<String>,
+    pub brief: String,
+    pub decisions: Vec<Decision>,
+    /// Files and pages worth knowing.
+    pub pins: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    pub text: String,
+    /// The run it is from, if one.
+    pub run: Option<String>,
+}
+
+/// A task that a new run gets again and again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Automation {
+    pub id: String,
+    /// Which edit of it this is, for a change to it.
+    pub version: i64,
+    pub name: String,
+    pub prompt: String,
+    /// When, in words, and where: none for in no folder.
+    pub every: String,
+    pub folder: Option<String>,
+    /// Whether each works in a copy of that.
+    pub copy: bool,
+    pub model: String,
+    pub effort: Option<String>,
+    /// None while it is paused.
+    pub next_at: Option<i64>,
+    /// Why the last run could not start.
+    pub problem: Option<String>,
+    /// The last runs, the newest first.
+    pub recent: Vec<Occurrence>,
 }
 
 /// Why a phone may only deny a question about `tool`, if so.

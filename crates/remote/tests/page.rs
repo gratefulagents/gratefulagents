@@ -9,10 +9,14 @@
 //! it work until it is stopped, "remove" signs the phone out, and all else is
 //! answered. What is written to it while it works waits until it is done with
 //! that, or is told to read it now. Its changes can be committed and pushed.
+//! One has subagents and commands that go on, which can be told things and
+//! stopped.
 //! Turned on in its settings, a real browser is notified too, through its push
 //! service.
 
 mod common;
+#[path = "page/team.rs"]
+mod team;
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -571,6 +575,7 @@ fn samples(memory: &Memory) {
         result("t", ToolStatus::Ok, "ok"),
     ];
     events.extend(asks_to_deploy("a"));
+    team::samples(memory);
     add(
         sample("deploy", title, "docs-site", Status::Asking, 4 * MINUTE),
         40 * SECOND,
@@ -937,6 +942,8 @@ async fn page() {
     };
     let mut turns: HashMap<String, JoinHandle<()>> = HashMap::new();
     turns.insert("working".into(), tokio::spawn(busy(agent("working"))));
+    let payment = format!("{}/payment", team::TEAM);
+    turns.insert(payment, tokio::spawn(team::works(memory.clone())));
     while let Some((run, did)) = did.recv().await {
         let at_work = |turns: &HashMap<String, JoinHandle<()>>| {
             turns.get(&run).is_some_and(|turn| !turn.is_finished())
@@ -991,7 +998,14 @@ async fn page() {
             }
             Did::Commit(_) => memory.worked(&run, changes(), shipping(1)),
             Did::Push(_) => memory.worked(&run, changes(), shipping(2)),
-            Did::Unsend(..) | Did::Rename(_) | Did::Saw => {}
+            Did::Unsend(..) | Did::Rename(_) | Did::Saw | Did::Undo(_) | Did::Redo => {}
+            did => {
+                let started = team::does(&memory, &mut turns, &run, did).await;
+                if let Some(started) = started {
+                    let turn = tokio::spawn(agent(&started).work());
+                    turns.insert(started, turn);
+                }
+            }
         }
     }
 }

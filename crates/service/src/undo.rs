@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use runner_core::changes::{self, Changed};
 use runner_core::event::{self, Event};
 use runner_core::picture::Message;
+use runner_core::words::few;
 
 use crate::changes::{diff, keep, names, repo_of, whose};
 use crate::db::Snapshot;
@@ -39,6 +40,68 @@ pub struct Undoing {
     pub commits: usize,
     /// The commands still running, which go on.
     pub running: Vec<String>,
+}
+
+impl Undoing {
+    /// What the user is told before, in plain words.
+    pub fn told(&self) -> String {
+        let mut words = vec![
+            "Your message comes back to the box below, and the conversation goes back to before \
+             it."
+            .to_owned(),
+        ];
+        words.push(match (self.files_kept, &self.files[..]) {
+            (false, _) => "gratefulagents did not keep the files as they were before it, so they \
+                           stay as they are now."
+                .into(),
+            (true, []) => "No file needs to go back.".into(),
+            (true, files) => format!(
+                "These files go back to how they were before it: {}. Anything you changed in them \
+                 while it worked goes back too.",
+                few(files)
+            ),
+        });
+        if !self.kept.is_empty() {
+            words.push(format!(
+                "These stay as they are, as you or another run changed them since: {}.",
+                few(&self.kept)
+            ));
+        }
+        if self.commands {
+            words.push(
+                "What its commands did beyond these files is not undone: packages they installed, \
+                 files Git ignores such as builds, and anything outside the folder."
+                    .into(),
+            );
+        }
+        match self.commits {
+            0 => {}
+            1 => words.push(
+                "The commit it made stays: the files go back, but the commit is still there."
+                    .into(),
+            ),
+            many => words.push(format!(
+                "The {many} commits it made stay: the files go back, but the commits are still \
+                 there."
+            )),
+        }
+        if !self.running.is_empty() {
+            words.push(format!(
+                "What it left running goes on: {}.",
+                self.running.join(", ")
+            ));
+        }
+        words.push("You can redo it until you send something new.".into());
+        words.join(" ")
+    }
+}
+
+/// What the user is told of the `files` that [`Service::redo`] left as they
+/// are, if any.
+pub fn stayed(files: &[String]) -> Option<String> {
+    let names = few(files);
+    let told = format!("These stayed as they are, as they changed since: {names}.");
+    (!files.is_empty()).then_some(told)
 }
 
 /// How the files go back.
@@ -340,4 +403,48 @@ async fn in_tree(repo: &Repo, tree: &str, files: &[&String]) -> Result<HashSet<S
         .map(|file| file.to_string_lossy().into_owned());
     let wanted: HashSet<&String> = files.iter().copied().collect();
     Ok(listed.filter(|file| wanted.contains(file)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use runner_core::picture::Message;
+
+    use super::Undoing;
+
+    #[test]
+    fn undoing_says_what_goes_back_and_what_does_not() {
+        let mut undoing = Undoing {
+            from: 4,
+            message: Message::from("Add two"),
+            files_kept: true,
+            files: (1..=6).map(|n| format!("f{n}.rs")).collect(),
+            kept: vec!["api/main.rs".into()],
+            commands: true,
+            commits: 1,
+            running: vec!["npm run dev".into()],
+        };
+        let words = undoing.told();
+        for said in [
+            "comes back to the box",
+            "f1.rs, f2.rs, f3.rs, f4.rs and 2 more",
+            "Anything you changed in them while it worked goes back too",
+            "you or another run changed them since: api/main.rs",
+            "packages they installed",
+            "The commit it made stays",
+            "goes on: npm run dev",
+            "redo it until you send something new",
+        ] {
+            assert!(words.contains(said), "{said}: {words}");
+        }
+        undoing.files_kept = false;
+        undoing.kept.clear();
+        (undoing.commands, undoing.commits) = (false, 0);
+        undoing.running.clear();
+        let words = undoing.told();
+        assert!(words.contains("did not keep the files"), "{words}");
+        assert!(
+            !words.contains("commands") && !words.contains("commit"),
+            "{words}"
+        );
+    }
 }

@@ -22,6 +22,8 @@ const SHORT: usize = 40;
 const MANY: usize = 3;
 /// How many of the latest ones are still shown while the agent carries on.
 const LATEST: usize = 4;
+/// How many names are said before the rest are counted.
+const NAMED: usize = 4;
 
 /// What a command that would leave the sandbox asks, unless the agent says why.
 pub const COMMAND: &str = "Run this command with your full permissions?";
@@ -617,6 +619,15 @@ pub fn argument(call: &Call, name: &str) -> String {
 /// line breaks it could lay out lines that pass for ours.
 pub fn quoted(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The first few of `names`, and how many more there are.
+pub fn few(names: &[String]) -> String {
+    let said = names[..names.len().min(NAMED)].join(", ");
+    match names.len().saturating_sub(NAMED) {
+        0 => said,
+        more => format!("{said} and {more} more"),
+    }
 }
 
 /// What several calls did, in a few words, and how many of them failed, which

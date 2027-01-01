@@ -1,7 +1,8 @@
-//! The user's phone, let in by the background process: what it sees of a run,
-//! what it has the run do, which runs it starts, what it is notified of, and
-//! until when. Another user of the same Mac may let it in too. A script stands
-//! in for Tailscale, and the phone asks the port that would lead it to.
+//! The user's phone, let in by the background process: what it sees of a run and
+//! of what goes on beside it, what it has those do, which runs it starts, what
+//! it is notified of, and until when. Another user of the same Mac may let it in
+//! too. A script stands in for Tailscale, and the phone asks the port that would
+//! lead it to.
 
 #![cfg(unix)]
 
@@ -16,13 +17,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use api::automation::{Change, Spec, Target};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use browser::Browser;
-use common::{Ask, Brain, Who, call, reply, runs, says, sign_in, types};
+use common::{Ask, Brain, Who, call, hands, reply, runs, says, sign_in, types};
 use reqwest::{Client, Method, Response, StatusCode};
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
+use runner_core::project::Notes;
 use runner_core::setup::Defaults;
 use serde_json::{Value, json};
 use service::Service;
@@ -306,6 +309,14 @@ fn rows(line: &Value) -> impl Iterator<Item = Value> {
     rows.unwrap_or_default().into_iter()
 }
 
+/// The first of a run's `kind`, its subagents or commands, that is `how`.
+fn one(kind: &'static str, how: &'static str) -> impl Fn(&Value) -> Option<Value> {
+    move |line| {
+        let mut all = line[kind].as_array()?.iter();
+        all.find(|one| one["how"] == how).cloned()
+    }
+}
+
 fn names(status: &Status) -> Vec<&str> {
     status.phones.iter().map(|phone| &*phone.name).collect()
 }
@@ -470,6 +481,219 @@ async fn a_phone_takes_back_a_message_or_has_it_read_now() {
     let image = said["images"][0]["id"].as_str().unwrap();
     let image = phone.get(&format!("{path}/images/{image}")).await;
     assert_eq!(image.headers()["content-type"], "image/png");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_phone_follows_a_subagent_and_steers_it() {
+    let mac = Mac::new(|ask| match &ask.who {
+        Who::Subagent(_) if ask.knows("Look again") => runs("s1", "sleep 60"),
+        Who::Subagent(_) => says("It is in `api`."),
+        _ if ask.results == 0 => reply(&[hands("c1", "Find it")]),
+        _ => says("It was found."),
+    });
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let run = app.create_run(&mac.web, "gpt-test", "Where is it?");
+    let path = format!("/remote/runs/{}", run.await.unwrap().id);
+    let mut lines = phone.follow(&path).await;
+    let done = lines.until(one("subagents", "done")).await;
+    assert_eq!(
+        (&done["name"], &done["told"]),
+        (&json!("Look into it"), &json!("It is in api."))
+    );
+
+    let its = format!("{path}/subagents/{}", done["id"].as_str().unwrap());
+    let mut own = phone.follow(&its).await;
+    let task = |line: &Value| rows(line).find(|row| row["is"] == "task");
+    assert_eq!(own.until(task).await["text"], "Find it");
+
+    // Its work is done, and it goes on with what the user says.
+    let send = async |to: &str, what: Value| {
+        let sent = phone.post(&format!("{its}/{to}"), what).await;
+        sent.status()
+    };
+    let empty = send("messages", json!({"text": " "})).await;
+    assert_eq!(empty, StatusCode::BAD_REQUEST);
+    let told = send("messages", json!({"text": "Look again"})).await;
+    assert_eq!(told, StatusCode::OK);
+    let said = |row: &Value| row["is"] == "said" && row["text"] == "Look again";
+    own.until(|line| rows(line).find(said)).await;
+    let sleeps = |row: &Value| row["what"] == "sleep 60" && row["state"] == "now";
+    own.until(|line| rows(line).find(sleeps)).await;
+
+    let named = send("name", json!({"name": "Scout"})).await;
+    assert_eq!(named, StatusCode::OK);
+    let scout =
+        |line: &Value| one("subagents", "working")(line).filter(|one| one["name"] == "Scout");
+    lines.until(scout).await;
+    assert_eq!(send("stop", json!({})).await, StatusCode::OK);
+    let stopped = lines.until(one("subagents", "ended")).await;
+    assert_eq!(stopped["id"], done["id"]);
+    let none = phone.get(&format!("{path}/subagents/99.0")).await;
+    assert_eq!(none.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_phone_reads_what_a_command_left_running_prints_and_stops_it() {
+    let mac = Mac::new(|ask| match ask.results {
+        0 => reply(&[call(
+            "c1",
+            "shell",
+            json!({"command": "echo one; sleep 1; echo two; sleep 60", "yield_time_ms": 250,
+                   "description": "Serve the shop"}),
+        )]),
+        _ => says("It is up."),
+    });
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let run = app.create_run(&mac.web, "gpt-test", "Serve it");
+    let path = format!("/remote/runs/{}", run.await.unwrap().id);
+    let mut lines = phone.follow(&path).await;
+    let works = lines.until(one("commands", "working")).await;
+    assert_eq!(works["name"], "Serve the shop");
+
+    let its = format!("{path}/commands/{}", works["id"].as_str().unwrap());
+    let mut prints = phone.follow(&its).await;
+    let more = |line: &Value| Some(line["more"].as_str()?.to_owned());
+    let mut printed = String::new();
+    while !printed.contains("two") {
+        printed.push_str(&prints.until(more).await);
+    }
+    assert_eq!(printed.trim(), "one\ntwo");
+    // The run itself is done, so nothing but this one is stopped.
+    let stopped = phone.post(&format!("{its}/stop"), json!({})).await;
+    assert_eq!(stopped.status(), StatusCode::OK);
+    lines.until(one("commands", "ended")).await;
+    let none = format!("{path}/commands/0.0/stop");
+    let none = phone.post(&none, json!({})).await;
+    assert_eq!(none.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[cfg_attr(not(target_os = "macos"), ignore = "commands ask first here")]
+async fn a_phone_undoes_its_last_message_and_brings_it_back() {
+    let mac = Mac::new(|ask| match ask.knows("Add two") && ask.results == 0 {
+        true => runs("c1", "echo two > two.txt"),
+        false => says("Done."),
+    });
+    std::fs::write(mac.web.join("one.txt"), "one\n").unwrap();
+    git(&mac.web, "init -q -b main");
+    git(&mac.web, "add -A");
+    git(&mac.web, "commit -qm one");
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let mut list = phone.follow("/remote/runs").await;
+    let run = app.create_run(&mac.web, "gpt-test", "Look around");
+    let path = format!("/remote/runs/{}", run.await.unwrap().id);
+    list.until(is("done")).await;
+    let send = async |to: &str, what: Value| {
+        let sent = phone.post(&format!("{path}/{to}"), what).await;
+        (sent.status(), read(sent).await)
+    };
+    assert_eq!(
+        send("messages", json!({"text": "Add two"})).await.0,
+        StatusCode::OK
+    );
+    list.until(is("running")).await;
+    list.until(is("done")).await;
+    let two = mac.web.join("two.txt");
+    assert!(two.exists());
+
+    let undoing = read(phone.get(&format!("{path}/undo")).await).await;
+    assert!(
+        undoing["about"].as_str().unwrap().contains("two.txt"),
+        "{undoing}"
+    );
+    // Only just what the user was shown.
+    let (from, other) = (json!({"from": undoing["from"]}), json!({"from": 0}));
+    assert_eq!(send("undo", other).await.0, StatusCode::CONFLICT);
+    assert!(two.exists());
+    assert_eq!(
+        send("undo", from).await,
+        (StatusCode::OK, json!({"text": "Add two"}))
+    );
+    assert!(!two.exists());
+    let mut lines = phone.follow(&path).await;
+    let undone = |line: &Value| rows(line).find(|row| row["is"] == "undone");
+    lines.until(undone).await;
+
+    assert_eq!(
+        send("redo", json!({})).await,
+        (StatusCode::OK, json!({"told": null}))
+    );
+    assert!(two.exists());
+    let said = |row: &Value| row["is"] == "said" && row["text"] == "Add two";
+    lines.until(|line| rows(line).find(said)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_sees_projects_and_has_automations_run_or_rest() {
+    let mac = Mac::new(|_| says("Done."));
+    let app = mac.app().await;
+    let phone = mac.paired(&app, "iPhone").await;
+    let run = app.create_run(&mac.web, "gpt-test", "Look around");
+    let run = run.await.unwrap();
+    let notes = Notes {
+        brief: "A shop for tea.".into(),
+        ..Notes::default()
+    };
+    app.save_project(&run.id, 0, &notes).await.unwrap();
+    let all = read(phone.get("/remote/projects").await).await;
+    let project = &all["projects"][0];
+    assert_eq!(
+        (&project["name"], &project["brief"], &project["runs"]),
+        (&json!("web"), &json!("A shop for tea."), &json!([run.id]))
+    );
+
+    let spec = Spec {
+        name: "Morning review".into(),
+        prompt: "Review what changed".into(),
+        model: "gpt-test".into(),
+        effort: None,
+        target: Target::Folder {
+            folder: mac.web.to_str().unwrap().into(),
+        },
+        cron: "0 9 * * *".into(),
+        timezone: "UTC".into(),
+    };
+    app.change_automation(Change::create(spec)).await.unwrap();
+    let listed = async || {
+        let all = read(phone.get("/remote/automations").await).await;
+        all["automations"][0].clone()
+    };
+    let first = listed().await;
+    assert_eq!(first["name"], "Morning review");
+    assert!(first["next_at"].is_i64(), "{first}");
+    let change = async |version: &Value, what: Value| {
+        let path = format!("/remote/automations/{}", first["id"].as_str().unwrap());
+        let change = json!({"version": version, "what": what});
+        phone.post(&path, change).await.status()
+    };
+    assert_eq!(
+        change(&first["version"], json!("pause")).await,
+        StatusCode::OK
+    );
+    let paused = listed().await;
+    assert!(paused["next_at"].is_null(), "{paused}");
+    // It is another one by now than what this phone was shown.
+    let late = change(&first["version"], json!("resume")).await;
+    assert_eq!(late, StatusCode::CONFLICT);
+
+    let new = Uuid::now_v7().to_string();
+    let mut list = phone.follow("/remote/runs").await;
+    assert_eq!(
+        change(&paused["version"], json!({"run": new})).await,
+        StatusCode::OK
+    );
+    let done = |line: &Value| {
+        let mut all = line["runs"].as_array()?.iter();
+        all.find(|run| run["id"] == *new && run["status"] == "done")
+            .cloned()
+    };
+    assert_eq!(list.until(done).await["title"], "Morning review");
+    assert_eq!(listed().await["recent"][0]["run"], *new);
 }
 
 #[tokio::test(flavor = "multi_thread")]

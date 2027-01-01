@@ -5,7 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use api::{Code, Error, Json, News, Result, Status, lines};
+use api::automation::{self, Action};
+use api::{Code, Error, Json, News, Result, Update, lines};
 use axum::Router;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Request, State};
@@ -21,17 +22,19 @@ use runner_core::changes::{self, Comment};
 use runner_core::model::{Allowance, ModelChoice, level_name};
 use runner_core::page::{POLICY, cut_off};
 use runner_core::picture::{Message, Picture};
+use runner_core::told::commands::plain;
 use runner_core::tools::visible;
 use runner_core::words::quoted;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use crate::beside::{Beside, Command, How};
 use crate::push::Notification;
 use crate::rows::{self, opened, page_of};
 use crate::{
-    Change, Commit, Conversation, Folder, Models, NewRun, Place, Row, Run, Subscription, digest,
-    not_paired, page, secret,
+    Automation, Change, Commit, Conversation, Folder, Models, NewRun, Place, Project, Row, Run,
+    Subscription, digest, not_paired, page, secret,
 };
 
 /// The cookie with a phone's sign-in, whose name begins like that. Browsers keep
@@ -41,6 +44,8 @@ pub const COOKIE: &str = "__Host-phone";
 const KEPT: Duration = Duration::from_secs(400 * 24 * 60 * 60);
 /// How often a run that changes all the time is sent again.
 const EVERY: Duration = Duration::from_millis(120);
+/// How often it is looked at what a command printed meanwhile.
+const PRINTS: Duration = Duration::from_secs(1);
 /// How many runs are listed.
 const RUNS: usize = 100;
 /// More than anyone writes on a phone, and with as many images as a message
@@ -64,6 +69,9 @@ pub fn router<P: Place>(place: Arc<P>) -> Router {
         .route("/remote/models", get(models::<P>))
         .route("/remote/usage", get(usage::<P>))
         .route("/remote/folders", get(folders::<P>))
+        .route("/remote/projects", get(projects::<P>))
+        .route("/remote/automations", get(automations::<P>))
+        .route("/remote/automations/{id}", post(automate::<P>))
         .route(
             "/remote/runs",
             get(runs::<P>).post(start::<P>).layer(more()),
@@ -85,6 +93,26 @@ pub fn router<P: Place>(place: Arc<P>) -> Router {
         .route("/remote/runs/{run}/unsend", post(unsend::<P>))
         .route("/remote/runs/{run}/answer", post(answer::<P>))
         .route("/remote/runs/{run}/stop", post(stop::<P>))
+        .route("/remote/runs/{run}/subagents/{call}", get(subagent::<P>))
+        .route(
+            "/remote/runs/{run}/subagents/{call}/messages",
+            post(tell::<P>),
+        )
+        .route(
+            "/remote/runs/{run}/subagents/{call}/name",
+            post(rename_subagent::<P>),
+        )
+        .route(
+            "/remote/runs/{run}/subagents/{call}/stop",
+            post(stop_subagent::<P>),
+        )
+        .route("/remote/runs/{run}/commands/{call}", get(printed::<P>))
+        .route(
+            "/remote/runs/{run}/commands/{call}/stop",
+            post(stop_command::<P>),
+        )
+        .route("/remote/runs/{run}/undo", get(undoing::<P>).post(undo::<P>))
+        .route("/remote/runs/{run}/redo", post(redo::<P>))
         .route("/remote/runs/{run}/changes", get(changed::<P>))
         .route("/remote/runs/{run}/changes/{file}", get(diff::<P>))
         .route("/remote/runs/{run}/shipping", get(shipping::<P>))
@@ -370,13 +398,22 @@ async fn run<P: Place>(
     Named { run, .. }: Named,
     Start(from): Start,
 ) -> Result<Response> {
+    converse(place, phone, run, Conversation::new(from)).await
+}
+
+/// Follow what `shown` shows of `run`.
+async fn converse<P: Place>(
+    place: Arc<P>,
+    phone: Phone,
+    run: String,
+    mut shown: Conversation,
+) -> Result<Response> {
     let mut updates = place.watch_run(&run).await?;
     let mut runs = place.watch_runs().await?;
     let (sender, receiver) = mpsc::channel(1);
     let watch = {
         let sender = sender.clone();
         async move {
-            let mut shown = Conversation::new(from);
             let (mut known, mut news): (Option<ListedRun>, _) = (None, false);
             let mut next = Instant::now();
             loop {
@@ -391,8 +428,7 @@ async fn run<P: Place>(
                         };
                         // Its rows say that.
                         now.run.says = None;
-                        let status = now.run.status;
-                        shown.set_at_work(matches!(status, Status::Running | Status::Asking));
+                        shown.listed(&now.run);
                         news |= known.as_ref() != Some(&now);
                         known = Some(now);
                     }
@@ -419,6 +455,286 @@ async fn run<P: Place>(
     };
     follow(place, phone.id, sender, watch);
     Ok(lines(receiver))
+}
+
+/// The call that started the subagent which is shown as `part` of `run`.
+async fn subagent_of(place: &impl Place, run: &str, part: &str) -> Result<String> {
+    let events = place.events(run).await?;
+    let missing = || Error::new(Code::NotFound, "The run has no such subagent.");
+    rows::subagent(&events, part).ok_or_else(missing)
+}
+
+async fn subagent<P: Place>(
+    State(place): State<Arc<P>>,
+    phone: Phone,
+    Named { run, part }: Named,
+    Start(from): Start,
+) -> Result<Response> {
+    let call = subagent_of(&*place, &run, &part).await?;
+    converse(place, phone, run, Conversation::of(call, from)).await
+}
+
+#[derive(Deserialize)]
+struct Said {
+    text: String,
+}
+
+async fn tell<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+    Json(Said { text }): Json<Said>,
+) -> Result<Response> {
+    let call = subagent_of(&*place, &run, &part).await?;
+    place.tell_subagent(&run, &call, &text).await?;
+    Ok(done())
+}
+
+async fn rename_subagent<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+    Json(Name { name }): Json<Name>,
+) -> Result<Response> {
+    let call = subagent_of(&*place, &run, &part).await?;
+    place.rename_subagent(&run, &call, &name).await?;
+    Ok(done())
+}
+
+async fn stop_subagent<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let call = subagent_of(&*place, &run, &part).await?;
+    place.stop_subagent(&run, &call).await?;
+    Ok(done())
+}
+
+/// The call of the command that is shown as `part` of `run`, and what it goes
+/// on as.
+async fn command_of(place: &impl Place, run: &str, part: &str) -> Result<(String, u32)> {
+    let events = place.events(run).await?;
+    let missing = || Error::new(Code::NotFound, "The run left no such command running.");
+    rows::left_running(&events, part).ok_or_else(missing)
+}
+
+/// What a command that was left running printed, as it does.
+#[derive(Serialize)]
+struct Printed {
+    /// How it stands, if that changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<Command>,
+    /// Whether only what its agent saw of it is left.
+    seen: bool,
+    #[serde(flatten)]
+    text: Rolled,
+}
+
+/// What a text is by now: the one before without its first letters, up to
+/// where the two differ, and then more. It counts letters as JavaScript does.
+#[derive(Debug, PartialEq, Serialize)]
+struct Rolled {
+    drop: usize,
+    keep: usize,
+    more: String,
+}
+
+impl Rolled {
+    fn new(before: &str, now: &str) -> Self {
+        // Only so much is kept, so the start of a long one goes as more comes.
+        // Its last line may be another one by now.
+        let whole = before.rfind('\n').map_or(0, |end| end + 1);
+        let first = now.split_inclusive('\n').next().unwrap_or_default();
+        let mut starts = before[..whole].match_indices(first).map(|(at, _)| at);
+        let drop = starts.find(|at| now.starts_with(&before[*at..whole]));
+        let (dropped, rest) = before.split_at(drop.unwrap_or(0));
+        let both = rest.chars().zip(now.chars());
+        let kept: String = both
+            .take_while(|(was, is)| was == is)
+            .map(|(was, _)| was)
+            .collect();
+        let letters = |text: &str| text.encode_utf16().count();
+        Self {
+            drop: letters(dropped),
+            keep: letters(&kept),
+            more: now[kept.len()..].to_owned(),
+        }
+    }
+}
+
+async fn printed<P: Place>(
+    State(place): State<Arc<P>>,
+    phone: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let (call, _) = command_of(&*place, &run, &part).await?;
+    let mut updates = place.watch_run(&run).await?;
+    let mut runs = place.watch_runs().await?;
+    let (sender, receiver) = mpsc::channel(1);
+    let watch = {
+        let (place, sender) = (place.clone(), sender.clone());
+        async move {
+            let mut beside = Beside::default();
+            // Whether all that was saved before is in, and whether this is
+            // over, with nothing more to come of it.
+            let (mut whole, mut over) = (false, false);
+            let mut known: Option<(Command, bool, String)> = None;
+            let mut next = Instant::now();
+            loop {
+                tokio::select! {
+                    biased;
+                    listed = runs.recv() => {
+                        let now = listed.into_iter().flatten().find(|listed| listed.id == run);
+                        let Some(now) = now else { return };
+                        beside.listed(&now);
+                    }
+                    update = updates.recv() => match update {
+                        Some(Update::Saved { event, at, .. }) => {
+                            beside.saved(&event, at);
+                            // It may say how it ended.
+                            over = false;
+                        }
+                        Some(Update::Waiting(_)) => whole = true,
+                        Some(Update::Live(_)) => {}
+                        None => return,
+                    },
+                    () = tokio::time::sleep_until(next), if whole && !over => {
+                        let Some((command, seen)) = beside.command(&call) else {
+                            return;
+                        };
+                        // As it was before this is read, so that its last words are.
+                        over = command.how != How::Working;
+                        let kept = place.printed(&run, &call).await.ok().flatten();
+                        let text = plain(kept.as_deref().unwrap_or(seen));
+                        let now = (command, kept.is_none(), text);
+                        if known.as_ref() != Some(&now) {
+                            let (was, before) = match &known {
+                                Some((command, _, text)) => (Some(command), &**text),
+                                None => (None, ""),
+                            };
+                            let printed = Printed {
+                                command: (was != Some(&now.0)).then(|| now.0.clone()),
+                                seen: now.1,
+                                text: Rolled::new(before, &now.2),
+                            };
+                            if sender.send(printed).await.is_err() {
+                                return;
+                            }
+                            known = Some(now);
+                        }
+                        next = Instant::now() + PRINTS;
+                    }
+                }
+            }
+        }
+    };
+    follow(place, phone.id, sender, watch);
+    Ok(lines(receiver))
+}
+
+async fn stop_command<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, part }: Named,
+) -> Result<Response> {
+    let (_, session) = command_of(&*place, &run, &part).await?;
+    place.stop_command(&run, session).await?;
+    Ok(done())
+}
+
+async fn undoing<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    Ok(api::json(StatusCode::OK, &place.undoing(&run).await?))
+}
+
+/// What to undo: just what the user was shown.
+#[derive(Deserialize)]
+struct Undo {
+    from: i64,
+}
+
+async fn undo<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+    Json(Undo { from }): Json<Undo>,
+) -> Result<Response> {
+    let message = place.undo(&run, from).await?;
+    Ok(api::json(StatusCode::OK, &message))
+}
+
+#[derive(Serialize)]
+struct Redone {
+    told: Option<String>,
+}
+
+async fn redo<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { run, .. }: Named,
+) -> Result<Response> {
+    let told = place.redo(&run).await?;
+    Ok(api::json(StatusCode::OK, &Redone { told }))
+}
+
+#[derive(Serialize)]
+struct Projects {
+    projects: Vec<Project>,
+}
+
+async fn projects<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Result<Response> {
+    let projects = place.projects().await?;
+    Ok(api::json(StatusCode::OK, &Projects { projects }))
+}
+
+#[derive(Serialize)]
+struct Automations {
+    automations: Vec<Automation>,
+}
+
+async fn automations<P: Place>(State(place): State<Arc<P>>, _: Phone) -> Result<Response> {
+    let automations = place.automations().await?;
+    Ok(api::json(StatusCode::OK, &Automations { automations }))
+}
+
+/// What to do with an automation, as the user was shown it.
+#[derive(Deserialize)]
+struct Automate {
+    version: i64,
+    what: Does,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Does {
+    /// Start a run by this id, which makes no second one if it is sent again.
+    Run(String),
+    Pause,
+    Resume,
+}
+
+async fn automate<P: Place>(
+    State(place): State<Arc<P>>,
+    _: Phone,
+    Named { part: id, .. }: Named,
+    Json(Automate { version, what }): Json<Automate>,
+) -> Result<Response> {
+    let action = match what {
+        Does::Run(run) => Action::Run { run },
+        Does::Pause => Action::Pause,
+        Does::Resume => Action::Resume,
+    };
+    let change = automation::Change {
+        id,
+        version,
+        action,
+    };
+    place.change_automation(change.checked()?).await?;
+    Ok(done())
 }
 
 /// What there is to choose from, as the page shows it.
@@ -952,5 +1268,43 @@ impl<S: Send + Sync> FromRequestParts<S> for Start {
         let from = query.strip_prefix("from=").map(str::parse).transpose();
         from.map(Self)
             .map_err(|_| Error::new(Code::BadRequest, "`from` has to be a number."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Rolled;
+
+    /// What a phone makes of what it is sent for `now` in place of `before`,
+    /// and how much of that was sent.
+    fn rolled(before: &str, now: &str) -> (String, usize) {
+        let Rolled { drop, keep, more } = Rolled::new(before, now);
+        let letters: Vec<u16> = before.encode_utf16().collect();
+        let kept = String::from_utf16(&letters[drop..drop + keep]).unwrap();
+        (kept + &more, more.len())
+    }
+
+    #[test]
+    fn only_what_is_new_of_an_output_is_sent() {
+        for (before, now, sent) in [
+            ("", "", 0),
+            ("", "a\nb", 3),
+            ("a\nb", "a\nb\nc", 2),
+            ("a\nb", "a\nb", 0),
+            // The start of it is gone, and letters can take two places.
+            ("🎉 a\nb\nc\nd", "b\nc\nd\ne", 2),
+            ("a\na\nb\nc", "a\nb\nc\nd", 2),
+            // Its last line was written over.
+            ("a\nb\n10%", "b\n100%\nc", 4),
+            ("10%", "20%", 3),
+            ("a\nb", "x\ny", 3),
+            ("a\nb", "", 0),
+        ] {
+            assert_eq!(
+                rolled(before, now),
+                (now.into(), sent),
+                "{before:?} {now:?}"
+            );
+        }
     }
 }

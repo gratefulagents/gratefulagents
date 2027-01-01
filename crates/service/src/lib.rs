@@ -70,7 +70,7 @@ pub use moving::{Arriving, Leaving, https_of};
 pub use setup::Opener;
 pub use setup::inspect_prompt;
 pub use ship::{Remote, Shipping, committed};
-pub use undo::Undoing;
+pub use undo::{Undoing, stayed};
 pub use worktree::{Kept, Start, Starts, Unsaved, Worktree};
 
 /// The name of our folder among those of other apps.

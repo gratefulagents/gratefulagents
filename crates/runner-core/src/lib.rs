@@ -34,6 +34,7 @@ pub mod sandbox;
 pub mod setup;
 pub mod skills;
 pub mod subagents;
+pub mod told;
 pub mod tools;
 pub mod words;
 
