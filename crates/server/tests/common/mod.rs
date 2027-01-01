@@ -367,6 +367,10 @@ impl api::contract::Subject for Subject {
         &self.launches
     }
 
+    async fn wait_then_disconnect(&self, runner: &Runner) {
+        self.replica.server.wait_then_disconnect(runner).await;
+    }
+
     async fn ended(&self, runner: &Runner, why: &str) {
         use api::Ended;
         let told = self.replica.server.ended(runner, why).await;

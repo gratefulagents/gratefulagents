@@ -208,6 +208,13 @@ impl PgServer {
         tokio::spawn(launch::dispatch(self.clone(), Arc::new(launcher)));
     }
 
+    /// Commit the first poll without staying to take up any work.
+    #[cfg(feature = "testing")]
+    pub async fn wait_then_disconnect(&self, runner: &Runner) {
+        let next = runs::next(self, runner, self.0.idle).await.unwrap();
+        assert!(matches!(next, runs::Next::Wait(_)), "expected a wait");
+    }
+
     /// Serve the api, `/healthz` and `/readyz` on `listener` until `shutdown`,
     /// then end watches and give other requests a while to finish. Returns
     /// once no sign-in is being refreshed or revoked.

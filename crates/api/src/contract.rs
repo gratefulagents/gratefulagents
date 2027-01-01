@@ -56,6 +56,9 @@ pub trait Subject: Send + Sync {
     /// A token the server takes as `runner`'s pod.
     fn runner_token(&self, runner: &Runner) -> String;
     fn launches(&self) -> &Launches;
+    /// Register `runner` as waiting, then drop the request on the server.
+    /// Aborting the client alone can still let the server hand it work.
+    fn wait_then_disconnect(&self, runner: &Runner) -> impl Future<Output = ()> + Send;
     /// Tell the server that `runner` is gone, through its [`crate::Ended`].
     fn ended(&self, runner: &Runner, why: &str) -> impl Future<Output = ()> + Send;
     /// What the server keeps where it keeps things, as text: its database, if
@@ -80,6 +83,10 @@ impl Subject for TestServer {
 
     fn launches(&self) -> &Launches {
         TestServer::launches(self)
+    }
+
+    async fn wait_then_disconnect(&self, runner: &Runner) {
+        TestServer::wait_then_disconnect(self, runner).await;
     }
 
     async fn ended(&self, runner: &Runner, why: &str) {
@@ -970,7 +977,7 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
     let one = runner(subject, &first);
     save(&one, 0, Change::TAKE_INPUTS).await.unwrap();
     save(&one, 1, done()).await.unwrap();
-    wait(&one).await.abort();
+    subject.wait_then_disconnect(&first).await;
     subject.ended(&first, "It is gone.").await;
     let now = app.run(&run.id).await.unwrap();
     assert_eq!((now.status, now.problem), (Status::Done, None));
@@ -984,7 +991,7 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
     assert!(two.next().await.unwrap());
     save(&two, 2, Change::TAKE_INPUTS).await.unwrap();
     save(&two, 3, done()).await.unwrap();
-    wait(&two).await.abort();
+    subject.wait_then_disconnect(&second).await;
     app.send_message(&run.id, "three").await.unwrap();
     no_launch(subject).await;
     subject.ended(&second, "It is gone.").await;
@@ -1001,7 +1008,7 @@ pub async fn a_waiting_runner_that_is_gone_is_replaced(subject: &impl Subject) {
         question: Some(asked("c1")),
     };
     save(&three, 5, question).await.unwrap();
-    wait(&three).await.abort();
+    subject.wait_then_disconnect(&third).await;
     app.cancel_run(&run.id).await.unwrap();
     subject.ended(&third, "It is gone.").await;
     let (fourth, _) = subject.launches().next().await;
