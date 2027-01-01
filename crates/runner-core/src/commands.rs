@@ -313,42 +313,15 @@ impl Commands {
         self.all.look();
     }
 
-    fn told(&self, id: u32) {
-        let mut left = lock(&self.all.left);
-        let told = left.iter_mut().filter(|left| left.session.id == id);
-        told.for_each(|left| left.told = true);
-    }
-
-    /// What the model has to know before it goes on: which commands that it
-    /// left running, by `events`, no longer are. It is not saved, as it is
-    /// worked out anew each time.
+    /// Recover sessions lost on restart. If a command exits while we prepare
+    /// a request, leave its exit and last output for `take_news`.
     pub(crate) fn note(&self, events: &[Event]) -> Option<String> {
-        let over: Vec<String> = left_running(events)
+        let lost: String = left_running(events)
             .into_iter()
-            .filter_map(|(id, command)| {
-                let session = self.get(id);
-                // The monitor's exit carries its last output. Don't acknowledge
-                // it here if it ended during preparation of this request.
-                if session.as_ref().is_some_and(|one| one.is_monitor()) {
-                    return None;
-                }
-                let what = match session.map(|session| session.ending()) {
-                    Some(None) => return None,
-                    Some(Some(ending)) => {
-                        self.told(id);
-                        format!("{}; write_stdin returns its last output", ending.how)
-                    }
-                    None => "gone because gratefulagents exited or the user stopped it".into(),
-                };
-                Some(format!("\n- session_id {id}, {}: {what}", line(&command)))
-            })
+            .filter(|(id, _)| self.get(*id).is_none())
+            .map(|(id, command)| format!("\n- session_id {id}, {}", line(&command)))
             .collect();
-        (!over.is_empty()).then(|| {
-            format!(
-                "[From gratefulagents, not the user] These commands are no longer running:{}",
-                over.concat()
-            )
-        })
+        (!lost.is_empty()).then(|| format!("These commands are no longer running:{lost}"))
     }
 }
 
@@ -1479,14 +1452,21 @@ mod tests {
         assert_eq!(commands.note(&after), None, "the conversation says so");
         session.send("\n").await.unwrap();
         session.wait(Duration::from_secs(5)).await;
-        let note = commands.note(&events).unwrap();
-        assert!(
-            note.contains(&format!("{id}, npm test: exit status: 3")),
-            "{note}"
+        assert_eq!(
+            commands.note(&events),
+            None,
+            "an exit is not a lost session"
         );
+        let news = commands.take_news(|_| false);
+        let [News::Ended(done)] = &news[..] else {
+            panic!("the exit must still be delivered");
+        };
+        assert_eq!(done.ending().unwrap().how, "exit status: 3");
+        assert!(commands.take_news(|_| false).is_empty());
         // As after a crash: nothing of it is left.
-        let note = Commands::default().note(&events).unwrap();
-        assert!(note.contains("npm test: gone"), "{note}");
+        let commands = Commands::default();
+        let note = commands.note(&events).unwrap();
+        assert!(note.contains(&format!("{id}, npm test")), "{note}");
 
         events.push(called("write_stdin", json!({"session_id": id})));
         events.push(result(ToolStatus::Error, "The user said no.".into()));

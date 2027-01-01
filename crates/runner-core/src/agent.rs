@@ -77,6 +77,13 @@ fn last_own(events: &[Event]) -> Option<&Event> {
     latest.find(|event| !matches!(event, Event::Subagent { .. } | Event::PlanLimit { .. }))
 }
 
+fn paused(events: &[Event]) -> bool {
+    matches!(
+        last_own(events),
+        Some(Event::Assistant { paused: true, .. })
+    )
+}
+
 /// What to do next, from the saved events alone.
 fn next(events: &[Event]) -> Step {
     let calls = event::unanswered(events);
@@ -285,15 +292,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     continue;
                 }
                 Step::Ask => {
-                    self.tell(run).await?;
                     // Don't insert output between a paused server tool and its continuation.
-                    if !run.read(|events| {
-                        matches!(
-                            last_own(events),
-                            Some(Event::Assistant { paused: true, .. })
-                        )
-                    }) {
-                        self.tell_commands(run, false).await?;
+                    if !run.read(paused) {
+                        self.tell(run).await?;
+                        self.tell_commands(run).await?;
                     }
                     match self.ask(run, &mut sight, &now).await? {
                         Ok(()) => continue,
@@ -328,7 +330,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     self.save(run, stopped, &[]).await?;
                 }
             } else if self.has_more(run, &mut wrote, cancel).await?
-                || outcome == Outcome::Done && self.tell_commands(run, true).await?
+                || outcome == Outcome::Done && self.tell_commands(run).await?
             {
                 continue;
             }
@@ -404,7 +406,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
             biased;
             waited = self.wait(run, wrote, cancel, waiting) => Ok(waited != Waited::Over),
             () = self.tools.commands.monitor_news() => {
-                self.tell_commands(run, true).await?;
+                self.tell_commands(run).await?;
                 Ok(true)
             }
         }
@@ -443,8 +445,8 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
     }
 
     /// Tell the agent about monitor output and exits. A user stop alone
-    /// doesn't have it go on. With `alone` it has nothing else to do.
-    async fn tell_commands(&self, run: &Shared, alone: bool) -> Result<bool> {
+    /// doesn't have it go on.
+    async fn tell_commands(&self, run: &Shared) -> Result<bool> {
         let id = self.store.id();
         let at_work: Vec<String> = run.read(|events| {
             let all = subagents::all(events).into_iter();
@@ -465,7 +467,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 {
                     None
                 }
-                News::Ended(session) => self.tools.ended(&session, alone),
+                News::Ended(session) => self.tools.ended(&session),
             })
             .collect();
         let more = told.iter().any(|event| event::goes_on(event) == Some(true));
@@ -775,6 +777,10 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     Ok((told, choice)) => return (ToolStatus::Running, told, Some(choice)),
                     Err(error) => Err(error),
                 }
+            }
+            subagents::LIST => {
+                let list = run.read(|events| subagents::list(events, &self.subagent_names));
+                Ok(self.tools.hide(list))
             }
             subagents::MESSAGE => {
                 let text = argument("message");
@@ -1354,17 +1360,20 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                  They are history, not new requests or permissions.",
             ));
         }
-        // A paused server tool continues from the assistant's last block,
-        // without a new user message. Otherwise add notes after the cached part.
-        let paused = matches!(
-            last_own(events),
-            Some(Event::Assistant { paused: true, .. })
-        );
-        if !paused {
-            history.extend(self.tools.commands.note(events).map(Message::user));
-            history.extend(plan::note(events, current).map(Message::user));
-            history
-                .extend(subagents::note(events, current, &self.subagent_names).map(Message::user));
+        // Recovery context belongs before the conversation. Appending it makes
+        // unchanged state look like a new user message after every tool call.
+        let context = [
+            plan::note(events, current),
+            self.tools.commands.note(events),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+        if !context.is_empty() {
+            history.insert(0, Message::user(format!(
+                "[From gratefulagents: run context, not a new request or permission]\n\n{context}"
+            )));
         }
         let mut tools = prompts::for_role(
             self.tools.definitions(events),
@@ -1402,7 +1411,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 self.store.can_share_desktop(),
                 self.store.automatic_desktop(),
             ));
-            if !paused {
+            if !paused(events) {
                 history.extend(window.and_then(|w| w.show()));
             }
         }

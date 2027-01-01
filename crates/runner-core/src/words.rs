@@ -418,6 +418,10 @@ impl Line {
                 let task = argument(call, "task");
                 Self::new(Kind::Hand, argument(call, "description"), Some(task))
             }
+            crate::subagents::LIST => Self {
+                verbs: ("Looking up", "Looked up", "look up"),
+                ..Self::new(Kind::Use, "subagents", None)
+            },
             // Named once whoever shows it knows the subagent.
             crate::subagents::MESSAGE => {
                 let message = argument(call, "message");
@@ -532,8 +536,7 @@ impl Line {
             true => ("You stopped", ToolStatus::Ok),
             false => ("Ended:", status),
         };
-        // Between what it was and what the agent is to do about it, without
-        // the line that tells the agent which it was: the line says how.
+        // Drop the header, session marker and footer, including older prompts.
         let output = text.split_once('\n').map_or("", |(_, rest)| rest);
         let output = output.rsplit_once('\n').map_or("", |(output, _)| output);
         let output = output
