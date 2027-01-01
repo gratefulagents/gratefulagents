@@ -1954,6 +1954,10 @@ impl App {
         let queue = self.shown.as_ref();
         let queue = queue.and_then(|shown| self.render_waiting(shown, cx));
         let allows = self.render_allows(run, wordy, cx);
+        #[cfg(target_os = "macos")]
+        let (share, access) = (self.share_button(!wordy, cx), self.share_options(cx));
+        #[cfg(not(target_os = "macos"))]
+        let (share, access) = (None, None);
         let doing = run
             .filter(|run| at_work(run))
             .map(|run| self.render_doing(run, cx));
@@ -1983,7 +1987,7 @@ impl App {
                         this.child(tray)
                     })
                     .children(queue)
-                    .child(self.render_box(run, wordy, cx))
+                    .child(self.render_box(run, share, access, cx))
                     .map(|this| match home {
                         true => this.child(
                             h_flex()
@@ -2015,10 +2019,13 @@ impl App {
     }
 
     /// The message box itself, with what is sent along and how it is answered.
+    /// `share` is the button that shares this Mac's screen, and `access` what
+    /// to choose for that.
     fn render_box(
         &self,
         run: Option<&Listed>,
-        wordy: bool,
+        share: Option<Button>,
+        access: Option<Div>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
@@ -2026,10 +2033,6 @@ impl App {
         let queued = self.shown.as_ref();
         let queued = queued.is_some_and(|shown| !shown.read(cx).queued().is_empty());
         let working = run.is_some_and(at_work);
-        #[cfg(target_os = "macos")]
-        let (share, access) = (self.share_button(!wordy, cx), self.share_options(cx));
-        #[cfg(not(target_os = "macos"))]
-        let (share, access): (Option<Button>, Option<Div>) = (None, None);
         let edge = match run.is_some_and(|run| run.asks) {
             true => theme.warning.opacity(0.5),
             false => theme.input,
