@@ -121,7 +121,7 @@ pub(crate) fn note(events: &[Event], current: &[Event]) -> Option<String> {
         .map(|step| format!("\n{}", shown(step)))
         .collect();
     Some(format!(
-        "[Your plan as you last set it, before the conversation was condensed:{steps}]"
+        "Plan before the conversation was condensed:{steps}"
     ))
 }
 

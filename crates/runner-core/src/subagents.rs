@@ -41,6 +41,8 @@ use crate::{ByProvider, Provider, Store};
 
 /// The tool that starts one.
 pub const TOOL: &str = "subagent";
+/// The tool that looks up a subagent by its task or name.
+pub const LIST: &str = "list_subagents";
 /// The tool that writes to one.
 pub const MESSAGE: &str = "message_subagent";
 /// The tool that waits for them.
@@ -138,6 +140,13 @@ pub(crate) fn definitions(
         "description": "The subagent's id, which came when it started.",
     });
     tools.extend([
+        tool(
+            LIST,
+            "Look up a subagent's id by task or name, including after it finishes. Reports arrive \
+             automatically; don't poll for them."
+                .into(),
+            json!({"type": "object", "properties": {}}),
+        ),
         tool(
             MESSAGE,
             "Write to one of your subagents. One at work reads it before its next step, so this can \
@@ -393,16 +402,13 @@ pub(crate) fn start(
          some of them first."
     );
     let id = &call.id;
-    let told = format!(
-        "The subagent is at work. Its id is {id}. You are given its report once it is done, so go \
-         on with your own part. If you have none left, call {WAIT}."
-    );
+    let told = format!("Subagent started. Its id is {id}. Its report will arrive automatically.");
     Ok((told, choice))
 }
 
 /// Whether the tool `name` is for the agent to direct its subagents.
 pub(crate) fn is_tool(name: &str) -> bool {
-    [TOOL, MESSAGE, WAIT, STOP].contains(&name)
+    [TOOL, LIST, MESSAGE, WAIT, STOP].contains(&name)
 }
 
 /// What the agent is told of a subagent that `call` was to start as the runner
@@ -535,30 +541,18 @@ pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]
     }
 }
 
-/// What the agent has to know of its subagents before it goes on, and cannot
-/// tell from the conversation it still has: who is at work, whom the user
-/// gave which of the `names`, and who was there before it was condensed.
-pub(crate) fn note(
-    events: &[Event],
-    current: &[Event],
-    names: &BTreeMap<String, String>,
-) -> Option<String> {
-    let each = all(events).into_iter().filter_map(|one| {
-        let id = &one.call.id;
-        let name = names.get(id);
-        let known = current.iter().any(|event| {
-            matches!(event, Event::ToolResult { call_id, status: ToolStatus::Running, .. } if call_id == id)
-        });
-        if known && name.is_none() && !one.at_work {
-            return None;
-        }
-        let what = one.call.arguments["description"].as_str().unwrap_or_default();
-        let name = name.map(|name| format!(", which the user calls \"{name}\""));
-        let state = if one.at_work { "at work" } else { "idle" };
-        Some(format!("\n- {id} (to {what}){}: {state}", name.unwrap_or_default()))
+/// Use the whole run, even after compaction. Only an explicit lookup needs
+/// the roster; a change of status is already delivered by `report`.
+pub(crate) fn list(events: &[Event], names: &BTreeMap<String, String>) -> String {
+    let entries = all(events).into_iter().map(|one| {
+        json!({
+            "id": one.call.id,
+            "name": names.get(&one.call.id),
+            "description": one.call.arguments["description"].as_str(),
+            "status": if one.at_work { "working" } else { "idle" },
+        })
     });
-    let each: String = each.collect();
-    (!each.is_empty()).then(|| format!("{FROM_APP} Your subagents:{each}"))
+    Value::Array(entries.collect()).to_string()
 }
 
 /// What the subagent that the call `id` started was told and did, as it

@@ -41,6 +41,8 @@ This previews the first request in a local folder. It reads the saved defaults, 
 
 [Prompt assembly](crates/runner-core/src/prompts.rs) combines [built-in templates](crates/runner-core/src/prompts) and environment policy into the system prompt. Editable instructions and skill metadata come before the conversation as labeled user context, rebuilt on each request and not saved as a user's message. The reviewer receives its own policy and structured input. Only the main agent can delegate; it works alone by default and gets the management tools once a child exists. Consecutive built-in file and image reads can overlap in groups of four. Results stay in call order and no group crosses a different tool or permission request.
 
+The runner delivers a subagent's report once when its work ends. Like monitor output and command exits, it stays in the history as an event from the app, not a user request. The agent can use `list_subagents` to look up names, IDs and status even after compaction. The runner never appends a roster to a model request. An unfinished plan lost to compaction and commands lost on restart go **before** the conversation, so they don't replace the latest message or tool result.
+
 ## Provider requests
 
 Local runs and cloud pods use the same provider clients. [Claude OAuth](crates/runner-core/src/claude.rs) checks the returned state and exchanges the code with PKCE. The [Messages client](crates/runner-core/src/claude/messages.rs) sends the selected model ID and an access token directly. If an account or model requires the official app, the request can be refused. There is no fallback to a different subscription or a separately billed API.

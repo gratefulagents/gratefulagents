@@ -409,6 +409,7 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
     let agent = fixture.brain.asked(&Who::Agent);
     let directs = [
         "subagent",
+        "list_subagents",
         "message_subagent",
         "wait_for_subagents",
         "stop_subagent",
@@ -434,6 +435,63 @@ async fn a_subagent_works_in_the_folder_and_reports_back() {
     // Its conversation is its own, and only its report comes back.
     assert!(!child.knows("Find out, with a subagent"));
     assert!(!agent.last().unwrap().knows("echo found"));
+}
+
+#[tokio::test]
+async fn finished_reviews_do_not_become_new_prompts_after_compaction() {
+    let fixture = Thinking::new(|ask| match (&ask.who, ask.results) {
+        (Who::Agent, 0) => {
+            let mut calls = vec![call(
+                "plan",
+                "update_plan",
+                json!({
+                    "plan": [{"step": "Fix the findings", "status": "in_progress"}]
+                }),
+            )];
+            calls.extend((1..=6).map(|n| hands(&format!("review-{n}"), "Review")));
+            calls.push(call("wait", "wait_for_subagents", json!({})));
+            reply(&calls)
+        }
+        (Who::Subagent(_), _) => says("Review complete."),
+        (Who::Agent, 8) => reply(&[
+            json!({"type":"compaction", "id":"cmp_1", "encrypted_content":"sealed"}),
+            call("first", "read_file", json!({"path":"one"})),
+        ]),
+        (Who::Agent, 1) => reply(&[call("second", "read_file", json!({"path":"two"}))]),
+        (Who::Agent, 2) if ask.knows("Which reviewers?") => {
+            reply(&[call("lookup", "list_subagents", json!({}))])
+        }
+        _ => says("Done."),
+    })
+    .await;
+    for file in ["one", "two"] {
+        std::fs::write(fixture.workspace.path().join(file), file).unwrap();
+    }
+    let run = fixture.start("Review and fix").await;
+    finished(&fixture.service, &run).await;
+    let asks = fixture.brain.asked(&Who::Agent);
+    assert_eq!(asks.len(), 4);
+    assert_eq!(asks[1].input().matches("Review complete.").count(), 6);
+    for (ask, id) in [(&asks[2], "first"), (&asks[3], "second")] {
+        let input = ask.body["input"].as_array().unwrap();
+        assert!(input[0].to_string().contains("Fix the findings"));
+        assert_eq!(input[1]["type"], "compaction");
+        assert_eq!(input.last().unwrap()["call_id"], id, "{input:#?}");
+        assert!(!ask.knows("review-") && !ask.knows("Review complete."));
+        assert!(ask.tools().contains(&"list_subagents"));
+    }
+
+    fixture
+        .service
+        .send_message(&run.id, "Which reviewers?")
+        .await
+        .unwrap();
+    settled(&fixture, &run).await;
+    let asks = fixture.brain.asked(&Who::Agent);
+    let last = asks[4].body["input"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["content"][0]["text"], "Which reviewers?");
+    assert!(!asks[4].knows("review-"));
+    assert_eq!(asks[5].output("lookup").matches("review-").count(), 6);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -489,6 +547,8 @@ async fn the_agent_goes_on_while_subagents_work() {
     // What it waited for, it has at its next step.
     let asks = fixture.brain.asked(&Who::Agent);
     let after = |results| asks.iter().find(|ask| ask.results == results).unwrap();
+    let working = after(2).body["input"].as_array().unwrap();
+    assert_eq!(working.last().unwrap()["call_id"], "h2");
     assert!(!after(3).knows("It is there"));
     assert!(after(4).knows("It is there: one.") && !after(4).knows("It is there: two."));
     assert!(after(6).knows("It is there: two."));
@@ -864,6 +924,9 @@ fn wrote(id: &str, text: &str) -> Event {
 async fn one_that_ended_wakes_when_the_user_writes_to_it() {
     let fixture = Thinking::new(|ask| match &ask.who {
         Who::Agent if ask.results == 0 => reply(&[hands("h1", "Look")]),
+        Who::Agent if ask.results == 1 && ask.knows("What now?") => {
+            reply(&[call("lookup", "list_subagents", json!({}))])
+        }
         Who::Subagent(_) if ask.input().contains("Never mind") => says("All right."),
         Who::Subagent(_) if ask.input().contains("Wait") => runs("wait", "touch waits; sleep 60"),
         Who::Subagent(_) if ask.input().contains("And the tests?") => says("They pass."),
@@ -918,15 +981,16 @@ async fn one_that_ended_wakes_when_the_user_writes_to_it() {
     };
     assert_eq!(theirs(&events), Some(done));
 
-    // The agent is told how that ended and what the user wrote, also by the
-    // name they gave it.
+    // The report arrives once. The name is available on request only.
     service
         .rename_subagent(&run.id, "h1", "Scout")
         .await
         .unwrap();
     service.send_message(&run.id, "What now?").await.unwrap();
     settled(&fixture, &run).await;
-    let input = fixture.brain.asked(&Who::Agent).pop().unwrap().input();
+    let asks = fixture.brain.asked(&Who::Agent);
+    let input = asks[before].input();
+    assert!(!input.contains("Scout"));
     let mut rest = input.as_str();
     for told in [
         "It is in login.rs.",
@@ -937,13 +1001,16 @@ async fn one_that_ended_wakes_when_the_user_writes_to_it() {
         "And the tests?",
         "Wait",
         "Never mind",
-        "- h1 (to look into it), which the user calls",
-        "Scout",
-        "idle",
     ] {
         let at = rest.find(told);
         rest = &rest[at.unwrap_or_else(|| panic!("no {told:?} next in {rest}"))..];
     }
+    let lookup = &asks[before + 1];
+    let output = lookup.output("lookup");
+    for field in ["h1", "look into it", "Scout", "idle"] {
+        assert!(output.contains(field), "{output}");
+    }
+    assert_eq!(lookup.input().matches("All right.").count(), 1);
 }
 
 /// Waking one says nothing new about how the run's agent ended its turn.

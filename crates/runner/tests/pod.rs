@@ -2474,7 +2474,9 @@ async fn a_command_left_running_stays_as_long_as_the_pod() {
     shown(&run, 0).await;
     client.send_message(&run.id, "Still up?").await.unwrap();
     turns(&run, 4).await;
-    assert!(world.model.requests()[5].contains("no longer running"));
+    let request = &world.model.requests()[5];
+    let lost = request.find("no longer running").expect(request);
+    assert!(lost < request.find("Still up?").unwrap(), "{request}");
 
     // The user stops one alone, and the pod goes on waiting.
     world.model.script([
