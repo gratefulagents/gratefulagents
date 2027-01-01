@@ -1,6 +1,6 @@
 //! What the user writes while the agent works: it reads that after its step.
-//! Until then it lies on a tray behind the message box, where they can take
-//! it back, to change it or to leave it.
+//! Until then it lies on the tray the message box stands on, where they can
+//! take it back, to change it or to leave it.
 
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use gpui_kit::*;
 use runner_core::picture::Message;
 use runner_core::words::quoted;
 
-use crate::app::{App, ReadNow};
+use crate::app::{App, INSET, ReadNow};
 use crate::images::Given;
 use crate::runs;
 use crate::theme;
@@ -26,14 +26,33 @@ const HIGH: Pixels = px(140.);
 const RISE: Duration = Duration::from_millis(180);
 
 impl App {
-    /// The messages that wait for the agent of the run `shown`, to go over
-    /// the box, in line with the text in it. In a pane the user is not in
-    /// only the place of their buttons is kept.
+    /// The messages that wait for the agent of the run `shown`, on a tray of
+    /// their own over the line of its pane.
     pub(crate) fn render_queue(
         &self,
         shown: &Entity<Transcript>,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let waiting = self.render_waiting(shown, cx)?;
+        let theme = cx.theme();
+        let tray = div()
+            .mx(px(10.))
+            .rounded_t(px(10.))
+            .border_1()
+            .border_b_0()
+            .border_color(theme.border)
+            .bg(theme.group_box);
+        Some(tray.child(waiting))
+    }
+
+    /// The messages that wait for the agent of the run `shown`, in line with
+    /// the text in the box under them. In a pane the user is not in only the
+    /// place of their buttons is kept.
+    pub(crate) fn render_waiting(
+        &self,
+        shown: &Entity<Transcript>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let aside = self.shown.as_ref() != Some(shown);
         let shown = shown.read(cx);
         let last = shown.queued().len().checked_sub(1)?;
@@ -70,6 +89,7 @@ impl App {
                         .min_w_0()
                         .line_clamp(2)
                         .text_ellipsis()
+                        .text_color(theme.sidebar_foreground)
                         .child(quoted(text)),
                 )
                 .child(
@@ -89,6 +109,7 @@ impl App {
                     .ghost()
                     .xsmall()
                     .when(aside, |this| this.invisible())
+                    .text_color(theme.muted_foreground)
                     .label("Send now")
                     // The key's sign looks like one for undoing.
                     .child(Kbd::label("esc").outline())
@@ -99,23 +120,22 @@ impl App {
         };
         let head = h_flex()
             .w_full()
-            .h(px(20.))
+            .h(px(24.))
             .justify_between()
-            .child(theme::note(cx).child(match shown.at_work {
-                true => "Up next",
-                false => "Not read yet",
-            }))
+            .child(theme::label(
+                match shown.at_work {
+                    true => "Up next",
+                    false => "Not read yet",
+                },
+                cx,
+            ))
             .children(now);
         let scrolled = shown.queue.offset().y < px(0.);
-        let tray = v_flex()
+        let rows = v_flex()
             .w_full()
-            .px(px(8.))
-            .pt(px(7.))
-            .rounded_t(px(10.))
-            .border_1()
-            .border_b_0()
-            .border_color(theme.border)
-            .bg(theme.muted)
+            .pl(INSET)
+            .pr(px(6.))
+            .pt(px(5.))
             .text_size(px(13.))
             .line_height(px(20.))
             .child(head)
@@ -126,7 +146,7 @@ impl App {
                     .max_h(HIGH)
                     .pt(px(3.))
                     .pb(px(8.))
-                    .gap(px(8.))
+                    .gap(px(4.))
                     .border_t_1()
                     .border_color(match scrolled {
                         true => theme.border,
@@ -138,12 +158,12 @@ impl App {
             );
         // From behind the box, which the message was in.
         let rise = Animation::new(RISE).with_easing(ease_out_quint());
-        let tray = Collapsible::new().content(tray);
-        let tray = tray.with_animation("tray", rise, |tray, up| match up < 1. {
-            true => tray.reveal("rise", up),
-            false => tray.open(true),
+        let rows = Collapsible::new().content(rows);
+        let rows = rows.with_animation("tray", rise, |rows, up| match up < 1. {
+            true => rows.reveal("rise", up),
+            false => rows.open(true),
         });
-        Some(div().mx(px(10.)).child(tray))
+        Some(rows.into_any_element())
     }
 
     /// Take back the message at `at` of those that wait for the agent of the

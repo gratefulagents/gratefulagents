@@ -273,6 +273,7 @@ impl App {
         let new = Button::new("new-terminal")
             .ghost()
             .xsmall()
+            .ml(px(2.))
             .icon(theme::icon(IconName::Plus, cx))
             .accessibility_label("New terminal")
             .tooltip_with_action("New terminal", &NewTerminal, Some(CONTEXT))
@@ -282,8 +283,9 @@ impl App {
             .id("panel-tabs")
             .role(Role::TabList)
             .flex_none()
-            .h(px(36.))
-            .px(px(8.))
+            .h(px(40.))
+            // So that the words on the first one start where all else does.
+            .px(px(13.5))
             .gap(px(4.))
             .overflow_x_scroll()
             .border_b_1()
@@ -306,13 +308,12 @@ fn tab(id: ElementId, name: SharedString, shown: bool, cx: &gpui_kit::App) -> St
         .tab_index(0)
         .flex_none()
         .h(px(26.))
-        .px(px(9.))
+        .px(px(8.))
         .gap(px(6.))
-        .rounded(theme.radius_lg)
+        .rounded(theme.radius)
         .border_1()
         .border_color(transparent_black())
-        .text_size(px(13.))
-        .cursor_pointer()
+        .text_sm()
         .map(|this| match shown {
             true => this.bg(theme.accent).text_color(theme.foreground),
             false => this

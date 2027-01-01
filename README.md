@@ -46,7 +46,7 @@ project conversations. Older versions treat them like ordinary runs.
 
 On macOS 15.2 or later, choose **This Mac** and a model that can see images.
 To skip the picker, turn on **Settings → Computer Use → Automatic desktop
-access** once. This also enables **Desktop sharing**. Use **Set Up…** to allow
+access** once. This also enables **Desktop sharing**. Use **Set up…** to allow
 gratefulagents under **Privacy & Security → Screen & System Audio Recording**,
 then quit and reopen it. For control, also allow **Accessibility**.
 
@@ -69,7 +69,7 @@ box. This overrides automatic access for that turn:
   Screen Recording. Cancel the picker to keep your draft without sending it.
   Sharing one window never gives access to the desktop.
 
-**Test Desktop** or **Test Window** in Settings checks one image locally
+**Test desktop** or **Test window…** in Settings checks one image locally
 and discards it without contacting a model.
 If you’re starting in a separate copy, send your Mac request after the copy
 is ready. The first message that creates the copy doesn’t offer automatic access.

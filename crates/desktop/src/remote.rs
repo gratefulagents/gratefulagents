@@ -10,7 +10,6 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
     v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use qrcodegen::{QrCode, QrCodeEcc};
 use service::Service;
@@ -241,32 +240,27 @@ impl Remote {
         };
         let about = "Works while it is awake, even with this app closed. Your devices reach it \
                      through Tailscale, and only those you connect here are let in.";
+        let name = h_flex()
+            .gap(px(8.))
+            .child(words("This Mac").font_medium())
+            .child(theme::dot(color).ml(px(4.)))
+            .child(theme::note(cx).child(state));
         let what = v_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(3.))
-            .child(
-                h_flex()
-                    .gap(px(7.))
-                    .child(div().text_sm().font_medium().child("This Mac"))
-                    .child(theme::dot(color).ml_1())
-                    .child(theme::note(cx).child(state)),
-            )
+            .gap(px(2.))
+            .child(name)
             .child(theme::note(cx).line_height(px(17.)).child(about));
         let on = Switch::new("remote-on")
-            .mt(px(2.))
+            .small()
             .accessibility_label("Let my devices reach this Mac")
             .checked(status.is_some_and(|status| status.on))
             .disabled(status.is_none())
             .on_click(cx.listener(|this, on: &bool, _, cx| this.switch(*on, cx)));
         let address = status.and_then(Status::ready).map(|address| {
             let address = address.to_owned();
-            h_flex()
-                .gap_2()
-                .px(px(14.))
+            settings::row()
                 .py(px(7.))
-                .border_t_1()
-                .border_color(theme.border)
                 .child(theme::note(cx).flex_none().child("Address"))
                 .child(theme::mono(cx).flex_1().min_w_0().child(address.clone()))
                 .child(
@@ -275,21 +269,13 @@ impl Remote {
                         .value(address),
                 )
         });
-        settings::boxed(cx)
-            .child(
-                h_flex()
-                    .items_start()
-                    .gap(px(18.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .child(what)
-                    .child(on),
-            )
-            .children(address)
+        let this = settings::row().gap(px(16.)).child(what).child(on);
+        settings::rows([Some(this), address].into_iter().flatten(), cx)
     }
 
     /// What the user has to see to before a device gets here.
     fn missing(&self, problem: &Problem, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
         let open = problem.link.clone().map(|link| {
             Button::new("open-tailscale")
                 .small()
@@ -308,35 +294,41 @@ impl Remote {
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, _, cx| this.check(cx)));
         let command = problem.command.clone().map(|command| {
-            settings::boxed(cx).child(
-                h_flex()
-                    .gap_2()
-                    .px(px(14.))
-                    .py(px(7.))
-                    .child(theme::mono(cx).flex_1().min_w_0().child(command.clone()))
-                    .child(
-                        Clipboard::new("copy-command")
-                            .accessibility_label("Copy the command")
-                            .value(command),
-                    ),
-            )
+            h_flex()
+                .gap(px(8.))
+                .pl(px(10.))
+                .pr(px(4.))
+                .py(px(4.))
+                .rounded(theme.radius)
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme::well(cx))
+                .child(theme::mono(cx).flex_1().min_w_0().child(command.clone()))
+                .child(
+                    Clipboard::new("copy-command")
+                        .accessibility_label("Copy the command")
+                        .value(command),
+                )
         });
-        v_flex()
-            .gap_3()
-            .child(attention(problem.text.clone(), cx))
+        let sign = theme::icon(IconName::TriangleAlert, cx).text_color(theme.warning);
+        let what = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(12.))
+            .child(words(problem.text.clone()))
             .children(command)
-            .child(h_flex().gap_2().children(open).child(again))
+            .child(h_flex().gap(px(8.)).children(open).child(again));
+        let row = settings::row().child(settings::lane(sign)).child(what);
+        settings::rows([row], cx)
+            .border_color(theme.warning.opacity(0.4))
+            .bg(theme.warning.opacity(0.05))
     }
 
     fn devices(&self, status: &Status, cx: &Context<Self>) -> Div {
         let can = "Connect only your own. They can start runs, read and steer every one, and allow \
                    what it asks for.";
-        let rows = status.phones.iter().enumerate().map(|(at, phone)| {
-            self.device(phone, cx).when(at > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
-        });
-        let list = (!status.phones.is_empty()).then(|| settings::boxed(cx).children(rows));
+        let rows = status.phones.iter().map(|phone| self.device(phone, cx));
+        let list = (!status.phones.is_empty()).then(|| settings::rows(rows, cx));
         let connect = match &self.code {
             _ if status.ready().is_none() => None,
             Some(code) => Some(self.scan(code, cx)),
@@ -352,33 +344,24 @@ impl Remote {
                 }))
             }
         };
-        v_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(div().text_sm().font_medium().child("Devices"))
-                    .child(theme::note(cx).line_height(px(17.)).child(can)),
-            )
+        settings::section("Devices", can, None, cx)
             .children(list)
+            .children(self.note.clone().map(words))
             .children(connect)
     }
 
     fn device(&self, phone: &Phone, cx: &Context<Self>) -> Div {
         let id = |what: &str| SharedString::from(format!("{what}-{}", phone.id));
-        let row = v_flex().gap_3().px(px(14.)).py(px(10.));
-        let line = h_flex().gap_3().child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().text_sm().child(phone.name.clone()))
-                .child(theme::note(cx).child(seen(phone.seen_at, now()))),
-        );
+        let seen = seen(phone.seen_at, now());
+        let row = settings::row().child(settings::words(phone.name.clone(), seen, cx));
         let device = phone.id.clone();
         if self.removing.as_ref() != Some(&phone.id) {
             let ask = Button::new(id("remove"))
                 .small()
                 .ghost()
+                // So that its text ends where the switch over it does.
+                .mr(px(-8.))
+                .text_color(cx.theme().muted_foreground)
                 .label("Remove…")
                 .accessibility_label(format!("Remove {}", phone.name))
                 .disabled(self.busy)
@@ -386,11 +369,11 @@ impl Remote {
                     this.removing = Some(device.clone());
                     cx.notify();
                 }));
-            return row.child(line.child(ask));
+            return row.child(ask);
         }
         let keep = Button::new(id("keep"))
             .small()
-            .outline()
+            .ghost()
             .label("Cancel")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.removing = None;
@@ -406,13 +389,14 @@ impl Remote {
             "Remove {}? It can no longer see your runs, until you connect it again.",
             phone.name
         );
-        row.child(line).child(
-            h_flex()
-                .gap_2()
-                .child(words(asked).flex_1().min_w_0())
-                .child(keep)
-                .child(remove),
-        )
+        let sure = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .px(px(14.))
+            .pb(px(11.))
+            .child(words(asked))
+            .child(h_flex().gap(px(8.)).child(remove).child(keep));
+        v_flex().w_full().child(row).child(sure)
     }
 
     fn scan(&self, code: &Code, cx: &Context<Self>) -> Div {
@@ -431,32 +415,27 @@ impl Remote {
             .ghost()
             .label("Cancel")
             .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)));
-        settings::boxed(cx).child(
+        theme::card(cx).child(
             h_flex()
-                .gap(px(18.))
+                .gap(px(16.))
                 .p(px(14.))
                 .child(drawn(&code.qr))
                 .child(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_3()
+                        .gap(px(12.))
                         .child(
                             v_flex()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_medium()
-                                        .child("Scan this with your iPhone or iPad"),
-                                )
-                                .child(words(how)),
+                                .gap(px(2.))
+                                .child(words("Scan this with your iPhone or iPad").font_medium())
+                                .child(words(how).text_color(cx.theme().muted_foreground)),
                         )
                         .child(theme::note(cx).child(left))
                         .child(
                             h_flex()
                                 .flex_wrap()
-                                .gap_2()
+                                .gap(px(8.))
                                 // Their words are in line with those above.
                                 .ml(px(-8.))
                                 .child(copy)
@@ -495,22 +474,7 @@ fn drawn(code: &QrCode) -> Stateful<Div> {
 }
 
 fn words(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(13.))
-        .line_height(px(20.))
-        .child(text.into())
-}
-
-/// Words the user has to do something about.
-fn attention(text: impl Into<SharedString>, cx: &App) -> Div {
-    let sign = Icon::new(IconName::TriangleAlert)
-        .xsmall()
-        .text_color(cx.theme().warning);
-    h_flex()
-        .items_start()
-        .gap_2()
-        .child(div().flex_none().mt(px(4.)).child(sign))
-        .child(words(text).flex_1().min_w_0())
+    div().text_sm().line_height(px(20.)).child(text.into())
 }
 
 /// When a device was last there, which is noted once a minute.
@@ -530,12 +494,21 @@ impl Render for Remote {
         let problem = self.problem.clone();
         let problem = problem.map(|why| theme::problem("remote-problem", why, close, cx));
         let unknown = match &self.status {
-            Some(Err(why)) => Some(attention(why.clone(), cx)),
+            Some(Err(why)) => Some(theme::notice(
+                Icon::new(IconName::CircleAlert),
+                cx.theme().danger,
+                why.clone(),
+                cx,
+            )),
             _ => None,
         };
         let known = self.known();
         let missing = known.and_then(|status| status.problem.as_ref());
         let devices = known.filter(|status| !status.phones.is_empty() || status.ready().is_some());
+        let devices = match devices {
+            Some(status) => Some(self.devices(status, cx)),
+            None => self.note.clone().map(words),
+        };
         let parts = settings::pane(
             "Remote",
             "Start, follow and steer runs from your iPhone, iPad or another browser.",
@@ -546,8 +519,7 @@ impl Render for Remote {
         .children(problem)
         .children(unknown)
         .children(missing.map(|problem| self.missing(problem, cx)))
-        .children(self.note.clone().map(words))
-        .children(devices.map(|status| self.devices(status, cx)));
+        .children(devices);
         settings::scroll("remote-scroll", &self.scroll, parts)
     }
 }

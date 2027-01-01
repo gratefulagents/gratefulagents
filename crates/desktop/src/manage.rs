@@ -19,7 +19,9 @@ use runner_core::tools::visible;
 use runner_core::{ByProvider, Provider, claude, copilot};
 use service::{Status, Unsaved};
 
+use crate::accounts;
 use crate::app::{Abort, App};
+use crate::model_list::{ModelList, Offer};
 use crate::runs::{Listed, Place, RunId, Runs};
 use crate::theme;
 
@@ -128,13 +130,27 @@ impl Models {
 }
 
 impl Menu {
+    /// What there is to choose from, for the plans that are `available`.
+    /// `now` is among them.
+    pub(crate) fn choices(&self, available: &ByProvider<bool>, now: &str) -> Vec<ModelChoice> {
+        model::choices(&self.list, available, now)
+    }
+
     pub(crate) fn choice(&self, model: &str) -> Option<&ModelChoice> {
         self.list.iter().find(|choice| choice.id == model)
     }
 
+    pub(crate) fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+
+    pub(crate) fn problem(&self) -> Option<SharedString> {
+        self.problem.clone()
+    }
+
     /// Unlike an ordinary run, the coordinator must not offer a removed model
     /// just because it was selected last time.
-    fn offered<'a>(
+    pub(crate) fn offered<'a>(
         &'a self,
         accounts: &'a ByProvider<bool>,
     ) -> impl Iterator<Item = &'a ModelChoice> {
@@ -213,67 +229,6 @@ impl Menu {
     pub(crate) fn effort(&self, model: &str, wanted: Option<&str>) -> Option<String> {
         model::effort_for(&self.list, model, wanted)
     }
-}
-
-pub(crate) fn model_menu(
-    menu: PopupMenu,
-    models: &Entity<Models>,
-    place: Place,
-    available: &ByProvider<bool>,
-    now: &str,
-    cx: &gpui_kit::App,
-    choose: impl Fn(String, &mut Window, &mut gpui_kit::App) + Clone + 'static,
-) -> PopupMenu {
-    let listed = models.read(cx).at(place);
-    let choices = model::choices(&listed.list, available, now);
-    model_items(menu, models, listed, available.any(), now, &choices, choose)
-}
-
-fn model_items<'a>(
-    menu: PopupMenu,
-    models: &Entity<Models>,
-    listed: &Menu,
-    signed_in: bool,
-    now: &str,
-    choices: impl IntoIterator<Item = &'a ModelChoice>,
-    choose: impl Fn(String, &mut Window, &mut gpui_kit::App) + Clone + 'static,
-) -> PopupMenu {
-    let mut menu = menu
-        .accessibility_label("Model")
-        .min_w(px(280.))
-        .max_w(px(560.))
-        .scrollable(true);
-    let mut last = None;
-    for choice in choices {
-        let provider = Provider::for_model(&choice.id);
-        if last != Some(provider) {
-            menu = menu.label(provider.name());
-            last = Some(provider);
-        }
-        let choose = choose.clone();
-        let id = choice.id.clone();
-        menu = menu.item(
-            model_item(choice)
-                .checked(choice.id == now)
-                .on_click(move |_, window, cx| choose(id.clone(), window, cx)),
-        );
-    }
-    menu = menu.separator();
-    if !signed_in {
-        return menu.label("Sign in to list models.");
-    }
-    if listed.reading.is_some() {
-        return menu.label("Checking for models…");
-    }
-    if let Some(problem) = &listed.problem {
-        menu = menu.label(problem.clone());
-    }
-    let models = models.clone();
-    menu.item(
-        PopupMenuItem::new("Refresh models").on_click(move |_, _, cx| {
-            models.update(cx, |models, cx| models.reload(true, cx));
-        }),
-    )
 }
 
 pub(crate) fn effort_menu(
@@ -535,43 +490,73 @@ impl App {
         place: Place,
         model: &str,
         busy: bool,
+        app: WeakEntity<Self>,
         cx: &gpui_kit::App,
-        choose: impl Fn(String, &mut gpui_kit::App) + Clone + 'static,
+        choose: impl Fn(String, &mut gpui_kit::App) + 'static,
     ) -> AnyElement {
-        let models = self.models.clone();
-        let now = model.to_owned();
-        let provider = Provider::for_model(model).name();
-        let name = models.read(cx).at(place).name(model);
-        let label = if model.is_empty() {
-            "Choose a model".into()
+        let provider = Provider::for_model(model);
+        let (label, said) = if model.is_empty() {
+            ("Choose a model".into(), "Choose a model".to_owned())
         } else {
-            format!("{provider} · {name}")
+            let name = self.models.read(cx).at(place).name(model);
+            let said = format!("{} · {name}", provider.name());
+            (name, said)
         };
-        let available = ByProvider::new(|p| self.can_use(place, p));
-        Button::new("coordinator-model")
+        let button = Button::new("coordinator-model")
             .ghost()
             .small()
+            .when(!model.is_empty(), |button| {
+                button.icon(accounts::mark(provider))
+            })
             .text_color(cx.theme().muted_foreground)
-            .accessibility_label(format!("Coordinator model: {label}"))
-            .tooltip(format!("Project conversation: {label}"))
+            .accessibility_label(format!("Coordinator model: {said}"))
+            .tooltip(format!("Project conversation: {said}"))
             .max_w(rems(18.))
             .label(label)
             .dropdown_caret(true)
-            .disabled(busy)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
-                let listed = models.read(cx).at(place);
-                let choose = choose.clone();
-                model_items(
-                    menu.label("For this project conversation"),
-                    &models,
-                    listed,
-                    available.any(),
-                    &now,
-                    listed.offered(&available),
-                    move |id, _, cx| choose(id, cx),
-                )
-            })
-            .into_any_element()
+            .disabled(busy);
+        let about = "For this project conversation";
+        let mut offer = self.offer(button, place, model, about, app);
+        offer.only_listed = true;
+        // The project's own page has it near the top.
+        if self.page.is_some() {
+            offer.anchor = Anchor::TopLeft;
+        }
+        let choose = move |id, _: &mut Window, cx: &mut gpui_kit::App| choose(id, cx);
+        ModelList::render(&self.model_list, offer, &self.models, choose, cx).into_any_element()
+    }
+
+    /// What the list of models has, with `now` in use, for the accounts at
+    /// `place`.
+    fn offer(
+        &self,
+        button: Button,
+        place: Place,
+        now: &str,
+        about: &'static str,
+        app: WeakEntity<Self>,
+    ) -> Offer {
+        let sign_in = move |plan, window: &mut Window, cx: &mut gpui_kit::App| {
+            app.update(cx, |this, cx| this.add_account(plan, window, cx))
+                .ok();
+        };
+        Offer {
+            button,
+            // Where a run is yet to start there is more room under it.
+            anchor: match (self.split(), self.shown.is_some()) {
+                (true, _) => Anchor::TopLeft,
+                (false, true) => Anchor::BottomRight,
+                (false, false) => Anchor::TopRight,
+            },
+            place,
+            available: ByProvider::new(|plan| self.can_use(place, plan)),
+            now: now.to_owned(),
+            only_listed: false,
+            about: Some(about),
+            used: self.used(place),
+            // The server gets its sign-ins elsewhere.
+            sign_in: (place == Place::Here).then(|| Rc::new(sign_in) as _),
+        }
     }
 
     pub(crate) fn conversation_picker(
@@ -588,6 +573,7 @@ impl App {
             // A queued message would still be read by the active turn's
             // model. Don't promise a switch until the next turn can start.
             pending.is_some() || run.status == Status::Running,
+            app.clone(),
             cx,
             move |model, cx| {
                 app.update(cx, |this, cx| {
@@ -617,7 +603,6 @@ impl App {
         if let Some(run) = run.filter(|run| run.coordinator) {
             return Some(self.conversation_picker(run, cx.weak_entity(), cx));
         }
-        let now = now.to_owned();
         let about = match run.map(|run| run.status) {
             None => "For new runs",
             Some(Status::Running) => "For this run, after what it does now",
@@ -629,34 +614,24 @@ impl App {
             None => "The model new runs use",
         };
         let run = run.map(|run| run.id.clone());
-        let models = self.models.clone();
-        let name = models.read(cx).at(place).name(&now);
-        let app = cx.entity().downgrade();
-        let available = ByProvider::new(|p| self.can_use(place, p));
+        let name = self.models.read(cx).at(place).name(now);
         let button = Button::new("model")
             .ghost()
             .small()
+            .icon(accounts::mark(Provider::for_model(now)))
             .text_color(cx.theme().muted_foreground)
             .label(name.clone())
             .accessibility_label(format!("Model: {name}"))
             .dropdown_caret(true)
-            .tooltip(tooltip)
-            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
-                let (app, run) = (app.clone(), run.clone());
-                model_menu(
-                    menu.label(about),
-                    &models,
-                    place,
-                    &available,
-                    &now,
-                    cx,
-                    move |id, _, cx| {
-                        app.update(cx, |this, cx| this.choose_model(run.clone(), id, cx))
-                            .ok();
-                    },
-                )
-            });
-        Some(div().flex_none().child(button).into_any_element())
+            .tooltip(tooltip);
+        let app = cx.weak_entity();
+        let offer = self.offer(button, place, now, about, app.clone());
+        let choose = move |id, _: &mut Window, cx: &mut gpui_kit::App| {
+            app.update(cx, |this, cx| this.choose_model(run.clone(), id, cx))
+                .ok();
+        };
+        let list = ModelList::render(&self.model_list, offer, &self.models, choose, cx);
+        Some(div().flex_none().child(list).into_any_element())
     }
 
     /// Have the run, or new runs if there is none, use `model`. A run keeps
@@ -1011,35 +986,9 @@ fn level_item(level: &Level) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         h_flex()
             .w_full()
-            .gap_4()
-            .justify_between()
-            .child(div().flex_none().child(name.clone()))
-            .child(theme::note(cx).min_w_0().truncate().child(about.clone()))
-    })
-    .accessibility_label(said)
-}
-
-/// A model in the menu: its name, and what it is for.
-fn model_item(choice: &ModelChoice) -> PopupMenuItem {
-    let name = SharedString::from(choice.name.clone());
-    let about = if choice.name != choice.id
-        && (choice.about.is_empty() || Provider::for_model(&choice.id) != Provider::ChatGpt)
-    {
-        SharedString::from(choice.id.clone())
-    } else {
-        SharedString::from(choice.about.clone())
-    };
-    let said = match about.is_empty() {
-        true => name.clone(),
-        false => format!("{name}. {about}").into(),
-    };
-    PopupMenuItem::element(move |_, cx| {
-        // On one line, so that all of them are seen at once.
-        h_flex()
-            .w_full()
-            .gap_4()
-            .justify_between()
-            .child(div().flex_none().child(name.clone()))
+            .gap_2()
+            // As wide as most names, so what each is for starts at one place.
+            .child(div().flex_none().min_w(px(76.)).child(name.clone()))
             .child(theme::note(cx).min_w_0().truncate().child(about.clone()))
     })
     .accessibility_label(said)

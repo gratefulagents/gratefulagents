@@ -11,10 +11,6 @@ use crate::subagents::{self as engine, TOOL};
 use crate::tools::visible;
 use crate::words::{Line, quoted, sentence};
 
-/// A strip of steps covers at least this many milliseconds, so the first
-/// steps are not drawn as wide as the whole.
-const SPAN: i64 = 12_000;
-
 #[derive(Default)]
 pub struct Subagents {
     /// Each, in the order it was asked for.
@@ -79,10 +75,7 @@ pub type Doing = (&'static str, Arc<str>, bool);
 struct Step {
     id: String,
     doing: Doing,
-    started: Option<i64>,
-    ended: Option<i64>,
     over: bool,
-    failed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -112,22 +105,6 @@ impl Told {
             None => self.words.to_string(),
         }
     }
-}
-
-/// A piece of the strip that shows a subagent's steps over time: where it
-/// starts and how wide it is, as parts of the whole.
-#[derive(Debug, PartialEq)]
-pub struct Mark {
-    pub from: f32,
-    pub width: f32,
-    pub how: Look,
-}
-
-#[derive(Debug, PartialEq)]
-pub enum Look {
-    Over,
-    Now,
-    Failed,
 }
 
 impl Subagents {
@@ -330,10 +307,7 @@ impl Subagent {
                     self.steps.push(Step {
                         id: call.id.clone(),
                         doing: briefly(&line),
-                        started: at,
-                        ended: None,
                         over: false,
-                        failed: false,
                     });
                 }
             }
@@ -345,9 +319,7 @@ impl Subagent {
             } => {
                 let step = self.steps.iter_mut().rev().find(|step| step.id == *call_id);
                 if let Some(step) = step {
-                    step.ended = at;
                     step.over = true;
-                    step.failed = *status == ToolStatus::Error;
                     if *status == ToolStatus::Running
                         && let Some(session) = session_of(output)
                     {
@@ -358,10 +330,7 @@ impl Subagent {
             Event::Browsed { step } => self.steps.push(Step {
                 id: String::new(),
                 doing: briefly(&Line::browsed(step)),
-                started: at,
-                ended: at,
                 over: true,
-                failed: false,
             }),
             Event::Finished { outcome } => {
                 self.finished = Some(outcome.clone());
@@ -477,38 +446,6 @@ impl Subagent {
     }
 }
 
-impl Subagent {
-    /// Its steps over the time it took, if that is known.
-    pub fn strip(&self, now: i64, at_work: bool) -> Vec<Mark> {
-        let working = self.state(at_work) == State::Working;
-        let (Some(start), Some(took)) = (self.started, self.took(now, at_work)) else {
-            return Vec::new();
-        };
-        let end = start + took;
-        let span = took.max(SPAN) as f32;
-        let timed = self
-            .steps
-            .iter()
-            .filter_map(|step| Some((step, step.started?)));
-        // Only the steps of its latest work.
-        let timed = timed.filter(|(_, from)| *from >= start);
-        let marks = timed.map(|(step, from)| {
-            let until = step.ended.unwrap_or(end).clamp(from, end);
-            let how = match step {
-                _ if step.failed => Look::Failed,
-                _ if !step.over && working => Look::Now,
-                _ => Look::Over,
-            };
-            Mark {
-                from: (from - start).max(0) as f32 / span,
-                width: (until - from) as f32 / span,
-                how,
-            }
-        });
-        marks.collect()
-    }
-}
-
 fn briefly(line: &Line) -> Doing {
     let (verb, what) = line.briefly();
     (verb, what, line.kind.is_code())
@@ -575,7 +512,7 @@ pub fn first_line(text: &str) -> Arc<str> {
 mod tests {
     use serde_json::json;
 
-    use super::{Look, State, Subagents, first_line};
+    use super::{State, Subagents, first_line};
     use crate::event::{Call, Event, Outcome, Sender, ToolStatus, Usage};
     use crate::subagents::{Choice, wrote};
 
@@ -826,15 +763,10 @@ mod tests {
         let mut subagents = fed(&events);
         let part = subagents.get("a").unwrap();
         assert_eq!(part.took(25_000, true), Some(15_000));
-        let strip = part.strip(25_000, true);
-        let looks: Vec<&Look> = strip.iter().map(|mark| &mark.how).collect();
-        assert_eq!(looks, [&Look::Failed, &Look::Now]);
-        assert_eq!((strip[0].from, strip[0].width), (2. / 15., 4. / 15.));
         subagents.saved(&theirs("a", finished(Outcome::Done)), Some(30_000));
         subagents.saved(&result("a", ToolStatus::Ok, "Done."), Some(31_000));
         let part = subagents.get("a").unwrap();
         assert_eq!(part.took(90_000, true), Some(20_000), "not counting on");
-        assert_eq!(part.strip(90_000, true)[1].how, Look::Over);
         assert_eq!(
             subagents.get("a").unwrap().took(90_000, false),
             Some(20_000)

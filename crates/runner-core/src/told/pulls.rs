@@ -31,6 +31,12 @@ impl Created {
     pub fn url(&self) -> String {
         format!("{SITE}/{}/pull/{}", self.repo, self.number)
     }
+
+    /// Whether it is pull request `number` of `repo`, which GitHub may write
+    /// with other capitals.
+    pub fn is(&self, repo: &str, number: u64) -> bool {
+        self.number == number && self.repo.eq_ignore_ascii_case(repo)
+    }
 }
 
 impl Pulls {
@@ -142,10 +148,7 @@ impl Pulls {
             let Some((repo, number)) = pull_link(url) else {
                 continue;
             };
-            if self
-                .shown()
-                .any(|one| one.number == number && one.repo.eq_ignore_ascii_case(repo))
-            {
+            if self.shown().any(|one| one.is(repo, number)) {
                 continue;
             }
             self.all.push(Created {

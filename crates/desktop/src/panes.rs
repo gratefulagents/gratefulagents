@@ -32,6 +32,7 @@ use crate::runs::{Listed, Place, RunId};
 use crate::settings;
 use crate::sidebar::{ago, copy_mark, now, signs, status_mark, status_words};
 use crate::theme;
+use crate::tool::{self, LANE};
 use crate::transcript::Transcript;
 
 gpui_kit::actions!([
@@ -49,10 +50,9 @@ const COUNTS: Pixels = px(340.);
 /// How wide the window is at least for words on the buttons for panes beside
 /// the name of a run.
 const WORDS: Pixels = px(1000.);
-/// How far from the sides of a pane all in it starts, and how wide the sign
-/// before its name is.
+/// How far from the sides of a pane all in it starts. Its name, what is said
+/// in it and what is written to it then start in one line, after their signs.
 pub const SIDE: Pixels = px(14.);
-const MARK: Pixels = px(14.);
 /// The round buttons beside what is written.
 const DISC: Pixels = px(22.);
 /// How far beside a line it can be taken hold of.
@@ -226,11 +226,8 @@ impl App {
 
     /// The room that all panes have together.
     fn room(&self, window: &Window) -> Size<Pixels> {
-        let all = window.viewport_size();
-        size(
-            all.width - px(self.sidebar_width()),
-            all.height - theme::BAR,
-        )
+        let inside = self.inside(window).size;
+        size(inside.width, inside.height - theme::BAR)
     }
 
     /// Whether the buttons for panes in the bar have words on them.
@@ -391,7 +388,7 @@ impl App {
                 }
                 review.working = run.is_some_and(at_work);
                 if was_working && !review.working {
-                    review.read_if_old(cx);
+                    review.read_again(cx);
                 }
             });
         }
@@ -451,7 +448,9 @@ impl App {
             let fits = match way {
                 Way::Right if layout.right(&here, None, room.width) => true,
                 // Hiding the sidebar can make enough.
-                Way::Right if layout.right(&here, None, window.viewport_size().width) => {
+                Way::Right
+                    if layout.right(&here, None, theme::inside(window, px(0.)).size.width) =>
+                {
                     self.sidebar_hidden = true;
                     true
                 }
@@ -663,7 +662,8 @@ impl App {
         .on_drag_move(
             cx.listener(|this, moved: &DragMoveEvent<Line>, window, cx| {
                 let (line, room) = (*moved.drag(cx), this.room(window));
-                let at = moved.event.position - point(px(this.sidebar_width()), theme::BAR);
+                let top = this.inside(window).origin + point(px(0.), theme::BAR);
+                let at = moved.event.position - top;
                 this.panes.layout.drag(line, at, room);
                 cx.notify();
             }),
@@ -706,33 +706,23 @@ impl App {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let (here, room) = (self.unsent.here(), self.room(window));
+        let room = self.room(window);
         let places = self.panes.layout.places(room);
         let lines = self.panes.layout.lines(room);
-        let panes = places
-            .iter()
-            .map(|(run, place)| self.render_pane(run, *place, signed_in, cx));
-        let panes: Vec<AnyElement> = panes.collect();
-        // Over the lines round it, so that nothing moves.
-        let edge = |(run, place): &(Option<RunId>, Bounds<Pixels>)| {
-            let asks = self.listed_run(run).is_some_and(|run| run.asks);
-            let color = match (asks, *run == here) {
-                (true, true) => theme.warning,
-                (true, false) => theme.warning.opacity(0.5),
-                (false, true) => theme.ring,
-                (false, false) => return None,
+        let panes = places.iter().map(|(run, place)| {
+            // Those at the lower corners of the sheet are as round there.
+            let low = place.bottom() > room.height - px(1.);
+            let round = |there: bool| match low && there {
+                true => theme.radius_lg - px(1.),
+                false => px(0.),
             };
-            let line = |there: bool| px(f32::from(there));
-            let first = point(line(place.left() > px(0.)), line(place.top() > px(0.)));
-            let last = point(
-                line(place.right() < room.width),
-                line(place.bottom() < room.height),
+            let corners = (
+                round(place.left() < px(1.)),
+                round(place.right() > room.width - px(1.)),
             );
-            let place = Bounds::from_corners(place.origin - first, place.bottom_right() + last);
-            Some(placed(place).border_1().border_color(color))
-        };
-        let (used, others): (Vec<_>, Vec<_>) = places.iter().partition(|(run, _)| *run == here);
-        let edges: Vec<Div> = others.into_iter().chain(used).filter_map(edge).collect();
+            self.render_pane(run, *place, corners, signed_in, cx)
+        });
+        let panes: Vec<AnyElement> = panes.collect();
         let holds = lines.iter().enumerate().map(|(at, (line, place))| {
             let (beside, cursor) = match line {
                 Line::Beside(_) => (point(HOLD, px(0.)), CursorStyle::ResizeColumn),
@@ -755,15 +745,18 @@ impl App {
                     .iter()
                     .map(|(_, place)| placed(*place).bg(theme.border)),
             )
-            .children(edges)
             .children(holds)
             .into_any_element()
     }
 
+    /// The pane of `run`. The one in use is on the sheet with its name lit,
+    /// and the others are on the desk. `corners` is how round it is at its
+    /// lower left and right.
     fn render_pane(
         &self,
         run: &Option<RunId>,
         place: Bounds<Pixels>,
+        corners: (Pixels, Pixels),
         signed_in: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -809,12 +802,16 @@ impl App {
             .min_h_0()
             .justify_end()
             .overflow_hidden()
-            .children(problem.map(|problem| problem.px_4()))
+            .children(problem.map(|problem| problem.px(SIDE)))
             .when(!notes.is_empty(), |this| {
-                this.child(v_flex().px_4().py_2().gap_2().children(notes))
+                this.child(v_flex().px(SIDE).py_2().gap_2().children(notes))
             })
             .children(queue)
-            .child(self.render_line(run, here, signed_in, cx));
+            .child(
+                self.render_line(run, here, signed_in, cx)
+                    .rounded_bl(corners.0)
+                    .rounded_br(corners.1),
+            );
         let body = v_flex()
             .id("body")
             .relative()
@@ -846,6 +843,9 @@ impl App {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .rounded_bl(corners.0)
+            .rounded_br(corners.1)
+            .when(!here, |this| this.bg(cx.theme().sidebar))
             .child(self.render_head(run, here, place.size.width, cx))
             .child(body)
             .test_support()
@@ -883,7 +883,8 @@ impl App {
     }
 
     /// The name of a pane, with how its run is, what it changed and for how
-    /// long it has worked, which under the mouse is what can be done with it.
+    /// long it has worked, and what can be done with it. One that waits for
+    /// the user while they are in another is seen from across the room.
     fn render_head(
         &self,
         run: &Option<RunId>,
@@ -896,7 +897,10 @@ impl App {
         let asks = listed.is_some_and(|run| run.asks);
         let moved = listed.is_some_and(|run| run.status == Status::Moved);
         let mark = listed.filter(|_| !moved);
-        let mark = mark.and_then(|run| status_mark(run, cx));
+        let mark = match mark.and_then(|run| status_mark(run, cx)) {
+            None if run.is_none() => Some(theme::icon(Extra::SquarePen, cx).into_any_element()),
+            mark => mark,
+        };
         let left = listed.filter(|run| !run.commands.is_empty()).map(|run| {
             let words = SharedString::from(format!("Still running: {}", run.commands.join(" · ")));
             div()
@@ -928,7 +932,7 @@ impl App {
             Button::new(id)
                 .ghost()
                 .xsmall()
-                .size(px(24.))
+                .size(px(22.))
                 .icon(theme::icon(icon, cx))
         };
         let zoom = button("zoom", Icon::new(Extra::Maximize2))
@@ -948,47 +952,37 @@ impl App {
                     this.focus_again(window, cx);
                 }
             }));
-        let aside = h_flex()
-            .relative()
+        // Seen from across the room.
+        let time = time.map(|time| match asks {
+            true => theme::chip("Needs you", theme.warning_foreground, cx)
+                .bg(theme.warning)
+                .font_medium(),
+            false => theme::note(cx).flex_none().child(time),
+        });
+        let does = h_flex()
             .flex_none()
-            .h_full()
-            .min_w(px(44.))
-            .justify_end()
-            .child(
-                theme::note(cx)
-                    .group_hover("head", |this| this.invisible())
-                    .children(time),
-            )
-            .child(
-                h_flex()
-                    .absolute()
-                    .right(px(-6.))
-                    .h_full()
-                    .gap(px(2.))
-                    .invisible()
-                    .group_hover("head", |this| this.visible())
-                    // A click on these is not one on the name.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(zoom)
-                    .child(close),
-            );
+            // Their signs, and not their edges, end where all else does.
+            .mr(px(-5.))
+            // A click on these is not one on the name.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(wide >= COUNTS, |this| this.child(zoom))
+            .child(close);
         let (app, managed) = (cx.entity().downgrade(), run.clone());
         let fixed = listed.is_some_and(|run| run.plain || run.coordinator);
         h_flex()
             .id("head")
-            .group("head")
             .flex_none()
             .w_full()
             .h(HEAD)
             .px(SIDE)
-            .gap_2()
-            .bg(match (asks, here) {
-                (true, _) => theme.warning.opacity(0.07),
-                (false, true) => theme.accent,
-                (false, false) => theme.sidebar,
+            .gap(px(8.))
+            .map(|this| match (here, asks) {
+                (true, _) => this.bg(theme.accent),
+                (false, true) => this.bg(theme.warning.opacity(0.1)),
+                (false, false) => this,
             })
-            .text_size(px(13.))
-            .text_color(match asks || here {
+            .text_sm()
+            .text_color(match here || asks {
                 true => theme.foreground,
                 false => theme.sidebar_foreground,
             })
@@ -1004,12 +998,15 @@ impl App {
                     this.zoom_in(cx);
                 }
             }))
-            .child(div().flex_none().w(MARK).children(mark))
+            .child(tool::mark(mark.unwrap_or_else(|| Empty.into_any_element())))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_medium()
+                    .map(|this| match here {
+                        true => this.font_semibold(),
+                        false => this.font_medium(),
+                    })
                     .child(title(listed)),
             )
             .when(
@@ -1021,8 +1018,9 @@ impl App {
             })
             .children(left)
             .child(div().flex_1())
-            .children(lines.map(|(added, removed)| crate::tool::counts(added, removed, cx)))
-            .child(aside)
+            .children(lines.map(|(added, removed)| tool::counts(added, removed, cx)))
+            .children(time)
+            .child(does)
             .context_menu(move |menu, _, _| {
                 let to = |act: fn(&mut App, &Option<RunId>, &mut Window, &mut Context<App>)| {
                     let (app, run) = (app.clone(), managed.clone());
@@ -1058,15 +1056,18 @@ impl App {
                 .id(SharedString::from(format!("show-{}", run.id.id)))
                 .role(Role::Button)
                 .aria_label(format!("Show {} here", run.title))
+                .when(here, |this| this.tab_index(0))
                 .w_full()
                 .h(px(28.))
-                .px_2()
-                .gap_2()
+                .px(px(7.))
+                .gap(px(8.))
                 .rounded(theme.radius)
-                .text_size(px(13.))
+                .border_1()
+                .border_color(transparent_black())
+                .text_sm()
                 .text_color(theme.sidebar_foreground)
-                .cursor_pointer()
                 .hover(|this| this.bg(theme.list_hover).text_color(theme.foreground))
+                .focus_visible(|this| this.border_color(theme.ring))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show(Some(id.clone()), window, cx);
                 }))
@@ -1086,12 +1087,13 @@ impl App {
                     .w_full()
                     .px(SIDE - px(8.))
                     .py(px(16.))
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .px_2()
-                            .pb_1()
+                            .px(px(8.))
+                            .pb(px(4.))
                             .text_size(px(15.))
+                            .line_height(px(22.))
                             .font_semibold()
                             .child("What should get done?"),
                     )
@@ -1102,7 +1104,8 @@ impl App {
                             .children(model.into_iter().flatten().flatten()),
                     )
                     .when(!runs.is_empty(), |this| {
-                        this.child(theme::note(cx).px_2().pt_3().child("Or show one here"))
+                        let or = theme::label("Or show one here", cx);
+                        this.child(or.px(px(8.)).pt(px(12.)).pb(px(2.)))
                             .children(runs)
                     }),
             )
@@ -1127,7 +1130,7 @@ impl App {
             .justify_center()
             .border_t_1()
             .border_color(theme.border)
-            .when(here, |this| this.bg(theme.sidebar));
+            .when(here, |this| this.bg(theme.group_box));
         let note = |words: &'static str| {
             h_flex()
                 .px(SIDE)
@@ -1195,18 +1198,19 @@ impl App {
             line.child(h_flex().pl(SIDE).children(self.render_model(cx)))
         })
         // In line with the text under them.
-        .children(attached.map(|images| images.pl(SIDE + MARK + px(8.)).pt_2()))
+        .children(attached.map(|images| images.pl(SIDE + LANE).pt(px(8.))))
         .child(
             h_flex()
                 .w_full()
                 .pl(SIDE)
-                .pr_2()
+                .pr(px(8.))
                 .items_end()
                 .child(
                     div()
                         .flex_none()
                         .self_start()
-                        .w(MARK - px(2.))
+                        // The field keeps its text this far from its own edge.
+                        .w(LANE - px(10.))
                         .pt(px(8.))
                         .text_sm()
                         .line_height(rems(1.25))
@@ -1346,22 +1350,12 @@ impl App {
     /// What the Settings window has on panes: whether the user wants them,
     /// and their keys.
     pub(crate) fn render_panes_settings(&self, cx: &mut Context<Self>) -> Div {
-        let border = cx.theme().border;
         let (on, ctrl_b) = (self.panes.on, self.panes.ctrl_b);
         let row = |name: &'static str, about: &'static str, switch: Switch| {
-            let what = v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap(px(3.))
-                .child(div().text_sm().font_medium().child(name))
-                .child(theme::note(cx).line_height(px(17.)).child(about));
-            h_flex()
-                .items_start()
-                .gap(px(18.))
-                .px(px(14.))
-                .py(px(12.))
-                .child(what)
-                .child(switch.mt(px(2.)).accessibility_label(name))
+            settings::row()
+                .gap(px(16.))
+                .child(settings::words(name, about, cx))
+                .child(switch.small().accessibility_label(name))
         };
         let wanted = row(
             "Show runs side by side",
@@ -1387,17 +1381,26 @@ impl App {
             .into_iter()
             .filter(|(_, own, _)| ctrl_b || !own.is_empty());
         let keys = keys.map(|(what, own, tmux)| {
-            let key = |key: &'static str| theme::note(cx).flex_none().w(px(84.)).child(key);
+            // One after the other, in tmux's.
+            let keys = |keys: &[&'static str]| {
+                let keys = keys.iter().filter(|key| !key.is_empty());
+                let keys = keys.map(|key| Kbd::label(*key).outline().text_size(theme::SMALL));
+                h_flex()
+                    .flex_none()
+                    .w(px(92.))
+                    .justify_end()
+                    .gap(px(4.))
+                    .children(keys)
+            };
+            let tmux: Vec<&str> = tmux.split(' ').collect();
             h_flex()
-                .gap_3()
+                .min_h(px(36.))
+                .gap(px(12.))
                 .px(px(14.))
-                .py(px(7.))
-                .border_t_1()
-                .border_color(border)
-                .text_size(px(13.))
+                .text_sm()
                 .child(div().flex_1().min_w_0().child(what))
-                .child(key(own))
-                .when(ctrl_b, |this| this.child(key(tmux)))
+                .child(keys(&[own]))
+                .when(ctrl_b, |this| this.child(keys(&tmux)))
         });
         let mouse = "⌘-click a run in the list to open it beside the others. Drag the line \
                      between two panes to make one larger, and double-click the name of one to \
@@ -1408,15 +1411,16 @@ impl App {
             None,
             cx,
         )
-        .child(settings::boxed(cx).child(wanted).when(on, |this| {
-            this.child(tmux.border_t_1().border_color(border))
-        }))
+        .child(settings::rows(
+            [wanted].into_iter().chain(on.then_some(tmux)),
+            cx,
+        ))
         .when(on, |this| {
             this.child(
-                settings::boxed(cx).children(
-                    keys.enumerate()
-                        .map(|(at, row)| row.when(at == 0, |row| row.border_t_0())),
-                ),
+                v_flex()
+                    .gap(px(8.))
+                    .child(theme::label("Keys", cx))
+                    .child(settings::rows(keys, cx)),
             )
             .child(theme::note(cx).line_height(px(17.)).child(mouse))
         })

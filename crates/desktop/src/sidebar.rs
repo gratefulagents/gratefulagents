@@ -1,9 +1,11 @@
-//! The left side of the window: where to go, and the runs by project.
+//! The left side of the window: where to go, and the runs by project. Its rows
+//! are all set alike: a mark in a lane of its own, right under the window's
+//! red button, and then the name, so both can be read down at a glance.
 
 use std::rc::Rc;
 
 use gpui_kit::assets::IconName as Extra;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::sidebar::{
     Sidebar, SidebarCollapsible, SidebarItem, SidebarMenu, SidebarMenuItem,
@@ -18,7 +20,7 @@ use gpui_kit::*;
 use runner_core::project::Listing;
 use service::Status;
 
-use crate::app::{App, FindRun, NewRun, ToggleSidebar};
+use crate::app::{App, FindRun, NewRun, ToggleSidebar, at_work};
 use crate::projects::Catalog;
 use crate::runs::{Listed, Place};
 use crate::theme::{self, Spinner};
@@ -27,6 +29,20 @@ use crate::{manage, panes, settings};
 /// How many runs of a folder are listed at first, and how many more at a time.
 const FEW: usize = 6;
 const MORE: usize = 20;
+
+/// The lane of the marks.
+const LANE: Pixels = px(16.);
+/// From the edge of a row to its mark, from that to the name, and from what is
+/// at the end to the other edge.
+const GAP: Pixels = px(6.);
+/// The column of times at the end, and how wide it is where a word is in it.
+const TIME: Pixels = px(27.);
+const WORD: Pixels = px(40.);
+/// The column before it, of the sign of a run in a copy.
+const COPY: Pixels = px(12.);
+/// The room between two rows, each as high as the kit makes it: 28 points from
+/// one to the next.
+const BETWEEN: Pixels = px(1.75);
 
 /// Unsaved folders and repositories still open just like projects.
 struct Project<'a> {
@@ -198,11 +214,91 @@ pub fn signs(run: &Listed, now: i64, cx: &gpui_kit::App) -> Div {
 
 type Draw = Rc<dyn Fn(&mut Window, &mut gpui_kit::App) -> AnyElement>;
 
-/// One folder's runs in the sidebar, under its name.
+/// What stands before the name of a run: how it is, or that there is something
+/// new to read in it. One that is over and read needs no mark.
+pub fn mark(run: &Listed, cx: &gpui_kit::App) -> Option<AnyElement> {
+    if run.status != Status::Moved
+        && let Some(mark) = status_mark(run, cx)
+    {
+        return Some(mark);
+    }
+    if run.unread {
+        let words = "Not read yet";
+        let mark = h_flex()
+            .id("unread")
+            .role(Role::Status)
+            .aria_label(words)
+            .size(px(14.))
+            .justify_center()
+            .tooltip(move |window, cx| Tooltip::new(words).build(window, cx))
+            .child(theme::dot(cx.theme().foreground));
+        return Some(mark.into_any_element());
+    }
+    run.coordinator
+        .then(|| theme::icon(Extra::MessagesSquare, cx).into_any_element())
+}
+
+/// The lane, with `mark` in it if there is one.
+fn lane(mark: Option<AnyElement>) -> Div {
+    h_flex().flex_none().w(LANE).justify_center().children(mark)
+}
+
+/// How the name in a row is set, beside the lane and with `end` left for what
+/// is after it. It has a color of its own: with the kit's, one that was clicked
+/// stays as it is under the mouse until something else draws it again.
+fn name(bright: bool, end: Pixels, cx: &gpui_kit::App) -> StyleRefinement {
+    let theme = cx.theme();
+    StyleRefinement::default()
+        .pl(LANE + GAP)
+        .pr(end)
+        .text_color(match bright {
+            true => theme.sidebar_accent_foreground,
+            false => theme.sidebar_foreground,
+        })
+}
+
+fn rows(items: impl IntoIterator<Item = SidebarMenuItem>) -> SidebarMenu {
+    SidebarMenu::new().gap(BETWEEN).children(items)
+}
+
+/// The row that leads to a place, and the keys that do. `here` is whether the
+/// window shows it.
+fn way(
+    to: &'static str,
+    icon: Icon,
+    here: bool,
+    keys: Option<Kbd>,
+    cx: &gpui_kit::App,
+) -> SidebarMenuItem {
+    SidebarMenuItem::new(to)
+        .active(here)
+        .px(GAP)
+        .label_style(name(here, px(0.), cx).font_normal())
+        .suffix(move |_, cx| {
+            let theme = cx.theme();
+            let icon = icon.clone().size(px(14.)).text_color(match here {
+                true => theme.sidebar_accent_foreground,
+                false => theme.muted_foreground,
+            });
+            let keys = keys.clone().map(|keys| keys.appearance(false));
+            h_flex()
+                .absolute()
+                .inset_0()
+                .justify_between()
+                .child(lane(Some(icon.into_any_element())))
+                .child(theme::note(cx).children(keys))
+        })
+}
+
+/// Rows that are scrolled together: one project's runs under its name, or the
+/// places over them all.
 #[derive(Clone)]
 struct Group {
-    heading: Draw,
+    heading: Option<Draw>,
     menu: Option<SidebarMenu>,
+    /// The room over it. The list leaves some over its first that it has no
+    /// use for.
+    over: Pixels,
 }
 
 impl Collapsible for Group {
@@ -225,8 +321,9 @@ impl SidebarItem for Group {
         let id = id.into();
         v_flex()
             .id(id.clone())
-            .pb(px(14.))
-            .child((self.heading)(window, cx))
+            .mt(self.over)
+            .gap(BETWEEN)
+            .children(self.heading.map(|heading| heading(window, cx)))
             .children(self.menu.map(|menu| {
                 SidebarItem::render(menu, format!("{id}-runs"), window, cx).into_any_element()
             }))
@@ -243,7 +340,9 @@ impl App {
         let shown = shown.filter(|_| self.page.is_none());
         let opened = self.open_project(cx);
         let now = now();
-        let groups: Vec<Group> = projects(&self.list, &self.projects)
+        // Whether runs are listed right over the next project.
+        let mut under_runs = false;
+        let projects: Vec<Group> = projects(&self.list, &self.projects)
             .into_iter()
             .map(|project| {
                 let key = SharedString::from(self.project_key(project.place, &project.key));
@@ -278,26 +377,40 @@ impl App {
                     items.push(
                         SidebarMenuItem::new(format!("Show more ({left})"))
                             .id("more")
-                            .text_color(cx.theme().muted_foreground)
+                            .px(GAP)
+                            .label_style(
+                                name(false, px(0.), cx).text_color(cx.theme().muted_foreground),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 *this.listed_more.entry(key.clone()).or_insert(FEW) += MORE;
                                 cx.notify();
                             })),
                     );
                 }
+                let over = match std::mem::replace(&mut under_runs, !folded && !items.is_empty()) {
+                    true => px(12.),
+                    false => BETWEEN,
+                };
                 Group {
-                    heading: self.render_project(&project, key, folded, here, cx),
-                    menu: (!folded).then(|| SidebarMenu::new().gap(px(1.)).children(items)),
+                    heading: Some(self.render_project(&project, key, folded, here, cx)),
+                    menu: under_runs.then(|| rows(items)),
+                    over,
                 }
             })
             .collect();
-        let none = groups.is_empty();
+        let none = projects.is_empty();
+        let groups = [
+            self.render_places(cx),
+            self.render_projects_heading(none, cx),
+        ];
         Sidebar::new("runs")
             .collapsible(SidebarCollapsible::Offcanvas)
             .collapsed(self.sidebar_hidden)
             .w(theme::SIDEBAR)
-            .header(self.render_places(none, window, cx))
+            .border_r_0()
+            .header(self.render_top(window, cx))
             .children(groups)
+            .children(projects)
             .footer(self.render_account(cx))
     }
 
@@ -309,40 +422,48 @@ impl App {
         cx: &mut Context<Self>,
     ) -> SidebarMenuItem {
         let id = run.id.clone();
-        let asking = run.asks;
         let how = match status_words(run) {
             Some(words) => format!("{}, {words}", run.title),
             None => run.title.clone(),
         };
-        let marked = run.clone();
         // Neither has a checkout that could go elsewhere.
         let fixed = run.plain || run.coordinator;
         let (app, managed) = (cx.entity().downgrade(), run.id.clone());
-        let theme = cx.theme();
         let several = self.panes.on;
-        // A thin line marks those in a pane.
-        let there = self.panes.layout.count() > 1 && self.page.is_none();
-        let there = there && self.panes.layout.has(&Some(id.clone()));
-        let line = match active {
-            true => theme.foreground,
-            false => theme.ring.opacity(0.6),
+        // Those in the other panes are marked too, more faintly.
+        let beside = self.panes.layout.count() > 1 && self.page.is_none();
+        let beside = beside && !active && self.panes.layout.has(&Some(id.clone()));
+        // One at work has no time: it is now.
+        let time = match run.status {
+            Status::Moved => Some("moved".into()),
+            _ if at_work(run) => None,
+            _ => Some(SharedString::from(ago(run.updated_at, now))),
         };
+        let column = match run.status {
+            Status::Moved => WORD,
+            _ => TIME,
+        };
+        let copied = run.worktree.is_some();
+        let end = match (&time, copied) {
+            (None, false) => px(0.),
+            (_, false) => column + GAP,
+            (_, true) => column + GAP + COPY + GAP,
+        };
+        // What the user has not seen stands out, whether it asks or is done.
+        let new = run.asks || run.unread;
+        let label = name(active || beside || new, end, cx).font_weight(match new {
+            true => FontWeight::MEDIUM,
+            false => FontWeight::NORMAL,
+        });
+        let marked = run.clone();
         SidebarMenuItem::new(run.title.clone())
             .id(SharedString::from(run.id.id.clone()))
             .accessibility_label(how)
             .active(active)
-            .when(run.coordinator, |this| {
-                this.icon(Icon::new(Extra::MessagesSquare).xsmall())
-            })
-            .when(asking, |this| {
-                this.text_color(theme.sidebar_accent_foreground)
-            })
-            .when(there, |this| {
-                this.border_l_2()
-                    .border_color(line)
-                    .rounded_l_none()
-                    // With it, the name is as far in as the others.
-                    .pl(px(5.5))
+            .px(GAP)
+            .label_style(label)
+            .when(beside, |this| {
+                this.bg(cx.theme().sidebar_accent.opacity(0.5))
             })
             .on_click(cx.listener(move |this, click: &ClickEvent, window, cx| {
                 match several && click.modifiers().platform {
@@ -357,11 +478,31 @@ impl App {
                 };
                 manage::run_menu(menu, &app, &managed, fixed)
             })
-            .suffix(move |_, cx| signs(&marked, now, cx))
+            // Over the whole row, so that each part has its own column.
+            .suffix(move |_, cx| {
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .gap(GAP)
+                    .child(lane(mark(&marked, cx)))
+                    .child(div().flex_1())
+                    .when(copied, |this| {
+                        this.child(div().flex_none().w(COPY).child(copy_mark(cx)))
+                    })
+                    .child(
+                        theme::note(cx)
+                            .flex_none()
+                            .w(column)
+                            .text_right()
+                            .whitespace_nowrap()
+                            .children(time.clone()),
+                    )
+            })
     }
 
-    /// Open a project, fold its runs away or start another one in it. `here`
-    /// is whether its page is what the window shows.
+    /// A project: its name opens it, the mark before that folds its runs away,
+    /// and another one is started at the end. `here` is whether its page is
+    /// what the window shows.
     fn render_project(
         &self,
         project: &Project,
@@ -398,12 +539,17 @@ impl App {
             .map(|run| run.id.clone());
         let opens = open.is_some() || listing.is_some();
         let no_runs = project.runs.is_empty();
-        // What is folded away must not hide that a run waits for the user.
-        let waiting = project.runs.iter().filter(|run| run.asks).count();
-        let waiting = (folded && waiting > 0).then(|| match waiting {
+        // What is folded away must not hide that a run needs the user, works
+        // or has something new to read: the most pressing one is marked here.
+        let runs = project.runs.iter().copied().filter(|_| folded);
+        let asking = runs.clone().filter(|run| run.asks).count();
+        let pressing = runs.filter(|run| at_work(run) || run.unread);
+        let pressing = pressing.max_by_key(|run| (run.asks, at_work(run)));
+        let pressing = pressing.cloned();
+        let waiting = match asking {
             1 => SharedString::from("1 run needs you"),
-            _ => format!("{waiting} runs need you").into(),
-        });
+            _ => format!("{asking} runs need you").into(),
+        };
         let (runs, new, hint) = match folder {
             Some(None) => (
                 "Runs without a folder".into(),
@@ -424,8 +570,7 @@ impl App {
             let (show, open) = (app.clone(), open.clone());
             let listing = listing.clone();
             let (key, folder, full) = (key.clone(), folder.clone(), full.clone());
-            let waiting = waiting.clone();
-            // A project can be opened, so its name reads as one of the places.
+            // Without a folder there is nothing to open.
             let color = match (here, opens) {
                 (true, _) => theme.sidebar_accent_foreground,
                 (false, true) => theme.sidebar_foreground,
@@ -441,40 +586,46 @@ impl App {
                 })
                 .ok();
             };
-            h_flex()
-                .group("project")
-                .h(px(26.))
-                .w_full()
-                .pr_2()
-                .gap_1()
-                .rounded(theme.radius)
-                .when(here, |row| row.bg(theme.sidebar_accent))
-                .when(no_runs, |row| {
-                    let icon = match place {
-                        Place::Cloud => settings::cloud_icon(),
-                        Place::Here => Icon::new(IconName::Folder),
-                    };
-                    row.child(div().px_1().child(theme::icon(icon, cx)))
-                })
-                .when(opens && !no_runs, |row| {
-                    row.child(
-                        Button::new(SharedString::from(format!("fold-{key}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(if folded {
-                                IconName::ChevronRight
-                            } else {
-                                IconName::ChevronDown
-                            })
-                            .accessibility_label(runs.clone())
-                            .tooltip(if folded { "Show runs" } else { "Hide runs" })
-                            .on_click(collapse.clone()),
-                    )
-                })
-                .child(
-                    Button::new(SharedString::from(format!("project-{key}")))
-                        .ghost()
+            let sign = match (no_runs, place) {
+                (true, Place::Cloud) => settings::cloud_icon(),
+                (true, Place::Here) => Icon::new(IconName::Folder),
+                (false, _) if folded => Icon::new(IconName::ChevronRight),
+                (false, _) => Icon::new(IconName::ChevronDown),
+            };
+            let sign = theme::icon(sign, cx);
+            let (sign, fold) = match no_runs || !opens {
+                true => (Some(lane(Some(sign.into_any_element()))), None),
+                // Wider than the lane, to be easy to hit.
+                false => {
+                    let fold = Button::new(SharedString::from(format!("fold-{key}")))
+                        .custom(ButtonCustomVariant::new(cx).hover(theme.accent))
                         .xsmall()
+                        .w(LANE + px(8.))
+                        .h(px(22.))
+                        .ml(px(-4.))
+                        .mr(px(-4.))
+                        .icon(sign)
+                        .accessibility_label(runs.clone())
+                        .aria_expanded(!folded)
+                        .tooltip(if folded { "Show runs" } else { "Hide runs" })
+                        .on_click(collapse.clone());
+                    (None, Some(fold))
+                }
+            };
+            h_flex()
+                .h_7()
+                .w_full()
+                .pl(GAP)
+                .rounded(theme.radius)
+                .map(|row| match here {
+                    true => row.bg(theme.sidebar_accent),
+                    false => row.hover(|row| row.bg(theme.list_hover)),
+                })
+                .children(fold)
+                .child(
+                    // The row shows that the mouse is over it.
+                    Button::new(SharedString::from(format!("project-{key}")))
+                        .custom(ButtonCustomVariant::new(cx))
                         .accessibility_label(if opens {
                             SharedString::from(format!("Open project: {name}"))
                         } else {
@@ -483,7 +634,7 @@ impl App {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .px(px(2.))
+                        .px_0()
                         .tooltip(full.clone())
                         .on_click(move |click, window, cx| {
                             if let Some(saved) = &listing {
@@ -501,178 +652,166 @@ impl App {
                             }
                         })
                         .child(
-                            div()
-                                .flex_1()
+                            h_flex()
+                                .w_full()
                                 .min_w_0()
-                                .truncate()
+                                .gap(GAP)
                                 .text_size(theme::SMALL)
                                 .text_color(color)
-                                .when(opens, |this| this.font_medium())
-                                .child(name.clone()),
-                        )
-                        .when(folded && folder == Some(None), |this| {
-                            this.child(Icon::new(IconName::ChevronRight).xsmall())
-                        }),
+                                .font_medium()
+                                .map(|this| match sign {
+                                    Some(sign) => this.child(sign),
+                                    None => this.pl(GAP),
+                                })
+                                .child(div().min_w_0().truncate().child(name.clone()))
+                                .when(place == Place::Cloud && !no_runs, |this| {
+                                    this.child(settings::cloud_mark(cx))
+                                }),
+                        ),
                 )
-                .children(waiting.map(|words| {
-                    let label = words.clone();
-                    div()
+                .children(pressing.as_ref().map(|run| {
+                    h_flex()
                         .id(SharedString::from(format!("waiting-{key}")))
                         .flex_none()
-                        .role(Role::Status)
-                        .aria_label(label)
-                        .tooltip(move |window, cx| Tooltip::new(words.clone()).build(window, cx))
-                        .child(theme::dot(theme.warning))
+                        .pl(GAP)
+                        .when(asking > 1, |this| {
+                            let many = theme::note(cx).child(asking.to_string());
+                            this.child(many.text_color(theme.sidebar_accent_foreground))
+                        })
+                        .child(lane(mark(run, cx)))
+                        .when(asking > 0, |this| {
+                            this.role(Role::Status).aria_label(waiting.clone())
+                        })
                 }))
+                // Without the button, the mark stands where it would.
+                .when(folder.is_none(), |row| row.pr(px(4.)))
                 .children(folder.map(|folder| {
-                    div()
-                        .invisible()
-                        .group_hover("project", |this| this.visible())
-                        .child(
-                            Button::new(SharedString::from(format!("new-in-{name}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Plus)
-                                .accessibility_label(new.clone())
-                                .tooltip(hint)
-                                .on_click(move |_, window, cx| {
-                                    let folder = folder.clone();
-                                    start
-                                        .update(cx, |this, cx| {
-                                            this.start_in(folder, window, cx);
-                                        })
-                                        .ok();
-                                }),
+                    Button::new(SharedString::from(format!("new-in-{name}")))
+                        .ghost()
+                        .small()
+                        // Each project has one, so it is quieter than the one
+                        // over them all.
+                        .icon(
+                            Icon::new(IconName::Plus)
+                                .text_color(theme.muted_foreground.opacity(0.75)),
                         )
+                        .accessibility_label(new.clone())
+                        .tooltip(hint)
+                        .on_click(move |_, window, cx| {
+                            let folder = folder.clone();
+                            start
+                                .update(cx, |this, cx| {
+                                    this.start_in(folder, window, cx);
+                                })
+                                .ok();
+                        })
                 }))
                 .into_any_element()
         })
     }
 
-    /// The top of the sidebar: finding a run, and where else to go.
-    fn render_places(&self, none: bool, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let theme = cx.theme().clone();
-        let page = self.page.as_ref().map(|(page, _)| *page);
-        let hint = |action: &dyn Action, window: &Window| {
-            let hint = Kbd::binding_for_action(action, None, window);
-            hint.map(|hint| {
-                div()
-                    .text_color(theme.muted_foreground)
-                    .child(hint.appearance(false))
-            })
-        };
-        let home = self.shown.is_none() && page.is_none();
-        let new_run = Kbd::binding_for_action(&NewRun, None, window);
-        let nav = SidebarMenu::new()
-            .gap(px(1.))
-            .child(
-                SidebarMenuItem::new("New run")
-                    .id("new-run")
-                    .icon(Icon::new(Extra::SquarePen).small())
-                    .active(home)
-                    .on_click(cx.listener(|this, _, window, cx| this.new_run(window, cx)))
-                    .suffix(move |_, cx| {
-                        let hint = new_run.clone().map(|hint| hint.appearance(false));
-                        theme::note(cx).children(hint)
-                    }),
-            )
-            .child(
-                SidebarMenuItem::new("Automations")
-                    .id("automations")
-                    .icon(Icon::new(Extra::Clock).small())
-                    .active(page == Some("Automations"))
-                    .on_click(cx.listener(|this, _, window, cx| this.show_automations(window, cx))),
-            )
-            .child(
-                SidebarMenuItem::new("Plugins")
-                    .id("plugins")
-                    .icon(Icon::new(Extra::Plug).small())
-                    .active(page == Some("Plugins"))
-                    .on_click(cx.listener(|this, _, window, cx| this.show_plugins(window, cx))),
-            )
-            .child(
-                SidebarMenuItem::new("Cloud")
-                    .id("cloud")
-                    .icon(settings::cloud_icon().small())
-                    .active(page == Some("Cloud"))
-                    .on_click(cx.listener(|this, _, window, cx| this.show_cloud(window, cx))),
-            );
-        let find = h_flex()
-            .id("find")
-            .role(Role::Button)
-            .aria_label("Find a run")
-            .tab_index(0)
-            .w_full()
-            .h(px(28.))
-            .px_2()
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|this| this.border_color(theme.input))
-            .focus_visible(|this| this.border_color(theme.ring))
-            .on_click(cx.listener(|this, _, window, cx| this.find_run(window, cx)))
-            .child(Icon::new(IconName::Search).xsmall())
-            .child(div().flex_1().child("Find a run"))
-            .children(hint(&FindRun, window));
+    /// What stays at the top of the sidebar: finding a run, beside the
+    /// window's own buttons, and starting one.
+    fn render_top(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let home = self.shown.is_none() && self.page.is_none();
+        let keys = Kbd::binding_for_action(&NewRun, None, window);
+        let new = way("New run", Icon::new(Extra::SquarePen), home, keys, cx)
+            .id("new-run")
+            .on_click(cx.listener(|this, _, window, cx| this.new_run(window, cx)));
+        let find = Button::new("find")
+            .ghost()
+            .small()
+            .icon(theme::icon(IconName::Search, cx))
+            .accessibility_label("Find a run")
+            .tooltip_with_action("Find a run", &FindRun, None)
+            .on_click(cx.listener(|this, _, window, cx| this.find_run(window, cx)));
         v_flex()
             .w_full()
             .mt(rems(-0.75))
             .child(
-                // Beside the window's own buttons.
                 TitleBar::new()
                     .window_controls(false)
-                    .h(theme::BAR)
+                    .h(theme::TOP + theme::BAR)
+                    .pt(theme::TOP)
                     .mx(rems(-0.75))
                     .border_b_0()
-                    .bg(theme.sidebar)
+                    .bg(cx.theme().sidebar)
                     .child(
                         h_flex()
                             .w_full()
                             .justify_end()
-                            .pr_2()
+                            .gap(px(4.))
+                            .pr(rems(0.75))
+                            .child(find)
                             .child(self.render_toggle(cx)),
                     ),
             )
-            .child(find)
-            .child(
-                div()
-                    .pt(px(10.))
-                    .child(SidebarItem::render(nav, "places", window, cx)),
-            )
-            .child(
-                div()
-                    .mt(px(12.))
-                    .mx(rems(-0.75))
-                    .h_px()
-                    .bg(theme.sidebar_border),
-            )
-            .child(
-                h_flex()
-                    .pt_2()
-                    .pl_2()
-                    .pr_1()
-                    .justify_between()
-                    .child(theme::note(cx).font_medium().child("Projects"))
-                    .child(
-                        Button::new("new-project")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Plus)
-                            .accessibility_label("New project")
-                            .tooltip("New project")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.new_project(window, cx)),
-                            ),
-                    ),
-            )
-            .when(none, |this| {
-                this.child(theme::note(cx).pt_1().px_2().child("No runs yet"))
-            })
+            .child(SidebarItem::render(rows([new]), "new", window, cx))
+    }
+
+    /// Where else to go. It is scrolled with the runs, to leave them the room.
+    fn render_places(&self, cx: &mut Context<Self>) -> Group {
+        let page = self.page.as_ref().map(|(page, _)| *page);
+        let places = [
+            ("Automations", Icon::new(Extra::Clock)),
+            ("Plugins", Icon::new(Extra::Plug)),
+            ("Cloud", settings::cloud_icon()),
+        ];
+        let [automations, plugins, cloud] =
+            places.map(|(to, icon)| way(to, icon, page == Some(to), None, cx));
+        let places = [
+            automations
+                .id("automations")
+                .on_click(cx.listener(|this, _, window, cx| this.show_automations(window, cx))),
+            plugins
+                .id("plugins")
+                .on_click(cx.listener(|this, _, window, cx| this.show_plugins(window, cx))),
+            cloud
+                .id("cloud")
+                .on_click(cx.listener(|this, _, window, cx| this.show_cloud(window, cx))),
+        ];
+        Group {
+            heading: None,
+            menu: Some(rows(places)),
+            // Where the kit's list would leave some room.
+            over: BETWEEN - px(11.25),
+        }
+    }
+
+    /// What the runs are listed by, and that there are `none` yet.
+    fn render_projects_heading(&self, none: bool, cx: &mut Context<Self>) -> Group {
+        let app = cx.weak_entity();
+        let heading: Draw = Rc::new(move |_, cx| {
+            let app = app.clone();
+            let new = Button::new("new-project")
+                .ghost()
+                .small()
+                .icon(theme::icon(IconName::Plus, cx))
+                .accessibility_label("New project")
+                .tooltip("New project")
+                .on_click(move |_, window, cx| {
+                    app.update(cx, |this, cx| this.new_project(window, cx)).ok();
+                });
+            v_flex()
+                .pl(GAP)
+                .child(
+                    h_flex()
+                        .h_7()
+                        .justify_between()
+                        .child(theme::label("Projects", cx))
+                        .child(new),
+                )
+                .when(none, |this| {
+                    let words = "Your runs are listed here, by project.";
+                    this.child(theme::note(cx).pr(GAP).child(words))
+                })
+                .into_any_element()
+        });
+        Group {
+            heading: Some(heading),
+            menu: None,
+            over: px(14.),
+        }
     }
 
     /// The button that hides the sidebar, or shows it again.
@@ -725,7 +864,7 @@ impl App {
             .mb(rems(-0.75))
             .px(rems(0.75))
             .py(px(8.))
-            .gap_2()
+            .gap_1()
             .border_t_1()
             .border_color(cx.theme().sidebar_border)
             .children(settings::reach_line(&self.cloud, cx))
@@ -736,16 +875,27 @@ impl App {
                     .child(
                         Button::new("settings")
                             .ghost()
-                            .small()
-                            .icon(theme::icon(IconName::Settings, cx))
-                            .label("Settings")
+                            .h_7()
+                            .px(GAP)
+                            .accessibility_label("Settings")
                             .tooltip("Accounts and subscription usage  ⌘,")
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_settings(window, cx)),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap(GAP)
+                                    .text_color(cx.theme().sidebar_foreground)
+                                    .child(lane(Some(
+                                        theme::icon(IconName::Settings, cx)
+                                            .with_size(px(14.))
+                                            .into_any_element(),
+                                    )))
+                                    .child("Settings"),
                             ),
                     )
                     .child(
-                        h_flex().child(self.render_notices(cx)).child(
+                        h_flex().gap(px(4.)).child(self.render_notices(cx)).child(
                             Button::new("look")
                                 .ghost()
                                 .small()

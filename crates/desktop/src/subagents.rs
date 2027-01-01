@@ -7,13 +7,17 @@ pub use runner_core::told::subagents::*;
 
 use crate::theme::{self, Spinner};
 
-/// The sign of where one stands: waiting, at work, done, failed or ended.
+/// The sign of where one stands: waiting, at work, done, failed or ended. Only
+/// that of one at work has a color and moves, so it is found at a glance.
 pub fn glyph(state: &State, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let icon = |icon: Icon, color: Hsla| icon.xsmall().text_color(color).into_any_element();
     let sign = match state {
         State::Waiting => icon(Icon::new(Extra::CircleDashed), theme.muted_foreground),
-        State::Working => Spinner::new().xsmall().into_any_element(),
+        State::Working => div()
+            .text_color(theme.blue)
+            .child(Spinner::new().xsmall())
+            .into_any_element(),
         State::Done => icon(Icon::new(IconName::Check), theme.muted_foreground),
         State::Failed(_) => icon(Icon::new(IconName::CircleX), theme.danger),
         State::Ended(_) => icon(Icon::new(Extra::CircleStop), theme.muted_foreground),
@@ -44,7 +48,8 @@ pub fn told(told: &Told, cx: &App) -> Div {
         })
         .child(words)
         .children(told.code.clone().map(|code| {
-            let code = SharedString::from(code);
-            theme::mono(cx).min_w_0().truncate().child(code)
+            let code = theme::mono(cx).child(SharedString::from(code));
+            let code = code.min_w_0().truncate();
+            code.text_color(theme.muted_foreground)
         }))
 }

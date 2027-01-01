@@ -23,7 +23,10 @@ use crate::runs::Place;
 use crate::{picker, theme};
 
 const LIMIT: usize = 100;
-const ROW: Pixels = px(32.);
+const ROW: Pixels = px(30.);
+/// The room around them in their card, so that what is marked in a row keeps
+/// clear of its corners.
+const ROOM: Pixels = px(3.);
 const SHOWN: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -400,6 +403,9 @@ impl Chooser {
         let button = Button::new(SharedString::from(format!("repo-{id}")))
             .ghost()
             .xsmall()
+            // So that it ends where quiet words in other rows do.
+            .mr(px(-4.))
+            .text_color(cx.theme().muted_foreground)
             .label(shown.clone())
             .accessibility_label(format!("{} uses {shown}", channel.name))
             .dropdown_caret(true);
@@ -439,7 +445,7 @@ impl Chooser {
         };
         let mut label = h_flex()
             .w_full()
-            .gap_2()
+            .gap(px(8.))
             .children(icon.map(|icon| theme::icon(icon, cx)))
             .child(
                 div()
@@ -492,8 +498,9 @@ impl Chooser {
         let mut row = h_flex()
             .w_full()
             .h(ROW)
-            .px(px(10.))
-            .gap_2()
+            .px(px(9.))
+            .gap(px(8.))
+            .rounded(cx.theme().radius)
             .text_sm()
             .hover(|row| row.bg(cx.theme().list_hover))
             .child(control);
@@ -512,6 +519,8 @@ impl Chooser {
                     Button::new(SharedString::from(format!("default-{id}")))
                         .ghost()
                         .xsmall()
+                        .mr(px(-4.))
+                        .text_color(cx.theme().muted_foreground)
                         .label("Use by default")
                         .accessibility_label(format!("Use {} by default", item.name))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -594,7 +603,7 @@ impl Render for Chooser {
         // A search over nothing is only in the way of the button.
         let search = !folders || !rows.is_empty() || !query.is_empty();
         let bar = h_flex()
-            .gap_2()
+            .gap(px(8.))
             .children(search.then(|| {
                 div().flex_1().min_w_0().child(
                     Input::new(&self.input)
@@ -625,10 +634,13 @@ impl Render for Chooser {
                 .flatten()
         });
         let add = typed.map(|name| {
-            h_flex().w_full().px(px(4.)).py(px(3.)).child(
+            h_flex().w_full().h(ROW).child(
                 Button::new("add-typed")
                     .ghost()
                     .small()
+                    .w_full()
+                    .h_full()
+                    .justify_start()
                     .icon(theme::icon(IconName::Plus, cx))
                     .label(match self.kind {
                         Kind::Owner => format!("I’m {name}"),
@@ -657,24 +669,21 @@ impl Render for Chooser {
                 .vertical_scrollbar(&self.scroll)
         });
         let listed = (add.is_some() || list.is_some()).then(|| {
-            v_flex()
-                .w_full()
-                .rounded(cx.theme().radius_lg)
-                .border_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().sidebar)
+            theme::card(cx)
+                .p(ROOM)
                 .overflow_hidden()
                 .children(add)
                 .children(list)
         });
+        let note = |text: &'static str| theme::note(cx).line_height(px(17.)).child(text);
         v_flex()
             .id(find)
             .w_full()
             .gap(px(8.))
             .child(bar)
             .children(listed)
-            .children(problem.map(|text| theme::note(cx).text_color(cx.theme().danger).child(text)))
-            .children(hint.map(|text| theme::note(cx).line_height(px(18.)).child(text)))
+            .children(problem.map(|text| note(text).text_color(cx.theme().danger)))
+            .children(hint.map(note))
     }
 }
 

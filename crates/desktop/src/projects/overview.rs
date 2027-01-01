@@ -1,4 +1,5 @@
-//! Where a project stands: its conversation, and its runs by what they need.
+//! Where a project stands. What waits for the user comes first, then what
+//! they can review, and then what goes on by itself.
 
 use std::collections::HashSet;
 
@@ -14,10 +15,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use service::Status;
 
-use super::{Open, Page, WORKSPACES};
+use super::{Open, Page, called, location};
 use crate::app::App as Main;
 use crate::runs::{Listed, RunId};
-use crate::{sidebar, theme};
+use crate::{settings, sidebar, theme, tool};
 
 /// How many finished runs are listed at first.
 const FEW: usize = 6;
@@ -34,14 +35,6 @@ enum Group {
 }
 
 impl Group {
-    const ALL: [(Self, &'static str); 5] = [
-        (Self::NeedsYou, "Needs you"),
-        (Self::Working, "Working"),
-        (Self::Review, "Ready for review"),
-        (Self::Failed, "Stopped early"),
-        (Self::Finished, "Finished"),
-    ];
-
     fn of(status: Status, asks: bool, commands: bool, changes: bool) -> Self {
         match status {
             _ if asks => Self::NeedsYou,
@@ -55,13 +48,28 @@ impl Group {
     }
 }
 
-type Row<'a> = (&'a Listed, Option<usize>);
+/// What a run changed: how many files, and the lines added and removed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Changes {
+    files: usize,
+    added: usize,
+    removed: usize,
+}
+
+type Row<'a> = (&'a Listed, Option<Changes>);
 
 fn since(run: &Listed) -> String {
     match sidebar::ago(run.updated_at, sidebar::now()) {
         ago if ago == "now" => "just now".into(),
         ago => format!("{ago} ago"),
     }
+}
+
+/// The start of a sentence.
+fn capital(words: &str) -> String {
+    let mut words = words.to_owned();
+    words[..1].make_ascii_uppercase();
+    words
 }
 
 impl Page {
@@ -96,10 +104,10 @@ impl Page {
             .collect()
     }
 
-    /// How many files a run changed, if that was checked since it last worked.
-    fn checked(&self, run: &Listed) -> Option<Option<usize>> {
-        let (at, files) = self.changes.get(&run.id.id)?;
-        (*at == run.updated_at).then_some(*files)
+    /// What a run changed, if that was checked since it last worked.
+    fn checked(&self, run: &Listed) -> Option<Option<Changes>> {
+        let (at, changes) = self.changes.get(&run.id.id)?;
+        (*at == run.updated_at).then_some(*changes)
     }
 
     /// Compare the latest runs with Git: again if the user asks, else only
@@ -136,7 +144,14 @@ impl Page {
                         Some(client) => client.changes(&run).await.ok(),
                         None => service.changes(&run).await.ok(),
                     };
-                    diff.map(|d| d.files.len())
+                    diff.map(|diff| {
+                        let lines = || diff.files.iter().filter_map(|file| file.lines);
+                        Changes {
+                            files: diff.files.len(),
+                            added: lines().map(|(added, _)| added).sum(),
+                            removed: lines().map(|(_, removed)| removed).sum(),
+                        }
+                    })
                 })
                 .await
                 .ok()
@@ -170,15 +185,15 @@ impl Page {
             if !self.contains(run) || run.coordinator || Some(&run.id) == lead.as_ref() {
                 continue;
             }
-            let files = reviewable
+            let changes = reviewable
                 .iter()
                 .any(|one| one.id == run.id)
                 .then(|| self.checked(run).flatten())
                 .flatten()
-                .filter(|files| *files > 0);
+                .filter(|changes| changes.files > 0);
             let commands = !run.commands.is_empty();
-            let group = Group::of(run.status, run.asks, commands, files.is_some());
-            groups[group as usize].push((run, files));
+            let group = Group::of(run.status, run.asks, commands, changes.is_some());
+            groups[group as usize].push((run, changes));
         }
         groups
     }
@@ -191,22 +206,27 @@ impl Page {
             .count()
     }
 
+    /// The project's conversation: how it is, its model, and the way into it.
     fn conversation(&self, lead: RunId, app: &Main, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
         let listed = app.list.iter().find(|run| run.id == lead);
         let asks = listed.is_some_and(|run| run.asks || run.status == Status::Asking);
         let words = match listed {
-            _ if asks => "Waiting for your answer".into(),
             None => "It isn’t in your list of runs. It may have been deleted.".into(),
+            Some(run) if asks => format!("Asked {}", since(run)),
+            Some(run) if run.status == Status::Running => "Working".into(),
             Some(run) => match sidebar::status_words(run) {
-                Some(words) => {
-                    let mut words = words.to_owned();
-                    words[..1].make_ascii_uppercase();
-                    format!("{words} · {}", since(run))
-                }
+                Some(words) => format!("{} {}", capital(words), since(run)),
                 None => format!("Last active {}", since(run)),
             },
         };
+        let mark = listed
+            .filter(|run| run.status != Status::Moved)
+            .and_then(|run| sidebar::status_mark(run, cx))
+            .unwrap_or_else(|| {
+                theme::icon(Extra::MessagesSquare, cx)
+                    .small()
+                    .into_any_element()
+            });
         let button = match listed {
             None => Button::new("find-coordinator")
                 .outline()
@@ -226,50 +246,23 @@ impl Page {
                     })
                 })),
         };
-        h_flex()
-            .w_full()
-            .gap_3()
-            .p_3()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(if asks {
-                theme.warning.opacity(0.5)
-            } else {
-                theme.border
-            })
-            .child(theme::tile(cx).child(theme::icon(Extra::MessagesSquare, cx).small()))
+        let issue = listed.and_then(|run| app.conversation_issue(run, cx));
+        let words = settings::words("Project conversation", words, cx)
+            .min_w(px(180.))
+            .children(issue.map(|issue| theme::note(cx).line_height(px(17.)).child(issue)));
+        let picker = listed.map(|run| app.conversation_picker(run, self.main.clone(), cx));
+        settings::row()
+            .child(settings::lane(mark))
             .child(
-                v_flex()
+                // Where there is no room for the model beside it, it is under it.
+                h_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .truncate()
-                            .child("Project conversation"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .children(
-                                listed
-                                    .filter(|run| run.status != Status::Moved)
-                                    .and_then(|run| sidebar::status_mark(run, cx)),
-                            )
-                            .child(theme::note(cx).flex_1().min_w_0().child(words)),
-                    )
-                    .when_some(listed, |col, run| {
-                        col.child(h_flex().child(app.conversation_picker(
-                            run,
-                            self.main.clone(),
-                            cx,
-                        )))
-                        .children(
-                            app.conversation_issue(run, cx)
-                                .map(|text| theme::note(cx).child(text)),
-                        )
-                    }),
+                    .flex_wrap()
+                    .gap_x(px(12.))
+                    .gap_y(px(2.))
+                    .child(words)
+                    .children(picker.map(|picker| div().flex_none().mx(px(-8.)).child(picker))),
             )
             .child(button.small().flex_none())
     }
@@ -282,227 +275,235 @@ impl Page {
             self.busy || issue.is_some() || self.prompt.read(cx).value().trim().is_empty();
         let from = match self.targets.as_slice() {
             [Target::Repository { branch, .. }] => format!("They start from {branch}."),
-            [_, _, ..] => "Each proposal names one workspace. Runs work in separate copies.".into(),
-            _ => "They start from your last commit, in a copy of their own.".into(),
+            [_, _, ..] => "Each works in its own copy of one of them.".into(),
+            _ => "They start from your last commit, each in its own copy.".into(),
         };
-        v_flex()
-            .gap_2()
+        let about = format!(
+            "Say what should happen next. It proposes runs, which the reviewer checks and asks \
+             you about when needed. Only those runs change files. {from}"
+        );
+        let start = Button::new("start-coordinator")
+            .primary()
+            .small()
+            .flex_none()
+            .label("Start conversation")
+            .loading(self.starting)
+            .disabled(disabled)
+            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)));
+        let message = v_flex()
+            .w_full()
+            .p(px(8.))
+            .gap(px(4.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(theme.input)
+            .bg(theme.popover)
             .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child("Talk about the whole project"),
+                Textarea::new(&self.prompt)
+                    .appearance(false)
+                    .aria_label("Project message")
+                    .disabled(self.busy),
             )
             .child(
-                v_flex()
-                    .w_full()
-                    .p_2()
-                    .gap_1()
-                    .rounded(px(14.))
-                    .border_1()
-                    .border_color(theme.input)
-                    .bg(theme.background)
-                    .child(
-                        Textarea::new(&self.prompt)
-                            .appearance(false)
-                            .aria_label("Project message")
-                            .disabled(self.busy),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .justify_between()
-                            .child(self.first_picker(app, model, cx))
-                            .child(
-                                Button::new("start-coordinator")
-                                    .primary()
-                                    .small()
-                                    .flex_none()
-                                    .label("Start conversation")
-                                    .loading(self.starting)
-                                    .disabled(disabled)
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.start(window, cx)),
-                                    ),
-                            ),
-                    ),
-            )
-            .children(issue.map(|text| theme::notice(Icon::new(IconName::Info), theme.muted_foreground, text, cx)))
-            .children(self.refused.clone().map(|text| {
-                theme::problem(
-                    "conversation-error",
-                    text,
-                    cx.listener(|this, _, _, cx| {
-                        this.refused = None;
-                        cx.notify();
-                    }),
-                    cx,
-                )
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .justify_between()
+                    .child(self.first_picker(app, model, cx))
+                    .child(start),
+            );
+        settings::section("Talk about the whole project", about, None, cx)
+            .child(message)
+            .children(issue.map(|text| {
+                theme::notice(Icon::new(IconName::Info), theme.muted_foreground, text, cx)
             }))
-            .child(theme::note(cx).child(format!(
-                "The reviewer checks requests to start, message or stop runs and asks you when needed. Only workers change files. {from}"
-            )))
+            .children(self.refused.clone().map(|text| {
+                let close = cx.listener(|this, _, _, cx| {
+                    this.refused = None;
+                    cx.notify();
+                });
+                theme::problem("conversation-error", text, close, cx)
+            }))
     }
 
-    fn row(
-        &self,
-        (run, files): Row,
-        group: Group,
-        first: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let id = run.id.clone();
-        let review = id.clone();
-        let words = sidebar::status_words(run);
-        let ago = sidebar::ago(run.updated_at, sidebar::now());
-        // The heading already says how those above are.
-        let info = match words.filter(|_| matches!(group, Group::Failed | Group::Finished)) {
-            Some(words) => format!("{words} · {ago}"),
-            None => ago,
+    /// What there is to say of a run that its group does not.
+    fn detail(&self, run: &Listed, changes: Option<Changes>, group: Group) -> String {
+        // One folder of several is named, and one alone is not.
+        let from = location(run).filter(|_| self.targets.len() > 1);
+        let from = from.map(|target| called(&target));
+        let said = match group {
+            Group::NeedsYou => Some(format!("Asked {}", since(run))),
+            Group::Review => Some(match changes.map_or(0, |changes| changes.files) {
+                1 => format!("Changed 1 file {}", since(run)),
+                many => format!("Changed {many} files {}", since(run)),
+            }),
+            Group::Failed => Some(match &run.problem {
+                Some(why) => why.clone(),
+                None => capital(sidebar::status_words(run).unwrap_or("stopped")),
+            }),
+            Group::Working => match run.commands.len() {
+                0 => None,
+                1 => Some("A command is still running".into()),
+                many => Some(format!("{many} commands are still running")),
+            },
+            Group::Finished => sidebar::status_words(run).map(capital),
         };
-        let detail = match run.commands.len() {
-            _ if group == Group::Failed => run.problem.clone(),
-            1 if group == Group::Working => Some("A command is still running".into()),
-            count if count > 1 && group == Group::Working => {
-                Some(format!("{count} commands are still running"))
-            }
-            _ => None,
-        };
-        let detail = if self.targets.len() > 1 {
-            Some(match detail {
-                Some(detail) => format!("{} · {detail}", run.source),
-                None => run.source.clone(),
+        match (said, from) {
+            (Some(said), Some(from)) => format!("{said}, in {from}"),
+            (said, from) => said.or(from).unwrap_or_default(),
+        }
+    }
+
+    /// A run, which opens where it is pressed. `first` is whether it is the
+    /// next thing for the user to do.
+    fn row(&self, (run, changes): Row, group: Group, first: bool, cx: &Context<Self>) -> Div {
+        let open = |review: bool| {
+            let run = run.id.clone();
+            cx.listener(move |_: &mut Self, _: &ClickEvent, _, cx| {
+                let run = run.clone();
+                cx.emit(Open { run, review });
             })
-        } else {
-            detail
         };
-        let label = match words {
+        let mark = match group {
+            Group::Review => theme::icon(Extra::GitCompare, cx).into_any_element(),
+            _ => Some(run)
+                .filter(|run| run.status != Status::Moved)
+                .and_then(|run| sidebar::status_mark(run, cx))
+                .unwrap_or_else(|| match run.status {
+                    Status::Done if !run.commands.is_empty() => {
+                        theme::icon(Extra::SquareTerminal, cx).into_any_element()
+                    }
+                    Status::Done => theme::icon(IconName::Check, cx).into_any_element(),
+                    _ => div().into_any_element(),
+                }),
+        };
+        let detail = self.detail(run, changes, group);
+        let quiet = group == Group::Finished;
+        let words = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(
+                div()
+                    .truncate()
+                    .text_sm()
+                    .line_height(px(20.))
+                    .when(!quiet, |title| title.font_medium())
+                    .child(run.title.clone()),
+            )
+            .when(!detail.is_empty(), |words| {
+                let detail = div().truncate().child(detail);
+                words.child(theme::note(cx).line_height(px(17.)).child(detail))
+            });
+        let end = match (group, changes) {
+            (Group::NeedsYou, _) => {
+                let answer = Button::new(SharedString::from(format!("answer-{}", run.id.id)))
+                    .small()
+                    .map(|button| match first {
+                        true => button.primary(),
+                        false => button.outline(),
+                    })
+                    .label("Answer")
+                    .accessibility_label(format!("Answer {}", run.title))
+                    // The keys have the row itself for that.
+                    .tab_stop(false)
+                    .on_click(open(false));
+                settings::buttons().child(answer)
+            }
+            (_, Some(changes)) => {
+                let review = Button::new(SharedString::from(format!("review-{}", run.id.id)))
+                    .small()
+                    .outline()
+                    .label("Review")
+                    .accessibility_label(format!("Review {}", run.title))
+                    .on_click(open(true));
+                h_flex()
+                    .flex_none()
+                    .gap(px(12.))
+                    .child(tool::counts(changes.added, changes.removed, cx))
+                    .child(settings::buttons().child(review))
+            }
+            _ => theme::note(cx)
+                .flex_none()
+                .w(px(32.))
+                .text_right()
+                .child(sidebar::ago(run.updated_at, sidebar::now())),
+        };
+        let label = match sidebar::status_words(run) {
             Some(words) => format!("{}, {words}", run.title),
             None => run.title.clone(),
         };
-        h_flex()
-            .w_full()
-            .gap_1()
-            .when(!first, |row| {
-                row.border_t_1().border_color(cx.theme().border)
+        let row = settings::row()
+            .when(quiet, |row| row.py(px(8.)))
+            .child(settings::lane(mark))
+            .child(words)
+            .when(run.worktree.is_some() && group != Group::Review, |row| {
+                row.child(sidebar::copy_mark(cx))
             })
-            .child(
-                Button::new(SharedString::from(format!("project-run-{}", id.id)))
-                    .ghost()
-                    .accessibility_label(label)
-                    .flex_1()
-                    .min_w_0()
-                    .px_2()
-                    .h(if detail.is_some() { px(52.) } else { px(38.) })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(Open {
-                            run: id.clone(),
-                            review: false,
-                        })
-                    }))
-                    .children(
-                        Some(run)
-                            .filter(|run| run.status != Status::Moved)
-                            .and_then(|run| sidebar::status_mark(run, cx)),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_start()
-                            .child(div().w_full().truncate().text_sm().child(run.title.clone()))
-                            .children(
-                                detail.map(|detail| {
-                                    theme::note(cx).w_full().truncate().child(detail)
-                                }),
-                            ),
-                    )
-                    .when(run.worktree.is_some(), |row| {
-                        row.child(sidebar::copy_mark(cx))
-                    })
-                    .child(theme::note(cx).flex_none().child(info)),
-            )
-            .children(files.map(|count| {
-                Button::new(SharedString::from(format!("review-{}", review.id)))
-                    .small()
-                    .outline()
-                    .flex_none()
-                    .mr_1()
-                    .label(match count {
-                        1 => "Review 1 file".into(),
-                        _ => format!("Review {count} files"),
-                    })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(Open {
-                            run: review.clone(),
-                            review: true,
-                        })
-                    }))
-            }))
+            .child(end);
+        let press = Button::new(SharedString::from(format!("project-run-{}", run.id.id)))
+            .accessibility_label(label)
+            .on_click(open(false));
+        settings::opens(row, press)
     }
 
-    fn group(&self, group: Group, label: &'static str, rows: &[Row], cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let urgent = group == Group::NeedsYou;
+    fn group(
+        &self,
+        group: Group,
+        name: &'static str,
+        rows: &[Row],
+        action: Option<Button>,
+        cx: &Context<Self>,
+    ) -> Option<Div> {
+        if rows.is_empty() {
+            return None;
+        }
         let most = match group {
             Group::Finished if !self.all_finished => FEW,
             _ => usize::MAX,
         };
         let left = rows.len().saturating_sub(most);
-        let list = rows
-            .iter()
-            .take(most)
-            .enumerate()
-            .map(|(at, row)| self.row(*row, group, at == 0, cx));
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .px_2()
-                    .child(
-                        div()
-                            .text_size(theme::SMALL)
-                            .font_medium()
-                            .text_color(match group {
-                                Group::NeedsYou => theme.warning,
-                                Group::Failed => theme.danger,
-                                _ => theme.foreground,
-                            })
-                            .child(label),
-                    )
-                    .child(theme::note(cx).child(rows.len().to_string())),
-            )
-            .child(
-                v_flex()
-                    .border_1()
-                    .rounded(theme.radius)
-                    .border_color(if urgent {
-                        theme.warning.opacity(0.5)
-                    } else {
-                        theme.border
-                    })
-                    .children(list),
-            )
-            .when(left > 0, |parts| {
-                parts.child(
-                    h_flex().child(
-                        Button::new("all-finished")
-                            .small()
-                            .ghost()
-                            .label(format!("Show {left} more"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.all_finished = true;
-                                cx.notify();
-                            })),
-                    ),
-                )
-            })
+        let list = rows.iter().take(most);
+        let list = list.map(|row| self.row(*row, group, false, cx));
+        let more = (left > 0).then(|| {
+            let more = Button::new("all-finished")
+                .small()
+                .ghost()
+                .text_color(cx.theme().muted_foreground)
+                .label(format!("Show {left} more"))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.all_finished = true;
+                    cx.notify();
+                }));
+            h_flex().mx(px(-8.)).child(more)
+        });
+        Some(
+            settings::section(name, "", action, cx)
+                .child(settings::rows(list, cx))
+                .children(more),
+        )
+    }
+
+    /// What waits for the user, which is all that is amber here.
+    fn needs_you(&self, lead: Option<Div>, rows: &[Row], cx: &Context<Self>) -> Option<Div> {
+        if lead.is_none() && rows.is_empty() {
+            return None;
+        }
+        let amber = cx.theme().warning;
+        let led = lead.is_some();
+        let rows = rows.iter().enumerate();
+        let rows = rows.map(|(at, row)| self.row(*row, Group::NeedsYou, at == 0 && !led, cx));
+        let card = settings::rows(lead.into_iter().chain(rows), cx)
+            .border_color(amber.opacity(0.4))
+            .bg(amber.opacity(0.05));
+        Some(settings::section("Needs your answer", "", None, cx).child(card))
     }
 
     pub(super) fn overview(&self, app: &Main, cx: &Context<Self>) -> Div {
-        let groups = self.groups(app);
+        let [needs, working, review, failed, finished] = self.groups(app);
+        let empty = [&needs, &working, &review, &failed, &finished]
+            .iter()
+            .all(|rows| rows.is_empty());
         let reviewable = self.reviewable(app);
         let unread = reviewable
             .iter()
@@ -511,45 +512,45 @@ impl Page {
         let check = Button::new("check-project-diffs")
             .small()
             .ghost()
-            .label(if self.checking.is_some() {
-                "Checking…"
-            } else {
-                "Check changes"
+            // So that its text ends where the card under it does.
+            .mr(px(-8.))
+            .text_color(cx.theme().muted_foreground)
+            .label(match self.checking {
+                Some(_) => "Checking…",
+                None => "Check changes",
             })
-            .tooltip(if self.in_cloud() {
-                "Look for changes in the latest 8 runs. This can start runners in the cloud."
-            } else {
-                "Look again for changes in the latest 8 runs"
+            .tooltip(match self.in_cloud() {
+                true => {
+                    "Look for changes in the latest 8 runs. This can start runners in the cloud."
+                }
+                false => "Look again for changes in the latest 8 runs",
             })
-            .disabled(self.checking.is_some() || self.project.is_none() || reviewable.is_empty())
+            .disabled(self.checking.is_some() || reviewable.is_empty())
             .on_click(cx.listener(|this, _, _, cx| this.check_changes(true, cx)));
-        let new = Button::new("project-new-run")
-            .small()
-            .outline()
-            .icon(IconName::Plus)
-            .label(if self.targets.len() > 1 {
-                "New run…"
-            } else {
-                "New run"
-            })
-            .accessibility_label(format!("Start a run in {}", self.name))
-            .on_click(
-                cx.listener(|this, _, window, cx| match this.targets.as_slice() {
-                    [one] => this.new_in(one, window, cx),
-                    _ => this.select(WORKSPACES, window, cx),
-                }),
-            );
-        let mut list = v_flex().gap_4().child(
-            h_flex()
-                .gap_2()
-                .justify_between()
-                .child(div().text_sm().font_semibold().child("Runs"))
-                .child(h_flex().gap_1().child(check).child(new)),
-        );
-        if unread > 0 {
-            list = list.child(theme::notice(
+        // Over what was found, or else over the runs it would be found in.
+        let (check, look) = match review.is_empty() {
+            true => (None, Some(check)),
+            false => (Some(check), None),
+        };
+        let lead = self.coordinator(app);
+        let asks = app.list.iter().any(|run| {
+            lead.as_ref() == Some(&run.id) && (run.asks || run.status == Status::Asking)
+        });
+        let (asked, talk) = match lead {
+            Some(lead) if asks => (Some(self.conversation(lead, app, cx)), None),
+            Some(lead) => {
+                let talk = self.conversation(lead, app, cx);
+                (None, Some(settings::rows([talk], cx)))
+            }
+            None => (None, Some(self.first_message(app, cx))),
+        };
+        let empty = empty.then(|| {
+            theme::note(cx).child("No runs yet. Ask for one above, or start it yourself.")
+        });
+        let missed = (unread > 0).then(|| {
+            theme::notice(
                 Icon::new(IconName::CircleAlert),
-                cx.theme().warning,
+                cx.theme().muted_foreground,
                 match unread {
                     1 => "The changes of one finished run couldn’t be read. Open it to see why."
                         .into(),
@@ -558,24 +559,18 @@ impl Page {
                     ),
                 },
                 cx,
-            ));
-        }
-        if groups.iter().all(Vec::is_empty) {
-            list = list.child(theme::note(cx).child(
-                "No runs yet. Ask for one in the conversation above, or start it yourself.",
-            ));
-        }
-        for (group, label) in Group::ALL {
-            let rows = &groups[group as usize];
-            if !rows.is_empty() {
-                list = list.child(self.group(group, label, rows, cx));
-            }
-        }
-        let talk = match self.coordinator(app) {
-            Some(lead) => Some(self.conversation(lead, app, cx)),
-            None => self.project.is_some().then(|| self.first_message(app, cx)),
-        };
-        v_flex().gap_6().children(talk).child(list)
+            )
+        });
+        v_flex()
+            .gap(px(28.))
+            .children(self.needs_you(asked, &needs, cx))
+            .children(self.group(Group::Review, "Ready for review", &review, check, cx))
+            .children(self.group(Group::Failed, "Stopped early", &failed, None, cx))
+            .children(talk)
+            .children(empty)
+            .children(self.group(Group::Working, "Working", &working, None, cx))
+            .children(self.group(Group::Finished, "Finished", &finished, look, cx))
+            .children(missed)
     }
 }
 

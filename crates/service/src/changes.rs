@@ -11,11 +11,14 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use runner_core::changes::{self, Changed, Changes};
+use runner_core::event::Event;
 use runner_core::tools::visible;
 
 use crate::db::Snapshot;
 use crate::git::{self, Repo, Scratch, git, output};
 use crate::{Run, Service, Status, lock};
+
+pub(crate) const NOT_YET: &str = "The run has changed nothing yet.";
 
 impl Service {
     /// The files of `folder` as they are now, kept as a tree in its
@@ -40,7 +43,9 @@ impl Service {
 
     /// All that `run` changed in its folder, from where it started to now.
     pub async fn changes(&self, run: &str) -> Result<Changes> {
-        let (run, repo, snapshots, start) = self.started(run).await?;
+        let Some((run, repo, snapshots, start)) = self.started(run).await? else {
+            return Ok(Changes::default());
+        };
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
         let mut changes = diff(&repo, &scratch, &start, &now, None).await?;
@@ -62,7 +67,7 @@ impl Service {
     pub async fn take_back(&self, run: &str, seen: &Changed, part: Option<usize>) -> Result<()> {
         self.not_at_work(run).await?;
         let path = changes::checked(&seen.path)?;
-        let (_, repo, _, start) = self.started(run).await?;
+        let (_, repo, _, start) = self.started(run).await?.context(NOT_YET)?;
         self.alone(run, &repo.root).await?;
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
@@ -98,8 +103,12 @@ impl Service {
     }
 
     /// The run, its repository, the moments kept of it, and the tree it
-    /// started from.
-    pub(crate) async fn started(&self, run: &str) -> Result<(Run, Repo, Vec<Snapshot>, String)> {
+    /// started from. None if its agent did not set to work yet, which is when
+    /// the first is kept.
+    pub(crate) async fn started(
+        &self,
+        run: &str,
+    ) -> Result<Option<(Run, Repo, Vec<Snapshot>, String)>> {
         let run = self.0.db.run(run).await?.context("there is no such run")?;
         ensure!(
             !run.coordinator,
@@ -117,7 +126,16 @@ impl Service {
         let start = match (snapshots.first(), &run.worktree) {
             (Some(first), _) => first.tree.clone(),
             (None, Some(worktree)) if !worktree.changes => format!("{}^{{tree}}", worktree.start),
-            _ => bail!("This run started before gratefulagents kept track of what runs change."),
+            _ => {
+                // Nothing but what the user wrote, if that was read at all.
+                let last = self.0.db.last_event(&run.id).await?;
+                let new = matches!(last, None | Some(Event::User { .. }));
+                ensure!(
+                    new && run.status == Status::Running,
+                    "This run started before gratefulagents kept track of what runs change."
+                );
+                return Ok(None);
+            }
         };
         let mut there = git(&repo.root);
         there.args(["cat-file", "-e", &start]);
@@ -125,7 +143,7 @@ impl Service {
             output(&mut there).await.is_ok(),
             "Git no longer has the files as they were when the run started."
         );
-        Ok((run, repo, snapshots, start))
+        Ok(Some((run, repo, snapshots, start)))
     }
 
     /// The files other runs in the same folder changed in turns of theirs

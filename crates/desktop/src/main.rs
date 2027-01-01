@@ -24,6 +24,7 @@ mod light;
 mod mac_window;
 mod manage;
 mod mention;
+mod model_list;
 mod notify;
 mod panel;
 mod panes;
@@ -62,7 +63,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, input, v_flex};
+use gpui_kit::component::{ActiveTheme as _, StyledExt as _, TitleBar, h_flex, input, v_flex};
 use gpui_kit::*;
 use service::Service;
 
@@ -195,7 +196,7 @@ fn main() -> Result<()> {
         };
         if let Some(titlebar) = &mut options.titlebar {
             titlebar.title = Some(APP_NAME.into());
-            titlebar.traffic_light_position = Some(point(px(15.), px(15.)));
+            titlebar.traffic_light_position = Some(theme::BUTTONS);
         }
         match runs {
             Ok(runs) => {
@@ -235,26 +236,21 @@ async fn attach(home: &Path, first: Option<&OsStr>) -> Result<Service> {
         "Set GRATEFUL_HOME to a separate data folder before using the desktop driver."
     );
     // The test owns the background service. Never replace it with a live one,
-    // or send even the window's usage and model-list requests to a provider.
+    // or send even the window's usage and model-list requests to a provider:
+    // the file `dogfood` in its data folder is the answer to them all.
     if first == Some(OsStr::new("--dogfood")) {
         #[cfg(all(feature = "driver", debug_assertions))]
         {
+            let file = home.join("dogfood");
             anyhow::ensure!(
                 std::env::var("GPUI_KIT_DRIVER").as_deref() == Ok("stdin")
                     && std::env::var_os("GRATEFUL_HOME").is_some()
                     && home.is_absolute()
-                    && home.join("dogfood").is_file(),
+                    && file.is_file(),
                 "The desktop test needs its own data folder and the stdin driver."
             );
-            let model = rig_core::test_utils::RecordingHttpClient::new(
-                r#"{"models":[{"slug":"gpt-test","display_name":"Test","visibility":"list"},
-                    {"slug":"gpt-lab","display_name":"Lab","visibility":"list",
-                     "supported_reasoning_levels":[{"effort":"low"},{"effort":"very_high"}]}],
-                    "rate_limit":{
-                        "primary_window":{"used_percent":36,"limit_window_seconds":18000,"reset_after_seconds":7200},
-                        "secondary_window":{"used_percent":12,"limit_window_seconds":604800,"reset_after_seconds":345600}
-                    }}"#,
-            );
+            let said = std::fs::read_to_string(file)?;
+            let model = rig_core::test_utils::RecordingHttpClient::new(said);
             let http = rig_core::http_client::DynHttpClient::new(model);
             return Service::attach(home, http, || anyhow::bail!("Test service stopped")).await;
         }
@@ -374,11 +370,13 @@ struct Failed(SharedString);
 impl Render for Failed {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let why = theme::block("why", self.0.clone(), px(220.), cx).max_w(px(560.));
-        v_flex()
-            .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(TitleBar::new().h(theme::BAR))
+        let sheet = theme::sheet(cx)
+            .child(
+                TitleBar::new()
+                    .h(theme::BAR)
+                    .border_b_0()
+                    .bg(transparent_black()),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -395,6 +393,12 @@ impl Render for Failed {
                             .child("gratefulagents could not start"),
                     )
                     .child(why),
-            )
+            );
+        h_flex()
+            .size_full()
+            .items_stretch()
+            .bg(cx.theme().sidebar)
+            .text_color(cx.theme().foreground)
+            .child(sheet)
     }
 }

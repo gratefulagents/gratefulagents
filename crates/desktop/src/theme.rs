@@ -7,6 +7,16 @@
 //! thing: this needs you. A soft blue says only that subagents work, on the
 //! chip over the message box and in the light round the window while nothing
 //! else does: `base.blue` and `base.blue.light`.
+//!
+//! What is nearer to the user is lighter. At the bottom is the desk, `sidebar`,
+//! with the lists of a window right on it. All else is on a [`sheet`] over it,
+//! `background`. In that, code and output are let in, in a [`well`]; rows that
+//! belong together may stand on a [`card`]; and what floats over everything,
+//! as the message box and menus do, is a `popover` with a [`lift`]. Nothing
+//! else gets a shadow, and no card stands on another.
+//!
+//! Corners are as round as what they are on is large: `radius` for what is
+//! clicked, code and rows, `radius_lg` for cards and menus.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -22,11 +32,16 @@ use gpui_kit::*;
 
 /// The row at the top of the window, beside the window's own buttons.
 pub const BAR: Pixels = px(44.);
+/// The desk that is seen round the sheet.
+pub const EDGE: Pixels = px(8.);
+/// Where the inside of the sheet starts: under its line.
+pub const TOP: Pixels = px(9.);
+/// Where the window's own buttons are: in the middle of the row at the top of
+/// the sheet.
+pub const BUTTONS: Point<Pixels> = point(px(19.), px(24.));
 pub const SIDEBAR: Pixels = px(248.);
 /// How wide text is set, so a line stays easy to follow.
 pub const COLUMN: Pixels = px(760.);
-/// How wide a page of rows is set.
-pub const PAGE: Pixels = px(920.);
 /// What an agent writes, a little larger than the rest of the window.
 pub const READING: Pixels = px(14.);
 /// Notes, hints and times.
@@ -74,6 +89,79 @@ pub fn logo(size: Pixels) -> Img {
     img("logo.png").flex_none().size(size)
 }
 
+/// What the work in a window is on. It takes the room that the lists beside
+/// it leave. GPUI does not cut its corners out of what is in it, so nothing
+/// that reaches them has a background of its own.
+pub fn sheet(cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .m(EDGE)
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .overflow_hidden()
+}
+
+/// The inside of the sheet, with a list `beside` wide to the left of it.
+pub fn inside(window: &Window, beside: Pixels) -> Bounds<Pixels> {
+    let all = window.viewport_size();
+    let left = beside.max(EDGE) + TOP - EDGE;
+    Bounds {
+        origin: point(left, TOP),
+        size: size(all.width - left - TOP, all.height - TOP * 2.),
+    }
+}
+
+/// What rows that belong together stand on.
+pub fn card(cx: &App) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.group_box)
+}
+
+/// Behind code, output and what else is read letter by letter.
+pub fn well(cx: &App) -> Hsla {
+    let theme = cx.theme();
+    let code = theme.highlight_theme.style.editor_background;
+    code.unwrap_or(theme.background)
+}
+
+/// The shadow of what floats over the sheet.
+pub fn lift(cx: &App) -> Vec<BoxShadow> {
+    let ink = match cx.theme().is_dark() {
+        true => 0.36,
+        false => 0.07,
+    };
+    let shadow = |down: f32, soft: f32, ink: f32| {
+        BoxShadow::new(px(0.), px(down), black().opacity(ink)).blur_radius(px(soft))
+    };
+    vec![shadow(1., 1.5, ink), shadow(8., 14., ink * 0.8)]
+}
+
+/// The frame of a list that a button opens over the page. What is behind the
+/// kit's own edge can be seen through it.
+pub fn over<T: Styled>(list: T, cx: &App) -> T {
+    let theme = cx.theme();
+    list.p_0()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .shadow(lift(cx))
+        .overflow_hidden()
+}
+
+/// How round what fills such a frame is, as GPUI does not cut its corners out.
+pub fn filling(cx: &App) -> Pixels {
+    cx.theme().radius_lg - px(1.)
+}
+
 /// That something is at work. GPUI turns it in the picture it already has, as
 /// it moves the [light](crate::light), and every spinner at once. The kit's own
 /// draws the whole window again with every refresh of the screen, which leaves
@@ -117,14 +205,22 @@ impl RenderOnce for Spinner {
 
 /// How high a row of text to be read letter by letter is.
 const BLOCK_ROW: Pixels = px(18.);
-/// The room over and under such text in its box.
+/// The room over and under such text in its box, and beside it.
 const BLOCK_PADDING: Pixels = px(8.);
+const BLOCK_SIDE: Pixels = px(12.);
+/// How much of its color is behind the word on a chip.
+const TINT: f32 = 0.1;
 
 /// Quiet text: notes, hints and times.
 pub fn note(cx: &App) -> Div {
     div()
         .text_size(SMALL)
         .text_color(cx.theme().muted_foreground)
+}
+
+/// What a group of rows is called, over them.
+pub fn label(text: impl Into<SharedString>, cx: &App) -> Div {
+    note(cx).font_medium().child(text.into())
 }
 
 /// Text to be read letter by letter: commands, paths, settings, output.
@@ -151,25 +247,44 @@ fn measured(
     tell: impl Fn(Pixels, &mut App) + 'static,
     cx: &App,
 ) -> Div {
+    framed(cx).child(lines(id, text, height, BLOCK_SIDE, tell, cx))
+}
+
+/// The box alone, for text in more than one part.
+pub fn framed(cx: &App) -> Div {
     let theme = cx.theme();
-    let text = mono(cx)
-        .w_full()
-        .px(px(10.))
-        .py(BLOCK_PADDING)
-        .on_children_prepainted(move |children, _, cx| {
-            if let Some(text) = children.first() {
-                tell(text.size.height, cx);
-            }
-        })
-        .child(unbroken(&text));
     div()
         .w_full()
         .overflow_hidden()
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.sidebar)
-        .child(text.max_h(height).overflow_y_scrollbar().id(id))
+        .bg(well(cx))
+}
+
+/// One part of it, which leaves `end` free beside its text.
+pub fn lines(
+    id: impl Into<ElementId>,
+    text: SharedString,
+    height: Pixels,
+    end: Pixels,
+    tell: impl Fn(Pixels, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    mono(cx)
+        .w_full()
+        .pl(BLOCK_SIDE)
+        .pr(end)
+        .py(BLOCK_PADDING)
+        .on_children_prepainted(move |children, _, cx| {
+            if let Some(text) = children.first() {
+                tell(text.size.height, cx);
+            }
+        })
+        .child(unbroken(&text))
+        .max_h(height)
+        .overflow_y_scrollbar()
+        .id(id)
 }
 
 /// `text` as it is drawn letter by letter: it wraps at its spaces only, or
@@ -213,8 +328,8 @@ impl RenderOnce for Whole {
         };
         v_flex()
             .w_full()
-            .gap_1()
-            .child(measured(id, text, height, tell, cx).bg(cx.theme().background))
+            .gap(px(6.))
+            .child(measured(id, text, height, tell, cx))
             .children(rows.map(|rows| more(rows, cx)))
     }
 }
@@ -239,68 +354,33 @@ pub fn dot(color: Hsla) -> Div {
     div().flex_none().size(px(6.)).rounded_full().bg(color)
 }
 
-/// A square for a logo or an icon.
+/// How something is, in a word on a tint of `color`: paused, merged.
+pub fn chip(text: impl Into<SharedString>, color: Hsla, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .px(px(6.))
+        .rounded(cx.theme().radius)
+        .bg(color.opacity(TINT))
+        .text_size(SMALL)
+        .line_height(px(18.))
+        .text_color(color)
+        .child(text.into())
+}
+
+/// The room for a logo or an icon at the start of a row.
 pub fn tile(cx: &App) -> Div {
-    let theme = cx.theme();
     div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(36.))
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.border)
+        .size(px(28.))
+        .rounded(cx.theme().radius)
 }
 
 /// An icon beside quiet text.
 pub fn icon(icon: impl Into<Icon>, cx: &App) -> Icon {
     icon.into().xsmall().text_color(cx.theme().muted_foreground)
-}
-
-/// The top of a page: what it is, and what it is for.
-pub fn heading(title: &'static str, about: impl Into<SharedString>, cx: &App) -> Div {
-    v_flex()
-        .gap(px(6.))
-        .child(div().text_size(px(20.)).font_semibold().child(title))
-        .child(
-            div()
-                .max_w(px(620.))
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(about.into()),
-        )
-}
-
-/// A page of its own, with its parts one under the other.
-pub fn page(id: &'static str) -> (Stateful<Div>, Div) {
-    let parts = v_flex()
-        .w_full()
-        .max_w(PAGE)
-        .mx_auto()
-        .px_6()
-        .pt(px(12.))
-        .pb(px(48.))
-        .gap(px(28.));
-    (div().id(id).size_full().overflow_y_scroll(), parts)
-}
-
-/// One of many: its logo or icon, and beside it everything else, over a line
-/// that leaves the column of logos open.
-pub fn row(tile: impl IntoElement, rest: Div, cx: &App) -> Div {
-    h_flex()
-        .w_full()
-        .min_w_0()
-        .gap_3()
-        .items_start()
-        .child(div().flex_none().pt(px(13.)).child(tile))
-        .child(
-            rest.flex_1()
-                .min_w_0()
-                .py(px(11.))
-                .border_b_1()
-                .border_color(cx.theme().border),
-        )
 }
 
 /// A quiet line with an icon, for things worth knowing.
@@ -412,6 +492,8 @@ mod tests {
                 "background",
                 "sidebar.background",
                 "sidebar.accent.background",
+                "group_box.background",
+                "secondary.background",
                 "popover.background",
                 "list.hover.background",
                 "muted.background",

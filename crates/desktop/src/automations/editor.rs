@@ -1,23 +1,25 @@
 //! The presets are shortcuts for ordinary five-field cron. Keep other
 //! expressions intact when someone opens an automation just to edit its task.
 
-use api::automation::{self, Action, Automation, Change, DAYS, Repeat, Spec, Target};
-use gpui_kit::assets::IconName as Extra;
+use api::automation::{
+    self, Action, Automation, Change, DAYS, Repeat, Spec, Target, local_timezone,
+};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::model::level_name;
 use runner_core::{ByProvider, Provider};
 
-use super::{Main, Page, when};
-use crate::manage::{effort_menu, model_menu};
+use super::{Main, Page, here};
+use crate::manage::effort_menu;
+use crate::model_list::{ModelList, Offer};
 use crate::runs::Place;
-use crate::{settings, sidebar, theme};
+use crate::{accounts, settings, sidebar, theme};
 
 type Field = Entity<InputState>;
 
@@ -53,22 +55,18 @@ pub(super) struct Editor {
     day: usize,
     cron: Field,
     zone: Field,
+    /// The field for it is there: it is rarely another than that of this Mac.
+    zone_open: bool,
     work: Where,
     project: Field,
     branch: Field,
     model: String,
+    models: Entity<ModelList>,
     effort: Option<String>,
 }
 
 fn text(field: &Field, cx: &App) -> String {
     field.read(cx).value().trim().into()
-}
-
-fn label(name: &'static str) -> Div {
-    v_flex()
-        .min_w_0()
-        .gap_1p5()
-        .child(div().text_size(px(13.)).font_medium().child(name))
 }
 
 impl Editor {
@@ -91,6 +89,8 @@ impl Editor {
             Target::Folder { folder } => (Where::Folder, folder, "HEAD".into()),
             Target::Repository { repo, branch } => (Where::Repository, repo, branch),
         };
+        let models = cx.new(|cx| ModelList::new(window, cx));
+        cx.observe(&models, |_, _, cx| cx.notify()).detach();
         let prompt = cx.new(|cx| {
             let mut area = TextareaState::new(window, cx)
                 .auto_grow(3, 8)
@@ -133,6 +133,7 @@ impl Editor {
             time: field(time, "09:00"),
             day,
             cron: field(spec.cron, "0 9 * * 1-5"),
+            zone_open: spec.timezone != local_timezone(),
             zone: field(spec.timezone, "America/New_York"),
             work,
             project: field(
@@ -145,6 +146,7 @@ impl Editor {
             ),
             branch: field(branch, "Branch"),
             model: spec.model,
+            models,
             effort: spec.effort,
         };
         editor.name.update(cx, |field, cx| field.focus(window, cx));
@@ -241,7 +243,7 @@ impl Editor {
                 }
                 menu
             });
-        let mut row = h_flex().flex_wrap().gap_2().child(repeats);
+        let mut row = h_flex().flex_wrap().gap(px(8.)).child(repeats);
         if repeat == Repeat::Weekly {
             let day = self.day;
             let weak = cx.weak_entity();
@@ -290,45 +292,62 @@ impl Editor {
                 )
             }
         }
-        let zone = text(&self.zone, cx);
-        let next = self
-            .cron(cx)
-            .and_then(|cron| Ok(automation::next_after(&cron, &zone, sidebar::now())?));
-        let preview = match next {
-            Ok(at) => {
-                let prefix = if self.paused {
-                    "Paused. If resumed, next run"
-                } else {
-                    "Next run"
-                };
-                theme::note(cx).child(format!("{prefix}: {}", when(at, &zone)))
+        row = match self.zone_open {
+            true => {
+                let zone = Input::new(&self.zone)
+                    .aria_label("Time zone")
+                    .disabled(page.busy);
+                row.child(div().flex_1().min_w(px(170.)).child(zone))
             }
-            Err(error) => theme::note(cx)
-                .text_color(cx.theme().danger)
-                .child(error.to_string()),
+            false => {
+                let zone = Button::new("open-zone")
+                    .ghost()
+                    .text_color(cx.theme().muted_foreground)
+                    .label("Time zone…")
+                    .disabled(page.busy)
+                    .on_click(cx.listener(|page, _, window, cx| {
+                        page.update_form(cx, |form, cx| {
+                            form.zone_open = true;
+                            form.zone.update(cx, |field, cx| field.focus(window, cx));
+                        })
+                    }));
+                row.child(zone)
+            }
         };
-        label("Schedule")
-            .child(
-                row.child(
-                    div().flex_1().min_w(px(170.)).child(
-                        Input::new(&self.zone)
-                            .aria_label("Time zone")
-                            .disabled(page.busy),
-                    ),
-                ),
-            )
-            .when(repeat == Repeat::Custom, |col| {
-                col.child(
-                    theme::note(cx)
-                        .child("Minute, hour, day of month, month, day of week. Sunday is 0 or 7."),
-                )
+        let note = theme::note(cx).line_height(px(17.));
+        let preview = match self.preview(cx) {
+            Ok(said) => note.text_color(cx.theme().foreground).child(said),
+            Err(error) => note.text_color(cx.theme().danger).child(error.to_string()),
+        };
+        settings::field("When it runs")
+            .child(row)
+            .when(repeat == Repeat::Custom, |part| {
+                part.child(theme::note(cx).line_height(px(17.)).child(
+                    "Minute, hour, day of the month, month and day of the week. Sunday is 0 or 7.",
+                ))
             })
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(theme::icon(Extra::Clock, cx))
-                    .child(preview),
-            )
+            .child(preview)
+    }
+
+    /// The next two times it would run, which tells every day from weekdays.
+    fn preview(&self, cx: &App) -> anyhow::Result<String> {
+        let (cron, zone) = (self.cron(cx)?, text(&self.zone, cx));
+        let after = |at| automation::next_after(&cron, &zone, at);
+        let day = |at| here(at).map(|(at, now)| settings::day(&at, &now));
+        let first = after(sidebar::now())?;
+        let mut said = match self.paused {
+            true => "Paused. Once you resume it, it runs ".to_owned(),
+            false => "It runs ".to_owned(),
+        };
+        said.push_str(&day(first).unwrap_or_default());
+        if let Some(then) = after(first).ok().and_then(day) {
+            said.push_str(&format!(", then {then}"));
+        }
+        said.push_str(match zone == local_timezone() {
+            true => ".",
+            false => ", in the time of this Mac.",
+        });
+        Ok(said)
     }
 
     fn workspace(&self, page: &Page, cx: &Context<Page>) -> Div {
@@ -378,7 +397,7 @@ impl Editor {
             });
         let mut row = h_flex()
             .flex_wrap()
-            .gap_2()
+            .gap(px(8.))
             .when(choices.len() > 1, |row| row.child(choose));
         let target = self.target(cx);
         // A draft can outlive its workspace. Keep the picker until the user
@@ -442,41 +461,15 @@ impl Editor {
             let input = if work == Where::Repository {
                 input.aria_label("Repository address")
             } else {
-                let folder = self.project.clone();
                 input.aria_label("Folder").suffix(
                     Button::new("browse")
                         .ghost()
                         .small()
-                        .icon(gpui_kit::component::IconName::FolderOpen)
+                        .icon(theme::icon(IconName::FolderOpen, cx))
                         .accessibility_label("Choose folder")
                         .tooltip("Choose folder")
                         .disabled(page.busy)
-                        .on_click(cx.listener(move |_, _, window, cx| {
-                            let chosen = cx.prompt_for_paths(PathPromptOptions {
-                                files: false,
-                                directories: true,
-                                multiple: false,
-                                prompt: Some("Choose Folder".into()),
-                            });
-                            let folder = folder.clone();
-                            cx.spawn_in(window, async move |this, cx| {
-                                if let Ok(Ok(Some(paths))) = chosen.await
-                                    && let Some(path) = paths.first()
-                                {
-                                    this.update_in(cx, |_, window, cx| {
-                                        folder.update(cx, |field, cx| {
-                                            field.set_value(
-                                                path.to_string_lossy().into_owned(),
-                                                window,
-                                                cx,
-                                            )
-                                        });
-                                    })
-                                    .ok();
-                                }
-                            })
-                            .detach();
-                        })),
+                        .on_click(cx.listener(|page, _, window, cx| page.browse(window, cx))),
                 )
             };
             row = row.child(div().flex_1().min_w(px(158.)).child(input));
@@ -493,64 +486,62 @@ impl Editor {
         let about = match work {
             Where::None => "Each run starts in an empty folder of its own.",
             Where::Copy => {
-                "Each run gets a clean Git worktree. Use HEAD for the current commit or enter a local branch."
+                "Each run gets a clean copy of its own, without work you haven’t committed. HEAD is your last commit. To start from a branch, enter its name."
             }
             Where::Folder => {
                 "The agent can change files in this folder, including work you haven’t committed."
             }
             Where::Repository if scoped => {
-                "Each run gets a fresh checkout of this branch on the server."
+                "Each run gets a fresh copy of this branch on the server."
             }
             Where::Repository => {
-                "Use an https repository address and branch. Each run gets a fresh checkout on the server."
+                "Enter an https address and a branch. Each run gets a fresh copy on the server."
             }
         };
-        let title = match (page.place, scoped) {
-            (Place::Cloud, true) if choose_workspace => "Repository and branch",
-            (Place::Here, true) => "Where it works",
-            (Place::Cloud, true) => "Branch",
-            (Place::Here, false) => "On this Mac",
-            (Place::Cloud, false) => "In the cloud",
+        let title = match page.place {
+            Place::Cloud if scoped && choose_workspace => "Repository and branch",
+            Place::Cloud if scoped => "Branch",
+            _ => "Where it works",
         };
-        label(title).child(row).child(theme::note(cx).child(about))
+        settings::field(title)
+            .child(row)
+            .child(theme::note(cx).line_height(px(17.)).child(about))
     }
 
     fn models(&self, page: &Page, app: &Main, cx: &Context<Page>) -> Div {
-        let models = app.models.clone();
         let place = page.place;
-        let name = models.read(cx).at(place).name(&self.model);
-        let current = self.model.clone();
+        let name = app.models.read(cx).at(place).name(&self.model);
         let weak = cx.weak_entity();
-        let available = ByProvider::new(|provider| app.can_use(place, provider));
         let model = Button::new("automation-model")
             .outline()
-            .small()
+            .icon(accounts::mark(Provider::for_model(&self.model)))
             .label(name.clone())
             .dropdown_caret(true)
             .accessibility_label(format!("Model: {name}"))
-            .disabled(page.busy)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
-                let weak = weak.clone();
-                model_menu(
-                    menu,
-                    &models,
-                    place,
-                    &available,
-                    &current,
-                    cx,
-                    move |id, _, cx| {
-                        weak.update(cx, |page, cx| {
-                            page.update_form(cx, |form, _| {
-                                if form.model != id {
-                                    form.model = id;
-                                    form.effort = None;
-                                }
-                            })
-                        })
-                        .ok();
-                    },
-                )
-            });
+            .disabled(page.busy);
+        let offer = Offer {
+            button: model,
+            anchor: Anchor::BottomLeft,
+            place,
+            available: ByProvider::new(|plan| app.can_use(place, plan)),
+            now: self.model.clone(),
+            only_listed: false,
+            about: None,
+            used: ByProvider::default(),
+            sign_in: None,
+        };
+        let choose = move |id, _: &mut Window, cx: &mut App| {
+            weak.update(cx, |page, cx| {
+                page.update_form(cx, |form, _| {
+                    if form.model != id {
+                        form.model = id;
+                        form.effort = None;
+                    }
+                })
+            })
+            .ok();
+        };
+        let model = ModelList::render(&self.models, offer, &app.models, choose, cx);
         let models = app.models.clone();
         let current = self.model.clone();
         let chosen = self.effort.clone();
@@ -560,7 +551,6 @@ impl Editor {
         let weak = cx.weak_entity();
         let effort = Button::new("automation-effort")
             .outline()
-            .small()
             .label(name.clone())
             .dropdown_caret(true)
             .accessibility_label(format!("Reasoning effort: {name}"))
@@ -581,42 +571,51 @@ impl Editor {
                     },
                 )
             });
-        label("Model and reasoning effort")
-            .child(h_flex().flex_wrap().gap_2().child(model).child(effort))
+        settings::field("Model and reasoning effort")
+            .child(h_flex().flex_wrap().gap(px(8.)).child(model).child(effort))
     }
 
     pub(super) fn render(&self, page: &Page, app: &Main, cx: &Context<Page>) -> Div {
         let creating = self.version == 0;
-        let title = if creating {
-            "New automation"
-        } else {
-            "Edit automation"
+        let title = match creating {
+            true => "New automation",
+            false => "Edit automation",
         };
-        let about = if self.paused {
-            "This automation will stay paused after you save."
-        } else {
-            "Each run starts a new conversation. If a run is still working or needs your answer, the next one is skipped."
-        };
+        let name = Input::new(&self.name)
+            .aria_label("Name")
+            .disabled(page.busy);
+        let prompt = Textarea::new(&self.prompt)
+            .aria_label("Prompt")
+            .disabled(page.busy);
         let parts = page
-            .pane(title, about, None, cx)
-            .gap_4()
-            .child(
-                label("Name").child(
-                    Input::new(&self.name)
-                        .aria_label("Name")
-                        .disabled(page.busy),
-                ),
+            .pane(
+                title,
+                "Each run is a new conversation. While one works or waits for your answer, the next is skipped.",
+                cx,
             )
             .child(
-                label("Prompt").child(
-                    Textarea::new(&self.prompt)
-                        .aria_label("Prompt")
-                        .disabled(page.busy),
-                ),
-            )
-            .child(self.workspace(page, cx))
-            .child(self.schedule(page, cx))
-            .child(self.models(page, app, cx));
+                v_flex()
+                    .gap(px(20.))
+                    .child(settings::field("Name").child(name))
+                    .child(settings::field("What the agent does each time").child(prompt))
+                    .child(self.schedule(page, cx))
+                    .child(self.workspace(page, cx))
+                    .child(self.models(page, app, cx)),
+            );
+        let asking = page.discarding && self.dirty(cx);
+        let said = match &page.error {
+            _ if asking => Some(div().text_sm().line_height(px(20.)).child(match creating {
+                true => "Discard this automation? It isn’t saved.",
+                false => "Discard your changes? The saved automation stays as it is.",
+            })),
+            Some(error) => Some(theme::notice(
+                Icon::new(IconName::CircleAlert),
+                cx.theme().danger,
+                error.clone(),
+                cx,
+            )),
+            None => None,
+        };
         let cancel = Button::new("cancel-automation")
             .ghost()
             .small()
@@ -647,11 +646,11 @@ impl Editor {
         let save = Button::new("save-automation")
             .primary()
             .small()
-            .label(if creating {
-                "Create automation"
-            } else {
-                "Save changes"
+            .label(match creating {
+                true => "Create automation",
+                false => "Save changes",
             })
+            .loading(page.busy)
             .disabled(page.busy)
             .on_click(cx.listener(|this, _, window, cx| {
                 let Some(main) = this.main.upgrade() else {
@@ -666,62 +665,51 @@ impl Editor {
                     }
                 }
             }));
-        let buttons = h_flex().flex_none().gap_2();
-        let row = if page.discarding && self.dirty(cx) {
-            h_flex()
-                .gap_3()
-                .justify_between()
-                .child(
-                    theme::note(cx)
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(cx.theme().foreground)
-                        .child(if creating {
-                            "Discard this automation? It isn’t saved."
-                        } else {
-                            "Discard your changes? The saved automation stays as it is."
-                        }),
-                )
-                .child(buttons.child(keep).child(discard))
-        } else {
-            h_flex()
-                .justify_end()
-                .child(buttons.child(cancel).child(save))
+        let buttons = h_flex().flex_none().gap(px(8.));
+        let buttons = match asking {
+            true => buttons.child(keep).child(discard),
+            false => buttons.child(cancel).child(save),
         };
-        let footer = v_flex()
+        let bar = h_flex()
             .w_full()
-            .max_w(theme::COLUMN)
-            .mx_auto()
-            .px(px(28.))
-            .py_3()
-            .gap_2()
-            .children(page.error.as_ref().map(|error| {
-                theme::notice(
-                    Icon::new(gpui_kit::component::IconName::CircleAlert),
-                    cx.theme().danger,
-                    error.clone(),
-                    cx,
-                )
-            }))
-            .child(row);
+            .gap(px(16.))
+            .child(div().flex_1().min_w_0().children(said))
+            .child(buttons);
+        let parts = settings::scroll("automation-editor", &page.scroll, parts);
         v_flex()
             .size_full()
-            .child(div().flex_1().min_h_0().child(settings::scroll(
-                "automation-editor",
-                &page.scroll,
-                parts,
-            )))
-            .child(
-                div()
-                    .flex_none()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(footer),
-            )
+            .child(div().flex_1().min_h_0().child(parts))
+            .child(settings::footer(bar, cx))
     }
 }
 
 impl Page {
+    /// Have the user choose the folder that the form is about.
+    pub(super) fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(folder) = self.editor.as_ref().map(|form| form.project.clone()) else {
+            return;
+        };
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose Folder".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = chosen.await
+                && let Some(path) = paths.first()
+            {
+                this.update_in(cx, |_, window, cx| {
+                    folder.update(cx, |field, cx| {
+                        field.set_value(path.to_string_lossy().into_owned(), window, cx)
+                    });
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn update_form(
         &mut self,
         cx: &mut Context<Self>,

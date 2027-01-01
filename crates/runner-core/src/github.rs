@@ -183,12 +183,21 @@ pub struct PullHead {
     pub sha: String,
 }
 
-/// How many checks of a commit passed, failed and are not done yet.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How the checks of a commit stand: how many passed and how many are not
+/// done yet, and each that failed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Checks {
     pub passed: usize,
-    pub failed: usize,
+    pub failed: Vec<Check>,
     pub running: usize,
+}
+
+/// A check that failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub name: String,
+    /// Its page on GitHub.
+    pub url: Option<String>,
 }
 
 /// The files of a repository, folders ending in a slash.
@@ -359,6 +368,9 @@ impl Api {
         }
         #[derive(Deserialize)]
         struct Run {
+            #[serde(default)]
+            name: String,
+            html_url: Option<String>,
             status: String,
             conclusion: Option<String>,
         }
@@ -368,7 +380,13 @@ impl Api {
         for run in runs.check_runs {
             match (run.status.as_str(), run.conclusion.as_deref()) {
                 ("completed", Some("success" | "neutral" | "skipped")) => checks.passed += 1,
-                ("completed", _) => checks.failed += 1,
+                ("completed", _) => checks.failed.push(Check {
+                    name: crate::words::quoted(&crate::tools::visible(&run.name)),
+                    // It opens in the user's browser, so never another site.
+                    url: run
+                        .html_url
+                        .filter(|url| url.starts_with(&format!("{SITE}/"))),
+                }),
                 _ => checks.running += 1,
             }
         }
@@ -584,17 +602,30 @@ mod tests {
         );
 
         let runs = r#"{"total_count": 4, "check_runs": [
-            {"status": "completed", "conclusion": "success"},
+            {"name": "Build", "status": "completed", "conclusion": "success"},
             {"status": "completed", "conclusion": "skipped"},
-            {"status": "completed", "conclusion": "failure"},
-            {"status": "in_progress", "conclusion": null}]}"#;
+            {"name": "Unit\ntests", "status": "completed", "conclusion": "failure",
+             "html_url": "https://github.com/acme/web/actions/runs/4/job/7"},
+            {"name": "Preview", "status": "completed", "conclusion": "timed_out",
+             "html_url": "https://github.com.example.com/acme/web"},
+            {"name": "Lint", "status": "in_progress", "conclusion": null}]}"#;
         let (api, request) = asked(reply("200 OK", "", runs)).await;
         let checks = api.checks("t", "acme/web", "abc123").await.unwrap();
+        let failed = |name: &str, url: Option<&str>| Check {
+            name: name.into(),
+            url: url.map(Into::into),
+        };
         assert_eq!(
             checks,
             Checks {
                 passed: 2,
-                failed: 1,
+                failed: vec![
+                    failed(
+                        "Unit tests",
+                        Some("https://github.com/acme/web/actions/runs/4/job/7")
+                    ),
+                    failed("Preview", None),
+                ],
                 running: 1
             }
         );

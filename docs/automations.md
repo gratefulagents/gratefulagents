@@ -29,6 +29,6 @@ After sleep or downtime, each overdue automation runs once, not once for every m
 
 ## Manage a schedule
 
-Select the latest result to open it, or **Recent runs** to see up to five. Other runs stay in the sidebar. If a run couldn't start, check the message on the automation itself, for example if the folder moved.
+Select the latest result to open it. The menu beside it lists up to four **Earlier runs**. Other runs stay in the sidebar. If a run couldn't start, check the message on the automation itself, for example if the folder moved.
 
 **Pause** stops future starts without cancelling work in progress. Editing a paused schedule leaves it paused. **Run now** works even while paused and doesn't change the next scheduled time. **Resume** starts with the next future time. **Delete** removes the schedule, not its runs or their files.

@@ -14,12 +14,18 @@ use runner_core::event::{Answer, Call};
 use runner_core::project;
 use runner_core::rules::{self, Rule};
 use runner_core::tools::visible;
-use runner_core::words::Reason;
+use runner_core::words::{Reason, quoted};
 
+use crate::patch::{FilePatch, What};
 use crate::setup::Fields;
 use crate::theme;
-use crate::tool::Tool;
+use crate::tool::{Tool, mark, marked};
 use crate::transcript::{Answered, Transcript};
+
+/// How far from its edges all in a card is.
+const PAD: Pixels = px(14.);
+/// The least a part of a card that is scrolled shows of it.
+const LEAST: Pixels = px(116.);
 
 pub struct Question {
     pub seq: i64,
@@ -29,49 +35,105 @@ pub struct Question {
     /// Values to type in with the answer, and their fields once shown.
     pub secrets: Vec<String>,
     pub fields: Option<Fields>,
+    /// How high what it is about can be drawn, so that the answers under it
+    /// stay in sight.
+    pub room: Pixels,
 }
 
-/// The card of a question: what it is about, what is asked, and the rest.
+impl Question {
+    /// The room left for what a question is about in a conversation that is
+    /// `high`.
+    pub fn room(high: Pixels) -> Pixels {
+        (high - px(250.)).clamp(LEAST, px(340.))
+    }
+
+    /// Exactly what would be allowed by it, which asks about `call`, where
+    /// so much is `taken` by what else the card says.
+    pub fn exactly(&self, call: &Call, taken: Pixels) -> theme::Whole {
+        theme::Whole {
+            height: (self.room - taken).max(LEAST),
+            ..exactly(call, self.scope.clone())
+        }
+    }
+}
+
+/// The card of a question: what it is about and what is asked, in the one
+/// place that is amber, and under that the rest. What is asked ends at its
+/// question mark: what that means comes after it.
 pub fn card(sign: impl IntoElement, asks: impl Into<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
+    let asks: SharedString = asks.into();
+    let (asks, means) = match asks.split_once("? ") {
+        Some((asks, means)) => (format!("{asks}?").into(), Some(means.to_owned())),
+        None => (asks, None),
+    };
     v_flex()
         .w_full()
-        .my_2()
-        .p(px(14.))
+        .my(px(10.))
+        .p(PAD)
         .gap_3()
         .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.warning.opacity(0.5))
-        .bg(theme.warning.opacity(0.04))
         .child(
             h_flex()
-                .w_full()
-                .gap(px(10.))
+                .mx(-PAD)
+                .mt(-PAD)
+                .px(PAD)
+                .py(px(11.))
+                .gap(px(8.))
+                .rounded_t(theme.radius_lg - px(1.))
+                .bg(theme.warning.opacity(0.1))
                 .child(div().flex_none().self_start().child(sign))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(theme::READING)
-                        .font_medium()
-                        .child(asks.into()),
+                        .text_size(px(15.))
+                        .line_height(px(22.))
+                        .font_semibold()
+                        .child(asks),
                 ),
         )
+        .children(means.map(said))
+}
+
+/// A paragraph of ours in a card.
+fn said(text: impl Into<SharedString>) -> Div {
+    div().text_sm().line_height(px(20.)).child(text.into())
 }
 
 /// The sign of a question about something other than a service.
 pub fn sign(icon: impl Into<Icon>, cx: &App) -> AnyElement {
-    div()
-        .pt(px(4.))
-        .child(icon.into().small().text_color(cx.theme().warning))
+    mark(icon.into().size(px(16.)).text_color(cx.theme().warning))
+        .h(px(22.))
+        .items_center()
         .into_any_element()
 }
 
 /// Something gratefulagents warns about.
 pub fn warning(text: impl Into<SharedString>, cx: &App) -> Div {
+    let color = cx.theme().warning;
+    marked(Icon::new(IconName::TriangleAlert), color, said(text))
+}
+
+/// What a model says about it. It may write anything to be allowed, so its
+/// words stand under its name, in quotes and in one paragraph, and never in
+/// the color of ours.
+fn says(icon: Icon, who: &'static str, text: &str, cx: &App) -> Div {
     let theme = cx.theme();
-    theme::notice(Icon::new(IconName::TriangleAlert), theme.warning, text, cx)
-        .text_color(theme.foreground)
+    let words = v_flex()
+        .child(theme::note(cx).line_height(px(20.)).child(who))
+        .child(said(format!("“{}”", quoted(text))).text_color(theme.sidebar_foreground));
+    marked(icon, theme.muted_foreground, words)
+}
+
+/// What the boxes under it hold.
+pub fn titled(what: impl Into<SharedString>, cx: &App) -> Div {
+    v_flex()
+        .w_full()
+        .gap(px(6.))
+        .child(theme::note(cx).line_height(px(17.)).child(what.into()))
 }
 
 /// Exactly what would be allowed or saved. What does not fit can be scrolled
@@ -114,19 +176,18 @@ pub fn answer(
 /// The `buttons` under a question. In a pane the user is not in only their
 /// place is kept, as the first click there goes to the pane.
 pub fn answers(buttons: Div, aside: bool, cx: &App) -> Div {
+    // Apart from what they answer.
+    let buttons = buttons.mt(px(4.));
     if !aside {
         return buttons;
     }
-    div().relative().child(buttons.invisible()).child(
-        theme::note(cx)
-            .absolute()
-            .top_0()
-            // As high as the first line of buttons.
-            .h(px(30.))
-            .flex()
-            .items_center()
-            .child("Click to answer"),
-    )
+    let how = said("Click here to answer")
+        .font_medium()
+        .text_color(cx.theme().warning);
+    div()
+        .relative()
+        .child(buttons.invisible())
+        .child(h_flex().absolute().inset_0().pt(px(4.)).child(how))
 }
 
 /// How a change to the user's project is asked: its sign, what the text to be
@@ -147,6 +208,20 @@ fn proposal(name: &str) -> Option<(Extra, &'static str, &'static str)> {
         ),
         _ => return None,
     })
+}
+
+/// Whether all that `scope` names, file by file, is over the lines of `files`
+/// too, and nothing else is.
+fn names_all(files: &[FilePatch], scope: &str) -> bool {
+    let mut shown: Vec<&str> = files.iter().map(|file| &*file.path).collect();
+    shown.extend(files.iter().filter_map(|file| match &file.what {
+        What::Moved(to) => Some(&**to),
+        _ => None,
+    }));
+    let mut asked: Vec<&str> = scope.lines().collect();
+    shown.sort_unstable();
+    asked.sort_unstable();
+    shown == asked
 }
 
 /// A question about anything but the setup, with its answers. `place` is
@@ -170,16 +245,6 @@ pub fn question(
         reviewer,
         warning: warned,
     } = Reason::of(call, &question.reason);
-    let quote = |who: &'static str, text: &str| {
-        v_flex()
-            .w_full()
-            .gap_1()
-            .pl_3()
-            .border_l_2()
-            .border_color(theme.border)
-            .child(theme::note(cx).child(who))
-            .child(div().text_sm().child(text.to_owned()))
-    };
     // Command rules stay with the folder or repository, not the whole project.
     let rules = rules::always(call).filter(|_| !plain);
     let proposal = proposal(&call.name);
@@ -199,62 +264,108 @@ pub fn question(
         Some(_) => "Always allow in this workspace",
         None => "Always allow in this run",
     };
-    card(sign(icon, cx), asks.to_owned(), cx)
-        .children(reviewer.map(|text| quote("The reviewer says", text)))
-        .children(proposal.map(|(_, what, _)| theme::note(cx).child(what)))
-        .when(
-            proposal.is_none() && !is_tool && !place.is_empty(),
-            |this| {
-                let place = visible(place);
-                let place = match is_patch {
-                    true => format!("These files, for a run in {place}:"),
-                    false => format!("In {place}:"),
-                };
-                this.child(theme::note(cx).child(place))
-            },
-        )
-        .child(exactly(call, question.scope.clone()))
-        // The question names the files; this is what would change in them.
+    let shown = visible(place);
+    let files = tool.patched().map_or(1, <[FilePatch]>::len);
+    let about = match proposal {
+        Some((_, what, _)) => titled(what, cx),
+        None if is_tool || place.is_empty() => v_flex().w_full().gap(px(6.)),
+        None if is_patch && files == 1 => titled(format!("This file, for a run in {shown}:"), cx),
+        None if is_patch => titled(format!("These files, for a run in {shown}:"), cx),
+        None => titled(format!("In {shown}:"), cx),
+    };
+    // What would change in each file says which one it is, so the files are
+    // listed only if that is not all there is to say.
+    let named = tool
+        .patched()
+        .is_some_and(|files| names_all(files, &question.scope));
+    // There is room for what one of them says.
+    let taken = match reviewer.is_some() && agent.is_some() {
+        true => px(50.),
+        false => px(0.),
+    };
+    let about = about
+        .when(!named, |this| this.child(question.exactly(call, taken)))
         .when(is_patch, |this| {
-            let written = || Some(exactly(call, tool.detail()?).into_any_element());
-            this.children(tool.changes(cx).or_else(written))
-        })
-        .children(agent.map(|text| quote("The agent says", text)))
-        .when(!warned.is_empty(), |this| {
-            this.child(warning(warned.to_owned(), cx))
-        })
-        .children(rules.map(|rules| {
+            let height = (question.room / files.max(1) as f32).max(LEAST);
+            let written = || {
+                let whole = theme::Whole {
+                    id: format!("written-{}", call.id).into(),
+                    text: tool.detail()?,
+                    height: question.room,
+                };
+                Some(whole.into_any_element())
+            };
+            this.children(tool.changes(height, cx).or_else(written))
+        });
+    let buttons = h_flex()
+        .gap(px(8.))
+        .flex_wrap()
+        .child(answer(call, "allow", allow, Answer::Once, None, cx).primary())
+        .child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline());
+    // "Always" is for more than what is asked now, so it stands apart, after
+    // what it covers. The user decides about each change to their project.
+    let covered = rules.is_some();
+    let mut always = (!project::is_action(&call.name)).then(|| {
+        let button = answer(call, "always", always, Answer::Always, None, cx);
+        let covers = rules.map(|rules| {
             let code = rules.iter().any(|rule| rule.more);
+            let note = theme::note(cx).line_height(px(18.));
             v_flex()
-                .w_full()
-                .gap_1()
-                .child(theme::note(cx).child(match code {
+                .flex_1()
+                .min_w(px(250.))
+                // The first line is in the middle beside the button.
+                .pt(px(3.))
+                .gap(px(2.))
+                .child(note.child(match code {
                     true => {
                         "“Always” covers this in every run in this workspace. It runs the \
                          workspace’s own code, which the agent can change:"
                     }
                     false => "“Always” covers this in every run in this workspace:",
                 }))
-                .children(
-                    rules
-                        .iter()
-                        .map(|rule| theme::mono(cx).child(Rule::shown(rule))),
-                )
+                .children(rules.iter().map(|rule| {
+                    theme::mono(cx)
+                        .text_size(theme::SMALL)
+                        .text_color(theme.sidebar_foreground)
+                        .child(theme::unbroken(&Rule::shown(rule)))
+                }))
+        });
+        h_flex()
+            .mx(-PAD)
+            .mb(-PAD)
+            .px(PAD)
+            .py(px(10.))
+            .gap_x(px(12.))
+            .gap_y(px(8.))
+            .flex_wrap()
+            .items_start()
+            .border_t_1()
+            .border_color(theme.border)
+            .children(covers)
+            .child(
+                div()
+                    .flex_none()
+                    .when(aside, |this| this.invisible())
+                    .child(button.outline().small()),
+            )
+    });
+    let buttons = match covered {
+        true => buttons,
+        // Nothing to read without its button, so their place is one.
+        false => v_flex().gap_3().child(buttons).children(always.take()),
+    };
+    card(sign(icon, cx), asks.to_owned(), cx)
+        .child(about)
+        .children(reviewer.map(|text| {
+            let icon = Icon::new(Extra::ShieldCheck);
+            says(icon, "The reviewer says", text, cx)
         }))
-        .child(answers(
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .child(answer(call, "allow", allow, Answer::Once, None, cx).primary())
-                // The user decides about each change to their project.
-                .when(!project::is_action(&call.name), |buttons| {
-                    buttons
-                        .child(answer(call, "always", always, Answer::Always, None, cx).outline())
-                })
-                .child(answer(call, "refuse", "Don’t allow", Answer::No, None, cx).outline()),
-            aside,
-            cx,
-        ))
+        .children(agent.map(|text| says(Icon::new(Extra::Bot), "The agent says", text, cx)))
+        .when(!warned.is_empty(), |this| {
+            this.child(warning(warned.to_owned(), cx))
+        })
+        .child(answers(buttons, aside, cx))
+        .children(always)
         .into_any_element()
 }
 
@@ -324,25 +435,36 @@ pub fn window(
         cx,
     );
     card(icon, question.reason.clone(), cx)
-        .when(local, |card| card.children(blocked.map(|why| theme::note(cx).child(why.to_string()))))
+        .when(local, |card| card.children(blocked.map(|why| said(why.to_string()))))
         .when(share, |card| {
-            let access = if control {
-                "Control lets the agent click, scroll and type after review. Guide only lets it look and point."
+            let (sign, access) = if control {
+                (
+                    Extra::Inspector,
+                    "Control lets the agent click, scroll and type after review. Guide only lets it look and point.",
+                )
             } else {
-                "The agent can look and point, but can’t click or type."
+                (
+                    Extra::Eye,
+                    "The agent can look and point, but can’t click or type.",
+                )
             };
-            card.child(theme::note(cx).child("The agent asks for"))
-                .child(div().text_sm().child(question.scope.clone()))
-                .child(div().text_sm().child(access))
-                .child(theme::note(cx).child(if desktop {
+            let muted = cx.theme().muted_foreground;
+            card.child(marked(Icon::new(sign), muted, said(access)))
+                .child(says(
+                    Icon::new(Extra::Bot),
+                    "The agent asks for",
+                    &question.scope,
+                    cx,
+                ))
+                .child(warning(if desktop {
                     "App windows across all displays, including those behind gratefulagents, can go to the model. \
                      No picker will open. Hide private information first. Use Stop to end sharing."
                 } else {
                     "Window images go to the model but aren’t saved in this chat. \
                      Hide private details first. Use Stop to end sharing."
-                }))
+                }, cx))
         })
-        .when(!share, |card| card.child(exactly(call, question.scope.clone())))
+        .when(!share, |card| card.child(question.exactly(call, px(0.))))
         .child(answers(buttons, aside, cx))
         .into_any_element()
 }
@@ -351,7 +473,27 @@ pub fn window(
 mod tests {
     use runner_core::project;
 
-    use super::proposal;
+    use super::{Question, names_all, proposal};
+    use crate::patch;
+
+    #[test]
+    fn files_are_listed_unless_their_changes_name_all_of_them() {
+        let patch = "*** Begin Patch\n*** Delete File: /etc/a\n*** Update File: b\n\
+                     *** Move to: /etc/c\n@@\n-x\n+y\n*** End Patch";
+        let files = patch::files(patch).unwrap();
+        assert!(names_all(&files, "/etc/c\n/etc/a\nb"));
+        // Only some of them need to be allowed, so those are named.
+        assert!(!names_all(&files, "/etc/a\n/etc/c"));
+        assert!(!names_all(&files, "/etc/a\n/etc/c\nb\nd"));
+    }
+
+    #[test]
+    fn a_small_window_leaves_room_for_the_answers() {
+        use gpui_kit::px;
+        assert_eq!(Question::room(px(900.)), px(340.));
+        assert_eq!(Question::room(px(450.)), px(200.));
+        assert_eq!(Question::room(px(0.)), px(116.));
+    }
 
     #[test]
     fn each_project_change_says_what_its_button_does() {

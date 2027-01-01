@@ -268,6 +268,19 @@ async fn a_file_or_a_part_of_one_goes_back_to_how_it_was_when_the_run_started() 
 }
 
 #[tokio::test]
+async fn a_run_that_only_just_started_has_changed_nothing_yet() {
+    let work = shell("sleep 1 && echo two >> README.md");
+    let fixture = Fixture::new([work, says("Done.")]).await;
+    let web = fixture.web();
+    let run = fixture.service.create_run(&web, "gpt-test", "Change it");
+    let run = run.await.unwrap();
+    // Its agent did not set to work yet, which is when its files are kept.
+    assert!(fixture.files(&run).await.is_empty());
+    let run = fixture.over(&run).await;
+    assert_eq!(fixture.files(&run).await.len(), 1);
+}
+
+#[tokio::test]
 async fn a_run_in_a_copy_shows_and_takes_back_its_own_work_there() {
     let fixture = Fixture::new([shell("echo two >> README.md"), says("Done.")]).await;
     let web = fixture.web();

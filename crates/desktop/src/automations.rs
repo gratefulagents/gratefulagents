@@ -7,27 +7,35 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::Context as _;
-use api::automation::{Action, Automation, Change, Occurrence, Repeat, Spec, Target};
+use api::automation::{
+    Action, Automation, Change, Occurrence, Repeat, Spec, Target, local_timezone,
+};
 use gpui_kit::assets::IconName as Extra;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use service::Status;
 
 use crate::app::{App as Main, folder_name};
-use crate::runs::{Place, RunId};
+use crate::runs::{Listed, Place, RunId};
 use crate::{settings, sidebar, theme};
 use editor::Editor;
+
+/// How wide the time of the next run is set, so the names start at one place.
+const WHEN: Pixels = px(68.);
 
 struct Example {
     icon: Extra,
     name: &'static str,
+    about: &'static str,
     prompt: &'static str,
     cron: &'static str,
 }
@@ -36,18 +44,21 @@ const EXAMPLES: [Example; 3] = [
     Example {
         icon: Extra::GitCompare,
         name: "Morning change review",
+        about: "What changed in the last day, and what that may have broken",
         prompt: "Review the last 24 hours of commits. Summarize what changed, then flag likely regressions with file and line references. Don’t change any files.",
         cron: "0 9 * * 1-5",
     },
     Example {
         icon: Extra::FlaskConical,
         name: "Overnight test run",
+        about: "Every test that fails, with the likely cause and a small fix",
         prompt: "Run the project’s test suite. For each failure, report the exact command, the likely cause and the smallest fix. Don’t edit the project.",
         cron: "0 2 * * *",
     },
     Example {
         icon: Extra::BookOpen,
         name: "Weekly release notes",
+        about: "A draft of what is new, from the commits of the week",
         prompt: "Draft release notes from the last seven days of commits. Group user-visible changes by feature, fixes and breaking changes. Cite the relevant commits and leave the draft here for review.",
         cron: "0 16 * * 5",
     },
@@ -59,10 +70,8 @@ pub(crate) struct Page {
     place: Place,
     project: Option<Vec<Target>>,
     list: Option<Vec<Automation>>,
-    expanded: Option<String>,
     examples_open: bool,
     editor: Option<Editor>,
-    confirming: Option<String>,
     busy: bool,
     /// Whether to drop what was changed in the form.
     discarding: bool,
@@ -75,36 +84,118 @@ pub(crate) struct Page {
 
 impl EventEmitter<RunId> for Page {}
 
-fn when(at: i64, zone: &str) -> String {
-    Timestamp::from_millisecond(at)
-        .and_then(|time| time.in_tz(zone))
-        .map(|time| time.strftime("%a, %b %-d at %H:%M %Z").to_string())
-        .unwrap_or_else(|_| "Check the time zone".into())
+/// A time in milliseconds as it is on this Mac, and the time now.
+fn here(at: i64) -> Option<(ZonedDateTime, ZonedDateTime)> {
+    let zone = TimeZone::system();
+    let now = Timestamp::now().to_zoned_datetime(zone.clone());
+    let at = Timestamp::from_millisecond(at).ok()?;
+    Some((at.to_zoned_datetime(zone), now))
 }
 
-fn location(target: &Target) -> String {
+/// How often it runs. The times of another zone than that of this Mac say so.
+fn often(spec: &Spec) -> String {
+    let (repeat, ..) = Repeat::from_cron(&spec.cron);
+    let often = match repeat {
+        Repeat::Custom => format!("Custom schedule {}", spec.cron),
+        _ => Repeat::describe(&spec.cron),
+    };
+    let zone = spec.timezone.trim();
+    if repeat == Repeat::Hourly || zone == local_timezone() {
+        return often;
+    }
+    match zone.rsplit_once('/') {
+        Some((_, city)) => format!("{often} {} time", city.replace('_', " ")),
+        None => format!("{often} {zone}"),
+    }
+}
+
+/// Where it runs, at the end of a sentence. What a project has only one of
+/// need not be named in it.
+fn location(target: &Target, named: bool) -> String {
+    let name = |folder: &str| folder_name(Path::new(folder));
     match target {
-        Target::Empty => "No folder".into(),
-        Target::Folder { folder } => folder_name(Path::new(folder)),
+        Target::Empty => "without a folder".into(),
+        Target::Folder { folder } if named => format!("in {}", name(folder)),
+        Target::Folder { .. } => "in the folder itself".into(),
         Target::Worktree { folder, branch } => {
-            format!("Copy of {} from {branch}", folder_name(Path::new(folder)))
+            let copy = match named {
+                true => format!("in a copy of {}", name(folder)),
+                false => "in a separate copy".into(),
+            };
+            match branch.as_str() {
+                "HEAD" => copy,
+                branch => format!("{copy} from {branch}"),
+            }
         }
-        Target::Repository { repo, branch } => format!(
-            "{} on {branch}",
-            repo.trim_start_matches("https://").trim_end_matches(".git")
-        ),
+        Target::Repository { branch, .. } if !named => format!("on {branch}"),
+        Target::Repository { branch, .. } => {
+            format!("in {} on {branch}", crate::projects::source(target))
+        }
     }
 }
 
-/// The same in a project, whose name is already above.
-fn location_in_project(target: &Target) -> String {
-    match target {
-        Target::Empty => "No folder".into(),
-        Target::Folder { .. } => "In the folder".into(),
-        Target::Worktree { branch, .. } if branch == "HEAD" => "Separate copy".into(),
-        Target::Worktree { branch, .. } => format!("Separate copy from {branch}"),
-        Target::Repository { branch, .. } => format!("On {branch}"),
+/// How a run that an automation started went, and how long ago that was.
+fn went(item: &Occurrence, run: Option<&Listed>) -> String {
+    let at = run.map_or(item.at, |run| run.updated_at);
+    let ago = |how: &str| match sidebar::ago(at, sidebar::now()) {
+        ago if ago == "now" => format!("{how} just now"),
+        ago => format!("{how} {ago} ago"),
+    };
+    let Some(run) = run else {
+        return ago("Ran");
+    };
+    match run.status {
+        Status::Asking => "Needs your answer".into(),
+        Status::Running if run.asks => "Needs your answer".into(),
+        Status::Running => "Working".into(),
+        Status::Done if !run.commands.is_empty() => "Commands running".into(),
+        Status::Done => ago("Done"),
+        Status::Failed => ago("Failed"),
+        Status::Stopped => ago("Stopped"),
+        Status::Interrupted | Status::Limit => ago("Stopped early"),
+        Status::Moved => "Moved".into(),
     }
+}
+
+/// What can be done with an automation that is not done every day.
+fn menu(
+    menu: PopupMenu,
+    page: &WeakEntity<Page>,
+    saved: &Automation,
+    earlier: &[(RunId, String)],
+) -> PopupMenu {
+    let on = |act: fn(&mut Page, &Automation, &mut Window, &mut Context<Page>)| {
+        let (page, saved) = (page.clone(), saved.clone());
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            page.update(cx, |page, cx| act(page, &saved, window, cx))
+                .ok();
+        }
+    };
+    let toggle = match saved.next_at {
+        Some(_) => "Pause",
+        None => "Resume",
+    };
+    let mut menu = menu
+        .item(
+            PopupMenuItem::new("Edit…").on_click(on(|page, saved, window, cx| {
+                page.edit(Some(saved), None, window, cx)
+            })),
+        )
+        .item(PopupMenuItem::new(toggle).on_click(on(Page::toggle)));
+    if !earlier.is_empty() {
+        menu = menu.separator().label("Earlier runs");
+    }
+    for (run, said) in earlier {
+        let (page, run) = (page.clone(), run.clone());
+        menu = menu.item(PopupMenuItem::new(said.clone()).on_click(move |_, _, cx| {
+            page.update(cx, |_, cx| cx.emit(run.clone())).ok();
+        }));
+    }
+    menu.separator().item(
+        PopupMenuItem::new("Delete…")
+            .danger()
+            .on_click(on(Page::ask_delete)),
+    )
 }
 
 impl Page {
@@ -142,10 +233,8 @@ impl Page {
             place,
             project: None,
             list: None,
-            expanded: None,
             examples_open: false,
             editor: None,
-            confirming: None,
             busy: false,
             discarding: false,
             error: None,
@@ -184,39 +273,17 @@ impl Page {
         self.editor.as_ref().is_some_and(|editor| editor.dirty(cx))
     }
 
-    /// The column of this page. A project has its own title above, so there
-    /// this one is as small as those of the other tabs.
-    fn pane(
-        &self,
-        title: &'static str,
-        about: &'static str,
-        action: Option<Button>,
-        cx: &App,
-    ) -> Div {
+    /// The column of the form. A project has its own title above, so there
+    /// this one is as small as the headings of the other tabs.
+    fn pane(&self, title: &'static str, about: &'static str, cx: &App) -> Div {
         if self.project.is_none() {
-            return settings::pane(title, about, action, cx);
+            return settings::pane(title, about, None, cx);
         }
-        v_flex()
-            .w_full()
-            .max_w(theme::COLUMN)
-            .mx_auto()
-            .px(px(28.))
-            .pt_3()
-            .pb_8()
-            .gap_5()
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .min_h(px(28.))
-                            .gap_2()
-                            .justify_between()
-                            .child(div().text_sm().font_semibold().child(title))
-                            .children(action),
-                    )
-                    .child(theme::note(cx).child(about)),
-            )
+        settings::column()
+            .pt(px(20.))
+            .pb(px(40.))
+            .gap(px(28.))
+            .child(settings::section(title, about, None, cx))
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -249,7 +316,11 @@ impl Page {
                 match list {
                     Ok(mut list) => {
                         list.retain(|saved| this.includes(&saved.spec.target));
-                        list.sort_by_key(|saved| saved.next_at.unwrap_or(i64::MAX));
+                        // What can't start comes first, and what is paused last.
+                        list.sort_by_key(|saved| {
+                            let next = saved.next_at.unwrap_or(i64::MAX);
+                            (saved.last_error.is_none(), next)
+                        });
                         this.list = Some(list);
                         this.load_error = None;
                     }
@@ -263,7 +334,6 @@ impl Page {
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.error = None;
-        self.confirming = None;
         self.editor = None;
         self.discarding = false;
         self.scroll.set_offset(Point::default());
@@ -290,7 +360,6 @@ impl Page {
             cx.notify();
             return;
         }
-        let id = change.id.clone();
         self.reading = None;
         self.busy = true;
         self.discarding = false;
@@ -314,8 +383,6 @@ impl Page {
                             this.reset(window, cx);
                             this.examples_open = false;
                         }
-                        this.confirming = None;
-                        this.expanded = Some(id);
                     }
                     Err(error) => this.error = Some(format!("{error:#}").into()),
                 }
@@ -385,285 +452,281 @@ impl Page {
         self.editor = Some(Editor::new(saved, spec, self.place, window, cx));
     }
 
-    fn examples(&self, cx: &Context<Self>) -> Div {
-        let rows = EXAMPLES.iter().enumerate().map(|(index, example)| {
-            Button::new(("example", index))
-                .ghost()
-                .disabled(self.busy)
-                .accessibility_label(example.name)
-                .h(px(44.))
-                .w_full()
-                .px_2()
-                .child(theme::icon(example.icon, cx).small())
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_medium()
-                        .child(example.name),
-                )
-                .child(theme::note(cx).child(Repeat::describe(example.cron)))
-                .child(theme::icon(IconName::ChevronRight, cx))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.edit(None, Some(example), window, cx)
-                }))
-        });
-        v_flex()
-            .gap_1()
-            .child(div().text_sm().font_medium().child("Start from an example"))
-            .child(theme::note(cx).child(if self.project.is_some() {
-                "Choose one to edit the prompt and schedule before saving."
-            } else {
-                "Choose one to edit the prompt, project and schedule before saving."
-            }))
-            .child(v_flex().mt_2().children(rows))
+    fn toggle(&mut self, saved: &Automation, window: &mut Window, cx: &mut Context<Self>) {
+        let action = match saved.next_at {
+            Some(_) => Action::Pause,
+            None => Action::Resume,
+        };
+        self.change(saved.change(action), window, cx);
     }
 
-    fn result(&self, saved: &Automation, item: &Occurrence, app: &Main, cx: &Context<Self>) -> Div {
+    fn ask_delete(&mut self, saved: &Automation, window: &mut Window, cx: &mut Context<Self>) {
+        let words = format!(
+            "“{}” will not start again. The runs it started stay in your list.",
+            saved.spec.name
+        );
+        let words = SharedString::from(words);
+        let (page, change) = (cx.weak_entity(), saved.change(Action::Delete));
+        // Where the keys go again after the question.
+        self.focus.focus(window, cx);
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (page, change) = (page.clone(), change.clone());
+            dialog
+                .title("Delete this automation?")
+                .description(words.clone())
+                .ok_text("Delete automation")
+                .ok_variant(ButtonVariant::Danger)
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    page.update(cx, |page, cx| page.change(change.clone(), window, cx))
+                        .ok();
+                    true
+                })
+        });
+    }
+
+    fn examples(&self, cx: &Context<Self>) -> Div {
+        let rows = EXAMPLES.iter().enumerate().map(|(at, example)| {
+            let row = settings::row()
+                .child(settings::lane(theme::icon(example.icon, cx).small()))
+                .child(settings::words(example.name, example.about, cx))
+                .child(
+                    theme::note(cx)
+                        .flex_none()
+                        .child(Repeat::describe(example.cron)),
+                );
+            let open = Button::new(("example", at))
+                .accessibility_label(example.name)
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit(None, Some(example), window, cx)
+                }));
+            settings::opens(row, open)
+        });
+        settings::section(
+            "Start from an example",
+            "You can change all of it before you save.",
+            None,
+            cx,
+        )
+        .child(settings::rows(rows, cx))
+    }
+
+    /// When the next run starts, as in a timetable: the time over the day.
+    fn next(&self, saved: &Automation, cx: &App) -> Div {
+        let lane = v_flex().self_start().flex_none().w(WHEN);
+        let day = |day: String| theme::note(cx).line_height(px(17.)).child(day);
+        let Some((at, now)) = saved.next_at.and_then(here) else {
+            let paused = h_flex().h(px(22.)).child(theme::icon(Extra::Pause, cx));
+            return lane.child(paused).child(day("Paused".into()));
+        };
+        let time = settings::numeral(div())
+            .text_size(px(15.))
+            .line_height(px(22.))
+            .font_semibold()
+            .child(at.strftime("%H:%M").to_string());
+        lane.child(time)
+            .child(day(match (at.date() - now.date()).get_days() {
+                0 => "Today".into(),
+                1 => "Tomorrow".into(),
+                2..=6 => at.strftime("%A").to_string(),
+                _ => at.strftime("%-d %b").to_string(),
+            }))
+    }
+
+    /// How the last run went, which opens it.
+    fn last(&self, saved: &Automation, app: &Main, cx: &Context<Self>) -> Option<Div> {
+        let item = saved.recent.first()?;
+        let (id, run) = self.run(item, app);
+        let said = went(item, run);
+        let mark = match run {
+            Some(run) if run.status == Status::Moved => None,
+            Some(run) if run.status == Status::Done && run.commands.is_empty() => {
+                Some(theme::icon(IconName::Check, cx).into_any_element())
+            }
+            Some(run) => sidebar::status_mark(run, cx),
+            None => None,
+        };
+        let asks = run.is_some_and(|run| run.asks || run.status == Status::Asking);
+        let open = Button::new(SharedString::from(format!("result-{}", item.run)))
+            .ghost()
+            .small()
+            .accessibility_label(format!("Open the last run of {}. {said}", saved.spec.name))
+            .tooltip("Open this run")
+            .children(mark)
+            .child(
+                theme::note(cx)
+                    .when(asks, |note| note.text_color(cx.theme().foreground))
+                    .child(said),
+            )
+            .on_click(cx.listener(move |_, _, _, cx| cx.emit(id.clone())));
+        // So that its text, not its edge, is level with the text above it.
+        Some(settings::buttons().mx(px(-8.)).child(open))
+    }
+
+    fn run<'a>(&self, item: &Occurrence, app: &'a Main) -> (RunId, Option<&'a Listed>) {
         let id = RunId {
             id: item.run.clone(),
             place: self.place,
         };
-        let run = app.list.iter().find(|r| r.id == id);
-        let state = run.map_or("Open run", |run| {
-            if !run.commands.is_empty() && run.status == Status::Done {
-                "commands running"
-            } else {
-                sidebar::status_words(run).unwrap_or("done")
-            }
-        });
-        let trigger = if item.manual {
-            "Manual run"
-        } else {
-            "Scheduled run"
+        let run = app.list.iter().find(|run| run.id == id);
+        (id, run)
+    }
+
+    /// Why it couldn't start, and the way to put that right.
+    fn trouble(&self, saved: &Automation, why: &str, cx: &Context<Self>) -> Div {
+        const SAID: &str = "Couldn’t start.";
+        let theme = cx.theme();
+        let head = HighlightStyle {
+            color: Some(theme.warning),
+            font_weight: Some(FontWeight::MEDIUM),
+            ..Default::default()
         };
-        let time = when(item.at, &saved.spec.timezone);
-        h_flex().child(
-            Button::new(SharedString::from(format!("result-{}", item.run)))
-                .ghost()
-                .small()
-                .w_full()
-                .h(px(28.))
-                .accessibility_label(format!(
-                    "Open {trigger}: {}, {time}, {state}",
-                    saved.spec.name
-                ))
-                .px_1()
-                .child(
-                    theme::note(cx)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(format!("{trigger} · {time}")),
-                )
-                .children(
-                    run.filter(|run| run.status != Status::Moved)
-                        .and_then(|run| sidebar::status_mark(run, cx)),
-                )
-                .child(div().text_size(theme::SMALL).child(state))
-                .child(theme::icon(IconName::ChevronRight, cx))
-                .on_click(cx.listener(move |_, _, _, cx| cx.emit(id.clone()))),
-        )
+        let text =
+            StyledText::new(format!("{SAID} {why}")).with_highlights([(0..SAID.len(), head)]);
+        let folder = why.contains("folder");
+        let fix = Button::new(SharedString::from(format!("fix-{}", saved.id)))
+            .small()
+            .outline()
+            .label(if folder {
+                "Choose a folder…"
+            } else {
+                "Edit…"
+            })
+            .disabled(self.busy || self.load_error.is_some());
+        let saved = saved.clone();
+        let fix = fix.on_click(cx.listener(move |this, _, window, cx| {
+            this.edit(Some(&saved), None, window, cx);
+            if folder {
+                this.browse(window, cx);
+            }
+        }));
+        v_flex()
+            .pl(px(14.) + WHEN + px(10.))
+            .pr(px(14.))
+            .pb(px(13.))
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(theme::SMALL)
+                    .line_height(px(17.))
+                    .child(text),
+            )
+            .child(h_flex().child(settings::buttons().child(fix)))
     }
 
     fn row(&self, saved: &Automation, app: &Main, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
         let spec = &saved.spec;
-        let paused = saved.next_at.is_none();
-        let expanded = self.expanded.as_ref() == Some(&saved.id);
-        let confirming = self.confirming.as_ref() == Some(&saved.id);
+        let still = self.busy || self.load_error.is_some();
         let running = saved.recent.iter().any(|item| {
-            app.list.iter().any(|run| {
-                run.id.place == self.place
-                    && run.id.id == item.run
-                    && (matches!(run.status, Status::Running | Status::Asking)
-                        || !run.commands.is_empty())
+            self.run(item, app).1.is_some_and(|run| {
+                matches!(run.status, Status::Running | Status::Asking) || !run.commands.is_empty()
             })
         });
-        let button = |id: &str, label: &'static str| {
-            Button::new(SharedString::from(format!("{id}-{}", saved.id)))
-                .small()
-                .ghost()
-                .label(label)
-                .disabled(self.busy || self.load_error.is_some())
-        };
-        let apply = |change: Change| {
-            cx.listener(move |this, _, window, cx| this.change(change.clone(), window, cx))
-        };
-        let edit = saved.clone();
-        let toggle = saved.change(if paused {
-            Action::Resume
-        } else {
-            Action::Pause
+        let now = saved.run_now();
+        let run = Button::new(SharedString::from(format!("run-{}", saved.id)))
+            .small()
+            .ghost()
+            .icon(theme::icon(Extra::Play, cx))
+            .accessibility_label(format!("Run {} now", spec.name))
+            .tooltip(match running {
+                true => "A run is still working or waiting for you",
+                false => "Run now",
+            })
+            .disabled(running || still)
+            .on_click(cx.listener(move |this, _, window, cx| this.change(now.clone(), window, cx)));
+        let earlier = saved.recent.iter().skip(1).map(|item| {
+            let (id, run) = self.run(item, app);
+            (id, went(item, run))
         });
-        let delete = saved.id.clone();
-        let actions = h_flex()
-            .gap_1()
+        let earlier: Vec<_> = earlier.collect();
+        let (page, one) = (cx.weak_entity(), saved.clone());
+        let more = Button::new(SharedString::from(format!("more-{}", saved.id)))
+            .small()
+            .ghost()
+            .icon(theme::icon(IconName::Ellipsis, cx))
+            .accessibility_label(format!("More for {}", spec.name))
+            .tooltip("More")
+            .disabled(still)
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |it, _, _| {
+                menu(it, &page, &one, &earlier)
+            });
+        let named = self.project.as_ref().is_none_or(|all| all.len() > 1);
+        let about = format!("{}, {}", often(spec), location(&spec.target, named));
+        let words = settings::words(spec.name.clone(), about, cx)
+            .min_w(px(180.))
+            .when(saved.next_at.is_none(), |words| {
+                words.text_color(theme.muted_foreground)
+            });
+        let parts = settings::row()
+            .child(self.next(saved, cx))
             .child(
-                Button::new(SharedString::from(format!("run-{}", saved.id)))
-                    .small()
-                    .outline()
-                    .label("Run now")
-                    .disabled(running || self.busy || self.load_error.is_some())
-                    .when(running, |button| {
-                        button.tooltip("A run is still working or waiting for you.")
-                    })
-                    .on_click(apply(saved.run_now())),
+                // Where there is no room beside it, how it went is under it.
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .gap_x(px(12.))
+                    .gap_y(px(2.))
+                    .child(words)
+                    .children(self.last(saved, app, cx)),
             )
-            .child(
-                button("toggle", if paused { "Resume" } else { "Pause" }).on_click(apply(toggle)),
-            )
-            .child(button("edit", "Edit").on_click(
-                cx.listener(move |this, _, window, cx| this.edit(Some(&edit), None, window, cx)),
-            ))
-            .child(
-                button("delete", "Delete")
-                    .text_color(cx.theme().muted_foreground)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.confirming = Some(delete.clone());
-                        cx.notify();
-                    })),
+            .child(settings::buttons().gap(px(2.)).child(run).child(more));
+        let trouble = saved.last_error.as_ref();
+        let trouble = trouble.map(|why| self.trouble(saved, why, cx));
+        let one = saved.clone();
+        let open = Button::new(SharedString::from(format!("edit-{}", saved.id)))
+            .accessibility_label(format!("Edit {}", spec.name))
+            .disabled(still)
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.edit(Some(&one), None, window, cx)),
             );
-        let next = saved
-            .next_at
-            .map(|time| format!("Next: {}", when(time, &spec.timezone)))
-            .unwrap_or_else(|| "Paused".into());
-        let id = saved.id.clone();
-        let history = saved
-            .recent
-            .iter()
-            .take(if expanded { 5 } else { 1 })
-            .map(|item| self.result(saved, item, app, cx));
-        v_flex()
-            .gap_1p5()
-            .py_4()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .justify_between()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(15.))
-                            .font_semibold()
-                            .child(spec.name.clone()),
-                    )
-                    .child(
-                        theme::note(cx)
-                            .when(!paused, |note| note.text_color(cx.theme().foreground))
-                            .child(next),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        theme::note(cx)
-                            .min_w_0()
-                            .truncate()
-                            .child(Repeat::describe(&spec.cron)),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_1p5()
-                            .child(theme::icon(IconName::Folder, cx))
-                            .child(
-                                theme::note(cx).min_w_0().truncate().child(
-                                    if self
-                                        .project
-                                        .as_ref()
-                                        .is_some_and(|members| members.len() == 1)
-                                    {
-                                        location_in_project(&spec.target)
-                                    } else {
-                                        location(&spec.target)
-                                    },
-                                ),
-                            ),
-                    ),
-            )
-            .children(saved.last_error.as_ref().map(|error| {
-                theme::notice(
-                    Icon::new(IconName::CircleAlert),
-                    cx.theme().warning,
-                    format!("Couldn’t start: {error}"),
-                    cx,
-                )
-            }))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .justify_between()
-                    .mt_1()
-                    .child(actions)
-                    .when(saved.recent.len() > 1, |row| {
-                        row.child(
-                            button(
-                                "history",
-                                if expanded {
-                                    "Show latest only"
-                                } else {
-                                    "Recent runs"
-                                },
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.expanded = (!expanded).then(|| id.clone());
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .children(history)
-            .when(confirming, |row| {
-                row.child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .mt_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .child("Delete this automation? Its runs will stay."),
-                        )
-                        .child(button("cancel", "Cancel").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.confirming = None;
-                                cx.notify();
-                            },
-                        )))
-                        .child(
-                            button("confirm", "Delete automation")
-                                .danger()
-                                .on_click(apply(saved.change(Action::Delete))),
-                        ),
-                )
-            })
+        settings::opens(v_flex().child(parts).children(trouble), open)
+    }
+
+    /// Whether those of this Mac are shown, or those of the server.
+    fn places(&self, cx: &Context<Self>) -> Div {
+        let tabs = ["This Mac", "Cloud"].map(|name| {
+            Tab::new()
+                .label(name)
+                .aria_label(format!("Automations: {name}"))
+        });
+        h_flex().child(
+            TabBar::new("automation-place")
+                .segmented()
+                .selected_index(usize::from(self.in_cloud()))
+                .children(tabs)
+                .on_click(cx.listener(|this, at: &usize, window, cx| {
+                    let place = match at {
+                        0 => Place::Here,
+                        _ => Place::Cloud,
+                    };
+                    if this.busy || this.place == place {
+                        return;
+                    }
+                    this.reset(window, cx);
+                    this.place = place;
+                    this.examples_open = false;
+                    this.list = None;
+                    this.load_error = None;
+                    this.reload(cx);
+                })),
+        )
     }
 
     fn overview(&self, app: &Main, cx: &Context<Self>) -> Div {
         let about = match (self.place, self.project.is_some()) {
             (Place::Here, true) => {
-                "Each one starts fresh runs in this project on this Mac, even with the app closed. After sleep, each catches up once."
+                "Fresh runs in this project, on this Mac, even with the app closed. After sleep, each one catches up once."
             }
             (Place::Cloud, true) => {
-                "Your server starts fresh runs in this project on schedule, even when this Mac is off."
+                "Fresh runs in this project, on your server, even when this Mac is off."
             }
             (Place::Here, false) => {
-                "Start a fresh run on this Mac, even with the app closed. After sleep, each automation catches up once."
+                "Fresh runs on this Mac, even with the app closed. After sleep, each one catches up once."
             }
-            (Place::Cloud, false) => {
-                "Your server starts a fresh run on schedule, even when this Mac is off."
-            }
+            (Place::Cloud, false) => "Fresh runs on your server, even when this Mac is off.",
         };
         let new = Button::new("new-automation")
             .small()
@@ -672,90 +735,79 @@ impl Page {
             .label("New automation")
             .disabled(self.busy || self.load_error.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.edit(None, None, window, cx)));
-        let mut parts = self.pane("Automations", about, Some(new), cx);
-        if self.project.is_none() && app.cloud.server.is_some() {
-            parts = parts.child(
-                h_flex().child(
-                    TabBar::new("automation-place")
-                        .segmented()
-                        .selected_index(usize::from(self.place == Place::Cloud))
-                        .children(["This Mac", "Cloud"].map(|name| {
-                            Tab::new()
-                                .label(name)
-                                .aria_label(format!("Automations: {name}"))
-                        }))
-                        .on_click(cx.listener(|this, index: &usize, window, cx| {
-                            let place = if *index == 0 {
-                                Place::Here
-                            } else {
-                                Place::Cloud
-                            };
-                            if this.busy || this.place == place {
-                                return;
-                            }
-                            this.reset(window, cx);
-                            this.place = place;
-                            this.examples_open = false;
-                            this.expanded = None;
-                            this.list = None;
-                            this.load_error = None;
-                            this.reload(cx);
-                        })),
+        let parts = match self.project {
+            None => settings::pane("Automations", about, Some(new), cx),
+            // The name of its tab is right above.
+            Some(_) => settings::column()
+                .pt(px(20.))
+                .pb(px(40.))
+                .gap(px(20.))
+                .child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(20.))
+                        .child(
+                            theme::note(cx)
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(px(17.))
+                                .child(about),
+                        )
+                        .child(new),
                 ),
-            );
-        }
-        if let Some(error) = &self.load_error {
-            parts = parts.child(theme::notice(
+        };
+        let unread = self.load_error.clone().map(|error| {
+            theme::notice(
                 Icon::new(IconName::CircleAlert),
                 cx.theme().warning,
-                error.clone(),
+                error,
                 cx,
-            ));
+            )
+        });
+        let problem = self.error.clone().map(|error| {
+            let close = cx.listener(|this, _, _, cx| {
+                this.error = None;
+                cx.notify();
+            });
+            theme::problem("automation-error", error, close, cx)
+        });
+        let both = self.project.is_none() && app.cloud.server.is_some();
+        let mut list = v_flex()
+            .gap(px(12.))
+            .children(both.then(|| self.places(cx)))
+            .children(unread)
+            .children(problem);
+        let known = self.load_error.is_none();
+        let Some(saved) = &self.list else {
+            let loading = theme::note(cx).child("Loading automations…");
+            return parts.child(list.when(known, |list| list.child(loading)));
+        };
+        if !saved.is_empty() {
+            let rows = saved.iter().map(|saved| self.row(saved, app, cx));
+            list = list.child(settings::rows(rows, cx));
         }
-        if let Some(error) = &self.error {
-            parts = parts.child(theme::problem(
-                "automation-error",
-                error.clone(),
-                cx.listener(|this, _, _, cx| {
-                    this.error = None;
+        let show = (!saved.is_empty() && known).then(|| {
+            let (label, icon) = match self.examples_open {
+                true => ("Hide examples", IconName::ChevronUp),
+                false => ("Show examples", IconName::ChevronDown),
+            };
+            let show = Button::new("show-examples")
+                .small()
+                .ghost()
+                .text_color(cx.theme().muted_foreground)
+                .icon(theme::icon(icon, cx))
+                .label(label)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.examples_open = !this.examples_open;
                     cx.notify();
-                }),
-                cx,
-            ));
-        }
-        match &self.list {
-            Some(list) if list.is_empty() && self.load_error.is_none() => {
+                }));
+            h_flex().mx(px(-8.)).child(show)
+        });
+        parts
+            .child(list.children(show))
+            .when(known && (saved.is_empty() || self.examples_open), |parts| {
                 parts.child(self.examples(cx))
-            }
-            Some(list) => parts
-                .child(v_flex().children(list.iter().map(|saved| self.row(saved, app, cx))))
-                .when(self.load_error.is_none(), |parts| {
-                    let show = Button::new("show-examples")
-                        .small()
-                        .ghost()
-                        .label(if self.examples_open {
-                            "Hide examples"
-                        } else {
-                            "Show examples"
-                        })
-                        .icon(if self.examples_open {
-                            IconName::ChevronUp
-                        } else {
-                            IconName::ChevronDown
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.examples_open = !this.examples_open;
-                            cx.notify();
-                        }));
-                    parts
-                        .child(h_flex().child(show))
-                        .when(self.examples_open, |parts| parts.child(self.examples(cx)))
-                }),
-            None if self.load_error.is_none() => {
-                parts.child(theme::note(cx).child("Loading automations…"))
-            }
-            None => parts,
-        }
+            })
     }
 }
 

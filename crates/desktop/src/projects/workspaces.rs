@@ -6,18 +6,19 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use api::automation::Target;
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, WindowExt as _,
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, WindowExt as _, h_flex, v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::project::{Listing, MAX_WORKSPACES, Organize, Project, Workspace};
 
-use super::{Address, Main, Page, WORKSPACES, context, location, same, source, target, told};
+use super::{
+    Address, Main, Page, WORKSPACES, called, context, location, same, source, target, told,
+};
 use crate::runs::{Listed, Place};
 use crate::{settings, theme};
 
@@ -501,29 +502,30 @@ impl Page {
             .ok();
     }
 
+    /// What a workspace of this project is.
+    fn kind(&self) -> &'static str {
+        match self.in_cloud() {
+            true => "repository",
+            false => "folder",
+        }
+    }
+
     pub(super) fn no_workspaces(&self, cx: &Context<Self>) -> Div {
-        let (what, button) = if self.in_cloud() {
-            ("repository", "Add repository")
-        } else {
-            ("folder", "Add folder")
-        };
+        let what = self.kind();
         let add = Button::new("first-workspace")
             .primary()
             .small()
-            .label(button)
-            .on_click(cx.listener(|this, _, window, cx| this.select(WORKSPACES, window, cx)));
-        let note = format!(
-            "You can write the brief in Context now. Add a {what} to start a conversation, runs or automations."
+            .label(format!("Add a {what}"))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.select(WORKSPACES, window, cx);
+                let location = &this.workspaces.location;
+                location.update(cx, |field, cx| field.focus(window, cx));
+            }));
+        let about = format!(
+            "Runs, automations and the project conversation all work in one. You can write the \
+             brief under Context before you add a {what}."
         );
-        v_flex()
-            .gap_2()
-            .child(
-                div()
-                    .font_semibold()
-                    .text_sm()
-                    .child(format!("Add the first {what}")),
-            )
-            .child(theme::note(cx).child(note))
+        settings::section(format!("Add the first {what}"), about, None, cx)
             .child(h_flex().child(add))
     }
 
@@ -531,11 +533,44 @@ impl Page {
         let Some(project) = &self.project else {
             return div();
         };
-        let input = &self.workspaces;
-        let name = input.name.read(cx).value().trim().to_owned();
-        let changed = name != self.name || project.name.is_empty();
-        let needs_name = project.name.is_empty();
-        let name_action = match project.id.clone() {
+        let (title, about) = match self.in_cloud() {
+            true => (
+                "Repositories",
+                "All branches share the brief, the decisions and the project conversation. New \
+                 runs start from the branch named here.",
+            ),
+            false => (
+                "Folders on this Mac",
+                "They share the brief, the decisions and the project conversation. Runs it starts \
+                 need a Git commit to copy. Each run keeps its own permissions.",
+            ),
+        };
+        let rows = self.targets.iter().enumerate().map(|(at, member)| {
+            let there = |run: &&Listed| {
+                run.id.place == self.store.place && location(run).is_some_and(|t| same(member, &t))
+            };
+            let count = app.list.iter().filter(there).count();
+            self.workspace_row(member, count, at, cx)
+        });
+        let list = (!self.targets.is_empty())
+            .then(|| settings::section(title, about, None, cx).child(settings::rows(rows, cx)));
+        let parts = v_flex().gap(px(32.));
+        // Only a project with a name can have more of them.
+        match project.id.as_ref().filter(|_| !project.name.is_empty()) {
+            Some(id) => parts
+                .children(list)
+                .child(self.add_workspace(id, cx))
+                .child(self.project_name(project, cx)),
+            None => parts.child(self.project_name(project, cx)).children(list),
+        }
+    }
+
+    fn project_name(&self, project: &Project, cx: &Context<Self>) -> Div {
+        let field = &self.workspaces.name;
+        let name = field.read(cx).value().trim().to_owned();
+        let first = project.name.is_empty();
+        let same = !first && name == self.name;
+        let change = match project.id.clone() {
             None => Organize::Create {
                 name: name.clone(),
                 workspace: self.targets.first().map(workspace),
@@ -545,248 +580,182 @@ impl Page {
                 name: name.clone(),
             },
         };
-        let mut body = v_flex().gap_5().child(
-            v_flex()
-                .gap_1p5()
-                .child(div().text_sm().font_semibold().child("Project name"))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            div().min_w_0().flex_1().child(
-                                Input::new(&input.name)
-                                    .aria_label("Project name")
-                                    .disabled(self.busy),
-                            ),
-                        )
-                        .child(
-                            Button::new("rename-project")
-                                .small()
-                                .outline()
-                                .label(if needs_name { "Save name" } else { "Rename" })
-                                .disabled(self.busy || name.is_empty() || !changed)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.organize(name_action.clone(), window, cx)
-                                })),
-                        ),
-                )
-                .when(needs_name, |row| {
-                    row.child(
-                        theme::note(cx)
-                            .child("Save a name to group more workspaces with these runs."),
-                    )
-                }),
-        );
-        let cloud = self.in_cloud();
-        let title = if cloud {
-            "Repositories"
-        } else {
-            "Folders on this Mac"
+        let save = Button::new("rename-project")
+            .outline()
+            .label(if first { "Save name" } else { "Rename" })
+            .disabled(self.busy || name.is_empty() || same)
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.organize(change.clone(), window, cx)),
+            );
+        let about = match first {
+            true => "Save a name to group more workspaces with these runs.",
+            false => "",
         };
-        let note = if cloud {
-            "All branches share the brief, decisions and project conversation. Choose the branch new workers start from."
-        } else {
-            "Folders share the brief, decisions and project conversation. Each run keeps its own permissions. New workers need a Git commit to copy."
-        };
-        let mut rows = v_flex()
-            .gap_1()
-            .child(div().text_sm().font_semibold().child(title))
-            .child(theme::note(cx).child(note));
-        for (at, member) in self.targets.iter().enumerate() {
-            let count = app
-                .list
-                .iter()
-                .filter(|run| {
-                    run.id.place == self.store.place
-                        && location(run).is_some_and(|t| same(member, &t))
-                })
-                .count();
-            rows = rows.child(self.workspace_row(member, count, at, cx));
-        }
-        body = body.child(rows);
-        if let Some(id) = &project.id
-            && !needs_name
-        {
-            if self.targets.len() < MAX_WORKSPACES {
-                body = body.child(self.add_workspace(id, cx));
-            } else {
-                body = body.child(
-                    theme::note(cx)
-                        .child(format!("This project has all {MAX_WORKSPACES} workspaces.")),
-                );
-            }
-        }
-        body
+        let field = Input::new(field)
+            .aria_label("Project name")
+            .disabled(self.busy);
+        settings::section("Project name", about, None, cx).child(
+            h_flex()
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(field))
+                .child(save),
+        )
     }
 
     fn workspace_row(&self, member: &Target, count: usize, at: usize, cx: &Context<Self>) -> Div {
+        let name = called(member);
         let path = source(member);
-        let name = path.rsplit('/').next().unwrap_or(&path).to_owned();
-        let description = match member {
-            Target::Repository { branch, .. } => format!("{path} · {branch}"),
-            _ => path,
-        };
-        let target = member.clone();
         let workspace = workspace(member);
         let id = self.project.as_ref().and_then(|p| p.id.clone());
-        let removing = self.workspaces.removing.as_ref() == Some(&workspace);
-        let mut row = h_flex()
-            .w_full()
-            .py_2()
-            .gap_2()
-            .when(at > 0, |row| {
-                row.border_t_1().border_color(cx.theme().border)
-            })
-            .child(if self.in_cloud() {
-                theme::icon(settings::cloud_icon(), cx)
-            } else {
-                theme::icon(IconName::Folder, cx)
-            })
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .font_medium()
-                                    .child(name.clone()),
-                            )
-                            .child(theme::note(cx).flex_none().child(match count {
-                                1 => "1 run".into(),
-                                _ => format!("{count} runs"),
-                            })),
-                    )
-                    .child(
-                        theme::note(cx)
-                            .truncate()
-                            .child(crate::app::end_of(&description, 60)),
-                    ),
-            );
-        if removing && let Some(id) = id {
-            let change = Organize::Detach { id, workspace };
-            return row
-                .child(
-                    Button::new("keep-workspace")
-                        .small()
-                        .ghost()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.workspaces.removing = None;
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new("confirm-remove-workspace")
-                        .small()
-                        .danger()
-                        .label("Remove")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.organize(change.clone(), window, cx)
-                        })),
-                );
-        }
-        row = row.child(
-            Button::new(("run-in-workspace", at))
+        let icon = match self.in_cloud() {
+            true => Extra::FolderGit2,
+            false => Extra::Folder,
+        };
+        let row = settings::row().child(settings::lane(theme::icon(icon, cx)));
+        if let Some(id) = &id
+            && self.workspaces.removing.as_ref() == Some(&workspace)
+        {
+            let about = match self.in_cloud() {
+                true => "The repository itself stays as it is.",
+                false => "Its files stay where they are.",
+            };
+            let change = Organize::Detach {
+                id: id.clone(),
+                workspace,
+            };
+            let keep = Button::new("keep-workspace")
                 .small()
-                .outline()
-                .label("New run")
-                .accessibility_label(format!("New run in {name}"))
-                .tooltip(description)
-                .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, window, cx| this.new_in(&target, window, cx))),
-        );
-        if id.is_some() {
-            row = row.child(
-                Button::new(("remove-workspace", at))
-                    .small()
-                    .ghost()
-                    .icon(IconName::Close)
-                    .accessibility_label(format!("Remove {name} from the project"))
-                    .tooltip(if count == 0 {
-                        "Remove from the project without deleting files"
-                    } else {
-                        "Only workspaces without runs can be removed"
-                    })
-                    .disabled(self.busy || count != 0)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.workspaces.removing = Some(workspace.clone());
-                        cx.notify();
-                    })),
-            );
+                .ghost()
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.workspaces.removing = None;
+                    cx.notify();
+                }));
+            let remove = Button::new("confirm-remove-workspace")
+                .small()
+                .danger()
+                .label("Remove")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.organize(change.clone(), window, cx)
+                }));
+            return row
+                .child(settings::words(
+                    format!("Remove {name} from this project?"),
+                    about,
+                    cx,
+                ))
+                .child(settings::buttons().child(keep).child(remove));
         }
-        row
+        let path = crate::app::end_of(&path, 60);
+        let place = match member {
+            Target::Repository { branch, .. } => format!("{path}, from {branch}"),
+            _ => path,
+        };
+        let words = settings::words(name.clone(), "", cx).child(
+            theme::note(cx)
+                .line_height(px(17.))
+                .truncate()
+                .child(place.clone()),
+        );
+        let runs = theme::note(cx).flex_none().child(match count {
+            0 => "No runs".into(),
+            1 => "1 run".into(),
+            _ => format!("{count} runs"),
+        });
+        let target = member.clone();
+        let new = Button::new(("run-in-workspace", at))
+            .small()
+            .outline()
+            .label("New run")
+            .accessibility_label(format!("New run in {name}"))
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| this.new_in(&target, window, cx)));
+        let remove = id.map(|_| {
+            Button::new(("remove-workspace", at))
+                .small()
+                .ghost()
+                .icon(theme::icon(IconName::Close, cx))
+                .accessibility_label(format!("Remove {name} from the project"))
+                .tooltip(match count {
+                    0 => "Remove from the project. Nothing in it is deleted.",
+                    _ => "It can be removed once it has no runs",
+                })
+                .disabled(self.busy || count != 0)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.workspaces.removing = Some(workspace.clone());
+                    cx.notify();
+                }))
+        });
+        row.child(words)
+            .child(runs)
+            .child(settings::buttons().child(new).children(remove))
     }
 
     fn add_workspace(&self, id: &str, cx: &Context<Self>) -> Div {
+        let what = self.kind();
+        if self.targets.len() >= MAX_WORKSPACES {
+            return theme::note(cx).child(format!(
+                "A project can have {MAX_WORKSPACES} workspaces, and this one has them all."
+            ));
+        }
         let cloud = self.in_cloud();
         let fields = &self.workspaces;
         let location = fields.location.read(cx).value().to_string();
-        let branch = if cloud {
-            fields.branch.read(cx).value().trim().to_owned()
-        } else {
-            String::new()
+        let branch = match cloud {
+            true => fields.branch.read(cx).value().trim().to_owned(),
+            false => String::new(),
         };
         let disabled = self.busy || location.is_empty() || cloud && branch.is_empty();
         let change = Organize::Attach {
             id: id.into(),
             workspace: Workspace { location, branch },
         };
-        let label = if cloud {
-            "Add repository"
-        } else {
-            "Add folder"
-        };
-        let input = Input::new(&fields.location).disabled(self.busy);
-        let input = if cloud {
-            input.aria_label("Repository address")
-        } else {
-            input.aria_label("Folder path").suffix(
-                Button::new("browse-workspace")
-                    .ghost()
-                    .small()
-                    .icon(IconName::FolderOpen)
-                    .accessibility_label("Choose folder")
-                    .tooltip("Choose folder")
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
-            )
-        };
-        let title = if cloud {
-            "Repository address and branch"
-        } else {
-            "Folder path"
-        };
-        let row = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .child(div().min_w(px(173.)).flex_1().child(input))
-            .when(cloud, |row| {
-                let branch = Input::new(&fields.branch)
-                    .aria_label("Worker branch")
-                    .disabled(self.busy);
-                row.child(div().w(px(104.)).child(branch))
-            });
         let add = Button::new("attach-workspace")
-            .small()
             .primary()
-            .icon(IconName::Plus)
-            .label(label)
+            .label(format!("Add {what}"))
             .disabled(disabled)
             .on_click(
                 cx.listener(move |this, _, window, cx| this.organize(change.clone(), window, cx)),
             );
-        let note = "Existing runs will join this project. You can remove a workspace only while it has no runs.";
-        v_flex()
-            .gap_2()
-            .child(div().text_sm().font_semibold().child(title))
-            .child(row)
-            .child(theme::note(cx).child(note))
-            .child(h_flex().justify_end().child(add))
+        let input = Input::new(&fields.location).disabled(self.busy);
+        let row = h_flex().flex_wrap().items_end().gap(px(8.));
+        let row = match cloud {
+            true => {
+                let branch = Input::new(&fields.branch)
+                    .aria_label("Worker branch")
+                    .disabled(self.busy);
+                let input = input.aria_label("Repository address");
+                let address = settings::field("Address").child(input);
+                row.child(div().flex_1().min_w(px(200.)).child(address))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(120.))
+                            .child(settings::field("Branch").child(branch)),
+                    )
+            }
+            false => {
+                let browse = Button::new("browse-workspace")
+                    .ghost()
+                    .small()
+                    .icon(theme::icon(IconName::FolderOpen, cx))
+                    .accessibility_label("Choose folder")
+                    .tooltip("Choose a folder")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx)));
+                let input = input.aria_label("Folder path").suffix(browse);
+                row.child(div().flex_1().min_w(px(200.)).child(input))
+            }
+        };
+        settings::section(
+            format!("Add a {what}"),
+            format!(
+                "Runs that are already in it join this project. A {what} with runs can’t be \
+                 removed."
+            ),
+            None,
+            cx,
+        )
+        .child(row.child(add))
     }
 }

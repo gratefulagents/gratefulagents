@@ -1,26 +1,53 @@
-//! What a command that a run's agents left running printed, as the panel shows
-//! it. [`runner_core::told`] tells which there are.
+//! How the commands that a run's agents left running are shown, and what one
+//! printed. [`runner_core::told`] tells which there are.
 
 use std::time::Duration;
 
-use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::clipboard::Clipboard;
-use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::*;
 use runner_core::told::commands::plain;
 pub use runner_core::told::commands::{Commands, Ran};
 
 use crate::runs::{Place, RunId, Runs};
-use crate::subagents::State;
+use crate::subagents::{State, Told};
 use crate::theme;
 use crate::transcript::Transcript;
 
-/// What one command printed: read again as long as it runs, and followed at
-/// its end.
+/// What the row of `ran` says of it at `state`. What its agent said it does is
+/// no proof of it, so the command shows under that.
+pub fn told(ran: &Ran, state: &State) -> Told {
+    let mut told = how(state);
+    told.code = ran.name.as_ref().map(|_| ran.line.clone());
+    if told.code.is_some() && *state != State::Working {
+        told.words = format!("{} ·", told.words).into();
+    }
+    told
+}
+
+/// How one at `state` stands, in words.
+pub fn how(state: &State) -> Told {
+    let (words, failed) = match state {
+        State::Working | State::Waiting => ("Running".into(), false),
+        State::Done => ("Done".into(), false),
+        State::Failed(how) => (how.clone(), true),
+        State::Ended(how) => (how.clone(), false),
+    };
+    Told {
+        words,
+        code: None,
+        failed,
+    }
+}
+
+/// One command and what it printed, as the panel shows it: read again as long
+/// as it runs, and followed at its end.
 pub struct Output {
     pub call: String,
     shown: Entity<Transcript>,
     text: Option<SharedString>,
+    /// The same as it is drawn, with an address in it in one piece.
+    drawn: SharedString,
     /// Why this is not all it printed, if that is so.
     note: Option<SharedString>,
     scroll: ScrollHandle,
@@ -65,6 +92,7 @@ impl Output {
             call,
             shown,
             text: None,
+            drawn: SharedString::default(),
             note: None,
             scroll,
             _reading: reading,
@@ -100,6 +128,7 @@ impl Output {
             if below < px(24.) {
                 self.scroll.scroll_to_bottom();
             }
+            self.drawn = theme::unbroken(&text);
             self.text = Some(text);
             self.note = note;
             cx.notify();
@@ -114,57 +143,77 @@ async fn read(runs: Runs, run: RunId, call: String) -> anyhow::Result<Option<Str
 
 impl Render for Output {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(text) = self.text.clone() else {
-            return div().size_full().into_any_element();
+        let shown = self.shown.read(cx);
+        let found = shown.command(&self.call);
+        let goes_on = matches!(found, Some((_, State::Working)));
+        let command = found.map(|(ran, _)| theme::unbroken(&ran.command));
+        // One in the cloud is a while away. One here is there at once.
+        let away = shown.run.place == Place::Cloud;
+        let theme = cx.theme();
+        let said = |words: &'static str| {
+            let words = theme::note(cx).px(px(12.)).py(px(9.)).child(words);
+            words.into_any_element()
         };
-        let padded = || div().px(px(14.)).py(px(10.));
-        let note = self.note.clone().map(|note| {
-            let note = theme::note(cx).child(note);
-            padded().pb_0().child(note)
-        });
-        if text.is_empty() {
-            let nothing = match self.goes_on(cx) {
+        let printed = match &self.text {
+            None if away => said("Reading what it printed…"),
+            None => div().h(px(36.)).into_any_element(),
+            Some(text) if text.is_empty() => said(match goes_on {
                 true => "Nothing printed yet",
                 false => "It printed nothing",
-            };
-            let nothing = padded().child(theme::note(cx).child(nothing));
-            return div()
-                .size_full()
-                .children(note)
-                .child(nothing)
-                .into_any_element();
-        }
-        let printed = theme::mono(cx)
-            .w_full()
-            .px(px(14.))
-            .py(px(10.))
-            .text_color(cx.theme().sidebar_foreground)
-            .child(text.clone());
-        let copy = div()
-            .absolute()
-            .top(px(6.))
-            .right(px(10.))
-            .invisible()
-            .group_hover("output", |this| this.visible())
-            .child(
-                Clipboard::new("copy-output")
-                    .accessibility_label("Copy what it printed")
-                    .value(text),
-            );
-        div()
-            .group("output")
-            .relative()
-            .size_full()
-            .child(
-                div()
+            }),
+            Some(text) => {
+                let printed = theme::mono(cx)
                     .id("output")
-                    .size_full()
+                    .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .when_some(note, |this, note| this.child(note))
+                    .pl(px(12.))
+                    // The button over it hides none of it.
+                    .pr(px(40.))
+                    .py(px(9.))
+                    .text_color(theme.sidebar_foreground)
+                    .child(self.drawn.clone());
+                let copy = Clipboard::new("copy-output")
+                    .accessibility_label("Copy what it printed")
+                    .value(text.clone());
+                v_flex()
+                    .relative()
+                    .min_h_0()
+                    .child(printed)
+                    .child(div().absolute().top(px(7.)).right(px(8.)).child(copy))
+                    .into_any_element()
+            }
+        };
+        let command = command.map(|command| {
+            theme::mono(cx)
+                .id("opened-command")
+                .flex_none()
+                .max_h(px(128.))
+                .overflow_y_scroll()
+                .px(px(12.))
+                .py(px(9.))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(command)
+        });
+        let note = self.note.clone();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .px_6()
+            .pb_6()
+            .gap(px(10.))
+            .children(note.map(|note| theme::note(cx).flex_none().child(note)))
+            .child(
+                v_flex()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme::well(cx))
+                    .children(command)
                     .child(printed),
             )
-            .child(copy)
-            .into_any_element()
     }
 }

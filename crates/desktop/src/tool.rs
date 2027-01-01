@@ -5,10 +5,14 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::diff::{Diff, DiffHunkSeparator, DiffState};
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
+use runner_core::plan;
+use runner_core::tools::visible;
 use runner_core::words::{self, Kind, Line, State};
 
 use crate::patch::{self, FilePatch, What};
@@ -19,6 +23,12 @@ use crate::transcript::{Open, Transcript};
 
 /// How much of a long output is shown at first.
 const LINES: usize = 12;
+/// How wide the column of marks is that all the agent did starts with, and how
+/// far in its words start after it.
+const MARK: Pixels = px(16.);
+pub const LANE: Pixels = px(24.);
+/// How high the lines of a patch to one file are shown at most.
+const DIFF: Pixels = px(380.);
 
 pub struct Tool {
     pub call: Call,
@@ -31,6 +41,8 @@ pub struct Tool {
     /// All of the page it showed.
     pub html: Option<SharedString>,
     line: Line,
+    /// What the agent says its command is for.
+    about: Option<SharedString>,
     /// What its patch changes, if it is one that can be shown as a diff.
     files: Option<Vec<FilePatch>>,
     /// The files' lines, once they have been shown.
@@ -76,13 +88,75 @@ pub fn summary<'a>(tools: impl Iterator<Item = &'a Tool>) -> (String, usize) {
     }))
 }
 
+/// A `sign` in the middle of the column of marks.
+pub fn mark(sign: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .w(MARK)
+        .justify_center()
+        .child(sign)
+}
+
+/// Words on as many lines as they take, with their sign in that column, beside
+/// the first line.
+pub fn marked(sign: Icon, color: Hsla, words: Div) -> Div {
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap(LANE - MARK)
+        .child(
+            mark(sign.xsmall().text_color(color))
+                .h(px(20.))
+                .items_center(),
+        )
+        .child(words.flex_1().min_w_0())
+}
+
+/// One line of what the agent did, to click on. What is under the mouse or
+/// the keys reaches a little past the text, so that the text itself stays in
+/// line with all else.
+pub fn row(id: impl Into<SharedString>, cx: &App) -> Stateful<Div> {
+    let theme = cx.theme();
+    h_flex()
+        .id(id.into())
+        .group("row")
+        .role(Role::Button)
+        .tab_index(0)
+        .h(px(26.))
+        .mx(px(-7.))
+        .px(px(6.))
+        .gap(LANE - MARK)
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(transparent_black())
+        .text_sm()
+        .text_color(theme.muted_foreground)
+        .hover(|row| row.bg(theme.list_hover))
+        .focus_visible(|row| row.border_color(theme.ring))
+}
+
+/// That there is more to such a line, said after its words while the mouse is
+/// on it or it is `open`.
+pub fn opens(open: bool, cx: &App) -> Div {
+    div()
+        .flex_none()
+        .when(!open, |this| {
+            this.invisible().group_hover("row", |this| this.visible())
+        })
+        .child(theme::icon(chevron(open), cx))
+}
+
 impl Tool {
     pub fn new(call: Call) -> Self {
         let files = (call.name == "apply_patch")
             .then(|| patch::files(&words::argument(&call, "patch")))
             .flatten();
+        let line = Line::of(&call);
+        let about = words::quoted(&words::argument(&call, "description"));
         Self {
-            line: Line::of(&call),
+            about: (line.kind == Kind::Run && !about.is_empty()).then(|| about.into()),
+            line,
             call,
             question: None,
             answer: None,
@@ -109,6 +183,7 @@ impl Tool {
             images: Vec::new(),
             html: None,
             line: Line::browsed(step),
+            about: None,
             files: None,
             diffs: Vec::new(),
         }
@@ -143,6 +218,7 @@ impl Tool {
             images: Vec::new(),
             html: None,
             line,
+            about: None,
             files: None,
             diffs: Vec::new(),
         }
@@ -226,7 +302,6 @@ impl Tool {
         let muted = theme.muted_foreground;
         let status = self.result.as_ref().map(|(status, _)| *status);
         let refused = matches!(self.answer, Some((_, Answer::No, _)));
-        let mark = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
         let state = match (status, turn) {
             (None, Turn::Next) => State::Next,
             (None, Turn::Now) => State::Now,
@@ -235,92 +310,114 @@ impl Tool {
             (Some(status), _) => State::of(kind, status),
         };
         let (verb, note) = self.line.told(state);
-        let verb = SharedString::from(verb);
-        let icon = match state {
-            State::Next => mark(Icon::new(Extra::Clock), muted),
-            State::Now => Spinner::new().xsmall().into_any_element(),
-            State::Done | State::Left => mark(icon(kind), muted),
-            State::Failed => mark(Icon::new(IconName::CircleX), theme.danger),
-            State::Refused => mark(Icon::new(Extra::Ban), theme.warning),
-            State::Interrupted => mark(Icon::new(IconName::CircleAlert), theme.warning),
+        // What did not happen is only said as that.
+        let about = self.about.clone().filter(|_| state != State::Refused);
+        let note = match state {
+            State::Left if about.is_some() => Some("left running"),
+            _ => note,
         };
-        let label = [&verb, " ", &subject, " ", note.unwrap_or_default()].concat();
+        let mut label = format!("{verb} {subject}").trim_end().to_owned();
+        if let Some(about) = &about {
+            label = format!("{about}: {label}");
+        }
+        if let Some(note) = note {
+            label.push_str(&format!(", {note}"));
+        }
+        let sign = |icon: Icon, color| icon.xsmall().text_color(color).into_any_element();
+        let sign = match state {
+            State::Next => sign(Icon::new(Extra::Clock), muted),
+            State::Now => Spinner::new().xsmall().into_any_element(),
+            State::Done | State::Left => sign(icon(kind), muted),
+            State::Failed => sign(Icon::new(IconName::CircleX), theme.danger),
+            State::Refused => sign(Icon::new(Extra::Ban), muted),
+            State::Interrupted => sign(Icon::new(Extra::CircleStop), muted),
+        };
+        // What it does now is what matters now.
+        let bright = match state {
+            State::Now => theme.foreground,
+            _ => theme.sidebar_foreground,
+        };
         let id = self.call.id.clone();
         let subagent = self.subagent().map(str::to_owned);
-        let row = h_flex()
-            .id(SharedString::from(format!("tool-{id}")))
-            .group("tool")
-            .role(Role::Button)
-            .aria_label(label.trim_end().to_owned())
+        let line = row(format!("tool-{id}"), cx)
+            .aria_label(label)
             .aria_expanded(open)
-            .tab_index(0)
-            .h(px(26.))
-            .mx(px(-7.))
-            .px(px(6.))
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(transparent_black())
-            .text_sm()
-            .text_color(muted)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
-            .focus_visible(|row| row.border_color(theme.ring))
             .on_click(cx.listener(move |this, _, _, cx| match &subagent {
                 // What it was about is that subagent's to show.
                 Some(call) => cx.emit(Open(call.clone())),
                 None => this.toggle(&id, cx),
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .w(px(14.))
-                    .justify_center()
-                    .child(icon),
-            )
-            .child(div().flex_none().child(verb))
-            .child(
-                match kind.is_code() {
-                    true => theme::mono(cx),
-                    false => div(),
+            .child(mark(sign))
+            .map(|line| match about {
+                // With the command itself always beside it: that is what ran,
+                // whatever the agent says of it.
+                Some(about) => line
+                    .when(state == State::Next, |line| {
+                        line.child(div().flex_none().child("Up next:"))
+                    })
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(relative(0.6))
+                            .truncate()
+                            .text_color(bright)
+                            .child(about),
+                    )
+                    .child(theme::mono(cx).min_w_0().truncate().child(subject)),
+                None => {
+                    let line = line.child(div().flex_none().child(verb));
+                    match self.file() {
+                        Some(path) => line.child(file(path, bright, cx)),
+                        None => line.child(
+                            match kind.is_code() && kind != Kind::Web {
+                                true => theme::mono(cx),
+                                // It reads on from the verb.
+                                false => div().ml(px(-3.)),
+                            }
+                            .min_w_0()
+                            .truncate()
+                            .text_color(bright)
+                            .child(subject),
+                        ),
+                    }
                 }
-                .min_w_0()
-                .truncate()
-                .text_color(theme.sidebar_foreground)
-                .child(subject),
-            )
+            })
+            .children(match self.files.as_deref() {
+                Some([file]) => file.what.told().map(|how| theme::chip(how, muted, cx)),
+                _ => None,
+            })
+            .children(note.map(|note| {
+                let color = match state {
+                    State::Failed => theme.danger,
+                    _ => muted,
+                };
+                theme::chip(note, color, cx)
+            }))
+            .child(opens(open, cx))
+            .child(div().flex_1())
             .children(self.files.as_deref().map(|files| {
                 let sum = |of: fn(&FilePatch) -> usize| files.iter().map(of).sum();
                 counts(sum(|file| file.added), sum(|file| file.removed), cx)
-            }))
-            .children(note.map(|note| theme::note(cx).flex_none().child(note)))
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex_none()
-                    .when(!open, |this| {
-                        this.invisible().group_hover("tool", |this| this.visible())
-                    })
-                    .child(theme::icon(chevron(open), cx)),
-            );
+            }));
+        let steps = match status {
+            Some(ToolStatus::Ok) if open => self.steps(cx),
+            _ => None,
+        };
+        // A diff already shows what changed, and the steps what the plan is.
+        let shown = steps.is_some() || self.files.is_some() && status == Some(ToolStatus::Ok);
         v_flex()
-            .child(row)
+            .child(line)
             .children(self.answer.as_ref().map(|answer| said(answer, open, cx)))
             .when(open, |this| {
                 this.child(
                     v_flex()
-                        .pl(px(21.))
+                        .pl(LANE)
                         .pt_1()
-                        .pb_2()
+                        .pb(px(10.))
                         .gap_2()
-                        .children(self.changes(cx))
-                        .when(self.files.is_none(), |this| {
-                            this.children(self.detail().map(|detail| {
-                                let id = format!("detail-{}", self.call.id);
-                                text_box(id, detail, cx)
-                            }))
-                        })
+                        .children(self.changes(DIFF, cx))
+                        .children(steps)
+                        .children((!shown).then(|| self.render_text(whole, cx)).flatten())
                         .children(self.line.page().map(|page| {
                             let page = page.clone();
                             h_flex().child(
@@ -330,29 +427,81 @@ impl Tool {
                                     .label("Open in the browser")
                                     .on_click(move |_, _, cx| cx.open_url(&page)),
                             )
-                        }))
-                        // A diff already shows what changed. Older hosted
-                        // searches have no output, just the detail above.
-                        .when(
-                            !(self.files.is_some() && status == Some(ToolStatus::Ok)),
-                            |this| {
-                                this.children(
-                                    self.result
-                                        .as_ref()
-                                        .filter(|(_, output)| !output.is_empty())
-                                        .map(|(_, output)| {
-                                            let from_end = !matches!(
-                                                kind,
-                                                Kind::Read | Kind::Web | Kind::Page | Kind::Past
-                                            );
-                                            output_box(&self.call.id, output, from_end, whole, cx)
-                                        }),
-                                )
-                            },
-                        ),
+                        })),
                 )
             })
             .into_any_element()
+    }
+
+    /// The one file it is about, if it is about one.
+    fn file(&self) -> Option<&str> {
+        match (self.call.name.as_str(), self.files.as_deref()) {
+            (_, Some([file])) => Some(&file.path),
+            ("read_file" | "view_image", _) => Some(&self.line.subject),
+            _ => None,
+        }
+    }
+
+    /// The steps of the plan it set, each with how far it is.
+    fn steps(&self, cx: &App) -> Option<Div> {
+        let theme = cx.theme();
+        let (quiet, ink) = (theme.muted_foreground, theme.foreground);
+        let steps = plan::of(&self.call)?.into_iter().map(|step| {
+            let (sign, color) = match step.status {
+                plan::Status::Completed => (Icon::new(IconName::Check), quiet),
+                plan::Status::InProgress => (Icon::new(Extra::CircleDot), ink),
+                plan::Status::Pending => (Icon::new(Extra::Circle), quiet),
+            };
+            let words = div().text_sm().line_height(px(20.)).text_color(color);
+            marked(sign, color, words.child(visible(&step.step)))
+        });
+        let id = format!("copy-plan-{}", self.call.id);
+        let copy = copy(id, "Copy the plan", self.detail()?);
+        Some(
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap_2()
+                .child(v_flex().flex_1().min_w_0().gap(px(4.)).children(steps))
+                .child(copy.flex_none().mr(px(7.))),
+        )
+    }
+
+    /// What it was given, and what came of it under that, in one box as in a
+    /// terminal.
+    fn render_text(&self, whole: bool, cx: &Context<Transcript>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let id = &self.call.id;
+        // Its line may say only some of it. If that says what a command is
+        // for, all of the command is here.
+        let given = self.detail().filter(|_| self.files.is_none());
+        let given = given.or_else(|| {
+            let about = self.about.is_some();
+            about.then(|| (&self.line.subject).into())
+        });
+        // Older hosted searches have no output.
+        let output = self.result.as_ref().map(|(_, output)| output);
+        let output = output.filter(|output| !output.is_empty());
+        if given.is_none() && output.is_none() {
+            let over = self.result.is_some();
+            return over.then(|| theme::note(cx).child("No output").into_any_element());
+        }
+        let output = output.map(|output| {
+            let from_end = !matches!(
+                self.line.kind,
+                Kind::Read | Kind::Web | Kind::Page | Kind::Past
+            );
+            render_output(id, output, from_end, whole, cx).text_color(theme.sidebar_foreground)
+        });
+        let both = given.is_some();
+        let given = given.map(|given| part(format!("detail-{id}"), given.clone(), given, cx));
+        let output = output.map(|output| {
+            output.when(both, |output| {
+                output.border_t_1().border_color(theme.border)
+            })
+        });
+        let text = theme::framed(cx).children(given).children(output);
+        Some(text.into_any_element())
     }
 
     /// The page it showed, which opens beside the conversation.
@@ -365,51 +514,69 @@ impl Tool {
             .role(Role::Button)
             .aria_label(format!("Open {title}"))
             .tab_index(0)
-            .my_1()
-            .h(px(38.))
-            .px(px(12.))
-            .gap(px(10.))
+            .my(px(6.))
+            .h(px(40.))
+            .px(px(14.))
+            .gap(LANE - MARK)
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
+            .bg(theme.group_box)
             .text_sm()
-            .cursor_pointer()
             .hover(|this| this.bg(theme.list_hover))
             .focus_visible(|this| this.border_color(theme.ring))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(id.clone()))))
-            .child(theme::icon(Extra::AppWindow, cx))
-            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(mark(theme::icon(Extra::AppWindow, cx)))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .font_medium()
+                    .child(title),
+            )
+            .children(
+                self.detail()
+                    .map(|path| file(&path, theme.muted_foreground, cx)),
+            )
+            .child(div().flex_1())
             .child(theme::note(cx).flex_none().child("Open"))
             .test_support()
             .into_any_element()
     }
 
-    /// What its patch changes, every line of it.
-    pub fn changes(&self, cx: &App) -> Option<AnyElement> {
+    /// The files its patch changes, if it can be shown as a diff.
+    pub fn patched(&self) -> Option<&[FilePatch]> {
+        self.files.as_deref()
+    }
+
+    /// What its patch changes, every line of it, with those of each file at
+    /// most `height` high.
+    pub fn changes(&self, height: Pixels, cx: &App) -> Option<AnyElement> {
         let theme = cx.theme();
         let files = self.files.as_ref()?.iter().zip(&self.diffs);
         let diffs = files.map(|(file, diff)| {
-            let what: Option<SharedString> = match &file.what {
-                What::Added => Some("New file".into()),
-                What::Deleted => Some("Deleted".into()),
-                What::Moved(to) => Some(format!("Moved to {to}").into()),
-                What::Changed => None,
+            let moved = match &file.what {
+                What::Moved(to) => Some(theme::mono(cx).min_w_0().child(path(to, cx))),
+                _ => None,
             };
+            let how = file.what.told();
             let header = h_flex()
                 .w_full()
-                .min_h(px(28.))
-                .px(px(10.))
-                .py_1()
+                .min_h(px(32.))
+                .px(px(12.))
+                .py(px(6.))
                 .gap_2()
-                .bg(theme.sidebar)
-                .child(theme::mono(cx).min_w_0().child(file.path.clone()))
-                .children(what.map(|what| theme::note(cx).min_w_0().child(what)))
+                .child(theme::mono(cx).min_w_0().child(path(&file.path, cx)))
+                .children(how.map(|how| theme::chip(how, theme.muted_foreground, cx)))
+                .children(moved)
                 .child(div().flex_1())
                 .child(counts(file.added, file.removed, cx));
             FileBox {
                 header,
                 diff: diff.clone(),
                 places: file.places,
+                height,
             }
         });
         Some(v_flex().w_full().gap_2().children(diffs).into_any_element())
@@ -421,18 +588,52 @@ impl Tool {
     }
 }
 
+/// `path` on one line. Its folder gives way first, from its start, so that
+/// what it is called stays there.
+fn file(path: &str, bright: Hsla, cx: &App) -> Div {
+    let (folder, name) = path.split_at(path.rfind('/').map_or(0, |at| at + 1));
+    theme::mono(cx)
+        .flex()
+        .min_w_0()
+        .when(!folder.is_empty(), |this| {
+            this.child(
+                div()
+                    .flex_shrink(1000.)
+                    .min_w_0()
+                    .truncate()
+                    .text_ellipsis_start()
+                    .child(folder.to_owned()),
+            )
+        })
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_color(bright)
+                .child(name.to_owned()),
+        )
+}
+
+/// All of `path`, on as many lines as it takes: the user may be about to
+/// allow it.
+fn path(path: &SharedString, cx: &App) -> StyledText {
+    let folder = 0..path.rfind('/').map_or(0, |at| at + 1);
+    let quiet = HighlightStyle::color(cx.theme().muted_foreground);
+    StyledText::new(path.clone()).with_highlights([(folder, quiet)])
+}
+
 /// What a patch does to one file: a header, and its lines in a box as high as
-/// they need, until that gets in the way.
+/// they need, until that is more than `height`.
 #[derive(IntoElement)]
 struct FileBox {
     header: Div,
     diff: Option<Entity<DiffState>>,
     places: usize,
+    height: Pixels,
 }
 
 impl RenderOnce for FileBox {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        const HIGHEST: Pixels = px(380.);
         let mut unseen = None;
         let lines = self.diff.map(|diff| {
             // The width its rows were counted at, and how many there are.
@@ -442,7 +643,7 @@ impl RenderOnce for FileBox {
             });
             let rows: usize = counted.read(cx).1;
             let height = diff_text(window, cx).1 * rows as f32 + px(self.places as f32 * 4. + 2.);
-            unseen = (height > HIGHEST).then(|| theme::more(rows, cx));
+            unseen = (height > self.height).then(|| theme::more(rows, cx));
             let of = diff.clone();
             let count = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
                 let width = bounds.size.width;
@@ -454,9 +655,7 @@ impl RenderOnce for FileBox {
             div()
                 .relative()
                 .w_full()
-                .h(height.min(HIGHEST))
-                .border_t_1()
-                .border_color(cx.theme().border)
+                .h(height.min(self.height))
                 .child(canvas(count, |_, (), _, _| {}).absolute().inset_0())
                 .child(
                     Diff::new(&diff)
@@ -468,19 +667,21 @@ impl RenderOnce for FileBox {
                         .soft_wrap(true),
                 )
         });
-        let theme = cx.theme();
+        let border = cx.theme().border;
         v_flex()
             .w_full()
-            .gap_1()
+            .gap(px(6.))
             .child(
-                v_flex()
-                    .w_full()
-                    .rounded(theme.radius)
-                    .border_1()
-                    .border_color(theme.border)
-                    .overflow_hidden()
+                theme::framed(cx)
                     .child(self.header)
-                    .children(lines),
+                    .children(lines.map(|lines| {
+                        // Clear of the corners, which GPUI does not cut out of it.
+                        div()
+                            .py(px(4.))
+                            .border_t_1()
+                            .border_color(border)
+                            .child(lines)
+                    })),
             )
             .children(unseen)
     }
@@ -532,7 +733,7 @@ fn untabbed(line: &str) -> String {
     drawn
 }
 
-fn chevron(open: bool) -> IconName {
+pub fn chevron(open: bool) -> IconName {
     match open {
         true => IconName::ChevronDown,
         false => IconName::ChevronRight,
@@ -559,76 +760,72 @@ fn said(
     open: bool,
     cx: &App,
 ) -> Div {
-    let theme = cx.theme();
-    let said = words::answered(*by, *answer, reason.as_deref());
-    let icon = match by {
-        Answerer::User => Icon::new(IconName::User),
-        Answerer::Reviewer => Icon::new(Extra::ShieldCheck),
-    };
     let refused = *answer == Answer::No;
-    let color = match refused {
-        true => theme.warning,
-        false => theme.muted_foreground,
-    };
-    theme::notice(icon, color, "", cx).pl(px(21.)).pb_1().child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .when(!open && !refused, |this| this.truncate())
-            .child(said),
-    )
+    theme::note(cx)
+        .w_full()
+        .pl(LANE)
+        .pb(px(6.))
+        .line_height(px(17.))
+        .when(!open && !refused, |this| this.truncate())
+        .child(words::answered(*by, *answer, reason.as_deref()))
 }
 
-/// Text in a box of its own, to read and to copy.
-fn text_box(id: String, text: SharedString, cx: &App) -> AnyElement {
+/// A part of a box of text, with a button that copies `all` of it. On one
+/// line, that is in the middle beside it.
+fn part(id: String, text: SharedString, all: SharedString, cx: &App) -> Div {
     div()
-        .group("box")
         .relative()
         .w_full()
-        .child(
-            theme::block(SharedString::from(id.clone()), text.clone(), px(440.), cx)
-                .text_color(cx.theme().sidebar_foreground),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(5.))
-                .right(px(5.))
-                .invisible()
-                .group_hover("box", |this| this.visible())
-                .child(
-                    Clipboard::new(SharedString::from(format!("copy-{id}")))
-                        .accessibility_label("Copy")
-                        .value(text),
-                ),
-        )
-        .into_any_element()
+        .child(theme::lines(
+            SharedString::from(id.clone()),
+            text,
+            px(440.),
+            px(38.),
+            |_, _| {},
+            cx,
+        ))
+        .child(div().absolute().top(px(6.)).right(px(6.)).child(copy(
+            format!("copy-{id}"),
+            "Copy",
+            all,
+        )))
+}
+
+/// A quiet button that copies `text`, called `label`.
+pub fn copy(id: impl Into<SharedString>, label: &'static str, text: SharedString) -> Div {
+    // The button draws its sign as bright as text, and takes no color.
+    div().opacity(0.6).child(
+        Clipboard::new(id.into())
+            .small()
+            .tooltip(label)
+            .accessibility_label(label)
+            .value(text),
+    )
 }
 
 /// What came of a call. The end of a command's output matters most, and the
 /// start of a file.
-fn output_box(
+fn render_output(
     id: &str,
     output: &SharedString,
     from_end: bool,
     whole: bool,
     cx: &Context<Transcript>,
-) -> AnyElement {
-    if output.is_empty() {
-        return theme::note(cx).child("No output").into_any_element();
-    }
+) -> Div {
     let lines: Vec<&str> = output.lines().collect();
     let more = lines.len().saturating_sub(LINES);
+    let part = |text: SharedString| part(format!("output-{id}"), text, output.clone(), cx);
     // A few more lines are not worth a click.
     if whole || more < 4 {
-        return text_box(format!("output-{id}"), output.clone(), cx);
+        return part(output.clone());
     }
     let (shown, label) = match from_end {
         true => (&lines[more..], format!("Show {more} earlier lines")),
         false => (&lines[..LINES], format!("Show {more} more lines")),
     };
     let wanted = id.to_owned();
-    let all = h_flex().child(
+    // In line with the text.
+    let all = h_flex().pl(px(8.)).child(
         Button::new(SharedString::from(format!("whole-{id}")))
             .ghost()
             .xsmall()
@@ -636,13 +833,11 @@ fn output_box(
             .label(label)
             .on_click(cx.listener(move |this, _, _, cx| this.show_whole(&wanted, cx))),
     );
-    let shown = text_box(format!("output-{id}"), shown.join("\n").into(), cx);
-    let this = v_flex().w_full().gap_1();
+    let shown = part(shown.join("\n").into());
     match from_end {
-        true => this.child(all).child(shown),
-        false => this.child(shown).child(all),
+        true => v_flex().w_full().child(all.pt(px(7.))).child(shown),
+        false => v_flex().w_full().child(shown).child(all.pb(px(7.))),
     }
-    .into_any_element()
 }
 
 #[cfg(test)]
