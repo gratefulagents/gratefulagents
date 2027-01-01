@@ -7,6 +7,7 @@ mod connection;
 mod drafts;
 mod input;
 mod output;
+mod project;
 mod pulls;
 mod run;
 #[cfg(test)]
@@ -23,13 +24,16 @@ use runner_core::mcp::{Server, Servers, Start as McpStart, slack};
 use slack_kit::{Web, code, context, sensitive, valid_branch};
 use tokio::sync::Notify;
 
+use crate::db::Db;
 use crate::{Credentials, Service};
-pub(crate) use connection::{Manager, Request, unavailable};
+pub(crate) use connection::{Manager, Request};
 
 struct Local {
     service: Service,
     store: Credentials,
     config: Config,
+    /// None for all runs of no project with a Slack of its own.
+    project: Option<project::Own>,
     web: Web,
     im: String,
     bot_id: String,
@@ -49,34 +53,56 @@ pub(crate) struct Personal {
     url: String,
 }
 
-pub(crate) async fn add_to_run(service: &crate::Inner, run: &str, servers: &Servers) {
-    let personal = crate::lock(&service.slack).as_ref().map(Arc::downgrade);
-    let Some(personal) = personal else { return };
-    let link = sqlx::query_as::<_, (String, String)>(
-        "SELECT installation, requester FROM slack_runs WHERE run_id=?",
+/// The connection `run` belongs to: that of its project if it has one, or that
+/// of all other runs. With who asked for it in Slack, and where, if it is from
+/// there.
+async fn connection_of(
+    service: &crate::Inner,
+    run: &str,
+) -> Result<(String, Option<(String, String)>)> {
+    let mut db = service.db.pool().acquire().await?;
+    let link = sqlx::query_as("SELECT installation, requester FROM slack_runs WHERE run_id=?")
+        .bind(run)
+        .fetch_optional(&mut *db)
+        .await?;
+    let found = Db::run_in(&mut db, run).await?.context("No such run")?;
+    let own: Option<String> = sqlx::query_scalar(
+        "SELECT project FROM slack_connections WHERE project=? AND installation<>''",
     )
-    .bind(run)
-    .fetch_optional(service.db.pool())
-    .await;
-    let Some(current) = personal.upgrade() else {
-        return;
-    };
-    let name = slack::mac(current.version);
-    let allowed = match link {
-        Ok(None) => true,
-        Ok(Some((installation, requester))) => {
-            installation == current.installation && requester == current.owner
+    .bind(crate::project::of(&mut db, &found).await?)
+    .fetch_optional(&mut *db)
+    .await?;
+    Ok((own.unwrap_or_default(), link))
+}
+
+/// Give a run the owner's own sign-in to the Slack it belongs to, never to
+/// another one.
+pub(crate) async fn add_to_run(service: &crate::Inner, run: &str, servers: &Servers) {
+    let found = connection_of(service, run).await;
+    let personal = found.ok().and_then(|(connection, link)| {
+        let personal = crate::lock(&service.slack).get(&connection).cloned()?;
+        let allowed = link.is_none_or(|(installation, requester)| {
+            installation == personal.installation && requester == personal.owner
+        });
+        allowed.then_some(personal)
+    });
+    let name = personal.as_ref().map(|p| slack::mac(p.version));
+    let mut given = false;
+    for (server, _) in servers.status() {
+        if Some(&server) == name.as_ref() {
+            given = true;
+        } else if slack::personal(&server) {
+            // A run waiting on approval can still have its previous servers.
+            servers.set(&server, None);
         }
-        Err(_) => false,
+    }
+    let (Some(current), Some(name)) = (personal, name) else {
+        return;
     };
-    if !allowed {
-        // A run waiting on approval can still have its previous servers.
-        servers.set(&name, None);
+    if given {
         return;
     }
-    if servers.status().iter().any(|(key, _)| key == &name) {
-        return;
-    }
+    let personal = Arc::downgrade(&current);
     #[cfg(not(test))]
     let url = slack::URL;
     #[cfg(test)]
@@ -178,9 +204,14 @@ impl Local {
     ) -> Result<Option<(&'a Path, &'a str)>, &'static str> {
         if self.repos.is_empty() {
             if !repo.is_empty() || !branch.is_empty() {
-                return Err(
-                    "No repository is selected. Leave out `repo=` and `branch=` or choose a repository in Slack settings on your Mac.",
-                );
+                return Err(match self.project {
+                    Some(_) => {
+                        "This project has no Git folder. Leave out `repo=` and `branch=` or add a folder to the project on your Mac."
+                    }
+                    None => {
+                        "No repository is selected. Leave out `repo=` and `branch=` or choose a repository in Slack settings on your Mac."
+                    }
+                });
             }
             return Ok(None);
         }
@@ -268,10 +299,19 @@ impl Local {
                     && link.run_id == run.id
             );
         }
-        ensure!(Path::new(&run.workspace).starts_with(&self.service.0.copies));
-        let (repo, branch) = if run.plain {
+        let copied = Path::new(&run.workspace).starts_with(&self.service.0.copies);
+        ensure!(copied || run.coordinator);
+        let own = self.project_id();
+        let (repo, branch) = if run.coordinator {
+            // The owner spoke to it here, and only its project's own Slack
+            // links one.
+            ensure!(link.is_some() && own.is_some() && run.project.as_ref() == own);
+            (String::new(), String::new())
+        } else if run.plain {
             // A private folder alone never grants Slack access to a desktop run.
             ensure!(link.is_some() && run.worktree.is_none());
+            // Nor does having been this Slack's while it was for another project.
+            ensure!(own.is_none() || run.project.as_ref() == own);
             (String::new(), String::new())
         } else {
             // Selecting a new location with the same name must not give it
@@ -290,6 +330,8 @@ impl Local {
             id: run.id,
             title: run.title,
             coordinator: run.coordinator,
+            project: run.project,
+            delegated: run.delegated,
             repo,
             branch,
             model: run.model,

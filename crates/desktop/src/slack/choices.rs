@@ -247,7 +247,7 @@ impl Chooser {
     }
 
     pub(super) fn recent(self, service: Service, cx: &mut Context<Self>) -> Self {
-        let recent = tokio::spawn(async move { service.slack_folders().await });
+        let recent = tokio::spawn(async move { service.slack_folders(None).await });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(folders)) = recent.await else {
                 return;
@@ -255,6 +255,23 @@ impl Chooser {
             this.update(cx, |this, cx| {
                 let folders = folders.iter().filter(|path| folder(path));
                 this.offer(folders.map(|path| Item::of(Kind::Folder, path)).collect());
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        self
+    }
+
+    /// The folders of a project, which are added and removed there.
+    pub(super) fn of_project(self, service: Service, id: String, cx: &mut Context<Self>) -> Self {
+        let own = tokio::spawn(async move { service.slack_folders(Some(&id)).await });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(folders)) = own.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.selected = folders;
                 cx.notify();
             })
             .ok();

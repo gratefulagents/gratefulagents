@@ -1526,7 +1526,7 @@ async fn a_project_pod_starts_a_worker_in_the_repository_it_names() {
     let start = tools.iter().find(|tool| tool["name"] == START).unwrap();
     assert_eq!(
         start["parameters"]["properties"]["workspace"]["enum"],
-        json!([site.label(), backend.label()])
+        json!([site.label(), backend.label(), "Empty folder"])
     );
     assert_eq!(client.runs().await.unwrap().len(), 1);
 
@@ -2244,7 +2244,7 @@ async fn a_subagent_is_stopped_alone() {
     let events = saved(&until(&client, &run, finished).await);
     assert!(gone(&started, Duration::from_secs(1)).await);
     let told = events.iter().find_map(|event| match event {
-        Event::Reported { call_id, text } if call_id == "h1" => Some(text),
+        Event::Reported { call_id, text, .. } if call_id == "h1" => Some(text),
         _ => None,
     });
     let told = told.unwrap();
@@ -2669,6 +2669,53 @@ async fn a_pod_looks_back_in_the_other_runs_on_its_repository() {
     assert_eq!(*status, ToolStatus::Ok, "{found}");
     assert!(found.contains(&before.id), "{found}");
     assert!(found.contains("#2 agent: The teapot is red."), "{found}");
+}
+
+/// Runs in a project without a repository know of each other too, and a run
+/// goes on with the notes as it changed them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pod_in_a_project_without_a_repository_looks_back_and_keeps_up_with_its_notes() {
+    use runner_core::event::Answer;
+    use runner_core::project::{Organize, READ, REMEMBER};
+
+    let world = World::new().await;
+    let client = world.server.client();
+    let create = Organize::Create {
+        name: "Kitchen".into(),
+        workspace: None,
+    };
+    let id = client.organize_project(&create).await.unwrap().id;
+    let new = |prompt: &str| NewRun {
+        project: id.clone(),
+        ..NewRun::new("", "", prompt, "gpt-test")
+    };
+    let decision = "Every teapot is red.";
+    world.model.script([
+        reply(&[says("The teapot is red.")]),
+        reply(&[call("c1", "search_runs", json!({"query": "teapot"}))]),
+        reply(&[call("c2", REMEMBER, json!({"text": decision}))]),
+        reply(&[call("c3", READ, json!({"number": 1}))]),
+        reply(&[says("Noted.")]),
+    ]);
+    let (before, runner) = world.create(new("Paint the teapot")).await;
+    let mut pod = world.pod(&runner, "before");
+    assert_eq!(pod.exit(Duration::from_secs(60)).await, 0);
+    let (run, runner) = world.create(new("Which colour is it?")).await;
+    let _pod = world.pod(&runner, "work");
+    until(&client, &run, |update| {
+        let asked = |event: &Event| matches!(event, Event::Asked { .. });
+        matches!(update, Update::Saved { event, .. } if asked(event)) || finished(update)
+    })
+    .await;
+    client.answer(&run.id, "c2", Answer::Once).await.unwrap();
+    let (again, _) = world.server.launches().next().await;
+    let _again = world.pod(&again, "work");
+    let events = world.finished(&run).await;
+    for (at, expected) in [(2, before.id.as_str()), (events.len() - 3, decision)] {
+        let (status, found) = output_of(&events[at]);
+        assert_eq!(*status, ToolStatus::Ok, "{found}");
+        assert!(found.contains(expected), "{found}");
+    }
 }
 
 /// Stop ends the processes themselves, children and all, not only the run: at

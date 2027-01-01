@@ -76,8 +76,9 @@ pub trait Setup: Send + Sync {
     /// project.
     async fn rules(&self) -> Result<Vec<Rule>>;
 
-    /// This run's project, never the user's global or synced settings.
-    fn project_notes(&self) -> Option<&crate::project::Notes> {
+    /// This run's project, never the user's global or synced settings. As they
+    /// are now: this turn may have changed them.
+    fn project_notes(&self) -> Option<crate::project::Notes> {
         None
     }
 
@@ -165,6 +166,8 @@ pub enum Where {
     Empty,
     Folder,
     Worktree,
+    /// No run of its own: a message to the project's conversation.
+    Project,
 }
 
 /// One change, as the model asks for it.
@@ -241,6 +244,17 @@ impl Change {
             _ => None,
         }
     }
+
+    /// The server the user wants in the run that asked, if this is about one.
+    /// The run's project uses it from then on, if that leaves out any.
+    pub fn wants(&self) -> Option<&str> {
+        match self {
+            Self::Connect { name }
+            | Self::AddServer { name, .. }
+            | Self::SwitchServer { name, on: true } => Some(name),
+            _ => None,
+        }
+    }
 }
 
 pub fn definitions() -> Vec<ToolDefinition> {
@@ -278,7 +292,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
                     "prompt": {"type": "string", "description": "create_automation: task for each fresh run. Also give name, cron and timezone."},
                     "cron": {"type": "string"},
                     "timezone": {"type": "string"},
-                    "target": {"type": "string", "enum": ["current", "empty", "folder", "worktree"]},
+                    "target": {"type": "string", "enum": ["current", "empty", "folder", "worktree", "project"]},
                     "branch": {"type": "string"},
                     "server": {
                         "type": "object",
@@ -309,6 +323,49 @@ pub fn definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+/// Those of the project's conversation. It has no setup of its own to change,
+/// and can only schedule what it is to be sent itself.
+pub(crate) fn conversation_definitions() -> Vec<ToolDefinition> {
+    let mut tools = definitions();
+    for tool in &mut tools {
+        if tool.name.as_str() == CHANGE {
+            tool.description = "Ask approval for a message that this conversation gets on a \
+                schedule, as if the user wrote it. Only for recurring work they ask for. See setup \
+                first."
+                .into();
+            tool.parameters = json!({
+                "type": "object",
+                "properties": {
+                    "change": {"type": "string", "enum": ["create_automation"]},
+                    "name": {"type": "string"},
+                    "prompt": {"type": "string", "description": "What to do each time, self-contained."},
+                    "cron": {"type": "string"},
+                    "timezone": {"type": "string"},
+                },
+                "required": ["change", "name", "prompt", "cron", "timezone"],
+            });
+        }
+    }
+    tools
+}
+
+/// Why the run of `setup` cannot make `change`, if it cannot.
+fn refused(setup: &dyn Setup, change: &Change) -> Option<String> {
+    match change {
+        Change::CreateAutomation(_) => {}
+        _ if setup.coordinator() => return Some(ONLY_SCHEDULES.into()),
+        _ => {}
+    }
+    setup.refuses(change)
+}
+
+/// Why the project's conversation makes no other change.
+pub const ONLY_SCHEDULES: &str = "The project conversation can only schedule a message to itself. \
+    The user makes other changes in the app or in another run.";
+
+/// How a server is listed that the run's project does without.
+pub const LEFT_OUT: &str = "left out of this project by the user, so it does not start";
+
 const CANNOT_ALLOW: &str = "give a plain command, such as `cargo test`: what one with variables, \
     patterns, files it prints to or a shell's own commands runs cannot be told from it";
 
@@ -316,7 +373,7 @@ const CANNOT_ALLOW: &str = "give a plain command, such as `cargo test`: what one
 /// made, for the model.
 pub async fn question(setup: &dyn Setup, call: &Call) -> Result<Question> {
     let change = parse(call)?;
-    if let Some(why) = setup.refuses(&change) {
+    if let Some(why) = refused(setup, &change) {
         bail!("{why}");
     }
     let (scope, reason, secrets) = match &change {
@@ -557,6 +614,13 @@ pub async fn run(
 
 async fn show(setup: &dyn Setup, servers: &Servers) -> Result<String> {
     let mut text = format!("{GUIDE}\n\n# Set up now\n\n{}", setup.show().await?);
+    if setup.coordinator() {
+        text.push_str(
+            "\nThis is the project conversation. It has only the tools it was given: the runs it \
+             starts use the servers and skills. The one change it can make is an automation that \
+             writes to it.\n",
+        );
+    }
     let status: Vec<String> = servers
         .status()
         .into_iter()

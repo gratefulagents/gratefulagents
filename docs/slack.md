@@ -1,6 +1,6 @@
 # Use Slack with gratefulagents
 
-Use Slack with **This Mac** or **Cloud**. Each connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A gratefulagents server isn’t required for local work.
+Use Slack with **This Mac** or **Cloud**. Each can have one connection for all runs, and [a project can have one of its own](#give-a-project-its-own-slack). A connection has one workspace and one owner. The desktop and Slack operate on the same runs at that destination. A gratefulagents server isn’t required for local work.
 
 Start with the owner's DM with the bot. [Draft runs from personal DMs and mentions](#draft-runs-from-personal-dms-and-mentions), channel access, other requesters, direct channel replies, public-message search and Slack Code are all opt-in. See [the design and API research](slack-research.md) for the comparison with engg-operator and ten other harnesses.
 
@@ -11,7 +11,7 @@ Open **gratefulagents → Settings…** (⌘,) **→ Integrations**. Choose **Th
 - **This Mac** is the default for new setups. It uses your local model sign-in, tools, sandbox and permission reviewer. Only the selected Slack member can direct work. Closing the gratefulagents window or quitting the app leaves `gratefulagents-background` listening while the Mac is awake and online. After a reboot or logout, open gratefulagents to start it again. Messages sent while the Mac is offline are not guaranteed to arrive.
 - **Cloud** keeps working while the Mac sleeps. Connect the server in **Cloud** settings, sign in on the server and give it a narrowly scoped GitHub token for private repositories. An existing Cloud-only setup is chosen when you open the page. Cloud also supports teammate proposals when **Send as yourself** is off.
 
-**Use a separate Slack app for each destination.** Socket Mode can distribute messages across listeners, so sharing the same app can send tasks to the wrong machine. To move an app, disconnect it at the old destination first. When the other destination already has an app, the new one is named `gratefulagents-mac` or `gratefulagents-cloud`, so you can tell them apart in Slack. Choosing the other destination does not transfer runs or credentials.
+**Use a separate Slack app for each destination, and for each project with its own.** Socket Mode can distribute messages across listeners, so sharing the same app can send tasks to the wrong machine. To move an app to the other destination, disconnect it at the old one first. When you already have an app, the new one is named after its destination or project, such as `gratefulagents-mac` or `gratefulagents-web-shop`, so you can tell them apart in Slack. Choosing the other destination does not transfer runs or credentials.
 
 Setup is a checklist with one step open at a time. **Change** reopens a finished one. Nothing is saved until the last step.
 
@@ -33,6 +33,20 @@ Choose **Connect Slack**. gratefulagents sends you a DM with a first task to try
 **Upgrading from Keychain:** The app leaves the old tokens and inbox key in Keychain and doesn't read them. If **This Mac** shows **Needs tokens**, disconnect Slack and connect it again with your tokens. This starts a new inbox and drops waiting requests. Existing runs and the Cloud connection are unchanged.
 
 If Settings says **Managed by your server deployment**, the deployment controls Slack. You can still check its status and test the connection. The deployment override does not erase a setup saved from the app; removing the override can reactivate it. Disconnect the desktop-managed setup before switching to deployment management if you don't want to keep it.
+
+## Give a project its own Slack
+
+A project can have a Slack app of its own, also in another Slack workspace. What you ask there is about that project alone. The connection for all other runs stays as it is.
+
+Open the project and choose **Workspaces → Slack settings…**, or pick the project under **Use it for** in **Settings → Integrations**. Set it up [as above](#connect-from-the-mac). Only step 5 differs: you don’t choose folders or repositories. Runs work on those the project has, or in an empty folder if it has none. On Cloud, each repository starts from the branch chosen in the project. An older server doesn’t offer this.
+
+- **Runs are in the project.** They get its notes and the connectors you chose for it. They can look up the project’s earlier runs on the same folder or repository. An answer may quote these, also in a channel.
+- **Talk to the project’s conversation.** DM `!project What needs my attention?` It’s the same conversation as in the app. It goes on in the thread you last wrote to it in, and tells you there when work it gave out ends. Turn on **Send my DMs to the project conversation** to have every new DM go to it. `!new TASK` then starts a run.
+- **Send as yourself** is a [sign-in](#use-slack-from-a-run-in-gratefulagents) of its own for each connection. Runs in the project, also those you start in the app, use the project’s and never the other one.
+
+**Move a connection you already have** with **Use it for…** beside **Edit settings**. Its app, tokens and sign-in go along. Folders or repositories it works on join the project, unless they are in another one. Threads about other projects stop there. You can then connect another Slack for all other runs. In the same way a project’s Slack can go to another project or be used for all other runs again.
+
+While the project is archived its Slack is paused, and messages sent meanwhile are not guaranteed to arrive. Disconnect or move it before you delete the project. A Slack [managed in the deployment](#alternative-manage-slack-in-the-deployment) is always the one for all other runs. Projects can still have their own beside it.
 
 ## Draft runs from personal DMs and mentions
 
@@ -59,7 +73,7 @@ Only the preview is kept as background (up to 2,900 characters; suspected creden
 
 ## Use Slack from a run in gratefulagents
 
-To let runs you start in the app or in Slack use Slack **as yourself**, go to the same destination in **Settings → Integrations → Slack**. Under **Send as yourself**, choose **Sign in with Slack**. This is optional and separate from the bot and the `!search` command.
+To let runs you start in the app or in Slack use Slack **as yourself**, go to the same destination in **Settings → Integrations → Slack**. For runs in a project with its own Slack, choose the project under **Use it for**. Under **Send as yourself**, choose **Sign in with Slack**. This is optional and separate from the bot and the `!search` command.
 
 **Only you can use the bot with this sign-in.** Slack identifies you by your member ID in the connected workspace. Other people’s DMs, mentions, thread replies and clicks can’t start, steer, stop or approve work. On Cloud, signing in clears the teammate list. Signing out doesn’t restore it. Runs originally requested by teammates don’t get your sign-in, even if you resume them privately. Neither do subagents.
 
@@ -162,6 +176,7 @@ The chart injects these into the **server only**. Without Helm, use the environm
 | `!stop` or Slack's **Stop** | Interrupt the current run. Send another message when ready to continue. |
 | `!new repo=acme/web branch=release/v2 model=opus Fix the redirect` | Start fresh without importing earlier thread text. Stop a busy run first. The [options](#options-in-a-message) work only on new runs. |
 | `!aside …` or `(aside) …` | Leave a note for people. gratefulagents ignores it, including on later history reads. |
+| `!project What needs my attention?` | Owner DM only, in [a project’s own Slack](#give-a-project-its-own-slack). Talk to the project’s conversation, which knows its runs and can start more. Reply in the thread to go on. |
 | `!models` | Owner DM only. Refresh the models and reasoning levels available at this destination without starting a run. |
 | `!runs` → `!link RUN_ID` | Owner DM only. Find recent runs and link an unlinked one in a new DM thread. Only runs in configured repositories can be linked. On Mac, they must be separate worktrees, never your original checkout. Runs without a repository appear only if they started through this Slack connection. No replay of old answers. Future turns, including ones started from the desktop, can post to the linked destination. |
 | `!read #incidents What changed just before the timeout?` | Owner DM only. Choose a Slack channel mention or paste its ID. Include excerpts from up to 15 recent messages in an allowed channel as background **in the saved run**. Omit the question for a summary. |
@@ -186,7 +201,7 @@ Add these to the message that starts a run, in any order. Inside backticks they 
 - **Ordinary channels:** Replies are held by default, even in private channels. The owner gets a DM with the destination, thread link, full preview and **Post reply**, **Edit** or **Dismiss**. Editing a draft longer than 3,000 characters requires writing a replacement. Held replies don't show a public progress card. With `directReplies: true`, **everyone in the channel can see the answer**. Progress in channels shows tool categories, not command details. The server checks channel sharing again before posting.
 - **Teammates (Cloud without personal Slack only):** Only a listed requester can propose work in an allowed channel, and only that requester or the owner can follow up on that thread. The owner must choose **Allow once** on the exact text and checkout for **each** request, including corrections. Proposals expire after 24 hours. They are plain text only, at most 3,000 UTF-8 bytes, with no attachments or added history. Requesters can see basic status and stop their own run. Home, private controls and tool permissions belong to the owner.
 - **Tool permissions:** These are separate from accepting a task or publishing an answer. **Allow once** and **Deny** refer to the exact pending question. If the action can't be displayed safely in full or requires private values, only denial is available in Slack. Use gratefulagents to review it. Never send credentials in Slack, including in files or screenshots. Credential detection is a precaution, not a guarantee.
-- **Run access:** The repository list limits checkout selection and which runs can be linked. It does **not** restrict everything a GitHub token or configured tool can read. Approved work runs as the owner with their normal tools, environment and reviewer. The agent can also look up earlier runs on the same folder or repository, including ones that were never in Slack, and an answer may quote them. Only approve instructions you would issue yourself.
+- **Run access:** The repository list limits checkout selection and which runs can be linked. It does **not** restrict everything a GitHub token or configured tool can read. Approved work runs as the owner with their normal tools, environment and reviewer. In a project’s own Slack the agent also gets the project’s notes and can look up its earlier runs on the same folder or repository, including ones that were never in Slack, and an answer may quote them. In the Slack for all other runs it can’t. Only approve instructions you would issue yourself.
 - **Context:** For the owner's thread requests, gratefulagents can quote up to 40 accessible earlier messages (16,000 bytes, at most three pages), then newer replies on later turns. It stores quotes and file excerpts separately from your instructions. The agent sees them as untrusted background; the permission reviewer doesn't receive them as your words. Channel context supplied by the Agent view does not automatically read the channel. Up to four images of 5 MiB each and three UTF-8 files of 256 KiB each are supported; at most 64 KiB per text file goes inline. File downloads require Slack's private file host and don't follow redirects. Inaccessible or oversized material can be skipped. Accepted tasks and their included context become normal run data.
 
 ### Optional search, Code and PR updates

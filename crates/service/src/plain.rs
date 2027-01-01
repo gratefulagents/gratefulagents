@@ -1,7 +1,7 @@
 //! Runs for which the user chose no folder. Each works in an empty one made
-//! for it beside the copies of others, and cleared up with them. That is no
-//! project: what it changes there is not kept track of, and nothing is always
-//! allowed for it.
+//! for it beside the copies of others, and cleared up with them. What it
+//! changes there is not kept track of, and nothing is always allowed for it.
+//! It is in a project only if it was started for one.
 
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -21,13 +21,41 @@ pub(crate) const ABOUT: &str = "The user chose no folder for this run, so it is 
     yet. The workspace is an empty folder made for it, which is deleted with the run. Use it for \
     any files you need. The user does not look there by themselves: say where a file is that they \
     should have. If the task is about a project of theirs and they did not say where that is, ask.";
+/// And in one of the user's projects.
+pub(crate) const IN_PROJECT: &str = "This run is part of a project of the user's, but was given \
+    none of its folders. The workspace is an empty folder made for it, which is deleted with the \
+    run. Use it for any files you need. The user does not look there by themselves: say where a \
+    file is that they should have.";
 
 impl Service {
     /// Start a run without a folder of the user's.
     pub async fn create_plain_run(&self, model: &str, prompt: impl Into<Message>) -> Result<Run> {
+        self.start_plain(None, model, prompt.into()).await
+    }
+
+    /// As [`Service::create_plain_run`], in `project`.
+    pub async fn create_project_run(
+        &self,
+        project: &str,
+        model: &str,
+        prompt: impl Into<Message>,
+    ) -> Result<Run> {
+        self.project_by_id(project).await?;
+        if let Some(background) = &self.0.background {
+            background.check_projects().await?;
+        }
+        self.start_plain(Some(project), model, prompt.into()).await
+    }
+
+    async fn start_plain(
+        &self,
+        project: Option<&str>,
+        model: &str,
+        prompt: Message,
+    ) -> Result<Run> {
         let model = model.trim();
         ensure!(!model.is_empty(), "choose a model");
-        let prompt = checked(None, prompt.into())?;
+        let prompt = checked(None, prompt)?;
         let effort = self.effort_for(model);
         self.run_without_folder(async |workspace| {
             let new = NewRun {
@@ -39,6 +67,7 @@ impl Service {
                 effort: effort.as_deref(),
                 prompt: &prompt,
                 background: String::new(),
+                project,
             };
             self.0.db.create(new).await
         })

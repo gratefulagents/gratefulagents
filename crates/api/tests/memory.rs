@@ -18,6 +18,7 @@ use runner_core::agent::Agent;
 use runner_core::event::{Event, Live, Outcome, ToolStatus};
 use runner_core::model::RunModel;
 use runner_core::picture::Picture;
+use runner_core::project::{Organize, Workspace};
 use runner_core::tools::Tools;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -457,7 +458,14 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
         let error = json!({"code": "not_found", "message": "There is no such route."});
         (StatusCode::NOT_FOUND, error.to_string())
     };
+    // Nor does it know every change to a project.
+    let unread = || async {
+        let message = "The request is not in the expected form, at line 1 column 14.";
+        let error = json!({"code": "bad_request", "message": message});
+        (StatusCode::BAD_REQUEST, error.to_string())
+    };
     let app = axum::Router::new()
+        .route(api::routes::PROJECTS, axum::routing::post(unread))
         .route(api::routes::RUNS, axum::routing::post(taken.clone()))
         .route(api::routes::RUN, axum::routing::patch(taken.clone()))
         .route(api::routes::AUTOMATIONS, axum::routing::post(taken.clone()))
@@ -510,19 +518,35 @@ async fn an_older_server_cannot_mistake_new_requests_for_old_ones() {
     }
     let refused = client.unsend("r", 0, "look").await.unwrap_err();
     assert!(refused.message.contains("older than this app"), "{refused}");
+    let archive = Organize::Archive {
+        id: "p".into(),
+        archived: true,
+    };
+    let refused = client.organize_project(&archive).await.unwrap_err();
+    assert!(refused.message.contains("older than this app"), "{refused}");
 
     // An unsupported route is not a disconnected workspace or a successful change.
     let probe = slack::Probe::default();
     let update = slack::Update::default();
+    let in_project = NewRun {
+        repo: String::new(),
+        branch: String::new(),
+        project: Some("p".into()),
+        ..new_run("Look")
+    };
     for refused in [
         client
             .create_coordinator(&new_run("Coordinate"))
             .await
             .unwrap_err(),
-        client.slack().await.unwrap_err(),
-        client.check_slack(&probe).await.unwrap_err(),
-        client.save_slack(&update).await.unwrap_err(),
-        client.delete_slack(1).await.unwrap_err(),
+        client.slack(None).await.unwrap_err(),
+        client.check_slack(None, &probe).await.unwrap_err(),
+        client.save_slack(None, &update).await.unwrap_err(),
+        client.delete_slack(None, 1).await.unwrap_err(),
+        client.slack(Some("p")).await.unwrap_err(),
+        client.save_slack(Some("p"), &update).await.unwrap_err(),
+        client.slack_connections().await.unwrap_err(),
+        client.create_run(&in_project).await.unwrap_err(),
     ] {
         assert_eq!(refused.code, Code::NotFound);
         assert!(refused.message.contains("older than this app"));
@@ -550,26 +574,26 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
         },
     };
     // Nobody was chosen yet, so the check says who could be.
-    let check = client.check_slack(&probe).await.unwrap();
+    let check = client.check_slack(None, &probe).await.unwrap();
     assert!(check.owner.is_empty());
     assert_eq!(check.people[0].id, "U1");
     let nobody = slack::Update {
         tokens: probe.tokens.clone(),
         ..Default::default()
     };
-    let error = client.save_slack(&nobody).await.unwrap_err();
+    let error = client.save_slack(None, &nobody).await.unwrap_err();
     assert_eq!(error.code, Code::BadRequest);
     probe.owner = "U1".into();
-    let check = client.check_slack(&probe).await.unwrap();
+    let check = client.check_slack(None, &probe).await.unwrap();
     assert_eq!(check.workspace, "Example");
     assert_eq!(check.channels.len(), 2);
     assert_eq!(check.channels[0].id, "C1");
     assert_eq!(check.channels[1].id, "C2");
     assert!(check.channels[1].private);
-    assert_eq!(client.slack().await.unwrap(), none);
+    assert_eq!(client.slack(None).await.unwrap(), none);
 
     probe.tokens.user = "xoxp-fake-extra".into();
-    let error = client.check_slack(&probe).await.unwrap_err();
+    let error = client.check_slack(None, &probe).await.unwrap_err();
     assert_eq!(error.code, Code::BadRequest);
     assert!(!error.message.contains("xoxp-fake-extra"));
     probe.tokens.user = "xoxp-fake".into();
@@ -584,13 +608,13 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
         },
         tokens: probe.tokens,
     };
-    let saved = client.save_slack(&update).await.unwrap();
+    let saved = client.save_slack(None, &update).await.unwrap();
     assert!(saved.connected && saved.has_user_token);
     assert_eq!(saved.personal, Some(false));
     assert_eq!(saved.version, 1);
-    assert_eq!(client.slack().await.unwrap(), saved);
+    assert_eq!(client.slack(None).await.unwrap(), saved);
     assert_eq!(
-        client.delete_slack(0).await.unwrap_err().code,
+        client.delete_slack(None, 0).await.unwrap_err().code,
         Code::Conflict
     );
 
@@ -598,7 +622,7 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     update.tokens = slack::Tokens::default();
     update.tokens.personal = Some("xoxp-fake".into());
     update.config.direct = true;
-    let edited = client.save_slack(&update).await.unwrap();
+    let edited = client.save_slack(None, &update).await.unwrap();
     assert!(edited.has_user_token);
     assert_eq!(edited.personal, Some(true));
     assert!(!serde_json::to_string(&edited).unwrap().contains("xoxp-"));
@@ -607,18 +631,85 @@ async fn the_slack_stand_in_checks_saves_edits_and_disconnects() {
     update.version = edited.version;
     update.tokens.personal = None;
     update.tokens.remove_user = true;
-    let removed = client.save_slack(&update).await.unwrap();
+    let removed = client.save_slack(None, &update).await.unwrap();
     assert!(!removed.has_user_token);
     assert_eq!(removed.personal, Some(true));
     assert!(removed.config.unwrap().commanders.is_empty());
     update.version = removed.version;
     update.tokens.personal = Some(String::new());
-    let signed_out = client.save_slack(&update).await.unwrap();
+    let signed_out = client.save_slack(None, &update).await.unwrap();
     assert_eq!(signed_out.personal, Some(false));
     assert!(signed_out.config.unwrap().commanders.is_empty());
-    let deleted = client.delete_slack(signed_out.version).await.unwrap();
+    let deleted = client.delete_slack(None, signed_out.version).await.unwrap();
     assert_eq!(deleted, slack::Status { version: 5, ..none });
-    assert_eq!(client.slack().await.unwrap(), deleted);
+    assert_eq!(client.slack(None).await.unwrap(), deleted);
+}
+
+#[tokio::test]
+async fn a_project_has_a_slack_of_its_own_in_the_stand_in() {
+    let server = TestServer::start().await;
+    let client = server.client();
+    let create = Organize::Create {
+        name: "Acme".into(),
+        workspace: Some(Workspace {
+            location: "https://github.com/acme/web".into(),
+            branch: "main".into(),
+        }),
+    };
+    let project = client.organize_project(&create).await.unwrap();
+    let id = project.id.as_deref();
+    let error = client.slack(Some("gone")).await.unwrap_err();
+    assert_eq!(error.code, Code::NotFound);
+
+    let mut update = slack::Update {
+        version: 0,
+        config: slack::Config {
+            owner: "U1".into(),
+            repos: vec!["someone/else".into()],
+            conversation: true,
+            ..Default::default()
+        },
+        tokens: slack::Tokens {
+            app: "xapp-fake".into(),
+            bot: "xoxb-fake".into(),
+            ..Default::default()
+        },
+    };
+    let saved = client.save_slack(id, &update).await.unwrap();
+    let own = saved.config.clone().unwrap();
+    assert!(own.repos == ["acme/web"] && own.conversation);
+    assert!(client.slack(None).await.unwrap().config.is_none());
+    let all = client.slack_connections().await.unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0].project.as_deref(), &all[0].status), (id, &saved));
+    let delete = Organize::Delete {
+        id: id.unwrap().into(),
+    };
+    let error = client.organize_project(&delete).await.unwrap_err();
+    assert_eq!(error, api::project::has_slack());
+
+    let back = slack::Move {
+        version: saved.version,
+        from: project.id.clone(),
+        to: None,
+    };
+    let moved = client.move_slack(&back).await.unwrap();
+    assert!(moved.version > saved.version && !moved.config.unwrap().conversation);
+    assert!(client.slack(id).await.unwrap().config.is_none());
+    let error = client.move_slack(&back).await.unwrap_err();
+    assert_eq!(error.code, Code::Conflict);
+    update.version = client.slack(id).await.unwrap().version;
+    client.save_slack(id, &update).await.unwrap();
+    let onto = slack::Move {
+        version: moved.version,
+        from: None,
+        to: project.id.clone(),
+    };
+    let error = client.move_slack(&onto).await.unwrap_err();
+    assert_eq!(error.message, slack::TAKEN);
+    let version = client.slack(id).await.unwrap().version;
+    client.delete_slack(id, version).await.unwrap();
+    client.organize_project(&delete).await.unwrap();
 }
 
 #[tokio::test]
@@ -628,13 +719,13 @@ async fn a_slack_check_or_change_is_not_repeated_after_a_lost_reply() {
     let faults = server.faults();
 
     faults.lose_next_reply(routes::SLACK_CHECK);
-    let check = client.check_slack(&slack::Probe::default()).await;
+    let check = client.check_slack(None, &slack::Probe::default()).await;
     assert_eq!(check.unwrap_err().code, Code::Unreachable);
     faults.lose_next_reply(routes::SLACK);
-    let save = client.save_slack(&slack::Update::default()).await;
+    let save = client.save_slack(None, &slack::Update::default()).await;
     assert_eq!(save.unwrap_err().code, Code::Unreachable);
     faults.lose_next_reply(routes::SLACK);
-    let delete = client.delete_slack(1).await;
+    let delete = client.delete_slack(None, 1).await;
     assert_eq!(delete.unwrap_err().code, Code::Unreachable);
     assert_eq!(faults.injected(), 3);
 }

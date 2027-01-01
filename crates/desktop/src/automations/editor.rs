@@ -29,6 +29,7 @@ enum Where {
     Copy,
     Folder,
     Repository,
+    Conversation,
 }
 
 impl Where {
@@ -38,6 +39,7 @@ impl Where {
             Self::Copy => "Separate copy",
             Self::Folder => "In the folder",
             Self::Repository => "Repository",
+            Self::Conversation => "Project conversation",
         }
     }
 }
@@ -58,6 +60,8 @@ pub(super) struct Editor {
     /// The field for it is there: it is rarely another than that of this Mac.
     zone_open: bool,
     work: Where,
+    /// That of the project, if it can be for one.
+    conversation: Option<Target>,
     project: Field,
     branch: Field,
     model: String,
@@ -69,11 +73,21 @@ fn text(field: &Field, cx: &App) -> String {
     field.read(cx).value().trim().into()
 }
 
+/// The folder or repository that `target` works in, and its branch.
+fn place(target: &Target) -> (String, String) {
+    match target {
+        Target::Empty | Target::InProject { .. } | Target::Project { .. } => Default::default(),
+        Target::Folder { folder } => (folder.clone(), "HEAD".into()),
+        Target::Worktree { folder, branch } => (folder.clone(), branch.clone()),
+        Target::Repository { repo, branch } => (repo.clone(), branch.clone()),
+    }
+}
+
 impl Editor {
     pub(super) fn new(
         saved: Option<&Automation>,
         spec: Spec,
-        place: Place,
+        page: &Page,
         window: &mut Window,
         cx: &mut Context<Page>,
     ) -> Self {
@@ -83,11 +97,22 @@ impl Editor {
             Some(saved) => (saved.id.clone(), saved.version),
             None => (Change::create(spec.clone()).id, 0),
         };
-        let (work, project, branch) = match spec.target {
-            Target::Empty => (Where::None, String::new(), String::new()),
-            Target::Worktree { folder, branch } => (Where::Copy, folder, branch),
-            Target::Folder { folder } => (Where::Folder, folder, "HEAD".into()),
-            Target::Repository { repo, branch } => (Where::Repository, repo, branch),
+        let work = match &spec.target {
+            Target::Empty | Target::InProject { .. } => Where::None,
+            Target::Worktree { .. } => Where::Copy,
+            Target::Folder { .. } => Where::Folder,
+            Target::Repository { .. } => Where::Repository,
+            Target::Project { .. } => Where::Conversation,
+        };
+        let own = spec.target.project();
+        let conversation = own.map(|project| Target::Project {
+            project: project.into(),
+        });
+        let conversation = conversation.or_else(|| page.conversation().cloned());
+        let (project, branch) = match own.and(page.members().next()) {
+            // Where it would work as a run.
+            Some(first) => place(first),
+            None => place(&spec.target),
         };
         let models = cx.new(|cx| ModelList::new(window, cx));
         cx.observe(&models, |_, _, cx| cx.notify()).detach();
@@ -136,9 +161,10 @@ impl Editor {
             zone_open: spec.timezone != local_timezone(),
             zone: field(spec.timezone, "America/New_York"),
             work,
+            conversation,
             project: field(
                 project,
-                if place == Place::Cloud {
+                if page.in_cloud() {
                     "https://github.com/owner/repository"
                 } else {
                     "Choose a folder"
@@ -163,13 +189,19 @@ impl Editor {
         let folder = self.project.read(cx).value().to_string();
         let branch = text(&self.branch, cx);
         match self.work {
-            Where::None => Target::Empty,
+            Where::None => match self.conversation.as_ref().and_then(Target::project) {
+                Some(project) => Target::InProject {
+                    project: project.into(),
+                },
+                None => Target::Empty,
+            },
             Where::Copy => Target::Worktree { folder, branch },
             Where::Folder => Target::Folder { folder },
             Where::Repository => Target::Repository {
                 repo: folder,
                 branch,
             },
+            Where::Conversation => self.conversation.clone().unwrap_or(Target::Empty),
         }
     }
 
@@ -353,12 +385,19 @@ impl Editor {
     fn workspace(&self, page: &Page, cx: &Context<Page>) -> Div {
         // Project schedules can only use a workspace that belongs to it.
         let scoped = page.project.is_some();
-        let choices: &[_] = match (page.place, scoped) {
-            (Place::Here, true) => &[Where::Copy, Where::Folder],
-            (Place::Here, false) => &[Where::Copy, Where::Folder, Where::None],
-            (Place::Cloud, true) => &[Where::Repository],
-            (Place::Cloud, false) => &[Where::Repository, Where::None],
+        let mut choices = match page.place {
+            _ if scoped && page.members().next().is_none() => vec![],
+            Place::Here => vec![Where::Copy, Where::Folder],
+            Place::Cloud => vec![Where::Repository],
         };
+        let saved = self.conversation.is_some();
+        if saved || !scoped {
+            choices.push(Where::None);
+        }
+        if saved {
+            choices.push(Where::Conversation);
+        }
+        let several = choices.len() > 1;
         let weak = cx.weak_entity();
         let work = self.work;
         let choose = Button::new("where-automation")
@@ -368,7 +407,7 @@ impl Editor {
             .dropdown_caret(true)
             .disabled(page.busy)
             .dropdown_menu(move |mut menu, _, _| {
-                for &next in choices {
+                for &next in &choices {
                     let weak = weak.clone();
                     menu = menu.item(
                         PopupMenuItem::new(next.label())
@@ -398,16 +437,16 @@ impl Editor {
         let mut row = h_flex()
             .flex_wrap()
             .gap(px(8.))
-            .when(choices.len() > 1, |row| row.child(choose));
+            .when(several, |row| row.child(choose));
         let target = self.target(cx);
         // A draft can outlive its workspace. Keep the picker until the user
         // chooses a replacement, even if only one workspace remains.
-        let choose_workspace = page
-            .project
-            .as_ref()
-            .is_some_and(|members| members.len() > 1 || !page.includes(&target));
-        if choose_workspace && let Some(members) = &page.project {
-            let members = members.clone();
+        let runs = work != Where::Conversation;
+        let choose_workspace = scoped
+            && !matches!(work, Where::None | Where::Conversation)
+            && (page.members().count() > 1 || !page.includes(&target));
+        if choose_workspace {
+            let members: Vec<Target> = page.members().cloned().collect();
             let selected = text(&self.project, cx);
             let weak = cx.weak_entity();
             let label = crate::app::end_of(selected.trim_start_matches("https://"), 28);
@@ -421,15 +460,7 @@ impl Editor {
                     .dropdown_menu(move |mut menu, _, _| {
                         for member in &members {
                             let checked = crate::projects::same(member, &target);
-                            let (location, branch) = match member {
-                                Target::Repository { repo, branch } => {
-                                    (repo.clone(), branch.clone())
-                                }
-                                Target::Worktree { folder, branch } => {
-                                    (folder.clone(), branch.clone())
-                                }
-                                _ => continue,
-                            };
+                            let (location, branch) = place(member);
                             let weak = weak.clone();
                             menu = menu.item(
                                 PopupMenuItem::new(crate::projects::source(member))
@@ -456,7 +487,7 @@ impl Editor {
                     }),
             );
         }
-        if work != Where::None && !scoped {
+        if work != Where::None && runs && !scoped {
             let input = Input::new(&self.project).disabled(page.busy);
             let input = if work == Where::Repository {
                 input.aria_label("Repository address")
@@ -484,6 +515,9 @@ impl Editor {
             );
         }
         let about = match work {
+            Where::None if saved => {
+                "Each run starts in an empty folder of its own and gets the project’s notes."
+            }
             Where::None => "Each run starts in an empty folder of its own.",
             Where::Copy => {
                 "Each run gets a clean copy of its own, without work you haven’t committed. HEAD is your last commit. To start from a branch, enter its name."
@@ -497,8 +531,12 @@ impl Editor {
             Where::Repository => {
                 "Enter an https address and a branch. Each run gets a fresh copy on the server."
             }
+            Where::Conversation => {
+                "The prompt goes to the conversation as your message. It can then start runs and message them, as when you write it yourself."
+            }
         };
         let title = match page.place {
+            _ if !runs => "Where it goes",
             Place::Cloud if scoped && choose_workspace => "Repository and branch",
             Place::Cloud if scoped => "Branch",
             _ => "Where it works",
@@ -573,6 +611,13 @@ impl Editor {
             });
         settings::field("Model and reasoning effort")
             .child(h_flex().flex_wrap().gap(px(8.)).child(model).child(effort))
+            .when(self.work == Where::Conversation, |col| {
+                col.child(
+                    theme::note(cx).line_height(px(17.)).child(
+                        "Only for a new conversation. One that is there already keeps its own.",
+                    ),
+                )
+            })
     }
 
     pub(super) fn render(&self, page: &Page, app: &Main, cx: &Context<Page>) -> Div {
@@ -587,21 +632,23 @@ impl Editor {
         let prompt = Textarea::new(&self.prompt)
             .aria_label("Prompt")
             .disabled(page.busy);
-        let parts = page
-            .pane(
-                title,
-                "Each run is a new conversation. While one works or waits for your answer, the next is skipped.",
-                cx,
-            )
-            .child(
-                v_flex()
-                    .gap(px(20.))
-                    .child(settings::field("Name").child(name))
-                    .child(settings::field("What the agent does each time").child(prompt))
-                    .child(self.schedule(page, cx))
-                    .child(self.workspace(page, cx))
-                    .child(self.models(page, app, cx)),
-            );
+        let about = match self.work {
+            Where::Conversation => {
+                "Each time, your message goes to the project’s conversation. While that works or waits for your answer, the next is skipped."
+            }
+            _ => {
+                "Each run is a new conversation. While one works or waits for your answer, the next is skipped."
+            }
+        };
+        let parts = page.pane(title, about, cx).child(
+            v_flex()
+                .gap(px(20.))
+                .child(settings::field("Name").child(name))
+                .child(settings::field("What the agent does each time").child(prompt))
+                .child(self.schedule(page, cx))
+                .child(self.workspace(page, cx))
+                .child(self.models(page, app, cx)),
+        );
         let asking = page.discarding && self.dirty(cx);
         let said = match &page.error {
             _ if asking => Some(div().text_sm().line_height(px(20.)).child(match creating {

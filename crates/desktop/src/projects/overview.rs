@@ -95,6 +95,8 @@ impl Page {
             .filter(|run| {
                 self.contains(run)
                     && !run.coordinator
+                    // It has no copy or folder of the user's to compare.
+                    && !run.plain
                     && run.status == Status::Done
                     && run.commands.is_empty()
             })
@@ -274,6 +276,7 @@ impl Page {
         let disabled =
             self.busy || issue.is_some() || self.prompt.read(cx).value().trim().is_empty();
         let from = match self.targets.as_slice() {
+            [] => "They work in empty folders of their own.".into(),
             [Target::Repository { branch, .. }] => format!("They start from {branch}."),
             [_, _, ..] => "Each works in its own copy of one of them.".into(),
             _ => "They start from your last commit, each in its own copy.".into(),

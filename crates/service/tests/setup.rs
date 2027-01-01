@@ -16,9 +16,11 @@ use std::time::Duration;
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::{CapturedHttpRequest, MockHttpResponse};
 use runner_core::event::{Answer, Event, ToolStatus};
+use runner_core::mcp::Allowed;
+use runner_core::project::{Organize, Workspace};
 use script::Script;
 use serde_json::{Value, json};
-use service::{Run, Service, Update};
+use service::{Run, Service, Update, project_file};
 use tempfile::TempDir;
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -37,6 +39,8 @@ fn main() -> ExitCode {
     }
     let tests = tests![
         a_server_added_mid_run_is_usable_in_the_same_run,
+        a_run_starts_only_the_servers_that_its_project_uses,
+        a_server_left_out_while_a_run_asks_is_gone_as_it_goes_on,
         every_change_is_the_users_to_answer_even_in_auto_mode,
         neither_the_reviewer_nor_always_answers_a_change,
         the_setup_and_guide_are_shown_only_when_asked_for,
@@ -305,6 +309,41 @@ impl Fixture {
 
     async fn answer(&self, run: &Run, id: &str, answer: Answer) {
         self.service.answer(&run.id, id, answer).await.unwrap();
+    }
+
+    /// A project of the workspace, which has an MCP server of its own that the
+    /// user trusts.
+    async fn shop(&self, name: &str, server: Value) -> String {
+        let (service, folder) = (&self.service, self.workspace.path());
+        let file = project_file(folder);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let config = json!({"mcpServers": {name: server}});
+        std::fs::write(&file, config.to_string()).unwrap();
+        let all = service.mcp_servers(Some(folder)).unwrap();
+        let own = all.iter().find(|server| server.project).unwrap();
+        service
+            .trust_mcp_server(folder, name, Some(&own.server))
+            .unwrap();
+        let create = Organize::Create {
+            name: "Shop".into(),
+            workspace: Some(Workspace {
+                location: folder.to_str().unwrap().into(),
+                ..Workspace::default()
+            }),
+        };
+        let project = service.organize_project(&create).await.unwrap();
+        assert!(project.servers.is_all());
+        project.id.unwrap()
+    }
+
+    /// Of the user's servers, the project uses only this one.
+    async fn uses(&self, project: &str, server: &str) {
+        let choose = Organize::Servers {
+            id: project.into(),
+            servers: Allowed::only([server]),
+            was: Allowed::default(),
+        };
+        self.service.organize_project(&choose).await.unwrap();
     }
 
     fn file(&self, name: &str) -> String {
@@ -581,6 +620,84 @@ async fn a_server_added_mid_run_is_usable_in_the_same_run() {
     assert!(!tool_names(&requests[0]).contains(&"mcp__notes__echo".to_owned()));
     assert!(tool_names(&requests[1]).contains(&"mcp__notes__echo".to_owned()));
     assert!(fixture.file("mcp.json").contains("notes"));
+}
+
+async fn a_run_starts_only_the_servers_that_its_project_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let server = |name: &str| ours("plain", &at(name), json!({}));
+    let add = json!({"change": "add_server", "name": "new", "server": server("new")});
+    let fixture = Fixture::new(
+        [
+            calls("c1", "setup", json!({})),
+            changes("c2", add),
+            says("Done."),
+            says("Done."),
+        ],
+        json!({"used": server("used"), "other": server("other")}),
+    )
+    .await;
+    let service = &fixture.service;
+    // The folder has its own by the name of one that is left out.
+    let id = fixture.shop("other", server("folder")).await;
+    fixture.uses(&id, "used").await;
+
+    let run = fixture.start("Add my new server").await;
+    asked(service, &run, "c2").await;
+    let begun = |name: &str| log(&at(name)).matches("started").count();
+    assert_eq!(["used", "folder", "other"].map(begun), [1, 1, 0]);
+    fixture.answer(&run, "c2", Answer::Once).await;
+    let updates = finished(service, &run).await;
+    let (_, output) = result(&updates, "c1");
+    let out = "- other (the user's, left out of this project by the user, so it does not start)";
+    assert!(output.contains(out), "{output}");
+    assert!(output.contains("- other (this project's)"), "{output}");
+
+    // What the user adds in one of its runs is for the project too.
+    assert_eq!(begun("new"), 1);
+    let project = service.project_by_id(&id).await.unwrap();
+    assert_eq!(project.servers, Allowed::only(["new", "used"]));
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let run = service.create_run(elsewhere.path(), "gpt-test", "Go").await;
+    finished(service, &run.unwrap()).await;
+    let now = ["used", "folder", "other", "new"].map(begun);
+    assert_eq!(now, [2, 1, 1, 2]);
+}
+
+async fn a_server_left_out_while_a_run_asks_is_gone_as_it_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let server = |name: &str| ours("plain", &at(name), json!({}));
+    let add = json!({"change": "add_server", "name": "new", "server": server("new")});
+    let fixture = Fixture::new(
+        [changes("c1", add), says("Done.")],
+        json!({"used": server("used"), "other": server("other"), "more": server("more")}),
+    )
+    .await;
+    let id = fixture.shop("other", server("folder")).await;
+    let run = fixture.start("Add my new server").await;
+    asked(&fixture.service, &run, "c1").await;
+    fixture.uses(&id, "used").await;
+    fixture.answer(&run, "c1", Answer::No).await;
+    finished(&fixture.service, &run).await;
+    let begun =
+        ["used", "other", "more", "folder"].map(|name| log(&at(name)).matches("started").count());
+    assert_eq!(begun, [1, 1, 1, 1], "the folder has its own “other”");
+    let requests = fixture.http.requests();
+    let tools = |request: &CapturedHttpRequest| {
+        let names = tool_names(request).into_iter();
+        let mut servers: Vec<_> = names
+            .filter_map(|name| name.strip_prefix("mcp__").map(String::from))
+            .collect();
+        servers.sort();
+        servers
+    };
+    let [before, after] = &requests[..] else {
+        panic!("{} requests", requests.len())
+    };
+    assert_eq!(tools(before), ["more__echo", "other__echo", "used__echo"]);
+    assert_eq!(tools(after), ["other__echo", "used__echo"]);
 }
 
 async fn every_change_is_the_users_to_answer_even_in_auto_mode() {

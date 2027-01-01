@@ -1,7 +1,7 @@
 //! What the runs of a project are told: its brief, decisions and references.
 //! The user's edits outlive the page, and a change saved elsewhere meanwhile.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
@@ -10,11 +10,12 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use runner_core::model::day;
 use runner_core::project::{Decision, Notes};
 
 use super::{Open, Page};
 use crate::app::App as Main;
-use crate::{settings, setup, theme};
+use crate::{settings, setup, sidebar, theme};
 
 pub(super) type Field = Entity<TextareaState>;
 
@@ -43,6 +44,10 @@ pub(super) fn rekey(old: &str, new: &str, cx: &mut App) {
     }
 }
 
+pub(super) fn forget(key: &str, cx: &mut App) {
+    cx.default_global::<Drafts>().0.remove(key);
+}
+
 fn keep(key: &str, draft: Draft, cx: &mut App) {
     let drafts = &mut cx.default_global::<Drafts>().0;
     if draft.notes == draft.base && draft.prompt.trim().is_empty() {
@@ -52,14 +57,26 @@ fn keep(key: &str, draft: Draft, cx: &mut App) {
     }
 }
 
+/// The same `notes`, with the day on each decision that is new or was written
+/// again since `saved`.
+pub(super) fn dated(mut notes: Notes, saved: &Notes) -> Notes {
+    for one in &mut notes.decisions {
+        if !saved.decisions.contains(one) {
+            one.at = Some(sidebar::now());
+        }
+    }
+    notes
+}
+
 /// Both sets of edits to `base`. Of two new briefs the user's is kept, and the
 /// other one is returned beside it.
 pub(super) fn merge(base: &Notes, mine: &Notes, theirs: &Notes) -> (Notes, Option<String>) {
-    fn both<T: Clone + PartialEq>(base: &[T], mine: &[T], theirs: &[T]) -> Vec<T> {
-        let kept = |one: &&T| mine.contains(one) || !base.contains(one);
+    fn both<T: Clone>([base, mine, theirs]: [&[T]; 3], same: impl Fn(&T, &T) -> bool) -> Vec<T> {
+        let has = |all: &[T], one: &T| all.iter().any(|other| same(other, one));
+        let kept = |one: &&T| has(mine, one) || !has(base, one);
         let mut all: Vec<T> = theirs.iter().filter(kept).cloned().collect();
         for one in mine {
-            if !base.contains(one) && !all.contains(one) {
+            if !has(base, one) && !has(&all, one) {
                 all.push(one.clone());
             }
         }
@@ -75,10 +92,33 @@ pub(super) fn merge(base: &Notes, mine: &Notes, theirs: &Notes) -> (Notes, Optio
     } else {
         (mine.brief.clone(), Some(theirs.brief.clone()))
     };
+    // One that got another name stays, as does a decision that was written
+    // again, even if the other side removed it.
+    let renamed = |pin: &String| {
+        let new = |notes: &Notes| {
+            notes.pins.contains(pin) && notes.labels.get(pin) != base.labels.get(pin)
+        };
+        new(mine) || new(theirs)
+    };
+    let mut before = base.pins.clone();
+    before.retain(|pin| !renamed(pin));
+    let pins = both([&before, &mine.pins, &theirs.pins], String::eq);
+    let label = |pin: &String| {
+        let [was, own, other] = [base, mine, theirs].map(|notes| notes.labels.get(pin));
+        let label = match mine.pins.contains(pin) {
+            true if own != was || !theirs.pins.contains(pin) => own,
+            _ => other,
+        };
+        Some((pin.clone(), label?.clone()))
+    };
+    // The same one can have got its day only when it was saved.
+    let same = |a: &Decision, b: &Decision| (&a.text, &a.run) == (&b.text, &b.run);
+    let decisions = [&*base.decisions, &mine.decisions, &theirs.decisions];
     let notes = Notes {
         brief,
-        decisions: both(&base.decisions, &mine.decisions, &theirs.decisions),
-        pins: both(&base.pins, &mine.pins, &theirs.pins),
+        decisions: both(decisions, same),
+        labels: pins.iter().filter_map(label).collect(),
+        pins,
     };
     (notes, other)
 }
@@ -110,6 +150,7 @@ struct Entry {
     text: Field,
     /// The run it was saved from.
     run: Option<String>,
+    at: Option<i64>,
 }
 
 pub(super) struct Editor {
@@ -119,7 +160,9 @@ pub(super) struct Editor {
     decisions: Vec<Entry>,
     removed: Option<(usize, Entry)>,
     pins: Vec<String>,
+    labels: BTreeMap<String, String>,
     pin: Entity<InputState>,
+    label: Entity<InputState>,
     /// Say what is wrong while they write, once they tried to save it.
     pub checked: bool,
 }
@@ -131,18 +174,21 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Page>,
     ) -> Self {
-        let pin =
-            cx.new(|cx| InputState::new(window, cx).placeholder("docs/design.md or https://…"));
-        cx.subscribe_in(
-            &pin,
-            window,
-            |page: &mut Page, _, event, window, cx| match event {
-                InputEvent::Change => page.touched(cx),
-                InputEvent::PressEnter { .. } => page.add_pin(window, cx),
-                _ => {}
-            },
-        )
-        .detach();
+        let mut line = |hint: &'static str| {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(hint));
+            cx.subscribe_in(
+                &input,
+                window,
+                |page: &mut Page, _, event, window, cx| match event {
+                    InputEvent::Change => page.touched(cx),
+                    InputEvent::PressEnter { .. } => page.add_pin(window, cx),
+                    _ => {}
+                },
+            )
+            .detach();
+            input
+        };
+        let (pin, label) = (line("docs/design.md or https://…"), line("Name (optional)"));
         let mut editor = Self {
             brief: field(
                 &notes.brief,
@@ -155,11 +201,13 @@ impl Editor {
             decisions: Vec::new(),
             removed: None,
             pins: notes.pins.clone(),
+            labels: notes.labels.clone(),
             pin,
+            label,
             checked: false,
         };
         for one in &notes.decisions {
-            editor.decide(&one.text, one.run.clone(), window, cx);
+            editor.decide(&one.text, one.run.clone(), one.at, window, cx);
         }
         editor
     }
@@ -168,6 +216,7 @@ impl Editor {
         &mut self,
         text: &str,
         run: Option<String>,
+        at: Option<i64>,
         window: &mut Window,
         cx: &mut Context<Page>,
     ) -> Field {
@@ -175,6 +224,7 @@ impl Editor {
         self.decisions.push(Entry {
             text: text.clone(),
             run,
+            at,
         });
         text
     }
@@ -182,10 +232,16 @@ impl Editor {
     /// What would be saved. A decision without text is none, and a reference
     /// still in its field counts, so that saving never leaves it behind.
     pub fn notes(&self, cx: &App) -> Notes {
-        let mut pins = self.pins.clone();
+        let (mut pins, mut labels) = (self.pins.clone(), self.labels.clone());
         let pin = self.pin.read(cx).value().trim().to_owned();
-        if !pin.is_empty() && !pins.contains(&pin) {
-            pins.push(pin);
+        let label = self.label.read(cx).value().trim().to_owned();
+        if !pin.is_empty() {
+            if !label.is_empty() {
+                labels.insert(pin.clone(), label);
+            }
+            if !pins.contains(&pin) {
+                pins.push(pin);
+            }
         }
         Notes {
             brief: self.brief.read(cx).value().trim().into(),
@@ -195,10 +251,12 @@ impl Editor {
                 .map(|one| Decision {
                     text: one.text.read(cx).value().trim().into(),
                     run: one.run.clone(),
+                    at: one.at,
                 })
                 .filter(|one| !one.text.is_empty())
                 .collect(),
             pins,
+            labels,
         }
     }
 
@@ -206,14 +264,23 @@ impl Editor {
     pub fn settle(&mut self, saved: &Notes, window: &mut Window, cx: &mut Context<Page>) {
         self.decisions
             .retain(|one| !one.text.read(cx).value().trim().is_empty());
-        self.pins = saved.pins.clone();
-        if !self.pin.read(cx).value().is_empty() {
-            self.pin
-                .update(cx, |input, cx| input.set_value("", window, cx));
+        for (one, saved) in self.decisions.iter_mut().zip(&saved.decisions) {
+            one.at = saved.at;
         }
+        self.pins = saved.pins.clone();
+        self.labels = saved.labels.clone();
+        self.clear_pin(window, cx);
         self.removed = None;
         self.other = None;
         self.checked = false;
+    }
+
+    fn clear_pin(&self, window: &mut Window, cx: &mut Context<Page>) {
+        for input in [&self.pin, &self.label] {
+            if !input.read(cx).value().is_empty() {
+                input.update(cx, |input, cx| input.set_value("", window, cx));
+            }
+        }
     }
 
     /// What is wrong with one part. A secret is worth saying at once.
@@ -276,9 +343,10 @@ impl Page {
         if pin.is_empty() {
             return;
         }
-        let pins = editor.notes(cx).pins;
+        let Notes { pins, labels, .. } = editor.notes(cx);
         let notes = Notes {
             pins: pins.clone(),
+            labels: labels.clone(),
             ..Notes::default()
         };
         if notes.check().is_err() {
@@ -287,9 +355,8 @@ impl Page {
             return;
         }
         editor.pins = pins;
-        editor
-            .pin
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        editor.labels = labels;
+        editor.clear_pin(window, cx);
         self.touched(cx);
     }
 
@@ -360,17 +427,27 @@ impl Page {
         )
     }
 
-    /// The run a decision was saved from.
-    fn origin(&self, at: usize, id: &str, app: &Main, cx: &Context<Self>) -> AnyElement {
+    /// When a decision was saved and the run it came from, as far as that is
+    /// known.
+    fn origin(&self, at: usize, one: &Entry, app: &Main, cx: &Context<Self>) -> Option<AnyElement> {
+        let day = one.at.and_then(day);
+        let Some(id) = &one.run else {
+            let note = theme::note(cx).px(px(8.)).child(day?);
+            return Some(note.into_any_element());
+        };
+        let dated = |words: &str| match &day {
+            Some(day) => format!("{day} · {words}"),
+            None => words.to_owned(),
+        };
         let mut runs = app.list.iter();
-        let Some(run) = runs.find(|run| run.id.id == id && self.contains(run)) else {
-            return theme::note(cx)
+        let Some(run) = runs.find(|run| run.id.id == *id && self.contains(run)) else {
+            let note = theme::note(cx)
                 .px(px(8.))
-                .child("From a run that is no longer listed")
-                .into_any_element();
+                .child(dated("From a run that is no longer listed"));
+            return Some(note.into_any_element());
         };
         let id = run.id.clone();
-        Button::new(("decision-source", at))
+        let source = Button::new(("decision-source", at))
             .ghost()
             .small()
             .min_w_0()
@@ -381,7 +458,7 @@ impl Page {
                 theme::note(cx)
                     .min_w_0()
                     .truncate()
-                    .child(format!("From {}", run.title)),
+                    .child(dated(&format!("From {}", run.title))),
             )
             .child(theme::icon(IconName::ChevronRight, cx))
             .on_click(cx.listener(move |_, _, _, cx| {
@@ -389,8 +466,8 @@ impl Page {
                     run: id.clone(),
                     review: false,
                 })
-            }))
-            .into_any_element()
+            }));
+        Some(source.into_any_element())
     }
 
     fn decision(
@@ -406,10 +483,11 @@ impl Page {
             decisions: vec![Decision {
                 text: text.clone(),
                 run: None,
+                at: None,
             }],
             ..Notes::default()
         };
-        let origin = one.run.as_ref().map(|id| self.origin(at, id, app, cx));
+        let origin = self.origin(at, one, app, cx);
         let remove = Button::new(("remove-decision", at))
             .small()
             .ghost()
@@ -456,7 +534,7 @@ impl Page {
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
                 if let Some(editor) = &mut this.editor {
-                    let text = editor.decide("", None, window, cx);
+                    let text = editor.decide("", None, None, window, cx);
                     text.update(cx, |input, cx| input.focus(window, cx));
                 }
                 cx.notify();
@@ -498,7 +576,8 @@ impl Page {
         })
     }
 
-    fn reference(&self, at: usize, pin: &str, cx: &Context<Self>) -> Div {
+    fn reference(&self, at: usize, pin: &str, name: Option<&String>, cx: &Context<Self>) -> Div {
+        let called = name.map_or(pin, String::as_str);
         let link = pin.starts_with("https://").then(|| pin.to_owned());
         let path = match link {
             Some(_) => theme::mono(cx).min_w_0().truncate().child(pin.to_owned()),
@@ -513,7 +592,7 @@ impl Page {
                 .small()
                 .ghost()
                 .icon(theme::icon(IconName::ExternalLink, cx))
-                .accessibility_label(format!("Open {pin}"))
+                .accessibility_label(format!("Open {called}"))
                 .tooltip("Open in your browser")
                 .on_click(move |_, _, cx| cx.open_url(&link))
         });
@@ -521,14 +600,15 @@ impl Page {
             .small()
             .ghost()
             .icon(theme::icon(IconName::Close, cx))
-            .accessibility_label(format!("Remove {pin}"))
+            .accessibility_label(format!("Remove {called}"))
             .tooltip("Remove")
             .disabled(self.busy)
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(editor) = &mut this.editor
                     && at < editor.pins.len()
                 {
-                    editor.pins.remove(at);
+                    let pin = editor.pins.remove(at);
+                    editor.labels.remove(&pin);
                 }
                 this.touched(cx);
             }));
@@ -536,20 +616,33 @@ impl Page {
             .pr(px(6.))
             .py(px(6.))
             .child(settings::lane(theme::icon(icon, cx)).self_center())
+            .children(name.map(|name| {
+                div()
+                    .flex_none()
+                    .max_w(relative(0.5))
+                    .truncate()
+                    .text_sm()
+                    .child(name.clone())
+            }))
             .child(path.flex_1())
             .child(h_flex().flex_none().children(open).child(remove))
     }
 
     fn references(&self, editor: &Editor, cx: &Context<Self>) -> Div {
         let pin = editor.pin.read(cx).value().trim().to_owned();
+        let Notes { pins, labels, .. } = editor.notes(cx);
         let notes = Notes {
-            pins: editor.notes(cx).pins,
+            pins,
+            labels,
             ..Notes::default()
         };
         let rows = editor.pins.iter().enumerate();
-        let rows = rows.map(|(at, pin)| self.reference(at, pin, cx));
+        let rows = rows.map(|(at, pin)| self.reference(at, pin, editor.labels.get(pin), cx));
         let field = Input::new(&editor.pin)
             .aria_label("New reference")
+            .disabled(self.busy);
+        let name = Input::new(&editor.label)
+            .aria_label("Name of the reference")
             .disabled(self.busy);
         let add = Button::new("add-reference")
             .outline()
@@ -569,7 +662,9 @@ impl Page {
         .child(
             h_flex()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(field))
+                .flex_wrap()
+                .child(div().flex_1().min_w(px(180.)).child(field))
+                .child(div().w(px(160.)).child(name))
                 .child(add),
         )
         .children(editor.trouble(&pin, notes, cx))
@@ -676,7 +771,7 @@ impl Page {
 mod tests {
     use runner_core::project::{Decision, Notes};
 
-    use super::merge;
+    use super::{dated, merge};
 
     fn notes(brief: &str, decisions: &[&str], pins: &[&str]) -> Notes {
         Notes {
@@ -686,9 +781,11 @@ mod tests {
                 .map(|text| Decision {
                     text: (*text).into(),
                     run: None,
+                    at: Some(1),
                 })
                 .collect(),
             pins: pins.iter().map(|pin| (*pin).into()).collect(),
+            ..Notes::default()
         }
     }
 
@@ -706,6 +803,54 @@ mod tests {
         let theirs = notes("a", &["one", "two", "theirs"], &["y"]);
         let both = notes("mine", &["one", "theirs", "mine"], &["y", "z"]);
         assert_eq!(merge(&base, &mine, &theirs), (both, None));
+    }
+
+    #[test]
+    fn a_reference_keeps_the_name_it_was_given_on_either_side() {
+        let named = |mut notes: Notes, labels: &[(&str, &str)]| {
+            let labels = labels.iter().map(|(pin, label)| (*pin, *label));
+            notes.labels = labels.map(|(a, b)| (a.into(), b.into())).collect();
+            notes
+        };
+        let base = named(notes("", &[], &["x", "y", "z"]), &[("x", "Old")]);
+        let mine = named(notes("", &[], &["x", "y", "z"]), &[("x", "Mine")]);
+        let theirs = named(notes("", &[], &["x", "y"]), &[("x", "Old"), ("y", "Plan")]);
+        let (both, _) = merge(&base, &mine, &theirs);
+        let wanted = named(notes("", &[], &["x", "y"]), &[("x", "Mine"), ("y", "Plan")]);
+        assert_eq!(both, wanted);
+
+        // Also if it was removed on the other one.
+        let gone = notes("", &[], &["y", "z"]);
+        let renamed = named(notes("", &[], &["x", "y", "z"]), &[("x", "New")]);
+        for (mine, theirs, pins) in [
+            (&renamed, &gone, ["y", "z", "x"]),
+            (&gone, &renamed, ["x", "y", "z"]),
+        ] {
+            let (both, _) = merge(&base, mine, theirs);
+            assert_eq!(both, named(notes("", &[], &pins), &[("x", "New")]));
+        }
+        assert_eq!(merge(&base, &base, &gone).0, gone);
+    }
+
+    #[test]
+    fn a_decision_saved_as_the_user_left_is_there_once() {
+        let base = notes("", &["one"], &[]);
+        let mut mine = notes("", &["one", "two"], &[]);
+        mine.decisions[1].at = None;
+        let saved = notes("", &["one", "two"], &[]);
+        assert_eq!(merge(&base, &mine, &saved), (saved, None));
+    }
+
+    #[test]
+    fn only_what_was_written_since_gets_a_new_day() {
+        let saved = notes("", &["one", "two"], &[]);
+        let edited = dated(notes("", &["one", "two, again"], &[]), &saved);
+        assert_eq!(edited.decisions[0], saved.decisions[0]);
+        assert!(edited.decisions[1].at > Some(1));
+        // One from before has no day, and gets none by being there.
+        let mut old = saved;
+        old.decisions[0].at = None;
+        assert_eq!(dated(old.clone(), &old), old);
     }
 
     #[test]

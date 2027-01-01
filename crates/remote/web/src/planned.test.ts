@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { planned, where } from "./planned.ts";
-import type { Folder, Models } from "./wire.ts";
+import { planned, type Wish, where } from "./planned.ts";
+import type { Folder, Models, Project } from "./wire.ts";
 
 const folder = (name: string, more: Partial<Folder> = {}): Folder => ({
   name,
@@ -35,9 +35,45 @@ test("a new run gets what was chosen for it, as far as that is there", () => {
   assert.equal(planned({}, [], null).folder, undefined);
 });
 
+test("what is begun in a project stays in it", () => {
+  const projects = [
+    { id: "web", name: "Web", folders: ["~/docs", "~/site"] },
+    { id: "trip", name: "Trip", folders: [] as string[] },
+  ] as Project[];
+  // The last run had no folder.
+  const folders = [...FOLDERS].reverse();
+  const begun = (wish: Wish) => {
+    const { folder, project } = planned(wish, folders, MODELS, projects);
+    return [folder?.name, project?.name];
+  };
+  // Its folder says that by itself.
+  assert.deepEqual(begun({ project: "web" }), ["site", undefined]);
+  assert.deepEqual(begun({ project: "web", folder: "" }), ["No folder", "Web"]);
+  assert.deepEqual(begun({ project: "trip" }), ["No folder", "Trip"]);
+  assert.deepEqual(begun({ project: "trip", folder: "~/client" }), ["client", undefined]);
+});
+
+test("without its project a run starts nowhere until the user chooses", () => {
+  const begun = (wish: Wish, projects: Project[] | null) => {
+    const { folder, gone } = planned({ project: "trip", ...wish }, FOLDERS, MODELS, projects);
+    return [folder?.name, gone];
+  };
+  // It may still be there, as nobody told of any yet.
+  assert.deepEqual(begun({}, null), [undefined, false]);
+  assert.deepEqual(begun({ folder: "" }, null), [undefined, false]);
+  assert.deepEqual(begun({}, []), [undefined, true]);
+  assert.deepEqual(begun({ folder: "" }, []), [undefined, true]);
+  assert.deepEqual(begun({ folder: "~/site" }, []), ["site", false]);
+  assert.deepEqual(begun({ project: undefined, folder: "" }, []), ["No folder", false]);
+});
+
 test("the user is told where it works", () => {
   const site = folder("site", { busy: true });
-  assert.match(where({ folder: site, copy: true }), /separate copy of ~\/site/);
-  assert.match(where({ folder: site, copy: false }), /in ~\/site itself\. Another run is at work there/);
-  assert.match(where({ folder: FOLDERS[2], copy: false }), /empty folder of its own/);
+  const told = (folder?: Folder, copy = false, project?: Project) => where({ folder, copy, project, gone: false });
+  assert.match(told(site, true), /separate copy of ~\/site/);
+  assert.match(told(site), /in ~\/site itself\. Another run is at work there/);
+  assert.match(told(FOLDERS[2]), /^It works in an empty folder of its own/);
+  assert.match(told(FOLDERS[2], false, { name: "Trip" } as Project), /^It is part of Trip\. It works in an empty/);
+  assert.equal(told(), "");
+  assert.match(where({ ...planned({ project: "trip" }, FOLDERS, MODELS) }), /^Its project was deleted or archived/);
 });

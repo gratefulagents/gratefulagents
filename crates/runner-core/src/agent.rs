@@ -556,6 +556,13 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 self.save_result(run, call.id, result).await?;
                 continue;
             }
+            if project::is_action(&call.name)
+                && let Err(error) = self.proposes(run, &call, halt).await
+            {
+                let result = (ToolStatus::Error, format!("{error:#}"), vec![]);
+                self.save_result(run, call.id, result).await?;
+                continue;
+            }
             // Review the exact request we'll send, even in a pod. Only the
             // active agent's model can supply the subscription for it.
             let web = self.tools.web(&call);
@@ -613,12 +620,22 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 && let Some(setup) = &self.tools.setup
             {
                 let action = project::Action::for_run(&call, setup.as_ref())?;
-                let _saving = run.saving.lock().await;
+                let saving = run.saving.lock().await;
                 if run.read(|events| project::proposal(events, &call.id, &action).is_some()) {
-                    let saved = setup.review_project(&call.id, &action).await?;
-                    if !saved.is_empty() {
-                        run.push(saved);
-                        continue;
+                    match setup.review_project(&call.id, &action).await {
+                        Ok(saved) if saved.is_empty() => {}
+                        Ok(saved) => {
+                            run.push(saved);
+                            continue;
+                        }
+                        // It was allowed but couldn't be done, such as with
+                        // no room for another worker.
+                        Err(error) => {
+                            drop(saving);
+                            let result = (ToolStatus::Error, format!("{error:#}"), vec![]);
+                            self.save_result(run, call.id, result).await?;
+                            continue;
+                        }
                     }
                 }
             }
@@ -690,6 +707,25 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 .collect(),
         };
         self.save(run, vec![result], &pictures).await
+    }
+
+    /// Whether what `call` proposes for the project can be done at all, before
+    /// anyone is asked about it.
+    async fn proposes(&self, run: &Shared, call: &Call, halt: &Halt) -> Result<()> {
+        let own = &self.model.model;
+        let models = match project::chosen_model(call, own) {
+            Some(model) => {
+                let provider = Some(Provider::for_model(&model));
+                self.list(run, &halt.now, provider).await
+            }
+            None => Arc::default(),
+        };
+        if halt.now.is_cancelled() {
+            return Ok(());
+        }
+        run.read(|events| {
+            project::check_choice(call, events, &models, own, self.model.effort.as_deref())
+        })
     }
 
     /// What `look` finds in the run's own conversation and in the project's
@@ -1391,6 +1427,7 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 self.tools.coordinator(),
                 self.store.works_for().is_some(),
                 setup.project_workspaces(),
+                models,
             ));
         }
         if self.tools.coordinator() {

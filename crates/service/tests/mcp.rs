@@ -64,6 +64,7 @@ fn main() -> ExitCode {
         only_a_trusted_project_server_starts_in_the_project,
         signing_in_and_refreshing,
         connecting_saves_only_what_was_finished,
+        each_account_of_a_service_has_its_own_sign_in,
         a_header_comes_from_the_environment,
         a_redirect_takes_no_secret_elsewhere,
     ];
@@ -1298,6 +1299,47 @@ async fn connecting_saves_only_what_was_finished() {
         "{error}"
     );
     assert_eq!(service.mcp_servers(None).unwrap()[0].server, other);
+}
+
+async fn each_account_of_a_service_has_its_own_sign_in() {
+    let (address, _) = authority().await;
+    let connector = Connector {
+        name: "tracker",
+        title: "Tracker",
+        by: "Tracker",
+        about: "Find issues",
+        url: format!("{address}/mcp").leak(),
+    };
+    let fixture = Fixture::new([], json!({})).await;
+    let (home, service) = (fixture.home.path(), &fixture.service);
+    let finish = |page| browse(page, None);
+    service.connect(&connector, finish).await.unwrap();
+    service
+        .connect_account(&connector, "work", finish)
+        .await
+        .unwrap();
+    let names = || {
+        let servers = service.mcp_servers(None).unwrap();
+        assert!(servers.iter().all(|server| server.signed_in));
+        servers.into_iter().map(|server| server.name)
+    };
+    assert!(names().eq(["tracker", "tracker-work"]));
+    let saved = || log(&home.join("mcp-sign-ins.json"));
+    assert!(saved().contains("access-1") && saved().contains("access-2"));
+
+    let never = |page| panic!("opened {page}");
+    let again = service.connect_account(&connector, "work", never).await;
+    let again = again.unwrap_err().to_string();
+    assert!(again.contains("already have tracker-work"), "{again}");
+
+    // The other one goes on working once the first is gone.
+    service.remove_mcp_server("tracker").unwrap();
+    assert!(names().eq(["tracker-work"]));
+    assert!(!saved().contains("access-1"));
+    let checked = service.check_mcp_servers(None);
+    checked.ready().await;
+    let status = checked.status();
+    assert!(matches!(&status[..], [(_, Status::Ready(_))]), "{status:?}");
 }
 
 async fn a_header_comes_from_the_environment() {

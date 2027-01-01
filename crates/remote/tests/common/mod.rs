@@ -37,6 +37,7 @@ pub fn run(id: &str) -> Run {
         updated_at: 1_800_000_000_000,
         commands: Vec::new(),
         subagents: Default::default(),
+        reports: false,
     }
 }
 

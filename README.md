@@ -18,7 +18,8 @@ Run it once. The app offers signed updates when they’re ready.
 Click **+** beside **Projects** to name a project, even before its first run.
 You can also open an existing folder or repository in the sidebar and save a
 name under **Workspaces**. Add folders on this Mac or repositories on your
-server. Local and cloud projects stay separate.
+server, or none at all: **New run without a folder** is for work that needs no
+files. Local and cloud projects stay separate.
 
 Each workspace belongs to just one project. Adding it brings its existing runs
 and automations into the overview. Copies follow their original folder; all
@@ -31,13 +32,28 @@ and references with their next turn. The model can ask for a full decision.
 Don’t put secrets in the notes.
 
 Ask the project conversation what changed or give it work to split up. It can
-read reports and conversations across workspaces, not edit files. You approve
-each task, follow-up, stop, or proposed decision. With multiple workspaces,
-each new task names one. Up to four workers can be active at a time. Each gets
-its own conversation, permission checks, and a fresh Git worktree from `HEAD`
-on your Mac or a clone of the selected branch in the cloud. Uncommitted edits
-don’t come along. You can open and steer any worker directly. Sharing notes
-doesn’t share access to other workspaces’ run histories or command permissions.
+read reports and conversations across workspaces, not edit files. The reviewer
+checks each task, follow-up and stop against what you asked for, and asks you
+when that isn’t clear. Only you can approve a change to the notes. With multiple
+workspaces, each new task names one. Up to four workers can be active at a time.
+Each gets its own conversation, permission checks, and a fresh Git worktree from
+`HEAD` on your Mac or a clone of the selected branch in the cloud. Uncommitted
+edits don’t come along. When one ends, the conversation tells you what came of
+it. You can open and steer any worker directly. Sharing notes doesn’t share
+access to other workspaces’ run histories or command permissions.
+
+Under **Workspaces** you can also:
+
+- **Choose its connectors.** Its runs then use only those. If you have several
+  accounts at a service, pick **Connect another account…** in its menu under
+  **Plugins**, then choose the right one for each project.
+- **Connect a Slack app of its own**, also in another Slack workspace.
+  [How it works](docs/slack.md#give-a-project-its-own-slack)
+- **Archive it.** It leaves the sidebar, and its automations and Slack rest until
+  you restore it. You can delete a project once it has no runs.
+
+[Automations](docs/automations.md) can start runs in a project or write to its
+conversation.
 
 If you run your own cluster, update all server replicas and runners before using
 project conversations. Older versions treat them like ordinary runs.

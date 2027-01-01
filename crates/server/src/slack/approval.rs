@@ -4,6 +4,7 @@
 use anyhow::Result;
 use api::{AnswerTo, Run, Status};
 use runner_core::event::{Answer, Event};
+use runner_core::project::asks_about;
 use runner_core::tools::visible;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -11,6 +12,7 @@ use uuid::Uuid;
 use super::actions::{button, literal};
 use super::input::Link;
 use super::{Slack, identifier};
+use crate::projects;
 use crate::runs::{self, State, Tx};
 
 impl Slack<'_> {
@@ -110,10 +112,21 @@ impl Slack<'_> {
         let Some((seq, body)) = row else {
             return Ok(None);
         };
-        let event = serde_json::from_str(&body)?;
-        let Some(card) = Card::new(&state.run, &link, &self.im, seq, event) else {
+        let event: Event = serde_json::from_str(&body)?;
+        let other = match &event {
+            Event::Asked { tool, scope, .. } => asks_about(tool, scope),
+            _ => None,
+        };
+        let title = match other.and_then(|run| run.parse().ok()) {
+            Some(other) => projects::title_of(&mut tx, &state.run, other).await?,
+            None => None,
+        };
+        let Some(mut card) = Card::new(&state.run, &link, &self.im, seq, event) else {
             return Ok(None);
         };
+        if let Some(title) = title {
+            card.about(&title);
+        }
         Ok(Some((tx, state, card)))
     }
 }
@@ -176,8 +189,10 @@ impl Card {
         let repo = api::repository(&run.repo);
         let repo = repo
             .strip_prefix("https://github.com/")
-            .filter(|s| super::repository(s) && safe(s, 140))
-            .unwrap_or(if run.repo.is_empty() {
+            .filter(|s| super::repository(s) && safe(s, 140) && !run.coordinator)
+            .unwrap_or(if run.coordinator {
+                "Project conversation"
+            } else if run.repo.is_empty() {
                 "No repository attached"
             } else {
                 "GitHub"
@@ -217,6 +232,15 @@ impl Card {
             allow,
             blocks,
         })
+    }
+
+    /// Say what the run is called that the question is about, of which its scope
+    /// has only the id.
+    fn about(&mut self, title: &str) {
+        if safe(title, 320) && !title.contains('\n') {
+            let text = format!("The run it is about: {title}");
+            self.blocks.insert(1, section(&text));
+        }
     }
 
     fn buttons(&mut self, id: Uuid) {
@@ -332,8 +356,9 @@ mod tests {
     #[tokio::test]
     async fn an_old_button_cannot_answer_a_reused_call_id() -> Result<()> {
         use super::super::tests::{Fixture, accept, drain};
-        use api::{Change, Runner, Save, Server};
+        use api::{Change, NewRun, Runner, Save, Server};
         use runner_core::event::Sender;
+        use runner_core::project::{Organize, STOP, Workspace};
 
         let test = Fixture::new().await?;
         let slack = test.connect().await?;
@@ -393,6 +418,39 @@ mod tests {
         assert_eq!(updates[1]["channel"], "D1");
         assert_eq!(updates[1]["ts"], "90.2");
         assert!(!updates[1]["blocks"].to_string().contains("action_id"));
+
+        // One about a run says what that is called, not just its id, but only
+        // if it is in the same project.
+        let create = Organize::Create {
+            name: "Acme".into(),
+            workspace: Some(Workspace {
+                location: "https://github.com/team/api".into(),
+                branch: "main".into(),
+            }),
+        };
+        test.server.organize_project(create).await?;
+        for (after, repo, known) in [(6, "api", true), (8, "web", false)] {
+            let repo = format!("https://github.com/team/{repo}");
+            let about = NewRun::new(&repo, "main", "Fix the login", "gpt-test");
+            let about = test.server.create_run(about).await?.id;
+            let stop = Event::Asked {
+                call_id: "stop".into(),
+                tool: STOP.into(),
+                scope: format!("Run {about}"),
+                reason: "Stop this run?".into(),
+                secrets: vec![],
+            };
+            save(after, append(vec![stop])).await?;
+            slack.question(&test.server.run(&id).await?).await?;
+            let sent = test.calls("chat.postMessage");
+            let card = sent.last().unwrap()["blocks"].to_string();
+            assert!(card.contains(&about), "{card}");
+            let title = "The run it is about: Fix the login";
+            assert_eq!(card.contains(title), known, "{card}");
+            let value = format!("{id}:{}", after + 1);
+            slack.decide(&value, false, "90.3").await?;
+            save(after + 1, Change::TAKE_INPUTS).await?;
+        }
         Ok(())
     }
 }

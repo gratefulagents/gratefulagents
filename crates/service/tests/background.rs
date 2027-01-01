@@ -1021,9 +1021,10 @@ async fn the_project_conversation_and_notes_survive_a_background_restart() -> an
     );
     assert_ne!(first.is_ok(), second.is_ok());
     let lead = first.or(second)?;
-    assert_eq!(lead.title, "Project conversation");
+    let name = folder.file_name().unwrap().to_str().unwrap();
+    assert_eq!(lead.title, name);
     assert!(lead.coordinator);
-    assert_eq!(lead.folder(), Some(folder));
+    assert_eq!(lead.folder(), None);
     assert!(lead.worktree.is_none());
     listed(&app, &lead, |r| r.status == Status::Asking).await;
     let before = app.project(&run.id).await?;
@@ -1049,7 +1050,8 @@ async fn the_project_conversation_and_notes_survive_a_background_restart() -> an
     let saved = app.project(&run.id).await?;
     assert_eq!(saved.id, before.id);
     assert_eq!(saved.version, 2);
-    notes.remember("Use a local cache.", &lead.id)?;
+    let at = saved.notes.decisions[0].at.unwrap();
+    notes.remember("Use a local cache.", None, &lead.id, at)?;
     assert_eq!(saved.notes, notes);
     assert!(
         app.save_project(&lead.id, before.version, &before.notes)

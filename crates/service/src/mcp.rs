@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use runner_core::connectors::Connector;
-use runner_core::mcp::{self, Config, Server, Servers, Start, Status, ToStart, Values};
+use runner_core::mcp::{
+    self, Allowed, Config, Server, Servers, Start, Status, ToStart, Values, slack,
+};
 
 use crate::{Run, Service, lock};
 
@@ -231,13 +233,32 @@ impl Service {
             None => false,
         };
         self.sign_in_mcp_server(&server, open).await?;
-        if have {
-            return self.switch_mcp_server(name, true);
+        match have {
+            true => self.switch_mcp_server(name, true),
+            false => self.add_signed_in(name, &server),
         }
+    }
+
+    /// Connect another account of the user's at `connector`, which they call
+    /// `account`, as [`Self::connect`] does the first.
+    pub async fn connect_account(
+        &self,
+        connector: &Connector,
+        account: &str,
+        open: impl FnOnce(String),
+    ) -> Result<()> {
+        let (name, server) = connector.account(account)?;
+        let all = Config::load(&self.mcp_file())?.servers;
+        ensure!(!all.contains_key(&name), "You already have {name}.");
+        self.sign_in_mcp_server(&server, open).await?;
+        self.add_signed_in(&name, &server)
+    }
+
+    fn add_signed_in(&self, name: &str, server: &Server) -> Result<()> {
         let added = self.add_mcp_server(name, server.clone());
         if added.is_err() {
             // No sign-in stays behind that the user cannot see.
-            let _ = mcp::sign_out(&server, &self.0.home, &self.values()?);
+            let _ = mcp::sign_out(server, &self.0.home, &self.values()?);
         }
         added
     }
@@ -245,10 +266,8 @@ impl Service {
     /// Start the servers that may start for work in `workspace`, to see how
     /// they are. Dropping them stops them, as does shutting down.
     pub fn check_mcp_servers(&self, workspace: Option<&Path>) -> Arc<Servers> {
-        let servers = Arc::new(Servers::start(
-            self.usable(workspace, workspace),
-            &self.0.home,
-        ));
+        let usable = self.usable(workspace, workspace, &Allowed::default());
+        let servers = Arc::new(Servers::start(usable, &self.0.home));
         let mut checks = lock(&self.0.checks);
         checks.retain(|check| check.strong_count() > 0);
         checks.push(Arc::downgrade(&servers));
@@ -261,24 +280,49 @@ impl Service {
             return background.mcp_status(run);
         }
         let servers = lock(&self.0.servers).get(run).cloned();
-        servers.map(|servers| servers.status()).unwrap_or_default()
+        servers
+            .map(|(servers, _)| servers.status())
+            .unwrap_or_default()
     }
 
-    /// The servers of `run`, started if they are not running yet.
-    pub(crate) fn run_servers(&self, run: &Run) -> Arc<Servers> {
+    /// The servers of `run`, started if they are not running yet: those of the
+    /// user's that are `allowed`, and its folder's own.
+    pub(crate) fn run_servers(&self, run: &Run, allowed: &Allowed) -> Arc<Servers> {
+        let folder = run.folder();
+        let workspace = folder.map(|_| Path::new(&run.workspace));
+        let usable = || self.usable(workspace, folder, allowed);
         let mut all = lock(&self.0.servers);
-        let servers = all.entry(run.id.clone()).or_insert_with(|| {
-            let folder = run.folder();
-            let usable = self.usable(folder.map(|_| Path::new(&run.workspace)), folder);
-            Arc::new(Servers::start(usable, &self.0.home))
-        });
+        let Some((servers, before)) = all.get_mut(&run.id) else {
+            let servers = Arc::new(Servers::start(usable(), &self.0.home));
+            all.insert(run.id.clone(), (servers.clone(), allowed.clone()));
+            return servers;
+        };
+        // It kept them while it asked, and its project may do without some now.
+        let names = servers.status().into_iter().map(|(name, _)| name);
+        let left_out: Vec<String> = names
+            .filter(|name| before.has(name) && !allowed.has(name) && !slack::personal(name))
+            .collect();
+        if !left_out.is_empty() {
+            // The folder can have its own by that name.
+            let mut usable: BTreeMap<_, _> = usable().into_iter().collect();
+            for name in left_out {
+                servers.set(&name, usable.remove(&name));
+            }
+        }
+        *before = allowed.clone();
         servers.clone()
     }
 
     /// The servers for work in `workspace`, a copy of `folder` if it is not the
-    /// same, with why a project's server may
-    /// not start, and a broken settings file in place of its servers.
-    pub(crate) fn usable(&self, workspace: Option<&Path>, folder: Option<&Path>) -> Vec<ToStart> {
+    /// same, which may use those of the user's that are `allowed`. With why a
+    /// project's server may not start, and a broken settings file in place of
+    /// its servers.
+    pub(crate) fn usable(
+        &self,
+        workspace: Option<&Path>,
+        folder: Option<&Path>,
+        allowed: &Allowed,
+    ) -> Vec<ToStart> {
         let own = std::env::home_dir().unwrap_or_else(|| self.0.home.clone());
         let (values, unreadable) = match self.values() {
             Ok(values) => (values, None),
@@ -291,9 +335,13 @@ impl Service {
                 Some(format!("{error:#}")),
             ),
         };
+        let used = |server: &McpServer| match server.project {
+            true => !(server.shadowed && allowed.has(&server.name)),
+            false => allowed.has(&server.name),
+        };
         servers
             .into_iter()
-            .filter(|server| !server.shadowed && !server.server.disabled)
+            .filter(|server| used(server) && !server.server.disabled)
             .map(|server| {
                 let dir = match workspace {
                     Some(workspace) if server.project => workspace.to_owned(),

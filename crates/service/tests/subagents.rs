@@ -28,7 +28,7 @@ fn theirs<'a>(events: &[&'a Event], id: &str) -> Vec<&'a Event> {
 /// its work ended.
 fn reports<'a>(events: &[&'a Event], id: &str) -> Vec<&'a str> {
     let reports = events.iter().filter_map(|event| match event {
-        Event::Reported { call_id, text } if call_id == id => Some(text.as_str()),
+        Event::Reported { call_id, text, .. } if call_id == id => Some(text.as_str()),
         _ => None,
     });
     reports.collect()

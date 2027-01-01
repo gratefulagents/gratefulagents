@@ -345,6 +345,7 @@ impl Host {
                 effort: effort.as_deref(),
                 prompt: &message,
                 background: String::new(),
+                project: None,
             };
             inner.db.window_turn(run.as_deref(), new).await
         };

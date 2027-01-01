@@ -55,8 +55,14 @@ impl Notices {
     }
 
     /// The runs in `list` that the user is to hear about now, if they are
-    /// `away` from the app, and what of each.
-    pub fn listed<'a>(&mut self, list: &'a [Listed], away: bool) -> Vec<(&'a Listed, News)> {
+    /// `away` from the app, and what of each. The end of one that `reports` is
+    /// for the conversation that gave it work, and they hear of that.
+    pub fn listed<'a>(
+        &mut self,
+        list: &'a [Listed],
+        away: bool,
+        reports: impl Fn(&Listed) -> bool,
+    ) -> Vec<(&'a Listed, News)> {
         let unread = list.iter().filter(|run| run.unread);
         self.unread = unread.map(|run| run.id.clone()).collect();
         let mut news = Vec::new();
@@ -64,6 +70,7 @@ impl Notices {
             let now = (run.status.into(), run.asks);
             let before = self.seen.insert(run.id.clone(), now);
             let what = before.and_then(|before| News::of(before, now));
+            let what = what.filter(|what| !what.is_reported() || !reports(run));
             if let Some(what) = what.filter(|_| self.on && away) {
                 self.unseen.retain(|id| *id != run.id);
                 self.unseen.push(run.id.clone());
@@ -122,7 +129,14 @@ impl crate::app::App {
     /// the Dock.
     pub(crate) fn notice(&mut self, list: &[Listed], window: &Window, cx: &mut App) {
         let away = !window.is_window_active();
-        for (run, news) in self.notices.listed(list, away) {
+        let projects = &self.projects;
+        let reports = |run: &Listed| {
+            let lead = projects
+                .conversation_of(run, list)
+                .filter(|_| run.delegated);
+            lead.is_some_and(|lead| api::Status::from(lead.status).goes_on())
+        };
+        for (run, news) in self.notices.listed(list, away, reports) {
             window.request_attention();
             tell(run, news, self.runs.service(), cx);
         }
@@ -300,6 +314,8 @@ mod tests {
             folder: None,
             repository: None,
             coordinator: false,
+            project: None,
+            delegated: false,
             workspace: None,
             worktree: None,
             model: String::new(),
@@ -315,7 +331,7 @@ mod tests {
     }
 
     fn told(notices: &mut Notices, list: &[Listed], away: bool) -> Vec<(String, News)> {
-        let news = notices.listed(list, away);
+        let news = notices.listed(list, away, |run| run.delegated);
         news.into_iter()
             .map(|(run, news)| (run.title.clone(), news))
             .collect()
@@ -386,6 +402,28 @@ mod tests {
         assert!(!later.on);
         told(&mut later, &again, true);
         assert!(told(&mut later, &asked, true).is_empty());
+    }
+
+    #[test]
+    fn a_worker_of_a_conversation_is_news_only_when_it_asks_or_was_cut_off() {
+        let home = tempfile::tempdir().unwrap();
+        let mut notices = Notices::new(home.path());
+        let worker = |status| {
+            [Listed {
+                delegated: true,
+                ..run("a", Place::Here, status)
+            }]
+        };
+        for (now, news) in [
+            (Status::Done, None),
+            (Status::Failed, None),
+            (Status::Asking, Some(News::Asks)),
+            (Status::Interrupted, Some(News::Interrupted)),
+        ] {
+            told(&mut notices, &worker(Status::Running), true);
+            let heard = told(&mut notices, &worker(now), true);
+            assert_eq!(heard.first().map(|(_, news)| *news), news, "{now:?}");
+        }
     }
 
     #[test]

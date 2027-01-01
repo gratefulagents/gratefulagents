@@ -107,7 +107,7 @@ pub mod work;
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, Sender};
+use runner_core::event::{Answer, Answerer, Event, Image, Live, Outcome, Sender, is_report};
 use runner_core::github::GitHub;
 use runner_core::picture::{MAX_IMAGES, Picture};
 use serde::{Deserialize, Serialize};
@@ -147,6 +147,14 @@ pub struct Run {
     /// Assigned at creation, never by changing a run's title or setup.
     #[serde(default)]
     pub coordinator: bool,
+    /// The project it was started for, where its repository doesn't say: one
+    /// without a repository, or a project's conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Whether its last task came from the project's conversation, which hears
+    /// how it ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delegated: bool,
     /// A Git repository by its https URL, or empty with `branch` when the
     /// run starts in an empty workspace.
     pub repo: String,
@@ -216,6 +224,13 @@ impl Status {
             Self::Done => None,
         }
     }
+
+    /// Whether a project's conversation that is like this goes on with how the
+    /// work it gave a run ended. One that was stopped or failed waits for the
+    /// user.
+    pub fn goes_on(self) -> bool {
+        matches!(self, Self::Running | Self::Asking | Self::Done)
+    }
 }
 
 /// What the user is to hear of a run.
@@ -246,6 +261,12 @@ impl News {
             // The user stopped or moved it, or it is still at work.
             Status::Asking | Status::Stopped | Status::Moved | Status::Running => None,
         }
+    }
+
+    /// Whether the conversation that gave a run its work tells the user this.
+    /// What a run asks or was cut off at, they hear from the run itself.
+    pub fn is_reported(self) -> bool {
+        matches!(self, Self::Done | Self::Failed | Self::Limit)
     }
 
     pub fn words(self) -> &'static str {
@@ -286,6 +307,9 @@ pub struct NewRun {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// The project it is for, if it has no repository to say so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 impl NewRun {
@@ -298,6 +322,7 @@ impl NewRun {
             images: Vec::new(),
             model: model.into(),
             effort: None,
+            project: None,
         }
     }
 
@@ -319,6 +344,9 @@ impl NewRun {
         }
         if !repo.is_empty() || !branch.is_empty() {
             check_place(repo, branch)?;
+            if self.project.is_some() {
+                return bad("A run on a repository is in the project of that.");
+            }
         }
         if self.prompt.trim().is_empty() && self.images.is_empty() {
             return bad("Say what you want done.");
@@ -690,6 +718,9 @@ pub struct Loaded {
     /// What the user set for the run's repository, if anything.
     #[serde(default)]
     pub environment: Option<Environment>,
+    /// The saved project it is in, by its id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     /// None without a repository, or on a server from before projects.
     #[serde(default)]
     pub project_notes: Option<runner_core::project::Notes>,
@@ -857,7 +888,7 @@ fn by_runner(event: &Event) -> bool {
             | Event::Browsed { .. }
             | Event::PlanLimit { .. }
             | Event::ToolResult { .. }
-            | Event::Reported { .. }
+            | Event::Reported { run: None, .. }
             | Event::CommandOutput { .. }
             | Event::CommandEnded { .. }
             | Event::Answered {
@@ -867,7 +898,8 @@ fn by_runner(event: &Event) -> bool {
     )
 }
 
-/// Whether `event` is one the user sends, which waits as an input.
+/// Whether `event` is one the user sends, or how another run ended, which waits
+/// as an input.
 pub fn is_input(event: &Event) -> bool {
     matches!(
         event,
@@ -880,7 +912,7 @@ pub fn is_input(event: &Event) -> bool {
                 from: Sender::User,
                 ..
             }
-    )
+    ) || is_report(event)
 }
 
 /// The reply to a [`Save`].

@@ -95,6 +95,11 @@ impl Gist {
                 self.redone += 1;
                 None
             }
+            Event::Reported {
+                text,
+                run: Some(run),
+                ..
+            } => Some(line(&Line::reported(run, text).0, State::Done)),
             Event::Subagent { .. } | Event::Reported { .. } | Event::Moved { .. } => None,
         };
         let gist = quoted(&gist?);

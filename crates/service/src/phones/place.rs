@@ -1,6 +1,6 @@
 //! The runs on this Mac, as far as a phone may reach into them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::{Future, ready};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -9,10 +9,10 @@ use std::time::Duration;
 use anyhow::{Context as _, ensure};
 use api::automation::{self, Repeat, Spec, Target};
 use api::{Code, Error, Result, Update};
-use futures_util::TryStreamExt as _;
 use futures_util::future::join_all;
+use futures_util::{StreamExt as _, TryStreamExt as _, stream};
 use remote::{
-    Automation, COOKIE, Commit, Decision, Folder, Gist, Models, NewRun, Place, Project, Push,
+    Automation, COOKIE, Commit, Decision, Folder, Gist, Models, NewRun, Pin, Place, Project, Push,
     Shipping, Subscription, ToCommit, ToPush, Undoing, digest, not_paired, only_in_app,
 };
 use runner_core::changes::Changes;
@@ -20,11 +20,12 @@ use runner_core::event::{Answer, Event};
 use runner_core::github::SITE;
 use runner_core::model::{self, Allowance};
 use runner_core::picture::{Message, Picture};
+use runner_core::project::{self, Listing};
 use runner_core::sandbox::REMOTE_PORTS;
 use runner_core::told::subagents::Subagents;
 use runner_core::tools::visible;
 use runner_core::words::sentence;
-use runner_core::{ByProvider, Provider, project};
+use runner_core::{ByProvider, Provider};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -32,6 +33,7 @@ use uuid::Uuid;
 
 use super::State;
 use crate::db::{self, Db, now};
+use crate::project::is_in;
 use crate::ship::CHANGED;
 use crate::worktree::{Source, can_copy, soon};
 use crate::{Run, Service, Start, Status, Worktree, checked, committed, lock, stayed};
@@ -40,7 +42,8 @@ use crate::{Run, Service, Start, Status, Worktree, checked, committed, lock, sta
 const NOTED: Duration = Duration::from_secs(60);
 /// How long a phone waits for the models to be listed.
 const LISTING: Duration = Duration::from_secs(5);
-/// How many folders a phone can choose from.
+/// How many of the folders used last a phone can choose from, beside those of
+/// projects, and how many are looked at at once.
 const FOLDERS: usize = 20;
 /// Of how many runs, the latest, it is told what each does or said last.
 const SAY: usize = 100;
@@ -153,13 +156,15 @@ impl Runs {
         Err(Error::new(Code::SignedOut, message))
     }
 
-    /// Start `new` in `folder`, in a copy of that as it is now, or in none.
+    /// Start `new` in `folder`, in a copy of that as it is now, or in none. A
+    /// folder says by itself which project it is in.
     async fn begin(&self, folder: Option<&Path>, new: NewRun) -> anyhow::Result<()> {
         let prompt = checked(folder, new.prompt)?;
         let model = new.model.trim().to_owned();
         ensure!(!model.is_empty(), "choose a model");
         let effort = self.service.effort_with(&model, new.effort.as_deref());
         let plain = folder.is_none();
+        let project = new.project.filter(|_| plain);
         let create = move |service: Service, workspace: String, worktree: Option<Worktree>| async move {
             let new = db::NewRun {
                 id: new.id,
@@ -170,6 +175,7 @@ impl Runs {
                 effort: effort.as_deref(),
                 prompt: &prompt,
                 background: String::new(),
+                project: project.as_deref(),
             };
             service.0.db.create(new).await
         };
@@ -225,13 +231,24 @@ impl Place for Runs {
         let listed = move |runs: Vec<Run>| {
             let (service, gists) = (service.clone(), gists.clone());
             async move {
+                // Most have a folder, and no conversation gave them work.
+                let projects = match runs.iter().any(|run| run.project.is_some()) {
+                    true => service.projects().await.unwrap_or_default(),
+                    false => Vec::new(),
+                };
+                let goes_on = |run: &&Run| api::Status::from(run.status).goes_on();
+                let steered = runs.iter().filter(|run| run.coordinator).filter(goes_on);
+                let steered: HashSet<_> = steered.filter_map(|run| run.project.clone()).collect();
                 let mut listed = Vec::new();
                 for (at, run) in runs.into_iter().enumerate() {
                     let says = match at < SAY {
                         true => gists.of(&run, &service.0.db).await,
                         false => None,
                     };
-                    listed.push(told(run, says));
+                    let mut projects = projects.iter();
+                    let project = projects.find(|p| is_in(&run, &p.id, &p.workspaces));
+                    let steers = project.is_some_and(|project| steered.contains(&project.id));
+                    listed.push(told(run, says, project, steers));
                 }
                 listed
             }
@@ -282,9 +299,10 @@ impl Place for Runs {
 
     async fn folders(&self) -> Result<Vec<Folder>> {
         let runs = self.service.0.db.runs().await.map_err(failed)?;
-        let last = used(&runs).into_iter().enumerate();
-        let last = last.filter(|(at, folder)| *at < FOLDERS || folder.is_none());
-        let found = join_all(last.map(|(_, folder)| look(folder, &runs))).await;
+        let projects = self.service.projects().await.map_err(failed)?;
+        let offered = offered(&runs, &projects).into_iter();
+        let looks: Vec<_> = offered.map(|folder| look(folder, &runs)).collect();
+        let found: Vec<_> = stream::iter(looks).buffered(FOLDERS).collect().await;
         Ok(found.into_iter().flatten().collect())
     }
 
@@ -297,12 +315,18 @@ impl Place for Runs {
         }
         self.require_sign_in(&new.model).await?;
         let runs = self.service.0.db.runs().await.map_err(failed)?;
-        let mut folders = used(&runs).into_iter();
+        let projects = self.service.projects().await.map_err(failed)?;
+        let own = owned(&projects).into_iter().map(Some);
+        let mut folders = used(&runs).into_iter().chain(own);
         let folder = folders.find(|folder| folder.map(short) == new.folder);
         let folder = folder.ok_or_else(|| {
-            let message = "No run worked in that folder before. Start the first one on your Mac.";
+            let message = "No run worked in that folder before, and it is in no project. \
+                           Start the first one on your Mac.";
             Error::new(Code::Forbidden, message)
         })?;
+        if let Some(project) = new.project.as_deref().filter(|_| folder.is_none()) {
+            self.service.project_by_id(project).await.map_err(refused)?;
+        }
         let new = NewRun {
             id: id.clone(),
             ..new
@@ -538,7 +562,8 @@ impl Place for Runs {
     async fn projects(&self) -> Result<Vec<Project>> {
         let runs = self.service.0.db.runs().await.map_err(failed)?;
         let mut projects = Vec::new();
-        for listed in self.service.projects().await.map_err(failed)? {
+        let all = self.service.projects().await.map_err(failed)?;
+        for listed in all.into_iter().filter(|project| !project.archived) {
             let project = self.service.project_by_id(&listed.id).await;
             projects.push(shared(listed.id, project.map_err(failed)?, &runs));
         }
@@ -547,7 +572,9 @@ impl Place for Runs {
 
     async fn automations(&self) -> Result<Vec<Automation>> {
         let all = self.service.automations().await.map_err(failed)?;
-        Ok(all.into_iter().map(scheduled).collect())
+        let projects = self.service.projects().await.map_err(failed)?;
+        let told = |automation| scheduled(automation, &projects);
+        Ok(all.into_iter().map(told).collect())
     }
 
     async fn change_automation(&self, change: automation::Change) -> Result<()> {
@@ -646,14 +673,20 @@ impl Place for Runs {
     }
 }
 
-/// `run` as a phone is told of it, which `says` this.
-fn told(run: Run, says: Option<String>) -> remote::Run {
+/// `run` as a phone is told of it, which `says` this. It is in `project`, if in
+/// any, which has a conversation at work or ready for it if that `steers` its
+/// runs.
+fn told(run: Run, says: Option<String>, project: Option<&Listing>, steers: bool) -> remote::Run {
+    // The conversation goes by the project's name already.
+    let project = project.filter(|_| !run.coordinator);
+    let project = project.map(|project| visible(&project.title()));
     remote::Run {
-        project: run.folder().map(name).unwrap_or_default(),
+        project: run.folder().map(name).or(project).unwrap_or_default(),
         folder: short(Path::new(&run.workspace)),
         status: run.status.into(),
         asks: run.status == Status::Asking || run.status == Status::Running && run.asks.is_some(),
         unread: run.unread && !at_work(&run),
+        reports: steers && run.delegated,
         says,
         id: run.id,
         title: run.title,
@@ -666,35 +699,34 @@ fn told(run: Run, says: Option<String>) -> remote::Run {
 }
 
 /// The project `id` as a phone is told of it, with those of `runs` that are in
-/// it.
+/// it, beside the one that steers them.
 fn shared(id: String, project: project::Project, runs: &[Run]) -> Project {
-    let folders = || project.workspaces.iter().map(|w| Path::new(&w.location));
-    let coordinator = project.coordinator.clone();
-    let inside = |run: &&Run| folders().any(|folder| run.folder() == Some(folder));
-    let others = |run: &&Run| Some(&run.id) != coordinator.as_ref();
-    let own = runs.iter().filter(inside).filter(others);
-    let decisions = project.notes.decisions.iter().map(|decision| Decision {
+    let folders = project.workspaces.iter().map(|w| Path::new(&w.location));
+    let inside = |run: &&Run| !run.coordinator && is_in(run, &id, &project.workspaces);
+    let runs = runs.iter().filter(inside).map(|run| run.id.clone());
+    let notes = &project.notes;
+    let decisions = notes.decisions.iter().map(|decision| Decision {
         text: visible(&decision.text),
         run: decision.run.clone(),
     });
+    let pins = notes.pins.iter().map(|pin| Pin {
+        to: visible(pin),
+        name: notes.labels.get(pin).map(|name| visible(name)),
+    });
     Project {
-        id,
-        // It has none of its own as long as it is only a folder's.
-        name: match project.name.trim() {
-            "" => folders().next().map(name).unwrap_or_default(),
-            name => visible(name),
-        },
-        folders: folders().map(short).collect(),
-        runs: own.map(|run| run.id.clone()).collect(),
-        brief: visible(&project.notes.brief),
+        name: visible(&project.title()),
+        folders: folders.map(short).collect(),
+        runs: runs.collect(),
+        brief: visible(&notes.brief),
         decisions: decisions.collect(),
-        pins: project.notes.pins.iter().map(|pin| visible(pin)).collect(),
-        coordinator,
+        pins: pins.collect(),
+        coordinator: project.coordinator.clone(),
+        id,
     }
 }
 
-/// `automation` as a phone is told of it.
-fn scheduled(automation: automation::Automation) -> Automation {
+/// `automation` as a phone is told of it. It may be for one of `projects`.
+fn scheduled(automation: automation::Automation, projects: &[Listing]) -> Automation {
     let Spec {
         name,
         prompt,
@@ -709,10 +741,14 @@ fn scheduled(automation: automation::Automation) -> Automation {
         every.push_str(&format!(", {timezone} time"));
     }
     let copy = matches!(target, Target::Worktree { .. });
+    let project = projects.iter().find(|project| target.is_in(project));
+    let project = project.map_or("a project".into(), |one| visible(&one.title()));
     let folder = match &target {
         Target::Folder { folder } | Target::Worktree { folder, .. } => {
             Some(short(Path::new(folder)))
         }
+        Target::InProject { .. } => Some(project),
+        Target::Project { .. } => Some(format!("The conversation of {project}")),
         Target::Empty | Target::Repository { .. } => None,
     };
     Automation {
@@ -726,6 +762,7 @@ fn scheduled(automation: automation::Automation) -> Automation {
         model,
         effort,
         next_at: automation.next_at,
+        rests: target.archived(projects).is_some(),
         problem: automation.last_error.map(|error| visible(&error)),
         recent: automation.recent,
     }
@@ -755,10 +792,11 @@ fn compare(shipping: &crate::Shipping) -> Option<String> {
 }
 
 /// The folders that `runs` worked in, each once, in their order. None stands
-/// for no folder, which there is in any case.
+/// for no folder, which there is in any case. A conversation works nowhere.
 fn used(runs: &[Run]) -> Vec<Option<&Path>> {
     let mut folders = Vec::new();
-    for folder in runs.iter().map(Run::folder).chain([None]) {
+    let work = runs.iter().filter(|run| !run.coordinator);
+    for folder in work.map(Run::folder).chain([None]) {
         if !folders.contains(&folder) {
             folders.push(folder);
         }
@@ -766,8 +804,34 @@ fn used(runs: &[Run]) -> Vec<Option<&Path>> {
     folders
 }
 
-/// What a phone is told of `folder`, which some of `runs` worked in, if it is
-/// still there.
+/// The folders to choose from, as [`used`]: the last few, and all that are in
+/// one of the `projects`. Where no run worked yet is last, as no folder is the
+/// usual one until one does.
+fn offered<'a>(runs: &'a [Run], projects: &'a [Listing]) -> Vec<Option<&'a Path>> {
+    let (used, own) = (used(runs), owned(projects));
+    let is_own = |folder: &Path| own.contains(&folder);
+    let last = used.iter().copied().enumerate();
+    let last = last.filter(|(at, folder)| *at < FOLDERS || folder.is_none_or(is_own));
+    let new = own.iter().copied().map(Some);
+    let new = new.filter(|folder| !used.contains(folder));
+    last.map(|(_, folder)| folder).chain(new).collect()
+}
+
+/// The folders that the user gave to the `projects` in use, each once.
+fn owned(projects: &[Listing]) -> Vec<&Path> {
+    let mut folders = Vec::new();
+    let active = projects.iter().filter(|project| !project.archived);
+    for workspace in active.flat_map(|project| &project.workspaces) {
+        let folder = Path::new(&workspace.location);
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    folders
+}
+
+/// What a phone is told of `folder`, which some of `runs` may have worked in,
+/// if it is still there.
 async fn look(folder: Option<&Path>, runs: &[Run]) -> Option<Folder> {
     let Some(folder) = folder else {
         return Some(Folder::none());
@@ -776,7 +840,7 @@ async fn look(folder: Option<&Path>, runs: &[Run]) -> Option<Folder> {
     there?.ok().filter(|there| there.is_dir())?;
     // Their ids are in the order they were started.
     let here = runs.iter().filter(|run| run.folder() == Some(folder));
-    let last = here.max_by(|one, other| one.id.cmp(&other.id))?;
+    let last = here.max_by(|one, other| one.id.cmp(&other.id));
     let shares = |run: &Run| {
         // One can be in a part of what the other has.
         let inside = |other: &Path| other.starts_with(folder) || folder.starts_with(other);
@@ -786,7 +850,7 @@ async fn look(folder: Option<&Path>, runs: &[Run]) -> Option<Folder> {
         name: name(folder),
         path: Some(short(folder)),
         copies,
-        copy: copies && last.worktree.is_some(),
+        copy: copies && last.is_some_and(|last| last.worktree.is_some()),
         busy: runs.iter().any(shares),
     })
 }

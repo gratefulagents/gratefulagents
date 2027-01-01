@@ -76,6 +76,9 @@ const SETTLED: Duration = Duration::from_secs(1);
 /// What one that is older than the app says to what is new in it, so this
 /// stays as it is.
 const UNKNOWN: &str = "The gratefulagents background process does not know that request.";
+/// And what the user is told then.
+pub(crate) const UPDATING: &str = "Runs from before gratefulagents was updated are still at work. \
+                                   This is ready once they are done.";
 /// Only this answer means the agent definitely did not start. Never retry a
 /// launch just because the connection went away.
 const RESTARTING: &str = "The background process lost its connection to macOS. It needs to restart \
@@ -119,6 +122,9 @@ enum Request {
     CheckProjects,
     /// And only one that asks which folder a worker is for may have several.
     CheckWorkspaces,
+    /// And only one that finds the project of a conversation without a folder
+    /// may start that.
+    CheckConversations,
     /// The app changed the run in the database.
     Changed {
         run: String,
@@ -619,7 +625,7 @@ impl Host {
                     service.0.connection.watch(self.lost);
                 }
             }
-            Request::CheckProjects | Request::CheckWorkspaces => {}
+            Request::CheckProjects | Request::CheckWorkspaces | Request::CheckConversations => {}
             Request::Launch { run, stopped } => {
                 // Unless it is no longer running, which would be the app's
                 // mistake.
@@ -650,10 +656,7 @@ impl Host {
             Request::Slack { request } => {
                 let reply = match &self.slack {
                     Some(manager) => manager.handle(request).await,
-                    None if matches!(request, crate::slack::Request::Status) => {
-                        Ok(serde_json::to_value(api::slack::Status::default())?)
-                    }
-                    None => Err(crate::slack::unavailable()),
+                    None => request.unkept(),
                 };
                 return Ok(serde_json::to_value(reply)?);
             }
@@ -815,8 +818,17 @@ impl Background {
         exchange(self.0.connect().await?, &request).await
     }
 
+    /// As [`Self::ask`], for what one from before may not know.
+    async fn ask_new(&self, request: Request) -> Result<Value> {
+        let answer = self.ask(request).await;
+        answer.map_err(|error| match error.to_string() == UNKNOWN {
+            true => anyhow!(UPDATING),
+            false => error,
+        })
+    }
+
     pub(crate) async fn slack(&self, request: crate::slack::Request) -> Result<Value> {
-        self.ask(Request::Slack { request }).await
+        self.ask_new(Request::Slack { request }).await
     }
 
     pub(crate) async fn automation(&self, change: api::automation::Change) -> Result<()> {
@@ -828,26 +840,13 @@ impl Background {
     }
 
     // An older helper finishing its runs would otherwise accept Launch and
-    // give this conversation all the tools of an ordinary run.
+    // give this conversation all the tools of an ordinary run, or no project.
     pub(crate) async fn check_projects(&self) -> Result<()> {
-        self.ask(Request::CheckProjects).await.map(drop).map_err(|error| {
-            if error.to_string() == UNKNOWN {
-                anyhow!("Wait for runs from before the update to finish before starting the project conversation.")
-            } else {
-                error
-            }
-        })
+        self.ask_new(Request::CheckConversations).await.map(drop)
     }
 
     pub(crate) async fn phones(&self, request: crate::phones::Request) -> Result<Value> {
-        let answer = self.ask(Request::Phones { request }).await;
-        answer.map_err(|error| match error.to_string() == UNKNOWN {
-            true => anyhow!(
-                "Runs from before gratefulagents was updated are still at work. This is ready once \
-                 they are done."
-            ),
-            false => error,
-        })
+        self.ask_new(Request::Phones { request }).await
     }
 
     // An older one still knows only the conversation's own folder, and would

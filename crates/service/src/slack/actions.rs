@@ -64,7 +64,10 @@ impl Local {
                         .bind(&self.key).bind(value.parse::<i64>()?).fetch_optional(self.pool()).await?,
                     "refresh" => Some("home".into()),
                     "new" => Some(key.clone()),
-                    _ => self.link(value.split(':').next().unwrap_or_default()).await?.map(|l|format!("{}:{}",l.channel,l.thread)),
+                    _ => match value.split(':').next().unwrap_or_default() {
+                        id if self.lead().await?.as_deref() == Some(id) => Some(self.lead_lane()),
+                        id => self.link(id).await?.map(|l| format!("{}:{}", l.channel, l.thread)),
+                    },
                 };
                 if let Some(lane) = lane {
                     self.enqueue(&key, &lane, &body).await?;
@@ -285,7 +288,13 @@ impl Local {
         let drafts:i64=sqlx::query_scalar("SELECT count(*) FROM slack_drafts d JOIN slack_runs s USING(run_id)
             WHERE s.installation=? AND d.resolved IS NULL AND s.channel=d.channel AND s.thread=d.thread")
             .bind(&self.key).fetch_one(self.pool()).await?;
-        let view = views::home(&self.aliases(), self.base(), &runs, drafts);
+        let view = views::home(
+            &self.aliases(),
+            self.base(),
+            self.kit_project(),
+            &runs,
+            drafts,
+        );
         self.web
             .call("views.publish", json!({"user_id":self.owner,"view":view}))
             .await?;
@@ -357,7 +366,9 @@ impl Local {
                     format!("{:?}", run.status)
                 };
                 let prs = self.summary(&run.id).await?;
-                let target = if run.repo.is_empty() {
+                let target = if run.coordinator {
+                    "Project conversation".into()
+                } else if run.repo.is_empty() {
                     "No repository selected".into()
                 } else {
                     format!("{} · {}", escaped(&run.repo), escaped(&run.branch))
@@ -418,7 +429,10 @@ impl Local {
 
     pub(super) async fn attach(&self, id: i64, thread: &str, target: &str) -> Result<()> {
         if self.repos.is_empty() {
-            return self.dm("To link a worktree, first choose its repository in Slack settings on your Mac.").await;
+            return self.dm(match self.project {
+                Some(_) => "To link a worktree, first add its folder to the project on your Mac.",
+                None => "To link a worktree, first choose its repository in Slack settings on your Mac.",
+            }).await;
         }
         let target = target.trim_matches('`');
         if Uuid::parse_str(target).is_err()

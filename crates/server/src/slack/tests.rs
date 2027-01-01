@@ -4,6 +4,7 @@
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
+mod projects;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,9 +20,10 @@ use axum::response::Response;
 use futures_util::{SinkExt, TryStreamExt};
 use runner_core::Provider;
 use runner_core::event::{Event, Outcome};
+use runner_core::project::Organize;
 use serde_json::{Value, json};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 use uuid::Uuid;
 
@@ -31,6 +33,9 @@ use crate::{Config, FakeReviews, PgServer, Pods, TokenKey, lock};
 
 type Socket = WebSocketStream<TcpStream>;
 
+/// The id of a second app in the workspace, which has a DM of its own.
+const OTHER: &str = "A9";
+
 pub(super) struct Fixture {
     pub(super) server: PgServer,
     pub(super) settings: Settings,
@@ -38,6 +43,7 @@ pub(super) struct Fixture {
     external: Arc<AtomicBool>,
     fail_once: Arc<Mutex<Option<(&'static str, u16)>>>,
     socket: TcpListener,
+    other: TcpListener,
     web: tokio::task::JoinHandle<()>,
     database: common::Database,
 }
@@ -85,6 +91,8 @@ impl Fixture {
     pub(super) async fn new() -> Result<Self> {
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}/socket", socket.local_addr()?);
+        let other = TcpListener::bind("127.0.0.1:0").await?;
+        let others = format!("ws://{}/socket", other.local_addr()?);
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let mut web = Web::new("xapp-fake".into(), "xoxb-fake".into(), None)?;
         web.base = format!("http://{}", listener.local_addr()?);
@@ -96,16 +104,23 @@ impl Fixture {
         let fail = fail_once.clone();
         let app = Router::new().fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
             let method = uri.path().trim_start_matches('/');
+            let given = headers.get("authorization").and_then(|h| h.to_str().ok()).unwrap_or_default();
+            let (app, bot, bot_user, im, url) = if given.ends_with("-other") {
+                (OTHER, "B9", "UB9", "D9", &others)
+            } else {
+                ("A1", "B1", "UB", "D1", &url)
+            };
+            let given = given.trim_end_matches("-other");
             let expected = match method {
                 "apps.connections.open" | "apps.event.authorizations.list" => "Bearer xapp-fake",
                 "assistant.search.context" | "mcp" => "Bearer xoxp-fake",
-                "auth.test" if headers.get("authorization").is_some_and(|h|h=="Bearer xoxp-fake") => "Bearer xoxp-fake",
+                "auth.test" if given == "Bearer xoxp-fake" => given,
                 _ => "Bearer xoxb-fake",
             };
             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
             let mut calls = lock(&recorded);
             let ts = format!("90.{:06}", calls.len());
-            let reply = if headers.get("authorization").is_none_or(|v| v != expected) {
+            let reply = if given != expected {
                 json!({"ok": false})
             } else {
                 match method {
@@ -117,13 +132,13 @@ impl Fixture {
                     "conversations.history" => json!({"ok":true,"messages":[
                         {"user":"U2","text":"look into timeout"}, {"user":"U3","text":"!aside not context"}
                     ]}),
-                    "auth.test" => json!({"ok":true,"team_id":"T1","team":"Example","user_id":"UB","bot_id":"B1"}),
+                    "auth.test" => json!({"ok":true,"team_id":"T1","team":"Example","user_id":bot_user,"bot_id":bot}),
                     "users.info" => json!({"ok":true,"user":{"id":"U1","team_id":"T1","deleted":false,"is_bot":false,"real_name":"Alex"}}),
                     "users.list" => json!({"ok":true,"members":[{"id":"U1","team_id":"T1","is_bot":false,"real_name":"Alex"}]}),
                     "users.conversations" => json!({"ok":true,"channels":[{"id":"C1","name":"general","is_private":false,"is_ext_shared":false}]}),
-                    "bots.info" => json!({"ok":true,"bot":{"app_id":"A1"}}),
+                    "bots.info" => json!({"ok":true,"bot":{"app_id":app}}),
                     "conversations.open" if body["users"] == "U1" => {
-                        json!({"ok":true,"channel":{"id":"D1"}})
+                        json!({"ok":true,"channel":{"id":im}})
                     }
                     "apps.connections.open" => json!({"ok":true,"url":url}),
                     "conversations.replies" => json!({"ok":true,"messages":[]}),
@@ -165,6 +180,7 @@ impl Fixture {
             direct: false,
             draft_runs: false,
             code: false,
+            conversation: false,
             idle_minutes: 60,
         };
         let settings = Settings {
@@ -172,6 +188,7 @@ impl Fixture {
             seal: Arc::new(Sealer::new(&TokenKey::from_base64(common::KEY)?)?),
             config,
             version: 0,
+            project: None,
         };
         let web = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Ok(Self {
@@ -181,6 +198,7 @@ impl Fixture {
             external,
             fail_once,
             socket,
+            other,
             web,
             database,
         })
@@ -249,17 +267,30 @@ impl Fixture {
     }
 
     async fn hello(&self, app: &str) -> Result<Socket> {
-        let (stream, _) = self.socket.accept().await?;
+        let listener = if app == OTHER {
+            &self.other
+        } else {
+            &self.socket
+        };
+        let (stream, _) = listener.accept().await?;
         let mut socket = accept_async(stream).await?;
         let hello = json!({"type":"hello", "connection_info":{"app_id":app}});
         socket.send(Message::text(hello.to_string())).await?;
         Ok(socket)
     }
 
-    // A probe must close its own socket, never start listening on it.
     async fn probed<T>(&self, request: impl Future<Output = api::Result<T>>) -> Result<T> {
+        self.probed_by("A1", request).await
+    }
+
+    // A probe must close its own socket, never start listening on it.
+    async fn probed_by<T>(
+        &self,
+        app: &str,
+        request: impl Future<Output = api::Result<T>>,
+    ) -> Result<T> {
         let peer = async {
-            let mut socket = self.hello("A1").await?;
+            let mut socket = self.hello(app).await?;
             assert!(matches!(socket.try_next().await?, Some(Message::Close(_))));
             anyhow::Ok(())
         };
@@ -268,9 +299,13 @@ impl Fixture {
     }
 
     async fn live(&self, client: &Client) -> Result<Socket> {
-        let socket = self.hello("A1").await?;
+        self.live_for(client, None, "A1").await
+    }
+
+    async fn live_for(&self, client: &Client, project: Option<&str>, app: &str) -> Result<Socket> {
+        let socket = self.hello(app).await?;
         common::eventually("Slack connected", || async {
-            client.slack().await.unwrap().connected
+            client.slack(project).await.unwrap().connected
         })
         .await;
         Ok(socket)
@@ -952,7 +987,7 @@ async fn personal_slack_is_relayed_for_this_run_and_revision_only() -> Result<()
         assert!(pod.load().await?.setup.is_none());
         let mut update = test.update();
         update.tokens.user = "xoxp-fake".into();
-        let bot = test.probed(app.save_slack(&update)).await?;
+        let bot = test.probed(app.save_slack(None, &update)).await?;
         let first = test.live(&app).await?;
         assert_eq!(bot.personal, Some(false));
         assert!(
@@ -964,7 +999,7 @@ async fn personal_slack_is_relayed_for_this_run_and_revision_only() -> Result<()
             personal: Some("xoxp-fake".into()),
             ..Default::default()
         };
-        let saved = app.save_slack(&update).await?;
+        let saved = app.save_slack(None, &update).await?;
         closed(first).await?;
         let socket = test.live(&app).await?;
         assert!(saved.has_user_token && saved.personal == Some(true));
@@ -1017,7 +1052,7 @@ async fn personal_slack_is_relayed_for_this_run_and_revision_only() -> Result<()
             assert_eq!(post(&runner, &name).await?.status().is_success(), allowed);
             sqlx::query("DELETE FROM slack_runs WHERE run_id=$1").bind(id).execute(&test.server.0.pool).await?;
         }
-        app.delete_slack(saved.version).await?;
+        app.delete_slack(None, saved.version).await?;
         closed(socket).await?;
         assert!(!post(&runner, &name).await?.status().is_success());
         assert_eq!(test.calls("mcp").len(), 2);
@@ -1032,7 +1067,7 @@ async fn personal_slack_only_accepts_the_owner_even_with_a_previous_teammate_lis
     timeout(Duration::from_secs(30), async {
         let app = test.client().await?;
         let mut update = test.update();
-        let bot = test.probed(app.save_slack(&update)).await?;
+        let bot = test.probed(app.save_slack(None, &update)).await?;
         let first = test.live(&app).await?;
         assert!(bot.config.unwrap().commanders.contains(&"U2".into()));
         update.version = bot.version;
@@ -1040,7 +1075,7 @@ async fn personal_slack_only_accepts_the_owner_even_with_a_previous_teammate_lis
             personal: Some("xoxp-fake".into()),
             ..Tokens::default()
         };
-        let signed = app.save_slack(&update).await?;
+        let signed = app.save_slack(None, &update).await?;
         closed(first).await?;
         let mut socket = test.live(&app).await?;
         assert!(signed.config.as_ref().unwrap().commanders.is_empty());
@@ -1084,11 +1119,11 @@ async fn personal_slack_only_accepts_the_owner_even_with_a_previous_teammate_lis
         // An older client still has U2 in its copy of the settings.
         update.version = signed.version;
         update.tokens.personal = Some(String::new());
-        let signed_out = app.save_slack(&update).await?;
+        let signed_out = app.save_slack(None, &update).await?;
         closed(socket).await?;
         assert_eq!(signed_out.personal, Some(false));
         assert!(signed_out.config.unwrap().commanders.is_empty());
-        app.delete_slack(signed_out.version).await?;
+        app.delete_slack(None, signed_out.version).await?;
         Ok(())
     })
     .await?
@@ -1131,7 +1166,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
             lists_people: true,
             ..Status::default()
         };
-        assert_eq!(client.slack().await?, none);
+        assert_eq!(client.slack(None).await?, none);
         let mut update = test.update();
         update.tokens.user = "xoxp-fake".into();
         update.config.repos.clear();
@@ -1140,12 +1175,12 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
             owner: String::new(),
             tokens: update.tokens.clone(),
         };
-        let checked = test.probed(client.check_slack(&probe)).await?;
+        let checked = test.probed(client.check_slack(None, &probe)).await?;
         assert_eq!(checked.people[0].id, "U1");
         assert!(checked.owner.is_empty());
         assert!(test.calls("conversations.open").is_empty());
         probe.owner.clone_from(&update.config.owner);
-        let checked = test.probed(client.check_slack(&probe)).await?;
+        let checked = test.probed(client.check_slack(None, &probe)).await?;
         assert_eq!(checked.team, "T1");
         assert_eq!(checked.workspace, "Example");
         assert_eq!(checked.owner, "U1");
@@ -1155,7 +1190,7 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         assert_eq!(checked.channels.len(), 1);
         assert_eq!(checked.channels[0].id, "C1");
         assert_eq!(checked.channels[0].name, "general");
-        assert_eq!(client.slack().await?, none);
+        assert_eq!(client.slack(None).await?, none);
         assert!(!test.stored().await?);
 
         let mut expected = Status {
@@ -1174,7 +1209,10 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
             bot_id: checked.bot_id,
             ..none.clone()
         };
-        assert_eq!(test.probed(client.save_slack(&update)).await?, expected);
+        assert_eq!(
+            test.probed(client.save_slack(None, &update)).await?,
+            expected
+        );
         let first = test.live(&client).await?;
         assert!(test.stored().await?);
         while test.calls("chat.postMessage").is_empty() {
@@ -1187,20 +1225,20 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         update.tokens = Tokens::default();
         expected.version += 1;
         expected.config = Some(update.config.clone());
-        assert_eq!(client.save_slack(&update).await?, expected);
+        assert_eq!(client.save_slack(None, &update).await?, expected);
         closed(first).await?;
         let second = test.live(&client).await?;
-        assert_eq!(code(client.save_slack(&update).await), Code::Conflict);
+        assert_eq!(code(client.save_slack(None, &update).await), Code::Conflict);
 
         update.version = expected.version;
         update.tokens.remove_user = true;
         expected.version += 1;
         expected.has_user_token = false;
-        assert_eq!(client.save_slack(&update).await?, expected);
+        assert_eq!(client.save_slack(None, &update).await?, expected);
         closed(second).await?;
         let last = test.live(&client).await?;
         expected.connected = true;
-        assert_eq!(client.slack().await?, expected);
+        assert_eq!(client.slack(None).await?, expected);
         // Only a new connection says hello, not each change to it.
         let [hello] = &test.calls("chat.postMessage")[..] else {
             anyhow::bail!("expected one welcome");
@@ -1208,14 +1246,14 @@ async fn slack_setup_checks_without_saving_then_edits_and_disconnects() -> Resul
         assert_eq!(hello["channel"], "D1");
         assert!(hello["text"].as_str().unwrap().contains("empty folder"));
 
-        let off = client.delete_slack(expected.version).await?;
+        let off = client.delete_slack(None, expected.version).await?;
         closed(last).await?;
         let version = expected.version + 1;
         assert_eq!(off, Status { version, ..none });
-        assert_eq!(client.slack().await?, off);
+        assert_eq!(client.slack(None).await?, off);
         assert!(!test.stored().await?);
         assert_eq!(
-            code(client.delete_slack(expected.version).await),
+            code(client.delete_slack(None, expected.version).await),
             Code::Conflict
         );
         Ok(())
@@ -1230,12 +1268,12 @@ async fn bot_only_setup_reconnects_and_rejected_edits_keep_the_listener() -> Res
         let client = test.client().await?;
         let mut update = test.update();
         update.config.branch = "stable".into();
-        let (bad, peer) = tokio::join!(client.save_slack(&update), test.hello("A2"));
+        let (bad, peer) = tokio::join!(client.save_slack(None, &update), test.hello("A2"));
         drop(peer?);
         assert_eq!(code(bad), Code::BadRequest);
         assert!(!test.stored().await?);
 
-        let mut saved = test.probed(client.save_slack(&update)).await?;
+        let mut saved = test.probed(client.save_slack(None, &update)).await?;
         assert!(!saved.has_user_token);
         let first = test.live(&client).await?;
         test.restart(None).await?;
@@ -1243,24 +1281,33 @@ async fn bot_only_setup_reconnects_and_rejected_edits_keep_the_listener() -> Res
         let client = test.client().await?;
         let mut socket = test.live(&client).await?;
         saved.connected = true;
-        assert_eq!(client.slack().await?, saved);
+        assert_eq!(client.slack(None).await?, saved);
 
         update.version = saved.version;
         assert_eq!(
-            code(client.delete_slack(saved.version - 1).await),
+            code(client.delete_slack(None, saved.version - 1).await),
             Code::Conflict
         );
         update.config.owner = "U4".into();
-        assert_eq!(code(client.save_slack(&update).await), Code::BadRequest);
+        assert_eq!(
+            code(client.save_slack(None, &update).await),
+            Code::BadRequest
+        );
         update.config.owner = "U1".into();
         update.config.branch = "other".into();
         update.tokens.bot = "xoxb-refused".into();
-        assert_eq!(code(client.save_slack(&update).await), Code::BadRequest);
+        assert_eq!(
+            code(client.save_slack(None, &update).await),
+            Code::BadRequest
+        );
         update.tokens = Tokens::default();
         test.external.store(true, Ordering::Relaxed);
-        assert_eq!(code(client.save_slack(&update).await), Code::BadRequest);
+        assert_eq!(
+            code(client.save_slack(None, &update).await),
+            Code::BadRequest
+        );
         test.external.store(false, Ordering::Relaxed);
-        assert_eq!(client.slack().await?, saved);
+        assert_eq!(client.slack(None).await?, saved);
 
         // A recent heartbeat alone wouldn't prove this same socket still works.
         let mut runs = client.watch_runs().await?;
@@ -1284,23 +1331,23 @@ async fn another_replica_can_edit_the_running_listener_without_starting_a_second
     timeout(Duration::from_secs(30), async {
         let client = test.client().await?;
         let mut update = test.update();
-        let saved = test.probed(client.save_slack(&update)).await?;
+        let saved = test.probed(client.save_slack(None, &update)).await?;
         let first = test.live(&client).await?;
         let other = open(&test.database, &test.settings.web.base, None).await?;
-        assert!(other.slack().await?.connected);
+        assert!(other.slack(None).await?.connected);
         update.version = saved.version;
         update.config.branch = "release".into();
         update.tokens = Tokens::default();
-        let changed = other.save_slack(update).await?;
+        let changed = other.save_slack(None, update).await?;
         closed(first).await?;
         let next = test.live(&client).await?;
-        assert_eq!(other.slack().await?, client.slack().await?);
-        assert_eq!(client.slack().await?.config.unwrap().branch, "release");
+        assert_eq!(other.slack(None).await?, client.slack(None).await?);
+        assert_eq!(client.slack(None).await?.config.unwrap().branch, "release");
         // One probe and exactly one listener per revision, across both servers.
         assert_eq!(test.calls("apps.connections.open").len(), 3);
-        client.delete_slack(changed.version).await?;
+        client.delete_slack(None, changed.version).await?;
         closed(next).await?;
-        assert!(other.slack().await?.config.is_none());
+        assert!(other.slack(None).await?.config.is_none());
         other.close();
         Ok(())
     })
@@ -1319,11 +1366,12 @@ async fn deployment_slack_can_be_checked_but_not_changed() -> Result<()> {
             seal: test.settings.seal.clone(),
             config: update.config.clone(),
             version: super::connection::MANAGED,
+            project: None,
         };
         test.restart(Some(managed)).await?;
         let client = test.client().await?;
         let _socket = test.live(&client).await?;
-        let status = client.slack().await?;
+        let status = client.slack(None).await?;
         assert!(status.managed && status.connected);
         assert_eq!(status.config.as_ref(), Some(&update.config));
         update.version = status.version;
@@ -1332,15 +1380,31 @@ async fn deployment_slack_can_be_checked_but_not_changed() -> Result<()> {
             owner: update.config.owner.clone(),
             tokens: Tokens::default(),
         };
-        assert_eq!(client.check_slack(&probe).await?.workspace, "Example");
+        assert_eq!(client.check_slack(None, &probe).await?.workspace, "Example");
         probe.tokens = update.tokens.clone();
-        assert_eq!(code(client.check_slack(&probe).await), Code::Forbidden);
-        assert_eq!(code(client.save_slack(&update).await), Code::Forbidden);
         assert_eq!(
-            code(client.delete_slack(status.version).await),
+            code(client.check_slack(None, &probe).await),
             Code::Forbidden
         );
-        assert_eq!(client.slack().await?, status);
+        assert_eq!(
+            code(client.save_slack(None, &update).await),
+            Code::Forbidden
+        );
+        assert_eq!(
+            code(client.delete_slack(None, status.version).await),
+            Code::Forbidden
+        );
+        let away = Organize::Create {
+            name: "Acme".into(),
+            workspace: None,
+        };
+        let away = api::slack::Move {
+            version: status.version,
+            from: None,
+            to: client.organize_project(&away).await?.id,
+        };
+        assert_eq!(code(client.move_slack(&away).await), Code::Forbidden);
+        assert_eq!(client.slack(None).await?, status);
         assert!(!test.stored().await?);
         Ok(())
     })

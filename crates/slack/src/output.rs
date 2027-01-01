@@ -4,17 +4,25 @@ use api::{Run, Status};
 use runner_core::event::{Event, ToolStatus};
 use serde_json::{Value, json};
 
-use crate::{Web, button, escaped, field, identifier, literal, sensitive};
+use crate::{Project, Web, button, escaped, field, identifier, literal, on_repository, sensitive};
 
 /// Open the owner's DM with a new connection, so that there is something to
 /// answer. A user ID instead of the DM's own can reach Slackbot's.
-pub async fn welcome(web: &Web, owner: &str, place: &str, repo: &str) -> anyhow::Result<()> {
+pub async fn welcome(
+    web: &Web,
+    owner: &str,
+    place: &str,
+    repo: &str,
+    project: Option<Project<'_>>,
+) -> anyhow::Result<()> {
     let dm = web
         .call("conversations.open", json!({"users":owner}))
         .await?;
     let dm = field(&dm["channel"], "id");
     anyhow::ensure!(identifier(dm, "D"), "Could not open the owner's Slack DM");
-    let start = if repo.is_empty() {
+    let start = if let Some(project) = project.filter(|p| p.conversation) {
+        project.hint().to_owned()
+    } else if repo.is_empty() {
         "Send me a task here. Each run starts in an empty folder. To work on a repository, ask me to clone it and include the URL.".into()
     } else {
         format!(
@@ -22,8 +30,13 @@ pub async fn welcome(web: &Web, owner: &str, place: &str, repo: &str) -> anyhow:
             escaped(repo)
         )
     };
+    let whose = project.map_or_else(String::new, |p| format!(" for *{}*", escaped(p.title)));
+    let more = match project {
+        Some(project) if !project.conversation => format!("\n{}", project.hint()),
+        _ => String::new(),
+    };
     let text = format!(
-        "gratefulagents is connected to your {place}. {start}\nReply in its thread to steer it. Send `!help` to see what else I can do."
+        "gratefulagents is connected to your {place}{whose}. {start}\nReply in its thread to steer it. Send `!help` to see what else I can do.{more}"
     );
     web.post(dm, "", &text, vec![]).await?;
     Ok(())
@@ -76,7 +89,7 @@ pub fn feedback(run: &Run, seq: i64, private: bool) -> Vec<Value> {
         "positive_button":{"text":literal("Helpful"),"value":format!("{}:{seq}:yes",run.id)},
         "negative_button":{"text":literal("Not helpful"),"value":format!("{}:{seq}:no",run.id)}}]}),
     ];
-    if private && run.repo.is_empty() {
+    if private && !on_repository(run) {
         blocks.push(json!({"type":"actions","elements":[button("resume","Follow up",&run.id)]}));
     } else if private {
         blocks.push(json!({"type":"actions","elements":[button("changes","Review changes",&run.id),button("resume","Follow up",&run.id),button("test","Run tests",&run.id),button("pr","Draft PR",&run.id)]}));
@@ -114,7 +127,7 @@ pub fn card(
         Status::Done => "Finished",
         _ => "Stopped",
     };
-    let heading = if private && !run.repo.is_empty() {
+    let heading = if private && on_repository(run) {
         format!(
             "{label}  ·  {} on {}",
             run.repo.trim_start_matches("https://github.com/"),
@@ -182,7 +195,7 @@ pub fn card(
             button("stop", "Stop", &run.id),
             button("resume", "Steer", &run.id),
         ];
-        if !run.repo.is_empty() {
+        if on_repository(run) {
             buttons.push(button("changes", "Review changes", &run.id));
         }
         blocks.push(json!({"type":"actions","elements":buttons}));
@@ -214,6 +227,20 @@ mod tests {
             feedback(&run, 1, true)[1]["elements"],
             json!([button("resume", "Follow up", "run")])
         );
+    }
+
+    #[test]
+    fn a_projects_conversation_has_no_changes_to_review_wherever_it_began() {
+        let run: Run = serde_json::from_value(json!({
+            "id":"run", "title":"Acme", "repo":"https://github.com/acme/web", "branch":"main",
+            "model":"gpt-test", "status":"running", "updated_at":0, "coordinator":true
+        }))
+        .unwrap();
+        let (heading, blocks) = card(&run, &[], true, false, run.status);
+        assert_eq!(heading, "gratefulagents  ·  Working");
+        for blocks in [blocks, feedback(&run, 1, true)] {
+            assert!(!json!(blocks).to_string().contains("changes"));
+        }
     }
 
     #[test]

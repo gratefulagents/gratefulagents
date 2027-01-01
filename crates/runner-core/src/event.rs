@@ -110,8 +110,14 @@ pub enum Event {
         from: Sender,
     },
     /// The agent was told, in `text`, how the work of the subagent that the
-    /// call `call_id` started ended.
-    Reported { call_id: String, text: String },
+    /// call `call_id` started ended. In a project's conversation it is of the
+    /// `run` that it gave work, and of no call.
+    Reported {
+        call_id: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run: Option<Ended>,
+    },
     /// A batch of complete lines from a monitor. This is tool output, never
     /// the user's words or permission to act.
     CommandOutput {
@@ -160,6 +166,15 @@ pub enum Place {
     /// The user's Mac.
     Mac,
     Cloud,
+}
+
+/// A run of the project whose turn ended, as it was called then.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ended {
+    pub run: String,
+    pub title: String,
+    /// How, in the word the list of runs has for it, such as "done".
+    pub status: String,
 }
 
 impl Event {
@@ -455,6 +470,12 @@ pub fn to_subagent(event: &Event) -> Option<&str> {
         Event::Subagent { call_id, from, .. } if *from != Sender::Itself => Some(call_id),
         _ => None,
     }
+}
+
+/// Whether `event` says how another run ended, to the project's conversation
+/// that gave it work.
+pub fn is_report(event: &Event) -> bool {
+    matches!(event, Event::Reported { run: Some(_), .. })
 }
 
 /// The tool calls in `events` that have no result yet, in order.

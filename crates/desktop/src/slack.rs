@@ -5,13 +5,15 @@ mod choices;
 mod editor;
 mod page;
 mod personal;
+mod scope;
 
 use std::time::Duration;
 
-use api::slack::{Check, Probe, Status, Update};
+use api::slack::{Check, Connection, Move, Probe, Status, Update};
 use gpui_kit::*;
 use service::Service;
 
+use crate::app::App as Main;
 use crate::cloud::{Cloud, Reach, State};
 use crate::github::Repos;
 use crate::manage::Models;
@@ -20,41 +22,130 @@ use editor::Editor;
 
 pub(crate) struct OpenCloud;
 
-enum Target {
+enum At {
     Mac(Service),
     Cloud(api::Client),
 }
 
+/// The Slack of a project there, or that of all other runs.
+struct Target {
+    at: At,
+    project: Option<String>,
+}
+
 impl Target {
     async fn status(&self) -> api::Result<Status> {
-        match self {
-            Self::Mac(service) => service.slack().await,
-            Self::Cloud(client) => client.slack().await,
+        let project = self.project.as_deref();
+        match &self.at {
+            At::Mac(service) => service.slack(project).await,
+            At::Cloud(client) => client.slack(project).await,
+        }
+    }
+
+    /// Every one that is set up there, if it can have more than one.
+    async fn all(&self) -> api::Result<Option<Vec<Connection>>> {
+        match &self.at {
+            At::Mac(service) => service.slack_connections().await,
+            At::Cloud(client) => match client.slack_connections().await {
+                // An older server has one.
+                Err(error) if error.code == api::Code::NotFound => Ok(None),
+                all => all.map(Some),
+            },
         }
     }
 
     async fn check(self, other: Other, app_id: String, request: Probe) -> api::Result<Check> {
-        let used = other.app_id().await;
+        let used = other.apps().await;
         separate(&used, &app_id, &request.tokens.app)?;
-        let check = match self {
-            Self::Mac(service) => service.check_slack(&request).await?,
-            Self::Cloud(client) => client.check_slack(&request).await?,
+        let project = self.project.as_deref();
+        let check = match self.at {
+            At::Mac(service) => service.check_slack(project, &request).await?,
+            At::Cloud(client) => client.check_slack(project, &request).await?,
         };
         separate(&used, &check.app_id, "")?;
         Ok(check)
+    }
+
+    async fn save(self, update: &Update) -> api::Result<Status> {
+        let project = self.project.as_deref();
+        match self.at {
+            At::Mac(service) => service.save_slack(project, update).await,
+            At::Cloud(client) => client.save_slack(project, update).await,
+        }
+    }
+
+    async fn disconnect(self, version: i64) -> api::Result<Status> {
+        let project = self.project.as_deref();
+        match self.at {
+            At::Mac(service) => service.delete_slack(project, version).await,
+            At::Cloud(client) => client.delete_slack(project, version).await,
+        }
+    }
+
+    async fn use_for(self, to: Option<String>, version: i64) -> api::Result<Status> {
+        let change = Move {
+            version,
+            from: self.project,
+            to,
+        };
+        match self.at {
+            At::Mac(service) => service.move_slack(&change).await,
+            At::Cloud(client) => client.move_slack(&change).await,
+        }
     }
 }
 
 #[derive(Default)]
 struct Snapshot {
+    /// The project whose own Slack this is, or none for all other runs.
+    project: Option<String>,
     status: Option<Status>,
+    /// Every one that is set up there, if it can have more than one.
+    all: Option<Vec<Connection>>,
     /// Dropped when something newer is known.
     reading: Option<Task<()>>,
     error: Option<SharedString>,
 }
 
-fn first_place(mac: Option<&Status>, cloud: Option<&Status>) -> Place {
-    if mac.is_none_or(|s| s.config.is_none()) && cloud.is_some_and(|s| s.config.is_some()) {
+impl Snapshot {
+    /// What is set up there, and the project that each is for.
+    fn set_up(&self) -> Vec<(&Option<String>, &Status)> {
+        match &self.all {
+            Some(all) => all.iter().map(|one| (&one.project, &one.status)).collect(),
+            None => {
+                let status = self.status.iter().filter(|s| s.config.is_some());
+                status.map(|status| (&self.project, status)).collect()
+            }
+        }
+    }
+
+    /// The apps used there, or only by all but what is shown.
+    fn apps(&self, others: bool) -> Vec<String> {
+        let mut all = self.set_up();
+        all.retain(|(project, _)| !others || **project != self.project);
+        all.into_iter().map(|(_, s)| s.app_id.clone()).collect()
+    }
+
+    /// Show what is now saved for `project`, in place of what it was before.
+    fn saved(&mut self, project: Option<String>, status: Status) {
+        if let Some(all) = &mut self.all {
+            all.retain(|one| one.project != self.project && one.project != project);
+            if status.config.is_some() {
+                all.push(Connection {
+                    project: project.clone(),
+                    status: status.clone(),
+                });
+            }
+        }
+        self.project = project;
+        self.status = Some(status);
+        self.reading = None;
+        self.error = None;
+    }
+}
+
+fn first_place(mac: &Snapshot, cloud: &Snapshot) -> Place {
+    if mac.set_up().is_empty() && !cloud.set_up().is_empty() {
         Place::Cloud
     } else {
         Place::Here
@@ -62,39 +153,49 @@ fn first_place(mac: Option<&Status>, cloud: Option<&Status>) -> Place {
 }
 
 // Check the other destination with a read only, never with the form's
-// credentials. Keep its last known app ID if it has gone offline.
+// credentials. Keep its last known app IDs if it has gone offline.
 struct Other {
     target: Option<Target>,
-    known: String,
+    known: Vec<String>,
+    /// Those of the selected destination, for anything but what is shown.
+    beside: Vec<String>,
 }
 
 impl Other {
-    async fn app_id(self) -> String {
-        if let Some(target) = self.target
-            && let Ok(Ok(status)) =
-                tokio::time::timeout(Duration::from_secs(4), target.status()).await
-        {
-            return configured_app(&status).to_owned();
-        }
-        self.known
+    async fn apps(self) -> Vec<String> {
+        let mut apps = self.beside;
+        apps.extend(match self.target {
+            Some(target) => {
+                let read = tokio::time::timeout(Duration::from_secs(4), read(&target)).await;
+                read.ok()
+                    .and_then(Result::ok)
+                    .map_or(self.known, |now| now.apps(false))
+            }
+            None => self.known,
+        });
+        apps
     }
 }
 
-fn configured_app(status: &Status) -> &str {
-    if status.config.is_some() {
-        &status.app_id
-    } else {
-        ""
-    }
+async fn read(target: &Target) -> api::Result<Snapshot> {
+    Ok(Snapshot {
+        project: target.project.clone(),
+        status: Some(target.status().await?),
+        all: target.all().await?,
+        ..Snapshot::default()
+    })
 }
 
-fn separate(other: &str, app_id: &str, token: &str) -> api::Result<()> {
+fn separate(used: &[String], app_id: &str, token: &str) -> api::Result<()> {
     // Some app tokens include the app ID. When possible, stop before even
     // opening a test socket. The ID Slack returns is the definitive check.
-    if !other.is_empty() && (other == app_id || token.split('-').any(|part| part == other)) {
+    let taken = |other: &String| {
+        !other.is_empty() && (other == app_id || token.split('-').any(|part| part == other))
+    };
+    if used.iter().any(taken) {
         return Err(api::Error::new(
             api::Code::BadRequest,
-            "This Slack app is already set up on the other destination. Disconnect it there first or use a different app.",
+            "This Slack app is already set up for something else. Disconnect it there first or use a different app.",
         ));
     }
     Ok(())
@@ -103,9 +204,19 @@ fn separate(other: &str, app_id: &str, token: &str) -> api::Result<()> {
 enum Reply {
     Tested(Check),
     Changed(Status),
+    Moved(Option<String>, Status),
+}
+
+/// What is to be confirmed.
+#[derive(Clone, PartialEq, Eq)]
+enum Asking {
+    Disconnect,
+    /// Use it for this project, or for all other runs.
+    Move(Option<String>),
 }
 
 pub(crate) struct Integrations {
+    main: WeakEntity<Main>,
     service: Service,
     state: State,
     repos: Entity<Repos>,
@@ -117,7 +228,7 @@ pub(crate) struct Integrations {
     personal: Option<personal::Form>,
     scroll: ScrollHandle,
     busy: bool,
-    confirming: bool,
+    confirming: Option<Asking>,
     note: Option<SharedString>,
     problem: Option<SharedString>,
     generation: u64,
@@ -128,6 +239,7 @@ impl EventEmitter<OpenCloud> for Integrations {}
 
 impl Integrations {
     pub(crate) fn new(
+        main: WeakEntity<Main>,
         service: Service,
         cloud: Cloud,
         repos: Entity<Repos>,
@@ -159,7 +271,7 @@ impl Integrations {
                         }
                         this.read(Place::Cloud, window, cx);
                         this.choose_first();
-                    } else if !this.busy && this.editor.is_none() && !this.confirming {
+                    } else if !this.busy && this.editor.is_none() && this.confirming.is_none() {
                         let reconnect = this.place() == Place::Cloud && (switched || back);
                         if reconnect || (this.problem.is_none() && this.current().error.is_none()) {
                             this.load(window, cx);
@@ -178,6 +290,7 @@ impl Integrations {
             }
         });
         Self {
+            main,
             service,
             state,
             repos,
@@ -189,7 +302,7 @@ impl Integrations {
             personal: None,
             scroll: ScrollHandle::new(),
             busy: false,
-            confirming: false,
+            confirming: None,
             problem: None,
             note: None,
             generation: 0,
@@ -203,11 +316,10 @@ impl Integrations {
         }
         let waiting = self.cloud.reading.is_some()
             || (self.state.server.is_some() && self.state.reach == Reach::Checking);
-        if !waiting || self.mac.status.as_ref().is_some_and(|s| s.config.is_some()) {
-            self.selected = Some(first_place(
-                self.mac.status.as_ref(),
-                self.cloud.status.as_ref(),
-            ));
+        if !waiting || !self.mac.set_up().is_empty() {
+            let place = first_place(&self.mac, &self.cloud);
+            self.selected = Some(place);
+            self.choose_set_up(place);
         }
     }
 
@@ -230,13 +342,17 @@ impl Integrations {
     }
 
     fn target(&self, place: Place) -> Option<Target> {
-        match place {
-            Place::Here => Some(Target::Mac(self.service.clone())),
+        let (at, snapshot) = match place {
+            Place::Here => (At::Mac(self.service.clone()), &self.mac),
             Place::Cloud if self.state.server.is_some() && self.state.reach == Reach::Answering => {
-                self.state.client().map(Target::Cloud)
+                (At::Cloud(self.state.client()?), &self.cloud)
             }
-            Place::Cloud => None,
-        }
+            Place::Cloud => return None,
+        };
+        Some(Target {
+            at,
+            project: snapshot.project.clone(),
+        })
     }
 
     fn other(&self) -> Other {
@@ -246,11 +362,8 @@ impl Integrations {
         };
         Other {
             target: self.target(place),
-            known: snapshot
-                .status
-                .as_ref()
-                .map_or("", configured_app)
-                .to_owned(),
+            known: snapshot.apps(false),
+            beside: self.current().apps(true),
         }
     }
 
@@ -262,13 +375,14 @@ impl Integrations {
         self.scroll.set_offset(Point::default());
         self.editor = None;
         self.personal = None;
-        self.confirming = false;
+        self.confirming = None;
         self.problem = None;
         self.note = None;
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.busy && self.editor.is_none() && self.personal.is_none() && !self.confirming {
+        let idle = !self.busy && self.confirming.is_none();
+        if idle && self.editor.is_none() && self.personal.is_none() {
             self.problem = None;
             self.read(Place::Here, window, cx);
             self.read(Place::Cloud, window, cx);
@@ -282,23 +396,31 @@ impl Integrations {
         if self.snapshot(place).reading.is_some() {
             return;
         }
-        let work = tokio::spawn(async move { target.status().await });
+        let work = tokio::spawn(async move { read(&target).await });
         let reading = cx.spawn_in(window, async move |this, cx| {
             let result = work.await.unwrap_or_else(|_| Err(failed()));
             this.update(cx, |this, cx| {
                 let snapshot = this.snapshot(place);
                 snapshot.reading = None;
                 match result {
-                    Ok(status) => {
-                        let changed = snapshot
-                            .status
-                            .as_ref()
-                            .is_some_and(|s| s.version != status.version);
-                        snapshot.status = Some(status);
-                        snapshot.error = None;
+                    Ok(now) => {
+                        let version = |s: &Snapshot| s.status.as_ref().map(|s| s.version);
+                        let changed =
+                            snapshot.status.is_some() && version(snapshot) != version(&now);
+                        *snapshot = now;
                         if changed && this.place() == place {
                             this.note = None;
                         }
+                    }
+                    // The project is gone, and its Slack was before it.
+                    Err(error)
+                        if snapshot.project.is_some()
+                            && matches!(
+                                error.code,
+                                api::Code::NotFound | api::Code::BadRequest
+                            ) =>
+                    {
+                        *snapshot = Snapshot::default();
                     }
                     Err(error) => snapshot.error = Some(problem(place, error, false)),
                 }
@@ -343,6 +465,15 @@ impl Integrations {
                 }
                 this.busy = false;
                 match result {
+                    Ok(Reply::Moved(to, status)) => {
+                        this.reset();
+                        this.snapshot(place).saved(to, status);
+                        let name = this.project(cx).map(|project| project.title());
+                        this.note = Some(match name {
+                            Some(name) => format!("This Slack is only for “{name}” now.").into(),
+                            None => "This Slack is for all other runs now.".into(),
+                        });
+                    }
                     Ok(Reply::Changed(status)) => {
                         let new = this
                             .current()
@@ -353,15 +484,17 @@ impl Integrations {
                         if status.config.is_none() {
                             this.note =
                                 Some("Disconnected. Your existing runs are unchanged.".into());
-                        } else if new {
+                        } else if let Some(config) = status.config.as_ref().filter(|_| new) {
+                            let what = match config.conversation {
+                                true => "talk to the project conversation",
+                                false => "start your first run",
+                            };
                             this.note = Some(
-                                "Slack is set up. Open it and send gratefulagents a message to start your first run.".into(),
+                                format!("Slack is set up. Open it and send gratefulagents a message to {what}.").into(),
                             );
                         }
-                        *this.snapshot(place) = Snapshot {
-                            status: Some(status),
-                            ..Snapshot::default()
-                        };
+                        let snapshot = this.snapshot(place);
+                        snapshot.saved(snapshot.project.clone(), status);
                     }
                     Ok(Reply::Tested(check)) => {
                         if let Some(editor) = &mut this.editor {
@@ -387,7 +520,7 @@ impl Integrations {
                     Err(error) => {
                         this.note = None;
                         this.problem = Some(problem(place, error, this.editor.is_some()));
-                        this.confirming = false;
+                        this.confirming = None;
                     }
                 }
                 cx.notify();
@@ -412,7 +545,7 @@ impl Integrations {
                 ..Probe::default()
             }
         };
-        let app_id = configured_app(status).to_owned();
+        let app_id = status.app_id.clone();
         let other = self.other();
         self.note = None;
         self.work(window, cx, move |target| async move {
@@ -432,7 +565,7 @@ impl Integrations {
             return;
         };
         let request = editor.probe(status, cx);
-        let app_id = configured_app(status).to_owned();
+        let app_id = status.app_id.clone();
         let work = tokio::spawn(target.check(self.other(), app_id, request));
         // Closing the form drops this with it.
         let reading = cx.spawn_in(window, async move |this, cx| {
@@ -467,12 +600,8 @@ impl Integrations {
         let other = self.other();
         self.work(window, cx, move |target| async move {
             // The other installation may have changed since the test.
-            separate(&other.app_id().await, &app_id, &update.tokens.app)?;
-            match target {
-                Target::Mac(service) => service.save_slack(&update).await,
-                Target::Cloud(client) => client.save_slack(&update).await,
-            }
-            .map(Reply::Changed)
+            separate(&other.apps().await, &app_id, &update.tokens.app)?;
+            target.save(&update).await.map(Reply::Changed)
         });
     }
 
@@ -517,43 +646,112 @@ fn problem(place: Place, error: api::Error, editing: bool) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use api::slack::{Config, Status};
+    use api::slack::{Config, Connection, Status};
+    use api::testing::TestServer;
 
-    use super::{Other, Place, configured_app, first_place, separate};
+    use super::{At, Other, Place, Snapshot, Target, first_place, separate};
+
+    fn configured(app: &str) -> Status {
+        Status {
+            app_id: app.into(),
+            config: Some(Config::default()),
+            ..Status::default()
+        }
+    }
 
     #[test]
     fn prefer_cloud_only_if_it_has_the_only_saved_connection() {
-        let empty = Status::default();
-        let configured = Status {
-            config: Some(Config::default()),
-            managed: true,
-            ..Status::default()
+        let known = |status| Snapshot {
+            status: Some(status),
+            ..Snapshot::default()
         };
-        assert_eq!(first_place(Some(&empty), None), Place::Here);
-        assert_eq!(first_place(Some(&empty), Some(&empty)), Place::Here);
-        assert_eq!(first_place(Some(&empty), Some(&configured)), Place::Cloud);
-        assert_eq!(
-            first_place(Some(&configured), Some(&configured)),
-            Place::Here
-        );
+        let unread = Snapshot::default();
+        let empty = known(Status::default());
+        let general = known(configured("A1"));
+        let of_a_project = Snapshot {
+            all: Some(vec![Connection {
+                project: Some("p".into()),
+                status: configured("A2"),
+            }]),
+            ..known(Status::default())
+        };
+        assert_eq!(first_place(&empty, &unread), Place::Here);
+        assert_eq!(first_place(&empty, &empty), Place::Here);
+        for set_up in [&general, &of_a_project] {
+            assert_eq!(first_place(&empty, set_up), Place::Cloud);
+            assert_eq!(first_place(set_up, &general), Place::Here);
+        }
+    }
+
+    #[test]
+    fn what_is_saved_takes_the_place_of_what_was_shown() {
+        let mut shown = Snapshot {
+            all: Some(vec![Connection {
+                project: None,
+                status: configured("A1"),
+            }]),
+            status: Some(configured("A1")),
+            ..Snapshot::default()
+        };
+        shown.saved(Some("p".into()), configured("A1"));
+        assert_eq!(shown.project.as_deref(), Some("p"));
+        let all = shown.set_up();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0.as_deref(), Some("p"));
+        assert!(shown.apps(true).is_empty());
+        shown.saved(Some("p".into()), Status::default());
+        assert!(shown.set_up().is_empty());
     }
 
     #[tokio::test]
     async fn an_offline_connection_still_reserves_its_app_not_its_workspace() {
-        let mut status = Status {
-            app_id: "A123".into(),
-            config: Some(Config::default()),
-            ..Status::default()
+        let connection = |project: Option<&str>, app| Connection {
+            project: project.map(Into::into),
+            status: configured(app),
+        };
+        let here = Snapshot {
+            project: Some("p".into()),
+            all: Some(vec![
+                connection(None, "A456"),
+                connection(Some("p"), "A789"),
+            ]),
+            ..Snapshot::default()
         };
         let other = Other {
             target: None,
-            known: configured_app(&status).to_owned(),
+            known: vec!["A123".into()],
+            beside: here.apps(true),
         };
-        let used = other.app_id().await;
+        let used = other.apps().await;
         assert!(separate(&used, "", "xapp-1-A123-fake").is_err());
         assert!(separate(&used, "A123", "").is_err());
+        assert!(separate(&used, "A456", "").is_err());
         assert!(separate(&used, "A1234", "xapp-1-A1234-fake").is_ok());
-        status.config = None;
-        assert!(separate(configured_app(&status), "A123", "").is_ok());
+        // Its own app is not taken.
+        assert!(separate(&used, "A789", "xapp-1-A789-fake").is_ok());
+        let gone = Snapshot {
+            status: Some(Status {
+                config: None,
+                ..configured("A123")
+            }),
+            ..Snapshot::default()
+        };
+        assert!(separate(&gone.apps(false), "A123", "").is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_list_that_did_not_arrive_does_not_free_the_apps_known_before() {
+        let server = TestServer::start().await;
+        let other = || Other {
+            target: Some(Target {
+                at: At::Cloud(server.client()),
+                project: None,
+            }),
+            known: vec!["A123".into()],
+            beside: Vec::new(),
+        };
+        server.faults().lose_next_reply("/slack/connections");
+        assert_eq!(other().apps().await, ["A123"]);
+        assert!(other().apps().await.is_empty());
     }
 }

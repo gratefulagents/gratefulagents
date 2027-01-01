@@ -1,5 +1,6 @@
-//! One personal Slack app per gratefulagents installation. The connection belongs
-//! here, not in a runner: it outlives pods and never lends them its tokens.
+//! The owner's personal Slack app, and one for each project that has its own. The
+//! connections belong here, not in a runner: they outlive pods and never lend
+//! them their tokens.
 
 mod actions;
 mod approval;
@@ -8,6 +9,7 @@ mod delegation;
 mod drafts;
 mod input;
 mod output;
+mod project;
 mod pulls;
 mod web;
 
@@ -27,13 +29,17 @@ use tracing::warn;
 use self::web::Web;
 use crate::seal::Sealer;
 use crate::{PgServer, TokenKey};
-pub(crate) use connection::{Connection, check, disconnect, mcp_name, relay, save, status, watch};
+pub(crate) use connection::{
+    Connection, all, check, disconnect, hand_over, mcp_name, relay, save, status, watch,
+};
 
 pub struct Settings {
     web: Web,
     seal: Arc<Sealer>,
     config: Config,
     version: i64,
+    /// None for all runs of no project with a Slack of its own.
+    project: Option<project::Own>,
 }
 
 impl std::ops::Deref for Settings {
@@ -129,6 +135,7 @@ impl Settings {
             direct: boolean("DIRECT_REPLIES")?,
             draft_runs: boolean("DRAFT_RUNS")?,
             code: boolean("CODE")?,
+            conversation: false,
             idle_minutes,
         };
         ensure!(
@@ -149,6 +156,7 @@ impl Settings {
             seal: Arc::new(Sealer::new(key)?),
             config,
             version: connection::MANAGED,
+            project: None,
         }))
     }
 

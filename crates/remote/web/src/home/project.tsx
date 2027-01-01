@@ -73,22 +73,22 @@ function ProjectSheet({ project: { name, brief, decisions, pins, folders } }: { 
       {pins.length > 0 && (
         <Group title="References">
           <ul>
-            {pins.map((pin) => {
-              const isPage = /^https?:\/\//.test(pin);
+            {pins.map(({ to, name }) => {
+              const isPage = /^https?:\/\//.test(to);
               return (
-                <li key={pin} className="flex min-h-10 items-center gap-3 py-1 [&>.lucide]:text-quiet">
+                <li key={to} className="flex min-h-10 items-center gap-3 py-1 [&>.lucide]:text-quiet">
                   {isPage ? <Globe /> : <FileText />}
                   {isPage ? (
                     <a
-                      href={pin}
+                      href={to}
                       target="_blank"
                       rel="noopener noreferrer"
                       className="text-blue underline-offset-4 wrap-anywhere hover:underline"
                     >
-                      {pin.replace(/^https?:\/\//, "")}
+                      {name ?? to.replace(/^https?:\/\//, "")}
                     </a>
                   ) : (
-                    <span className="wrap-anywhere">{pin}</span>
+                    <span className="wrap-anywhere">{name ? `${name}, ${to}` : to}</span>
                   )}
                 </li>
               );
@@ -96,16 +96,18 @@ function ProjectSheet({ project: { name, brief, decisions, pins, folders } }: { 
           </ul>
         </Group>
       )}
-      <Group title={folders.length === 1 ? "Folder" : "Folders"}>
-        <ul>
-          {folders.map((folder) => (
-            <li key={folder} className="flex min-h-10 items-center gap-3 py-1 [&>.lucide]:text-quiet">
-              <Folder />
-              <span className="wrap-anywhere">{folder}</span>
-            </li>
-          ))}
-        </ul>
-      </Group>
+      {folders.length > 0 && (
+        <Group title={folders.length === 1 ? "Folder" : "Folders"}>
+          <ul>
+            {folders.map((folder) => (
+              <li key={folder} className="flex min-h-10 items-center gap-3 py-1 [&>.lucide]:text-quiet">
+                <Folder />
+                <span className="wrap-anywhere">{folder}</span>
+              </li>
+            ))}
+          </ul>
+        </Group>
+      )}
       <Quiet>All of its runs are told this. You can change it in the app on your Mac.</Quiet>
     </Sheet>
   );

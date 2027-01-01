@@ -1,6 +1,7 @@
 //! Only Slack and the provider are stand-ins. The app talks to
 //! the background service over its private socket, including after a restart.
 
+mod projects;
 #[path = "../../tests/script/mod.rs"]
 mod script;
 
@@ -17,7 +18,7 @@ use axum::body::Bytes;
 use axum::http::{HeaderMap, Uri};
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
-use rig_core::http_client::DynHttpClient;
+use rig_core::http_client::{DynHttpClient, HttpClientExt};
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use runner_core::event::{Answer, Event, Place};
 use script::Script;
@@ -127,6 +128,8 @@ type Socket = WebSocketStream<TcpStream>;
 struct Slack {
     base: String,
     socket: TcpListener,
+    /// That of a second app, with a DM of its own.
+    other: TcpListener,
     replies: mpsc::UnboundedReceiver<Value>,
     posts: mpsc::UnboundedReceiver<Value>,
     personal: mpsc::UnboundedReceiver<Value>,
@@ -149,6 +152,8 @@ impl Slack {
         let turn = TURNS.acquire().await?;
         let socket = TcpListener::bind("127.0.0.1:0").await?;
         let url = format!("ws://{}/socket", socket.local_addr()?);
+        let other = TcpListener::bind("127.0.0.1:0").await?;
+        let second = format!("ws://{}/socket", other.local_addr()?);
         let web = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}", web.local_addr()?);
         let (sent, replies) = mpsc::unbounded_channel();
@@ -194,20 +199,24 @@ impl Slack {
         let api = Router::new().route("/mcp", mcp).fallback(move |uri: Uri, headers: HeaderMap, bytes: Bytes| {
             let method = uri.path().trim_start_matches('/');
             let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-            let token = if method == "apps.connections.open" { "Bearer xapp-test" } else { "Bearer xoxb-test" };
+            let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default();
+            let kind = if method == "apps.connections.open" { "Bearer xapp" } else { "Bearer xoxb" };
+            let known = [format!("{kind}-test"), format!("{kind}-other")];
+            let first = auth != known[1];
             let channel = json!({"id":"C1","name":"general","is_member":true,"is_private":false,"is_ext_shared":false});
             let reply = match method {
-                "auth.test" if headers.get("authorization").is_some_and(|v|v == "Bearer xoxp-owner") => json!({"ok":true,"team_id":"T1","user_id":"U1"}),
-                "auth.test" if headers.get("authorization").is_some_and(|v|v == "Bearer xoxp-other") => json!({"ok":true,"team_id":"T1","user_id":"U2"}),
-                _ if headers.get("authorization").is_none_or(|h| h != token) => json!({"ok":false}),
-                "auth.test" => json!({"ok":true,"team_id":"T1","team":"Test","user_id":"UB","bot_id":"B1"}),
-                "bots.info" => json!({"ok":true,"bot":{"app_id":"A1"}}),
+                "auth.test" if auth == "Bearer xoxp-owner" => json!({"ok":true,"team_id":"T1","user_id":"U1"}),
+                "auth.test" if auth == "Bearer xoxp-other" => json!({"ok":true,"team_id":"T1","user_id":"U2"}),
+                _ if !known.iter().any(|token| auth == token) => json!({"ok":false}),
+                "auth.test" => json!({"ok":true,"team_id":"T1","team":"Test",
+                    "user_id":if first { "UB" } else { "UB2" },"bot_id":if first { "B1" } else { "B2" }}),
+                "bots.info" => json!({"ok":true,"bot":{"app_id":if first { "A1" } else { "A2" }}}),
                 "users.info" => json!({"ok":true,"user":{"id":"U1","team_id":"T1","is_bot":false,"real_name":"Ada"}}),
                 "users.list" => json!({"ok":true,"members":[{"id":"U1","team_id":"T1","is_bot":false,"real_name":"Ada"}]}),
                 "users.conversations" => json!({"ok":true,"channels":[channel]}),
                 "conversations.info" => json!({"ok":true,"channel":channel}),
-                "conversations.open" if body["users"] == "U1" => json!({"ok":true,"channel":{"id":"D1"}}),
-                "apps.connections.open" => json!({"ok":true,"url":url}),
+                "conversations.open" if body["users"] == "U1" => json!({"ok":true,"channel":{"id":if first { "D1" } else { "D9" }}}),
+                "apps.connections.open" => json!({"ok":true,"url":if first { &url } else { &second }}),
                 "conversations.replies" => json!({"ok":true,"messages":[
                     {"user":"U1","ts":"10.0","text":"First report"},
                     {"user":"U1","ts":"10.2","text":"Second report"}
@@ -234,6 +243,7 @@ impl Slack {
         Ok(Self {
             base,
             socket,
+            other,
             replies,
             posts,
             personal,
@@ -244,8 +254,12 @@ impl Slack {
     }
 
     async fn hello(&self) -> Result<Socket> {
-        let mut socket = accept_async(self.socket.accept().await?.0).await?;
-        let hello = json!({"type":"hello","connection_info":{"app_id":"A1"}});
+        Self::greet(&self.socket, "A1").await
+    }
+
+    async fn greet(listener: &TcpListener, app: &str) -> Result<Socket> {
+        let mut socket = accept_async(listener.accept().await?.0).await?;
+        let hello = json!({"type":"hello","connection_info":{"app_id":app}});
         socket.send(Message::text(hello.to_string())).await?;
         Ok(socket)
     }
@@ -262,7 +276,7 @@ impl Slack {
     }
 
     async fn configure(&mut self, app: &Service, repo: Option<&Path>) -> Result<SlackStatus> {
-        let empty = app.slack().await?;
+        let empty = app.slack(None).await?;
         assert!(!empty.connected && empty.config.is_none());
         let mut probe = Probe {
             owner: String::new(),
@@ -273,15 +287,15 @@ impl Slack {
                 ..Default::default()
             },
         };
-        let refused = app.check_slack(&probe).await.unwrap_err();
+        let refused = app.check_slack(None, &probe).await.unwrap_err();
         assert_eq!(refused.code, api::Code::BadRequest);
         probe.tokens.bot = "xoxb-test".into();
-        let checked = self.probe(app.check_slack(&probe)).await?;
+        let checked = self.probe(app.check_slack(None, &probe)).await?;
         assert_eq!(checked.team, "T1");
         assert!(checked.owner.is_empty());
         assert_eq!(checked.people[0].name, "Ada");
         assert_eq!(checked.channels[0].id, "C1");
-        assert_eq!(app.slack().await?, empty);
+        assert_eq!(app.slack(None).await?, empty);
         assert!(saved_files(app).is_empty());
 
         let config = Config {
@@ -301,7 +315,7 @@ impl Slack {
             tokens: probe.tokens,
             version: empty.version,
         };
-        let saved = self.probe(app.save_slack(&update)).await?;
+        let saved = self.probe(app.save_slack(None, &update)).await?;
         assert_eq!(saved.config.as_ref(), Some(&update.config));
         assert!(saved.version > empty.version);
         let greeting = self.posts.recv().await.context("no welcome")?;
@@ -313,22 +327,27 @@ impl Slack {
         } else {
             assert!(words.contains("empty folder"));
         }
-        let row: String =
-            sqlx::query_scalar("SELECT installation || credential || status FROM slack_settings")
-                .fetch_one(app.0.db.pool())
-                .await?;
+        let row: String = sqlx::query_scalar(
+            "SELECT installation || credential || status FROM slack_connections",
+        )
+        .fetch_one(app.0.db.pool())
+        .await?;
         assert!(!row.contains("xapp-") && !row.contains("xoxb-"));
         let files = saved_files(app);
         assert_eq!(files.len(), 1);
         assert_eq!(fs::metadata(&files[0])?.permissions().mode() & 0o777, 0o600);
-        let stale = app.delete_slack(empty.version).await.unwrap_err();
+        let stale = app.delete_slack(None, empty.version).await.unwrap_err();
         assert_eq!(stale.code, api::Code::Conflict);
         Ok(saved)
     }
 
     async fn live(&self, app: &Service) -> Result<Socket> {
+        self.live_for(app, None).await
+    }
+
+    async fn live_for(&self, app: &Service, project: Option<&str>) -> Result<Socket> {
         let socket = self.hello().await?;
-        while !app.slack().await?.connected {
+        while !app.slack(project).await?.connected {
             sleep(Duration::from_millis(25)).await;
         }
         Ok(socket)
@@ -347,11 +366,15 @@ impl Slack {
     }
 
     async fn reply(&mut self, thread: &str, expected: &str) -> Result<()> {
+        self.reply_in("D1", thread, expected).await
+    }
+
+    async fn reply_in(&mut self, dm: &str, thread: &str, expected: &str) -> Result<()> {
         let reply = timeout(Duration::from_secs(12), self.replies.recv())
             .await
             .with_context(|| format!("Slack did not receive {expected}"))?
             .context("Slack stopped")?;
-        assert_eq!(reply["channel"], "D1");
+        assert_eq!(reply["channel"], dm);
         assert_eq!(reply["thread_ts"], thread);
         assert_eq!(reply["markdown_text"], expected);
         Ok(())
@@ -369,15 +392,18 @@ async fn in_thread(
     ts: &str,
     words: &str,
 ) -> Result<()> {
+    exchange(socket, dm(user, thread, ts, words)).await
+}
+
+fn dm(user: &str, thread: &str, ts: &str, words: &str) -> Value {
     // Even the retry gets a new envelope and event ID. The message is the same.
     let id = Uuid::now_v7().to_string();
-    let envelope = json!({"type":"events_api","envelope_id":id,"payload":{
+    json!({"type":"events_api","envelope_id":id,"payload":{
         "type":"event_callback","event_id":format!("Ev{id}"),"team_id":"T1","api_app_id":"A1",
         "authorizations":[{"team_id":"T1","is_bot":true,"user_id":"UB"}],
         "event":{"type":"message","user":user,"channel":"D1","channel_type":"im",
                  "thread_ts":thread,"ts":ts,"text":words}
-    }});
-    exchange(socket, envelope).await
+    }})
 }
 
 async fn exchange(socket: &mut Socket, envelope: Value) -> Result<()> {
@@ -417,7 +443,7 @@ fn unused() -> DynHttpClient {
 async fn start(
     home: &Path,
     slack: &Slack,
-    model: Script,
+    model: impl HttpClientExt + Clone + 'static,
 ) -> Result<(Service, JoinHandle<Result<()>>)> {
     let (app, mut hosts) = attach(home, slack, model).await?;
     Ok((app, hosts.try_recv()?))
@@ -427,7 +453,7 @@ async fn start(
 async fn attach(
     home: &Path,
     slack: &Slack,
-    model: Script,
+    model: impl HttpClientExt + Clone + 'static,
 ) -> Result<(Service, mpsc::Receiver<JoinHandle<Result<()>>>)> {
     let dir = home.to_owned();
     let mut store = Credentials::new(home);
@@ -458,7 +484,7 @@ async fn saved_settings_without_a_token_file_wait_for_the_user_not_slack() -> Re
     let tmp = tempfile::tempdir()?;
     let app = Service::open(tmp.path(), unused()).await?;
     let status = json!({"version": 3, "config": {"owner": "U1"}});
-    sqlx::query("UPDATE slack_settings SET credential=?,status=?")
+    sqlx::query("UPDATE slack_connections SET credential=?,status=?")
         .bind(format!("slack:{}", Uuid::now_v7()))
         .bind(status.to_string())
         .execute(app.0.db.pool())
@@ -578,7 +604,7 @@ async fn no_repositories_starts_a_private_folder_per_run_not_per_message() -> Re
         let linked: String = sqlx::query_scalar(current).fetch_one(db.pool()).await?;
         assert_eq!(linked, next.id);
         assert_eq!(model.requests().len(), 3);
-        app.delete_slack(saved.version).await?;
+        app.delete_slack(None, saved.version).await?;
         drop(app);
         host.await??;
         Ok(())
@@ -640,7 +666,7 @@ async fn only_the_installation_that_started_a_plain_run_can_use_it() -> Result<(
             tokens: Tokens::default(),
             version: saved.version,
         };
-        let changed = app.save_slack(&update).await?;
+        let changed = app.save_slack(None, &update).await?;
         closed(socket).await?;
         let mut socket = slack.live(&app).await?;
         deliver(&mut socket, "U1", "10.4", "!runs").await?;
@@ -654,7 +680,7 @@ async fn only_the_installation_that_started_a_plain_run_can_use_it() -> Result<(
         let same = db.run(&run.id).await?.context("lost run")?;
         assert!(same.plain && same.workspace == run.workspace);
         assert_eq!(db.runs().await?.len(), 4);
-        app.delete_slack(changed.version).await?;
+        app.delete_slack(None, changed.version).await?;
         drop(app);
         host.await??;
         Ok(())
@@ -691,11 +717,11 @@ async fn desktop_run_can_find_and_message_a_teammate_only_after_review() -> Resu
             config: saved.config.unwrap(),
             tokens: Tokens { personal: Some("xoxp-other".into()), ..Default::default() },
         };
-        let error = app.save_slack(&change).await.unwrap_err();
+        let error = app.save_slack(None, &change).await.unwrap_err();
         assert_eq!(error.code, api::Code::BadRequest);
         assert!(!error.message.contains("xoxp-"));
         change.tokens.personal = Some("xoxp-owner".into());
-        let saved = app.save_slack(&change).await?;
+        let saved = app.save_slack(None, &change).await?;
         assert_eq!(saved.personal, Some(true));
         assert!(!saved.has_user_token);
         assert!(!serde_json::to_string(&saved)?.contains("xoxp-"));
@@ -725,7 +751,7 @@ async fn desktop_run_can_find_and_message_a_teammate_only_after_review() -> Resu
         wait(Status::Asking).await?;
         change.version = saved.version;
         change.tokens.personal = Some(String::new());
-        let bot_only = app.save_slack(&change).await?;
+        let bot_only = app.save_slack(None, &change).await?;
         assert_eq!(bot_only.personal, Some(false));
         closed(socket).await?;
         let bot_socket = slack.live(&app).await?;
@@ -743,7 +769,7 @@ async fn desktop_run_can_find_and_message_a_teammate_only_after_review() -> Resu
             assert!(!body.contains("xoxb-test") && !body.contains("xapp-test") && !body.contains("xoxp-"));
         }
         assert!(!serde_json::to_string(&app.all_events(&run.id).await?)?.contains("xoxp-owner"));
-        app.delete_slack(bot_only.version).await?;
+        app.delete_slack(None, bot_only.version).await?;
         closed(bot_socket).await?;
         assert!(slack.personal.try_recv().is_err());
         drop(watch);
@@ -762,13 +788,14 @@ async fn personal_slack_drops_cached_access_for_a_different_owner_or_installatio
         .create_run("/tmp", "gpt-test", None, &"Find Rahul".into(), None)
         .await?;
     let slack = Slack::new().await?;
-    *crate::lock(&app.0.slack) = Some(Arc::new(super::Personal {
+    let personal = Arc::new(super::Personal {
         version: 1,
         installation: "here".into(),
         owner: "U1".into(),
         token: "xoxp-owner".into(),
         url: format!("{}/mcp", slack.base),
-    }));
+    });
+    crate::lock(&app.0.slack).insert(String::new(), personal);
     let servers = runner_core::mcp::Servers::default();
     for (installation, requester) in [("here", "U2"), ("elsewhere", "U1")] {
         super::add_to_run(&app.0, &run.id, &servers).await;
@@ -807,14 +834,17 @@ async fn only_the_owner_can_request_and_approve_a_personal_slack_send() -> Resul
         let bot = slack.configure(&app, None).await?;
         let first = slack.live(&app).await?;
         let saved = app
-            .save_slack(&Update {
-                version: bot.version,
-                config: bot.config.unwrap(),
-                tokens: Tokens {
-                    personal: Some("xoxp-owner".into()),
-                    ..Default::default()
+            .save_slack(
+                None,
+                &Update {
+                    version: bot.version,
+                    config: bot.config.unwrap(),
+                    tokens: Tokens {
+                        personal: Some("xoxp-owner".into()),
+                        ..Default::default()
+                    },
                 },
-            })
+            )
             .await?;
         closed(first).await?;
         let mut socket = slack.live(&app).await?;
@@ -848,7 +878,7 @@ async fn only_the_owner_can_request_and_approve_a_personal_slack_send() -> Resul
         assert_eq!(slack.personal.recv().await.as_ref(), Some(&args));
         slack.reply("10.0", "Sent.").await?;
         assert_eq!(app.0.db.runs().await?.len(), 1);
-        app.delete_slack(saved.version).await?;
+        app.delete_slack(None, saved.version).await?;
         drop(app);
         host.await??;
         Ok(())
@@ -899,7 +929,7 @@ async fn plain_slack_forms_use_normal_tool_approvals() -> Result<()> {
         assert!(events.iter().any(|(_, e)| matches!(e,
             Event::Answered { call_id, answer: Answer::No, .. } if call_id == "c1")));
         assert!(!Path::new(&run.workspace).join("marker").exists());
-        app.delete_slack(saved.version).await?;
+        app.delete_slack(None, saved.version).await?;
         drop(app);
         host.await??;
         Ok(())
@@ -938,7 +968,7 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         assert!(watching.recv().await.context("run watch ended")?.is_empty());
         drop(watching);
         let mut socket = slack.live(&app).await?;
-        let restored = app.slack().await?;
+        let restored = app.slack(None).await?;
         assert_eq!(restored.config, saved.config);
         assert_eq!(restored.version, saved.version);
         drop(app);
@@ -1020,9 +1050,9 @@ async fn saved_slack_runs_without_the_app_until_disconnected() -> Result<()> {
         sleep(Duration::from_millis(2500)).await;
         assert!(slack.posts.try_recv().is_err());
 
-        let off = app.delete_slack(saved.version).await?;
+        let off = app.delete_slack(None, saved.version).await?;
         assert!(!off.connected && off.config.is_none());
-        assert_eq!(app.slack().await?, off);
+        assert_eq!(app.slack(None).await?, off);
         assert!(saved_files(&app).is_empty());
         closed(socket).await?;
         drop(app);
@@ -1063,7 +1093,7 @@ async fn a_personal_dm_waits_for_the_owner_to_reply_to_the_private_question() ->
         };
         update.config.draft_runs = true;
         update.tokens.personal = Some("xoxp-owner".into());
-        let saved = app.save_slack(&update).await?;
+        let saved = app.save_slack(None, &update).await?;
         closed(socket).await?;
         let mut socket = slack.live(&app).await?;
         exchange(&mut socket, original.clone()).await?;
@@ -1126,7 +1156,7 @@ async fn a_personal_dm_waits_for_the_owner_to_reply_to_the_private_question() ->
             .fetch_one(db.pool())
             .await?;
         assert_eq!(pending, 0);
-        app.delete_slack(saved.version).await?;
+        app.delete_slack(None, saved.version).await?;
         drop(app);
         host.await??;
         Ok(())
@@ -1151,7 +1181,7 @@ async fn channel_errors_go_to_the_owners_dm_even_with_direct_replies() -> Result
         let mut config = saved.config.unwrap();
         config.channels.push("C1".into());
         config.direct = true;
-        let changed = app.save_slack(&Update {
+        let changed = app.save_slack(None, &Update {
             config, tokens: Tokens::default(), version: saved.version,
         }).await?;
         closed(first).await?;
@@ -1171,7 +1201,7 @@ async fn channel_errors_go_to_the_owners_dm_even_with_direct_replies() -> Result
             assert!(!notice.to_string().contains("private provider error"));
         }
         assert!(slack.replies.try_recv().is_err());
-        app.delete_slack(changed.version).await?;
+        app.delete_slack(None, changed.version).await?;
         drop(app);
         host.await??;
         Ok(())
@@ -1199,12 +1229,12 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
             version: saved.version,
         };
         update.config.commanders.push("U2".into());
-        assert_eq!(app.save_slack(&update).await.unwrap_err().code, api::Code::BadRequest);
-        assert!(app.slack().await?.connected);
+        assert_eq!(app.save_slack(None, &update).await.unwrap_err().code, api::Code::BadRequest);
+        assert!(app.slack(None).await?.connected);
         update.config.commanders.clear();
         update.config.channels.push("C1".into());
         update.tokens.personal = Some("xoxp-owner".into());
-        let changed = app.save_slack(&update).await?;
+        let changed = app.save_slack(None, &update).await?;
         closed(first).await?;
         let mut socket = slack.live(&app).await?;
         assert_eq!(changed.channels[0].name, "general");
@@ -1250,7 +1280,7 @@ async fn changing_access_keeps_tokens_and_channel_replies_require_an_owner_dm_cl
         }
         assert!(slack.posts.try_recv().is_err());
         assert_eq!(model.requests().len(),1);
-        app.delete_slack(changed.version).await?;
+        app.delete_slack(None, changed.version).await?;
         assert_eq!(app.0.db.runs().await?.len(), 1);
         drop(app);
         host.await??;
@@ -1286,10 +1316,10 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         let config = &mut update.config;
         config.channels.push("C1".into());
         config.channel_repos.insert("C1".into(), link.clone());
-        let unchosen = app.save_slack(&update).await.unwrap_err();
+        let unchosen = app.save_slack(None, &update).await.unwrap_err();
         assert_eq!(unchosen.code, api::Code::BadRequest);
         update.config.repos.push(link);
-        let changed = app.save_slack(&update).await?;
+        let changed = app.save_slack(None, &update).await?;
         // Both name the folder itself, however it was given.
         let config = changed.config.context("not saved")?;
         assert_eq!(config.repos[1], api.to_str().unwrap());
@@ -1324,7 +1354,7 @@ async fn a_channel_has_its_own_folder_and_a_message_can_name_the_model() -> Resu
         // The hardest of the others, as the API refuses it.
         assert_eq!(sent["reasoning"]["effort"], "low");
         drop(socket);
-        app.delete_slack(changed.version).await?;
+        app.delete_slack(None, changed.version).await?;
         drop(app);
         host.await??;
         Ok(())

@@ -53,7 +53,7 @@ use runner_core::event::Event;
 use runner_core::github::GitHub;
 use runner_core::model::{self, Catalog, ModelChoice};
 use runner_core::picture::Picture;
-use runner_core::project::{Listing, Organize, Project, Workspace};
+use runner_core::project::{Listing, Organize, Project};
 use runner_core::{ByProvider, Provider, RejectedToken};
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -198,6 +198,7 @@ impl PgServer {
         tokio::spawn(watch::listen(server.clone(), listening));
         tokio::spawn(watch::ping(server.clone()));
         tokio::spawn(automations::schedule(server.clone()));
+        tokio::spawn(projects::reports(server.clone()));
         tokio::spawn(slack::watch(server.clone()));
         Ok(server)
     }
@@ -381,20 +382,40 @@ impl api::Server for PgServer {
         self.0.github.delete(&self.0.pool).await
     }
 
-    async fn slack(&self) -> Result<api::slack::Status> {
-        slack::status(self).await
+    async fn slack(&self, project: Option<&str>) -> Result<api::slack::Status> {
+        slack::status(self, project).await
     }
 
-    async fn check_slack(&self, probe: api::slack::Probe) -> Result<api::slack::Check> {
-        slack::check(self, probe).await
+    async fn check_slack(
+        &self,
+        project: Option<&str>,
+        probe: api::slack::Probe,
+    ) -> Result<api::slack::Check> {
+        slack::check(self, project, probe).await
     }
 
-    async fn save_slack(&self, update: api::slack::Update) -> Result<api::slack::Status> {
-        slack::save(self, update).await
+    async fn save_slack(
+        &self,
+        project: Option<&str>,
+        update: api::slack::Update,
+    ) -> Result<api::slack::Status> {
+        slack::save(self, project, update).await
     }
 
-    async fn delete_slack(&self, version: i64) -> Result<api::slack::Status> {
-        slack::disconnect(self, version).await
+    async fn delete_slack(
+        &self,
+        project: Option<&str>,
+        version: i64,
+    ) -> Result<api::slack::Status> {
+        slack::disconnect(self, project, version).await
+    }
+
+    async fn slack_connections(&self) -> Result<Vec<api::slack::Connection>> {
+        slack::all(self).await
+    }
+
+    async fn move_slack(&self, change: api::slack::Move) -> Result<api::slack::Status> {
+        slack::hand_over(self, change).await
     }
 
     async fn automations(&self) -> Result<Vec<automation::Automation>> {
@@ -437,7 +458,7 @@ impl api::Server for PgServer {
         projects::organize(&self.0.pool, change).await
     }
 
-    async fn for_look_back(&self, run: &str) -> Result<(Vec<Workspace>, Vec<Run>)> {
+    async fn for_look_back(&self, run: &str) -> Result<(Project, Vec<Run>)> {
         runs::for_look_back(&self.0.pool, run_id(run)?).await
     }
 
@@ -524,10 +545,10 @@ impl api::Server for PgServer {
     }
 
     async fn load(&self, runner: &Runner) -> Result<Loaded> {
-        let mut loaded = runs::load(&self.0.pool, runner).await?;
-        loaded.setup = self.0.setup.loaded(&self.0.pool).await?;
+        let (mut loaded, allowed) = runs::load(&self.0.pool, runner).await?;
+        let setup = &self.0.setup;
+        loaded.setup = setup.loaded(&self.0.pool, &loaded.run, &allowed).await?;
         if loaded.run.coordinator {
-            loaded.setup = loaded.setup.map(api::RunnerSetup::instructions_only);
             return Ok(loaded);
         }
         loaded.github = self.0.github.lend(&self.0.pool).await?;

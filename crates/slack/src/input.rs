@@ -26,9 +26,34 @@ pub fn task(event: &Value, bot: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Why `!new` starts no run in the thread it was sent in.
+pub const WITH_CONVERSATION: &str =
+    "This thread is with the project’s conversation. Send that in a new message to start a run.";
+/// Why `!project` reaches nobody there.
+pub const WITH_RUN: &str = "This thread has a run of its own. Send that in a new message to talk to the project’s conversation.";
+/// Why nothing does, once the Slack is used for something else.
+pub const WITH_ANOTHER: &str = "This thread was with the conversation of a project that this Slack is no longer for. Send that in a new message.";
+
 pub fn command(task: &str) -> (&str, &str) {
     let (name, rest) = task.split_once(char::is_whitespace).unwrap_or((task, ""));
     (name, rest.trim_start())
+}
+
+/// Whether the owner's DM is for the project's conversation, where all others
+/// are too if it is `open`. None if that depends on the thread it is in.
+pub fn for_conversation(event: &Value, bot: &str, open: bool) -> Option<bool> {
+    let text = task(event, bot);
+    match command(&text).0 {
+        "!project" => Some(true),
+        _ if root(event) != field(event, "ts") => None,
+        "!new" | "!code" => Some(false),
+        _ => Some(open),
+    }
+}
+
+/// What a message is known by.
+pub fn key(channel: &str, ts: &str) -> String {
+    format!("msg:{channel}:{ts}")
 }
 
 #[derive(Default, Debug)]
@@ -361,7 +386,7 @@ impl Admission<'_> {
         let key = if stop {
             format!("stop:{channel}:{ts}")
         } else {
-            format!("msg:{channel}:{ts}")
+            key(channel, ts)
         };
         Ok(Some(Delivery {
             key,
@@ -419,6 +444,28 @@ mod tests {
         config.commanders.clear();
         assert!(!can_use(&config, "D1", "U2", "C1"));
         assert!(can_use(&config, "D1", "U1", "C1"));
+    }
+
+    #[test]
+    fn what_is_for_the_conversation_is_known_before_it_is_read() {
+        let dm = |text: &str, thread: Option<&str>| {
+            let mut event = json!({"type":"message", "ts":"10.2", "text":text});
+            event["thread_ts"] = json!(thread);
+            event
+        };
+        for (text, thread, open, expected) in [
+            ("How is it going?", None, true, Some(true)),
+            ("How is it going?", None, false, Some(false)),
+            ("How is it going?", Some("10.2"), true, Some(true)),
+            ("!read #general What is new?", None, true, Some(true)),
+            ("!new Fix the login", None, true, Some(false)),
+            ("!project How is it going?", None, false, Some(true)),
+            ("!project And now?", Some("10.1"), false, Some(true)),
+            ("And now?", Some("10.1"), true, None),
+        ] {
+            let found = for_conversation(&dm(text, thread), "UB", open);
+            assert_eq!(found, expected, "{text}");
+        }
     }
 
     #[test]

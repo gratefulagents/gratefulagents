@@ -98,7 +98,7 @@ mod postgres {
         let action = Action::Stop {
             run: other.id.clone(),
         };
-        let question = action.question();
+        let question = action.question(&Notes::default(), &[]);
         let mut made = reply("");
         let Event::Assistant { calls, .. } = &mut made else {
             unreachable!()
@@ -235,6 +235,131 @@ mod postgres {
         assert!(!refused.message.contains("hunter2"), "{}", refused.message);
     }
 
+    #[tokio::test]
+    async fn projects_from_before_reports_name_their_conversations_and_slack_goes_on() {
+        let (database, issuer) = (Database::new().await, OpenAi::start().await);
+        let mut sql = database.connect().await;
+        let mut before = sqlx::migrate!();
+        let migrations = before.migrations.iter().filter(|one| one.version < 48);
+        before.migrations = migrations.cloned().collect();
+        before.run(&mut sql).await.unwrap();
+        let id = |n: u128| uuid::Uuid::from_u128(n);
+        let begun = "Project conversation";
+        for (n, name, location, title) in [
+            (1, "Acme", Some("https://example.com/team/web"), begun),
+            (2, "", Some("https://Example.com/team/Shop.git"), begun),
+            (3, "", None, begun),
+            (4, "Mine", Some("https://example.com/team/more"), "Plan"),
+        ] {
+            let repo = match location {
+                Some(location) => api::repository(location),
+                None => "https://example.com/team/old".into(),
+            };
+            sqlx::query("INSERT INTO projects (id, name) VALUES ($1, $2)")
+                .bind(id(n))
+                .bind(name)
+                .execute(&mut sql)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO project_repositories (repo, project, location, branch) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(&repo)
+            .bind(id(n))
+            .bind(location)
+            .bind(location.map(|_| "main"))
+            .execute(&mut sql)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
+                 updated_at, coordinates) VALUES ($1, $2, $3, 'main', 'gpt-test', 'done', 1, 1, 1, $4)",
+            )
+            .bind(id(10 + n))
+            .bind(title)
+            .bind(&repo)
+            .bind(id(n))
+            .execute(&mut sql)
+            .await
+            .unwrap();
+        }
+        // Whose word a run last had, and whether it has read it yet.
+        let given = || api::Message::from("Check").delegated();
+        for (n, read, waiting) in [
+            (21, vec![user("Start"), given()], None),
+            (22, vec![given(), user("Wait")], None),
+            (23, vec![given(), user("Wait")], Some(given())),
+        ] {
+            sqlx::query(
+                "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
+                 updated_at, worker_for) VALUES ($1, 'Check', 'https://example.com/team/web', \
+                 'main', 'gpt-test', 'done', 1, 1, 1, $2)",
+            )
+            .bind(id(n))
+            .bind(id(1))
+            .execute(&mut sql)
+            .await
+            .unwrap();
+            for (event, seq) in read.iter().zip(1_i64..) {
+                sqlx::query("INSERT INTO events (run_id, seq, body) VALUES ($1, $2, $3)")
+                    .bind(id(n))
+                    .bind(seq)
+                    .bind(serde_json::to_string(event).unwrap())
+                    .execute(&mut sql)
+                    .await
+                    .unwrap();
+            }
+            if let Some(event) = &waiting {
+                sqlx::query("INSERT INTO inputs (run_id, body) VALUES ($1, $2)")
+                    .bind(id(n))
+                    .bind(serde_json::to_string(event).unwrap())
+                    .execute(&mut sql)
+                    .await
+                    .unwrap();
+            }
+        }
+        sqlx::query("UPDATE slack_settings SET revision = 4, sealed = 'kept'")
+            .execute(&mut sql)
+            .await
+            .unwrap();
+
+        sqlx::migrate!().run(&mut sql).await.unwrap();
+        sqlx::query("INSERT INTO slack_connections (project, revision, sealed) VALUES ($1, 9, '')")
+            .bind(id(1))
+            .execute(&mut sql)
+            .await
+            .unwrap();
+        // An older copy of the server goes on with the only one it knows of.
+        let old: Vec<(i64, Vec<u8>)> =
+            sqlx::query_as("SELECT revision, sealed FROM slack_settings WHERE sealed IS NOT NULL")
+                .fetch_all(&mut sql)
+                .await
+                .unwrap();
+        assert_eq!(old, [(4, b"kept".to_vec())]);
+        let edit = "UPDATE slack_settings SET revision = revision + 1, sealed = NULL";
+        let edited = sqlx::query(edit).execute(&mut sql).await.unwrap();
+        assert_eq!(edited.rows_affected(), 1);
+        let now: Vec<(Option<uuid::Uuid>, i64)> = sqlx::query_as(
+            "DELETE FROM slack_connections WHERE project IS NOT NULL RETURNING project, revision",
+        )
+        .fetch_all(&mut sql)
+        .await
+        .unwrap();
+        assert_eq!(now, [(Some(id(1)), 9)]);
+
+        let a = Replica::start(&database, &issuer).await;
+        let client = a.client();
+        let run = async |n| client.run(&id(n).to_string()).await.unwrap();
+        for (n, title) in [(11, "Acme"), (12, "Shop"), (13, "old"), (14, "Plan")] {
+            assert_eq!(run(n).await.title, title);
+        }
+        for (n, delegated) in [(21, true), (22, false), (23, true)] {
+            assert_eq!(run(n).await.delegated, delegated, "{n}");
+        }
+        assert_eq!(client.slack(None).await.unwrap().version, 5);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn copies_agree_on_which_project_a_repository_is_in() {
         use runner_core::project::{Organize, Workspace};
@@ -275,23 +400,19 @@ mod postgres {
             };
             assert_eq!(refused.code, Code::Conflict);
 
-            // Either the conversation keeps it there, or it never begins.
+            // The conversation begins in the project it was for, or never.
             let (new, remove) = (new_run("Plan"), detach(owner));
             let (began, removed) = tokio::join!(
                 one.create_project_coordinator(owner, &new),
                 two.organize_project(&remove)
             );
-            match (began, removed) {
-                (Ok(run), Err(refused)) => {
-                    assert_eq!(refused.code, Code::Conflict);
+            assert_eq!(removed.unwrap().workspaces, []);
+            match began {
+                Ok(run) => {
+                    assert_eq!(run.project.as_ref(), Some(owner));
                     one.delete_run(&run.id).await.unwrap();
-                    two.organize_project(&remove).await.unwrap();
                 }
-                (Err(refused), Ok(project)) => {
-                    assert_eq!(refused.code, Code::Conflict);
-                    assert_eq!(project.workspaces, []);
-                }
-                both => panic!("only one of them should happen: {both:?}"),
+                Err(refused) => assert_eq!(refused.code, Code::Conflict),
             }
             assert_eq!(one.runs().await.unwrap(), []);
         }

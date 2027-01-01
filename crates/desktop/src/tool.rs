@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use runner_core::event::{Answer, Answerer, Browse, Call, Image, ToolStatus};
+use runner_core::event::{Answer, Answerer, Browse, Call, Ended, Image, ToolStatus};
 use runner_core::plan;
 use runner_core::tools::visible;
 use runner_core::words::{self, Kind, Line, State};
@@ -205,6 +205,12 @@ impl Tool {
         )
     }
 
+    /// A run that was given work ended, in the event numbered `seq`.
+    pub fn reported(seq: i64, run: &Ended, text: &str) -> Self {
+        let (line, said) = Line::reported(run, text);
+        Self::notice(format!("report-{seq}"), line, ToolStatus::Ok, said)
+    }
+
     fn notice(id: String, line: Line, status: ToolStatus, output: String) -> Self {
         Self {
             call: Call {
@@ -260,6 +266,11 @@ impl Tool {
             path: self.detail().unwrap_or_default(),
             html: self.html.clone()?,
         })
+    }
+
+    /// Whether it is always in view: a page to open, or word of another run.
+    pub fn stays(&self) -> bool {
+        self.html.is_some() || self.call.id.starts_with("report-")
     }
 
     /// Whether it is over and needs nobody to look at it.

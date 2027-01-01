@@ -6,11 +6,12 @@ use std::time::Duration;
 
 use api::{Code, Result, Runner, Server, Status, project::Call, repository};
 use rig_core::providers::auth::AuthContext;
-use runner_core::event::{Answer, Answerer, Event, Place};
+use runner_core::event::{Answer, Answerer, Event, Place, is_report};
 use runner_core::model::RunModel;
-use runner_core::project::{self, Action, Candidate, Scope, Workspace};
+use runner_core::project::{self, Action, Candidate, MAX_REVIEWED, Scope, Workspace};
 use runner_core::review::{Guidance, Instructions};
 use runner_core::{Provider, RejectedToken, Tokens};
+use sqlx::FromRow;
 use uuid::Uuid;
 
 use crate::runs::{self, State, Tx};
@@ -83,38 +84,88 @@ async fn replay(tx: &mut Tx, request: &Proposal, after: i64, call: &Call) -> Res
 #[derive(PartialEq)]
 struct Snapshot {
     scope: Scope,
-    // A turn can finish and resume with the same title, status and pod.
-    target: Option<(State, i64)>,
+    target: Option<Target>,
     memberships: Vec<(i64, String)>,
     user: Option<String>,
     reviewer: Option<String>,
 }
 
+/// How far the run is that it is for. A turn can finish and resume with the
+/// same title, status and pod. What the run saves while at work is no change
+/// to it, but what anyone writes to it is.
+#[derive(PartialEq)]
+struct Target {
+    attempt: i64,
+    stop: bool,
+    so_far: usize,
+}
+
+impl Target {
+    fn of(state: &State, events: &[Event]) -> Self {
+        let written = |event: &&Event| matches!(event, Event::User { .. });
+        Self {
+            attempt: state.attempt,
+            stop: state.stop,
+            so_far: match state.run.status {
+                Status::Running => events.iter().filter(written).count(),
+                _ => events.len(),
+            },
+        }
+    }
+}
+
+/// Where a run works, or None if in an empty folder.
+fn place(location: String, branch: String) -> Option<Workspace> {
+    (!location.is_empty()).then_some(Workspace { location, branch })
+}
+
+/// Whether anyone wrote to the run. How another one ended changes nothing of
+/// what the user asked for.
+async fn written_to(tx: &mut Tx, id: Uuid) -> Result<bool> {
+    let waiting = runs::inputs(tx, id).await?;
+    Ok(waiting.iter().any(|input| !is_report(input)))
+}
+
 /// Do not let a pod choose which other matches the reviewer can see. As in
 /// look-back, use normalized repository membership, not branch or worker_for.
-async fn candidates(tx: &mut Tx, members: &[(i64, String)]) -> Result<Vec<Candidate>> {
-    let rows: Vec<(Uuid, String, String, String, String)> = sqlx::query_as(
-        "SELECT id, title, repo, branch, CASE WHEN asks IS NULL THEN status ELSE 'asking' END \
-         FROM runs WHERE coordinates IS NULL AND repo <> '' \
-         AND NOT EXISTS (SELECT FROM slack_runs WHERE run_id = runs.id) ORDER BY id",
+async fn candidates(
+    tx: &mut Tx,
+    project: Uuid,
+    members: &[(i64, String)],
+) -> Result<Vec<Candidate>> {
+    #[derive(FromRow)]
+    struct Row {
+        id: Uuid,
+        title: String,
+        repo: String,
+        branch: String,
+        project: Option<Uuid>,
+        now: String,
+    }
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, title, repo, branch, project, \
+         CASE WHEN asks IS NULL THEN status ELSE 'asking' END AS now \
+         FROM runs WHERE coordinates IS NULL AND NOT EXISTS (SELECT FROM slack_runs s \
+         WHERE s.run_id = runs.id AND (s.project = $1) IS NOT TRUE) ORDER BY id",
     )
+    .bind(project)
     .fetch_all(&mut **tx)
     .await
     .map_err(db)?;
-    let mut runs = Vec::new();
-    for (id, title, location, branch, status) in rows {
-        let key = repository(&location);
-        if !members.iter().any(|(_, repo)| *repo == key) {
-            continue;
+    let belongs = |row: &Row| match row.project {
+        Some(id) => id == project,
+        None => {
+            let key = repository(&row.repo);
+            members.iter().any(|(_, repo)| *repo == key)
         }
-        runs.push(Candidate {
-            id: id.to_string(),
-            title,
-            workspace: Workspace { location, branch },
-            status,
-        });
-    }
-    Ok(runs)
+    };
+    let candidate = |row: Row| Candidate {
+        id: row.id.to_string(),
+        title: row.title,
+        workspace: place(row.repo, row.branch),
+        status: row.now,
+    };
+    Ok(rows.into_iter().filter(belongs).map(candidate).collect())
 }
 
 async fn snapshot(
@@ -126,12 +177,12 @@ async fn snapshot(
     let own = &request.own;
     let id = request.project;
     if own.run.asks.is_some()
-        || !runs::inputs(tx, own.id).await?.is_empty()
+        || written_to(tx, own.id).await?
         || super::previous(tx, own.id, &call.call_id).await?.is_some()
     {
         return Err(api::not_allowed());
     }
-    let mut target = None;
+    let mut directed = None;
     let mut original_task = None;
     match &call.action {
         Action::Message { run, .. } | Action::Stop { run } => {
@@ -142,7 +193,7 @@ async fn snapshot(
                 || state.attempt == 0
                 || (running && state.stop)
                 || (!running && matches!(call.action, Action::Stop { .. }))
-                || !runs::inputs(tx, state.id).await?.is_empty()
+                || written_to(tx, state.id).await?
             {
                 return Err(api::not_allowed());
             }
@@ -151,10 +202,13 @@ async fn snapshot(
                 return Err(api::not_allowed());
             }
             original_task = Some(project::original_task(&events).ok_or_else(api::not_allowed)?);
-            target = Some((state, events.len() as i64));
+            let target = Target::of(&state, &events);
+            directed = Some((place(state.run.repo, state.run.branch), target));
         }
-        Action::Start { .. } => {}
-        Action::Remember { .. } => return Err(api::not_allowed()),
+        Action::Start(_) => {}
+        Action::Remember { .. } | Action::Forget { .. } | Action::Brief { .. } => {
+            return Err(api::not_allowed());
+        }
     }
     // Hold every membership through the candidate read and the dispatch.
     // A repository added while we waited for the project lock isn't locked.
@@ -176,21 +230,15 @@ async fn snapshot(
     {
         return Err(api::not_allowed());
     }
-    let destination = match (&target, &call.action) {
-        (Some((state, _)), _) => Workspace {
-            location: state.run.repo.clone(),
-            branch: state.run.branch.clone(),
-        },
-        (None, Action::Start { workspace, prompt }) => {
-            let new = own.new_worker(&project, workspace.as_deref(), prompt)?;
-            Workspace {
-                location: new.repo,
-                branch: new.branch,
-            }
+    let (destination, target) = match (directed, &call.action) {
+        (Some((place, target)), _) => (place, Some(target)),
+        (None, Action::Start(start)) => {
+            let new = api::project::worker(&own.this_turn(), &project, start)?;
+            (place(new.repo, new.branch), None)
         }
         _ => return Err(api::not_allowed()),
     };
-    let runs = candidates(tx, &memberships).await?;
+    let runs = candidates(tx, id, &memberships).await?;
     let scope = Scope {
         project: id.to_string(),
         coordinator: own.run.id.clone(),
@@ -259,15 +307,31 @@ async fn try_review(
         return replay(&mut tx, &request, after, &call).await;
     }
     let id = request.own.id;
+    let decided = request.events.iter().filter_map(|event| match event {
+        Event::Answered {
+            by: Answerer::User,
+            call_id,
+            ..
+        } => Some(call_id.as_str()),
+        _ => None,
+    });
+    // One that failed or was interrupted counts too. Until the user decides on
+    // it there is no other, or a pod could ask again until it is allowed.
     let reserved = sqlx::query(
         "INSERT INTO project_reviews (run_id, user_seq, call_id, attempt, after_seq) \
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+         SELECT $1, $2, $3, $4, $5 WHERE \
+         (SELECT COUNT(*) FROM project_reviews WHERE run_id = $1 AND user_seq = $2) < $6 \
+         AND NOT EXISTS (SELECT FROM project_reviews WHERE run_id = $1 AND user_seq = $2 \
+         AND NOT answered AND call_id <> ALL($7)) \
+         ON CONFLICT DO NOTHING",
     )
     .bind(id)
     .bind(request.user_seq)
     .bind(&call.call_id)
     .bind(runner.attempt)
     .bind(after)
+    .bind(MAX_REVIEWED as i64)
+    .bind(decided.collect::<Vec<_>>())
     .execute(&mut *tx)
     .await
     .map_err(db)?;
@@ -299,7 +363,9 @@ async fn try_review(
     }
     let reply = match decision {
         Answer::Once => {
-            super::dispatch(&mut tx, &current.own, Some(current.project), call.action).await?
+            let project = super::by_id(&mut tx, current.project).await?;
+            let Proposal { own, events, .. } = &current;
+            super::dispatch(&mut tx, own, &project, &call.action, events).await?
         }
         Answer::No => String::new(),
         Answer::Always => return Ok(Vec::new()),

@@ -231,7 +231,8 @@ export type Project = {
   coordinator: string | null;
   brief: string;
   decisions: { text: string; run: string | null }[];
-  pins: string[];
+  /** Each with what the user calls it, if they named it. */
+  pins: { to: string; name: string | null }[];
 };
 
 export type Automation = {
@@ -246,6 +247,8 @@ export type Automation = {
   effort: string | null;
   /** Null while it is paused. */
   next_at: number | null;
+  /** Whether it is passed over for now, as its project is archived. */
+  rests: boolean;
   problem: string | null;
   recent: { run: string; at: number; manual: boolean }[];
 };

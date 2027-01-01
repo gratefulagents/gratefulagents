@@ -404,7 +404,8 @@ impl App {
                 let icon = Icon::new(Extra::GitBranch);
                 (label, icon, about, PathBuf::from(&copy.root))
             }
-            (None, Some(own)) if run.plain => {
+            // A project's conversation has no use for its own.
+            (None, Some(own)) if run.plain && !run.coordinator => {
                 let about = "The folder made for this run";
                 (run.source.clone(), folder_icon(None), about, own.clone())
             }
@@ -561,6 +562,8 @@ mod tests {
             folder: Some(folder.into()),
             repository: None,
             coordinator: false,
+            project: None,
+            delegated: false,
             workspace: None,
             worktree: copy.then(worktree),
             model: String::new(),

@@ -1,18 +1,25 @@
 //! The runner proposes an action. Only the local service can spend an
 //! instruction, ask the reviewer and save its answer with the effect.
 
-use runner_core::event::{Answer, Answerer, Event};
+use runner_core::event::{Answer, Answerer};
 use runner_core::model::RunModel;
-use runner_core::project::{self, Candidate, Scope};
+use runner_core::project::{self, Candidate, MAX_REVIEWED, Scope};
 use runner_core::review::{Guidance, Instructions, guidance};
 
 use super::*;
+
+/// Where `run` works, or None if in an empty folder.
+fn place(run: &Run) -> Option<Workspace> {
+    (!run.plain).then(|| here(run.workspace.clone()))
+}
 
 #[derive(PartialEq)]
 struct Snapshot {
     events: Vec<Event>,
     membership: i64,
     scope: Scope,
+    /// The run it is for, and how far that is: what it saves while at work is
+    /// no change to it, but what anyone writes to it is.
     target: Option<(Run, usize)>,
     user: Option<String>,
     reviewer: Option<Arc<Guidance>>,
@@ -27,10 +34,14 @@ pub(super) struct Verified {
 }
 
 async fn events(db: &mut SqliteConnection, id: &str) -> Result<Vec<Event>> {
-    let pending: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM inputs WHERE run_id = ?)")
-        .bind(id)
-        .fetch_one(&mut *db)
-        .await?;
+    // How another run ended changes nothing of what the user asked for.
+    let pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM inputs WHERE run_id = ?
+            AND json_extract(body, '$.type') <> 'reported')",
+    )
+    .bind(id)
+    .fetch_one(&mut *db)
+    .await?;
     ensure!(!pending, "A new message arrived.");
     Ok(Db::timed_events_in(db, id, 0)
         .await?
@@ -47,37 +58,39 @@ impl RunSetup {
         action: &Action,
     ) -> Result<Snapshot> {
         let (destination, target, original_task) = match action {
-            Action::Start { workspace, .. } => {
-                let destination = project.destination(workspace.as_deref())?.clone();
-                (destination, None, None)
+            Action::Start(start) => {
+                let destination = project.destination(start.workspace.as_deref())?;
+                (destination.cloned(), None, None)
             }
             Action::Stop { run } | Action::Message { run, .. } => {
-                let target = self.target(db, project, run).await?;
+                let mut target = self.target(db, project, run).await?;
                 ensure!(
                     target.asks.is_none() && target.status != Status::Asking,
                     NO_TARGET
                 );
                 let history = events(db, run).await?;
                 let task = project::original_task(&history).context(NO_TARGET)?;
-                (
-                    here(target.workspace.clone()),
-                    Some((target, history.len())),
-                    Some(task),
-                )
+                let mut so_far = history.len();
+                if target.status == Status::Running {
+                    target.updated_at = 0;
+                    let written = |event: &&Event| matches!(event, Event::User { .. });
+                    so_far = history.iter().filter(written).count();
+                }
+                (place(&target), Some((target, so_far)), Some(task))
             }
-            Action::Remember { .. } => {
-                anyhow::bail!("Saving a decision needs the user’s approval.")
-            }
+            _ => bail!("A change to the project notes needs the user’s approval."),
         };
-        destination.check()?;
-        let mut runs: Vec<_> = Db::for_look_back_in(db, &self.run.id)
+        if let Some(destination) = &destination {
+            destination.check()?;
+        }
+        let mut runs: Vec<_> = Db::for_look_back_in(db, project.id.as_deref())
             .await?
             .into_iter()
-            .filter(|r| !r.coordinator && project.workspaces.iter().any(|w| has(w, r)))
+            .filter(|r| !r.coordinator && belongs(project, r))
             .map(|r| Candidate {
+                workspace: place(&r),
                 id: r.id,
                 title: r.title,
-                workspace: here(r.workspace),
                 status: if r.asks.is_some() {
                     "asking"
                 } else {
@@ -87,11 +100,11 @@ impl RunSetup {
             })
             .collect();
         runs.sort_by(|a, b| a.id.cmp(&b.id));
-        let reviewer = guidance(
-            Path::new(&destination.location),
-            self.service.reviewer_instructions()?,
-        )
-        .await?;
+        let settings = self.service.reviewer_instructions()?;
+        let reviewer = match &destination {
+            Some(folder) => guidance(Path::new(&folder.location), settings).await?,
+            None => settings.map(|text| Arc::new(Guidance::personal(Some(text)))),
+        };
         Ok(Snapshot {
             membership: sqlx::query_scalar("SELECT membership FROM projects WHERE id = ?")
                 .bind(&project.id)
@@ -124,8 +137,18 @@ impl RunSetup {
         let before = self.snapshot(&mut tx, &project, action).await?;
         let user =
             project::proposal(&before.events, call_id, action).context("No current request.")?;
-        let claim = sqlx::query("INSERT INTO project_reviews (run_id, user_seq, call_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
-            .bind(&self.run.id).bind(user).bind(call_id).execute(&mut *tx).await?;
+        // One that failed or was interrupted counts too.
+        let claim = sqlx::query(
+            "INSERT INTO project_reviews (run_id, user_seq, call_id) SELECT $1, $2, $3
+             WHERE (SELECT count(*) FROM project_reviews WHERE run_id = $1 AND user_seq = $2) < $4
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&self.run.id)
+        .bind(user)
+        .bind(call_id)
+        .bind(MAX_REVIEWED as i64)
+        .execute(&mut *tx)
+        .await?;
         ensure!(claim.rows_affected() == 1, "Already reviewed.");
         tx.commit().await?;
         Ok(before)
@@ -196,11 +219,16 @@ impl RunSetup {
         };
         let saved = match action {
             _ if !allow => verified.save(self, tx, String::new()).await?,
-            Action::Message { run, prompt } => {
-                let started = self.message(&mut tx, &project, run, prompt).await?;
-                let saved = verified
-                    .save(self, tx, format!("Sent the message to run {run}."))
-                    .await?;
+            Action::Message {
+                run,
+                prompt,
+                images,
+            } => {
+                let events = &verified.before.events;
+                let message = self.task(&mut tx, prompt, *images, events).await?;
+                let (target, started) = self.message(&mut tx, &project, run, &message).await?;
+                let reply = action.reply(run, &target.title);
+                let saved = verified.save(self, tx, reply).await?;
                 self.sent(run, started);
                 saved
             }
@@ -213,24 +241,22 @@ impl RunSetup {
                 {
                     return Ok(Vec::new());
                 }
-                let saved = verified
-                    .save(self, tx, format!("Asked run {run} to stop."))
-                    .await?;
+                let target = verified.before.target.as_ref().context(NO_TARGET)?;
+                let reply = action.reply(run, &target.0.title);
+                let saved = verified.save(self, tx, reply).await?;
                 // Never resolve the id again after commit: it could be a new turn.
                 turn.cancel.cancel();
                 saved
             }
-            Action::Start { workspace, prompt } => {
+            Action::Start(start) => {
                 self.service.room(&mut tx, &project, None).await?;
+                let events = &verified.before.events;
+                let message = self
+                    .task(&mut tx, &start.prompt, start.images, events)
+                    .await?;
                 tx.commit().await?;
-                let folder = project.destination(workspace.as_deref())?;
-                self.start_worker(
-                    Path::new(&folder.location),
-                    workspace.clone(),
-                    prompt,
-                    Some(verified),
-                )
-                .await?;
+                self.start_worker(&project, start, message, Some(verified))
+                    .await?;
                 inner
                     .db
                     .events(&self.run.id, after)
@@ -239,7 +265,7 @@ impl RunSetup {
                     .map(|(_, e)| e)
                     .collect()
             }
-            Action::Remember { .. } => return Ok(Vec::new()),
+            _ => return Ok(Vec::new()),
         };
         *lock(&self.running.reply) = crate::Reply {
             after: after + saved.len() as i64,
@@ -290,15 +316,10 @@ impl Verified {
         self,
         caller: &RunSetup,
         tx: &mut Transaction<'_, Sqlite>,
-        id: &str,
+        reply: String,
     ) -> Result<()> {
         self.current(caller, tx).await?;
-        self.record(
-            caller,
-            tx,
-            format!("Started run {id} in a fresh copy of HEAD."),
-        )
-        .await?;
+        self.record(caller, tx, reply).await?;
         Ok(())
     }
 }

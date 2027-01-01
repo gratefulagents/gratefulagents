@@ -47,11 +47,11 @@ export function parted(runs: Iterable<Run>, now: number, project?: Project | nul
 export const runsOf = ({ runs: own, coordinator }: Project, runs: ReadonlyMap<string, Run>) =>
   [coordinator, ...own].flatMap((id) => runs.get(id ?? "") ?? []);
 
-/** The projects that have any of the `runs`, the last used first. */
-export function used(projects: Project[], runs: ReadonlyMap<string, Run>) {
-  const last = (project: Project) => Math.max(...runsOf(project, runs).map((run) => run.updated_at));
-  const some = projects.filter((project) => runsOf(project, runs).length);
-  return some.sort((one, other) => last(other) - last(one));
+/** The `projects`, the last used first and those without any of the `runs`
+    last. */
+export function sorted(projects: Project[], runs: ReadonlyMap<string, Run>) {
+  const last = (project: Project) => Math.max(0, ...runsOf(project, runs).map((run) => run.updated_at));
+  return [...projects].sort((one, other) => last(other) - last(one));
 }
 
 /** How they are, all in all. */

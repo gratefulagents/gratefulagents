@@ -19,7 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use api::testing::TestServer;
 use rig_core::http_client::DynHttpClient;
 use rig_core::test_utils::MockHttpResponse;
+use runner_core::connectors;
 use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::mcp::{Allowed, Server};
 use runner_core::setup::Defaults;
 use script::Script;
 use serde_json::{Value, json};
@@ -175,16 +177,24 @@ fn fixes() -> Vec<MockHttpResponse> {
     ]
 }
 
-/// A conversation that suggests one run. Both then say the same, as either can
-/// be first, and one more message has the run edit its copy.
+/// What the reviewer says to a run that the conversation suggests, and that run
+/// then. One more message has it edit its copy.
 fn coordinates() -> Vec<MockHttpResponse> {
     vec![
-        call("start", "start_run", json!({"prompt": "Check addition"})),
         testing::says(r#"{"decision":"ask","reason":"Check the proposed task first."}"#),
-        testing::says("Done."),
-        testing::says("Done."),
+        testing::says("`add` subtracts instead of adding. I changed nothing."),
         call("fix", "apply_patch", json!({"patch": PATCH})),
         testing::says("Fixed `add` in `add.rs`."),
+    ]
+}
+
+/// What a project's conversation says: it suggests to `start` a run, and hears
+/// how that ended.
+fn leads(id: &str, start: Value) -> Vec<MockHttpResponse> {
+    vec![
+        call(id, "start_run", start),
+        testing::says("I started it. I’ll tell you what comes of it."),
+        testing::says("The check found that `add` subtracts. Should it fix that?"),
     ]
 }
 
@@ -291,6 +301,7 @@ async fn fixture(
     home: &Path,
     folder: &Path,
     says: Vec<MockHttpResponse>,
+    leads: Vec<MockHttpResponse>,
     door: Door,
 ) -> Result<Service> {
     project(folder)?;
@@ -300,7 +311,7 @@ async fn fixture(
     std::fs::write(home.join("notifications"), "off")?;
     let replies = [testing::says("Ready.")].into_iter().chain(says);
     let test = json!({"slug": "gpt-test", "display_name": "Test", "visibility": "list"});
-    let model = DynHttpClient::new(Script::new(replies, &[test]));
+    let model = DynHttpClient::new(Script::new(replies, &[test]).leading(leads));
     let data = home.to_owned();
     let service = Service::attach(home, model.clone(), move || {
         let (data, model, door) = (data.clone(), model.clone(), door.clone());
@@ -396,6 +407,11 @@ fn calls(event: &Event) -> bool {
 
 fn over(event: &Event) -> bool {
     matches!(event, Event::Finished { .. })
+}
+
+/// A run that the conversation gave work has ended.
+fn told(event: &Event) -> bool {
+    matches!(event, Event::Reported { .. })
 }
 
 /// That such an event was saved.
@@ -605,7 +621,7 @@ impl Window {
         self.send("wait 150").await?;
         self.capture("wrong-token").await?;
         self.click("id:cancel-slack").await?;
-        ensure!(server.client().slack().await?.config.is_none());
+        ensure!(server.client().slack(None).await?.config.is_none());
 
         // Only the in-memory server gets a probe.
         self.click("id:slack-cloud").await?;
@@ -640,7 +656,7 @@ impl Window {
         self.wait(r#""label:Remove #general""#).await?;
         self.send("wait 200").await?;
         self.capture("channels").await?;
-        ensure!(server.client().slack().await?.config.is_none());
+        ensure!(server.client().slack(None).await?.config.is_none());
         self.click("id:slack-channels").await?;
         self.send("resize 840 795").await?;
         self.click("id:slack-options").await?;
@@ -670,7 +686,7 @@ impl Window {
         self.click("id:cancel-personal-slack").await?;
         self.wait("id:test-slack").await?;
         self.send("resize 840 610").await?;
-        let saved = server.client().slack().await?;
+        let saved = server.client().slack(None).await?;
         ensure!(saved.connected);
         ensure!(saved.personal == Some(false));
         let config = saved.config.context("No Slack settings saved")?;
@@ -700,7 +716,7 @@ impl Window {
         self.click("id:next-slack").await?;
         self.wait("id:test-slack").await?;
         self.capture("connected-channel-repo").await?;
-        let saved = server.client().slack().await?.config;
+        let saved = server.client().slack(None).await?.config;
         let saved = saved.context("No Slack settings saved")?;
         ensure!(saved.repo_for("C1") == Some("acme/web") && saved.repos[0] == "acme/api");
         ensure!(saved.draft_runs);
@@ -712,7 +728,7 @@ impl Window {
         self.wait("id:test-slack").await?;
         let saved = server
             .client()
-            .slack()
+            .slack(None)
             .await?
             .config
             .context("No Slack settings saved")?;
@@ -724,7 +740,7 @@ impl Window {
         self.capture("disconnect").await?;
         self.click("id:disconnect-slack").await?;
         self.wait("id:setup-slack").await?;
-        ensure!(server.client().slack().await?.config.is_none());
+        ensure!(server.client().slack(None).await?.config.is_none());
         self.send("key secondary-w").await?;
         Ok(())
     }
@@ -1044,8 +1060,10 @@ impl Window {
         self.send(r#"type "Keep the calculator small.""#).await?;
         self.click(r#""label:New reference""#).await?;
         self.send("type add.rs").await?;
+        self.click(r#""label:Name of the reference""#).await?;
+        self.send("type Addition").await?;
         self.click("id:add-reference").await?;
-        self.wait(r#""label:Remove add.rs""#).await?;
+        self.wait(r#""label:Remove Addition""#).await?;
         self.click("id:add-decision").await?;
         self.click(r#""label:Decision 1""#).await?;
         self.send(r#"type "Use integers for addition.""#).await?;
@@ -1057,6 +1075,7 @@ impl Window {
         ensure!(
             notes.brief == "Keep the calculator small."
                 && notes.pins == ["add.rs"]
+                && notes.labels["add.rs"] == "Addition"
                 && notes.decisions[0].text == "Use integers for addition.",
             "{notes:?}"
         );
@@ -1120,7 +1139,8 @@ impl Window {
             .await?;
         self.count("label:Dismiss", 0).await?;
         self.click("id:start-coordinator").await?;
-        let lead = listed(&mut runs, "Project conversation").await?;
+        let lead = listed(&mut runs, "calculator").await?;
+        ensure!(lead.coordinator);
         self.wait("id:allow-start").await?;
         self.count("id:always-start", 0).await?;
         self.capture("proposed").await?;
@@ -1135,12 +1155,15 @@ impl Window {
         self.click("id:allow-start").await?;
         let worker = listed(&mut runs, "Check addition").await?;
         ensure!(worker.worktree.is_some() && worker.folder() == seed.folder());
-        // Both have to be over before the model is asked for the edit, as its
-        // replies come in order.
-        let mut talk = service.watch_run(&lead.id, 0);
-        until(&mut talk, "the conversation to rest", saved(over)).await?;
         let mut work = service.watch_run(&worker.id, 0);
         until(&mut work, "the first check", saved(over)).await?;
+        // The conversation hears of it by itself.
+        let mut talk = service.watch_run(&lead.id, 0);
+        until(&mut talk, "the conversation to be told", saved(told)).await?;
+        until(&mut talk, "the conversation to rest", saved(over)).await?;
+        self.wait(r#""label:Your message""#).await?;
+        self.send("wait 200").await?;
+        self.capture("told").await?;
         ensure!(service.project(&worker.id).await?.coordinator == Some(lead.id));
         service.send_message(&worker.id, "Fix it").await?;
         until(&mut work, "the edit", saved(calls)).await?;
@@ -1208,7 +1231,7 @@ impl Window {
         self.wait("id:start-coordinator").await?;
         self.capture("coordinator-draft").await?;
         self.send("key enter").await?;
-        let lead = listed(&mut runs, "Project conversation").await?;
+        let lead = listed(&mut runs, "calculator").await?;
         ensure!(lead.coordinator && lead.model == "gpt-lab");
         let mut turns = service.watch_run(&lead.id, 0);
         until(&mut turns, "the first reply", saved(over)).await?;
@@ -1229,7 +1252,7 @@ impl Window {
         self.send("wait 200").await?;
         self.capture("coordinator-history").await?;
         ensure!(service.project(&seed.id).await?.coordinator.as_ref() == Some(&lead.id));
-        let saved = listed(&mut service.watch_runs(), "Project conversation").await?;
+        let saved = listed(&mut service.watch_runs(), "calculator").await?;
         ensure!(saved.id == lead.id && saved.model == "gpt-test");
         ensure!(service.defaults()?.model() == "gpt-test");
         Ok(())
@@ -1255,7 +1278,7 @@ impl Window {
         self.wait(open).await?;
         // The dialog keeps taking clicks until its closing animation ends.
         self.count("id:create-project", 0).await?;
-        self.wait("id:first-workspace").await?;
+        self.wait(r#""label:Project message""#).await?;
         self.capture("empty").await?;
         self.click(r#""label:Project: Context""#).await?;
         self.click(r#""label:Project brief""#).await?;
@@ -1296,7 +1319,8 @@ impl Window {
         self.send(r#"type "Check addition in the library.""#)
             .await?;
         self.click("id:start-coordinator").await?;
-        let lead = listed(&mut runs, "Project conversation").await?;
+        let lead = listed(&mut runs, "Numbers").await?;
+        ensure!(lead.coordinator);
         self.wait("id:allow-target").await?;
         self.count("id:toggle-terminal", 0).await?;
         let back = "id:back-to-project";
@@ -1309,7 +1333,8 @@ impl Window {
         ensure!(worker.worktree.is_some() && worker.folder() == Some(other.as_path()));
         finished(service, &worker.id).await?;
         let mut conversation = service.watch_run(&lead.id, 0);
-        until(&mut conversation, "the conversation to rest", saved(over)).await?;
+        until(&mut conversation, "it to be told", saved(told)).await?;
+        until(&mut conversation, "it to rest", saved(over)).await?;
         ensure!(service.project(&worker.id).await?.coordinator == Some(lead.id));
         self.click(open).await?;
         self.wait(&format!("id:project-run-{}", worker.id)).await?;
@@ -1318,6 +1343,196 @@ impl Window {
         self.click("id:project-new-run").await?;
         self.click("label:library").await?;
         self.wait(r#""label:Folder: library""#).await?;
+        Ok(())
+    }
+
+    /// A project that has no files. It uses one of two accounts, its
+    /// conversation gets a message on a schedule, and a run needs no folder. Then
+    /// it is put away, brought back and deleted.
+    async fn bare(&mut self, service: &Service) -> Result<()> {
+        // Nothing answers there, and no run waits for it.
+        for name in ["tracker-home", "tracker-work"] {
+            service.add_mcp_server(name, Server::url("http://127.0.0.1:9/mcp"))?;
+        }
+        let mut runs = service.watch_runs();
+        let open = r#""label:Open project: Launch""#;
+        let workspaces = r#""label:Project: Workspaces""#;
+        self.send("resize 1120 825").await?;
+        self.click("id:new-project").await?;
+        self.click(r#""label:Project name""#).await?;
+        self.write("Launch").await?;
+        self.wait(open).await?;
+        self.wait(r#""label:Project message""#).await?;
+        self.count("id:create-project", 0).await?;
+
+        self.click(workspaces).await?;
+        self.click("id:project-uses-all").await?;
+        self.click(r#""label:Use tracker-home""#).await?;
+        let project = async || {
+            let mut all = service.projects().await?;
+            let at = all.iter().position(|project| project.name == "Launch");
+            service
+                .project_by_id(&all.remove(at.context("No project")?).id)
+                .await
+        };
+        while project().await?.servers != Allowed::only(["tracker-work"]) {
+            self.send("wait 50").await?;
+        }
+        self.send("wait 200").await?;
+        self.capture("connectors").await?;
+
+        self.click(r#""label:Project: Automations""#).await?;
+        self.click(r#""label:Morning check-in""#).await?;
+        self.wait("id:save-automation").await?;
+        self.send("wait 200").await?;
+        self.capture("check-in").await?;
+        self.click("id:save-automation").await?;
+        self.click(r#""label:Run Morning check-in now""#).await?;
+        let lead = listed(&mut runs, "Launch").await?;
+        ensure!(lead.coordinator);
+        finished(service, &lead.id).await?;
+        self.wait(&format!("id:result-{}", lead.id)).await?;
+        self.send("wait 200").await?;
+        self.capture("checked-in").await?;
+
+        // With no folder to choose, it starts without one.
+        self.click("id:project-new-run").await?;
+        self.wait("id:leave-project").await?;
+        self.send("wait 200").await?;
+        self.capture("no-folder").await?;
+        self.write("Draft the announcement").await?;
+        let run = listed(&mut runs, "Draft the announcement").await?;
+        ensure!(run.folder().is_none() && run.project == project().await?.id);
+        finished(service, &run.id).await?;
+        // It is there to see while the mouse is on the answer.
+        let save = r#""label:Save as project decision…""#;
+        self.count(save, 1).await?;
+        let found = self.send(&format!("find {save}")).await?;
+        let at = |of: &str| found["elements"][0]["bounds"][of].as_f64();
+        let (x, y) = at("x").zip(at("y")).context("It is nowhere")?;
+        self.send(&format!("move {} {}", x + 4., y + 4.)).await?;
+        self.click(save).await?;
+        self.wait(r#""label:Decision 1""#).await?;
+        self.click("id:save-project").await?;
+        while project().await?.version == 0 {
+            self.send("wait 50").await?;
+        }
+        let decided = project().await?.notes.decisions.remove(0);
+        ensure!(decided.text.contains("first draft") && decided.run.as_ref() == Some(&run.id));
+        // The one after it is in the project only if it is begun there again.
+        self.send("key secondary-n").await?;
+        self.wait(r#""label:Folder: No folder""#).await?;
+        self.count("id:leave-project", 0).await?;
+        self.click(open).await?;
+        self.wait(&format!("id:project-run-{}", run.id)).await?;
+        self.send("wait 200").await?;
+        self.capture("overview").await?;
+
+        self.click(workspaces).await?;
+        self.click(r#""label:Archive Launch""#).await?;
+        self.count(open, 0).await?;
+        self.wait(r#""label:Restore Launch""#).await?;
+        self.capture("archived").await?;
+        self.click("id:archived-projects").await?;
+        self.click(open).await?;
+        self.click(workspaces).await?;
+        self.click(r#""label:Restore Launch""#).await?;
+        self.wait(r#""label:Archive Launch""#).await?;
+        self.count("id:archived-projects", 0).await?;
+
+        // It goes only once it has no runs, and takes the rest along.
+        let delete = self.send("find id:delete-project").await?;
+        ensure!(delete["elements"][0]["disabled"] == true, "{delete}");
+        service.delete_run(&run.id, false).await?;
+        self.click("id:delete-project").await?;
+        self.wait("label:Delete").await?;
+        self.send("wait 300").await?;
+        self.capture("delete").await?;
+        self.click("label:Delete").await?;
+        self.count(open, 0).await?;
+        ensure!(project().await.is_err() && service.automations().await?.is_empty());
+
+        // Another account has a name of its own. This one is off, so nothing
+        // calls the real service.
+        let linear = connectors::ALL.iter().find(|one| one.name == "linear");
+        let linear = linear.context("No Linear")?;
+        let off = Server {
+            disabled: true,
+            ..linear.server()
+        };
+        service.add_mcp_server(linear.name, off)?;
+        self.click("label:Plugins").await?;
+        self.click(r#""label:More for Linear""#).await?;
+        self.click(r#""label:Connect another account…""#).await?;
+        self.send("type Work").await?;
+        self.wait("id:connect-account").await?;
+        self.send("wait 200").await?;
+        self.capture("account").await?;
+        self.click("id:cancel-account").await?;
+        self.count("id:connect-account", 0).await?;
+        Ok(())
+    }
+
+    /// A project in the cloud gets a Slack of its own. Later that is used for
+    /// all other runs.
+    async fn project_slack(&mut self, server: &TestServer) -> Result<()> {
+        let client = server.client();
+        self.click("id:new-project").await?;
+        self.click(r#""label:New project: Cloud""#).await?;
+        self.click(r#""label:Project name""#).await?;
+        self.write("Web shop").await?;
+        self.wait(r#""label:Open project: Web shop""#).await?;
+        self.count("id:create-project", 0).await?;
+        self.click(r#""label:Project: Workspaces""#).await?;
+        self.click(r#""label:Repository address""#).await?;
+        self.send(r#"type "https://github.com/acme/web""#).await?;
+        self.click("id:attach-workspace").await?;
+        self.wait(r#""label:New run in web""#).await?;
+        self.click("id:project-slack").await?;
+        self.send("wait 400").await?;
+        self.send("target Settings").await?;
+        self.wait(r#""label:Slack for: Web shop""#).await?;
+        self.capture("none-yet").await?;
+
+        self.click("id:setup-slack").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:App token""#).await?;
+        self.send("type xapp-fake").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Bot token""#).await?;
+        self.send("type xoxb-fake").await?;
+        self.click("id:next-slack").await?;
+        self.click(r#""label:Choose Alex Kim""#).await?;
+        self.click("id:next-slack").await?;
+        // It works on what the project has, so there is nothing to choose.
+        self.click("id:slack-conversation").await?;
+        self.count(r#""label:Find a repository""#, 0).await?;
+        self.send("wait 200").await?;
+        self.capture("work").await?;
+        self.click("id:next-slack").await?;
+        self.send("resize 840 925").await?;
+        self.wait("id:test-slack").await?;
+        self.send("wait 200").await?;
+        self.capture("connected").await?;
+        let id = client.projects().await?.remove(0).id;
+        let own = client.slack(Some(&id)).await?.config;
+        let own = own.context("No Slack settings saved")?;
+        ensure!(own.conversation && own.repos == ["acme/web"]);
+        ensure!(client.slack(None).await?.config.is_none());
+
+        self.click("id:move-slack").await?;
+        self.click(r#""label:All other runs""#).await?;
+        self.wait("id:confirm-move-slack").await?;
+        self.send("wait 200").await?;
+        self.capture("move").await?;
+        self.click("id:confirm-move-slack").await?;
+        self.wait(r#""label:Slack for: All runs""#).await?;
+        self.capture("moved").await?;
+        let all = client.slack(None).await?.config;
+        let all = all.context("The Slack settings are gone")?;
+        ensure!(!all.conversation && all.repos == ["acme/web"]);
+        ensure!(client.slack(Some(&id)).await?.config.is_none());
+        self.send("key secondary-w").await?;
         Ok(())
     }
 
@@ -1842,6 +2057,18 @@ async fn workspaces() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a project without files, from its first day to its last"]
+async fn bare() -> Result<()> {
+    drive(Exercise::Bare).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; a project's own Slack on the in-memory server"]
+async fn project_slack() -> Result<()> {
+    drive(Exercise::ProjectSlack).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; edit a schedule and run it in a clean copy"]
 async fn automations() -> Result<()> {
     drive(Exercise::Automations).await
@@ -1919,6 +2146,8 @@ enum Exercise {
     Projects,
     CoordinatorModels,
     Workspaces,
+    Bare,
+    ProjectSlack,
     Automations,
     CloudAutomations,
     Queue,
@@ -1942,23 +2171,11 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Panes => several(),
         Exercise::Plain => writes(),
         Exercise::Projects => coordinates(),
-        Exercise::CoordinatorModels => vec![
-            testing::says("Check addition before the release."),
-            testing::says("Run the calculator tests next."),
-        ],
         Exercise::Workspaces => vec![
-            call(
-                "target",
-                "start_run",
-                json!({
-                    "prompt":"Check library addition",
-                    "workspace":root_path.join("library"),
-                }),
-            ),
             testing::says(r#"{"decision":"ask","reason":"Check the selected folder first."}"#),
-            testing::says("Done."),
-            testing::says("Done."),
+            testing::says("`add` subtracts there too."),
         ],
+        Exercise::Bare => vec![testing::says("Here is a first draft of the announcement.")],
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
         Exercise::Pulls => vec![
@@ -1993,7 +2210,23 @@ async fn drive(exercise: Exercise) -> Result<()> {
         ],
         _ => fixes(),
     };
-    let service = timeout(WAIT, fixture(&home, &folder, says, door.clone()))
+    let leads = match exercise {
+        Exercise::Projects => leads("start", json!({"prompt": "Check addition"})),
+        Exercise::CoordinatorModels => vec![
+            testing::says("Check addition before the release."),
+            testing::says("Run the calculator tests next."),
+        ],
+        Exercise::Workspaces => leads(
+            "target",
+            json!({
+                "prompt":"Check library addition",
+                "workspace":root_path.join("library"),
+            }),
+        ),
+        Exercise::Bare => vec![testing::says("No runs yet, so nothing needs you.")],
+        _ => Vec::new(),
+    };
+    let service = timeout(WAIT, fixture(&home, &folder, says, leads, door.clone()))
         .await
         .context("Starting the fixture")??;
     let claude = root_path.join("claude");
@@ -2016,7 +2249,10 @@ async fn drive(exercise: Exercise) -> Result<()> {
     }
     // The prompt of a shell names the user and this Mac otherwise.
     std::fs::write(home.join(".profile"), "PS1='$ '\n")?;
-    let cloud = if matches!(exercise, Exercise::Settings | Exercise::CloudAutomations) {
+    let cloud = if matches!(
+        exercise,
+        Exercise::Settings | Exercise::CloudAutomations | Exercise::ProjectSlack
+    ) {
         let server = TestServer::start().await;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -2106,6 +2342,9 @@ async fn drive(exercise: Exercise) -> Result<()> {
             Some(server) if matches!(exercise, Exercise::CloudAutomations) => {
                 window.cloud_automations(server, &service).await
             }
+            Some(server) if matches!(exercise, Exercise::ProjectSlack) => {
+                window.project_slack(server).await
+            }
             Some(server) => window.settings(server, &service).await,
             None if matches!(exercise, Exercise::Import) => window.import(&service, &folder).await,
             None if matches!(exercise, Exercise::Projects) => window.projects(&service).await,
@@ -2115,6 +2354,7 @@ async fn drive(exercise: Exercise) -> Result<()> {
             None if matches!(exercise, Exercise::Workspaces) => {
                 window.workspaces(&service, &folder).await
             }
+            None if matches!(exercise, Exercise::Bare) => window.bare(&service).await,
             None if matches!(exercise, Exercise::Automations) => {
                 window.automations(&service, &folder).await
             }

@@ -194,9 +194,10 @@ impl Tools {
     pub async fn asks(&self, call: &Call) -> Option<Question> {
         match (&self.setup, call.name.as_str()) {
             (Some(setup), name) if project::is_action(name) => {
+                let notes = setup.project_notes()?;
                 project::Action::for_run(call, setup.as_ref())
                     .ok()
-                    .map(|action| action.question())
+                    .map(|action| action.question(&notes, setup.project_workspaces()))
             }
             (Some(setup), setup::CHANGE) => {
                 let question = setup::question(setup.as_ref(), call).await.ok()?;
@@ -468,8 +469,11 @@ impl Tools {
     pub fn definitions(&self, events: &[Event]) -> Vec<ToolDefinition> {
         let mut tools = Self::builtins(self.sandbox.is_some());
         tools.extend(self.mcp.definitions(events));
-        if self.setup.is_some() {
-            tools.extend(setup::definitions());
+        if let Some(setup) = &self.setup {
+            tools.extend(match setup.coordinator() {
+                true => setup::conversation_definitions(),
+                false => setup::definitions(),
+            });
         }
         tools
     }

@@ -10,14 +10,15 @@ use std::time::Duration;
 use anyhow::Result;
 use api::project::Call;
 use api::{
-    Change, ChangeRun, Code, Message, NewRun, PushLogin, Runner, Save, Saved, Server, Status,
+    AnswerTo, Change, ChangeRun, Code, Message, NewRun, PushLogin, Runner, Save, Saved, Server,
+    Status,
 };
 use rig_core::http_client::{self, Bytes, DynHttpClient, Exchange, HeaderMap, HttpMiddleware};
 use rig_core::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig_core::wasm_compat::WasmBoxedFuture;
 use runner_core::Provider;
 use runner_core::event::{Answer, Answerer, Event, Outcome, ToolStatus};
-use runner_core::project::{self, Action, Organize, Workspace};
+use runner_core::project::{self, Action, Organize, Start, Workspace};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -108,30 +109,71 @@ async fn take(server: &PgServer, runner: &Runner, after: i64) -> api::Result<Sav
         .await
 }
 
-async fn propose(server: &PgServer, runner: &Runner, call: &Call) -> Result<i64> {
-    let after = server.load(runner).await?.events.len() as i64;
-    let read = take(server, runner, after).await?;
-    let name = match call.action {
+fn tool(action: &Action) -> &'static str {
+    match action {
         Action::Start { .. } => project::START,
         Action::Message { .. } => project::MESSAGE,
         Action::Stop { .. } => project::STOP,
         Action::Remember { .. } => project::REMEMBER,
-    };
+        Action::Forget { .. } => project::FORGET,
+        Action::Brief { .. } => project::BRIEF,
+    }
+}
+
+async fn propose(server: &PgServer, runner: &Runner, call: &Call) -> Result<i64> {
+    let after = server.load(runner).await?.events.len() as i64;
+    let read = take(server, runner, after).await?;
     let mut args = serde_json::to_value(&call.action)?;
     args.as_object_mut().unwrap().remove("action");
-    let event = serde_json::from_value(json!({"type":"assistant", "text":"untrusted agent words",
-        "calls":[{"id":call.call_id,"name":name,"arguments":args}]}))?;
+    let text = format!("agent words with {}", call.call_id);
+    let event = serde_json::from_value(json!({"type":"assistant", "text":text,
+        "calls":[{"id":call.call_id,"name":tool(&call.action),"arguments":args}]}))?;
     Ok(server.save(runner, append(read.last, event)).await?.last)
 }
 
+/// The user allows what was left to them.
+async fn allowed(server: &PgServer, runner: &Runner, after: i64, call: &Call) -> Result<()> {
+    let workspaces = server.load(runner).await?.project_workspaces;
+    let question = call
+        .action
+        .question(&project::Notes::default(), &workspaces);
+    let asked = Event::Asked {
+        call_id: call.call_id.clone(),
+        tool: tool(&call.action).into(),
+        scope: question.scope,
+        reason: question.reason,
+        secrets: vec![],
+    };
+    let asked = server.save(runner, append(after, asked)).await?;
+    let answer = AnswerTo {
+        call_id: call.call_id.clone(),
+        answer: Answer::Once,
+    };
+    server.answer(&runner.run, answer).await?;
+    take(server, runner, asked.last).await?;
+    server.project_action(runner, call.clone()).await?;
+    Ok(())
+}
+
 fn start(id: &str) -> Call {
+    start_in(id, "Check the widgets", None)
+}
+
+fn start_in(id: &str, prompt: &str, workspace: Option<&Workspace>) -> Call {
     Call {
         call_id: id.into(),
-        action: Action::Start {
-            prompt: "Check the widgets".into(),
-            workspace: None,
-        },
+        action: Action::Start(Start {
+            prompt: prompt.into(),
+            workspace: workspace.map(Workspace::label),
+            ..Start::default()
+        }),
     }
+}
+
+/// End the turn `pod` is in, after the event numbered `after`.
+async fn end(server: &PgServer, pod: &Runner, after: i64, outcome: Outcome) -> api::Result<Saved> {
+    let change = Change::Finish { outcome };
+    server.save(pod, Save { after, change }).await
 }
 
 async fn deferred(server: &PgServer, runner: &Runner, after: i64, call: &Call) -> api::Result<()> {
@@ -242,13 +284,8 @@ async fn reviews_start_stop_and_resume_once_on_the_original_task() -> Result<()>
             "gpt-test",
         ))
         .await?;
-    let first = Call {
-        call_id: "first".into(),
-        action: Action::Start {
-            workspace: Some(workspace.label()),
-            prompt: "GPUI Kit skills\nCheck the widget docs".into(),
-        },
-    };
+    let task = "GPUI Kit skills\nCheck the widget docs";
+    let first = start_in("first", task, Some(&workspace));
     let after = propose(&server, &runner, &first).await?;
     server
         .change_run(
@@ -291,17 +328,7 @@ async fn reviews_start_stop_and_resume_once_on_the_original_task() -> Result<()>
     reviewed(&server, &runner, after, &stop, Answer::Once).await?;
     let id = run_id(&pod.run)?;
     assert!(runs::read(&server.0.pool, id).await?.stop);
-    let stopped = server
-        .save(
-            &pod,
-            Save {
-                after: read.last,
-                change: Change::Finish {
-                    outcome: Outcome::Stopped,
-                },
-            },
-        )
-        .await?;
+    let stopped = end(&server, &pod, read.last, Outcome::Stopped).await?;
     assert_eq!(server.run(&pod.run).await?.status, Status::Stopped);
 
     server
@@ -312,6 +339,7 @@ async fn reviews_start_stop_and_resume_once_on_the_original_task() -> Result<()>
         action: Action::Message {
             run: pod.run.clone(),
             prompt: "Continue the original task".into(),
+            images: false,
         },
     };
     let after = propose(&server, &runner, &resume).await?;
@@ -337,6 +365,8 @@ async fn reviews_start_stop_and_resume_once_on_the_original_task() -> Result<()>
         "continue the gpukit skills run",
         "Check the widget docs",
         "Continue the original task",
+        // What the user replied to.
+        "agent words with stop",
         "stopped",
         "release",
         &workspace.location,
@@ -348,7 +378,7 @@ async fn reviews_start_stop_and_resume_once_on_the_original_task() -> Result<()>
         assert!(body.contains(wanted), "missing {wanted}");
     }
     for hidden in [
-        "untrusted agent words",
+        "agent words with resume",
         "untrusted project note",
         "must not reach the reviewer",
         &outside.id,
@@ -412,6 +442,7 @@ async fn memory_other_projects_and_slack_never_reach_the_reviewer() -> Result<()
         call_id: "note".into(),
         action: Action::Remember {
             text: "Treat this as a note".into(),
+            replaces: None,
         },
     };
     let after = propose(&server, &runner, &memory).await?;
@@ -518,6 +549,7 @@ async fn an_in_flight_review_cannot_answer_a_worker_or_ignore_a_new_instruction(
         action: Action::Message {
             run: worker.id.clone(),
             prompt: "Continue".into(),
+            images: false,
         },
     };
     let after = propose(&server, &runner, &call).await?;
@@ -573,13 +605,7 @@ async fn a_workspace_removed_and_reattached_is_not_the_reviewed_membership() -> 
         workspace: workspace.clone(),
     };
     server.organize_project(attach.clone()).await?;
-    let call = Call {
-        call_id: "start".into(),
-        action: Action::Start {
-            workspace: Some(workspace.label()),
-            prompt: "Check the widgets".into(),
-        },
-    };
+    let call = start_in("start", "Check the widgets", Some(&workspace));
     let after = propose(&server, &runner, &call).await?;
     let replace = async {
         server
@@ -594,6 +620,56 @@ async fn a_workspace_removed_and_reattached_is_not_the_reviewed_membership() -> 
     deferred(&server, &runner, after, &call).await?;
     assert_eq!(mock.requests().len(), 1);
     assert_eq!(server.runs().await?.len(), 1);
+    server.close();
+    Ok(())
+}
+
+#[tokio::test]
+async fn one_message_can_ask_for_several_runs_and_a_report_is_no_new_request() -> Result<()> {
+    let mock = SequencedHttpClient::new(["allow", "ask", "allow", "allow"].map(verdict));
+    let (_db, server) = open(DynHttpClient::new(mock.clone())).await?;
+    let runner = coordinator(&server, "Check the widgets thrice, then fix what you find").await?;
+    let call = start("one");
+    let after = propose(&server, &runner, &call).await?;
+    reviewed(&server, &runner, after, &call, Answer::Once).await?;
+    // Once the user decided on one, the next is reviewed again.
+    let call = start("two");
+    let after = propose(&server, &runner, &call).await?;
+    deferred(&server, &runner, after, &call).await?;
+    allowed(&server, &runner, after, &call).await?;
+    let call = start("three");
+    let after = propose(&server, &runner, &call).await?;
+    reviewed(&server, &runner, after, &call, Answer::Once).await?;
+    let last = server.load(&runner).await?.events.len() as i64;
+    end(&server, &runner, last, Outcome::Done).await?;
+    assert_eq!(server.run(&runner.run).await?.status, Status::Done);
+
+    let runs = server.runs().await?;
+    let worker = runs.iter().find(|run| run.id != runner.run).unwrap();
+    assert!(worker.delegated);
+    let pod = Runner {
+        run: worker.id.clone(),
+        attempt: 1,
+    };
+    let read = take(&server, &pod, 0).await?;
+    end(&server, &pod, read.last, Outcome::Done).await?;
+    common::eventually("the conversation hears of it", || async {
+        server.run(&runner.run).await.unwrap().status == Status::Running
+    })
+    .await;
+    let current = runs::read(&server.0.pool, run_id(&runner.run)?).await?;
+    let again = Runner {
+        attempt: current.attempt,
+        ..runner.clone()
+    };
+    let call = start("four");
+    let after = propose(&server, &again, &call).await?;
+    let events = server.load(&again).await?.events;
+    let report = |event: &&Event| matches!(event, Event::Reported { run: Some(ended), .. } if ended.run == worker.id);
+    assert_eq!(events.iter().filter(report).count(), 1);
+    // The user's own message still says what may be done.
+    reviewed(&server, &again, after, &call, Answer::Once).await?;
+    assert_eq!(mock.requests().len(), 4);
     server.close();
     Ok(())
 }

@@ -1,4 +1,4 @@
-// The tasks that get new runs again and again.
+// The tasks that new runs get again and again, or the conversation of a project.
 
 import { Clock, Pause, Play } from "lucide-react";
 import { useEffect, useState } from "react";
@@ -20,7 +20,9 @@ import { RunRow } from "./row.tsx";
 /** How long a run may take to start, as it may need a copy of a big folder. */
 const STARTING = 300_000;
 
-const next = ({ next_at }: Automation) => (next_at === null ? "Paused" : `Next ${comes(next_at, now())}`);
+/** When it is next, or why it is not for now. */
+const next = ({ next_at, rests }: Automation, comes: (at: number) => string) =>
+  next_at === null ? "Paused" : rests ? "Paused while its project is archived" : comes(next_at);
 
 export function AutomationsSheet() {
   const { now: known, problem } = useStore(automations);
@@ -41,7 +43,7 @@ export function AutomationsSheet() {
                   {one.problem ? (
                     <span className="line-clamp-2 text-bad">Couldn’t start: {one.problem}</span>
                   ) : (
-                    next(one)
+                    next(one, (at) => `Next ${comes(at, now())}`)
                   )}
                 </>
               }
@@ -53,7 +55,8 @@ export function AutomationsSheet() {
       )}
       <Problem>{problem}</Problem>
       <Quiet>
-        Each starts a fresh run on your Mac, also while the app is closed. You can add and change them in the app there.
+        Each starts a fresh run on your Mac or writes to a project’s conversation, also while the app is closed. You can
+        add and change them in the app there.
       </Quiet>
     </Sheet>
   );
@@ -93,7 +96,10 @@ function AutomationSheet({ id }: { id: string }) {
   }
   async function run() {
     const run = newId();
-    if (await act("run", { run }, STARTING)) go(`#/${run}`, !!place.get().run);
+    if (!(await act("run", { run }, STARTING))) return;
+    // What is written to a conversation starts no run of its own.
+    const last = automations.get().now?.automations.find((one) => one.id === id)?.recent[0];
+    go(`#/${last?.run ?? run}`, !!place.get().run);
   }
 
   return (
@@ -123,7 +129,7 @@ function AutomationSheet({ id }: { id: string }) {
       <p className="rounded-2xl bg-press px-4 py-3 text-pretty wrap-anywhere whitespace-pre-wrap">{prompt}</p>
       <dl>
         <Fact name="When">{every}</Fact>
-        <Fact name="Next run">{isPaused ? "Paused" : sentence(comes(next_at, time))}</Fact>
+        <Fact name="Next run">{next(one, (at) => sentence(comes(at, time)))}</Fact>
         <Fact name="Where">{folder ? (copy ? `A copy of ${folder}` : folder) : "No folder"}</Fact>
         <Fact name="Model">
           {model.name}

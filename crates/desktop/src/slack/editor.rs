@@ -14,6 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::model::level_name;
+use runner_core::project::Listing;
 use runner_core::{ByProvider, Provider};
 
 use super::Integrations;
@@ -77,6 +78,27 @@ fn manifest(name: &str, draft_runs: bool) -> String {
     }
 }
 
+/// What to call one more app, to tell it from the others in Slack. Names there
+/// have at most 35 characters, and a bot's are plain letters without spaces.
+fn app_name(project: Option<&str>, place: Place) -> String {
+    let words = project.unwrap_or(match place {
+        Place::Here => "mac",
+        Place::Cloud => "cloud",
+    });
+    let words = words.to_lowercase();
+    let words = words.split(|c: char| !c.is_alphanumeric());
+    let mut name = "gratefulagents".to_owned();
+    for word in words.filter(|word| !word.is_empty() && word.is_ascii()) {
+        if name.len() + word.len() < 35 {
+            name = format!("{name}-{word}");
+        }
+    }
+    match name.contains('-') {
+        true => name,
+        false => name + "-project",
+    }
+}
+
 /// Slack's page for a new app, filled in. Comments would only lengthen it.
 fn create_link(manifest: &str) -> String {
     let mut link = format!("{APPS}?new_app=1&manifest_yaml=");
@@ -137,6 +159,8 @@ fn initial(status: &Status, place: Place) -> Config {
 
 pub(super) struct Editor {
     pub(super) place: Place,
+    /// Whose Slack it is, if it isn't for all other runs.
+    project: Option<Listing>,
     /// The open step. A saved connection has none, and shows all at once.
     step: Option<Step>,
     app: Field,
@@ -156,6 +180,7 @@ pub(super) struct Editor {
     direct: bool,
     draft_runs: bool,
     code: bool,
+    conversation: bool,
     show_channels: bool,
     show_options: bool,
     show_tokens: bool,
@@ -175,8 +200,13 @@ impl Editor {
         cx: &mut Cx,
     ) -> Self {
         let place = page.place();
+        let project = page.project(cx);
         let saved = status.config.is_some();
         let mut config = initial(status, place);
+        if let (Place::Cloud, Some(project)) = (place, &project) {
+            let own = api::slack::repositories(&project.workspaces).into_iter();
+            config.repos = own.map(|(repo, _)| repo).collect();
+        }
         if config.model.is_empty() {
             let defaults = page.service.defaults().unwrap_or_default();
             config.model = match place {
@@ -240,9 +270,12 @@ impl Editor {
         let mut chooser = |kind, ids: &[String]| {
             let chooser = cx.new(|cx| {
                 let chooser = Chooser::new(kind, ids, window, cx);
-                match kind {
-                    Kind::Repo => chooser.github(page.repos.clone(), cx),
-                    Kind::Folder => chooser.recent(page.service.clone(), cx),
+                match (kind, &project) {
+                    (Kind::Repo, None) => chooser.github(page.repos.clone(), cx),
+                    (Kind::Folder, None) => chooser.recent(page.service.clone(), cx),
+                    (Kind::Folder, Some(project)) => {
+                        chooser.of_project(page.service.clone(), project.id.clone(), cx)
+                    }
                     _ => chooser,
                 }
             });
@@ -266,6 +299,7 @@ impl Editor {
         }
         Self {
             place,
+            project,
             step: (!saved).then_some(Step::Create),
             app,
             bot,
@@ -283,6 +317,7 @@ impl Editor {
             direct: config.direct,
             draft_runs: config.draft_runs,
             code: config.code,
+            conversation: config.conversation,
             show_channels: false,
             show_options: false,
             show_tokens: false,
@@ -319,8 +354,14 @@ impl Editor {
         }
     }
 
-    /// `used` is the app the other destination has.
-    fn next(&self, status: &Status, used: &str, cx: &App) -> Result<Next, SharedString> {
+    /// The branch of each repository is chosen in the project.
+    fn has_branch(&self, cx: &App) -> bool {
+        let own = self.project.is_some() && self.place == Place::Cloud;
+        !own && !self.repos.read(cx).selected.is_empty()
+    }
+
+    /// `used` are the apps that are set up for something else.
+    fn next(&self, status: &Status, used: &[String], cx: &App) -> Result<Next, SharedString> {
         Ok(match self.step {
             Some(Step::Create) => Next::Show(Step::App),
             Some(Step::App) => {
@@ -386,10 +427,11 @@ impl Editor {
                 .ok_or("Enter a thread timeout between 1 and 525600 minutes.")?,
             draft_runs: self.draft_runs,
             code: self.code,
+            conversation: self.conversation && self.project.is_some(),
             ..Config::default()
         };
         validate(self.place, &config.repos)?;
-        if config.repos.is_empty() {
+        if !self.has_branch(cx) {
             // Discard any unfinished branch edit when the last repo is removed.
             config.branch = initial(status, self.place).branch;
         } else if config.branch.is_empty() {
@@ -553,7 +595,9 @@ impl Integrations {
         let (Some(editor), Some(status)) = (&self.editor, &self.current().status) else {
             return;
         };
-        match editor.next(status, &self.other().known, cx) {
+        let other = self.other();
+        let used = [other.known, other.beside].concat();
+        match editor.next(status, &used, cx) {
             Ok(Next::Show(step)) => self.show(step, window, cx),
             Ok(Next::Check) => self.test(window, cx),
             Ok(Next::Save(update, app_id)) => {
@@ -633,13 +677,14 @@ impl Editor {
 
     fn create(&self, page: &Integrations, cx: &Cx) -> Div {
         // Two apps in one workspace need two names.
-        let taken = !page.other().known.is_empty();
-        let (name, other) = match (taken, self.place) {
-            (false, _) => ("gratefulagents", ""),
-            (true, Place::Here) => ("gratefulagents-mac", "Cloud"),
-            (true, Place::Cloud) => ("gratefulagents-cloud", "This Mac"),
+        let other = page.other();
+        let taken = !other.known.is_empty() || !other.beside.is_empty();
+        let project = self.project.as_ref().map(Listing::title);
+        let name = match taken {
+            true => app_name(project.as_deref(), self.place),
+            false => "gratefulagents".into(),
         };
-        let manifest = manifest(name, self.draft_runs);
+        let manifest = manifest(&name, self.draft_runs);
         let link = create_link(&manifest);
         let create = open("create-slack-app", "Create app in Slack")
             .primary()
@@ -664,8 +709,8 @@ impl Editor {
             .children(taken.then(|| {
                 note(
                     format!(
-                        "{other} already has a Slack app, and one app can’t serve both. This one \
-                         is named {name}."
+                        "You already have a Slack app, and each needs its own. This one is named \
+                         {name}."
                     ),
                     cx,
                 )
@@ -831,7 +876,7 @@ impl Editor {
 
     fn option_fields(&self, status: &Status, page: &Integrations, cx: &Cx) -> Div {
         let busy = page.busy;
-        let checkout = !self.repos.read(cx).selected.is_empty();
+        let checkout = self.has_branch(cx);
         let pair = || h_flex().items_end().gap(px(12.));
         let model = self.model_field(page, cx).flex_1();
         let effort = self.effort_field(page, cx).flex_1();
@@ -917,7 +962,53 @@ impl Editor {
         })
     }
 
-    fn repositories(&self, cx: &Cx) -> Div {
+    /// A project's own works on what the project has.
+    fn of_project(&self, project: &Listing, busy: bool, cx: &Cx) -> Div {
+        let (title, repos) = (project.title(), self.repos.read(cx));
+        let names: Vec<_> = repos.selected.iter().map(|id| repos.name(id)).collect();
+        let what = match self.place {
+            Place::Here => "folder",
+            Place::Cloud => "GitHub repository",
+        };
+        let works = match names.is_empty() {
+            true => format!(
+                "“{title}” has no {what} that runs from Slack can work on, so each starts in an \
+                 empty one. Add one on the project’s page."
+            ),
+            false => format!(
+                "Runs work on what “{title}” has: {}. Change that on the project’s page.",
+                names.join(", ")
+            ),
+        };
+        let about = match self.conversation {
+            true => {
+                "It knows the project’s runs and can start more. Begin a DM with !new to start a \
+                 run yourself."
+            }
+            false => {
+                "Each DM starts a run of its own. Begin one with !project to talk to the \
+                 conversation instead."
+            }
+        };
+        let conversation = toggle(
+            "slack-conversation",
+            "Send my DMs to the project conversation",
+            about,
+            self.conversation,
+            busy,
+            |editor, on| editor.conversation = on,
+            cx,
+        );
+        v_flex()
+            .gap(px(12.))
+            .child(note(works, cx))
+            .child(settings::rows([conversation], cx))
+    }
+
+    fn repositories(&self, busy: bool, cx: &Cx) -> Div {
+        if let Some(project) = &self.project {
+            return self.of_project(project, busy, cx);
+        }
         let none = self.repos.read(cx).selected.is_empty();
         v_flex()
             .gap(px(8.))
@@ -940,7 +1031,7 @@ impl Editor {
         };
         let branch = text(&self.branch, cx);
         let start = match self.place {
-            _ if self.repos.read(cx).selected.is_empty() => "Runs start".into(),
+            _ if !self.has_branch(cx) => "Runs start".into(),
             Place::Here if branch == "HEAD" => "Runs start from your current commit".into(),
             _ => format!("Runs start from {branch}"),
         };
@@ -964,7 +1055,7 @@ impl Editor {
         );
         v_flex()
             .gap(px(12.))
-            .child(self.repositories(cx))
+            .child(self.repositories(page.busy, cx))
             .children(self.sign_in(page, cx))
             .child(
                 v_flex()
@@ -991,7 +1082,11 @@ impl Editor {
             Place::Here => ("Folders", "Slack on this Mac"),
             Place::Cloud => ("Repositories", "Slack on your server"),
         };
-        let about = format!("{about}, in the {} workspace.", status.workspace);
+        let (work, whose) = match &self.project {
+            Some(project) => ("Project", format!(" for “{}”", project.title())),
+            None => (work, String::new()),
+        };
+        let about = format!("{about}{whose}, in the {} workspace.", status.workspace);
         let tokens = disclosure(
             "slack-tokens",
             "Replace tokens",
@@ -1001,7 +1096,7 @@ impl Editor {
             cx,
         );
         settings::pane("Slack settings", about, None, cx)
-            .child(settings::section(work, "", None, cx).child(self.repositories(cx)))
+            .child(settings::section(work, "", None, cx).child(self.repositories(page.busy, cx)))
             .child(
                 settings::section("Channels", CHANNELS, None, cx)
                     .child(self.channel_fields(page, cx)),
@@ -1336,7 +1431,9 @@ fn toggle(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Place, Status, create_link, initial, install_link, manifest, token};
+    use super::{
+        Config, Place, Status, app_name, create_link, initial, install_link, manifest, token,
+    };
 
     #[test]
     fn head_is_only_the_default_for_new_local_connections() {
@@ -1355,6 +1452,25 @@ mod tests {
         assert!(local.commanders.is_empty());
         assert!(local.code);
         assert_eq!(initial(&status, Place::Cloud), saved);
+    }
+
+    #[test]
+    fn a_second_app_is_told_apart_by_a_name_that_slack_takes() {
+        for (project, place, name) in [
+            (None, Place::Here, "gratefulagents-mac"),
+            (None, Place::Cloud, "gratefulagents-cloud"),
+            (Some("Web & Apps"), Place::Here, "gratefulagents-web-apps"),
+            (Some("Überblick 2"), Place::Here, "gratefulagents-2"),
+            (Some("日本"), Place::Here, "gratefulagents-project"),
+            (
+                Some("The whole platform for everything else"),
+                Place::Cloud,
+                "gratefulagents-the-whole-platform",
+            ),
+        ] {
+            assert_eq!(app_name(project, place), name);
+            assert!(name.len() <= 35);
+        }
     }
 
     #[test]

@@ -329,14 +329,15 @@ pub(crate) fn finished(id: &str, outcome: Outcome) -> Event {
 
 /// Resolve both settings once. A change to the run or the provider's list must
 /// not change which model reads a subagent's conversation when it wakes.
-fn choose(
-    call: &Call,
+/// `arguments` are what its agent chose, if anything.
+pub(crate) fn choose(
+    arguments: &Value,
     models: &[ModelChoice],
     model: &str,
     effort: Option<&str>,
 ) -> Result<Choice> {
-    let wanted = call.arguments.get("model");
-    let level = call.arguments.get("effort");
+    let wanted = arguments.get("model");
+    let level = arguments.get("effort");
     if wanted.is_none() && level.is_none() {
         return Ok(Choice {
             model: model.into(),
@@ -395,7 +396,7 @@ pub(crate) fn start(
     effort: Option<&str>,
 ) -> Result<(String, Choice)> {
     ensure!(task(call).is_some(), "give the subagent a task");
-    let choice = choose(call, models, model, effort)?;
+    let choice = choose(&call.arguments, models, model, effort)?;
     ensure!(
         all(events).iter().filter(|one| one.at_work).count() < MAX,
         "{MAX} subagents are at work or wait for a place, and there can be no more. Wait for \
@@ -538,6 +539,7 @@ pub(crate) fn report(events: &[Event], one: &Subagent, running: &[(u32, String)]
     Event::Reported {
         call_id: id.clone(),
         text: format!("{FROM_APP} {how}{wrote}{left}"),
+        run: None,
     }
 }
 

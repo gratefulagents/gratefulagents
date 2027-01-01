@@ -108,15 +108,33 @@ struct SettingsWindow {
 
 impl Main {
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_at(None, window, cx);
+        self.settings_at(None, None, window, cx);
+    }
+
+    /// What is set up of a project's own Slack there, or the way to do that.
+    pub(crate) fn slack_settings(
+        &mut self,
+        place: Place,
+        project: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let slack = Some((place, project));
+        self.settings_at(Some(Pane::Integrations), slack, window, cx);
     }
 
     #[cfg(target_os = "macos")]
     pub(crate) fn computer_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_at(Some(Pane::Computer), window, cx);
+        self.settings_at(Some(Pane::Computer), None, window, cx);
     }
 
-    fn settings_at(&mut self, pane: Option<Pane>, window: &mut Window, cx: &mut Context<Self>) {
+    fn settings_at(
+        &mut self,
+        pane: Option<Pane>,
+        slack: Option<(Place, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.settings.opening {
             return;
         }
@@ -124,11 +142,15 @@ impl Main {
         let show =
             move |handle: AnyWindowHandle, settings: WeakEntity<SettingsWindow>, cx: &mut App| {
                 if let Some(pane) = pane {
+                    let slack = slack.clone();
                     cx.defer(move |cx| {
                         handle
                             .update(cx, |_, window, cx| {
                                 settings
-                                    .update(cx, |settings, cx| settings.show(pane, window, cx))
+                                    .update(cx, |settings, cx| {
+                                        settings.show(pane, window, cx);
+                                        settings.show_slack(slack, window, cx);
+                                    })
                                     .ok();
                             })
                             .ok();
@@ -672,8 +694,9 @@ impl SettingsWindow {
                 let service = app.runs.service().clone();
                 let repos = app.repos.clone();
                 let models = app.models.clone();
+                let main = self.main.clone();
                 let view =
-                    cx.new(|cx| Integrations::new(service, cloud, repos, models, window, cx));
+                    cx.new(|cx| Integrations::new(main, service, cloud, repos, models, window, cx));
                 cx.subscribe_in(&view, window, |this, _, _: &OpenCloud, window, cx| {
                     this.show(Pane::Cloud, window, cx);
                 })
@@ -695,6 +718,17 @@ impl SettingsWindow {
         }
         self.pane = pane;
         cx.notify();
+    }
+
+    fn show_slack(
+        &self,
+        slack: Option<(Place, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some((place, project)), Some(view)) = (slack, &self.integrations) {
+            view.update(cx, |view, cx| view.show_project(place, project, window, cx));
+        }
     }
 
     /// The panes, in rows like those of the list in the main window.

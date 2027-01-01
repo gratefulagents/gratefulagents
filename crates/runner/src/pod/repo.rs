@@ -642,6 +642,8 @@ mod tests {
             id: String::new(),
             title: String::new(),
             coordinator: false,
+            project: None,
+            delegated: false,
             repo: repo.into(),
             branch: branch.into(),
             model: String::new(),

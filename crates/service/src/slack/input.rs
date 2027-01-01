@@ -27,11 +27,15 @@ impl Local {
         } else {
             "Each new run starts in a separate Git worktree on your Mac. Use `repo=folder` or `branch=main` to choose one. Use `!changes` to review it or `!link RUN_ID` in a DM to connect a worktree."
         };
-        format!(
+        let mut help = format!(
             "{start} Reply in the thread to steer the run. Use `model=opus` or `effort=high` when starting a run.\n\
              `!new TASK` starts over · `!status` · `!stop` · `!aside` keeps a note out of the run.\n\
              In a DM: `!models` · `!runs` · `!read #channel TASK` · `!search QUERY` · `!code TASK`. Open Home for recent work and approvals."
-        )
+        );
+        if let Some(project) = self.kit_project() {
+            help.push_str(&format!("\n{}", project.hint()));
+        }
+        help
     }
 
     pub(super) async fn listen(&self, connected: &AtomicBool) -> Result<()> {
@@ -95,10 +99,13 @@ impl Local {
                     app_id: &self.app_id,
                     bot_id: &self.bot_id,
                 };
-                if let Some(job) = admission
+                if let Some(mut job) = admission
                     .event(p, |c, t, lane| self.route(c, t, lane))
                     .await?
                 {
+                    if self.for_lead(&job.body).await? {
+                        job.lane = self.lead_lane();
+                    }
                     self.enqueue(&job.key, &job.lane, &job.body).await?;
                 }
             }
@@ -313,14 +320,29 @@ impl Local {
         Ok(())
     }
 
+    /// Show that a message arrived.
+    async fn seen(&self, channel: &str, ts: &str) {
+        let eyes = json!({"channel":channel,"timestamp":ts,"name":"eyes"});
+        let _ = self.web.call("reactions.add", eyes).await;
+    }
+
     async fn incoming(&self, id: i64, event: &Value) -> Result<()> {
         ensure!(event["user"] == self.owner);
         let channel = field(event, "channel");
         let thread = root(event);
         let ts = field(event, "ts");
-        let link = self.conversation(channel, thread).await?;
-        let code = link.as_ref().is_some_and(Link::code);
         let direct = channel == self.im;
+        let mut link = self.conversation(channel, thread).await?;
+        // A thread with a project's conversation stays one.
+        let spoken = match &link {
+            None if direct => self.spoken(thread).await?,
+            _ => None,
+        };
+        let with_lead = spoken.is_some() && spoken.as_ref() == self.project_id();
+        if with_lead {
+            link = self.lead_in(thread).await?;
+        }
+        let code = link.as_ref().is_some_and(Link::code);
         if !direct
             && link.is_none()
             && event["type"] != "app_mention"
@@ -395,10 +417,18 @@ impl Local {
                     .dm("Start another Code channel with !code in a DM.")
                     .await;
             }
-            "!models" | "!runs" | "!link" | "!read" | "!search" if !direct => {
+            "!models" | "!runs" | "!link" | "!read" | "!search" | "!project" if !direct => {
                 return self.dm("Use that command in a private DM.").await;
             }
+            "!project" if self.project.is_none() => {
+                return self
+                    .dm("This Slack isn’t for one project. Change what it’s used for in Slack settings on your Mac.")
+                    .await;
+            }
             _ => (),
+        }
+        if spoken.is_some() && !with_lead {
+            return reply(input::WITH_ANOTHER).await;
         }
         if sensitive(&text) {
             return self
@@ -406,6 +436,37 @@ impl Local {
                 .await;
         }
         let fresh = matches!(cmd, "!new" | "!code");
+        let lead = match &link {
+            Some(link) => self.lead().await?.as_ref() == Some(&link.run_id),
+            None => with_lead,
+        };
+        let named = cmd == "!project";
+        if fresh && lead {
+            return reply(input::WITH_CONVERSATION).await;
+        }
+        if named && !lead && link.is_some() {
+            return reply(input::WITH_RUN).await;
+        }
+        let open = direct && link.is_none() && draft.is_none() && !fresh;
+        if named || lead || (open && self.config.conversation) {
+            // It chooses where and how the runs it starts work by itself.
+            let task = if named { rest } else { &text };
+            if task.is_empty() && !event["files"].as_array().is_some_and(|f| !f.is_empty()) {
+                return self.dm(&self.help()).await;
+            }
+            self.seen(channel, ts).await;
+            let since = link
+                .as_ref()
+                .map(|link| link.last_message.as_deref().unwrap_or(ts));
+            let message = match cmd {
+                "!read" => match read::request(&self.web, &self.channels, task).await {
+                    Ok(message) => message,
+                    Err(why) => return self.dm(why).await,
+                },
+                _ => context::message(&self.web, event, task, since).await,
+            };
+            return self.tell(id, thread, ts, message).await;
+        }
         let params = match options(if fresh { rest } else { &text }) {
             Ok(p) => p,
             Err(why) => return self.dm(why).await,
@@ -473,13 +534,7 @@ impl Local {
         } else {
             None
         };
-        let _ = self
-            .web
-            .call(
-                "reactions.add",
-                json!({"channel":channel,"timestamp":ts,"name":"eyes"}),
-            )
-            .await;
+        self.seen(channel, ts).await;
         let message = if let Some((_, source)) = &draft {
             question::message(&self.web, event, &params.task, source).await
         } else if cmd == "!read" {

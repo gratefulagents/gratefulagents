@@ -240,10 +240,10 @@ where
                 None => continue,
             },
         };
-        if places.is_empty()
-            && let Some(at) = last_said(&items)
-        {
-            places = place(&items, at, 0);
+        if places.is_empty() {
+            let waits = items.iter().rposition(|item| item.by == WAITS);
+            let shown = last_said(&items).into_iter().chain(waits);
+            places = shown.map(|at| place(&items, at, 0)).collect();
         }
         found.push((score, format!("\n\n{}{places}", about.shown())));
     }
@@ -342,6 +342,7 @@ struct Item<'a> {
 }
 
 const AGENT: &str = "agent";
+const WAITS: &str = "waits for the user’s answer to";
 
 /// What `events` tell. What a subagent did is left out, as it is for the agent
 /// it works for, which gets its report.
@@ -436,6 +437,17 @@ fn items(events: &[Event]) -> Vec<Item<'_>> {
             | Event::Redone
             | Event::Moved { .. } => {}
         }
+    }
+    // One that was answered tells no more than what followed it.
+    let mut latest = events.iter().rev();
+    if let Some(Event::Asked { scope, reason, .. }) =
+        latest.find(|event| !matches!(event, Event::Subagent { .. }))
+    {
+        items.push(Item {
+            by: WAITS.into(),
+            text: format!("{reason}\n{scope}").into(),
+            worth: PASSED,
+        });
     }
     items
 }
@@ -629,7 +641,7 @@ fn page(items: &[Item], from: usize) -> String {
 
 /// `text`, or if it is longer than `most`, how it starts and ends: the end of
 /// an output tends to say how it went.
-fn shortened(text: &str, most: usize) -> Cow<'_, str> {
+pub(crate) fn shortened(text: &str, most: usize) -> Cow<'_, str> {
     if text.len() <= most {
         return text.into();
     }
@@ -919,6 +931,32 @@ mod tests {
         assert!(unknown.starts_with("This project has no other run with that id."));
         let own = Look::Read { run: None, from: 1 };
         assert_eq!(looked(own, &runs).await, unknown);
+    }
+
+    #[tokio::test]
+    async fn what_a_run_waits_for_is_told_until_it_is_answered() {
+        let asked = Event::Asked {
+            call_id: "a".into(),
+            tool: "shell".into(),
+            scope: "npm publish".into(),
+            reason: "It reaches the network.".into(),
+            secrets: Vec::new(),
+        };
+        let mut events = talk("Release it", "Publishing now.");
+        events.push(asked);
+        let list = Look::List { from: 1 };
+        let waits = "waits for the user’s answer to: It reaches the network. npm publish";
+        let page = looked(list.clone(), &[("a", events.clone())]).await;
+        in_order(
+            &page,
+            &["#2 agent: Publishing now.", &format!("#3 {waits}")],
+        );
+        let page = looked(read("a", 1), &[("a", events.clone())]).await;
+        assert!(page.contains("#3 waits for the user’s answer to: It reaches the network.\n  npm"));
+
+        events.push(Event::user("Not yet."));
+        let page = looked(list, &[("a", events)]).await;
+        assert!(!page.contains("waits for"), "{page}");
     }
 
     #[tokio::test(start_paused = true)]

@@ -7,17 +7,17 @@
 use std::collections::BTreeMap;
 
 use api::{
-    Code, Error, PushSetup, PushSignIn, Relay, Result, Runner, RunnerSetup, Setup, SetupChange,
-    SetupStatus, approved, no_server, reachable,
+    Code, Error, PushSetup, PushSignIn, Relay, Result, Run, Runner, RunnerSetup, Setup,
+    SetupChange, SetupStatus, approved, no_server, reachable,
 };
+use runner_core::mcp::Allowed;
 use runner_core::setup::Change;
 use sqlx::{PgExecutor, PgPool};
 use tracing::error;
 
-use crate::db;
-use crate::run_id;
 use crate::runs::{self, Tx};
 use crate::seal::{Sealer, TokenKey};
+use crate::{db, projects, run_id};
 
 const VALUES: &str = "setup.values";
 const BODY: &str = "setup.body";
@@ -116,15 +116,18 @@ impl Kept {
         })
     }
 
-    /// What a runner gets of `kept`.
+    /// What the runner of `run` gets of `kept`, if that may use the `allowed`
+    /// servers.
     async fn runner_of(
         &self,
         executor: impl PgExecutor<'_>,
         kept: Option<(Setup, BTreeMap<String, String>)>,
+        run: &Run,
+        allowed: &Allowed,
     ) -> Result<RunnerSetup> {
         let status = self.status_of(executor, None).await?;
         let (setup, values) = kept.unwrap_or_default();
-        Ok(RunnerSetup::of(&setup, &values, &status.signed_in))
+        Ok(RunnerSetup::of(&setup, &values, &status.signed_in).for_run(run, allowed))
     }
 
     pub(crate) async fn status(&self, pool: &PgPool) -> Result<SetupStatus> {
@@ -132,10 +135,15 @@ impl Kept {
         self.status_of(pool, kept).await
     }
 
-    /// What a runner starts from, if the app gave a setup.
-    pub(crate) async fn loaded(&self, pool: &PgPool) -> Result<Option<RunnerSetup>> {
+    /// What the runner of `run` starts from, if the app gave a setup.
+    pub(crate) async fn loaded(
+        &self,
+        pool: &PgPool,
+        run: &Run,
+        allowed: &Allowed,
+    ) -> Result<Option<RunnerSetup>> {
         match self.read(pool, false).await? {
-            Some(kept) => self.runner_of(pool, Some(kept)).await.map(Some),
+            kept @ Some(_) => self.runner_of(pool, kept, run, allowed).await.map(Some),
             None => Ok(None),
         }
     }
@@ -227,7 +235,9 @@ impl Kept {
         state.leads(runner)?;
         let events = runs::events_after(&mut tx, id, 0).await?;
         let events: Vec<_> = events.into_iter().map(|(_, event)| event).collect();
-        let (calls, automation) = approved(&state.run, &events, &change)?;
+        let project = projects::of(&mut tx, &state.run).await?;
+        let saved = project.map(|id| id.to_string());
+        let (calls, automation) = approved(&state.run, saved.as_deref(), &events, &change)?;
         let mut unmade = None;
         for call in calls {
             let made = sqlx::query(
@@ -243,13 +253,19 @@ impl Kept {
                 break;
             }
         }
-        let kept = self.read(&mut *tx, true).await?;
+        let allowed = match (&unmade, project, change.wants()) {
+            (Some(_), Some(id), Some(name)) => projects::allow(&mut tx, id, name).await?,
+            _ => projects::allowed(&mut tx, &state.run).await?,
+        };
+        // An automation leaves it as it is, and has locks of its own to take.
+        let kept = self.read(&mut *tx, automation.is_none()).await?;
         // Made already, for each call that asked for it.
         if unmade.is_none() {
-            return self.runner_of(&mut *tx, kept).await;
+            return self.runner_of(&mut *tx, kept, &state.run, &allowed).await;
         }
         if let Some(automation) = automation {
-            let runner = self.runner_of(&mut *tx, kept).await?;
+            let runner = self.runner_of(&mut *tx, kept, &state.run, &allowed);
+            let runner = runner.await?;
             crate::automations::change_in(tx, automation).await?;
             return Ok(runner);
         }
@@ -264,20 +280,24 @@ impl Kept {
             .execute(&mut *tx)
             .await
             .map_err(db)?;
-        let runner = self.runner_of(&mut *tx, Some((setup, values))).await?;
+        let kept = Some((setup, values));
+        let runner = self.runner_of(&mut *tx, kept, &state.run, &allowed).await?;
         runs::commit(tx).await?;
         Ok(runner)
     }
 
     /// Where `runner`'s call to the web server `name` goes, signed in.
     pub(crate) async fn relay(&self, pool: &PgPool, runner: &Runner, name: &str) -> Result<Relay> {
-        runs::read(pool, run_id(&runner.run)?)
-            .await?
-            .leads(runner)?;
+        let mut tx = runs::begin(pool).await?;
+        let state = runs::read(&mut *tx, run_id(&runner.run)?).await?;
+        state.leads(runner)?;
+        let allowed = projects::allowed(&mut tx, &state.run).await?;
+        runs::commit(tx).await?;
         let (setup, values) = self.read(pool, false).await?.unwrap_or_default();
-        let server = setup.servers.get(name);
+        // The project conversation is told of none of them.
+        let server = setup.servers.get(name).filter(|_| !state.run.coordinator);
         let server = server
-            .filter(|server| !server.disabled && server.url.is_some())
+            .filter(|server| allowed.has(name) && !server.disabled && server.url.is_some())
             .ok_or_else(|| Error::new(Code::BadRequest, no_server(name)))?;
         let (url, mut headers) = runner_core::mcp::address(server, &values)
             .map_err(|error| Error::new(Code::BadRequest, format!("{error:#}")))?;

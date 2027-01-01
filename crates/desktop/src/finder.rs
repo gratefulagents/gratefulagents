@@ -238,6 +238,8 @@ mod tests {
             folder: None,
             repository: None,
             coordinator: false,
+            project: None,
+            delegated: false,
             workspace: None,
             worktree: None,
             model: String::new(),

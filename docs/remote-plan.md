@@ -58,7 +58,7 @@ Someone may have one user for work and another for themselves, both signed in, a
 | Allow once, or deny | Accounts, tokens, settings and pairing |
 | Stop or rename a run | Delete or move a run |
 | Undo the last message with what it changed, and redo it | Take back single files, or parts of one |
-| Start a run in a folder used before, or without one | Start the first run in a folder |
+| Start a run in a folder used before or in a project, or without one | Start the first run in any other folder |
 | Choose a run's model and how hard it thinks | Choose what the Mac starts new runs with |
 | See what a run changed, and comment on its lines | |
 | Commit and push that, and open GitHub's page for a pull request | Write the pull request in the app |
@@ -68,7 +68,7 @@ Someone may have one user for work and another for themselves, both signed in, a
 | See how much of each subscription is used | |
 | Disconnect itself | Remove other phones |
 
-On the Mac a new run starts only in a folder that had one before, or in none. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. Without a folder it works in an empty one of its own, which is deleted with it. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
+On the Mac a new run starts only in a folder that had one before or that the user added to a project, or in none. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. Without a folder it works in an empty one of its own, which is deleted with it. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
 
 A commit has only the files the phone was shown, and a push only the commits it was told of. If either changed since, it does nothing and says so. Both wait until the run is done, as in the app. Undoing does too. It first says what goes back and what stays, and does nothing if the run went on meanwhile. An automation that was changed elsewhere has to be looked at again.
 

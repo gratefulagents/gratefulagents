@@ -6,8 +6,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 use anyhow::{Result, bail};
+use api::automation::Spec;
 use api::{Loaded, Run, RunnerClient, RunnerServer, RunnerSetup, cloud_refuses};
 use runner_core::Provider;
 use runner_core::event::Place;
@@ -15,7 +17,7 @@ use runner_core::mcp::{Bearer, Server, Start, ToStart};
 use runner_core::model::ModelChoice;
 use runner_core::project::{Action, Notes, Workspace};
 use runner_core::rules::Rule;
-use runner_core::setup::{Change, Defaults, Schedule, Setup};
+use runner_core::setup::{Change, Defaults, LEFT_OUT, Schedule, Setup};
 use runner_core::skills::{self, Skill};
 use runner_core::tools::visible;
 
@@ -26,7 +28,10 @@ pub struct PodSetup {
     client: RunnerClient,
     status: Mutex<RunnerSetup>,
     run: Run,
-    project_notes: Option<Notes>,
+    /// The saved project it is in.
+    project: Option<String>,
+    /// As this turn has them, with what it changed.
+    project_notes: Mutex<Option<Notes>>,
     /// Where the project's conversation can start workers.
     project_workspaces: Vec<Workspace>,
     /// Where the skills are written out, for the agent to read.
@@ -49,7 +54,8 @@ impl PodSetup {
             client,
             status: Mutex::new(RunnerSetup::default()),
             run: loaded.run.clone(),
-            project_notes: loaded.project_notes.clone(),
+            project: loaded.project.clone(),
+            project_notes: Mutex::new(loaded.project_notes.clone()),
             project_workspaces: loaded.project_workspaces.clone(),
             skills: work.join("skills"),
             work: work.into(),
@@ -128,8 +134,9 @@ impl Setup for PodSetup {
         self.run.coordinator
     }
 
-    fn project_notes(&self) -> Option<&Notes> {
-        self.project_notes.as_ref()
+    fn project_notes(&self) -> Option<Notes> {
+        let notes = self.project_notes.lock();
+        notes.unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     fn project_workspaces(&self) -> &[Workspace] {
@@ -145,10 +152,22 @@ impl Setup for PodSetup {
     }
 
     async fn project_action(&self, call_id: &str, action: &Action) -> Result<String> {
-        Ok(self.client.project_action(call_id, action).await?)
+        let reply = self.client.project_action(call_id, action).await?;
+        let notes = self.project_notes.lock();
+        if let Some(notes) = &mut *notes.unwrap_or_else(PoisonError::into_inner)
+            && action.is_memory()
+        {
+            let now = SystemTime::UNIX_EPOCH.elapsed().unwrap_or_default();
+            // The server made this change to its own, which count.
+            let _ = notes.apply(action, &self.run.id, now.as_millis() as i64);
+        }
+        Ok(reply)
     }
 
     async fn show(&self) -> Result<String> {
+        if self.run.coordinator {
+            return Ok("The server tells it nothing of the user's servers and skills.\n".into());
+        }
         let status = self.now();
         let mut text = String::from(
             "MCP servers, the user's own. In the cloud, web servers are reached through \
@@ -159,7 +178,8 @@ impl Setup for PodSetup {
         }
         for (name, server) in &status.servers {
             let notes = [
-                (server.disabled, "switched off"),
+                (server.left_out, LEFT_OUT),
+                (server.disabled && !server.left_out, "switched off"),
                 (server.address.is_none(), "runs only on the Mac"),
                 (server.signed_in, "signed in for the cloud"),
             ];
@@ -224,7 +244,8 @@ impl Setup for PodSetup {
     }
 
     async fn preview(&self, schedule: &Schedule) -> Result<(String, String)> {
-        Ok(api::automation::Spec::in_cloud(schedule, &self.run)?.preview(Place::Cloud)?)
+        let spec = Spec::in_cloud(schedule, &self.run, self.project.as_deref())?;
+        Ok(spec.preview(Place::Cloud)?)
     }
 
     async fn change(&self, change: &Change, _call_id: &str) -> Result<()> {
@@ -239,9 +260,10 @@ impl Setup for PodSetup {
     async fn start(&self, name: &str) -> Result<Option<Result<Start, String>>> {
         let status = self.now();
         let server = status.servers.get(name);
-        Ok(server.map(|server| match server.disabled {
-            true => Err("the user switched it off".to_owned()),
-            false => self.start_of(name, server),
+        Ok(server.map(|server| match server {
+            RunnerServer { left_out: true, .. } => Err(format!("it is {LEFT_OUT}")),
+            RunnerServer { disabled: true, .. } => Err("the user switched it off".to_owned()),
+            _ => self.start_of(name, server),
         }))
     }
 

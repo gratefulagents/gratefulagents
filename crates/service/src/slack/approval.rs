@@ -4,11 +4,13 @@
 use anyhow::Result;
 use api::{Run, Status};
 use runner_core::event::{Answer, Event};
+use runner_core::project::asks_about;
 use runner_core::tools::visible;
 use serde_json::{Value, json};
 use slack_kit::{button, identifier, literal, sensitive};
 
 use super::{Link, Local};
+use crate::project;
 
 impl Local {
     pub(super) async fn question(&self, run: &Run) -> Result<()> {
@@ -111,13 +113,20 @@ impl Local {
         let Some((seq, body)) = row else {
             return Ok(None);
         };
-        Ok(Card::new(
-            run,
-            link,
-            &self.im,
-            seq,
-            serde_json::from_str(&body)?,
-        ))
+        let event: Event = serde_json::from_str(&body)?;
+        let other = match &event {
+            Event::Asked { tool, scope, .. } => asks_about(tool, scope),
+            _ => None,
+        };
+        let title = match other {
+            Some(other) => project::title_of(self.pool(), &run.id, other).await?,
+            None => None,
+        };
+        let mut card = Card::new(run, link, &self.im, seq, event);
+        if let (Some(card), Some(title)) = (&mut card, title) {
+            card.about(&title);
+        }
+        Ok(card)
     }
 }
 
@@ -172,7 +181,9 @@ impl Card {
         };
         // checked() supplies the configured alias, not the Mac workspace.
         let repo = run.repo.trim_start_matches("https://github.com/");
-        let repo = if run.repo.is_empty() {
+        let repo = if run.coordinator {
+            "Project conversation"
+        } else if run.repo.is_empty() {
             "No repository selected"
         } else if safe(repo, 140) && !repo.starts_with('/') && !repo.contains('\n') {
             repo
@@ -211,6 +222,15 @@ impl Card {
             allow,
             blocks,
         })
+    }
+
+    /// Say what the run is called that the question is about, of which its scope
+    /// has only the id.
+    fn about(&mut self, title: &str) {
+        if safe(title, 320) && !title.contains('\n') {
+            let text = format!("The run it is about: {title}");
+            self.blocks.insert(1, section(&text));
+        }
     }
 
     fn buttons(&mut self, id: &str) {
@@ -280,6 +300,18 @@ mod tests {
         assert_eq!(card.answer(7, false), Some(Answer::No));
         assert_eq!(card.answer(6, true), None);
         assert_eq!(card.answer(6, false), None);
+    }
+
+    #[test]
+    fn a_question_about_another_run_says_what_that_is_called() {
+        let mut card = prompt("same-call", "Run 7a\n\nHurry", vec![]).unwrap();
+        card.about("Fix the login");
+        let said = card.blocks[1].to_string();
+        assert!(said.contains("The run it is about: Fix the login"));
+        let blocks = card.blocks.len();
+        card.about("xoxb-example");
+        card.about("two\nlines");
+        assert_eq!(card.blocks.len(), blocks, "neither is safe to show");
     }
 
     #[test]

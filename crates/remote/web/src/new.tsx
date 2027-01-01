@@ -6,7 +6,7 @@ import { choose, start, wish } from "./begin.ts";
 import { checks } from "./connection.ts";
 import { Face } from "./crew.tsx";
 import { hasKeys } from "./device.ts";
-import { folders, models } from "./known.ts";
+import { folders, models, projects } from "./known.ts";
 import { planned, where } from "./planned.ts";
 import { place } from "./route.ts";
 import { BackToRuns, Bar } from "./run/bar.tsx";
@@ -27,11 +27,12 @@ export function NewRun() {
   const wished = useStore(wish);
   const { now, problem } = useStore(folders);
   const offered = useStore(models);
+  const mine = useStore(projects);
   const { sends } = useStore(draftOf("new"));
   const [focus] = useState(() => place.get().tapped || hasKeys());
   const all = now?.folders ?? [];
-  const plan = planned(wished, all, offered.now);
-  const { folder, copy, model, effort } = plan;
+  const plan = planned(wished, all, offered.now, mine.now?.projects ?? null);
+  const { folder, gone, copy, model, effort } = plan;
 
   useEffect(() => {
     const learn = () => {
@@ -39,11 +40,12 @@ export function NewRun() {
       void folders.learn();
     };
     learn();
+    void projects.learn();
     return checks.follow(learn);
   }, []);
 
   const starting = copy ? `Making a copy of ${folder?.name}` : "Starting";
-  const wrong = offered.problem || problem;
+  const wrong = offered.problem || problem || (!folder && mine.problem);
   return (
     <>
       <Bar back={<BackToRuns id="new" />} id="run-title" title="New run" />
@@ -57,10 +59,10 @@ export function NewRun() {
       <div className="dock">
         <div className="mx-auto max-w-[46rem]">
           <Pills>
-            {folder && (
+            {all.length > 0 && (folder || gone) && (
               <Button look="chip" disabled={sends} onClick={() => show(<FolderSheet all={all} chosen={folder} />)}>
-                {folder.path ? <Folder /> : <FolderX />}
-                <span className="truncate">{folder.name}</span>
+                {!folder || folder.path ? <Folder /> : <FolderX />}
+                <span className="truncate">{folder?.name ?? "Choose a folder"}</span>
                 <ChevronDown className="size-3.5!" />
               </Button>
             )}
@@ -93,7 +95,7 @@ export function NewRun() {
   );
 }
 
-function FolderSheet({ all, chosen }: { all: Place[]; chosen: Place }) {
+function FolderSheet({ all, chosen }: { all: Place[]; chosen?: Place }) {
   const close = useClose();
   const [words, find] = useState("");
   const found = all.filter(({ name, path }) => `${name} ${path}`.toLowerCase().includes(words.trim().toLowerCase()));
@@ -113,12 +115,16 @@ function FolderSheet({ all, chosen }: { all: Place[]; chosen: Place }) {
               onClick={() => {
                 close();
                 choose({ folder: path ?? "", copy: undefined });
+                // The project it was begun in is gone.
+                if (!chosen) choose({ project: undefined });
               }}
             />
           );
         })}
       </div>
-      {!found.length && <Quiet>No folder here fits that. The first run in a folder has to start on your Mac.</Quiet>}
+      {!found.length && (
+        <Quiet>No folder here fits that. Start the first run in it on your Mac, or add it to a project there.</Quiet>
+      )}
     </Sheet>
   );
 }

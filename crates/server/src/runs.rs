@@ -9,10 +9,11 @@ use api::{
 use runner_core::Provider;
 use runner_core::commands::{stopped_by_user, stopped_one};
 use runner_core::event::{
-    Answerer, Event, Live, Outcome, Place, asks, goes_on, last_own, to_subagent, unread,
+    Answerer, Event, Live, Outcome, Place, asks, goes_on, is_report, last_own, to_subagent, unread,
 };
+use runner_core::mcp::Allowed;
 use runner_core::picture::Picture;
-use runner_core::project::{Project, Workspace};
+use runner_core::project::Project;
 use runner_core::subagents;
 use serde::Serialize;
 use sqlx::postgres::PgRow;
@@ -57,20 +58,15 @@ pub(crate) struct State {
 }
 
 impl State {
-    /// A worker inherits the settings this turn started with, not the ones
-    /// the user may already have chosen for the next turn.
-    pub(crate) fn new_worker(
-        &self,
-        project: &Project,
-        workspace: Option<&str>,
-        prompt: &str,
-    ) -> Result<NewRun> {
-        let mut new = api::project::worker(&self.run, project, workspace, prompt)?;
+    /// The run with the settings this turn started with, which a worker
+    /// inherits, not the ones the user may already have chosen for the next.
+    pub(crate) fn this_turn(&self) -> Run {
+        let mut run = self.run.clone();
         if let Some(model) = &self.turn_model {
-            new.model.clone_from(model);
-            new.effort.clone_from(&self.turn_effort);
+            run.model.clone_from(model);
+            run.effort.clone_from(&self.turn_effort);
         }
-        Ok(new)
+        run
     }
 
     /// Whether `runner` may act for the run.
@@ -107,6 +103,8 @@ fn read_state(row: &PgRow) -> Result<State> {
         .find(|(_, name)| *name == status)
         .map(|(status, _)| *status)
         .ok_or_else(|| corrupt(format!("run {id} has the unknown status {status:?}")))?;
+    let coordinates: Option<Uuid> = row.try_get("coordinates").map_err(db)?;
+    let project: Option<Uuid> = row.try_get("project").map_err(db)?;
     let stop: Option<i64> = row.try_get("stop_asked_at").map_err(db)?;
     let waits_until: Option<i64> = row.try_get("waits_until").map_err(db)?;
     let commands = match waits_until {
@@ -123,10 +121,9 @@ fn read_state(row: &PgRow) -> Result<State> {
         run: Run {
             id: id.to_string(),
             title: get("title")?,
-            coordinator: row
-                .try_get::<Option<Uuid>, _>("coordinates")
-                .map_err(db)?
-                .is_some(),
+            coordinator: coordinates.is_some(),
+            project: coordinates.or(project).map(|id| id.to_string()),
+            delegated: row.try_get("delegated").map_err(db)?,
             repo: get("repo")?,
             branch: get("branch")?,
             model: get("model")?,
@@ -190,6 +187,16 @@ pub(crate) async fn lock(tx: &mut Tx, id: Uuid) -> Result<State> {
     read_state(&row.ok_or_else(|| Error::not_found(&id.to_string()))?)
 }
 
+/// The conversation of `project` if it has one, locked as by [`lock`].
+pub(crate) async fn lock_lead(tx: &mut Tx, project: Uuid) -> Result<Option<State>> {
+    let row = sqlx::query("SELECT * FROM runs WHERE coordinates = $1 FOR UPDATE")
+        .bind(project)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db)?;
+    row.as_ref().map(read_state).transpose()
+}
+
 pub(crate) async fn list(executor: impl PgExecutor<'_>) -> Result<Vec<Run>> {
     sqlx::query("SELECT * FROM runs ORDER BY updated_at DESC, id DESC")
         .fetch_all(executor)
@@ -200,9 +207,8 @@ pub(crate) async fn list(executor: impl PgExecutor<'_>) -> Result<Vec<Run>> {
         .collect()
 }
 
-/// The runs that `id` may look back in if their repository allows it and,
-/// for a project's conversation, the repositories it may do so in.
-pub(crate) async fn for_look_back(pool: &PgPool, id: Uuid) -> Result<(Vec<Workspace>, Vec<Run>)> {
+/// The project of `id` and the runs it may look back in if that allows it.
+pub(crate) async fn for_look_back(pool: &PgPool, id: Uuid) -> Result<(Project, Vec<Run>)> {
     // A repository could be detached and used elsewhere between the two
     // reads. Never pair yesterday's membership with another project's runs.
     let mut tx = pool
@@ -210,24 +216,24 @@ pub(crate) async fn for_look_back(pool: &PgPool, id: Uuid) -> Result<(Vec<Worksp
         .await
         .map_err(db)?;
     let own = read(&mut *tx, id).await?.run;
-    let members = if own.coordinator {
-        let key = api::project::key(&own.repo)?;
-        projects::read(&mut tx, &key).await?.workspaces
-    } else {
-        Vec::new()
+    let found = projects::of(&mut tx, &own).await?;
+    let project = match found {
+        Some(project) => projects::by_id(&mut tx, project).await?,
+        None => Project::default(),
     };
     let runs = sqlx::query(
-        "SELECT * FROM runs WHERE NOT EXISTS (SELECT FROM slack_runs WHERE run_id = $1) \
-         AND NOT EXISTS (SELECT FROM slack_runs WHERE run_id = runs.id) \
+        "SELECT * FROM runs WHERE NOT EXISTS (SELECT FROM slack_runs s \
+         WHERE s.run_id IN ($1, runs.id) AND (s.project = $2) IS NOT TRUE) \
          ORDER BY updated_at DESC, id DESC",
     )
     .bind(id)
+    .bind(found)
     .fetch_all(&mut *tx)
     .await
     .map_err(db)?;
     commit(tx).await?;
     let runs: Result<Vec<Run>> = runs.iter().map(|row| Ok(read_state(row)?.run)).collect();
-    Ok((members, runs?))
+    Ok((project, runs?))
 }
 
 /// Tell every copy that `run` changed: `run`, `live` or `launch`. Postgres
@@ -266,30 +272,45 @@ impl Origin {
 /// The run and whether this transaction made it. An automation must not
 /// claim a run that already had the requested id, even in a race.
 pub(crate) async fn create_in(tx: &mut Tx, new: NewRun, background: String) -> Result<(Run, bool)> {
-    create_from(tx, new, Origin::User { background }).await
+    create_from(tx, new, None, Origin::User { background }).await
 }
 
-pub(crate) async fn create_from(tx: &mut Tx, new: NewRun, origin: Origin) -> Result<(Run, bool)> {
+/// As [`create_in`], called `name` if it is given one.
+pub(crate) async fn create_from(
+    tx: &mut Tx,
+    new: NewRun,
+    name: Option<&str>,
+    origin: Origin,
+) -> Result<(Run, bool)> {
     let id = run_id(&new.id)?;
+    let project = new.project.as_deref().map(projects::project_id);
+    let project = project.transpose()?;
     let prompt = new.message();
     let made = sqlx::query(
         "INSERT INTO runs (id, title, repo, branch, model, status, attempt, created_at, \
-         updated_at, launched_at, disk, effort) \
-         VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms(), now_ms(), TRUE, $6) \
+         updated_at, launched_at, disk, effort, project, delegated) \
+         VALUES ($1, $2, $3, $4, $5, 'running', 1, now_ms(), now_ms(), now_ms(), TRUE, $6, $7, $8) \
          ON CONFLICT (id) DO NOTHING RETURNING *",
     )
     .bind(id)
-    .bind(plain(&title(&prompt.title())))
+    .bind(plain(&title(name.unwrap_or(&prompt.title()))))
     .bind(&new.repo)
     .bind(&new.branch)
     .bind(&new.model)
     .bind(new.effort.as_deref().map(plain))
+    .bind(project)
+    .bind(matches!(origin, Origin::Coordinator))
     .fetch_optional(&mut **tx)
     .await
-    .map_err(db)?;
+    .map_err(|error| match error.as_database_error() {
+        Some(failure) if failure.is_foreign_key_violation() => api::project::gone(),
+        _ => db(error),
+    })?;
     let Some(made) = made else {
         let run = read(&mut **tx, id).await?.run;
-        if api::repository(&run.repo) != api::repository(&new.repo) {
+        if api::repository(&run.repo) != api::repository(&new.repo)
+            || run.project != project.map(|id| id.to_string())
+        {
             return Err(api::project::id_taken());
         }
         return Ok((run, false));
@@ -341,10 +362,16 @@ pub(crate) async fn change(server: &PgServer, id: Uuid, change: ChangeRun) -> Re
 /// deleting its disk are saved in the same step, and outlast it.
 pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
     let mut tx = begin(&server.0.pool).await?;
-    let state = match lock(&mut tx, id).await {
+    match lock(&mut tx, id).await {
         Err(error) if error.code == Code::NotFound => return Ok(()),
-        state => state?,
-    };
+        state => delete_in(&mut tx, &state?).await?,
+    }
+    commit(tx).await
+}
+
+/// As [`delete`], for a run that is locked.
+pub(crate) async fn delete_in(tx: &mut Tx, state: &State) -> Result<()> {
+    let id = state.id;
     // Nothing that was still due matters now. A start underway comes before
     // the stop.
     for gone in [
@@ -353,14 +380,13 @@ pub(crate) async fn delete(server: &PgServer, id: Uuid) -> Result<()> {
         "DELETE FROM replies WHERE run_id = $1",
         "DELETE FROM runs WHERE id = $1",
     ] {
-        let gone = sqlx::query(gone).bind(id).execute(&mut *tx);
+        let gone = sqlx::query(gone).bind(id).execute(&mut **tx);
         gone.await.map_err(db)?;
     }
-    queue(&mut tx, id, state.attempt, "stop").await?;
-    queue(&mut tx, id, state.attempt, "forget").await?;
-    notify(&mut tx, "run", id).await?;
-    notify(&mut tx, "launch", id).await?;
-    commit(tx).await
+    queue(tx, id, state.attempt, "stop").await?;
+    queue(tx, id, state.attempt, "forget").await?;
+    notify(tx, "run", id).await?;
+    notify(tx, "launch", id).await
 }
 
 pub(crate) async fn send_message(server: &PgServer, id: Uuid, message: Message) -> Result<()> {
@@ -414,7 +440,7 @@ pub(crate) async fn unsend(
     if running && waiting.len() == 1 && !has_more(&mut tx, id).await? {
         return Ok(None);
     }
-    let (order, input) = waiting.swap_remove(found);
+    let (order, input) = waiting.remove(found);
     let Event::User { text, images, .. } = input else {
         return Ok(None);
     };
@@ -423,6 +449,26 @@ pub(crate) async fn unsend(
         .execute(&mut *tx)
         .await
         .map_err(db)?;
+    let delegated = |message: &Event| match message {
+        Event::User { delegated, .. } => Some(*delegated),
+        _ => None,
+    };
+    let last = match waiting.iter().rev().find_map(|(_, input)| delegated(input)) {
+        Some(last) => Some(last),
+        None => {
+            let body: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM events WHERE run_id = $1 \
+                 AND starts_with(body, '{\"type\":\"user\",') ORDER BY seq DESC LIMIT 1",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(db)?;
+            let read = body.map(|body| event(id, &body)).transpose()?;
+            read.as_ref().and_then(delegated)
+        }
+    };
+    works_for(&mut tx, id, last.unwrap_or_default()).await?;
     let mut pictures = Vec::new();
     for picture in &images {
         pictures.extend(image(&mut *tx, id, &picture.id).await?);
@@ -506,13 +552,53 @@ async fn woken(tx: &mut Tx, id: Uuid, call_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Who wrote to the run last is whom it works for: its project's conversation
+/// if that was `delegated`, or the user.
+async fn works_for(tx: &mut Tx, id: Uuid, delegated: bool) -> Result<()> {
+    sqlx::query("UPDATE runs SET delegated = $2 WHERE id = $1")
+        .bind(id)
+        .bind(delegated)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    Ok(())
+}
+
 /// Leave `message` for the agent, setting the run going again if it is idle.
 async fn leave(tx: &mut Tx, state: &State, message: &Event) -> Result<()> {
     let id = state.id;
     insert_input(tx, id, message).await?;
+    if let Event::User { delegated, .. } = message {
+        works_for(tx, id, *delegated).await?;
+    }
     touch(tx, id).await?;
     if state.run.status != Status::Running {
         resume(tx, state, false).await?;
+    }
+    notify(tx, "run", id).await
+}
+
+/// Leave `report`, how `run` ended, for the conversation that gave it work,
+/// in place of one on that run it has not read yet. It goes on with that if it
+/// is to `wake` and rests.
+pub(crate) async fn report(
+    tx: &mut Tx,
+    lead: &State,
+    run: &str,
+    report: &Event,
+    wake: bool,
+) -> Result<()> {
+    let id = lead.id;
+    let waiting = numbered_inputs(tx, id).await?.into_iter();
+    let before = waiting.filter(|(_, input)| api::project::reports_on(input, run));
+    sqlx::query("DELETE FROM inputs WHERE id = ANY($1)")
+        .bind(before.map(|(order, _)| order).collect::<Vec<_>>())
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    insert_input(tx, id, report).await?;
+    if wake && lead.run.status == Status::Done {
+        resume(tx, lead, false).await?;
     }
     notify(tx, "run", id).await
 }
@@ -707,27 +793,31 @@ pub(crate) async fn check_provider(
     commit(tx).await
 }
 
-pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<Loaded> {
+/// What a runner starts from, and which of the user's servers it may use.
+pub(crate) async fn load(pool: &PgPool, runner: &Runner) -> Result<(Loaded, Allowed)> {
     let mut tx = begin(pool).await?;
     let state = turn(&mut tx, runner).await?;
     let id = state.id;
     let events = events_after(&mut tx, id, 0).await?;
     let moved = moved(&mut tx, id).await?;
     let project = projects::context(&mut tx, &state).await?;
+    let allowed = projects::allowed(&mut tx, &state.run).await?;
     commit(tx).await?;
     let workspaces = project
         .as_ref()
         .map(|p| api::project::choices(p, &state.run));
-    Ok(Loaded {
+    let loaded = Loaded {
         run: state.run,
         events: events.into_iter().map(|(_, event)| event).collect(),
         github: None,
         setup: None,
         environment: None,
+        project: project.as_ref().and_then(|p| p.id.clone()),
         project_notes: project.map(|p| p.notes),
         project_workspaces: workspaces.unwrap_or_default(),
         moved,
-    })
+    };
+    Ok((loaded, allowed))
 }
 
 pub(crate) async fn save(server: &PgServer, runner: &Runner, save: Save) -> Result<Saved> {
@@ -813,7 +903,8 @@ async fn waiting(tx: &mut Tx, id: Uuid, change: &Change) -> Result<Vec<Event>> {
 async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<Event>, Status)> {
     Ok(match change {
         Change::TakeInputs { only_for_subagents } => {
-            let (taken, _) = move_inputs(tx, id, last, only_for_subagents).await?;
+            let read = |input: &Event| !only_for_subagents || to_subagent(input).is_some();
+            let (taken, _) = move_inputs(tx, id, last, read).await?;
             (taken, Status::Running)
         }
         Change::Append { events, images } => {
@@ -826,7 +917,8 @@ async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<
         }
         Change::Wait { question } => {
             let last = insert_events(tx, id, last, question.as_slice()).await?;
-            let (more, _) = move_inputs(tx, id, last, false).await?;
+            // How another run ended is no answer, and waits for that.
+            let (more, _) = move_inputs(tx, id, last, |input| !is_report(input)).await?;
             if !more.is_empty() {
                 return Ok((more, Status::Running));
             }
@@ -834,13 +926,14 @@ async fn apply(tx: &mut Tx, id: Uuid, last: i64, change: Change) -> Result<(Vec<
             (more, Status::Asking)
         }
         Change::Finish { outcome } => {
-            let (more, last) = move_inputs(tx, id, last, false).await?;
+            let (more, last) = move_inputs(tx, id, last, |_| true).await?;
             if outcome == Outcome::Done && !more.is_empty() {
                 return Ok((more, Status::Running));
             }
             let status = Status::from(&outcome);
             set_status(tx, id, status).await?;
             insert_events(tx, id, last, &[Event::Finished { outcome }]).await?;
+            owe_report(tx, id).await?;
             (Vec::new(), status)
         }
     })
@@ -1058,8 +1151,23 @@ pub(crate) async fn interrupt(tx: &mut Tx, id: Uuid, why: &str) -> Result<()> {
     .execute(&mut **tx)
     .await
     .map_err(db)?;
+    owe_report(tx, id).await?;
     reset_reply(tx, id).await?;
     notify(tx, "run", id).await
+}
+
+/// The run ended. If a project's conversation gave it work, that is to hear of
+/// it: see [`projects::reports`]. It can't be locked here, after the run.
+async fn owe_report(tx: &mut Tx, id: Uuid) -> Result<()> {
+    let owed = sqlx::query("UPDATE runs SET report_due = TRUE WHERE id = $1 AND delegated")
+        .bind(id)
+        .execute(&mut **tx)
+        .await
+        .map_err(db)?;
+    match owed.rows_affected() {
+        0 => Ok(()),
+        _ => notify(tx, "report", id).await,
+    }
 }
 
 /// Mark the run, which is locked, running: with the runner that waits for it,
@@ -1289,7 +1397,7 @@ async fn set_asks(tx: &mut Tx, id: Uuid, call_id: Option<&str>) -> Result<()> {
 
 async fn insert_input(tx: &mut Tx, id: Uuid, input: &Event) -> Result<()> {
     // An answer, or a message in place of one.
-    if to_subagent(input).is_none() {
+    if to_subagent(input).is_none() && !is_report(input) {
         set_asks(tx, id, None).await?;
     }
     sqlx::query("INSERT INTO inputs (run_id, body) VALUES ($1, $2)")
@@ -1301,17 +1409,17 @@ async fn insert_input(tx: &mut Tx, id: Uuid, input: &Event) -> Result<()> {
     Ok(())
 }
 
-/// Move what waits into the events after `last`. Returns it, and the number
-/// of the last event now.
+/// Move `which` of what waits into the events after `last`. Returns it, and
+/// the number of the last event now.
 async fn move_inputs(
     tx: &mut Tx,
     id: Uuid,
     last: i64,
-    only_for_subagents: bool,
+    which: impl Fn(&Event) -> bool,
 ) -> Result<(Vec<Event>, i64)> {
     let (mut taken, mut inputs) = (Vec::new(), Vec::new());
     for (order, input) in numbered_inputs(tx, id).await? {
-        if !only_for_subagents || to_subagent(&input).is_some() {
+        if which(&input) {
             taken.push(order);
             inputs.push(input);
         }

@@ -38,6 +38,12 @@ impl Local {
         let mut retry = HashMap::new();
         loop {
             poll.tick().await;
+            if let Some(project) = &self.project
+                && project.changed(&self.service).await?
+            {
+                // Its folders are those of its runs. Start again with them.
+                return Ok(());
+            }
             let at = now();
             retry.retain(|_, until| *until > at);
             // A run can wake up or be interrupted without an event. Don't

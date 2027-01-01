@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { fits, parted, runsOf, summed, used } from "./list.ts";
+import { fits, parted, runsOf, sorted, summed } from "./list.ts";
 import type { Project, Run } from "./wire.ts";
 
 const NOW = new Date(2030, 4, 20, 12).getTime();
@@ -55,7 +55,7 @@ test("the run that steers a project is above the others", () => {
   assert.deepEqual(told(parted(asks, NOW, project)), ["Needs you: lead"]);
 });
 
-test("projects with runs are listed, the last used first", () => {
+test("projects are listed by when they were used last, those without runs at the end", () => {
   const all = new Map(
     [run("a"), run("lead", { updated_at: NOW }), run("b", { updated_at: NOW - 2 * HOUR })].map((one) => [one.id, one]),
   );
@@ -66,10 +66,10 @@ test("projects with runs are listed, the last used first", () => {
     runsOf(steered, all).map(({ id }) => id),
     ["lead", "b"],
   );
-  const some = [project("one", ["a"]), project("none", []), steered];
+  const some = [project("none", []), project("one", ["a"]), project("gone", ["deleted"]), steered];
   assert.deepEqual(
-    used(some, all).map(({ id }) => id),
-    ["steered", "one"],
+    sorted(some, all).map(({ id }) => id),
+    ["steered", "one", "none", "gone"],
   );
 });
 
