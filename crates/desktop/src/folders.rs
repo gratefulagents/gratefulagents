@@ -9,6 +9,7 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::command::CommandState;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::github::Repo;
 
@@ -17,6 +18,7 @@ use crate::fuzzy;
 use crate::git;
 use crate::picker::{self, Group, Picker, Row};
 use crate::repository::{quiet, repos_foot, token_group};
+use crate::settings;
 use crate::sidebar::now;
 use crate::theme::Spinner;
 
@@ -87,23 +89,29 @@ fn choices(
     chosen: Option<&Path>,
     now: i64,
 ) -> Vec<Group<Goal>> {
-    let names: Vec<String> = folders.iter().map(|it| end_of(&short(it), 52)).collect();
+    let paths: Vec<String> = folders.iter().map(|it| end_of(&short(it), 48)).collect();
     let most = match query.trim().is_empty() {
         true => RECENT,
         false => picker::MOST,
     };
-    let hits = fuzzy::search(query, names.iter().map(|name| &**name), most);
+    let hits = fuzzy::search(query, paths.iter().map(|path| &**path), most);
     let score = hits.first().map_or(0, |hit| hit.score);
-    let rows = hits.into_iter().map(|hit| Row {
-        goal: Goal::Folder(Some(folders[hit.at].clone())),
-        icon: Icon::new(IconName::Folder),
-        name: names[hit.at].clone().into(),
-        letters: hit.letters,
-        note: SharedString::default(),
-        checked: chosen == Some(&*folders[hit.at]),
+    let rows = hits.into_iter().map(|hit| {
+        // It is found by all of its path, and told by the end of that.
+        let (folder, path) = (&folders[hit.at], &paths[hit.at]);
+        let (_, (name, letters)) = picker::parted(path, &hit.letters);
+        Row {
+            goal: Goal::Folder(Some(folder.clone())),
+            icon: None,
+            name,
+            letters,
+            note: path.clone().into(),
+            checked: chosen == Some(&**folder),
+            acts: false,
+        }
     });
     let here = Group {
-        label: Some("On this Mac"),
+        label: Some((settings::here_icon(), "On this Mac")),
         rows: rows.collect(),
         score,
     };
@@ -113,17 +121,18 @@ fn choices(
         repos,
         now,
         |repo| Goal::Repo(picker::address(repo)),
-        |repo| at(repo).map(|folder| end_of(&short(folder), 26)),
+        |repo| at(repo).map(|folder| end_of(&short(folder), 48)),
         "",
     );
     let none = fuzzy::search(query, [NO_FOLDER], 1).into_iter();
     let none = none.map(|hit| Row {
         goal: Goal::Folder(None),
-        icon: folder_icon(None),
+        icon: Some(folder_icon(None)),
         name: NO_FOLDER.into(),
         letters: hit.letters,
-        note: SharedString::default(),
+        note: "Works in an empty folder of its own".into(),
         checked: chosen.is_none(),
+        acts: false,
     });
     let none = Group {
         label: None,
@@ -142,11 +151,15 @@ fn choices(
         label: None,
         rows: vec![Row {
             goal: Goal::Other,
-            icon: Icon::new(IconName::FolderOpen),
-            name: "Choose another folder…".into(),
+            icon: Some(Icon::new(IconName::FolderOpen)),
+            name: match folders.is_empty() {
+                true => "Choose a folder…".into(),
+                false => "Choose another folder…".into(),
+            },
             letters: Vec::new(),
             note: SharedString::default(),
             checked: false,
+            acts: true,
         }],
         score: 0,
     });
@@ -210,6 +223,8 @@ impl App {
             Some(folder) => folder_name(folder).into(),
             None => NO_FOLDER.into(),
         };
+        // Someone new is told that there is something to choose.
+        let new = self.folder.is_none() && self.list.is_empty();
         let full = self.folder.as_deref().map(short);
         let query = self.folders.list.read(cx).query(cx);
         let repos = self.repos.read(cx);
@@ -227,7 +242,11 @@ impl App {
         let picker = Picker {
             id: "folders",
             button: quiet("folder", folder_icon(self.folder.as_deref()), cx)
-                .label(label.clone())
+                .label(match new {
+                    true => "Choose a folder".into(),
+                    false => label.clone(),
+                })
+                .when(new, |this| this.text_color(cx.theme().foreground))
                 .accessibility_label(format!("Folder: {label}"))
                 .tooltip(full.unwrap_or_else(|| "It works in an empty folder of its own".into())),
             list: self.folders.list.clone(),

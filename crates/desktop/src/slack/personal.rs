@@ -4,7 +4,7 @@ use api::slack::{Status, Tokens, Update};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::*;
 use runner_core::mcp::slack::{SCOPES, SignIn};
@@ -12,9 +12,8 @@ use runner_core::mcp::slack::{SCOPES, SignIn};
 use super::{
     Integrations,
     editor::{field, guide},
-    page::words,
 };
-use crate::{app::Abort, runs::Place, theme};
+use crate::{app::Abort, runs::Place, settings, theme};
 
 type Cx<'a> = Context<'a, Integrations>;
 
@@ -26,30 +25,33 @@ pub(super) struct Form {
 
 impl Integrations {
     pub(super) fn personal_access(&self, status: &Status, cx: &Cx) -> Div {
-        let mut section = v_flex()
-            .gap_2()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .pt_4()
-            .child(div().text_sm().font_medium().child("Send as yourself"));
+        let name = "Send as yourself";
         let Some(signed_in) = status.personal else {
-            return section.child(words(
-                "Update gratefulagents at this destination to sign in with your Slack account.",
-            ));
+            let update =
+                "Update gratefulagents at this destination to sign in with your Slack account.";
+            return settings::section(name, update, None, cx);
         };
-        let about = if signed_in {
-            "Runs you start in the app or Slack can search Slack and send messages as you. Only you can use the bot. Signing out here leaves the bot connected."
-        } else {
-            "Let runs you start in the app or Slack find people, search public channels and send messages as you. Replies go to you, not the bot."
+        let theme = cx.theme();
+        let (color, state, about) = match signed_in {
+            true => (
+                theme.success,
+                "Signed in",
+                "Runs you start in the app or Slack can search Slack and send messages as you. \
+                 Only you can use the bot. Signing out here leaves the bot connected.",
+            ),
+            false => (
+                theme.muted_foreground,
+                "Not signed in",
+                "Let runs you start in the app or Slack find people, search public channels and \
+                 send messages as you. Replies go to you, not the bot.",
+            ),
         };
-        section = section.child(words(about));
         let sign_in = Button::new("personal-slack")
             .small()
             .outline()
-            .label(if signed_in {
-                "Sign in again"
-            } else {
-                "Sign in with Slack"
+            .label(match signed_in {
+                true => "Sign in again…",
+                false => "Sign in with Slack…",
             })
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -70,19 +72,25 @@ impl Integrations {
                 Button::new("forget-personal-slack")
                     .small()
                     .ghost()
-                    .label("Sign out of personal Slack")
+                    .text_color(theme.muted_foreground)
+                    .label("Sign out")
+                    .accessibility_label("Sign out of personal Slack")
                     .disabled(self.busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.keep_personal(String::new(), window, cx)
                     }))
             });
-        section.child(
-            h_flex()
-                .flex_wrap()
-                .gap_2()
-                .child(sign_in)
-                .children(sign_out),
-        )
+        let row = settings::row()
+            .child(settings::lane(theme::dot(color)))
+            .child(settings::words(state, about, cx))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .children(sign_out)
+                    .child(sign_in),
+            );
+        settings::section(name, "", None, cx).child(settings::rows([row], cx))
     }
 
     fn keep_personal(&mut self, token: String, window: &mut Window, cx: &mut Cx) {
@@ -167,21 +175,26 @@ impl Integrations {
 }
 
 impl Form {
-    pub(super) fn render(&self, status: &Status, place: Place, cx: &Cx) -> Div {
+    /// `said` is what went wrong with the last try.
+    pub(super) fn render(&self, status: &Status, place: Place, said: Option<Div>, cx: &Cx) -> Div {
         let url = format!("https://api.slack.com/apps/{}", status.app_id);
         let busy = self.signing_in.is_some();
-        let destination = if place == Place::Here {
-            "on this Mac"
-        } else {
-            "on your cloud server"
+        let (destination, alone) = match place {
+            Place::Here => ("on this Mac", ""),
+            Place::Cloud => (
+                "on your cloud server",
+                " Signing in turns off teammate requests. Only you can use the bot.",
+            ),
         };
         let heading = format!("Send as {} in {}", status.owner_name, status.workspace);
         let about = format!(
-            "Your Slack sign-in will be saved {destination}. Messages and search results become part of the run."
+            "Your Slack sign-in will be saved {destination}. Messages and search results become \
+             part of the run.{alone}"
         );
-        let settings = Button::new("open-slack-app")
+        let open = Button::new("open-slack-app")
             .small()
             .outline()
+            .icon(theme::icon(IconName::ExternalLink, cx))
             .label("Open Slack app settings")
             .on_click(move |_, _, cx| cx.open_url(&url));
         let sign_in = Button::new("authorize-slack")
@@ -204,25 +217,25 @@ impl Form {
                 this.load(window, cx);
                 cx.notify();
             }));
-        v_flex()
-            .gap_3()
-            .child(div().text_sm().font_medium().child(heading))
-            .child(words(about))
-            .children((place == Place::Cloud).then(|| {
-                words("Signing in turns off teammate requests. Only you can use the bot.")
-            }))
-            .child(h_flex().child(settings))
+        let scopes = SCOPES.replace(',', ", ").into();
+        settings::section(heading, about, None, cx)
+            .child(h_flex().child(open))
             .child(guide(
                 "In *Agents*, enable *Slack MCP Server*. In *OAuth & Permissions*, add *http://127.0.0.1* as a redirect URL and add these user token scopes:",
                 cx,
             ))
-            .child(theme::note(cx).child(SCOPES.replace(',', ", ")))
+            .child(theme::block("slack-scopes", scopes, px(160.), cx))
             .child(guide(
                 "Copy both values from *Basic Information*. The secret is used only on this Mac and isn’t saved.",
                 cx,
             ))
-            .child(field("Client ID", &self.client, busy))
-            .child(field("Client Secret", &self.secret, busy))
-            .child(h_flex().gap_2().flex_wrap().child(sign_in).child(cancel))
+            .child(
+                v_flex()
+                    .gap(px(16.))
+                    .child(field("Client ID", &self.client, busy))
+                    .child(field("Client Secret", &self.secret, busy)),
+            )
+            .children(said)
+            .child(h_flex().gap(px(8.)).child(sign_in).child(cancel))
     }
 }

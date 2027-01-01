@@ -95,7 +95,8 @@ impl Page {
     pub(super) fn first_picker(&self, app: &Main, model: &str, cx: &Context<Self>) -> AnyElement {
         let page = cx.weak_entity();
         let place = self.store.place;
-        app.coordinator_picker(place, model, self.busy, cx, move |model, cx| {
+        let main = self.main.clone();
+        app.coordinator_picker(place, model, self.busy, main, cx, move |model, cx| {
             page.update(cx, |page, cx| page.choose_first(model, cx))
                 .ok();
         })

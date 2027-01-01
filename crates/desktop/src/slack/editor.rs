@@ -2,6 +2,7 @@
 //! and changing it later. Nothing is saved before the last step.
 
 use api::slack::{Check, Config, Person, Probe, Status, Tokens, Update};
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::DropdownMenu as _;
@@ -17,12 +18,15 @@ use runner_core::{ByProvider, Provider};
 
 use super::Integrations;
 use super::choices::{Chooser, Kind, validate};
-use crate::manage::{effort_menu, model_menu};
+use crate::manage::effort_menu;
+use crate::model_list::{ModelList, Offer};
 use crate::runs::Place;
 use crate::{settings, theme};
 
 const MANIFEST: &str = include_str!("../../../../deploy/slack-manifest.yaml");
 const APPS: &str = "https://api.slack.com/apps";
+const CHANNELS: &str = "It always answers in your DMs. Before you add a channel, invite it there \
+                        in Slack.";
 
 type Field = Entity<InputState>;
 type Cx<'a> = Context<'a, Integrations>;
@@ -140,6 +144,7 @@ pub(super) struct Editor {
     user: Field,
     branch: Field,
     model: Field,
+    models: Entity<ModelList>,
     effort: Field,
     idle: Field,
     owner: Entity<Chooser>,
@@ -222,6 +227,8 @@ impl Editor {
             }
         })
         .detach();
+        let models = cx.new(|cx| ModelList::new(window, cx));
+        cx.observe(&models, |_, _, cx| cx.notify()).detach();
         for input in [&user, &branch, &effort, &idle] {
             cx.subscribe(input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -265,6 +272,7 @@ impl Editor {
             user,
             branch,
             model,
+            models,
             effort,
             idle,
             owner,
@@ -474,6 +482,22 @@ impl Integrations {
         }
     }
 
+    /// A model and how much it thinks, as the user knows both.
+    pub(super) fn model_name(
+        &self,
+        place: Place,
+        model: &str,
+        effort: Option<&str>,
+        cx: &App,
+    ) -> String {
+        let listed = self.models.read(cx).at(place).choice(model);
+        let name = listed.map_or(model, |choice| choice.name.as_str());
+        match effort {
+            Some(effort) => format!("{name} ({})", level_name(effort)),
+            None => name.to_owned(),
+        }
+    }
+
     /// A partial ID while typing tells us nothing about supported levels.
     fn model_changed(&mut self, window: &mut Window, cx: &mut Cx) {
         let Some(editor) = &self.editor else { return };
@@ -558,39 +582,53 @@ impl Integrations {
 }
 
 impl Editor {
-    fn drafts(&self, page: &Integrations, cx: &Cx) -> Div {
-        v_flex()
-            .gap_1()
-            .child(
-                toggle("slack-draft-runs", "Draft runs from my DMs and @mentions", self.draft_runs, page.busy)
-                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                        this.change(cx, |e| {
-                            e.draft_runs = *on;
-                            e.copied = false;
-                        })
-                    })),
-            )
-            .child(theme::note(cx).line_height(px(18.)).child(
-                "I’ll DM you the message and ask what to do. Nothing runs until you reply in that thread.",
+    /// The switch for draft runs, and under it what there is to know of them.
+    fn drafts(&self, page: &Integrations, cx: &Cx) -> Vec<Div> {
+        let switch = toggle(
+            "slack-draft-runs",
+            "Draft runs from my DMs and @mentions",
+            "It sends you the message in a DM and asks what to do. Nothing runs until you reply \
+             in that thread.",
+            self.draft_runs,
+            page.busy,
+            |editor, on| {
+                editor.draft_runs = on;
+                editor.copied = false;
+            },
+            cx,
+        );
+        if !self.draft_runs {
+            return vec![switch];
+        }
+        let more = v_flex()
+            .w_full()
+            .items_start()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(11.))
+            .child(guide(
+                "Slack will send this app messages you can see, including private conversations. Only DMs and messages that mention you become drafts.",
+                cx,
+            ));
+        if self.step == Some(Step::Create) {
+            return vec![switch, more];
+        }
+        let app = self.check.as_ref().map(|check| &check.app_id);
+        let saved = page.current().status.as_ref().map(|status| &status.app_id);
+        let url = app
+            .or(saved)
+            .map_or_else(|| APPS.to_owned(), |id| format!("{APPS}/{id}"));
+        let more = more
+            .child(guide(
+                "If you didn’t choose this when creating the app, add *message.im*, *message.mpim*, *message.channels* and *message.groups* under *Event Subscriptions → Subscribe to events on behalf of users*. Reinstall the app as yourself.",
+                cx,
             ))
-            .when(self.draft_runs, |part| {
-                let part = part.child(guide(
-                    "Slack will send this app messages you can see, including private conversations. Only DMs and messages that mention you become drafts.",
-                    cx,
-                ));
-                if self.step == Some(Step::Create) {
-                    return part;
-                }
-                let app = self.check.as_ref().map(|c| &c.app_id)
-                    .or_else(|| page.current().status.as_ref().map(|s| &s.app_id));
-                let url = app.map_or_else(|| APPS.to_owned(), |id| format!("{APPS}/{id}"));
-                part.child(guide(
-                    "If you didn’t choose this when creating the app, add *message.im*, *message.mpim*, *message.channels* and *message.groups* under *Event Subscriptions → Subscribe to events on behalf of users*. Reinstall the app as yourself.",
-                    cx,
-                ))
-                .child(h_flex().child(open("slack-events", "Open Slack app settings")
-                    .ghost().on_click(move |_, _, cx| cx.open_url(&url))))
-            })
+            .child(
+                open("slack-events", "Open Slack app settings")
+                    .outline()
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            );
+        vec![switch, more]
     }
 
     fn create(&self, page: &Integrations, cx: &Cx) -> Div {
@@ -603,42 +641,37 @@ impl Editor {
         };
         let manifest = manifest(name, self.draft_runs);
         let link = create_link(&manifest);
+        let create = open("create-slack-app", "Create app in Slack")
+            .primary()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.open_url(&link);
+                this.show(Step::App, window, cx);
+            }));
+        let copy = Button::new("copy-slack-manifest")
+            .small()
+            .ghost()
+            .label("Copy the manifest instead")
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(manifest.clone()));
+                this.change(cx, |editor| editor.copied = true);
+            }));
         v_flex()
-            .gap_3()
+            .gap(px(12.))
             .child(guide(
                 "Slack opens with the name and permissions filled in. Pick your workspace, then choose *Next* and *Create*.",
                 cx,
             ))
             .children(taken.then(|| {
-                theme::note(cx).line_height(px(18.)).child(format!(
-                    "{other} already has a Slack app, and one app can’t serve both. This one is named {name}."
-                ))
-            }))
-            .child(self.drafts(page, cx))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        open("create-slack-app", "Create app in Slack")
-                            .primary()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.open_url(&link);
-                                this.show(Step::App, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("copy-slack-manifest")
-                            .small()
-                            .ghost()
-                            .label("Copy the manifest instead")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let copy = ClipboardItem::new_string(manifest.clone());
-                                cx.write_to_clipboard(copy);
-                                this.change(cx, |editor| editor.copied = true);
-                            })),
+                note(
+                    format!(
+                        "{other} already has a Slack app, and one app can’t serve both. This one \
+                         is named {name}."
                     ),
-            )
+                    cx,
+                )
+            }))
+            .child(settings::rows(self.drafts(page, cx), cx))
+            .child(h_flex().flex_wrap().gap(px(8.)).child(create).child(copy))
             .children(self.copied.then(|| {
                 guide(
                     "Copied. On Slack’s apps page choose *Create New App*, then *From a manifest*, and paste it.",
@@ -654,17 +687,19 @@ impl Editor {
                 .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(cx.theme().border)
+                .bg(theme::well(cx))
                 .child(name)
         };
         v_flex()
-            .gap_3()
+            .gap(px(12.))
             .child(guide(
                 "In the app’s settings, stay on *Basic Information* and scroll to *App-Level Tokens*. Choose *Generate Token and Scopes*, give it any name and add both of these:",
                 cx,
             ))
             .child(
                 h_flex()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap(px(8.))
                     .child(scope("connections:write"))
                     .child(scope("authorizations:read")),
             )
@@ -673,141 +708,112 @@ impl Editor {
 
     fn bot_token(&self, busy: bool, cx: &Cx) -> Div {
         let link = install_link(&text(&self.app, cx));
+        let install = open("install-slack-app", "Open OAuth & Permissions")
+            .outline()
+            .on_click(move |_, _, cx| cx.open_url(&link));
         v_flex()
-            .gap_3()
+            .gap(px(12.))
             .child(guide(
                 "On *OAuth & Permissions*, choose *Install to Workspace* and allow it. Then copy the *Bot User OAuth Token*.",
                 cx,
             ))
-            .child(
-                h_flex().child(
-                    open("install-slack-app", "Open OAuth & Permissions")
-                        .outline()
-                        .on_click(move |_, _, cx| cx.open_url(&link)),
-                ),
-            )
+            .child(h_flex().child(install))
             .child(field("Bot token", &self.bot, busy))
     }
 
     fn yourself(&self, cx: &Cx) -> Div {
+        let why = match self.place {
+            Place::Here => {
+                "Only you can start runs on this Mac from Slack and answer its approval requests."
+            }
+            Place::Cloud => {
+                "Only you can start runs. If you invite teammates to request work, you approve each request first."
+            }
+        };
         v_flex()
-            .gap_3()
-            .child(guide(
-                match self.place {
-                    Place::Here => "Only you can start runs on this Mac from Slack and answer its approval requests.",
-                    Place::Cloud => "Only you can start runs. If you invite teammates to request work, you approve each request first.",
-                },
-                cx,
-            ))
+            .gap(px(12.))
+            .child(guide(why, cx))
             .child(self.owner.clone())
     }
 
     fn channel_fields(&self, page: &Integrations, cx: &Cx) -> Div {
         let busy = page.busy;
         let reading = self.reading.is_some();
-        let note = |text: SharedString| theme::note(cx).line_height(px(18.)).child(text);
-        let fields = v_flex()
-            .gap_3()
-            .child(guide(
-                "It always answers in your DMs. To mention it in a channel too, invite it there in Slack and choose the channel here.",
-                cx,
-            ))
+        let refresh = Button::new("refresh-slack-channels")
+            .small()
+            .ghost()
+            // Its icon starts where the column does.
+            .ml(px(-8.))
+            .icon(theme::icon(Extra::RefreshCw, cx))
+            .label(if reading {
+                "Reading channels…"
+            } else {
+                "Refresh channels"
+            })
+            .disabled(busy || reading || !page.available())
+            .on_click(cx.listener(|this, _, window, cx| this.list(window, cx)));
+        let unlisted = self.unlisted.clone();
+        let list = v_flex()
+            .gap(px(8.))
             .child(self.channels.clone())
-            .children(
-                self.unlisted
-                    .clone()
-                    .map(|why| note(why).text_color(cx.theme().danger)),
-            )
-            .child(
-                h_flex().child(
-                    Button::new("refresh-slack-channels")
-                        .small()
-                        .outline()
-                        .label(if reading {
-                            "Reading channels…"
-                        } else {
-                            "Refresh channels"
-                        })
-                        .disabled(busy || reading || !page.available())
-                        .on_click(cx.listener(|this, _, window, cx| this.list(window, cx))),
-                ),
-            );
+            .children(unlisted.map(|why| note(why, cx).text_color(cx.theme().danger)))
+            .child(h_flex().child(refresh));
         if self.channels.read(cx).selected.is_empty() {
-            return fields;
+            return list;
         }
-        fields
-            .children(self.teammates.clone().map(|teammates| {
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_medium()
-                            .child("Teammates who can ask for work"),
-                    )
-                    .child(note(
-                        "You approve each of their requests in your DMs before it starts.".into(),
-                    ))
-                    .child(teammates)
-            }))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        toggle(
-                            "direct-slack",
-                            "Post answers directly in channels",
-                            self.direct,
-                            busy,
-                        )
-                        .on_change(
-                            cx.listener(|this, on: &bool, _, cx| {
-                                this.change(cx, |e| e.direct = *on)
-                            }),
-                        ),
-                    )
-                    .child(note(
-                        if self.direct {
-                            "Everyone in those channels sees an answer before you have read it."
-                        } else {
-                            "You review each answer in your DMs before it is posted."
-                        }
-                        .into(),
-                    )),
-            )
-    }
-
-    fn model_field(&self, page: &Integrations) -> Div {
-        let models = page.models.clone();
-        let place = self.place;
-        let available = ByProvider::new(|p| page.signed_in(p));
-        let model = self.model.clone();
-        let choose = arrow("slack-model", "Choose a default model", page.busy)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
-                let model = model.clone();
-                model_menu(
-                    menu,
-                    &models,
-                    place,
-                    &available,
-                    &text(&model, cx),
+        let teammates = self.teammates.clone().map(|teammates| {
+            settings::field("Teammates who can ask for work")
+                .child(note(
+                    "You approve each of their requests in your DMs before it starts.",
                     cx,
-                    move |id, window, cx| {
-                        model.update(cx, |field, cx| field.replace_all(id, window, cx));
-                    },
-                )
-            });
-        labeled(
-            "Model",
-            Input::new(&self.model).suffix(choose).disabled(page.busy),
-        )
+                ))
+                .child(teammates)
+        });
+        let direct = toggle(
+            "direct-slack",
+            "Post answers directly in channels",
+            match self.direct {
+                true => "Everyone in those channels sees an answer before you have read it.",
+                false => "You review each answer in your DMs before it is posted.",
+            },
+            self.direct,
+            busy,
+            |editor, on| editor.direct = on,
+            cx,
+        );
+        v_flex()
+            .gap(px(16.))
+            .child(list)
+            .children(teammates)
+            .child(settings::rows([direct], cx))
     }
 
-    fn effort_field(&self, page: &Integrations) -> Div {
+    fn model_field(&self, page: &Integrations, cx: &Cx) -> Div {
+        let model = self.model.clone();
+        let offer = Offer {
+            button: arrow("slack-model", "Choose a default model", page.busy, cx),
+            anchor: Anchor::TopRight,
+            place: self.place,
+            available: ByProvider::new(|plan| page.signed_in(plan)),
+            now: text(&self.model, cx),
+            only_listed: false,
+            about: None,
+            used: ByProvider::default(),
+            sign_in: None,
+        };
+        let choose = move |id: String, window: &mut Window, cx: &mut App| {
+            model.update(cx, |field, cx| field.replace_all(id, window, cx));
+        };
+        let list = ModelList::render(&self.models, offer, &page.models, choose, cx);
+        let input = Input::new(&self.model).suffix(list).disabled(page.busy);
+        labeled("Model", input)
+    }
+
+    fn effort_field(&self, page: &Integrations, cx: &Cx) -> Div {
         let models = page.models.clone();
         let place = self.place;
         let (model, effort) = (self.model.clone(), self.effort.clone());
-        let choose = arrow("slack-effort", "Choose reasoning effort", page.busy)
+        let choose = arrow("slack-effort", "Choose reasoning effort", page.busy, cx)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                 let choice = models.read(cx).at(place).choice(&text(&model, cx));
                 let now = text(&effort, cx);
@@ -819,82 +825,75 @@ impl Editor {
                     });
                 })
             });
-        labeled(
-            "Reasoning effort",
-            Input::new(&self.effort).suffix(choose).disabled(page.busy),
-        )
+        let input = Input::new(&self.effort).suffix(choose).disabled(page.busy);
+        labeled("Reasoning effort", input)
     }
 
     fn option_fields(&self, status: &Status, page: &Integrations, cx: &Cx) -> Div {
         let busy = page.busy;
         let checkout = !self.repos.read(cx).selected.is_empty();
-        let note = |text: &'static str| theme::note(cx).line_height(px(18.)).child(text);
+        let pair = || h_flex().items_end().gap(px(12.));
+        let model = self.model_field(page, cx).flex_1();
+        let effort = self.effort_field(page, cx).flex_1();
+        let idle = field("Thread timeout (minutes)", &self.idle, busy).flex_1();
+        // With nothing to check out there is no branch to start from.
+        let (first, second) = match checkout {
+            true => {
+                let branch = field("Default branch", &self.branch, busy).flex_1();
+                (
+                    pair().child(branch).child(model),
+                    pair().child(idle).child(effort),
+                )
+            }
+            false => (pair().child(model).child(effort), pair().child(idle)),
+        };
+        let head = (checkout && self.place == Place::Here).then(|| {
+            note(
+                "HEAD is the commit you have checked out, without uncommitted changes. Each run \
+                 gets its own worktree.",
+                cx,
+            )
+        });
+        let code = toggle(
+            "slack-code",
+            "Enable Slack Code",
+            "Send !code in your DMs to work in a channel of its own. Its members can see the diff.",
+            self.code,
+            busy,
+            |editor, on| editor.code = on,
+            cx,
+        );
+        let forget = status.has_user_token.then(|| {
+            let forget = toggle(
+                "remove-slack-user",
+                "Remove the saved user token",
+                "",
+                self.remove_user,
+                busy,
+                |editor, on| editor.remove_user = on,
+                cx,
+            );
+            settings::rows([forget], cx)
+        });
         v_flex()
-            .gap_4()
+            .gap(px(16.))
+            .child(v_flex().gap(px(6.)).child(first).children(head))
+            .child(v_flex().gap(px(6.)).child(second).child(note(
+                "A thread that has been quiet for this long starts a new run with the next request.",
+                cx,
+            )))
+            .child(settings::rows(
+                self.drafts(page, cx).into_iter().chain([code]),
+                cx,
+            ))
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_end()
-                            .when(checkout, |row| row.child(field("Default branch", &self.branch, busy).flex_1()))
-                            .child(self.model_field(page).flex_1())
-                            .when(!checkout, |row| row.child(self.effort_field(page).flex_1())),
-                    )
-                    .children((checkout && self.place == Place::Here).then(|| {
-                        note("HEAD is the commit you have checked out, without uncommitted changes. Each run gets its own worktree.")
-                    })),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_end()
-                            .child(field("Thread timeout (minutes)", &self.idle, busy).flex_1())
-                            .when(checkout, |row| row.child(self.effort_field(page).flex_1())),
-                    )
+                field("User token for !search", &self.user, busy || self.remove_user)
                     .child(note(
-                        "A thread that has been quiet for this long starts a new run with the next request.",
-                    )),
-            )
-            .child(self.drafts(page, cx))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        toggle("slack-code", "Enable Slack Code", self.code, busy).on_change(
-                            cx.listener(|this, on: &bool, _, cx| this.change(cx, |e| e.code = *on)),
-                        ),
-                    )
-                    .child(note(
-                        "Send !code in your DMs to work in a channel of its own. Its members can see the diff.",
-                    )),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(field(
-                        "User token for !search",
-                        &self.user,
-                        busy || self.remove_user,
+                        "Optional. Add the search:read.public user scope to the app, install it \
+                         again and copy the User OAuth Token.",
+                        cx,
                     ))
-                    .child(note(
-                        "Optional. Add the search:read.public user scope to the app, install it again and copy the User OAuth Token.",
-                    ))
-                    .children(status.has_user_token.then(|| {
-                        toggle(
-                            "remove-slack-user",
-                            "Remove the saved user token",
-                            self.remove_user,
-                            busy,
-                        )
-                        .on_change(cx.listener(|this, on: &bool, _, cx| {
-                            this.change(cx, |e| e.remove_user = *on)
-                        }))
-                    })),
+                    .children(forget),
             )
     }
 
@@ -919,18 +918,23 @@ impl Editor {
     }
 
     fn repositories(&self, cx: &Cx) -> Div {
+        let none = self.repos.read(cx).selected.is_empty();
         v_flex()
-            .gap_2()
-            .when(self.repos.read(cx).selected.is_empty(), |part| {
-                part.child(guide("Repositories are optional. Each run starts in an empty folder. You can ask it to clone a repository in your Slack message.", cx))
-            })
+            .gap(px(8.))
+            .children(none.then(|| {
+                note(
+                    "Repositories are optional. Each run starts in an empty folder. You can ask \
+                     it to clone a repository in your Slack message.",
+                    cx,
+                )
+            }))
             .child(self.repos.clone())
     }
 
     fn work(&self, page: &Integrations, status: &Status, cx: &Cx) -> Div {
         let channels = self.channels.read(cx);
         let in_channels = match channels.selected.as_slice() {
-            [] => "It answers in your DMs either way.".into(),
+            [] => "It answers in your DMs either way".into(),
             [only] => channels.name(only),
             more => format!("{} channels", more.len()).into(),
         };
@@ -940,44 +944,43 @@ impl Editor {
             Place::Here if branch == "HEAD" => "Runs start from your current commit".into(),
             _ => format!("Runs start from {branch}"),
         };
-        let effort = text(&self.effort, cx);
-        let model = text(&self.model, cx);
-        let defaults = match effort.is_empty() {
-            true => format!("{start} with {model}."),
-            false => format!("{start} with {model} ({}).", level_name(&effort)),
-        };
+        let effort = Some(text(&self.effort, cx)).filter(|effort| !effort.is_empty());
+        let model = page.model_name(self.place, &text(&self.model, cx), effort.as_deref(), cx);
+        let channels = disclosure(
+            "slack-channels",
+            "Also use it in channels",
+            in_channels,
+            self.show_channels,
+            |editor| &mut editor.show_channels,
+            cx,
+        );
+        let options = disclosure(
+            "slack-options",
+            "More options",
+            format!("{start} with {model}").into(),
+            self.show_options,
+            |editor| &mut editor.show_options,
+            cx,
+        );
         v_flex()
-            .gap_4()
+            .gap(px(12.))
             .child(self.repositories(cx))
             .children(self.sign_in(page, cx))
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(disclosure(
-                        "slack-channels",
-                        "Also use it in channels",
-                        in_channels,
-                        self.show_channels,
-                        |e| &mut e.show_channels,
-                        cx,
-                    ))
+                    .gap(px(8.))
+                    .child(channels)
                     .when(self.show_channels, |part| {
-                        part.child(self.channel_fields(page, cx).pl(px(14.)))
+                        part.child(note(CHANNELS, cx))
+                            .child(self.channel_fields(page, cx))
                     }),
             )
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(disclosure(
-                        "slack-options",
-                        "More options",
-                        defaults.into(),
-                        self.show_options,
-                        |e| &mut e.show_options,
-                        cx,
-                    ))
+                    .gap(px(8.))
+                    .child(options)
                     .when(self.show_options, |part| {
-                        part.child(self.option_fields(status, page, cx).pl(px(14.)))
+                        part.child(self.option_fields(status, page, cx))
                     }),
             )
     }
@@ -989,28 +992,33 @@ impl Editor {
             Place::Cloud => ("Repositories", "Slack on your server"),
         };
         let about = format!("{about}, in the {} workspace.", status.workspace);
+        let tokens = disclosure(
+            "slack-tokens",
+            "Replace tokens",
+            SharedString::default(),
+            self.show_tokens,
+            |editor| &mut editor.show_tokens,
+            cx,
+        );
         settings::pane("Slack settings", about, None, cx)
-            .child(section(work).child(self.repositories(cx)))
-            .child(section("Channels").child(self.channel_fields(page, cx)))
+            .child(settings::section(work, "", None, cx).child(self.repositories(cx)))
             .child(
-                section("New runs")
+                settings::section("Channels", CHANNELS, None, cx)
+                    .child(self.channel_fields(page, cx)),
+            )
+            .child(
+                settings::section("New runs", "", None, cx)
                     .children(self.sign_in(page, cx))
                     .child(self.option_fields(status, page, cx)),
             )
             .child(
                 v_flex()
-                    .gap_3()
-                    .child(disclosure(
-                        "slack-tokens",
-                        "Replace tokens",
-                        SharedString::default(),
-                        self.show_tokens,
-                        |e| &mut e.show_tokens,
-                        cx,
-                    ))
+                    .gap(px(12.))
+                    .child(tokens)
                     .when(self.show_tokens, |part| {
-                        part.child(guide(
-                            "Leave a field empty to keep its saved token. To use another app, workspace or owner, disconnect first.",
+                        part.child(note(
+                            "Leave a field empty to keep its saved token. To use another app, \
+                             workspace or owner, disconnect first.",
                             cx,
                         ))
                         .child(field("App token", &self.app, page.busy))
@@ -1022,10 +1030,11 @@ impl Editor {
     fn steps(&self, at: Step, page: &Integrations, status: &Status, cx: &Cx) -> Div {
         let about = match self.place {
             Place::Here => {
-                "Runs you start in Slack work on this Mac while it is awake. The last step saves your tokens in a file only your user account can read."
+                "Nothing is saved until the last step, and then in a file only your user account \
+                 can read."
             }
             Place::Cloud => {
-                "Runs you start in Slack work on your server. Nothing is saved until the last step. Tokens are encrypted there."
+                "Nothing is saved until the last step. Your server keeps the tokens encrypted."
             }
         };
         let rows = Step::ALL.map(|step| {
@@ -1039,16 +1048,14 @@ impl Editor {
                 };
                 // What went wrong is said here, beside the field.
                 let problem = page.problem.clone().filter(|_| step != Step::Work);
-                body.children(problem.map(|why| {
-                    theme::note(cx)
-                        .line_height(px(18.))
-                        .text_color(cx.theme().danger)
-                        .child(why)
-                }))
+                body.children(problem.map(|why| note(why, cx).text_color(cx.theme().danger)))
             });
             self.row(step, at, body, page.busy, cx)
         });
-        settings::pane("Connect Slack", about, None, cx).child(v_flex().children(rows))
+        // The steps are one list, so they are closer to what is over them.
+        settings::pane("Connect Slack", about, None, cx)
+            .gap(px(20.))
+            .child(v_flex().children(rows))
     }
 
     pub(super) fn render(&self, page: &Integrations, cx: &Cx) -> Div {
@@ -1069,88 +1076,72 @@ impl Editor {
             None if page.busy => "Saving…",
             None => "Save changes",
         };
-        let problem = if page.available() {
+        let said = if page.available() {
             // The other steps say it themselves.
             let here = matches!(self.step, Some(Step::Work) | None);
-            page.problem.clone().filter(|_| here)
+            let problem = page.problem.clone().filter(|_| here);
+            problem.map(|why| {
+                let icon = Icon::new(IconName::CircleAlert);
+                theme::notice(icon, cx.theme().danger, why, cx)
+            })
         } else {
-            Some("Waiting for your cloud server…".into())
+            Some(note("Waiting for your cloud server…", cx))
         };
-        let buttons = h_flex()
-            .justify_between()
-            .child(
-                Button::new("cancel-slack")
-                    .small()
-                    .ghost()
-                    .label("Cancel")
-                    .disabled(page.busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.reset();
-                        this.load(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("next-slack")
-                    .small()
-                    .map(|button| match self.step {
-                        // Creating the app is the way most people go on.
-                        Some(Step::Create) => button.outline(),
-                        _ => button.primary(),
-                    })
-                    .label(next)
-                    .disabled(page.busy || !page.available())
-                    .on_click(cx.listener(|this, _, window, cx| this.next(window, cx))),
-            );
-        let footer = v_flex()
-            .flex_none()
+        let cancel = Button::new("cancel-slack")
+            .small()
+            .ghost()
+            .label("Cancel")
+            .disabled(page.busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.reset();
+                this.load(window, cx);
+                cx.notify();
+            }));
+        let next = Button::new("next-slack")
+            .small()
+            .map(|button| match self.step {
+                // Creating the app is the way most people go on.
+                Some(Step::Create) => button.outline(),
+                _ => button.primary(),
+            })
+            .label(next)
+            .disabled(page.busy || !page.available())
+            .on_click(cx.listener(|this, _, window, cx| this.next(window, cx)));
+        let bar = h_flex()
             .w_full()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .py_3()
-            .px(px(28.))
-            .gap_2()
-            .children(problem.map(|why| {
-                theme::note(cx)
-                    .line_height(px(18.))
-                    .text_color(cx.theme().danger)
-                    .child(why)
-            }))
-            .child(buttons);
+            .gap(px(16.))
+            .child(div().flex_1().min_w_0().children(said))
+            .child(h_flex().flex_none().gap(px(8.)).child(cancel).child(next));
+        let parts = settings::scroll("slack-form", &page.scroll, parts);
         v_flex()
             .size_full()
-            .child(div().flex_1().min_h_0().child(settings::scroll(
-                "slack-form",
-                &page.scroll,
-                parts,
-            )))
-            .child(footer)
+            .child(div().flex_1().min_h_0().child(parts))
+            .child(settings::footer(bar, cx))
     }
 
     fn row(&self, step: Step, at: Step, body: Option<Div>, busy: bool, cx: &Cx) -> Div {
         let theme = cx.theme();
         let (done, open) = (step < at, step == at);
-        let mark = div()
-            .flex()
+        let (line, ink) = match open {
+            true => (theme.foreground, theme.foreground),
+            false => (theme.border, theme.muted_foreground),
+        };
+        let mark = h_flex()
             .flex_none()
-            .items_center()
             .justify_center()
             .size(px(20.))
             .rounded_full()
             .border_1()
-            .border_color(if open { theme.warning } else { theme.border })
-            .text_size(px(11.))
-            .text_color(if open {
-                theme.warning
-            } else {
-                theme.muted_foreground
-            })
+            .border_color(line)
+            .text_size(theme::SMALL)
+            .text_color(ink)
             .map(|mark| match done {
                 true => mark.child(theme::icon(IconName::Check, cx)),
                 false => mark.child((step as usize + 1).to_string()),
             });
-        let rail = (step != Step::Work).then(|| div().flex_1().w_px().my(px(4.)).bg(theme.border));
-        let set_to = match step {
+        let last = step == Step::Work;
+        let rail = (!last).then(|| div().flex_1().w_px().my(px(2.)).bg(theme.border));
+        let set_to: Option<SharedString> = match step {
             _ if !done => None,
             Step::Bot => self
                 .check
@@ -1171,41 +1162,48 @@ impl Editor {
             Button::new(("slack-step", step as usize))
                 .xsmall()
                 .ghost()
-                .label(if step == Step::Create {
-                    "Show"
-                } else {
-                    "Change"
+                // So that its text ends where the fields do.
+                .mr(px(-4.))
+                .text_color(theme.muted_foreground)
+                .label(match step {
+                    Step::Create => "Show",
+                    _ => "Change",
                 })
                 .accessibility_label(format!("Go back to: {}", step.title()))
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, window, cx| this.show(step, window, cx)))
         });
+        let title = div()
+            .flex_none()
+            .text_sm()
+            .map(|title| match open {
+                true => title.text_size(px(15.)).font_semibold(),
+                false => title.text_color(theme.muted_foreground),
+            })
+            .child(step.title());
         let title = h_flex()
             .h(px(20.))
-            .gap_2()
-            .child(
-                div()
-                    .text_size(px(14.))
-                    .font_medium()
-                    .when(!open, |title| {
-                        title.font_normal().text_color(theme.muted_foreground)
-                    })
-                    .child(step.title()),
-            )
+            .gap(px(8.))
+            .child(title)
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_right()
-                    .text_size(px(13.))
+                    .text_sm()
                     .children(set_to),
             )
             .children(again);
+        let room = match step {
+            Step::Work => 0.,
+            _ if open => 20.,
+            _ => 10.,
+        };
         h_flex()
             .w_full()
             .items_stretch()
-            .gap_3()
+            .gap(px(12.))
             .child(
                 v_flex()
                     .flex_none()
@@ -1217,8 +1215,8 @@ impl Editor {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .gap_3()
-                    .pb(px(if open { 24. } else { 14. }))
+                    .gap(px(10.))
+                    .pb(px(room))
                     .child(title)
                     .children(body),
             )
@@ -1242,10 +1240,14 @@ pub(super) fn guide(words: &'static str, cx: &App) -> Div {
         }
     }
     div()
-        .text_size(px(13.))
+        .text_sm()
         .line_height(px(20.))
         .text_color(cx.theme().muted_foreground)
         .child(StyledText::new(shown).with_highlights(marked))
+}
+
+fn note(text: impl Into<SharedString>, cx: &App) -> Div {
+    theme::note(cx).line_height(px(17.)).child(text.into())
 }
 
 pub(super) fn field(label: &'static str, state: &Field, disabled: bool) -> Div {
@@ -1253,27 +1255,17 @@ pub(super) fn field(label: &'static str, state: &Field, disabled: bool) -> Div {
 }
 
 fn labeled(label: &'static str, input: Input) -> Div {
-    v_flex()
-        .gap(px(5.))
-        .min_w_0()
-        .child(div().text_size(px(13.)).font_medium().child(label))
-        .child(input.aria_label(label))
+    settings::field(label).child(input.aria_label(label))
 }
 
-fn arrow(id: &'static str, label: &'static str, disabled: bool) -> Button {
+fn arrow(id: &'static str, label: &'static str, disabled: bool, cx: &App) -> Button {
     Button::new(id)
         .small()
         .ghost()
-        .icon(IconName::ChevronDown)
+        .icon(theme::icon(IconName::ChevronDown, cx))
         .accessibility_label(label)
         .tooltip(label)
         .disabled(disabled)
-}
-
-fn section(title: &'static str) -> Div {
-    v_flex()
-        .gap(px(10.))
-        .child(div().text_size(px(14.)).font_medium().child(title))
 }
 
 /// A part that is closed until it is wanted, and says what it is set to.
@@ -1291,12 +1283,11 @@ fn disclosure(
         IconName::ChevronRight
     };
     h_flex()
-        .gap_2()
+        .gap(px(8.))
         .child(
             Button::new(id)
                 .small()
                 .ghost()
-                .compact()
                 // Its icon starts where the column does.
                 .ml(px(-8.))
                 .icon(theme::icon(chevron, cx))
@@ -1320,12 +1311,27 @@ fn open(id: &'static str, label: &'static str) -> Button {
         .label(label)
 }
 
-fn toggle(id: &'static str, label: &'static str, on: bool, disabled: bool) -> Switch {
-    Switch::new(id)
-        .label(label)
+/// Something to turn on or off, what that does, and the switch at the end.
+fn toggle(
+    id: &'static str,
+    label: &'static str,
+    about: &'static str,
+    on: bool,
+    disabled: bool,
+    change: fn(&mut Editor, bool),
+    cx: &Cx,
+) -> Div {
+    let switch = Switch::new(id)
+        .small()
         .accessibility_label(label)
         .checked(on)
         .disabled(disabled)
+        .on_change(cx.listener(move |this, on: &bool, _, cx| {
+            this.change(cx, |editor| change(editor, *on));
+        }));
+    settings::row()
+        .child(settings::words(label, about, cx))
+        .child(switch)
 }
 
 #[cfg(test)]

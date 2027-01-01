@@ -109,6 +109,28 @@ fn call(id: &str, name: &str, args: Value) -> MockHttpResponse {
                           "status": "completed"}))
 }
 
+/// What the provider says to the app itself: the models there are, and what
+/// is used of the plan.
+fn provider() -> Value {
+    json!({
+        "models": [
+            {"slug": "gpt-test", "display_name": "Test", "visibility": "list"},
+            {"slug": "gpt-lab", "display_name": "Lab", "visibility": "list",
+             "supported_reasoning_levels": [{"effort": "low"}, {"effort": "very_high"}]},
+            {"slug": "gpt-6-kite", "display_name": "Kite 6", "visibility": "list",
+             "description": "Fast, for simple tasks."},
+            {"slug": "gpt-5.1-kite", "display_name": "Kite 5.1", "visibility": "list"},
+            {"slug": "gpt-5-kite", "display_name": "Kite 5", "visibility": "list"},
+        ],
+        "rate_limit": {
+            "primary_window": {"used_percent": 36, "limit_window_seconds": 18_000,
+                               "reset_after_seconds": 7_200},
+            "secondary_window": {"used_percent": 12, "limit_window_seconds": 604_800,
+                                 "reset_after_seconds": 345_600},
+        },
+    })
+}
+
 /// Where phones come in, away from the user's own app and Tailscale.
 fn door(root: &Path) -> Result<Door> {
     let tailscale = root.join("tailscale");
@@ -273,7 +295,7 @@ async fn fixture(
 ) -> Result<Service> {
     project(folder)?;
     std::fs::create_dir(home)?;
-    std::fs::write(home.join("dogfood"), b"")?;
+    std::fs::write(home.join("dogfood"), provider().to_string())?;
     testing::sign_in(home, "fake");
     std::fs::write(home.join("notifications"), "off")?;
     let replies = [testing::says("Ready.")].into_iter().chain(says);
@@ -426,15 +448,20 @@ impl Window {
         Ok(())
     }
 
-    async fn pulls(&mut self, service: &Service) -> Result<()> {
+    async fn pulls(&mut self, service: &Service, folder: &Path) -> Result<()> {
         self.wait(r#""label:Folder: calculator""#).await?;
         let task = "Open the two calculator PRs";
         let mut runs = service.watch_runs();
         self.write(task).await?;
         let run = listed(&mut runs, task).await?;
-        finished(service, &run.id).await?;
         self.send("resize 1180 760").await?;
         self.click(r#""label:Show the panel""#).await?;
+        // It tells what the run changed while that is still at work.
+        let changed = r#""label:1 file changed. On main, not committed yet""#;
+        self.wait(changed).await?;
+        std::fs::write(folder.join("go"), "")?;
+        finished(service, &run.id).await?;
+        self.wait(changed).await?;
         let first = "id:pull-acme/calculator-41";
         let second = "id:pull-acme/calculator-42";
         self.wait(first).await?;
@@ -620,9 +647,9 @@ impl Window {
         self.wait(r#""label:Default branch""#).await?;
         self.capture("options").await?;
         self.click("id:slack-model").await?;
-        self.wait(r#""label:Lab. gpt-lab""#).await?;
+        self.wait("label:Lab").await?;
         self.capture("models").await?;
-        self.click(r#""label:Lab. gpt-lab""#).await?;
+        self.click("label:Lab").await?;
         self.click("id:slack-effort").await?;
         self.wait(r#""label:Very high""#).await?;
         self.capture("efforts").await?;
@@ -668,7 +695,7 @@ impl Window {
         // Models without reasoning levels must not inherit the previous effort.
         self.send("resize 840 925").await?;
         self.click("id:slack-model").await?;
-        self.click(r#""label:Test. gpt-test""#).await?;
+        self.click("label:Test").await?;
         self.send("resize 840 610").await?;
         self.click("id:next-slack").await?;
         self.wait("id:test-slack").await?;
@@ -1169,9 +1196,9 @@ impl Window {
         self.click(open).await?;
         self.wait(test).await?;
         self.click("id:coordinator-model").await?;
-        self.wait(r#""label:Lab. gpt-lab""#).await?;
+        self.wait("label:Lab").await?;
         self.capture("coordinator-models").await?;
-        self.click(r#""label:Lab. gpt-lab""#).await?;
+        self.click("label:Lab").await?;
         self.wait(lab).await?;
         self.click("label:Automations").await?;
         self.click(open).await?;
@@ -1187,7 +1214,7 @@ impl Window {
         until(&mut turns, "the first reply", saved(over)).await?;
         self.wait("id:back-to-project").await?;
         self.click(lab).await?;
-        self.click(r#""label:Test. gpt-test""#).await?;
+        self.click("label:Test").await?;
         self.wait(test).await?;
         self.click(r#""label:Your message""#).await?;
         self.write("What comes next?").await?;
@@ -1235,7 +1262,7 @@ impl Window {
         self.send(r#"type "Keep the library independent.""#).await?;
         self.click("id:save-project").await?;
         self.wait(r#""label:Project: Context""#).await?;
-        self.click("id:project-workspaces").await?;
+        self.click(r#""label:Project: Workspaces""#).await?;
         for path in [folder, &other] {
             self.click(input).await?;
             self.send(&format!("type {path:?}")).await?;
@@ -1289,9 +1316,16 @@ impl Window {
         self.wait(&format!("id:project-run-{}", seed.id)).await?;
         self.capture("both-workspaces").await?;
         self.click("id:project-new-run").await?;
-        self.click(r#""label:New run in library""#).await?;
+        self.click("label:library").await?;
         self.wait(r#""label:Folder: library""#).await?;
         Ok(())
+    }
+
+    /// Choose `item` from the menu of the one automation there is.
+    async fn automation_menu(&mut self, item: &str) -> Result<()> {
+        self.click(r#""label:More for Morning change review""#)
+            .await?;
+        self.click(item).await
     }
 
     async fn automations(&mut self, service: &Service, folder: &Path) -> Result<()> {
@@ -1305,14 +1339,16 @@ impl Window {
         self.send("wait 200").await?;
         self.capture("editor").await?;
         self.click("id:save-automation").await?;
-        self.click("label:Pause").await?;
-        self.wait("label:Resume").await?;
-        ensure!(service.automations().await?[0].next_at.is_none());
+        self.automation_menu("label:Pause").await?;
+        while service.automations().await?[0].next_at.is_some() {
+            self.send("wait 50").await?;
+        }
 
         // A manual start should use only committed files and stay paused.
         std::fs::write(folder.join("draft"), "not committed")?;
         let mut runs = service.watch_runs();
-        self.click(r#""label:Run now""#).await?;
+        self.click(r#""label:Run Morning change review now""#)
+            .await?;
         let run = listed(&mut runs, "Morning change review").await?;
         finished(service, &run.id).await?;
         let copy = Path::new(&run.workspace);
@@ -1321,7 +1357,7 @@ impl Window {
         self.wait(&result).await?;
         self.send("wait 200").await?;
         self.capture("paused").await?;
-        self.click("label:Edit").await?;
+        self.click(r#""label:Edit Morning change review""#).await?;
         self.click("id:repeat").await?;
         self.click(r#""label:Custom cron""#).await?;
         self.click(r#""label:Cron expression""#).await?;
@@ -1331,15 +1367,21 @@ impl Window {
         self.send("wait 200").await?;
         self.capture("small-editor").await?;
         self.click("id:save-automation").await?;
-        self.click("label:Resume").await?;
-        self.wait("label:Pause").await?;
+        self.automation_menu("label:Resume").await?;
+        while service.automations().await?[0].next_at.is_none() {
+            self.send("wait 50").await?;
+        }
         let saved = service.automations().await?.remove(0);
-        ensure!(saved.spec.cron == "15 8 * * 1,3,5" && saved.next_at.is_some());
+        ensure!(saved.spec.cron == "15 8 * * 1,3,5");
+        self.click(r#""label:More for Morning change review""#)
+            .await?;
+        self.wait("label:Pause").await?;
         self.capture("active").await?;
+        self.send("key escape").await?;
         self.click(&result).await?;
         self.wait("role:multilinetextinput").await?;
         self.click("label:Automations").await?;
-        self.click("label:Delete").await?;
+        self.automation_menu("label:Delete…").await?;
         self.click(r#""label:Delete automation""#).await?;
         self.wait(r#""label:Morning change review""#).await?;
         ensure!(service.automations().await?.is_empty());
@@ -1361,7 +1403,8 @@ impl Window {
         self.send("wait 200").await?;
         self.capture("cloud-editor").await?;
         self.click("id:save-automation").await?;
-        self.click(r#""label:Run now""#).await?;
+        self.click(r#""label:Run Weekly release notes now""#)
+            .await?;
         let (_, run) = server.launches().next().await;
         ensure!(run.repo == repo && run.branch == "main");
         self.wait(&format!("id:result-{}", run.id)).await?;
@@ -1396,7 +1439,7 @@ impl Window {
         self.wait(r#""label:Branch: main""#).await?;
         self.click(r#""label:Open project: example.invalid/calculator""#)
             .await?;
-        self.click("id:project-workspaces").await?;
+        self.click(r#""label:Project: Workspaces""#).await?;
         self.click(r#""label:Project name""#).await?;
         self.send("key secondary-a").await?;
         self.send(r#"type "Cloud tools""#).await?;
@@ -1415,11 +1458,67 @@ impl Window {
         ensure!(project.name == "Cloud tools" && project.workspaces.len() == 2);
         self.click(r#""label:Project: Automations""#).await?;
         self.wait(&format!("id:result-{}", run.id)).await?;
-        self.click("id:project-workspaces").await?;
+        self.click(r#""label:Project: Workspaces""#).await?;
         self.click(r#""label:New run in library""#).await?;
         self.wait(r#""label:Repository: example.invalid/library""#)
             .await?;
         self.wait(r#""label:Branch: develop""#).await?;
+        Ok(())
+    }
+
+    /// Choose what new runs use, with the mouse and with the keys alone.
+    async fn models(&mut self, service: &Service) -> Result<()> {
+        self.wait(r#""label:Folder: calculator""#).await?;
+        self.send("type Hello").await?;
+        self.click("id:model").await?;
+        self.wait(r#""label:Test, in use""#).await?;
+        self.count(r#""label:ChatGPT. 36% of 5 hours used""#, 1)
+            .await?;
+        self.send("wait 300").await?;
+        self.capture("newest").await?;
+        self.count(r#""label:Kite 5.1""#, 0).await?;
+        self.click(r#""label:Show 2 older models: ChatGPT""#)
+            .await?;
+        self.wait(r#""label:Kite 5.1""#).await?;
+        self.send("wait 300").await?;
+        self.capture("older").await?;
+        self.click(r#""label:Kite 5.1""#).await?;
+        self.wait(r#""label:Model: Kite 5.1""#).await?;
+        ensure!(service.defaults()?.model.as_deref() == Some("gpt-5.1-kite"));
+
+        // The row in use is where the keys start, and Return keeps it.
+        self.click("id:model").await?;
+        self.wait(r#""label:Kite 5.1, in use""#).await?;
+        self.send("wait 300").await?;
+        self.send("key enter").await?;
+        self.count("role:list_box_option", 0).await?;
+        ensure!(service.defaults()?.model.as_deref() == Some("gpt-5.1-kite"));
+        // An older one is found by its name with no row for it to click.
+        self.click("id:model").await?;
+        self.send(r#"type "kite 5""#).await?;
+        self.count(r#""label:Kite 6. Fast, for simple tasks.""#, 0)
+            .await?;
+        self.send("wait 300").await?;
+        self.capture("found").await?;
+        self.send("key down").await?;
+        self.send("key enter").await?;
+        self.wait(r#""label:Model: Kite 5""#).await?;
+
+        // Escape takes back what is typed, then closes the list.
+        self.click("id:model").await?;
+        self.send("type lab").await?;
+        self.count("label:Test", 0).await?;
+        self.send("key escape").await?;
+        self.wait("label:Test").await?;
+        self.send("key escape").await?;
+        self.count("role:list_box_option", 0).await?;
+        // What is typed next is a message again.
+        self.send("type .").await?;
+        ensure!(self.written().await? == "Hello.");
+        self.send("resize 720 480").await?;
+        self.click("id:model").await?;
+        self.send("wait 300").await?;
+        self.capture("small").await?;
         Ok(())
     }
 
@@ -1669,7 +1768,9 @@ impl Window {
                 && fix == "fix" && test == "test" && output.contains("1 passed; 0 failed")),
             "Unexpected tools: {tools:?}"
         );
-        self.wait("id:changes").await?;
+        // However short it was, all of it is counted once it is over.
+        self.wait(r#""label:Show what the run changed, 1 added, 1 removed""#)
+            .await?;
         self.capture("run").await?;
         self.send("click id:changes").await?;
         self.wait("id:commit").await?;
@@ -1759,6 +1860,12 @@ async fn queue() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a graphical Mac; choose a model by mouse and by keys"]
+async fn models() -> Result<()> {
+    drive(Exercise::Models).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a graphical Mac; several runs side by side"]
 async fn panes() -> Result<()> {
     drive(Exercise::Panes).await
@@ -1815,6 +1922,7 @@ enum Exercise {
     Automations,
     CloudAutomations,
     Queue,
+    Models,
     Panes,
     Plain,
     Terminal,
@@ -1854,6 +1962,15 @@ async fn drive(exercise: Exercise) -> Result<()> {
         Exercise::Automations => vec![testing::says("No new issues.")],
         Exercise::Page => shows(),
         Exercise::Pulls => vec![
+            call(
+                "describe",
+                "shell",
+                json!({
+                    "command": "echo '# Calculator' > README.md; while [ ! -f go ]; do sleep 0.1; done; rm go",
+                    "description": "Describe the calculator",
+                    "yield_time_ms": 60_000
+                }),
+            ),
             call(
                 "open",
                 "shell",
@@ -2003,12 +2120,13 @@ async fn drive(exercise: Exercise) -> Result<()> {
             }
             None if matches!(exercise, Exercise::Skills) => window.skills(&service, &folder).await,
             None if matches!(exercise, Exercise::Queue) => window.queue(&service, &folder).await,
+            None if matches!(exercise, Exercise::Models) => window.models(&service).await,
             None if matches!(exercise, Exercise::Panes) => window.panes(&service, &folder).await,
             None if matches!(exercise, Exercise::Plain) => window.plain(&service).await,
             None if matches!(exercise, Exercise::Terminal) => window.terminal(&folder).await,
             None if matches!(exercise, Exercise::Remote) => window.remote(&service, &door).await,
             None if matches!(exercise, Exercise::Page) => window.page(&service, &folder).await,
-            None if matches!(exercise, Exercise::Pulls) => window.pulls(&service).await,
+            None if matches!(exercise, Exercise::Pulls) => window.pulls(&service, &folder).await,
             None => window.exercise(&service, &folder).await,
         }
     })

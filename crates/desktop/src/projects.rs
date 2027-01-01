@@ -13,10 +13,10 @@ use anyhow::{Context as _, Result};
 use api::automation::Target;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::InputEvent;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -73,6 +73,12 @@ pub(crate) fn source(target: &Target) -> String {
         }
         Target::Empty => String::new(),
     }
+}
+
+/// The same without where it is, which is how the user calls it.
+fn called(target: &Target) -> String {
+    let source = source(target);
+    source.rsplit('/').next().unwrap_or(&source).to_owned()
 }
 
 /// An automation can work directly in the folder or in its own copy.
@@ -184,7 +190,7 @@ pub(crate) struct Page {
     all_finished: bool,
     schedules: Option<Entity<automations::Page>>,
     // When the run changes, its last diff is no longer a reason to review it.
-    changes: HashMap<String, (i64, Option<usize>)>,
+    changes: HashMap<String, (i64, Option<overview::Changes>)>,
     checking: Option<Task<()>>,
 }
 
@@ -344,7 +350,7 @@ impl Main {
         cx.subscribe_in(&page, window, |this, _, open: &Open, window, cx| {
             this.show(Some(open.run.clone()), window, cx);
             if open.review {
-                this.toggle_review(cx);
+                this.toggle_review(window, cx);
             }
         })
         .detach();
@@ -653,110 +659,126 @@ impl Page {
         }
     }
 
-    fn heading(&self, app: &Main, cx: &Context<Self>) -> Div {
+    /// What the project works on, in a few words.
+    fn about(&self) -> String {
+        let (place, more) = match self.in_cloud() {
+            true => ("in the cloud", "repositories"),
+            false => ("on this Mac", "folders"),
+        };
+        match self.targets.as_slice() {
+            [] => format!("No {more} yet"),
+            [one] if self.in_cloud() => format!("{}, {place}", source(one)),
+            [one] => source(one),
+            [one, other] => format!("{} and {} {place}", called(one), called(other)),
+            [one, rest @ ..] => {
+                format!("{} and {} other {more} {place}", called(one), rest.len())
+            }
+        }
+    }
+
+    /// Starts a run: at once if there is only one workspace, and else in the
+    /// one that is chosen from a menu.
+    fn new_run(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let new = Button::new("project-new-run")
+            .small()
+            .outline()
+            .icon(theme::icon(IconName::Plus, cx))
+            .label("New run")
+            .accessibility_label(format!("Start a run in {}", self.name))
+            .disabled(self.project.is_none());
+        let new = match self.targets.as_slice() {
+            [] => return None,
+            [_] => new
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(one) = this.targets.first().cloned() {
+                        this.new_in(&one, window, cx);
+                    }
+                }))
+                .into_any_element(),
+            many => {
+                let (page, many) = (cx.weak_entity(), many.to_vec());
+                new.dropdown_caret(true)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                        for target in &many {
+                            let (page, target) = (page.clone(), target.clone());
+                            let item = PopupMenuItem::new(called(&target));
+                            menu = menu.item(item.on_click(move |_, window, cx| {
+                                page.update(cx, |page, cx| page.new_in(&target, window, cx))
+                                    .ok();
+                            }));
+                        }
+                        menu
+                    })
+                    .into_any_element()
+            }
+        };
+        Some(new)
+    }
+
+    fn tabs(&self, app: &Main, cx: &Context<Self>) -> TabBar {
+        let theme = cx.theme();
         let waiting = self.waiting(app);
         let dirty = self.dirty(cx);
         let drafting = app.schedule_drafts.contains_key(&self.key);
-        // What a tab holds is also said where it can't be seen.
+        // What a page holds is also said where that page can't be seen.
         let tabs = [
-            match waiting {
-                0 => ("Overview".into(), "Project: Overview".into()),
-                1 => (
-                    "Overview · 1".into(),
-                    "Project: Overview, 1 run needs you".into(),
-                ),
-                _ => (
-                    format!("Overview · {waiting}"),
-                    format!("Project: Overview, {waiting} runs need you"),
-                ),
-            },
-            match dirty {
-                true => (
-                    "Context · unsaved".to_owned(),
-                    "Project: Context, unsaved changes".to_owned(),
-                ),
-                false => ("Context".into(), "Project: Context".into()),
-            },
-            match drafting {
-                true => (
-                    "Automations · unsaved".into(),
-                    "Project: Automations, unsaved changes".into(),
-                ),
-                false => ("Automations".into(), "Project: Automations".into()),
-            },
+            (
+                "Overview",
+                (waiting > 0 && self.tab != OVERVIEW).then_some(theme.warning),
+                match waiting {
+                    0 => String::new(),
+                    1 => ", 1 run needs you".into(),
+                    _ => format!(", {waiting} runs need you"),
+                },
+            ),
+            (
+                "Context",
+                dirty.then_some(theme.foreground),
+                if dirty { ", unsaved changes" } else { "" }.into(),
+            ),
+            (
+                "Automations",
+                drafting.then_some(theme.foreground),
+                if drafting { ", unsaved changes" } else { "" }.into(),
+            ),
+            ("Workspaces", None, String::new()),
         ];
-        let tabs = TabBar::new("project-tabs")
-            .segmented()
-            .when(self.tab != WORKSPACES, |tabs| tabs.selected_index(self.tab))
-            .children(tabs.map(|(label, spoken)| {
+        TabBar::new("project-tabs")
+            .underline()
+            .selected_index(self.tab)
+            .children(tabs.map(|(name, mark, spoken)| {
                 Tab::new()
-                    .label(label)
-                    .aria_label(spoken)
+                    .label(name)
+                    .aria_label(format!("Project: {name}{spoken}"))
                     .disabled(self.project.is_none())
+                    // It stands in the room before the next name, and the tab
+                    // is no wider with it, so that none of them moves.
+                    .when_some(mark, |tab, color| {
+                        tab.mr(px(-9.75)).suffix(theme::dot(color))
+                    })
             }))
-            .on_click(cx.listener(|this, at: &usize, window, cx| this.select(*at, window, cx)));
-        let subtitle = match self.targets.as_slice() {
-            [] if self.in_cloud() => "No repositories yet".to_owned(),
-            [] => "No folders yet".to_owned(),
-            [one] => source(one),
-            many if self.in_cloud() => format!("{} repositories", many.len()),
-            many => format!("{} folders on this Mac", many.len()),
-        };
-        column()
+            .on_click(cx.listener(|this, at: &usize, window, cx| this.select(*at, window, cx)))
+    }
+
+    fn heading(&self, app: &Main, cx: &Context<Self>) -> Div {
+        let about = div()
+            .truncate()
+            .text_sm()
+            .line_height(px(20.))
+            .text_color(cx.theme().muted_foreground)
+            .child(self.about());
+        let title = settings::title(self.name.clone(), "", self.new_run(cx), cx).child(about);
+        v_flex()
             .flex_none()
-            .pt_3()
-            .pb_3()
-            .gap_3()
+            .border_b_1()
+            .border_color(cx.theme().border)
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_semibold()
-                                    .text_size(px(20.))
-                                    .child(self.name.clone()),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(theme::note(cx).min_w_0().truncate().child(subtitle))
-                                    .when(self.in_cloud(), |row| {
-                                        row.child(settings::cloud_mark(cx))
-                                    }),
-                            ),
-                    )
-                    .child(
-                        Button::new("project-workspaces")
-                            .small()
-                            .flex_none()
-                            .outline()
-                            .icon(if self.tab == WORKSPACES {
-                                IconName::Check
-                            } else {
-                                IconName::Folder
-                            })
-                            .label(if self.tab == WORKSPACES {
-                                "Done"
-                            } else {
-                                "Workspaces"
-                            })
-                            .disabled(self.project.is_none())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let tab = if this.tab == WORKSPACES {
-                                    OVERVIEW
-                                } else {
-                                    WORKSPACES
-                                };
-                                this.select(tab, window, cx);
-                            })),
-                    ),
+                settings::column()
+                    .gap(px(10.))
+                    .child(title)
+                    // The line under them is that of the heading.
+                    .child(h_flex().mb(px(-1.)).child(self.tabs(app, cx))),
             )
-            .child(h_flex().child(tabs))
     }
 
     /// What went wrong, where the user was when it did.
@@ -779,10 +801,10 @@ impl Page {
             return v_flex().child(theme::note(cx).child("Opening the project…"));
         };
         v_flex()
-            .gap_3()
+            .gap(px(12.))
             .child(theme::notice(
                 Icon::new(IconName::CircleAlert),
-                cx.theme().warning,
+                cx.theme().danger,
                 error,
                 cx,
             ))
@@ -798,10 +820,6 @@ impl Page {
     }
 }
 
-fn column() -> Div {
-    v_flex().w_full().max_w(theme::COLUMN).mx_auto().px(px(28.))
-}
-
 impl Render for Page {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(main) = self.main.upgrade() else {
@@ -815,10 +833,10 @@ impl Render for Page {
                 .child(schedules.clone())
                 .into_any_element(),
             _ => {
-                let parts = column()
-                    .pt_3()
-                    .pb_8()
-                    .gap_5()
+                let parts = settings::column()
+                    .pt(px(24.))
+                    .pb(px(40.))
+                    .gap(px(28.))
                     .when(self.project.is_none(), |parts| parts.child(self.unread(cx)))
                     .when(self.project.is_some() && !editing, |parts| {
                         parts.children(self.problem(cx))
@@ -846,19 +864,11 @@ impl Render for Page {
             .child(self.heading(app, cx))
             .child(div().min_h_0().flex_1().child(body))
             .when(editing, |page| {
-                page.child(
-                    div()
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            column()
-                                .py_2()
-                                .gap_2()
-                                .children(self.problem(cx))
-                                .child(self.save_bar(cx)),
-                        ),
-                )
+                let bar = v_flex()
+                    .gap(px(8.))
+                    .children(self.problem(cx))
+                    .child(self.save_bar(cx));
+                page.child(settings::footer(bar, cx))
             })
     }
 }

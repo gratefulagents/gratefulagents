@@ -17,8 +17,9 @@ use runner_core::github::{self, Api, GitHub};
 use runner_core::skills::{self, Skill};
 use service::{Service, Start};
 
-use crate::app::{Abort, App};
+use crate::app::{Abort, App, INSET};
 use crate::fuzzy;
+use crate::picker;
 use crate::runs::Place;
 use crate::theme;
 
@@ -364,6 +365,8 @@ impl App {
         }
         let kind = typed.kind;
         mentions.typed = Some(typed);
+        // What fits best now is what Return takes.
+        mentions.selected = 0;
         match kind {
             Kind::File => {
                 self.read_files(cx);
@@ -599,16 +602,30 @@ impl App {
             } else {
                 Extra::File
             };
-            let typed = HighlightStyle {
-                color: Some(theme.foreground),
-                font_weight: Some(FontWeight::BOLD),
-                ..Default::default()
+            // A file is written as everywhere else, its folder giving way
+            // before its name does.
+            let name = match skill {
+                true => {
+                    h_flex()
+                        .child("$")
+                        .child(picker::typed(found.name.clone(), &found.letters, cx))
+                }
+                false => {
+                    let ((folder, before), (name, after)) =
+                        picker::parted(&found.name, &found.letters);
+                    theme::mono(cx)
+                        .flex()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.muted_foreground)
+                                .child(picker::typed(folder, &before, cx)),
+                        )
+                        .child(div().flex_none().child(picker::typed(name, &after, cx)))
+                }
             };
-            let marked = found
-                .letters
-                .iter()
-                .cloned()
-                .map(|letters| (letters, typed));
             h_flex()
                 .id(("mention", at))
                 .role(Role::ListBoxOption)
@@ -619,16 +636,13 @@ impl App {
                 })
                 .aria_selected(selected)
                 .h(px(28.))
-                .px_2()
+                // Its sign is over the start of the message.
+                .pl(px(14.))
+                .pr(px(10.))
                 .gap_2()
                 .rounded(theme.radius)
                 .text_sm()
-                .text_color(theme.muted_foreground)
-                .cursor_pointer()
-                .when(selected, |row| {
-                    row.bg(theme.list_active).text_color(theme.foreground)
-                })
-                .hover(|row| row.bg(theme.list_hover))
+                .when(selected, |row| row.bg(theme.accent))
                 .on_mouse_move(cx.listener(move |this, _, _, cx| {
                     if this.mentions.selected != at {
                         this.mentions.selected = at;
@@ -639,13 +653,7 @@ impl App {
                     this.choose_mention(at, window, cx);
                 }))
                 .child(theme::icon(icon, cx).flex_none())
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .truncate()
-                        .when(skill, |name| name.child("$"))
-                        .child(StyledText::new(found.name.clone()).with_highlights(marked)),
-                )
+                .child(name)
                 .when_some(found.description.clone(), |row, description| {
                     row.child(
                         theme::note(cx)
@@ -663,23 +671,29 @@ impl App {
             .aria_label(if skill { "Skills" } else { "Files and folders" })
             .occlude()
             .w(bounds.size.width.min(px(560.)).max(px(280.)))
-            .p_1()
+            .p(px(4.))
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.border)
             .bg(theme.popover)
-            .shadow_md()
+            .shadow(theme::lift(cx))
             .children(rows)
-            .children(note.map(|note| theme::note(cx).px_2().py_1().child(note)))
+            .children(note.map(|note| theme::note(cx).px(px(14.)).py(px(6.)).child(note)))
             .when(cut, |list| {
                 let cut = "Not all are listed: type more of the name.";
-                list.child(theme::note(cx).px_2().py_1().child(cut))
+                list.child(theme::note(cx).px(px(14.)).py(px(6.)).child(cut))
             });
-        // Its text is 19 in from the left edge of the box, and 17 from the top.
-        let at = point(bounds.left() - px(19.), bounds.top() - px(23.));
+        // In line with the box, and never over what is typed: over the box
+        // under a run, and on the home screen, where little is left over it,
+        // under the text.
+        let left = bounds.left() - INSET;
+        let (anchor, top) = match self.shown.is_none() && !self.split() {
+            true => (Anchor::TopLeft, bounds.bottom() + px(8.)),
+            false => (Anchor::BottomLeft, bounds.top() - px(23.)),
+        };
         let placed = anchored()
-            .anchor(Anchor::BottomLeft)
-            .position(at)
+            .anchor(anchor)
+            .position(point(left, top))
             .snap_to_window_with_margin(px(8.))
             .child(list);
         Some(deferred(placed).with_priority(1).into_any_element())

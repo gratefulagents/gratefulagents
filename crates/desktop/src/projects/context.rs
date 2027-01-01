@@ -6,8 +6,7 @@ use std::collections::HashMap;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -15,7 +14,7 @@ use runner_core::project::{Decision, Notes};
 
 use super::{Open, Page};
 use crate::app::App as Main;
-use crate::{setup, theme};
+use crate::{settings, setup, theme};
 
 pub(super) type Field = Entity<TextareaState>;
 
@@ -172,7 +171,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Page>,
     ) -> Field {
-        let text = field(text, "What did you decide, and why?", (2, 12), window, cx);
+        let text = field(text, "What did you decide, and why?", (1, 12), window, cx);
         self.decisions.push(Entry {
             text: text.clone(),
             run,
@@ -223,46 +222,17 @@ impl Editor {
             return None;
         }
         let error = notes.check().err()?;
+        let danger = cx.theme().danger;
         Some(
-            h_flex()
-                .gap_1p5()
-                .items_start()
-                .child(
-                    Icon::new(IconName::CircleAlert)
-                        .xsmall()
-                        .mt(px(2.))
-                        .text_color(cx.theme().danger),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(theme::SMALL)
-                        .text_color(cx.theme().danger)
-                        .child(error.to_string()),
-                ),
+            theme::notice(
+                Icon::new(IconName::CircleAlert),
+                danger,
+                error.to_string(),
+                cx,
+            )
+            .text_color(danger),
         )
     }
-}
-
-fn section(
-    title: &'static str,
-    about: &'static str,
-    action: Option<Button>,
-    cx: &Context<Page>,
-) -> Div {
-    v_flex().gap_2().child(
-        v_flex()
-            .child(
-                h_flex()
-                    .min_h(px(26.))
-                    .gap_2()
-                    .justify_between()
-                    .child(div().text_sm().font_semibold().child(title))
-                    .children(action),
-            )
-            .child(theme::note(cx).child(about)),
-    )
 }
 
 impl Page {
@@ -329,7 +299,7 @@ impl Page {
             brief: text.clone(),
             ..Notes::default()
         };
-        section(
+        settings::section(
             "Brief",
             "What every run here should know before it starts.",
             None,
@@ -341,67 +311,147 @@ impl Page {
                 .disabled(self.busy),
         )
         .children(editor.trouble(&text, notes, cx))
-        .children(editor.other.clone().map(|other| {
-            let theirs = other.clone();
-            v_flex()
-                .gap_2()
-                .p_3()
-                .rounded(cx.theme().radius)
-                .border_1()
-                .border_color(cx.theme().border)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_medium()
-                        .child("Another brief was saved while you wrote yours"),
-                )
-                .child(if other.is_empty() {
-                    theme::note(cx).child("It is empty now.").into_any_element()
-                } else {
-                    theme::block("other-brief", other, px(140.), cx).into_any_element()
+        .children(self.other_brief(editor, cx))
+    }
+
+    /// Of two briefs written at the same time the user keeps one.
+    fn other_brief(&self, editor: &Editor, cx: &Context<Self>) -> Option<Div> {
+        let other = editor.other.clone()?;
+        let theirs = other.clone();
+        let keep = Button::new("keep-brief")
+            .small()
+            .outline()
+            .label("Keep mine")
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(editor) = &mut this.editor {
+                    editor.other = None;
+                }
+                cx.notify();
+            }));
+        let take = Button::new("use-other-brief")
+            .small()
+            .ghost()
+            .label("Use this one")
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Some(editor) = &mut this.editor {
+                    editor.other = None;
+                    editor
+                        .brief
+                        .update(cx, |input, cx| input.set_value(theirs.clone(), window, cx));
+                }
+                this.touched(cx);
+            }));
+        let said = match other.is_empty() {
+            true => "It is empty now.",
+            false => "",
+        };
+        let name = "Another brief was saved while you wrote yours";
+        Some(
+            theme::card(cx)
+                .p(px(14.))
+                .gap(px(10.))
+                .child(h_flex().child(settings::words(name, said, cx)))
+                .when(!other.is_empty(), |card| {
+                    card.child(theme::block("other-brief", other, px(140.), cx))
                 })
-                .child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            Button::new("keep-brief")
-                                .small()
-                                .outline()
-                                .label("Keep mine")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(editor) = &mut this.editor {
-                                        editor.other = None;
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            Button::new("use-other-brief")
-                                .small()
-                                .ghost()
-                                .label("Use this one")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(editor) = &mut this.editor {
-                                        editor.other = None;
-                                        editor.brief.update(cx, |input, cx| {
-                                            input.set_value(theirs.clone(), window, cx)
-                                        });
-                                    }
-                                    this.touched(cx);
-                                })),
-                        ),
-                )
-        }))
+                .child(h_flex().flex_wrap().gap(px(8.)).child(keep).child(take)),
+        )
+    }
+
+    /// The run a decision was saved from.
+    fn origin(&self, at: usize, id: &str, app: &Main, cx: &Context<Self>) -> AnyElement {
+        let mut runs = app.list.iter();
+        let Some(run) = runs.find(|run| run.id.id == id && self.contains(run)) else {
+            return theme::note(cx)
+                .px(px(8.))
+                .child("From a run that is no longer listed")
+                .into_any_element();
+        };
+        let id = run.id.clone();
+        Button::new(("decision-source", at))
+            .ghost()
+            .small()
+            .min_w_0()
+            .text_color(cx.theme().muted_foreground)
+            .accessibility_label(format!("Open source: {}", run.title))
+            .tooltip("Open the run this came from")
+            .child(
+                theme::note(cx)
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("From {}", run.title)),
+            )
+            .child(theme::icon(IconName::ChevronRight, cx))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(Open {
+                    run: id.clone(),
+                    review: false,
+                })
+            }))
+            .into_any_element()
+    }
+
+    fn decision(
+        &self,
+        at: usize,
+        editor: &Editor,
+        one: &Entry,
+        app: &Main,
+        cx: &Context<Self>,
+    ) -> Div {
+        let text = one.text.read(cx).value().trim().to_owned();
+        let notes = Notes {
+            decisions: vec![Decision {
+                text: text.clone(),
+                run: None,
+            }],
+            ..Notes::default()
+        };
+        let origin = one.run.as_ref().map(|id| self.origin(at, id, app, cx));
+        let remove = Button::new(("remove-decision", at))
+            .small()
+            .ghost()
+            .icon(theme::icon(IconName::Close, cx))
+            .accessibility_label(format!("Remove decision {}", at + 1))
+            .tooltip("Remove")
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(editor) = &mut this.editor
+                    && at < editor.decisions.len()
+                {
+                    let entry = editor.decisions.remove(at);
+                    let blank = entry.text.read(cx).value().trim().is_empty();
+                    editor.removed = (!blank).then_some((at, entry));
+                }
+                this.touched(cx);
+            }));
+        let field = Textarea::new(&one.text)
+            .appearance(false)
+            .aria_label(format!("Decision {}", at + 1))
+            .disabled(self.busy);
+        settings::row()
+            .items_start()
+            .px(px(6.))
+            .py(px(5.))
+            .gap(px(4.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(field)
+                    .children(editor.trouble(&text, notes, cx))
+                    .children(origin.map(|origin| h_flex().min_w_0().child(origin))),
+            )
+            .child(div().flex_none().pt(px(7.)).child(remove))
     }
 
     fn decisions(&self, editor: &Editor, app: &Main, cx: &Context<Self>) -> Div {
         let add = Button::new("add-decision")
             .small()
-            .ghost()
-            .icon(IconName::Plus)
+            .outline()
+            .icon(theme::icon(IconName::Plus, cx))
             .label("Add decision")
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -411,130 +461,83 @@ impl Page {
                 }
                 cx.notify();
             }));
-        let mut parts = section(
+        let undo = editor.removed.is_some().then(|| {
+            let undo = Button::new("undo-remove")
+                .small()
+                .ghost()
+                .label("Undo")
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(editor) = &mut this.editor
+                        && let Some((at, entry)) = editor.removed.take()
+                    {
+                        let at = at.min(editor.decisions.len());
+                        editor.decisions.insert(at, entry);
+                    }
+                    this.touched(cx);
+                }));
+            h_flex()
+                .gap(px(4.))
+                .child(theme::note(cx).child("Decision removed."))
+                .child(undo)
+        });
+        // A new one appears beside the button that adds it.
+        let rows = editor.decisions.iter().enumerate().rev();
+        let rows = rows.map(|(at, one)| self.decision(at, editor, one, app, cx));
+        settings::section(
             "Decisions",
             "Settled choices, newest first, so that no run has to ask again.",
             Some(add),
             cx,
-        );
-        if editor.removed.is_some() {
-            parts = parts.child(
-                h_flex()
-                    .gap_2()
-                    .child(theme::note(cx).child("Decision removed."))
-                    .child(
-                        Button::new("undo-remove")
-                            .xsmall()
-                            .ghost()
-                            .label("Undo")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(editor) = &mut this.editor
-                                    && let Some((at, entry)) = editor.removed.take()
-                                {
-                                    let at = at.min(editor.decisions.len());
-                                    editor.decisions.insert(at, entry);
-                                }
-                                this.touched(cx);
-                            })),
-                    ),
-            );
-        }
-        if editor.decisions.is_empty() {
-            return parts.child(
-                theme::note(cx)
-                    .py_2()
-                    .child("None yet. Add one here, or right-click a reply in a run to save it."),
-            );
-        }
-        // A new one appears beside the button that adds it.
-        for (index, one) in editor.decisions.iter().enumerate().rev() {
-            let text = one.text.read(cx).value().trim().to_owned();
-            let notes = Notes {
-                decisions: vec![Decision {
-                    text: text.clone(),
-                    run: None,
-                }],
-                ..Notes::default()
-            };
-            let source = one.run.as_ref().map(|id| {
-                app.list
-                    .iter()
-                    .find(|run| run.id.id == *id && self.contains(run))
-            });
-            let source = match source {
-                Some(Some(source)) => {
-                    let run = source.id.clone();
-                    Button::new(("decision-source", index))
-                        .ghost()
-                        .xsmall()
-                        .min_w_0()
-                        .accessibility_label(format!("Open source: {}", source.title))
-                        .tooltip("Open the run this came from")
-                        .child(
-                            theme::note(cx)
-                                .min_w_0()
-                                .truncate()
-                                .child(format!("From {}", source.title)),
-                        )
-                        .child(theme::icon(IconName::ChevronRight, cx))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            cx.emit(Open {
-                                run: run.clone(),
-                                review: false,
-                            })
-                        }))
-                        .into_any_element()
+        )
+        .children(undo)
+        .child(match editor.decisions.is_empty() {
+            true => theme::note(cx)
+                .child("None yet. Add one here, or right-click a reply in a run to save it."),
+            false => settings::rows(rows, cx),
+        })
+    }
+
+    fn reference(&self, at: usize, pin: &str, cx: &Context<Self>) -> Div {
+        let link = pin.starts_with("https://").then(|| pin.to_owned());
+        let path = match link {
+            Some(_) => theme::mono(cx).min_w_0().truncate().child(pin.to_owned()),
+            None => settings::file(pin, cx),
+        };
+        let icon = match link {
+            Some(_) => IconName::Globe,
+            None => IconName::File,
+        };
+        let open = link.map(|link| {
+            Button::new(("open-reference", at))
+                .small()
+                .ghost()
+                .icon(theme::icon(IconName::ExternalLink, cx))
+                .accessibility_label(format!("Open {pin}"))
+                .tooltip("Open in your browser")
+                .on_click(move |_, _, cx| cx.open_url(&link))
+        });
+        let remove = Button::new(("remove-reference", at))
+            .small()
+            .ghost()
+            .icon(theme::icon(IconName::Close, cx))
+            .accessibility_label(format!("Remove {pin}"))
+            .tooltip("Remove")
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(editor) = &mut this.editor
+                    && at < editor.pins.len()
+                {
+                    editor.pins.remove(at);
                 }
-                Some(None) => theme::note(cx)
-                    .px_1()
-                    .child("From a run that is no longer listed")
-                    .into_any_element(),
-                None => theme::note(cx)
-                    .px_1()
-                    .child("Added here")
-                    .into_any_element(),
-            };
-            parts = parts.child(
-                v_flex()
-                    .gap_1()
-                    .pb_1()
-                    .child(
-                        Textarea::new(&one.text)
-                            .aria_label(format!("Decision {}", index + 1))
-                            .disabled(self.busy),
-                    )
-                    .children(editor.trouble(&text, notes, cx))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .justify_between()
-                            .child(h_flex().flex_1().min_w_0().child(source))
-                            .child(
-                                Button::new(("remove-decision", index))
-                                    .xsmall()
-                                    .ghost()
-                                    .flex_none()
-                                    .label("Remove")
-                                    .accessibility_label(format!("Remove decision {}", index + 1))
-                                    .text_color(cx.theme().muted_foreground)
-                                    .disabled(self.busy)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(editor) = &mut this.editor
-                                            && index < editor.decisions.len()
-                                        {
-                                            let entry = editor.decisions.remove(index);
-                                            let blank =
-                                                entry.text.read(cx).value().trim().is_empty();
-                                            editor.removed = (!blank).then_some((index, entry));
-                                        }
-                                        this.touched(cx);
-                                    })),
-                            ),
-                    ),
-            );
-        }
-        parts
+                this.touched(cx);
+            }));
+        settings::row()
+            .pr(px(6.))
+            .py(px(6.))
+            .child(settings::lane(theme::icon(icon, cx)).self_center())
+            .child(path.flex_1())
+            .child(h_flex().flex_none().children(open).child(remove))
     }
 
     fn references(&self, editor: &Editor, cx: &Context<Self>) -> Div {
@@ -543,93 +546,31 @@ impl Page {
             pins: editor.notes(cx).pins,
             ..Notes::default()
         };
-        let rows = editor.pins.iter().enumerate().map(|(index, pin)| {
-            let link = pin.starts_with("https://").then(|| pin.clone());
-            h_flex()
-                .h(px(34.))
-                .pl_2()
-                .gap_2()
-                .when(index > 0, |row| {
-                    row.border_t_1().border_color(cx.theme().border)
-                })
-                .child(theme::icon(
-                    if link.is_some() {
-                        IconName::Globe
-                    } else {
-                        IconName::File
-                    },
-                    cx,
-                ))
-                .child(
-                    theme::mono(cx)
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(pin.clone()),
-                )
-                .children(link.map(|link| {
-                    Button::new(("open-reference", index))
-                        .xsmall()
-                        .ghost()
-                        .icon(theme::icon(IconName::ExternalLink, cx))
-                        .accessibility_label(format!("Open {pin}"))
-                        .tooltip("Open in your browser")
-                        .on_click(move |_, _, cx| cx.open_url(&link))
-                }))
-                .child(
-                    Button::new(("remove-reference", index))
-                        .xsmall()
-                        .ghost()
-                        .mr_1()
-                        .icon(theme::icon(IconName::Close, cx))
-                        .accessibility_label(format!("Remove {pin}"))
-                        .tooltip("Remove")
-                        .disabled(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(editor) = &mut this.editor
-                                && index < editor.pins.len()
-                            {
-                                editor.pins.remove(index);
-                            }
-                            this.touched(cx);
-                        })),
-                )
-        });
-        section(
+        let rows = editor.pins.iter().enumerate();
+        let rows = rows.map(|(at, pin)| self.reference(at, pin, cx));
+        let field = Input::new(&editor.pin)
+            .aria_label("New reference")
+            .disabled(self.busy);
+        let add = Button::new("add-reference")
+            .outline()
+            .label("Add")
+            .accessibility_label("Add reference")
+            .disabled(self.busy || pin.is_empty())
+            .on_click(cx.listener(|this, _, window, cx| this.add_pin(window, cx)));
+        settings::section(
             "References",
             "Files in the project or public web pages. Runs get this list, not what is in them.",
             None,
             cx,
         )
         .when(!editor.pins.is_empty(), |parts| {
-            parts.child(
-                v_flex()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .children(rows),
-            )
+            parts.child(settings::rows(rows, cx))
         })
         .child(
             h_flex()
-                .gap_2()
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Input::new(&editor.pin)
-                            .small()
-                            .aria_label("New reference")
-                            .disabled(self.busy),
-                    ),
-                )
-                .child(
-                    Button::new("add-reference")
-                        .small()
-                        .outline()
-                        .label("Add")
-                        .accessibility_label("Add reference")
-                        .disabled(self.busy || pin.is_empty())
-                        .on_click(cx.listener(|this, _, window, cx| this.add_pin(window, cx))),
-                ),
+                .gap(px(8.))
+                .child(div().flex_1().min_w_0().child(field))
+                .child(add),
         )
         .children(editor.trouble(&pin, notes, cx))
     }
@@ -639,7 +580,7 @@ impl Page {
             return div();
         };
         v_flex()
-            .gap_6()
+            .gap(px(32.))
             .children(self.notice.clone().map(|notice| {
                 theme::notice(
                     Icon::new(IconName::Info),
@@ -718,26 +659,16 @@ impl Page {
         };
         h_flex()
             .w_full()
-            .min_h(px(28.))
-            .gap_3()
-            .justify_between()
+            .gap(px(16.))
             .child(
-                h_flex()
+                theme::note(cx)
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .when(dirty && !self.busy, |row| {
-                        row.child(theme::dot(cx.theme().warning))
-                    })
-                    .child(
-                        theme::note(cx)
-                            .flex_1()
-                            .min_w_0()
-                            .when(dirty, |note| note.text_color(cx.theme().foreground))
-                            .child(words),
-                    ),
+                    .line_height(px(17.))
+                    .when(dirty, |note| note.text_color(cx.theme().foreground))
+                    .child(words),
             )
-            .child(buttons.flex_none().gap_2())
+            .child(buttons.flex_none().gap(px(8.)))
     }
 }
 

@@ -1,9 +1,10 @@
-//! The panel at the right of a run: a column of short sections on what goes
-//! on beside its conversation, each there only while it has something to
-//! say, or one of its subagents or commands, opened from there or from the
+//! The panel at the right of a run: where the run stands, without reading its
+//! conversation. It is a column of short sections, what the user looks for
+//! first at the top, each there only while it has something to say. Or it has
+//! one of the run's subagents or commands, opened from there or from the
 //! conversation, or a [page](crate::preview) its agent made. What is over stays
-//! with them until the user's next message, and from then on in one row at the
-//! end, which opens to show each. The panel is there or it is not: it never
+//! with them until the user's next message, and from then on in one row near
+//! the end, which opens to show each. The panel is there or it is not: it never
 //! lies over the conversation, and it remembers being closed and how wide it
 //! was made. A run's [terminals](crate::terminal) are tabs of it.
 
@@ -15,21 +16,22 @@ use gpui_kit::component::input::{self, Input, InputEvent, InputState, Textarea};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
-use gpui_kit::component::{Disableable as _, Selectable as _};
+use gpui_kit::component::{Disableable as _, Selectable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use runner_core::plan;
 use runner_core::tools::visible;
 
 use crate::app::{App, Back, TogglePanel, folder_name, lasted};
-use crate::commands::{Output, Ran};
+use crate::commands::{self, Output, Ran, how};
 use crate::folders::folder_icon;
 use crate::preview::{Page, Preview};
+use crate::review::{self, FILE};
 use crate::runs::{Listed, Place, RunId};
-use crate::subagents::{self, Look, Mark, State, Subagent};
+use crate::subagents::{self, State, Subagent, Told};
 use crate::transcript::Transcript;
 use crate::usage::tokens;
-use crate::{settings, theme};
+use crate::{pulls, settings, theme, tool};
 
 /// How wide the panel is at first, and the least it is.
 const WIDTH: f32 = 400.;
@@ -42,8 +44,14 @@ const CHAT: f32 = 460.;
 /// With more subagents than this, those done and those waiting are a row
 /// each, until it is opened.
 const MANY: usize = 6;
+/// How many of the files that changed are listed before they are looked at.
+const FILES: usize = 8;
 /// How many of those that are over the panel lists at most, the last ones.
 const FINISHED_MOST: usize = 100;
+/// The column of marks that every row starts with, and the room between that
+/// and the words.
+const MARK: Pixels = px(14.);
+const GAP: Pixels = px(10.);
 const FINISHED: &str = "finished";
 const PLAN: &str = "finished-plan";
 const DONE: &str = "folded-done";
@@ -119,28 +127,27 @@ pub enum Fit {
     Instead,
 }
 
-/// Where the panel goes in a window `window` wide, beside a sidebar
-/// `sidebar` wide, when it is to be `width` wide: narrower if that leaves the
-/// conversation its least, down to its own least.
-pub fn fit(window: f32, sidebar: f32, width: f32) -> Fit {
-    let room = window - sidebar - CHAT;
+/// Where the panel goes if it and the conversation have `room` together, when
+/// it is to be `width` wide: narrower if that leaves the conversation its
+/// least, down to its own least.
+pub fn fit(room: f32, width: f32) -> Fit {
+    let room = room - CHAT;
     match room >= LEAST {
         true => Fit::Beside(width.min(room)),
         false => Fit::Instead,
     }
 }
 
-/// Whether opening the panel hides the sidebar: when only that makes room
-/// for it beside the conversation.
-fn hides_sidebar(window: f32, width: f32) -> bool {
-    let without = fit(window, 0., width);
-    fit(window, f32::from(theme::SIDEBAR), width) == Fit::Instead && without != Fit::Instead
+/// Whether opening the panel hides the sidebar: when there is too little
+/// `room` for it beside the conversation, but enough `without`.
+fn hides_sidebar(room: f32, without: f32, width: f32) -> bool {
+    fit(room, width) == Fit::Instead && fit(without, width) != Fit::Instead
 }
 
 /// Whether it opens by itself until the user says: only where the
 /// conversation keeps all its width beside it, so nothing moves.
-fn by_itself(window: f32, sidebar: f32, width: f32) -> bool {
-    window - sidebar - width >= f32::from(theme::COLUMN)
+fn by_itself(room: f32, width: f32) -> bool {
+    room - width >= f32::from(theme::COLUMN)
 }
 
 /// The edge of the panel, dragged to make it wider or narrower.
@@ -153,8 +160,7 @@ impl App {
         let alone = self.page.is_none() && !self.split();
         let run = self.shown_run(cx).filter(|_| alone)?;
         let shown = self.shown.as_ref()?.read(cx);
-        let window = f32::from(window.viewport_size().width);
-        let sidebar = self.sidebar_width();
+        let room = self.inside(window).size.width.into();
         let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
         let live = shown.pulls.told.shown().next().is_some()
             || !shown.subagents.shown(shown.at_work).is_empty()
@@ -164,12 +170,9 @@ impl App {
             || !shown.commands.shown(&shown.left, turn, now).is_empty()
             || !shown.commands.finished(&shown.left, turn, now).is_empty();
         let width = self.panel.widths[self.width_at(cx)];
-        let wanted = self
-            .panel
-            .chosen
-            .unwrap_or(live && by_itself(window, sidebar, width));
+        let wanted = self.panel.chosen.unwrap_or(live && by_itself(room, width));
         let wanted = wanted || self.shown_terminal(cx).is_some() || self.preview.is_some();
-        wanted.then(|| fit(window, sidebar, width))
+        wanted.then(|| fit(room, width))
     }
 
     /// Whether the panel tells how the run goes now, which a terminal in it
@@ -178,17 +181,24 @@ impl App {
         self.panel_shown && self.shown_terminal(cx).is_none() && self.preview.is_none()
     }
 
+    /// Whether it shows its sections, rather than what was opened from them.
+    pub(crate) fn panel_lists(&self, cx: &gpui_kit::App) -> bool {
+        self.panel_tells(cx) && self.opened.is_none() && self.output.is_none()
+    }
+
     /// Which of its widths the panel has now: the same one for all tabs, which
     /// stay under the mouse so.
     fn width_at(&self, cx: &gpui_kit::App) -> usize {
         usize::from(self.terminals(cx).is_some() || self.preview.is_some())
     }
 
-    pub(crate) fn sidebar_width(&self) -> f32 {
-        match self.sidebar_hidden {
-            true => 0.,
-            false => f32::from(theme::SIDEBAR),
-        }
+    /// The inside of the sheet, which has the room the sidebar leaves.
+    pub(crate) fn inside(&self, window: &Window) -> Bounds<Pixels> {
+        let sidebar = match self.sidebar_hidden {
+            true => px(0.),
+            false => theme::SIDEBAR,
+        };
+        theme::inside(window, sidebar)
     }
 
     pub(crate) fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -211,6 +221,16 @@ impl App {
         self.restore = None;
     }
 
+    /// Hide it if it is in the place of what the user wants to see, as in a
+    /// small window. Says whether it was.
+    pub(crate) fn uncover(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let covered = self.panel_fit(window, cx) == Some(Fit::Instead);
+        if covered {
+            self.toggle_panel(window, cx);
+        }
+        covered
+    }
+
     /// Open it at its sections, or at what of them is open.
     pub(crate) fn open_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.zoom_in(cx);
@@ -225,8 +245,9 @@ impl App {
 
     /// Hide the sidebar, if only that makes room for the panel.
     pub(crate) fn make_room(&mut self, window: &Window, cx: &gpui_kit::App) {
-        let width = f32::from(window.viewport_size().width);
-        if !self.sidebar_hidden && hides_sidebar(width, self.panel.widths[self.width_at(cx)]) {
+        let room = |sidebar| theme::inside(window, sidebar).size.width.into();
+        let width = self.panel.widths[self.width_at(cx)];
+        if !self.sidebar_hidden && hides_sidebar(room(theme::SIDEBAR), room(px(0.)), width) {
             self.sidebar_hidden = true;
         }
     }
@@ -306,10 +327,10 @@ impl App {
     pub(crate) fn showed(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.preview.as_ref();
         let same = open.is_some_and(|open| open.read(cx).page.path == page.path);
-        let wide = f32::from(window.viewport_size().width);
+        let room = self.inside(window).size.width.into();
         let free = self.page.is_none()
             && !self.split()
-            && fit(wide, self.sidebar_width(), self.panel.widths[1]) != Fit::Instead
+            && fit(room, self.panel.widths[1]) != Fit::Instead
             && !self.panel_focus.contains_focused(window, cx);
         if free {
             self.hide_terminal(window, cx);
@@ -598,11 +619,12 @@ impl App {
             .on_action(cx.listener(|this, _: &Back, window, cx| this.back(window, cx)))
             .relative()
             .h_full()
-            .border_l_1()
-            .border_color(theme.border)
-            .bg(theme.background)
             .map(|this| match fit {
-                Fit::Beside(width) => this.flex_none().w(px(width)),
+                Fit::Beside(width) => this
+                    .flex_none()
+                    .w(px(width))
+                    .border_l_1()
+                    .border_color(theme.border),
                 Fit::Instead => this.flex_1().min_w_0(),
             })
             .children(tabs)
@@ -615,9 +637,9 @@ impl App {
     pub(crate) fn resize_panel(&self, root: Div, cx: &mut Context<Self>) -> Div {
         root.on_drag_move(
             cx.listener(|this, moved: &DragMoveEvent<Edge>, window, cx| {
-                let window = f32::from(window.viewport_size().width);
-                let most = window - this.sidebar_width() - CHAT;
-                let width = window - f32::from(moved.event.position.x);
+                let inside = this.inside(window);
+                let most = f32::from(inside.size.width) - CHAT;
+                let width = f32::from(inside.right() - moved.event.position.x);
                 let at = this.width_at(cx);
                 this.panel.widths[at] = width.min(most).max(LEAST);
                 cx.notify();
@@ -634,25 +656,33 @@ impl App {
             .id("panel-sections")
             .size_full()
             .overflow_y_scroll()
-            .child(self.render_environment(run, cx))
-            .children(self.render_pulls(cx))
+            .px_6()
+            .pt(px(10.))
+            .pb(px(24.))
+            .gap(px(22.))
             .children(self.render_plan_section(cx))
             .children(self.render_helpers(run, cx))
             .children(self.render_commands(cx))
+            .children(self.render_changed(run, cx))
+            .children(self.render_pulls(cx))
             .children(self.render_finished(cx))
+            .child(self.render_environment(run, cx))
             .into_any_element()
     }
 
-    /// Where the run works, and what it changed.
+    /// Where the run works.
     fn render_environment(&self, run: &Listed, cx: &mut Context<Self>) -> Div {
         let (place, icon) = match run.id.place {
             Place::Here => ("This Mac", settings::here_icon()),
             Place::Cloud => ("Cloud", settings::cloud_icon()),
         };
+        let section = section("Where it works", None, cx);
         if let Some(project) = self.projects.conversation(run) {
-            return section(None, None, cx)
-                .child(item(theme::icon(icon, cx), place, cx))
-                .child(item(theme::icon(IconName::Folder, cx), project, cx));
+            return section.child(item(icon, place, cx).mt(px(2.))).child(item(
+                Icon::new(IconName::Folder),
+                project,
+                cx,
+            ));
         }
         // A cloud run's source is its repository and branch.
         let (folder, branch) = match run.id.place {
@@ -669,149 +699,140 @@ impl App {
                 (folder.unwrap_or_else(|| run.source.clone()), branch)
             }
         };
-        let lines = self
-            .review
-            .as_ref()
-            .and_then(|review| review.read(cx).lines());
-        let counts = match lines {
-            Some((0, 0)) | None => theme::note(cx).child("none").into_any_element(),
-            Some((added, removed)) => crate::tool::counts(added, removed, cx).into_any_element(),
-        };
-        let changes = item(theme::icon(Extra::FileDiff, cx), "Changes", cx)
-            .id("panel-changes")
-            .role(Role::Button)
-            .aria_label("Show what the run changed")
-            .tab_index(0)
-            .cursor_pointer()
-            .hover(|this| this.bg(cx.theme().list_hover))
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_review(cx)))
-            .child(counts);
         let sign = match run.plain {
             true => folder_icon(None),
             false => Icon::new(IconName::Folder),
         };
-        section(None, None, cx)
-            .child(item(theme::icon(icon, cx), place, cx))
-            .child(item(theme::icon(sign, cx), folder, cx))
-            .children(branch.map(|branch| item(theme::icon(Extra::GitBranch, cx), branch, cx)))
-            .children((!run.plain && !run.coordinator).then_some(changes))
+        section
+            .child(item(icon, place, cx).mt(px(2.)))
+            .child(item(sign, folder, cx))
+            .children(branch.map(|branch| item(Icon::new(Extra::GitBranch), branch, cx)))
     }
 
-    fn render_pulls(&self, cx: &gpui_kit::App) -> Option<Div> {
-        let read = &self.shown.as_ref()?.read(cx).pulls;
-        let mut pulls = read.told.shown().peekable();
-        pulls.peek()?;
+    /// What the run changed: how much, where that stands, and each file.
+    fn render_changed(&self, run: &Listed, cx: &mut Context<Self>) -> Option<Div> {
+        if run.plain || run.coordinator {
+            return None;
+        }
+        let review = self.review.as_ref()?.read(cx);
+        let (count, lines) = (review.files().len(), review.lines());
+        let words: SharedString = match &review.read {
+            None => "Looking at what changed…".into(),
+            Some(Err(_)) => "What changed could not be read".into(),
+            Some(Ok(_)) if count == 0 && review.working => "Nothing changed yet".into(),
+            Some(Ok(_)) if count == 0 => "Nothing changed".into(),
+            Some(Ok(_)) => review::how_many(count).into(),
+        };
+        let told = review.stands().filter(|_| count > 0);
+        let label = match &told {
+            Some(told) => format!("{words}. {told}").into(),
+            None => words.clone(),
+        };
+        let reviewing = self.reviewing;
+        let more = (!reviewing && count > FILES + 1).then_some(count);
+        let files = (count > 1 || reviewing && count > 0).then(|| {
+            let most = match more {
+                Some(_) => FILES,
+                None => usize::MAX,
+            };
+            let files = review.render_files(reviewing, most, cx);
+            // They stand under how many they are, and go along with the lines.
+            files
+                .ml(MARK + GAP - px(8.))
+                .mr(px(-8.))
+                .when(reviewing, |this| {
+                    this.max_h(FILE * 12.5)
+                        .overflow_y_scroll()
+                        .track_scroll(&review.scroll)
+                })
+        });
+        let counts = lines.map(|(added, removed)| tool::counts(added, removed, cx));
         let theme = cx.theme();
-        let rows = pulls.map(|one| {
-            let url = one.url();
-            let details = read.details(one);
-            let title = details.map_or_else(|| one.title.clone(), |d| visible(&d.pull.title));
-            let state = details.map(|d| d.state());
-            let checks = details.and_then(|d| d.checks);
-            let mut label = format!("Open {} #{} on GitHub", one.repo, one.number);
-            if !title.is_empty() {
-                label.push_str(&format!(": {title}"));
-            }
-            if let Some(state) = state {
-                label.push_str(&format!(", {state}"));
-            }
-            if let Some(checks) = checks {
-                label.push_str(&format!(", {}", crate::ship::checked(checks)));
-            }
-            let about = h_flex()
-                .pl(px(24.))
-                .gap_2()
-                .text_size(theme::SMALL)
-                .text_color(theme.muted_foreground)
-                .child(div().flex_1().min_w_0().truncate().child(one.repo.clone()))
-                .children(state)
-                .children(checks.map(|checks| {
-                    let (words, color) = if checks.failed > 0 {
-                        (format!("{} failed", checks.failed), theme.danger)
-                    } else if checks.running > 0 {
-                        (format!("{} running", checks.running), theme.warning)
-                    } else if checks.passed > 0 {
-                        (format!("{} passed", checks.passed), theme.success)
-                    } else {
-                        ("No checks".into(), theme.muted_foreground)
-                    };
-                    div().flex_none().text_color(color).child(words)
-                }));
-            let named = !title.is_empty();
-            let name = if named { title } else { one.repo.clone() };
-            v_flex()
-                .id(SharedString::from(format!(
-                    "pull-{}-{}",
-                    one.repo, one.number
-                )))
-                .role(Role::Link)
-                .aria_label(label.clone())
+        let all =
+            row("panel-changes", label, cx)
+                .aria_selected(reviewing)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_review(window, cx)))
+                .child(lane(theme::icon(Extra::FileDiff, cx)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(words))
+                        .children(told.map(|told| {
+                            theme::note(cx).line_height(px(18.)).truncate().child(told)
+                        })),
+                )
+                .child(
+                    theme::icon(IconName::ChevronRight, cx)
+                        .flex_none()
+                        .mt(px(4.)),
+                )
+                .test_support();
+        let more = more.map(|count| {
+            div()
+                .id("panel-all-files")
+                .role(Role::Button)
                 .tab_index(0)
-                .mx(px(-8.))
-                .px(px(8.))
-                .py_1()
-                .rounded(theme.radius_lg)
+                .ml(MARK + GAP - px(8.))
+                .mr(px(-8.))
+                .h(FILE)
+                .px(px(7.))
+                .flex()
+                .items_center()
+                .rounded(theme.radius)
                 .border_1()
                 .border_color(transparent_black())
-                .cursor_pointer()
+                .text_size(theme::SMALL)
+                .text_color(theme.muted_foreground)
                 .hover(|this| this.bg(theme.list_hover))
                 .focus_visible(|this| this.border_color(theme.ring))
-                .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
-                .on_click(move |_, _, cx| cx.open_url(&url))
-                .child(
-                    h_flex()
-                        .items_start()
-                        .text_size(px(13.))
-                        .line_height(px(19.))
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .pt(px(3.))
-                                .child(theme::icon(Extra::GitPullRequest, cx)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .line_clamp(2)
-                                .text_ellipsis()
-                                .child(format!("#{}  {name}", one.number)),
-                        )
-                        .child(
-                            div()
-                                .pt(px(3.))
-                                .child(theme::icon(IconName::ExternalLink, cx).xsmall()),
-                        ),
-                )
-                .when(named || state.is_some(), |row| row.child(about))
-                .test_support()
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_review(window, cx)))
+                .child(format!("Show all {count} files"))
         });
-        Some(section(Some("Pull requests"), None, cx).children(rows))
+        let counts = counts.map(IntoElement::into_any_element);
+        Some(
+            section("Changes", counts, cx)
+                .child(all)
+                .children(files)
+                .children(more),
+        )
+    }
+
+    /// The pull requests of the run: that of its branch, and those its agents
+    /// opened. One that is both is there once.
+    fn render_pulls(&self, cx: &gpui_kit::App) -> Option<Div> {
+        let pulls = &self.shown.as_ref()?.read(cx).pulls;
+        let created: Vec<_> = pulls.told.shown().collect();
+        let own = self.review.as_ref().and_then(|one| one.read(cx).pull());
+        let is_own = |one: &pulls::Created| {
+            let own = own.as_ref();
+            own.filter(|(repo, pulled)| one.is(repo, pulled.pull.number))
+                .map(|(_, pulled)| *pulled)
+        };
+        let mut rows = Vec::new();
+        if let Some((repo, pulled)) = &own
+            && !created.iter().any(|one| is_own(one).is_some())
+        {
+            let (number, title) = (pulled.pull.number, &pulled.pull.title);
+            rows.push(pulls::row(repo, number, title, Some(pulled), cx));
+        }
+        for one in created {
+            let details = pulls.details(one).or(is_own(one));
+            rows.push(pulls::row(&one.repo, one.number, &one.title, details, cx));
+        }
+        let (title, count) = match rows.len() {
+            0 => return None,
+            1 => ("Pull request", None),
+            many => ("Pull requests", Some(many.to_string().into_any_element())),
+        };
+        Some(section(title, count, cx).child(pulls::card(rows, cx)))
     }
 
     fn render_plan_section(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let steps = self.shown.as_ref()?.read(cx).plan_now()?.to_vec();
-        let done = steps
-            .iter()
-            .filter(|step| step.status == plan::Status::Completed);
-        let counted = format!("{} of {}", done.count(), steps.len());
-        let theme = cx.theme();
-        let rows = steps.iter().map(|step| {
-            let (mark, color) = match step.status {
-                plan::Status::Completed => {
-                    (theme::icon(IconName::Check, cx), theme.muted_foreground)
-                }
-                plan::Status::InProgress => (
-                    Icon::new(Extra::CircleDot)
-                        .xsmall()
-                        .text_color(theme.foreground),
-                    theme.foreground,
-                ),
-                plan::Status::Pending => (theme::icon(Extra::Circle, cx), theme.sidebar_foreground),
-            };
-            item(mark, visible(&step.step), cx).text_color(color)
-        });
-        Some(section(Some("Plan"), Some(counted.into_any_element()), cx).children(rows))
+        let steps = self.shown.as_ref()?.read(cx).plan_now()?;
+        let counted = format!("{} of {}", done(steps), steps.len());
+        let counted = Some(counted.into_any_element());
+        Some(section("Plan", counted, cx).child(way(steps, cx).pt(px(5.))))
     }
 
     /// The subagents of this turn, in the order they were asked for.
@@ -865,7 +886,7 @@ impl App {
             let said = format!("{count} waiting to start");
             rows.push(self.render_folded(WAITING, State::Waiting, said, cx));
         }
-        Some(section(Some("Subagents"), Some(aside.into_any_element()), cx).children(rows))
+        Some(section("Subagents", Some(aside.into_any_element()), cx).children(rows))
     }
 
     /// One row for many subagents that stand alike, which opens to show each.
@@ -876,31 +897,15 @@ impl App {
         said: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
-        h_flex()
-            .id(key)
-            .role(Role::Button)
-            .aria_label(format!("{said}, show each"))
-            .tab_index(0)
-            .h(px(30.))
-            .mx(px(-8.))
-            .px(px(8.))
-            .gap(px(10.))
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(transparent_black())
-            .text_size(px(13.))
-            .text_color(theme.sidebar_foreground)
-            .cursor_pointer()
-            .hover(|this| this.bg(theme.list_hover))
-            .focus_visible(|this| this.border_color(theme.ring))
+        row(key, format!("{said}, show each"), cx)
+            .text_color(cx.theme().muted_foreground)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.unfolded.insert(key);
                 cx.notify();
             }))
-            .child(subagents::glyph(&state, cx))
+            .child(lane(subagents::glyph(&state, cx)))
             .child(div().flex_1().min_w_0().truncate().child(said))
-            .child(theme::icon(IconName::ChevronRight, cx))
+            .child(theme::icon(chevron(false), cx).flex_none().mt(px(4.)))
             .test_support()
             .into_any_element()
     }
@@ -935,8 +940,8 @@ impl App {
         Some((line, spoken))
     }
 
-    /// One subagent: its job, what it does now or came to, how long it took,
-    /// and its steps as they went. Every row has as many lines, whatever it
+    /// One subagent: what it is called, and under that what it does now or
+    /// came to, and for how long. Every row has as many lines, whatever it
     /// does, so none moves when one ends.
     fn render_helper_row(
         &self,
@@ -962,83 +967,17 @@ impl App {
         if let Some((_, spoken)) = &model {
             label.push_str(&format!(", {spoken}"));
         }
+        let stop = (live && !stopping).then(|| self.render_stop(&one.call, &one.name, false, cx));
+        let name = div().child(SharedString::from(one.name.clone()));
+        let model = model.map(|(line, _)| line);
         let call = one.call.clone();
-        let marks = one.strip(now, at_work);
-        // Its time turns into Stop under the mouse.
-        let stop = (live && !stopping).then(|| {
-            self.render_stop(&one.call, &one.name, "Stop", cx)
-                .absolute()
-                .top(px(-3.))
-                .right_0()
-                .invisible()
-                .group_hover("subagent", |this| this.visible())
-        });
-        let time = div()
-            .relative()
-            .flex_none()
-            .min_w(px(40.))
-            .flex()
-            .justify_end()
-            .children(took.map(|took| {
-                theme::note(cx)
-                    .when(stop.is_some(), |this| {
-                        this.group_hover("subagent", |this| this.invisible())
-                    })
-                    .child(took)
-            }))
-            .children(stop);
-        let theme = cx.theme();
-        let row = v_flex()
-            .id(SharedString::from(format!("subagent-{}", one.call)))
-            .group("subagent")
-            .role(Role::Button)
-            .aria_label(label)
-            .tab_index(0)
-            .mx(px(-8.))
-            .px(px(8.))
-            .pt(px(6.))
-            .pb(px(5.))
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(transparent_black())
-            .cursor_pointer()
-            .hover(|this| this.bg(theme.list_hover))
-            .focus_visible(|this| this.border_color(theme.ring))
+        let id = SharedString::from(format!("subagent-{}", one.call));
+        let row = row(id, label, cx)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_subagent(call.clone(), window, cx);
             }))
-            .child(
-                h_flex()
-                    .gap(px(10.))
-                    .text_size(px(13.))
-                    .child(subagents::glyph(&state, cx))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(match live {
-                                true => theme.foreground,
-                                false => theme.sidebar_foreground,
-                            })
-                            .child(SharedString::from(one.name.clone())),
-                    )
-                    .child(time),
-            )
-            .child(
-                subagents::told(&told, cx)
-                    .pl(px(24.))
-                    .text_size(theme::SMALL)
-                    .line_height(px(18.))
-                    .children(
-                        model.map(|(line, _)| line.ml_auto().flex_none().max_w(relative(0.55))),
-                    ),
-            )
-            .child(
-                div()
-                    .pl(px(24.))
-                    .child(strip(&marks, state != State::Waiting, cx)),
-            )
+            .child(lane(subagents::glyph(&state, cx)))
+            .child(lines((name, live), stop, &told, model, took, cx))
             .test_support();
         let (app, call) = (cx.entity().downgrade(), one.call.clone());
         div()
@@ -1057,25 +996,26 @@ impl App {
     }
 
     /// The button that stops the subagent or command of `call` alone, which
-    /// is called `name` and says so in `words`.
-    fn render_stop(
-        &self,
-        call: &str,
-        name: &str,
-        words: &'static str,
-        cx: &mut Context<Self>,
-    ) -> Button {
+    /// is called `name`. It says so in a word where that is `open`.
+    fn render_stop(&self, call: &str, name: &str, open: bool, cx: &mut Context<Self>) -> Button {
         let call = call.to_owned();
-        Button::new(SharedString::from(format!("stop-{call}")))
-            .outline()
+        let square = div()
+            .flex_none()
+            .size(px(8.))
+            .rounded(px(2.))
+            .bg(cx.theme().muted_foreground);
+        let stop = Button::new(SharedString::from(format!("stop-{call}")))
             .xsmall()
-            .label(words)
             .accessibility_label(format!("Stop {name}"))
             .tooltip("Stop it alone; the others go on")
             .on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
                 this.stop_one(call.clone(), cx);
-            }))
+            }));
+        match open {
+            true => stop.outline().label("Stop"),
+            false => stop.ghost().compact().child(square),
+        }
     }
 
     /// Stop the subagent or command of `call` alone. Until it says it stopped,
@@ -1132,20 +1072,22 @@ impl App {
             Button::new("panel-stop-commands")
                 .ghost()
                 .xsmall()
+                .mr(px(-5.))
                 .label("Stop all")
                 .accessibility_label("Stop all commands that are still running")
                 .on_click(cx.listener(|this, _, _, cx| this.stop_commands(cx)))
         });
         let counted = (running > 0).then(|| format!("{running} running"));
-        let aside = h_flex().gap_2().children(counted).children(stop);
+        let aside = h_flex().gap(px(6.)).children(counted).children(stop);
         let rows = these
             .iter()
             .map(|(ran, state)| self.render_command_row(ran, state, now, cx));
         let rows: Vec<AnyElement> = rows.collect();
-        Some(section(Some("Commands"), Some(aside.into_any_element()), cx).children(rows))
+        Some(section("Commands", Some(aside.into_any_element()), cx).children(rows))
     }
 
-    /// One command: what it runs, and for how long it does or how it ended.
+    /// One command: what it does or runs, and under that how it stands and for
+    /// how long it ran.
     fn render_command_row(
         &self,
         ran: &Ran,
@@ -1155,52 +1097,31 @@ impl App {
     ) -> AnyElement {
         let live = *state == State::Working;
         let stopping = live && self.stopping.contains(&ran.call);
-        let icon = theme::icon(Extra::SquareTerminal, cx)
-            .when(live, |icon| icon.text_color(cx.theme().sidebar_foreground));
-        let theme = cx.theme();
-        let line = theme::mono(cx)
-            .min_w_0()
-            .truncate()
-            .when(!live || ran.name.is_some(), |this| {
-                this.text_color(theme.muted_foreground)
-            })
-            .child(SharedString::from(ran.line.clone()));
-        // What its agent said it does is no proof of it, so the command shows
-        // beside it.
-        let name = h_flex()
-            .min_w_0()
-            .gap_2()
-            .children(ran.name.clone().map(|name| {
-                div()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .max_w(relative(0.7))
-                    .truncate()
-                    .when(!live, |this| this.text_color(theme.muted_foreground))
-                    .child(SharedString::from(name))
-            }))
-            .child(line);
+        let told = match stopping {
+            true => stopping_told(),
+            false => commands::told(ran, state),
+        };
+        let took = ran.took(state, now).map(lasted);
+        let mut label = format!("{}, {}", ran.called(), told.plain());
+        if let Some(took) = &took {
+            label.push_str(&format!(", {took}"));
+        }
         let stop =
-            (live && !stopping).then(|| self.render_stop(&ran.call, ran.called(), "Stop", cx));
-        let aside = match stopping {
-            true => Aside::plain("Stopping…"),
-            false => Aside::of(state, ran.took(state, now)),
+            (live && !stopping).then(|| self.render_stop(&ran.call, ran.called(), false, cx));
+        let name = match &ran.name {
+            Some(name) => div().child(SharedString::from(name.clone())),
+            None => theme::mono(cx).child(SharedString::from(ran.line.clone())),
         };
         let call = ran.call.clone();
-        over_row(
-            SharedString::from(format!("command-{}", ran.call)),
-            icon,
-            name,
-            ran.called(),
-            aside,
-            stop,
-            cx,
-        )
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.open_command(call.clone(), window, cx);
-        }))
-        .test_support()
-        .into_any_element()
+        let id = SharedString::from(format!("command-{}", ran.call));
+        row(id, label, cx)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_command(call.clone(), window, cx);
+            }))
+            .child(lane(sign(state, cx)))
+            .child(lines((name, live), stop, &told, None, took, cx))
+            .test_support()
+            .into_any_element()
     }
 
     /// All that is over since an earlier message of the user's, the latest
@@ -1235,26 +1156,19 @@ impl App {
         let older = these.len().saturating_sub(FINISHED_MOST);
         these.truncate(FINISHED_MOST);
         let theme = cx.theme();
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
         let head = h_flex()
             .id(FINISHED)
             .role(Role::Button)
             .aria_label(format!("Finished, {count}"))
             .aria_expanded(open)
             .tab_index(0)
-            .h(px(26.))
+            .h(px(24.))
             .mx(px(-8.))
-            .px(px(8.))
+            .px(px(7.))
             .gap(px(6.))
             .rounded(theme.radius)
             .border_1()
             .border_color(transparent_black())
-            .text_size(theme::SMALL)
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
             .hover(|this| this.bg(theme.list_hover))
             .focus_visible(|this| this.border_color(theme.ring))
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1263,90 +1177,80 @@ impl App {
                 }
                 cx.notify();
             }))
-            .child("Finished")
-            .child(count.to_string())
-            .child(theme::icon(chevron, cx))
+            .child(theme::label("Finished", cx))
+            .child(theme::icon(chevron(open), cx))
+            .child(div().flex_1())
+            .child(theme::note(cx).child(count.to_string()))
             .test_support();
         let rows: Vec<AnyElement> = these
             .into_iter()
             .map(|(_, one)| match one {
-                Over::Command(ran, state) => self.render_command_row(&ran, &state, now, cx),
                 Over::Plan(steps) => self.render_finished_plan(&steps, cx),
-                Over::Subagent(one) => {
-                    let name = div()
+                Over::Command(ran, state) => {
+                    let line = theme::mono(cx)
                         .min_w_0()
                         .truncate()
                         .text_color(cx.theme().muted_foreground)
-                        .child(SharedString::from(one.name.clone()));
-                    let aside = Aside::of(&one.state(at_work), one.took(now, at_work));
+                        .child(SharedString::from(ran.line.clone()));
+                    let called = ran.name.clone().map(SharedString::from).map(|name| {
+                        let name = div().flex_none().max_w(relative(0.6)).child(name);
+                        name.truncate()
+                    });
+                    let name = h_flex().gap(px(8.)).children(called).child(line);
+                    let words = ended(&state, ran.took(&state, now));
+                    let call = ran.call.clone();
+                    let id = SharedString::from(format!("command-{}", ran.call));
+                    over_row(id, Extra::SquareTerminal, name, ran.called(), words, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_command(call.clone(), window, cx);
+                        }))
+                        .test_support()
+                        .into_any_element()
+                }
+                Over::Subagent(one) => {
+                    let name = div().truncate().child(SharedString::from(one.name.clone()));
+                    let words = ended(&one.state(at_work), one.took(now, at_work));
                     let call = one.call.clone();
-                    over_row(
-                        SharedString::from(format!("subagent-{}", one.call)),
-                        theme::icon(Extra::Bot, cx),
-                        name,
-                        &one.name,
-                        aside,
-                        None,
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_subagent(call.clone(), window, cx);
-                    }))
-                    .test_support()
-                    .into_any_element()
+                    let id = SharedString::from(format!("subagent-{}", one.call));
+                    over_row(id, Extra::Bot, name, &one.name, words, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_subagent(call.clone(), window, cx);
+                        }))
+                        .test_support()
+                        .into_any_element()
                 }
             })
             .collect();
         let older = (older > 0).then(|| {
-            let note = theme::note(cx)
-                .py_1()
-                .child(format!("And {older} older ones"));
-            note.into_any_element()
+            let note = theme::note(cx).pl(MARK + GAP).py_1();
+            note.child(format!("And {older} older ones"))
         });
-        Some(
-            section(None, None, cx)
-                .child(head)
-                .children(rows)
-                .children(older),
-        )
+        Some(v_flex().child(head).children(rows).children(older))
     }
 
     /// A plan that is done, which opens to show its steps.
     fn render_finished_plan(&self, steps: &[plan::Step], cx: &mut Context<Self>) -> AnyElement {
         let open = self.unfolded.contains(PLAN);
-        let name = div()
-            .min_w_0()
-            .truncate()
-            .text_color(cx.theme().muted_foreground)
-            .child("Plan");
-        let counted = format!("{0} of {0}", steps.len());
-        let row = over_row(
-            PLAN.into(),
-            theme::icon(Extra::ListTodo, cx),
-            name,
-            "Plan",
-            Aside::plain(counted),
-            None,
-            cx,
-        )
-        .aria_expanded(open)
-        .on_click(cx.listener(|this, _, _, cx| {
-            if !this.unfolded.remove(PLAN) {
-                this.unfolded.insert(PLAN);
-            }
-            cx.notify();
-        }))
-        .test_support();
-        let muted = cx.theme().muted_foreground;
-        let steps = open.then(|| {
-            v_flex().pl(px(24.)).children(steps.iter().map(|step| {
-                item(theme::icon(IconName::Check, cx), visible(&step.step), cx).text_color(muted)
+        let name = h_flex()
+            .gap(px(6.))
+            .child("Plan")
+            .child(theme::icon(chevron(open), cx));
+        let counted = (format!("{0} of {0}", steps.len()).into(), false);
+        let row = over_row(PLAN.into(), Extra::ListTodo, name, "Plan", counted, cx)
+            .aria_expanded(open)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !this.unfolded.remove(PLAN) {
+                    this.unfolded.insert(PLAN);
+                }
+                cx.notify();
             }))
-        });
+            .test_support();
+        let steps = open.then(|| way(steps, cx).pl(MARK + GAP).pt(px(2.)).pb(px(6.)));
         v_flex().child(row).children(steps).into_any_element()
     }
 
-    /// What one command printed, under the command and how it stands.
+    /// What one command is and printed, under what it is called and how it
+    /// stands.
     fn render_output(&self, output: &Entity<Output>, cx: &mut Context<Self>) -> AnyElement {
         let now = crate::sidebar::now();
         let found = self.shown.as_ref().and_then(|shown| {
@@ -1356,66 +1260,23 @@ impl App {
         let header = found.map(|(ran, state)| {
             let live = state == State::Working;
             let stopping = live && self.stopping.contains(&ran.call);
-            let (words, failed) = match &state {
-                _ if stopping => ("Stopping…".into(), false),
-                State::Working | State::Waiting => ("Running".into(), false),
-                State::Done => ("Done, exit code 0".into(), false),
-                State::Failed(how) => (how.clone(), true),
-                State::Ended(how) => (how.clone(), false),
+            let told = match stopping {
+                true => stopping_told(),
+                false => how(&state),
             };
             let stop =
-                (live && !stopping).then(|| self.render_stop(&ran.call, ran.called(), "Stop", cx));
+                (live && !stopping).then(|| self.render_stop(&ran.call, ran.called(), true, cx));
             let took = ran.took(&state, now).map(lasted);
-            let theme = cx.theme();
-            let words = h_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1()
-                .text_color(theme.muted_foreground)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .when(failed, |this| this.text_color(theme.danger))
-                        .child(SharedString::from(words)),
-                )
-                .children(took.map(|took| div().flex_none().child(format!("· {took}"))));
-            v_flex()
-                .flex_none()
-                .px(px(14.))
-                .pt(px(8.))
-                .pb(px(10.))
-                .gap(px(6.))
-                .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .h(px(24.))
-                        .text_size(px(13.))
-                        .child(self.render_back(cx))
-                        .child(subagents::glyph(&state, cx))
-                        .child(words)
-                        .children(stop),
-                )
-                .children(ran.name.clone().map(|name| {
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(SharedString::from(name))
-                }))
-                .child(
-                    theme::mono(cx)
-                        .id("opened-command")
-                        .max_h(px(132.))
-                        .overflow_y_scroll()
-                        .child(SharedString::from(ran.command.clone())),
-                )
+            let name = ran.name.clone().unwrap_or("Command".into());
+            let name = SharedString::from(name);
+            let name = div().truncate().font_semibold().child(name);
+            let sign = sign(&state, cx);
+            self.render_opened_top(name.into_any_element(), stop, sign, &told, took, cx)
         });
         v_flex()
             .size_full()
             .children(header)
-            .child(div().flex_1().min_h_0().child(output.clone()))
+            .child(output.clone())
             .into_any_element()
     }
 
@@ -1456,21 +1317,14 @@ impl App {
         .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)));
         let header = h_flex()
             .flex_none()
-            .h(px(40.))
-            .pl(px(14.))
-            .pr(px(8.))
-            .gap_2()
+            .h(px(44.))
+            .px_6()
+            .gap(GAP)
             .border_b_1()
             .border_color(theme.border)
-            .text_size(px(13.))
-            .child(theme::icon(Extra::AppWindow, cx))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(title),
-            )
+            .text_sm()
+            .child(lane(theme::icon(Extra::AppWindow, cx)))
+            .child(div().min_w_0().truncate().font_semibold().child(title))
             .child(
                 theme::note(cx)
                     .flex_1()
@@ -1484,6 +1338,8 @@ impl App {
             .child(
                 h_flex()
                     .flex_none()
+                    .mr(px(-4.))
+                    .gap(px(2.))
                     .child(again)
                     .child(browser)
                     .child(close),
@@ -1500,11 +1356,46 @@ impl App {
         Button::new("panel-back")
             .ghost()
             .xsmall()
-            .ml(px(-6.))
             .icon(theme::icon(IconName::ChevronLeft, cx))
             .accessibility_label("Back to the panel")
             .tooltip_with_action("Back to the panel", &Back, None)
             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx)))
+    }
+
+    /// The top of what is open in the panel: the way back and its `name`, and
+    /// under that how it stands and for how long.
+    fn render_opened_top(
+        &self,
+        name: AnyElement,
+        stop: Option<Button>,
+        sign: AnyElement,
+        told: &Told,
+        took: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        v_flex()
+            .flex_none()
+            .px_6()
+            .pt(px(10.))
+            .pb(px(12.))
+            .text_sm()
+            .child(
+                h_flex()
+                    .h(px(24.))
+                    .gap(GAP)
+                    .child(lane(self.render_back(cx)))
+                    .child(div().flex_1().min_w_0().child(name))
+                    .children(stop),
+            )
+            .child(
+                h_flex()
+                    .h(px(20.))
+                    .gap(GAP)
+                    .text_size(theme::SMALL)
+                    .child(lane(sign))
+                    .child(subagents::told(told, cx).flex_1())
+                    .children(took.map(|took| theme::note(cx).flex_none().child(took))),
+            )
     }
 
     /// One subagent's conversation, under its name and how it stands.
@@ -1522,113 +1413,90 @@ impl App {
                 true => stopping_told(),
                 false => one.told(at_work),
             };
-            let stop = (live && !stopping)
-                .then(|| self.render_stop(&one.call, &one.name, "Stop this one", cx));
+            let stop =
+                (live && !stopping).then(|| self.render_stop(&one.call, &one.name, true, cx));
             let name = self.render_name(&one, cx);
             let model = self
                 .shown_run(cx)
                 .and_then(|run| self.helper_model(run, &one, true, cx));
-            let back = self.render_back(cx);
-            let theme = cx.theme();
             let took = one.took(crate::sidebar::now(), at_work).map(lasted);
-            let mut more = String::new();
-            match one.steps() {
-                0 => {}
-                1 => more.push_str(" · 1 step"),
-                steps => more.push_str(&format!(" · {steps} steps")),
-            }
-            if one.tokens > 0 {
-                more.push_str(&format!(" · {} tokens", tokens(one.tokens)));
-            }
-            v_flex()
-                .flex_none()
-                .px(px(14.))
-                .pt(px(8.))
-                .pb(px(9.))
-                .gap(px(2.))
+            // What it used so far, beside what it works with.
+            let steps = match one.steps() {
+                0 => None,
+                1 => Some("1 step".to_owned()),
+                steps => Some(format!("{steps} steps")),
+            };
+            let read = (one.tokens > 0).then(|| format!("{} tokens", tokens(one.tokens)));
+            let used: Vec<String> = [steps, read].into_iter().flatten().collect();
+            let used = (!used.is_empty()).then(|| used.join(" · "));
+            let apart = (model.is_some() && used.is_some()).then_some("·");
+            let more = (model.is_some() || used.is_some()).then(|| {
+                theme::note(cx)
+                    .flex()
+                    .items_center()
+                    .h(px(18.))
+                    .pl(MARK + GAP)
+                    .gap_1()
+                    .children(model.map(|(line, spoken)| {
+                        line.id("subagent-model")
+                            .role(Role::Label)
+                            .aria_value(spoken)
+                    }))
+                    .children(apart)
+                    .children(used.map(|used| div().flex_none().child(used)))
+            });
+            let sign = subagents::glyph(&state, cx);
+            self.render_opened_top(name, stop, sign, &told, took, cx)
+                .children(more)
                 .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .text_size(px(13.))
-                        .child(back)
-                        .child(subagents::glyph(&state, cx))
-                        .child(name)
-                        .children(took.map(|took| theme::note(cx).flex_none().child(took)))
-                        .children(stop),
-                )
-                .child(
-                    h_flex()
-                        .pl(px(46.))
-                        .min_w_0()
-                        .text_size(theme::SMALL)
-                        .text_color(theme.muted_foreground)
-                        .child(subagents::told(&told, cx))
-                        .child(div().flex_none().child(more)),
-                )
-                .children(model.map(|(line, spoken)| {
-                    line.id("subagent-model")
-                        .role(Role::Label)
-                        .aria_value(spoken)
-                        .pl(px(46.))
-                }))
+                .border_color(cx.theme().border)
         });
         let name = self.opened_subagent(cx).map(|one| one.name.clone());
         let empty = self.subagent_box.read(cx).value().trim().is_empty();
         let blocked = self.message_blocked(cx);
         let theme = cx.theme();
-        let write = h_flex()
-            .id("subagent-box")
-            .flex_none()
-            .mx(px(12.))
-            .mt(px(6.))
-            .mb(px(12.))
-            .pl(px(10.))
-            .pr(px(5.))
-            .py(px(5.))
-            .gap_2()
-            .items_end()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.input)
-            .bg(match theme.is_dark() {
-                true => theme.sidebar,
-                false => theme.background,
+        let send = Button::new("send-to-subagent")
+            .primary()
+            .xsmall()
+            .icon(IconName::ArrowUp)
+            .accessibility_label(match &name {
+                Some(name) => format!("Send to {name}"),
+                None => "Send".into(),
             })
-            .in_focus(|this| this.border_color(theme.ring))
-            .text_size(px(13.))
+            .tooltip("Send (Return)")
+            .disabled(empty || blocked.is_some())
+            .on_click(cx.listener(|this, _, window, cx| this.message_subagent(window, cx)));
+        let write = div()
+            .id("subagent-box")
+            .relative()
             .child(
-                div().flex_1().min_w_0().py(px(2.)).child(
-                    Textarea::new(&self.subagent_box)
-                        .appearance(false)
-                        .aria_label("Message this subagent"),
-                ),
+                Textarea::new(&self.subagent_box)
+                    .aria_label("Message this subagent")
+                    .pr(px(28.))
+                    .rounded(theme.radius_lg)
+                    .bg(theme.popover),
             )
-            .child(
-                Button::new("send-to-subagent")
-                    .primary()
-                    .xsmall()
-                    .icon(IconName::ArrowUp)
-                    .accessibility_label(match &name {
-                        Some(name) => format!("Send to {name}"),
-                        None => "Send".into(),
-                    })
-                    .tooltip("Send (Return)")
-                    .disabled(empty || blocked.is_some())
-                    .on_click(cx.listener(|this, _, window, cx| this.message_subagent(window, cx))),
-            );
+            .child(div().absolute().bottom(px(8.)).right(px(8.)).child(send));
         v_flex()
             .size_full()
             .children(header)
             .child(div().flex_1().min_h_0().child(opened.clone()))
-            .children(blocked.map(|why| theme::note(cx).px_3().child(why)))
-            .child(write)
+            .child(
+                v_flex()
+                    .flex_none()
+                    .px_6()
+                    .pt(px(8.))
+                    .pb(px(16.))
+                    .gap(px(6.))
+                    .children(blocked.map(|why| theme::note(cx).child(why)))
+                    .child(write),
+            )
             .into_any_element()
     }
 
-    /// The name of the subagent open, which a double click renames in its
-    /// place: Return keeps the new name, Esc keeps the old one.
+    /// The name of the subagent open, which a double click or, with the keys
+    /// on it, Return renames in its place: then Return keeps the new name, and
+    /// Esc keeps the old one.
     fn render_name(&self, one: &Subagent, cx: &mut Context<Self>) -> AnyElement {
         if let Some((_, field, _)) = self
             .renaming
@@ -1636,8 +1504,6 @@ impl App {
             .filter(|(call, ..)| *call == one.call)
         {
             return div()
-                .flex_1()
-                .min_w_0()
                 .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
                     this.renaming = None;
                     this.panel_focus.focus(window, cx);
@@ -1647,16 +1513,24 @@ impl App {
                 .child(Input::new(field).xsmall().aria_label("Name"))
                 .into_any_element();
         }
+        let theme = cx.theme();
         div()
             .id("subagent-name")
-            .flex_1()
-            .min_w_0()
+            .role(Role::Button)
+            .aria_label(format!("Rename {}", one.name))
+            .tab_index(0)
+            .mx(px(-4.))
+            .px(px(3.))
+            .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(|this| this.border_color(theme.ring))
             .truncate()
-            .font_weight(FontWeight::MEDIUM)
+            .font_semibold()
             .cursor_text()
             .tooltip(|window, cx| Tooltip::new("Double-click to rename").build(window, cx))
             .on_click(cx.listener(|this, click: &ClickEvent, window, cx| {
-                if click.click_count() == 2 {
+                if click.click_count() == 2 || matches!(click, ClickEvent::Keyboard(_)) {
                     this.start_renaming(window, cx);
                 }
             }))
@@ -1666,8 +1540,18 @@ impl App {
     }
 
     /// Over the message box while subagents work: how many, which opens the
-    /// panel at its list.
+    /// panel at its list, unless that is there. It is at the end of the plan's
+    /// line if there is one.
     pub(crate) fn render_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let planned = plan_left(self.shown.as_ref()?.read(cx).plan()).is_some();
+        if self.panel_lists(cx) || planned && !self.panel_tells(cx) {
+            return None;
+        }
+        let chip = self.render_at_work(cx)?;
+        Some(h_flex().child(chip).into_any_element())
+    }
+
+    fn render_at_work(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let shown = self.shown.as_ref()?.read(cx);
         let at_work = shown.at_work;
         let these = shown.subagents.shown(at_work);
@@ -1687,15 +1571,16 @@ impl App {
             .role(Role::Button)
             .aria_label(format!("{said}: {}", names.replace('\n', ", ")))
             .tab_index(0)
+            .flex_none()
             .h(px(24.))
-            .px(px(9.))
-            .rounded(px(6.))
+            .px(px(8.))
+            .rounded(theme.radius)
             .border_1()
             .border_color(transparent_black())
             .bg(theme.blue_light)
             .text_color(theme.blue)
-            .text_size(px(13.))
-            .cursor_pointer()
+            .text_size(theme::SMALL)
+            .font_medium()
             .hover(|this| this.border_color(theme.blue.opacity(0.35)))
             .focus_visible(|this| this.border_color(theme.ring))
             .tooltip(move |window, cx| Tooltip::new(names.clone()).build(window, cx))
@@ -1706,87 +1591,62 @@ impl App {
             }))
             .child(said)
             .test_support();
-        Some(h_flex().child(chip).into_any_element())
+        Some(chip.into_any_element())
     }
 
     /// The agent's plan while some of it is left, above the message box:
     /// the step at hand, opening to show every step.
     pub(crate) fn render_plan_line(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let steps = plan_left(self.shown.as_ref()?.read(cx).plan())?.to_vec();
-        let done = steps
-            .iter()
-            .filter(|step| step.status == plan::Status::Completed);
-        let done = done.count();
-        let theme = cx.theme();
         let open = self.plan_open;
-        let now = steps
-            .iter()
-            .find(|step| step.status == plan::Status::InProgress)
-            .filter(|_| !open);
-        let counted = format!("Plan, {done} of {} done", steps.len());
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
+        let mut each = steps.iter();
+        let now = each.find(|step| step.status == plan::Status::InProgress);
+        let now = now.map(|step| visible(&step.step));
+        let counted = format!("Plan, {} of {} done", done(&steps), steps.len());
+        let label = match &now {
+            Some(now) => format!("{counted}. Now: {now}"),
+            None => counted.clone(),
         };
+        let working = self.render_at_work(cx);
+        let theme = cx.theme();
         let head = h_flex()
             .id("plan")
             .role(Role::Button)
-            .aria_label(counted.clone())
+            .aria_label(label)
             .aria_expanded(open)
             .tab_index(0)
+            .min_w_0()
             .h(px(24.))
-            .mx(px(-7.))
+            .ml(px(-7.))
             .px(px(6.))
-            .gap_2()
+            .gap(px(8.))
             .rounded(theme.radius)
+            .border_1()
+            .border_color(transparent_black())
             .text_size(theme::SMALL)
             .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
+            .hover(|this| this.bg(theme.list_hover))
+            .focus_visible(|this| this.border_color(theme.ring))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.plan_open = !this.plan_open;
                 cx.notify();
             }))
-            .child(theme::icon(Extra::ListTodo, cx))
+            .child(theme::icon(Extra::ListTodo, cx).flex_none())
             .child(div().flex_none().child(counted))
-            .children(now.map(|step| {
-                let step = visible(&step.step);
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme.foreground)
-                    .child(step)
+            .children(now.filter(|_| !open).map(|now| {
+                let now = div().min_w_0().truncate().child(now);
+                now.text_color(theme.foreground)
             }))
-            .child(div().flex_1())
-            .child(theme::icon(chevron, cx));
-        let mark = |status| match status {
-            plan::Status::Completed => theme::icon(IconName::CircleCheck, cx),
-            plan::Status::InProgress => Icon::new(Extra::CircleDot)
-                .xsmall()
-                .text_color(theme.foreground),
-            plan::Status::Pending => theme::icon(Extra::Circle, cx),
-        };
+            .child(theme::icon(chevron(open), cx).flex_none())
+            .test_support();
+        let line = h_flex().gap(px(12.)).justify_between().child(head);
         let steps = open.then(|| {
-            v_flex()
-                .pl(px(1.))
-                .pb_1()
-                .children(steps.iter().map(|step| {
-                    let text = visible(&step.step);
-                    h_flex()
-                        .gap_2()
-                        .items_start()
-                        .py(px(2.))
-                        .text_size(theme::SMALL)
-                        .line_height(px(17.))
-                        .text_color(match step.status {
-                            plan::Status::InProgress => theme.foreground,
-                            _ => theme.muted_foreground,
-                        })
-                        .child(div().flex_none().mt(px(2.)).child(mark(step.status)))
-                        .child(div().min_w_0().child(text))
-                }))
+            let all = div().id("plan-steps").px(px(12.)).py(px(10.));
+            let all = all.max_h(px(220.)).overflow_y_scroll();
+            theme::card(cx).child(all.child(way(&steps, cx)))
         });
-        Some(v_flex().child(head).children(steps).into_any_element())
+        let plan = v_flex().gap(px(6.)).child(line.children(working));
+        Some(plan.children(steps).into_any_element())
     }
 }
 
@@ -1797,113 +1657,57 @@ enum Over {
     Plan(Vec<plan::Step>),
 }
 
-/// What stands at the end of the row of one that may be over: how long it
-/// took, or that it did not end well.
-struct Aside {
-    words: SharedString,
-    failed: bool,
-}
-
-impl Aside {
-    fn plain(words: impl Into<SharedString>) -> Self {
-        let words = words.into();
-        Self {
-            words,
-            failed: false,
+/// What stands at the end of the row of one that is over, and whether that is
+/// bad: how long it took, or that it did not end by itself.
+fn ended(state: &State, took: Option<i64>) -> (SharedString, bool) {
+    match state {
+        State::Working | State::Waiting | State::Done => {
+            (took.map(lasted).unwrap_or_default().into(), false)
         }
-    }
-
-    fn of(state: &State, took: Option<i64>) -> Self {
-        let took = || took.map(lasted).unwrap_or_default();
-        match state {
-            State::Working | State::Waiting | State::Done => Self::plain(took()),
-            State::Failed(_) => Self {
-                words: "Failed".into(),
-                failed: true,
-            },
-            // Why is said where it is open.
-            State::Ended(how) if &**how == "Ended" => Self::plain("Ended"),
-            State::Ended(_) => Self::plain("Stopped"),
-        }
+        State::Failed(_) => ("Failed".into(), true),
+        // Why is said where it is open.
+        State::Ended(how) if &**how == "Ended" => ("Ended".into(), false),
+        State::Ended(_) => ("Stopped".into(), false),
     }
 }
 
-/// A row of one line that opens what it stands for, `spoken` aloud: what it
-/// is, and `aside`, which turns into `stop` under the mouse.
+/// A row of one line for what is over, `spoken` aloud: what it is, and how
+/// that [`ended`].
 fn over_row(
     id: SharedString,
-    icon: Icon,
+    icon: Extra,
     name: Div,
     spoken: &str,
-    aside: Aside,
-    stop: Option<Button>,
+    (words, bad): (SharedString, bool),
     cx: &gpui_kit::App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let label = format!("{spoken}, {}", aside.words);
-    let color = match aside.failed {
+    let color = match bad {
         true => theme.danger,
         false => theme.muted_foreground,
     };
-    let stops = stop.is_some();
-    let words = div()
-        .text_size(theme::SMALL)
-        .text_color(color)
-        .when(stops, |this| {
-            this.group_hover("over", |this| this.invisible())
-        })
-        .child(aside.words);
-    let stop = stop.map(|stop| {
-        stop.absolute()
-            .top(px(-3.))
-            .right_0()
-            .invisible()
-            .group_hover("over", |this| this.visible())
-    });
-    h_flex()
-        .id(id)
-        .group("over")
-        .role(Role::Button)
-        .aria_label(label)
-        .tab_index(0)
-        .h(px(28.))
-        .mx(px(-8.))
-        .px(px(8.))
-        .gap(px(10.))
-        .rounded(theme.radius)
-        .border_1()
-        .border_color(transparent_black())
-        .text_size(px(13.))
-        .cursor_pointer()
-        .hover(|this| this.bg(theme.list_hover))
-        .focus_visible(|this| this.border_color(theme.ring))
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .w(px(14.))
-                .justify_center()
-                .child(icon),
-        )
+    let end = div().flex_none().text_size(theme::SMALL).text_color(color);
+    row(id, format!("{spoken}, {words}"), cx)
+        .child(lane(theme::icon(icon, cx)))
         .child(div().flex_1().min_w_0().child(name))
-        .child(
-            div()
-                .relative()
-                .flex()
-                .flex_none()
-                .min_w(px(40.))
-                .justify_end()
-                .child(words)
-                .children(stop),
-        )
+        .child(end.child(words))
 }
 
 /// What the row of one being stopped says, between the click and its end.
-fn stopping_told() -> subagents::Told {
-    subagents::Told {
+fn stopping_told() -> Told {
+    Told {
         words: "Stopping…".into(),
         code: None,
         failed: false,
+    }
+}
+
+/// The sign of how a command stands. One left running is on, which is no work
+/// to wait for.
+fn sign(state: &State, cx: &gpui_kit::App) -> AnyElement {
+    match state {
+        State::Working => theme::dot(cx.theme().foreground).into_any_element(),
+        state => subagents::glyph(state, cx),
     }
 }
 
@@ -1916,95 +1720,160 @@ fn plan_left(steps: Option<&[plan::Step]>) -> Option<&[plan::Step]> {
     left.then_some(steps)
 }
 
-/// A section of the panel, with a title and what it counts.
-fn section(title: Option<&'static str>, aside: Option<AnyElement>, cx: &gpui_kit::App) -> Div {
-    let theme = cx.theme();
-    v_flex()
-        .px(px(18.))
-        .pt(px(12.))
-        .pb(px(10.))
-        .border_b_1()
-        .border_color(theme.border)
-        .children(title.map(|title| {
-            h_flex()
-                .h(px(24.))
-                .mb(px(2.))
-                .justify_between()
-                .text_size(theme::SMALL)
-                .text_color(theme.muted_foreground)
-                .child(title)
-                .children(aside)
-        }))
+/// How many of `steps` are done.
+fn done(steps: &[plan::Step]) -> usize {
+    let done = |step: &&plan::Step| step.status == plan::Status::Completed;
+    steps.iter().filter(done).count()
 }
 
-/// A line of a section: an icon, and what it says.
-fn item(
-    icon: impl IntoElement,
-    text: impl Into<SharedString>,
+/// The steps of a plan, one under the other on a line, which is brighter as
+/// far as they are done.
+fn way(steps: &[plan::Step], cx: &gpui_kit::App) -> Div {
+    let theme = cx.theme();
+    let (ink, quiet) = (theme.foreground, theme.muted_foreground);
+    let last = steps.len().saturating_sub(1);
+    let rows = steps.iter().enumerate().map(|(at, step)| {
+        let (mark, color, on) = match step.status {
+            plan::Status::Completed => {
+                let mark = theme::icon(IconName::Check, cx);
+                (mark, quiet, quiet.opacity(0.5))
+            }
+            plan::Status::InProgress => {
+                let mark = theme::icon(Extra::CircleDot, cx);
+                (mark.text_color(ink), ink, theme.border)
+            }
+            plan::Status::Pending => (theme::icon(Extra::Circle, cx), quiet, theme.border),
+        };
+        let line = (at < last).then(|| {
+            div()
+                .absolute()
+                .left(MARK / 2. - px(0.5))
+                .top(px(18.))
+                .bottom(px(-2.))
+                .w_px()
+                .bg(on)
+        });
+        div()
+            .relative()
+            .flex()
+            .items_start()
+            .gap(GAP)
+            .when(at < last, |this| this.pb(px(6.)))
+            .text_color(color)
+            .children(line)
+            .child(lane(mark))
+            .child(div().flex_1().min_w_0().child(visible(&step.step)))
+    });
+    v_flex().text_sm().line_height(px(20.)).children(rows)
+}
+
+/// A section of the panel: what it is called, and at the right what it counts.
+fn section(title: &'static str, aside: Option<AnyElement>, cx: &gpui_kit::App) -> Div {
+    v_flex().child(
+        h_flex()
+            .h(px(24.))
+            .mb(px(2.))
+            .gap(px(12.))
+            .justify_between()
+            .child(theme::label(title, cx))
+            .children(aside.map(|aside| theme::note(cx).flex_none().child(aside))),
+    )
+}
+
+/// A line of a section that only tells: an icon, and what it says.
+fn item(icon: impl Into<Icon>, text: impl Into<SharedString>, cx: &gpui_kit::App) -> Div {
+    h_flex()
+        .h(px(26.))
+        .gap(GAP)
+        .text_sm()
+        .text_color(cx.theme().sidebar_foreground)
+        .child(lane(theme::icon(icon, cx)))
+        .child(div().flex_1().min_w_0().truncate().child(text.into()))
+}
+
+/// A row that opens what it stands for, `label` saying it aloud.
+fn row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
     cx: &gpui_kit::App,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let text: SharedString = text.into();
-    h_flex()
-        .id(SharedString::from(format!("item-{text}")))
-        .h(px(27.))
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.into())
+        .tab_index(0)
+        .flex()
+        .items_start()
         .mx(px(-8.))
-        .px(px(8.))
-        .gap(px(10.))
+        .px(px(7.))
+        .py(px(4.))
+        .gap(GAP)
         .rounded(theme.radius)
-        .text_size(px(13.))
+        .border_1()
+        .border_color(transparent_black())
+        .text_sm()
+        .line_height(px(20.))
         .text_color(theme.sidebar_foreground)
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .w(px(14.))
-                .justify_center()
-                .child(icon),
-        )
-        .when(!text.is_empty(), |this| {
-            this.child(div().flex_1().min_w_0().truncate().child(text))
-        })
+        .hover(|this| this.bg(theme.list_hover))
+        .focus_visible(|this| this.border_color(theme.ring))
 }
 
-/// A subagent's steps as they went over time: grey, the one at work white
-/// and those that failed a muted red, over a hairline. Kept as high when
-/// there are none yet.
-fn strip(marks: &[Mark], line: bool, cx: &gpui_kit::App) -> Div {
-    let theme = cx.theme();
-    let marks = marks.iter().map(|mark| {
-        let color = match mark.how {
-            Look::Over => theme.muted_foreground.opacity(0.5),
-            Look::Now => theme.foreground,
-            Look::Failed => theme.danger.opacity(0.55),
-        };
-        div()
-            .absolute()
-            .top(px(3.))
-            .h(px(4.))
-            .min_w(px(2.))
-            .rounded(px(2.))
-            .left(relative(mark.from))
-            .w(relative(mark.width))
-            .bg(color)
-    });
+/// Where the mark of a row is: in the middle of its first line.
+fn lane(mark: impl IntoElement) -> Div {
     div()
-        .relative()
-        .w_full()
-        .h(px(10.))
-        .mt(px(2.))
-        .when(line, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(4.5))
-                    .h_px()
-                    .bg(theme.border),
-            )
-        })
-        .children(marks)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(MARK)
+        .h(px(20.))
+        .child(mark)
+}
+
+/// What a row says of one that works, or did since the last message: what it
+/// is called, brighter while it is `live`, with `stop` as long as it can be
+/// stopped alone. Under that is how it stands, with which model if that is
+/// worth saying, and for how long.
+fn lines(
+    (name, live): (Div, bool),
+    stop: Option<Button>,
+    told: &Told,
+    model: Option<Div>,
+    took: Option<String>,
+    cx: &gpui_kit::App,
+) -> Div {
+    let took = took.map(|took| div().flex_none().min_w(px(36.)).text_right().child(took));
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(
+            h_flex()
+                .h(px(20.))
+                .gap(px(8.))
+                .when(live, |this| this.text_color(cx.theme().foreground))
+                .child(name.flex_1().min_w_0().truncate())
+                .children(stop.map(|stop| div().flex_none().mr(px(-5.)).child(stop))),
+        )
+        .child(
+            theme::note(cx)
+                .flex()
+                .items_center()
+                .h(px(18.))
+                .line_height(px(18.))
+                .gap(px(8.))
+                .child(subagents::told(told, cx).flex_1())
+                .children(model.map(|model| model.flex_none().max_w(relative(0.45))))
+                .children(took),
+        )
+}
+
+/// The sign that something opens in its place, and whether it is.
+pub(crate) fn chevron(open: bool) -> IconName {
+    match open {
+        true => IconName::ChevronDown,
+        false => IconName::ChevronRight,
+    }
 }
 
 #[cfg(test)]
@@ -2035,20 +1904,21 @@ mod tests {
     #[test]
     fn the_panel_takes_only_the_room_the_conversation_can_spare() {
         // Wide: all of it, and the conversation keeps its whole width.
-        assert_eq!(fit(1440., 248., 400.), Fit::Beside(400.));
-        assert!(by_itself(1440., 248., 400.));
+        assert_eq!(fit(1182., 400.), Fit::Beside(400.));
+        assert!(by_itself(1182., 400.));
         // As the window opens: beside it, but not by itself.
-        assert_eq!(fit(1180., 248., 400.), Fit::Beside(400.));
-        assert!(!by_itself(1180., 248., 400.));
+        assert_eq!(fit(922., 400.), Fit::Beside(400.));
+        assert!(!by_itself(922., 400.));
         // Narrower than asked, down to its least.
-        assert_eq!(fit(1100., 248., 440.), Fit::Beside(392.));
+        assert_eq!(fit(842., 440.), Fit::Beside(382.));
         // No room beside the sidebar: opening it hides that.
-        assert_eq!(fit(1000., 248., 400.), Fit::Instead);
-        assert!(hides_sidebar(1000., 400.));
-        assert_eq!(fit(1000., 0., 400.), Fit::Beside(400.));
-        assert!(!hides_sidebar(1180., 400.), "there is room");
+        assert_eq!(fit(742., 400.), Fit::Instead);
+        assert_eq!(fit(982., 400.), Fit::Beside(400.));
+        assert!(hides_sidebar(742., 982., 400.));
+        assert!(!hides_sidebar(922., 1162., 400.), "there is room");
         // The smallest window: it takes the conversation's place.
-        assert_eq!(fit(720., 0., 400.), Fit::Instead);
-        assert!(!hides_sidebar(720., 400.), "that would not make room");
+        assert_eq!(fit(702., 400.), Fit::Instead);
+        let hides = hides_sidebar(462., 702., 400.);
+        assert!(!hides, "that would not make room");
     }
 }

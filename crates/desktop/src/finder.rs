@@ -4,12 +4,13 @@ use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::command::{Command, CommandGroup, CommandItem, CommandState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{NewRun, folder_name};
 use crate::runs::{Listed, RunId};
 use crate::settings;
-use crate::sidebar::{ago, now, status_mark, status_words};
+use crate::sidebar::{ago, mark, now, status_words};
 use crate::theme;
 
 /// How many runs are listed at once.
@@ -62,14 +63,22 @@ fn found<'a>(runs: &'a [Listed], query: &str) -> (Vec<&'a Listed>, Vec<(Goal, &'
         (Goal::Cloud, "Cloud"),
     ];
     let places = places.into_iter().filter(|(_, name)| matches(&query, name));
-    (runs.take(MOST).collect(), places.collect())
+    (runs.collect(), places.collect())
+}
+
+/// What stands in a row after the lane of the marks.
+fn line(mark: Option<AnyElement>) -> Div {
+    let lane = h_flex().flex_none().w(px(14.)).justify_center();
+    h_flex().w_full().gap_2().child(lane.children(mark))
 }
 
 impl Render for Finder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let query = self.list.read(cx).query(cx);
-        let (runs, places) = found(&self.runs, &query);
+        let (mut runs, places) = found(&self.runs, &query);
+        let more = runs.len() > MOST;
+        runs.truncate(MOST);
         let now = now();
         let mut groups = Vec::new();
         let mut goals = Vec::new();
@@ -89,23 +98,21 @@ impl Render for Finder {
                                 Some(folder) => folder_name(folder),
                                 None => run.source.clone(),
                             };
-                            h_flex()
-                                .w_full()
-                                .gap_3()
+                            line(mark(&run, cx))
                                 .child(div().flex_1().min_w_0().truncate().child(run.title.clone()))
                                 .child(
                                     theme::note(cx)
                                         .flex_none()
-                                        .max_w(px(220.))
+                                        .w(px(140.))
                                         .truncate()
                                         .child(place),
                                 )
-                                .child(div().w(px(14.)).flex_none().children(status_mark(&run, cx)))
                                 .child(
                                     theme::note(cx)
                                         .flex_none()
-                                        .w(px(26.))
+                                        .w(px(28.))
                                         .text_right()
+                                        .whitespace_nowrap()
                                         .child(ago(run.updated_at, now)),
                                 )
                         })
@@ -134,10 +141,8 @@ impl Render for Finder {
                                 Goal::Cloud => settings::cloud_icon(),
                                 _ => Icon::new(Extra::SquarePen),
                             };
-                            h_flex()
-                                .w_full()
-                                .gap_2()
-                                .child(theme::icon(icon, cx))
+                            let icon = icon.size(px(14.)).text_color(cx.theme().muted_foreground);
+                            line(Some(icon.into_any_element()))
                                 .child(div().flex_1().child(name))
                                 .children(hint.clone())
                         })
@@ -146,12 +151,16 @@ impl Render for Finder {
         }
         let this = cx.entity().downgrade();
         let (chosen, left) = (this.clone(), this.clone());
+        // All of it is in view in the smallest window too.
+        let high = window.viewport_size().height;
+        let over = (high * 0.12).clamp(px(40.), px(96.));
+        let rest = px(if more { 100. } else { 68. });
         let command = groups.into_iter().fold(
             Command::new(&self.list)
                 .filterable(false)
                 .placeholder("Find a run by its name, folder or state")
                 .aria_label("Find a run")
-                .max_h(px(380.))
+                .max_h((high - over - rest).min(px(380.)))
                 .empty(|_, _, cx| theme::note(cx).py_6().text_center().child("No run matches"))
                 .on_query(move |_, _, cx| {
                     this.update(cx, |_, cx| cx.notify()).ok();
@@ -163,6 +172,19 @@ impl Render for Finder {
                 })
                 .on_cancel(move |_, cx| {
                     left.update(cx, |_, cx| cx.emit(Chosen(None))).ok();
+                })
+                .when(more, |this| {
+                    this.footer(|_, _, cx| {
+                        theme::note(cx)
+                            .pl_3()
+                            .pr_2()
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(format!(
+                                "The last {MOST} are listed. Type more to find others."
+                            ))
+                    })
                 }),
             Command::group,
         );
@@ -173,7 +195,7 @@ impl Render for Finder {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(96.))
+            .pt(over)
             .bg(theme.overlay)
             .occlude()
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Chosen(None))))
@@ -190,7 +212,8 @@ impl Render for Finder {
                     .overflow_hidden()
                     // A click in the box is not one beside it.
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(command.bordered(false)),
+                    // GPUI does not cut it out of the corners of the box.
+                    .child(command.bordered(false).rounded(theme.radius_lg - px(1.))),
             )
     }
 }

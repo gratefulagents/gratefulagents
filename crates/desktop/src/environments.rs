@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 
 use api::{EnvironmentStatus, PushEnvironment};
+use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariant, ButtonVariants as _};
 use gpui_kit::component::dialog::{DialogAction, DialogClose, DialogFooter, DialogId};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
@@ -14,11 +15,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, StyledExt as _, WindowExt as _, h_flex,
     v_flex,
 };
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::cloud::{Cloud, Reach};
-use crate::theme;
+use crate::{settings, theme};
 
 const ABOUT: &str = "Set a startup script, variables and secrets for each repository. \
     The server encrypts secrets and never sends them back to this Mac.";
@@ -219,19 +219,15 @@ impl Environments {
             let wrong = this.upgrade().and_then(|this| this.read(cx).wrong.clone());
             let field = |name: &'static str, about: Option<&'static str>, cx: &App| {
                 v_flex()
-                    .pt_3()
-                    .gap_1()
+                    .pt(px(16.))
+                    .gap(px(6.))
                     .child(div().text_sm().font_medium().child(name))
-                    .children(about.map(|about| theme::note(cx).child(about)))
+                    .children(about.map(|about| theme::note(cx).line_height(px(17.)).child(about)))
             };
             let boxed = |area: &Entity<TextareaState>, name: &'static str, cx: &App| {
                 div()
-                    .p_2()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(cx.theme().input)
                     .font_family(cx.theme().mono_font_family.clone())
-                    .child(Textarea::new(area).appearance(false).aria_label(name))
+                    .child(Textarea::new(area).aria_label(name))
             };
             let (this, kept) = (this.clone(), kept.clone());
             let typed = (
@@ -272,7 +268,7 @@ impl Environments {
                 ).child(boxed(&secrets, "Secrets", cx)))
                 .children(wrong.map(|wrong| {
                     div()
-                        .pt_3()
+                        .pt(px(16.))
                         .text_sm()
                         .text_color(cx.theme().danger)
                         .child(wrong)
@@ -436,61 +432,47 @@ fn summary(status: &EnvironmentStatus) -> String {
 
 impl Render for Environments {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
         let list = match &self.kept {
-            None => theme::note(cx)
-                .child("Shown once the server answers.")
-                .into_any_element(),
-            Some(kept) if kept.is_empty() => theme::note(cx)
-                .child("All repositories use the default environment.")
-                .into_any_element(),
+            None => theme::note(cx).child("Shown once the server answers."),
+            Some(kept) if kept.is_empty() => {
+                theme::note(cx).child("All repositories use the default environment.")
+            }
             Some(kept) => {
                 let rows = kept.iter().enumerate().map(|(at, status)| {
                     let (change, forget) = (status.clone(), status.repo.clone());
-                    h_flex()
-                        .w_full()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .gap_3()
-                        .items_start()
-                        .when(at > 0, |row| row.border_t_1().border_color(theme.border))
+                    let name = status.repo.trim_start_matches("https://").to_owned();
+                    settings::row()
+                        .child(settings::lane(theme::icon(Extra::FolderGit2, cx)))
+                        .child(settings::words(name.clone(), summary(status), cx))
                         .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(theme::mono(cx).child(status.repo.clone()))
-                                .child(theme::note(cx).child(summary(status))),
-                        )
-                        .child(
-                            Button::new(("change-environment", at))
-                                .small()
-                                .outline()
-                                .label("Change…")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open(Some(change.clone()), window, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new(("forget-environment", at))
-                                .small()
-                                .ghost()
-                                .label("Forget")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.ask_forget(forget.clone(), window, cx);
-                                })),
+                            h_flex()
+                                .flex_none()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new(("forget-environment", at))
+                                        .small()
+                                        .ghost()
+                                        .label("Forget…")
+                                        .accessibility_label(format!("Forget {name}"))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.ask_forget(forget.clone(), window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("change-environment", at))
+                                        .small()
+                                        .outline()
+                                        .label("Change…")
+                                        .accessibility_label(format!("Change {name}"))
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open(Some(change.clone()), window, cx);
+                                        })),
+                                ),
                         )
                 });
-                v_flex()
-                    .w_full()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .bg(theme.sidebar)
-                    .children(rows)
-                    .into_any_element()
+                settings::rows(rows, cx)
             }
         };
         let error = self.error.clone().map(|error| {
@@ -500,26 +482,15 @@ impl Render for Environments {
             });
             theme::problem("environment-error", error, close, cx)
         });
-        v_flex()
-            .gap_3()
-            .child(
-                v_flex()
-                    .gap(px(6.))
-                    .child(div().text_sm().font_medium().child("Repositories"))
-                    .child(theme::note(cx).max_w(px(620.)).child(ABOUT)),
-            )
+        let add = Button::new("add-environment")
+            .small()
+            .outline()
+            .label("Add a repository…")
+            .disabled(self.kept.is_none() || self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx)));
+        settings::section("Repositories", ABOUT, Some(add), cx)
             .children(error)
             .child(list)
-            .child(
-                h_flex().child(
-                    Button::new("add-environment")
-                        .small()
-                        .outline()
-                        .label("Add a repository…")
-                        .disabled(self.kept.is_none() || self.busy)
-                        .on_click(cx.listener(|this, _, window, cx| this.open(None, window, cx))),
-                ),
-            )
     }
 }
 

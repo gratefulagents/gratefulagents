@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use gpui_kit::component::Disableable as _;
 use service::catalog::{Listing, Preview, Source};
 
 use super::*;
@@ -11,10 +10,13 @@ use super::*;
 pub(super) struct Discover {
     results: Vec<Listing>,
     message: Option<SharedString>,
+    /// There was no answer, so it is worth another try.
+    failed: bool,
     search: Option<Task<()>>,
     download: Option<Task<()>>,
     review: Option<Review>,
     saving: bool,
+    scroll: ScrollHandle,
 }
 
 impl Default for Discover {
@@ -22,10 +24,12 @@ impl Default for Discover {
         Self {
             results: catalog::featured(),
             message: None,
+            failed: false,
             search: None,
             download: None,
             review: None,
             saving: false,
+            scroll: ScrollHandle::new(),
         }
     }
 }
@@ -67,6 +71,15 @@ fn changes(
         .collect()
 }
 
+/// Why skills.sh or GitHub gave no answer. How the network says it is no help.
+fn told(error: &anyhow::Error) -> SharedString {
+    let why: Vec<_> = error.chain().map(ToString::to_string).collect();
+    match why.iter().any(|why| why.contains("error sending request")) {
+        true => "Couldn’t reach skills.sh. Check your connection, then try again.".into(),
+        false => why.join(" ").into(),
+    }
+}
+
 impl PluginsPage {
     pub(super) fn reload_skills(&mut self) {
         self.skills = catalog::installed(&self.service.skills_dir());
@@ -79,7 +92,6 @@ impl PluginsPage {
 
     pub(super) fn skill_changed(&mut self, result: anyhow::Result<()>, cx: &mut Context<Self>) {
         self.error = result.err().map(|err| format!("{err:#}").into());
-        self.removing = None;
         self.reload_skills();
         if self.error.is_none() && self.cloud.state().borrow().server.is_some() {
             let cloud = self.cloud.clone();
@@ -112,6 +124,7 @@ impl PluginsPage {
         }
         let query = self.search.read(cx).value().trim().to_owned();
         self.discover.message = None;
+        self.discover.failed = false;
         self.discover.results.clear();
         if query.is_empty() {
             self.discover.results = catalog::featured();
@@ -141,11 +154,13 @@ impl PluginsPage {
                     discover.search = None;
                     match result {
                         Ok(results) if results.is_empty() => {
-                            discover.message =
-                                Some("No matching GitHub skills on skills.sh.".into())
+                            discover.message = Some("No skills on skills.sh match that.".into())
                         }
                         Ok(results) => discover.results = results,
-                        Err(err) => discover.message = Some(format!("{err:#}").into()),
+                        Err(error) => {
+                            discover.message = Some(told(&error));
+                            discover.failed = true;
+                        }
                     }
                     cx.notify();
                 })
@@ -173,7 +188,7 @@ impl PluginsPage {
         cx: &mut Context<Self>,
     ) {
         self.error = None;
-        self.removing = None;
+        self.discover.scroll.set_offset(Point::default());
         let work = tokio::spawn(async move {
             let preview = catalog::preview(source).await?;
             let project = update.as_ref().is_some_and(|(_, project)| *project);
@@ -202,7 +217,7 @@ impl PluginsPage {
                 this.discover.download = None;
                 match result {
                     Ok(review) => this.discover.review = Some(review),
-                    Err(err) => this.error = Some(format!("{err:#}").into()),
+                    Err(error) => this.error = Some(told(&error)),
                 }
                 cx.notify();
             })
@@ -244,178 +259,175 @@ impl PluginsPage {
         cx.notify();
     }
 
+    /// Skills of others, which can be read before they are installed.
     pub(super) fn render_discover(&self, cx: &Context<Self>) -> Div {
         let discover = &self.discover;
-        let featured = self.search.read(cx).value().trim().is_empty();
         let rows = discover.results.iter().enumerate().map(|(at, result)| {
             let source = result.source.clone();
-            let installed = self
-                .skills
-                .iter()
-                .chain(&self.project_skills)
-                .any(|item| item.source.as_ref() == Some(&source));
-            let words = words(
-                source.name().to_owned().into(),
-                div()
-                    .truncate()
-                    .child(source.repo().to_owned())
-                    .into_any_element(),
-                result.about.clone(),
-                cx,
-            );
+            let mut all = self.skills.iter().chain(&self.project_skills);
+            let have = all.any(|item| item.source.as_ref() == Some(&source));
+            let have = have.then(|| state("Installed", cx));
+            let repo = beside(source.repo().to_owned(), cx).into_any_element();
+            let (name, about) = (source.name().to_owned(), result.about.clone());
             let preview = Button::new(("preview", at))
                 .small()
                 .outline()
-                .label(if installed { "Installed" } else { "Preview" })
+                .label("Preview")
                 .accessibility_label(format!("Preview {} from {}", source.name(), source.repo()))
                 .on_click(cx.listener(move |this, _, _, cx| this.review(source.clone(), None, cx)));
-            theme::row(
-                icon_tile(gpui_kit::assets::IconName::BookOpen, cx),
-                h_flex().gap_3().child(words).child(preview),
-                cx,
-            )
+            settings::row()
+                .child(icon_tile(Extra::BookOpen, cx))
+                .child(words(
+                    name,
+                    [repo].into_iter().chain(have),
+                    div().truncate().child(about),
+                    cx,
+                ))
+                .child(preview.flex_none())
         });
-        v_flex()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().text_sm().font_semibold().child(if featured {
-                        "Featured skills"
-                    } else {
-                        "Discover"
-                    }))
-                    .child(
-                        Button::new("skills-sh")
-                            .small()
-                            .link()
-                            .label("skills.sh ↗")
-                            .on_click(|_, _, cx| cx.open_url("https://skills.sh/")),
-                    ),
-            )
-            .when(discover.search.is_some(), |view| {
-                view.child(
-                    h_flex()
-                        .pt_2()
-                        .gap_2()
-                        .child(Spinner::new().xsmall())
-                        .child(theme::note(cx).child("Searching skills.sh…")),
-                )
+        let title = match self.search.read(cx).value().trim().is_empty() {
+            true => "Featured skills",
+            false => "On skills.sh",
+        };
+        let site = Button::new("skills-sh")
+            .small()
+            .ghost()
+            // So that its text ends where the card under it does.
+            .mr(px(-8.))
+            .text_color(cx.theme().muted_foreground)
+            .icon(theme::icon(IconName::ExternalLink, cx))
+            .label("Open skills.sh")
+            .on_click(|_, _, cx| cx.open_url("https://skills.sh/"));
+        let message = discover.message.clone().map(|message| {
+            let again = discover.failed.then(|| {
+                Button::new("search-again")
+                    .small()
+                    .outline()
+                    .label("Try again")
+                    .on_click(cx.listener(|this, _, _, cx| this.search_skills(cx)))
+            });
+            v_flex()
+                .gap(px(8.))
+                .child(theme::note(cx).line_height(px(17.)).child(message))
+                .children(again.map(|again| h_flex().child(again)))
+        });
+        let searching = discover.search.is_some();
+        settings::section(title, "", Some(site), cx)
+            .when(searching, |part| {
+                part.child(theme::note(cx).child(waits("Searching skills.sh…")))
             })
-            .children(
-                discover
-                    .message
-                    .clone()
-                    .map(|message| theme::note(cx).pt_2().child(message)),
-            )
-            .children(rows)
+            .children(message)
+            .when(!discover.results.is_empty(), |part| {
+                part.child(settings::rows(rows, cx))
+            })
     }
 
-    pub(super) fn render_review(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// All there is in a skill, before it is installed or updated.
+    pub(super) fn render_review(&self, cx: &Context<Self>) -> Option<Div> {
         let discover = &self.discover;
         if discover.review.is_none() && discover.download.is_none() {
             return None;
         }
-        let (page, parts) = theme::page("skill-preview");
         let back = Button::new("back-to-skills")
             .small()
             .ghost()
-            .label("‹ Back to Plugins")
+            .text_color(cx.theme().muted_foreground)
+            .icon(theme::icon(IconName::ChevronLeft, cx))
+            .label("Plugins")
+            .accessibility_label("Back to Plugins")
             .disabled(discover.saving)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.discover.download = None;
                 this.discover.review = None;
                 cx.notify();
             }));
-        let parts = parts.child(h_flex().child(back));
-        if discover.download.is_some() {
-            return Some(
-                page.child(
-                    parts.child(
-                        h_flex()
-                            .gap_2()
-                            .child(Spinner::new().small())
-                            .child("Checking the download against GitHub…"),
-                    ),
-                )
-                .into_any_element(),
-            );
-        }
-        let review = discover.review.as_ref()?;
+        let parts = settings::column()
+            .pb(px(40.))
+            .gap(px(20.))
+            .child(h_flex().mx(px(-8.)).child(back));
+        let page = |parts: Div| {
+            let parts = settings::scroll("skill-preview", &discover.scroll, parts);
+            v_flex()
+                .size_full()
+                .child(div().flex_1().min_h_0().child(parts))
+        };
+        let Some(review) = discover.review.as_ref() else {
+            let waits = waits("Checking the download against GitHub…");
+            return Some(page(parts.child(theme::note(cx).child(waits))));
+        };
         let source = review.preview.source();
-        let updating = review.old.is_some();
-        let preview = review.preview.files();
-        let count = preview.len();
-        let url = source.url();
+        let files = review.preview.files();
+        let about = skills::description(&files["SKILL.md"]).unwrap_or_default();
+        let link = |id: &'static str, name: String, url: String| {
+            Button::new(id)
+                .small()
+                .outline()
+                .icon(theme::icon(IconName::ExternalLink, cx))
+                .label(name)
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        };
         let github = format!("https://github.com/{}", source.repo());
-        let head = v_flex()
-            .gap_1()
-            .child(
-                div()
-                    .text_xl()
-                    .font_semibold()
-                    .child(source.name().to_owned()),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("open-repo")
-                            .small()
-                            .link()
-                            .label(format!("{} ↗", source.repo()))
-                            .on_click(move |_, _, cx| cx.open_url(&github)),
-                    )
-                    .child(theme::note(cx).child(format!(
-                        "{} · {count} {}",
-                        review.preview.version(),
-                        if count == 1 { "file" } else { "files" }
-                    )))
-                    .child(
-                        Button::new("open-skill")
-                            .small()
-                            .link()
-                            .label("skills.sh ↗")
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    ),
-            )
-            .child(
-                div()
-                    .pt_2()
-                    .text_sm()
-                    .child(skills::description(&preview["SKILL.md"]).unwrap_or_default()),
-            );
-        let files = if review.comparing {
-            &review.changes
-        } else {
-            preview
+        let version = format!(
+            "Version {}, {}",
+            review.preview.version(),
+            match files.len() {
+                1 => "1 file".into(),
+                many => format!("{many} files"),
+            }
+        );
+        let links = h_flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(link("open-repo", source.repo().into(), github))
+            .child(link("open-skill", "skills.sh".into(), source.url()))
+            .child(theme::note(cx).child(version));
+        let title = settings::title(source.name().to_owned(), about, None, cx);
+        let parts = parts
+            .child(title)
+            .child(links)
+            .child(self.render_files(review, cx));
+        Some(page(parts).child(settings::footer(self.render_install(review, cx), cx)))
+    }
+
+    /// The files of a skill, or what an update changes in them.
+    fn render_files(&self, review: &Review, cx: &Context<Self>) -> Div {
+        let theme = cx.theme();
+        let files = match review.comparing {
+            true => &review.changes,
+            false => review.preview.files(),
         };
         let mut paths: Vec<_> = files.keys().collect();
         paths.sort_by_key(|path| path.as_str() != "SKILL.md");
         let list = v_flex()
             .id("skill-files")
-            .gap_1()
+            .flex_none()
             .w(px(190.))
             .max_h(px(342.))
             .overflow_y_scroll()
-            .children(paths.into_iter().enumerate().map(|(at, name)| {
-                let name = name.clone();
-                let selected = review.file == name;
+            .gap(px(2.))
+            .children(paths.into_iter().enumerate().map(|(at, path)| {
+                let path = path.clone();
+                let name = settings::file(&path, cx);
+                let chosen = review.file == path;
                 div()
                     .id(("skill-file", at))
                     .role(Role::Button)
-                    .aria_label(name.clone())
+                    .aria_label(path.clone())
                     .tab_index(0)
-                    .px_2()
-                    .py_1()
-                    .rounded(cx.theme().radius)
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(selected, |row| row.bg(cx.theme().muted).font_medium())
-                    .hover(|row| row.bg(cx.theme().muted))
-                    .child(theme::unbroken(&name))
+                    .px(px(7.))
+                    .py(px(3.))
+                    .rounded(theme.radius)
+                    .border_1()
+                    .border_color(transparent_black())
+                    .focus_visible(|row| row.border_color(theme.ring))
+                    .map(|row| match chosen {
+                        true => row.bg(theme.list_active),
+                        false => row.hover(|row| row.bg(theme.list_hover)),
+                    })
+                    .child(name)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(review) = &mut this.discover.review {
-                            review.file = name.clone();
+                            review.file = path.clone();
                             cx.notify();
                         }
                     }))
@@ -436,48 +448,35 @@ impl PluginsPage {
                     cx.notify();
                 }
             }));
-        let content = v_flex()
-            .gap_2()
-            .when(!review.changes.is_empty(), |view| {
-                view.child(h_flex().child(mode))
+        let text = theme::block(
+            SharedString::from(format!("preview-{}-{}", review.comparing, review.file)),
+            visible(&files[&review.file]).into(),
+            px(340.),
+            cx,
+        );
+        v_flex()
+            .gap(px(12.))
+            .when(!review.changes.is_empty(), |parts| {
+                parts.child(h_flex().child(mode))
             })
             .child(
                 h_flex()
+                    .flex_wrap()
                     .items_start()
-                    .gap_2()
-                    .when(files.len() > 1, |view| view.child(list))
-                    .child(
-                        v_flex()
-                            .min_w_0()
-                            .flex_1()
-                            .gap_1()
-                            .child(theme::note(cx).child(review.file.clone()))
-                            .child(theme::block(
-                                SharedString::from(format!(
-                                    "preview-{}-{}",
-                                    review.comparing, review.file
-                                )),
-                                visible(&files[&review.file]).into(),
-                                px(320.),
-                                cx,
-                            )),
-                    ),
-            );
-        let scope = TabBar::new("install-for")
-            .segmented()
-            .selected_index(usize::from(review.project))
-            .child(Tab::new().label("For me"))
-            .child(Tab::new().label("This project"))
-            .on_click(cx.listener(|this, at: &usize, _, cx| {
-                if let Some(review) = &mut this.discover.review {
-                    review.project = *at == 1;
-                    cx.notify();
-                }
-            }));
-        let installed = if review.project {
-            &self.project_skills
-        } else {
-            &self.skills
+                    .gap(px(12.))
+                    .when(files.len() > 1, |parts| parts.child(list))
+                    .child(div().flex_1().min_w(px(280.)).child(text)),
+            )
+    }
+
+    /// Whom to install it for, and what that does.
+    fn render_install(&self, review: &Review, cx: &Context<Self>) -> Div {
+        let saving = self.discover.saving;
+        let source = review.preview.source();
+        let updating = review.old.is_some();
+        let installed = match review.project {
+            true => &self.project_skills,
+            false => &self.skills,
         };
         let conflict = installed
             .iter()
@@ -496,24 +495,52 @@ impl PluginsPage {
             ),
             _ => "Available in all your projects, including cloud runs when connected.".to_owned(),
         };
-        let available = if updating {
-            !review.changes.is_empty()
-        } else {
-            conflict.is_none()
+        let can = match updating {
+            true => !review.changes.is_empty(),
+            false => conflict.is_none(),
         };
-        let footer = v_flex().gap_2()
-            .child(div().text_sm().child("Only install instructions you trust. Nothing runs during installation, and the skill gets no extra permissions."))
-            .child(h_flex().gap_3()
-                .when(!updating && self.skill_folder.is_some() && !discover.saving, |row| row.child(scope))
-                .child(div().flex_1())
-                .child(Button::new("install-skill").primary().label(if updating { "Update skill" } else { "Install skill" })
-                    .disabled(!available || discover.saving).loading(discover.saving)
-                    .on_click(cx.listener(|this, _, window, cx| this.install(window, cx)))))
-            .child(theme::note(cx).child(note));
-        Some(
-            page.child(parts.child(head).child(content).child(footer))
-                .into_any_element(),
-        )
+        let scope = TabBar::new("install-for")
+            .segmented()
+            .selected_index(usize::from(review.project))
+            .child(Tab::new().label("For me"))
+            .child(Tab::new().label("This project"))
+            .on_click(cx.listener(|this, at: &usize, _, cx| {
+                if let Some(review) = &mut this.discover.review {
+                    review.project = *at == 1;
+                    cx.notify();
+                }
+            }));
+        let install = Button::new("install-skill")
+            .primary()
+            .label(if updating {
+                "Update skill"
+            } else {
+                "Install skill"
+            })
+            .disabled(!can || saving)
+            .loading(saving)
+            .on_click(cx.listener(|this, _, window, cx| this.install(window, cx)));
+        v_flex()
+            .gap(px(10.))
+            .child(div().text_sm().line_height(px(20.)).child(
+                "Only install instructions you trust. Nothing runs during installation, and the \
+                 skill gets no extra permissions.",
+            ))
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .when(!updating && self.skill_folder.is_some() && !saving, |row| {
+                        row.child(scope)
+                    })
+                    .child(
+                        theme::note(cx)
+                            .flex_1()
+                            .min_w_0()
+                            .line_height(px(17.))
+                            .child(note),
+                    )
+                    .child(install),
+            )
     }
 }
 

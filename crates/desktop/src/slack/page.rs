@@ -4,9 +4,9 @@ use api::slack::{Channel, Config, Status};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, h_flex, v_flex,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use super::{Integrations, OpenCloud, Reply, Snapshot, Target};
@@ -27,11 +27,12 @@ impl Integrations {
     }
 
     fn state(&self, place: Place, snapshot: &Snapshot, cx: &App) -> (Hsla, &'static str) {
-        let quiet = cx.theme().muted_foreground;
+        let theme = cx.theme();
+        let quiet = theme.muted_foreground;
         if place == Place::Cloud {
             match (&self.state.server, &self.state.reach) {
                 (None, _) => return (quiet, "Needs a server"),
-                (_, Reach::Refused(_)) => return (quiet, "Server refused this Mac"),
+                (_, Reach::Refused(_)) => return (theme.warning, "Server refused this Mac"),
                 (_, Reach::Away(_)) => return (quiet, "Server not answering"),
                 _ => {}
             }
@@ -40,71 +41,60 @@ impl Integrations {
             _ if snapshot.error.is_some() => (quiet, "Status unavailable"),
             None => (quiet, "Checking…"),
             Some(status) if status.config.is_none() => (quiet, "Not connected"),
-            Some(status) if status.needs_tokens => (cx.theme().warning, "Needs tokens"),
-            Some(status) if status.connected => (cx.theme().success, "Connected"),
-            Some(_) => (cx.theme().warning, "Waiting for Slack…"),
+            Some(status) if status.needs_tokens => (theme.warning, "Needs tokens"),
+            Some(status) if status.connected => (theme.success, "Connected"),
+            Some(_) => (quiet, "Waiting for Slack…"),
         }
     }
 
     fn places(&self, cx: &Cx) -> Div {
+        let hover = cx.theme().list_hover;
         let row = |place, id: &'static str, name: &'static str, about: &'static str| {
             let snapshot = match place {
                 Place::Here => &self.mac,
                 Place::Cloud => &self.cloud,
             };
             let (color, state) = self.state(place, snapshot, cx);
+            let radio = Radio::new(id)
+                .accessibility_label(format!("{name}, {state}"))
+                .checked(self.selected == Some(place))
+                .disabled(self.busy)
+                .on_change(cx.listener(move |this, _, window, cx| this.choose(place, window, cx)));
+            let state = h_flex()
+                .self_start()
+                .flex_none()
+                .h(px(20.))
+                .gap(px(8.))
+                .child(theme::dot(color))
+                .child(theme::note(cx).child(state));
             // Long text does not shrink inside the radio itself.
-            h_flex()
+            let whole = div()
                 .id(name)
-                .items_start()
-                .gap(px(10.))
-                .px(px(14.))
-                .py(px(11.))
-                .on_click(cx.listener(move |this, _, window, cx| this.choose(place, window, cx)))
-                .child(
-                    Radio::new(id)
-                        .mt(px(3.))
-                        .accessibility_label(format!("{name}, {state}"))
-                        .checked(self.selected == Some(place))
-                        .disabled(self.busy)
-                        .on_change(
-                            cx.listener(move |this, _, window, cx| this.choose(place, window, cx)),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap(px(3.))
-                        .child(
-                            h_flex()
-                                .gap(px(7.))
-                                .child(div().flex_1().text_sm().font_medium().child(name))
-                                .child(theme::dot(color))
-                                .child(theme::note(cx).child(state)),
-                        )
-                        .child(theme::note(cx).line_height(px(17.)).child(about)),
-                )
+                .absolute()
+                .inset(px(3.))
+                .rounded(cx.theme().radius)
+                .when(!self.busy, |whole| whole.hover(|whole| whole.bg(hover)))
+                .on_click(cx.listener(move |this, _, window, cx| this.choose(place, window, cx)));
+            div().relative().w_full().child(whole).child(
+                settings::row()
+                    .child(settings::lane(radio))
+                    .child(settings::words(name, about, cx))
+                    .child(state),
+            )
         };
-        v_flex()
-            .w_full()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(cx.theme().sidebar)
-            .child(row(
-                Place::Here,
-                "slack-mac",
-                "This Mac",
-                "Works while this Mac is awake. Only you can use it.",
-            ))
-            .child(div().h_px().bg(cx.theme().border))
-            .child(row(
-                Place::Cloud,
-                "slack-cloud",
-                "Cloud",
-                "Works even while this Mac sleeps.",
-            ))
+        let mac = row(
+            Place::Here,
+            "slack-mac",
+            "This Mac",
+            "Works while this Mac is awake. Only you can use it.",
+        );
+        let cloud = row(
+            Place::Cloud,
+            "slack-cloud",
+            "Cloud",
+            "Works even while this Mac sleeps.",
+        );
+        settings::rows([mac, cloud], cx)
     }
 
     /// What stands between the user and a cloud connection.
@@ -123,74 +113,86 @@ impl Integrations {
                 None,
             ),
         };
+        let open = button.map(|label| {
+            Button::new("open-cloud")
+                .small()
+                .primary()
+                .label(label)
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenCloud)))
+        });
         v_flex()
-            .gap_3()
+            .items_start()
+            .gap(px(12.))
             .child(words(why))
-            .children(button.map(|label| {
-                h_flex().child(
-                    Button::new("open-cloud")
-                        .small()
-                        .primary()
-                        .label(label)
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenCloud))),
-                )
-            }))
+            .children(open)
     }
 
     fn unconnected(&self, cx: &Cx) -> Div {
-        v_flex()
-            .gap(px(22.))
-            .child(
-                v_flex()
-                    .gap_3()
-                    .child(words(
-                        "Create a Slack app from a link and paste its two tokens here. You don’t need a public address or a repository."
-                    ))
-                    .child(
-                        h_flex().child(
-                            Button::new("setup-slack")
-                                .small()
-                                .primary()
-                                .label("Connect Slack")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx))),
-                        ),
-                    ),
-            )
-            .child(example(cx))
+        let connect = Button::new("setup-slack")
+            .small()
+            .primary()
+            .label("Connect Slack…")
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)));
+        let first = v_flex()
+            .items_start()
+            .gap(px(12.))
+            .child(words(
+                "Create a Slack app from a link and paste its two tokens here. You don’t need a \
+                 public address or a repository.",
+            ))
+            .child(connect);
+        v_flex().gap(px(28.)).child(first).child(example(cx))
     }
 
-    fn connected(&self, status: &Status, config: &Config, cx: &Cx) -> Div {
+    fn connected(&self, status: &Status, config: &Config, said: Option<Div>, cx: &Cx) -> Div {
         if let Some(form) = &self.personal {
-            return form.render(status, self.place(), cx);
+            return form.render(status, self.place(), said, cx);
         }
-        let mut parts = v_flex().gap_4();
-        if status.needs_tokens {
-            parts = parts.child(words(
-                "This Mac can’t read the saved Slack tokens. Disconnect Slack, then connect it again. Disconnecting drops waiting requests but keeps your runs.",
-            ));
+        let theme = cx.theme();
+        let remark = |color: Hsla, text: &'static str| {
+            settings::row()
+                .child(settings::lane(theme::dot(color)))
+                .child(words(text).flex_1().min_w_0())
+        };
+        let trouble = if status.needs_tokens {
+            Some(remark(
+                theme.warning,
+                "This Mac can’t read the saved Slack tokens. Disconnect Slack, then connect it \
+                 again. Disconnecting drops waiting requests but keeps your runs.",
+            ))
         } else if !status.connected {
-            parts = parts.child(words(
+            Some(remark(
+                theme.muted_foreground,
                 "This takes a few seconds. If it goes on, check the connection to see why.",
-            ));
-        }
-        if status.managed {
-            parts = parts.child(words(
+            ))
+        } else {
+            None
+        };
+        let managed = status.managed.then(|| {
+            remark(
+                theme.muted_foreground,
                 "Your server’s deployment manages this connection. Change it there.",
-            ));
-        }
+            )
+        });
+        let facts = self.facts(status, config, cx);
+        let rows = trouble.into_iter().chain(managed).chain(facts);
         let actions = if self.confirming && !status.managed {
             self.disconnecting(status.version, cx)
         } else {
             self.actions(status, config, cx)
         };
-        parts
-            .child(facts(self.place(), status, config, cx))
-            .child(actions)
-            .children(
-                (!status.managed && !status.needs_tokens && !self.confirming)
-                    .then(|| self.personal_access(status, cx)),
+        let personal = !status.managed && !status.needs_tokens;
+        v_flex()
+            .gap(px(28.))
+            .child(
+                v_flex()
+                    .gap(px(12.))
+                    .child(settings::rows(rows, cx))
+                    .child(actions)
+                    .children(said),
             )
+            .children(personal.then(|| self.personal_access(status, cx)))
     }
 
     fn actions(&self, status: &Status, config: &Config, cx: &Cx) -> Div {
@@ -209,7 +211,7 @@ impl Integrations {
             Button::new("setup-slack")
                 .small()
                 .outline()
-                .label("Edit settings")
+                .label("Edit settings…")
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
         });
@@ -227,6 +229,9 @@ impl Integrations {
             Button::new("ask-disconnect-slack")
                 .small()
                 .ghost()
+                // So that its text ends where the card over it does.
+                .mr(px(-8.))
+                .text_color(cx.theme().muted_foreground)
                 .label("Disconnect…")
                 .disabled(self.busy)
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -236,51 +241,136 @@ impl Integrations {
                 }))
         });
         h_flex()
-            .gap_2()
             .flex_wrap()
+            .gap(px(8.))
             .children(slack)
             .children(edit)
             .child(test)
+            .child(div().flex_1())
             .children(disconnect)
     }
 
     fn disconnecting(&self, version: i64, cx: &Cx) -> Div {
+        let yes = Button::new("disconnect-slack")
+            .small()
+            .danger()
+            .label("Disconnect Slack")
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.work(window, cx, move |target| async move {
+                    match target {
+                        Target::Mac(service) => service.delete_slack(version).await,
+                        Target::Cloud(client) => client.delete_slack(version).await,
+                    }
+                    .map(Reply::Changed)
+                });
+            }));
+        let no = Button::new("keep-slack")
+            .small()
+            .ghost()
+            .label("Cancel")
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.confirming = false;
+                cx.notify();
+            }));
         v_flex()
-            .gap_3()
+            .gap(px(12.))
             .child(words(
-                "Disconnect Slack and forget its tokens and waiting requests? Runs go on, and the app stays in your workspace until you remove it there.",
+                "Disconnect Slack and forget its tokens and waiting requests? Runs go on, and the \
+                 app stays in your workspace until you remove it there.",
             ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("disconnect-slack")
-                            .small()
-                            .danger()
-                            .label("Disconnect Slack")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.work(window, cx, move |target| async move {
-                                    match target {
-                                        Target::Mac(service) => service.delete_slack(version).await,
-                                        Target::Cloud(client) => client.delete_slack(version).await,
-                                    }
-                                    .map(Reply::Changed)
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new("keep-slack")
-                            .small()
-                            .ghost()
-                            .label("Cancel")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.confirming = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(h_flex().gap(px(8.)).child(yes).child(no))
+    }
+
+    /// What it is set to, a row for each setting.
+    fn facts(&self, status: &Status, config: &Config, cx: &App) -> Vec<Div> {
+        let place = self.place();
+        let or = |name: &String, id: &String| if name.is_empty() { id } else { name }.clone();
+        let plain = |value: String| vec![(value, String::new())];
+        let many = config.repos.len() > 1;
+        let repos = config.repos.iter().enumerate().map(|(at, repo)| {
+            let own = config.channel_repos.iter().filter(|(_, own)| *own == repo);
+            let own: Vec<_> = own
+                .map(|(id, _)| channel_name(id, &status.channels))
+                .collect();
+            let about = match at {
+                _ if !many => String::new(),
+                0 => "Used by default".into(),
+                _ if own.is_empty() => String::new(),
+                _ => format!("Used in {}", own.join(", ")),
+            };
+            (repo.clone(), about)
+        });
+        let repos: Vec<_> = repos.collect();
+        let start = match config.branch.as_str() {
+            _ if repos.is_empty() => "Start in an empty folder".into(),
+            "HEAD" if place == Place::Here => "Start from your current commit".into(),
+            branch => format!("Start from {branch}"),
+        };
+        let model = self.model_name(place, &config.model, config.effort.as_deref(), cx);
+        let channels = config.channels.iter();
+        let channels = channels.map(|id| channel_name(id, &status.channels));
+        let answers: Vec<_> = std::iter::once("Your DMs".into()).chain(channels).collect();
+        let posted = match (config.channels.is_empty(), config.direct) {
+            (true, _) => "",
+            (_, true) => "Posted directly in channels",
+            (_, false) => "You review answers in channels before they are posted",
+        };
+        let teammates = match config.commanders.len() {
+            0 => None,
+            1 => Some("1 person can ask for work".to_owned()),
+            n => Some(format!("{n} people can ask for work")),
+        };
+        let repositories = match place {
+            Place::Here => "Folders",
+            Place::Cloud => "Repositories",
+        };
+        let workspace = plain(or(&status.workspace, &config.team));
+        let owner = plain(or(&status.owner_name, &config.owner));
+        let answers = vec![(answers.join(", "), posted.to_owned())];
+        let drafts = plain("It asks you privately about DMs and @mentions".into());
+        [
+            Some(("Workspace", workspace)),
+            Some(("Owner", owner)),
+            (!repos.is_empty()).then_some((repositories, repos)),
+            Some(("Answers in", answers)),
+            teammates.map(|who| ("Teammates", plain(who))),
+            config.draft_runs.then_some(("Draft runs", drafts)),
+            Some(("New runs", plain(format!("{start} with {model}")))),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|(name, values)| fact(name, values, cx))
+        .collect()
+    }
+
+    /// What came of the last thing that was asked for, or what is wrong.
+    fn said(&self, cx: &Cx) -> Option<Div> {
+        let current = self.current();
+        let problem = self.problem.as_ref().or(current.error.as_ref());
+        let Some(why) = problem.filter(|_| self.available()) else {
+            let note = self.note.clone()?;
+            return Some(words(note).text_color(cx.theme().muted_foreground));
+        };
+        let again = Button::new("refresh-slack")
+            .small()
+            .outline()
+            .label("Refresh")
+            .disabled(self.busy || current.reading.is_some() || self.confirming)
+            .on_click(cx.listener(|this, _, window, cx| this.load(window, cx)));
+        Some(
+            h_flex()
+                .gap(px(12.))
+                .child(
+                    words(why.clone())
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(cx.theme().danger),
+                )
+                // There is nothing to read again about a form that is open.
+                .children(self.personal.is_none().then_some(again)),
+        )
     }
 }
 
@@ -289,39 +379,39 @@ fn example(cx: &App) -> Div {
     let theme = cx.theme();
     let person = theme::tile(cx)
         .size(px(26.))
-        .rounded(px(6.))
-        .text_size(px(12.))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .text_size(theme::SMALL)
+        .font_medium()
         .text_color(theme.muted_foreground)
         .child("A");
     let app = div().flex_none().child(theme::logo(px(26.)));
-    let message = |tile: Div, name: &'static str, said: Div| {
-        h_flex().items_start().gap(px(10.)).child(tile).child(
+    let message = |picture: Div, name: &'static str, said: Div| {
+        h_flex().items_start().gap(px(12.)).child(picture).child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap(px(3.))
-                .child(div().text_size(px(13.)).font_semibold().child(name))
+                .gap(px(2.))
+                .child(words(name).font_semibold())
                 .child(said),
         )
     };
     let step = |what: &'static str| {
         h_flex()
-            .gap_2()
-            .child(
-                Icon::new(IconName::Check)
-                    .xsmall()
-                    .text_color(theme.success),
-            )
-            .child(theme::note(cx).child(what))
+            .gap(px(8.))
+            .child(theme::icon(IconName::Check, cx).text_color(theme.success))
+            .child(theme::note(cx).line_height(px(17.)).child(what))
     };
     let button = |label: &'static str| {
         div()
-            .px(px(9.))
-            .py(px(3.))
+            .px(px(8.))
+            .py(px(2.))
             .rounded(theme.radius)
             .border_1()
             .border_color(theme.input)
             .text_size(theme::SMALL)
+            .line_height(px(17.))
             .child(label)
     };
     let steps = v_flex()
@@ -337,29 +427,26 @@ fn example(cx: &App) -> Div {
         ))
         .child(
             h_flex()
-                .gap(px(6.))
+                .gap(px(8.))
                 .flex_wrap()
                 .child(button("Review changes"))
                 .child(button("Follow up"))
                 .child(button("Run tests"))
                 .child(button("Draft PR")),
         );
+    let thread = theme::card(cx)
+        .p(px(16.))
+        .gap(px(16.))
+        .child(message(
+            person,
+            "Alex",
+            words("The sign-in test fails now and then. Can you fix it?"),
+        ))
+        .child(message(app, "gratefulagents", answer));
     v_flex()
-        .gap_3()
-        .child(theme::note(cx).child("How it looks in Slack"))
-        .child(
-            v_flex()
-                .gap_4()
-                .pl(px(14.))
-                .border_l_1()
-                .border_color(theme.border)
-                .child(message(
-                    person,
-                    "Alex",
-                    words("The sign-in test fails now and then. Can you fix it?"),
-                ))
-                .child(message(app, "gratefulagents", answer)),
-        )
+        .gap(px(8.))
+        .child(theme::label("How it looks in Slack", cx))
+        .child(thread)
 }
 
 impl Render for Integrations {
@@ -367,67 +454,51 @@ impl Render for Integrations {
         if let Some(editor) = &self.editor {
             return editor.render(self, cx);
         }
-        let current = self.current();
-        let details = match &current.status {
+        let mut said = self.said(cx);
+        let details = match &self.current().status {
             // Until the first answer it isn't known which place to show.
             _ if self.selected.is_none() => None,
             _ if !self.available() => Some(self.no_cloud(cx)),
             None => None,
             Some(status) => Some(match &status.config {
-                Some(config) => self.connected(status, config, cx),
+                // There it is said beside the button it comes from.
+                Some(config) => self.connected(status, config, said.take(), cx),
                 None => self.unconnected(cx),
             }),
         };
-        let problem = self.problem.as_ref().or(current.error.as_ref()).cloned();
-        let problem = problem.filter(|_| self.available()).map(|why| {
-            h_flex()
-                .gap_3()
-                .child(words(why).flex_1().min_w_0().text_color(cx.theme().danger))
-                .child(
-                    Button::new("refresh-slack")
-                        .small()
-                        .outline()
-                        .label("Refresh")
-                        .disabled(
-                            self.busy
-                                || current.reading.is_some()
-                                || self.confirming
-                                || self.personal.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| this.load(window, cx))),
-                )
-        });
         let parts = settings::pane(
             "Slack",
-            "Start and review runs in Slack. Sign in separately to let your runs send messages as you.",
+            "Start and review runs in Slack. Sign in separately to let your runs send messages \
+             as you.",
             None,
             cx,
         )
         .child(self.places(cx))
-        .children(problem)
-        .children(self.note.clone().map(words))
+        .children(said)
         .children(details);
         settings::scroll("integrations-scroll", &self.scroll, parts)
     }
 }
 
 pub(super) fn words(text: impl Into<SharedString>) -> Div {
-    div()
-        .text_size(px(13.))
-        .line_height(px(20.))
-        .child(text.into())
+    div().text_sm().line_height(px(20.)).child(text.into())
 }
 
-/// One setting and what it is, a line for each value.
-fn fact(name: &'static str, values: Vec<String>, cx: &App) -> Div {
-    h_flex()
+/// One setting and what it is, a line for each value and what to know of it.
+fn fact(name: &'static str, values: Vec<(String, String)>, cx: &App) -> Div {
+    let values = values.into_iter().map(|(value, about)| {
+        let about = Some(about).filter(|about| !about.is_empty());
+        h_flex()
+            .flex_wrap()
+            .gap_x(px(8.))
+            .child(div().min_w_0().child(value))
+            .children(about.map(|about| theme::note(cx).child(about)))
+    });
+    settings::row()
         .items_start()
-        .gap_3()
-        .py(px(9.))
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .text_size(px(13.))
-        .line_height(px(19.))
+        .py(px(8.))
+        .text_sm()
+        .line_height(px(20.))
         .child(
             div()
                 .w(px(96.))
@@ -435,100 +506,11 @@ fn fact(name: &'static str, values: Vec<String>, cx: &App) -> Div {
                 .text_color(cx.theme().muted_foreground)
                 .child(name),
         )
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .children(values.into_iter().map(|value| div().child(value))),
-        )
+        .child(v_flex().flex_1().min_w_0().children(values))
 }
 
 /// The names Slack gave last time, or else the IDs.
 fn channel_name(id: &str, channels: &[Channel]) -> String {
     let known = channels.iter().find(|channel| channel.id == id);
     known.map_or_else(|| id.into(), |channel| format!("#{}", channel.name))
-}
-
-fn facts(place: Place, status: &Status, config: &Config, cx: &App) -> Div {
-    let or = |name: &String, id: &String| if name.is_empty() { id } else { name }.clone();
-    let mut repos = config.repos.clone();
-    if repos.len() > 1 {
-        repos[0].push_str(" (used by default)");
-    }
-    for repo in repos.iter_mut().skip(1) {
-        let own = config.channel_repos.iter().filter(|(_, own)| *own == repo);
-        let own: Vec<_> = own
-            .map(|(id, _)| channel_name(id, &status.channels))
-            .collect();
-        if !own.is_empty() {
-            repo.push_str(&format!(" (used in {})", own.join(", ")));
-        }
-    }
-    let teammates = match config.commanders.len() {
-        0 => None,
-        1 => Some("1 person can ask for work".to_owned()),
-        n => Some(format!("{n} people can ask for work")),
-    };
-    let start = match config.branch.as_str() {
-        _ if repos.is_empty() => "Start in an empty folder".into(),
-        "HEAD" if place == Place::Here => "Start from your current commit".into(),
-        branch => format!("Start from {branch}"),
-    };
-    v_flex()
-        .border_t_1()
-        .border_color(cx.theme().border)
-        .child(fact(
-            "Workspace",
-            vec![or(&status.workspace, &config.team)],
-            cx,
-        ))
-        .child(fact(
-            "Owner",
-            vec![or(&status.owner_name, &config.owner)],
-            cx,
-        ))
-        .children((!repos.is_empty()).then(|| {
-            fact(
-                match place {
-                    Place::Here => "Folders",
-                    Place::Cloud => "Repositories",
-                },
-                repos,
-                cx,
-            )
-        }))
-        .child(fact(
-            "Answers in",
-            if config.channels.is_empty() {
-                vec!["Your DMs".into()]
-            } else {
-                vec![
-                    config
-                        .channels
-                        .iter()
-                        .fold("Your DMs".to_owned(), |all, id| {
-                            all + ", " + &channel_name(id, &status.channels)
-                        }),
-                    if config.direct {
-                        "Answers in channels are posted directly".into()
-                    } else {
-                        "You review answers in channels before they are posted".into()
-                    },
-                ]
-            },
-            cx,
-        ))
-        .children(teammates.map(|who| fact("Teammates", vec![who], cx)))
-        .children(config.draft_runs.then(|| {
-            fact(
-                "Draft runs",
-                vec!["I ask you privately about DMs and @mentions.".into()],
-                cx,
-            )
-        }))
-        .child(fact(
-            "New runs",
-            vec![format!("{start} with {}", config.model)],
-            cx,
-        ))
 }

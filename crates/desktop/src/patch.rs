@@ -26,6 +26,18 @@ pub enum What {
     Moved(SharedString),
 }
 
+impl What {
+    /// In a word, what happened to the file itself.
+    pub fn told(&self) -> Option<&'static str> {
+        match self {
+            Self::Added => Some("New"),
+            Self::Deleted => Some("Deleted"),
+            Self::Moved(_) => Some("Renamed"),
+            Self::Changed => None,
+        }
+    }
+}
+
 /// One place in a file, and the line that says where it is.
 #[derive(Default)]
 struct Place<'a> {

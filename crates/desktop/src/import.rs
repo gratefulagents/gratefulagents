@@ -14,8 +14,9 @@ use gpui_kit::*;
 use service::{ClaudeSession, Service};
 
 use crate::app::{App, end_of, short};
-use crate::folders::NO_FOLDER;
+use crate::folders::{NO_FOLDER, folder_icon};
 use crate::runs::{Place, RunId};
+use crate::sidebar::{ago, now};
 use crate::theme;
 
 pub const LABEL: &str = "Import from Claude Code";
@@ -80,7 +81,15 @@ impl App {
             if first.replace(false) {
                 list.update(cx, |list, cx| list.focus(window, cx));
             }
-            dialog.title(LABEL).w(px(580.)).child(import.clone())
+            let listing = import.read(cx).selected.is_none();
+            dialog
+                .title(LABEL)
+                .w(px(580.))
+                // As far in as the kit sets the rows of a list, which goes to
+                // the lower edge.
+                .p_3()
+                .when(listing, |dialog| dialog.pb_0())
+                .child(import.clone())
         });
     }
 }
@@ -187,7 +196,7 @@ impl Import {
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, _, cx| this.choose_folder(cx)));
         let back = Button::new("back")
-            .ghost()
+            .outline()
             .label("Back")
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| {
@@ -202,37 +211,62 @@ impl Import {
             .label(if self.busy { "Importing…" } else { "Import" })
             .disabled(self.busy)
             .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx)));
+        let theme = cx.theme();
         v_flex()
-            .gap_3()
+            .gap(px(16.))
+            .pt(px(8.))
             .text_sm()
             .child(
-                div()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(session.title.clone()),
+                v_flex()
+                    .gap(px(4.))
+                    .child(theme::label("Conversation", cx))
+                    .child(
+                        div()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .child(session.title.clone()),
+                    ),
             )
             .child(
+                v_flex()
+                    .gap(px(6.))
+                    .child(theme::label("The run works in", cx))
+                    .child(
+                        h_flex()
+                            .h(px(38.))
+                            .pl(px(12.))
+                            .pr(px(6.))
+                            .gap(px(8.))
+                            .rounded(theme.radius)
+                            .border_1()
+                            .border_color(theme.input)
+                            .child(theme::icon(folder_icon(self.folder.as_deref()), cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_ellipsis_start()
+                                    .child(folder),
+                            )
+                            .children(clear)
+                            .child(choose),
+                    )
+                    .when(self.folder.is_none(), |this| {
+                        let words = "You can choose a folder or continue without one.";
+                        this.child(theme::note(cx).child(words))
+                    }),
+            )
+            .child(theme::note(cx).child(
                 "This copies the text of your messages and Claude’s replies to this Mac. \
                  Files, images and tool activity stay in Claude Code. The original won’t change.",
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(theme::icon(IconName::Folder, cx))
-                    .child(div().flex_1().min_w_0().child(folder))
-                    .children(clear)
-                    .child(choose),
-            )
-            .when(self.folder.is_none(), |this| {
-                this.child(
-                    theme::note(cx).child("You can choose a folder or continue without one."),
-                )
-            })
+            ))
             .children(
                 self.error
                     .clone()
-                    .map(|error| theme::note(cx).text_color(cx.theme().danger).child(error)),
+                    .map(|error| theme::note(cx).text_color(theme.danger).child(error)),
             )
-            .child(h_flex().pt_2().justify_between().child(back).child(copy))
+            .child(h_flex().justify_end().gap(px(8.)).child(back).child(copy))
     }
 }
 
@@ -251,21 +285,42 @@ impl Render for Import {
         };
         let this = cx.weak_entity();
         let zone = jiff::tz::TimeZone::system();
-        Command::new(&self.list)
+        let now = now();
+        let list = Command::new(&self.list)
+            .bordered(false)
+            // As round as the dialog, whose lower edge it reaches.
+            .rounded_b(cx.theme().radius_lg - px(1.))
             .placeholder("Search by name or folder")
             .aria_label("Find a Claude Code conversation")
             .max_h((window.viewport_size().height - px(260.)).clamp(px(120.), px(380.)))
-            .empty(move |_, _, cx| theme::note(cx).p_4().text_center().child(empty.clone()))
-            .items(self.sessions.iter().map(|session| item(session, &zone)))
+            .empty(move |_, _, cx| {
+                theme::note(cx)
+                    .px_3()
+                    .py(px(24.))
+                    .text_center()
+                    .child(empty.clone())
+            })
+            .items(
+                self.sessions
+                    .iter()
+                    .map(|session| item(session, now, &zone)),
+            )
             .on_confirm(move |at, window, cx| {
                 this.update(cx, |this, cx| this.select(at.row, window, cx))
                     .ok();
-            })
+            });
+        // From edge to edge of the dialog, under its title.
+        div()
+            .mx(rems(-0.75))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(list)
             .into_any_element()
     }
 }
 
-fn item(session: &ClaudeSession, zone: &jiff::tz::TimeZone) -> CommandItem {
+/// A conversation: what it is about, where it was, and how long ago.
+fn item(session: &ClaudeSession, now: i64, zone: &jiff::tz::TimeZone) -> CommandItem {
     let title = session.title.clone();
     let folder = session
         .folder
@@ -282,12 +337,13 @@ fn item(session: &ClaudeSession, zone: &jiff::tz::TimeZone) -> CommandItem {
         .unwrap_or_default();
     let imported = session.imported.is_some();
     let label = format!("{title}, {folder}, {date}");
-    let folder = end_of(&folder, 44);
+    let folder = end_of(&folder, 60);
+    let ago = ago(session.modified, now);
     CommandItem::new().label(label).child(move |_, cx| {
         h_flex()
             .w_full()
-            .py_1()
-            .gap_3()
+            .py(px(2.))
+            .gap(px(12.))
             .child(
                 v_flex()
                     .flex_1()
@@ -295,7 +351,15 @@ fn item(session: &ClaudeSession, zone: &jiff::tz::TimeZone) -> CommandItem {
                     .child(div().truncate().child(title.clone()))
                     .child(theme::note(cx).truncate().child(folder.clone())),
             )
-            .when(imported, |row| row.child(theme::note(cx).child("Imported")))
-            .child(theme::note(cx).child(date.clone()))
+            .when(imported, |row| {
+                row.child(theme::chip("Imported", cx.theme().muted_foreground, cx))
+            })
+            .child(
+                theme::note(cx)
+                    .flex_none()
+                    .w(px(28.))
+                    .text_right()
+                    .child(ago.clone()),
+            )
     })
 }

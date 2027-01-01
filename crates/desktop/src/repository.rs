@@ -227,7 +227,10 @@ impl Repository {
             list: self.repo_list.clone(),
             open: self.open == Some(List::Repos),
             placeholder: "Find a repository, or paste its address",
-            empty: "No repository matches".into(),
+            empty: match query.trim().is_empty() {
+                true => "Type owner/name, or paste an address".into(),
+                false => "No repository matches".into(),
+            },
             groups,
             foot: repos_foot(&self.repos, cx),
         };
@@ -352,11 +355,12 @@ pub fn token_group<T>(goal: T) -> Group<T> {
         label: None,
         rows: vec![Row {
             goal,
-            icon: Icon::new(IconName::Plus),
+            icon: Some(Icon::new(IconName::Plus)),
             name: "Add a GitHub token to see your repositories…".into(),
             letters: Vec::new(),
             note: SharedString::default(),
             checked: false,
+            acts: true,
         }],
         score: 0,
     }
@@ -408,11 +412,12 @@ pub fn repos_foot(repos: &Entity<Repos>, cx: &App) -> Option<Foot> {
 fn branch_choices(query: &str, known: Option<&Branches>, chosen: &str) -> Vec<Group<String>> {
     let row = |branch: &str, name: String| Row {
         goal: branch.to_owned(),
-        icon: Icon::new(gpui_kit::assets::IconName::GitBranch),
+        icon: None,
         name: name.into(),
         letters: Vec::new(),
         note: SharedString::default(),
         checked: branch == chosen,
+        acts: false,
     };
     let group = |rows| Group {
         label: None,
@@ -445,12 +450,13 @@ impl Render for Repository {
         let color = cx.theme().warning;
         let problem = self.problem().map(|problem| {
             let sign = Icon::new(IconName::TriangleAlert);
-            theme::notice(sign, color, problem, cx)
+            // Its sign is right under the repository's.
+            div().px_2().child(theme::notice(sign, color, problem, cx))
         });
         let branches = (!self.repo.is_empty()).then(|| self.render_branches(cx));
         v_flex()
             .w_full()
-            .gap_2()
+            .gap_1()
             .child(
                 h_flex()
                     .w_full()
@@ -483,7 +489,7 @@ mod tests {
         let web = "https://github.com/acme/web".to_owned();
         assert_eq!(row.goal, Goal::Repo(web, Some("trunk".into())));
         assert!(row.checked);
-        assert_eq!(row.note, "3h");
+        assert_eq!(row.note, "Pushed 3h ago");
         // Any other by its address, whose branch is asked for then.
         let found = repo_choices("https://gitlab.com/a/b", &repos, "", now);
         let other = "https://gitlab.com/a/b".to_owned();

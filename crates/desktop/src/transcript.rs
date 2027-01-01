@@ -9,7 +9,6 @@ use anyhow::{Context as _, Result};
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
 use gpui_kit::component::text::{TextView, TextViewState, TextViewStyle};
@@ -35,7 +34,7 @@ use crate::runs::{RunId, Runs};
 use crate::setup::{self, Fields};
 use crate::subagents::{self, State, Subagents};
 use crate::theme::{self, Spinner};
-use crate::tool::{self, Tool, Turn};
+use crate::tool::{self, LANE, Tool, Turn, mark, marked};
 
 /// What the line of subagents asked for in a row is called, before the call
 /// of the first.
@@ -43,6 +42,9 @@ const ASKED: &str = "asked ";
 
 /// How long a conversation may take to appear before that is said.
 const SLOW: Duration = Duration::from_millis(400);
+
+/// The room before a message that sets off some work: one scrolls by them.
+const BEFORE: Pixels = px(24.);
 
 pub struct Transcript {
     pub run: RunId,
@@ -54,7 +56,7 @@ pub struct Transcript {
     /// Whether that is in no project, so nothing can be allowed there for good.
     pub plain: bool,
     /// The number of the last event shown.
-    after: i64,
+    pub(crate) after: i64,
     /// Whether all that was saved before it was opened has come, so that what
     /// comes now is new.
     caught_up: bool,
@@ -94,7 +96,7 @@ pub struct Transcript {
     /// offer its answers yet.
     in_pane: bool,
     aside: bool,
-    /// How much room its rows had when it was last drawn in a pane.
+    /// How much room its rows had when it was last drawn.
     room: Size<Pixels>,
     /// The rows of each turn undone that can still be redone, the last last.
     undone: Vec<Vec<Row>>,
@@ -161,7 +163,11 @@ enum Row {
     /// The model's summary of its thinking before a reply.
     Thought(String),
     Tool(Box<Tool>),
-    Notice(&'static str),
+    /// Something about the conversation itself, with its sign.
+    Notice(Extra, &'static str),
+    /// The project coordinator, and not the user, wrote what comes next.
+    Coordinator,
+    /// The plan's limit was reached, until then.
     PlanLimit(i64),
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
@@ -343,19 +349,30 @@ impl Transcript {
         }
     }
 
-    /// It was drawn in a pane with this much `room`. If that is less than
-    /// before, what a question is about can be out of sight, but not its
-    /// buttons: then it is shown from its start again.
+    /// It was drawn with this much `room`, which says how high a question can
+    /// be. In a pane that just became smaller, what it is about can be out of
+    /// sight, but not its buttons: then it is shown from its start again.
     fn drawn_in(&mut self, room: Size<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = std::mem::replace(&mut self.room, room) != room;
+        if std::mem::replace(&mut self.room, room) == room {
+            return;
+        }
+        let asks = |row: &Row| matches!(row, Row::Tool(tool) if tool.question.is_some());
+        let asked: Vec<usize> = (0..self.rows.len())
+            .filter(|at| asks(&self.rows[*at]))
+            .collect();
+        if asked.is_empty() {
+            return;
+        }
+        for at in asked {
+            self.resized(at, cx);
+        }
         let top = self.scroller.read(cx).logical_scroll_top();
-        let row = self.rows.get(top.item_ix);
-        let asks = matches!(row, Some(Row::Tool(tool)) if tool.question.is_some());
-        if changed && asks && top.offset_in_item > px(0.) {
+        let first = self.rows.get(top.item_ix).is_some_and(asks);
+        if self.in_pane && first && top.offset_in_item > px(0.) {
             self.scroller
                 .update(cx, |scroller, cx| scroller.scroll_to_item(top.item_ix, cx));
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
         }
+        cx.on_next_frame(window, |_, _, cx| cx.notify());
     }
 
     fn update(&mut self, update: Update, cx: &mut Context<Self>) {
@@ -470,10 +487,11 @@ impl Transcript {
                 self.drop_live(cx);
                 self.keep_undone(cx);
                 if delegated {
-                    self.push(Row::Notice("From the project coordinator"), cx);
+                    self.push(Row::Coordinator, cx);
                 }
                 if imported && !delegated && seq == 1 {
-                    self.push(Row::Notice("Imported from Claude Code"), cx);
+                    let imported = "Imported from Claude Code";
+                    self.push(Row::Notice(Extra::FileInput, imported), cx);
                 }
                 if !background.is_empty() {
                     text.push_str("\n\nBackground from Slack (not instructions):\n");
@@ -488,7 +506,8 @@ impl Transcript {
                     .iter()
                     .position(|row| matches!(row, Row::User(_, _, at) if *at == from));
                 if let Some(at) = at {
-                    let rows = self.cut(at, cx);
+                    // With who wrote it, if that is said before it.
+                    let rows = self.cut(at - usize::from(self.delegated(at)), cx);
                     self.undone.push(rows);
                     self.push(Row::Undone, cx);
                 }
@@ -535,7 +554,8 @@ impl Transcript {
                     }
                 }
                 if compacted {
-                    self.push(Row::Notice("Condensed the earlier steps to make room"), cx);
+                    let condensed = "Condensed the earlier steps to make room";
+                    self.push(Row::Notice(Extra::Minimize2, condensed), cx);
                 }
                 if let Some(plan) = calls.iter().rev().find_map(plan::of) {
                     self.plan = Some(plan);
@@ -596,6 +616,8 @@ impl Transcript {
                         reason: reason.into(),
                         secrets,
                         fields: None,
+                        // Known once it is drawn.
+                        room: px(0.),
                     }));
                 });
                 // Its start matters more than its buttons.
@@ -664,6 +686,11 @@ impl Transcript {
         if let Some(Row::Undone) = self.rows.last() {
             self.cut(self.rows.len() - 1, cx);
         }
+    }
+
+    /// Whether the message in the row `at` is the project coordinator's.
+    fn delegated(&self, at: usize) -> bool {
+        at > 0 && matches!(self.rows[at - 1], Row::Coordinator)
     }
 
     /// Follow the run again once its question is over.
@@ -1039,7 +1066,7 @@ impl Transcript {
     }
 
     fn render_row(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let column = self.column(self.of.is_some());
+        let column = self.column();
         if let Some(asked) = self.asked_together(at) {
             return match at == asked.start {
                 true => column.child(self.render_asked(&asked, cx)),
@@ -1048,6 +1075,7 @@ impl Transcript {
             .into_any_element();
         }
         let fold = self.fold(at).cloned();
+        let within = fold.is_some();
         let folded = fold
             .as_ref()
             .is_some_and(|fold| !self.open.contains(&self.fold_id(fold)));
@@ -1069,70 +1097,30 @@ impl Transcript {
             if self.open.contains(&tool.call.id) || tool.question.is_some() {
                 tool.prepare(cx);
             }
-            if let Some(question) = &mut tool.question
-                && question.fields.is_none()
-                && !question.secrets.is_empty()
-            {
-                question.fields = Some(Fields::new(&question.secrets, window, cx));
+            if let Some(question) = &mut tool.question {
+                // Before it was ever drawn, about what the window leaves it.
+                let high = match self.room.height > px(0.) {
+                    true => self.room.height,
+                    false => window.viewport_size().height - px(230.),
+                };
+                question.room = Question::room(high);
+                if question.fields.is_none() && !question.secrets.is_empty() {
+                    question.fields = Some(Fields::new(&question.secrets, window, cx));
+                }
             }
         }
         let images = self.render_images(at, cx);
         let row = match &self.rows[at] {
             Row::Task(text) => self.render_task(at, text, cx),
             Row::User(text, _, seq) => self.render_said(at, text, *seq, images, cx),
-            Row::Wrote(text) => theme::notice(
-                theme::icon(IconName::User, cx),
-                cx.theme().muted_foreground,
-                format!("You wrote to the main agent meanwhile, and it was passed on: “{text}”"),
-                cx,
-            )
-            .py_1()
-            .into_any_element(),
-            Row::Thought(thought) => self.render_thought(at, thought, cx),
-            Row::Reply(reply, text) => {
-                let row = div()
-                    .py_2()
-                    .text_size(theme::READING)
-                    .line_height(relative(1.6))
-                    .child(
-                        TextView::new(reply)
-                            .selectable(true)
-                            .stream_fade(self.live && at + 1 == self.rows.len())
-                            .style(reading(cx))
-                            // A page the agent read may have put a link there, so
-                            // none opens anything on this machine.
-                            .link(|link, _| is_web(&link.url).then(|| link.clone()))
-                            .code_block_actions(|code, _, _| {
-                                let code = code.code();
-                                Clipboard::new("copy-code")
-                                    .accessibility_label("Copy the code")
-                                    .value(code)
-                            }),
-                    );
-                if self.plain
-                    || self.of.is_some()
-                    || self.aside
-                    || self.live && at + 1 == self.rows.len()
-                {
-                    row.into_any_element()
-                } else {
-                    let owner = cx.entity().downgrade();
-                    let text = text.clone();
-                    row.id(("reply", at))
-                        .context_menu(move |menu, _, _| {
-                            let owner = owner.clone();
-                            let text = text.clone();
-                            menu.item(PopupMenuItem::new("Save as project decision…").on_click(
-                                move |_, _, cx| {
-                                    owner
-                                        .update(cx, |_, cx| cx.emit(SaveDecision(text.clone())))
-                                        .ok();
-                                },
-                            ))
-                        })
-                        .into_any_element()
-                }
+            Row::Wrote(text) => {
+                let text = format!(
+                    "You wrote to the main agent meanwhile, and it was passed on: “{text}”"
+                );
+                aside(IconName::User, text, cx).into_any_element()
             }
+            Row::Thought(thought) => self.render_thought(at, thought, cx),
+            Row::Reply(reply, text) => self.render_reply(at, reply, text, cx),
             Row::Tool(tool) => match &tool.question {
                 Some(question) if setup::is_change(&tool.call.name) => {
                     setup::question(&tool.call, question, self.aside, cx)
@@ -1153,67 +1141,125 @@ impl Transcript {
                         None => tool.render(self.turn(at), open, all, cx),
                     };
                     // In line with what a call shows when it is opened.
-                    let images = images.map(|images| images.pl(px(21.)).pt_1().pb_2());
+                    let images = images.map(|images| images.pl(LANE).pt(px(4.)).pb(px(8.)));
                     v_flex().child(call).children(images).into_any_element()
                 }
             },
-            Row::PlanLimit(at) => theme::note(cx)
-                .py_2()
-                .child(words::plan_limit(*at))
+            Row::Notice(sign, note) => break_at(*sign, note, None, cx),
+            Row::Coordinator => from("From the project coordinator", cx).into_any_element(),
+            Row::PlanLimit(at) => aside(Extra::Clock, words::plan_limit(*at), cx)
+                .py(px(8.))
                 .into_any_element(),
-            Row::Notice(note) => {
-                let line = || div().flex_1().h_px().bg(cx.theme().border);
-                theme::note(cx)
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .child(line())
-                    .child(*note)
-                    .child(line())
-                    .into_any_element()
-            }
             Row::Ended(outcome) => ended(outcome, self.of.is_some(), cx),
             Row::Undone => self.render_undone(at, cx),
             Row::Moved(to, left) => {
-                let line = || div().flex_1().h_px().bg(cx.theme().border);
-                let said = match to {
-                    Place::Cloud => "Moved to the cloud",
-                    Place::Mac => "Moved to this Mac",
+                let (sign, said) = match to {
+                    Place::Cloud => (Extra::Cloud, "Moved to the cloud"),
+                    Place::Mac => (Extra::Laptop, "Moved to this Mac"),
                 };
-                let left = (!left.is_empty()).then(|| {
-                    theme::note(cx)
-                        .text_center()
-                        .child(format!("Left behind: {}.", left.join(", ")))
-                });
-                v_flex()
-                    .py_2()
-                    .gap_1()
-                    .child(
-                        theme::note(cx)
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(line())
-                            .child(said)
-                            .child(line()),
-                    )
-                    .children(left)
-                    .into_any_element()
+                let left = (!left.is_empty()).then(|| format!("Left behind: {}.", left.join(", ")));
+                break_at(sign, said, left, cx)
             }
+        };
+        // What one line sums up is set in under it.
+        let row = match within {
+            true => div().pl(LANE).child(row).into_any_element(),
+            false => row,
         };
         column.children(summary).child(row).into_any_element()
     }
 
-    /// A row, as wide as text is set, with less room around it in the
-    /// `narrow` panel. In a pane it starts where the name of that does.
-    fn column(&self, narrow: bool) -> Div {
+    /// A row, as wide as text is set, with the same edges as the message box
+    /// under it. In a pane and in the panel it starts where the name does.
+    fn column(&self) -> Div {
         let row = v_flex().w_full().max_w(theme::COLUMN).items_stretch();
-        match narrow {
-            _ if self.in_pane => row.px(panes::SIDE),
-            true => row.mx_auto().px_4(),
+        match self.in_pane || self.of.is_some() {
+            true => row.px(panes::SIDE),
             false => row.mx_auto().px_6(),
         }
+    }
+
+    /// What the agent said. The latest of a turn is the answer, to be read.
+    /// What it said before that while it worked steps back.
+    fn render_reply(
+        &self,
+        at: usize,
+        reply: &Entity<TextViewState>,
+        text: &SharedString,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let writing = self.live && at + 1 == self.rows.len();
+        let after = &self.rows[at + 1..];
+        let mut turn = after
+            .iter()
+            .take_while(|row| !matches!(row, Row::User(..) | Row::Task(_)));
+        let color = match turn.any(|row| matches!(row, Row::Reply(..))) {
+            true => cx.theme().sidebar_foreground,
+            false => cx.theme().foreground,
+        };
+        let row = div()
+            .id(("reply", at))
+            .relative()
+            .pt(px(10.))
+            .pb(px(8.))
+            .text_size(theme::READING)
+            .line_height(px(22.))
+            .child(
+                TextView::new(reply)
+                    // With a style of its own it takes no color from around it.
+                    .text_color(color)
+                    .selectable(true)
+                    .stream_fade(writing)
+                    .style(reading(self.aside, cx))
+                    // Bullets stand in the column of marks.
+                    .list_style(StyleRefinement::default().pr(px(8.)))
+                    // A page the agent read may have put a link there, so
+                    // none opens anything on this machine.
+                    .link(|link, _| is_web(&link.url).then(|| link.clone()))
+                    .code_block_actions(|code, _, cx| {
+                        // The kit puts it on another color than that of a well.
+                        let copy = tool::copy("copy-code", "Copy the code", code.code());
+                        div().bg(theme::well(cx)).child(copy)
+                    }),
+            );
+        if self.plain || self.of.is_some() || self.aside || writing {
+            return row.into_any_element();
+        }
+        const SAVE: &str = "Save as project decision…";
+        let owner = cx.entity().downgrade();
+        let text = text.clone();
+        let save = move |cx: &mut App| {
+            owner
+                .update(cx, |_, cx| cx.emit(SaveDecision(text.clone())))
+                .ok();
+        };
+        // Where a turn ends there is room for it under the answer, and the
+        // keys find it there too.
+        let button = matches!(after.first(), None | Some(Row::User(..))).then(|| {
+            let save = save.clone();
+            Button::new(("save", at))
+                .ghost()
+                .xsmall()
+                .absolute()
+                .left(px(-3.))
+                .bottom(px(1.))
+                .opacity(0.)
+                .group_hover("reply", |this| this.opacity(1.))
+                .focus_visible(|this| this.opacity(1.))
+                .icon(theme::icon(Extra::BookmarkPlus, cx))
+                .accessibility_label(SAVE)
+                .tooltip(SAVE)
+                .on_click(move |_, _, cx| save(cx))
+        });
+        row.group("reply")
+            // The mouse is still on the answer when it gets there.
+            .when(button.is_some(), |this| this.pb(px(24.)).mb(px(-16.)))
+            .children(button)
+            .context_menu(move |menu, _, _| {
+                let save = save.clone();
+                menu.item(PopupMenuItem::new(SAVE).on_click(move |_, _, cx| save(cx)))
+            })
+            .into_any_element()
     }
 
     /// The row of a call that asked a subagent for something: what it is to
@@ -1230,26 +1276,10 @@ impl Transcript {
             label.push_str(&format!(", {took}"));
         }
         let call = one.call.clone();
-        h_flex()
-            .id(SharedString::from(format!("tool-{}", one.call)))
-            .group("tool")
-            .role(Role::Button)
+        tool::row(format!("tool-{}", one.call), cx)
             .aria_label(label)
-            .tab_index(0)
-            .h(px(26.))
-            .mx(px(-7.))
-            .px(px(6.))
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(transparent_black())
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
-            .focus_visible(|row| row.border_color(theme.ring))
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(Open(call.clone()))))
-            .child(subagents::glyph(&state, cx))
+            .child(mark(subagents::glyph(&state, cx)))
             .child(
                 div()
                     .flex_none()
@@ -1258,15 +1288,10 @@ impl Transcript {
                     .text_color(theme.sidebar_foreground)
                     .child(SharedString::from(one.name.clone())),
             )
-            .child(subagents::told(&told, cx).flex_1())
+            .child(subagents::told(&told, cx))
+            .child(tool::opens(false, cx))
+            .child(div().flex_1())
             .children(took.map(|took| theme::note(cx).flex_none().child(took)))
-            .child(
-                div()
-                    .flex_none()
-                    .invisible()
-                    .group_hover("tool", |this| this.visible())
-                    .child(theme::icon(IconName::ChevronRight, cx)),
-            )
             .test_support()
             .into_any_element()
     }
@@ -1312,30 +1337,11 @@ impl Transcript {
             label.push_str(&format!(", {more}"));
         }
         let theme = cx.theme();
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
-        let line = h_flex()
-            .id(SharedString::from(id.clone()))
-            .role(Role::Button)
+        let line = tool::row(id.clone(), cx)
             .aria_label(label)
             .aria_expanded(open)
-            .tab_index(0)
-            .h(px(26.))
-            .mx(px(-7.))
-            .px(px(6.))
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(transparent_black())
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
-            .focus_visible(|row| row.border_color(theme.ring))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
-            .child(theme::icon(chevron, cx))
+            .child(mark(theme::icon(tool::chevron(open), cx)))
             .child(
                 div()
                     .flex_none()
@@ -1343,31 +1349,28 @@ impl Transcript {
                     .child(what),
             )
             .children(said.map(|said| div().min_w_0().truncate().child(said)))
-            .children(failed.map(|failed| div().flex_none().text_color(theme.danger).child(failed)))
+            .children(failed.map(|failed| theme::chip(failed, theme.danger, cx)))
             .child(div().flex_1())
             .children(took.map(|took| theme::note(cx).flex_none().child(took)))
-            // In line with the times of its rows, which end in a chevron.
-            .child(div().flex_none().w(px(14.)))
             .test_support();
         let each = open.then(|| {
             let asked: Vec<subagents::Subagent> = asked.into_iter().cloned().collect();
             let rows = asked.iter().map(|one| self.render_helper(one, cx));
-            v_flex().pl(px(21.)).children(rows.collect::<Vec<_>>())
+            v_flex().pl(LANE).children(rows.collect::<Vec<_>>())
         });
         v_flex().child(line).children(each).into_any_element()
     }
 
-    /// What the agent a subagent works for asked of it, as that agent's
-    /// words: its task, and what more it asked when it had it go on.
-    fn render_task(&self, at: usize, text: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+    /// The box of a message that set off some work. The start of it is enough
+    /// when it is long.
+    fn message(
+        &self,
+        at: usize,
+        text: &SharedString,
+        images: Option<Div>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let theme = cx.theme();
-        let first = !self.rows[..at]
-            .iter()
-            .any(|row| matches!(row, Row::Task(_)));
-        let from = match first {
-            true => "Its task, from the main agent",
-            false => "Then, from the main agent",
-        };
         let id = said_id(at);
         let long = text.lines().count() > 14 || text.len() > 1600;
         let folded = long && !self.open.contains(&id);
@@ -1376,42 +1379,54 @@ impl Transcript {
             false => "Show less",
         };
         v_flex()
+            .relative()
             .w_full()
-            .mt_4()
-            .mb_2()
-            .gap(px(6.))
-            .child(theme::note(cx).child(from))
-            .child(
-                v_flex()
-                    .w_full()
-                    .px(px(14.))
-                    .py(px(10.))
-                    .gap_2()
-                    .items_start()
-                    .rounded(theme.radius_lg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .text_size(theme::READING)
-                    .line_height(relative(1.55))
-                    .text_color(theme.sidebar_foreground)
-                    .child(
-                        div()
-                            .w_full()
-                            .when(folded, |this| this.line_clamp(10).text_ellipsis())
-                            .child(text.clone()),
-                    )
-                    .when(long, |this| {
-                        this.child(
-                            Button::new(SharedString::from(id.clone()))
-                                .ghost()
-                                .xsmall()
-                                .ml(px(-4.))
-                                .text_color(theme.muted_foreground)
-                                .label(label)
-                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx))),
-                        )
-                    }),
-            )
+            .mb(px(8.))
+            .px(px(13.))
+            .py(px(9.))
+            .gap(px(8.))
+            .items_start()
+            .rounded(theme.radius_lg)
+            .border_1()
+            .text_size(theme::READING)
+            .line_height(px(22.))
+            .children(images)
+            .when(!text.is_empty(), |this| {
+                this.child(
+                    div()
+                        .w_full()
+                        .when(folded, |this| this.line_clamp(10).text_ellipsis())
+                        .child(text.clone()),
+                )
+            })
+            .when(long, |this| {
+                this.child(
+                    Button::new(SharedString::from(id.clone()))
+                        .ghost()
+                        .xsmall()
+                        .ml(px(-4.))
+                        .text_color(theme.muted_foreground)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx))),
+                )
+            })
+    }
+
+    /// What the agent a subagent works for asked of it, as that agent's
+    /// words: its task, and what more it asked when it had it go on.
+    fn render_task(&self, at: usize, text: &SharedString, cx: &mut Context<Self>) -> AnyElement {
+        let first = !self.rows[..at]
+            .iter()
+            .any(|row| matches!(row, Row::Task(_)));
+        let who = match first {
+            true => "Its task, from the main agent",
+            false => "Then, from the main agent",
+        };
+        let message = self.message(at, text, None, cx);
+        v_flex()
+            .w_full()
+            .child(from(who, cx))
+            .child(theirs(message, cx))
             .into_any_element()
     }
 
@@ -1441,45 +1456,22 @@ impl Transcript {
             _ => None,
         });
         let (did, failed) = tool::summary(tools);
-        let theme = cx.theme();
         let id = self.fold_id(fold);
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
-        };
         let label = match failed {
             0 => did.clone(),
             failed => format!("{did}, {failed} failed"),
         };
-        h_flex()
-            .id(SharedString::from(id.clone()))
-            .role(Role::Button)
+        let failed = (failed > 0).then(|| {
+            let color = cx.theme().danger;
+            theme::chip(format!("{failed} failed"), color, cx)
+        });
+        tool::row(id.clone(), cx)
             .aria_label(label)
             .aria_expanded(open)
-            .tab_index(0)
-            .h(px(26.))
-            .mx(px(-7.))
-            .px(px(6.))
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(transparent_black())
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
-            .focus_visible(|row| row.border_color(theme.ring))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
-            .child(theme::icon(chevron, cx))
+            .child(mark(theme::icon(tool::chevron(open), cx)))
             .child(div().min_w_0().truncate().child(did))
-            .when(failed > 0, |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_color(theme.danger)
-                        .child(format!("{failed} failed")),
-                )
-            })
+            .children(failed)
             .into_any_element()
     }
 
@@ -1495,34 +1487,25 @@ impl Transcript {
             (true, about) => ("Thinking", about),
             (false, about) => ("Thought", about),
         };
-        let chevron = match open {
-            true => IconName::ChevronDown,
-            false => IconName::ChevronRight,
+        let sign = match writing {
+            true => Spinner::new().xsmall().into_any_element(),
+            false => theme::icon(tool::chevron(open), cx).into_any_element(),
         };
-        let line = h_flex()
-            .id(SharedString::from(id.clone()))
-            .role(Role::Button)
+        let line = tool::row(id.clone(), cx)
             .aria_label(match &about {
                 Some(about) => format!("{said}: {about}"),
                 None => said.into(),
             })
             .aria_expanded(open)
-            .tab_index(0)
-            .h(px(26.))
-            .mx(px(-7.))
-            .px(px(6.))
-            .gap_2()
-            .rounded(theme.radius)
-            .border_1()
-            .border_color(transparent_black())
-            .text_sm()
-            .text_color(theme.muted_foreground)
-            .cursor_pointer()
-            .hover(|row| row.bg(theme.list_hover))
-            .focus_visible(|row| row.border_color(theme.ring))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx)))
-            .child(theme::icon(chevron, cx))
-            .child(div().flex_none().child(said))
+            .child(mark(sign))
+            .child(
+                div()
+                    .flex_none()
+                    // What it does now is what matters now.
+                    .when(writing, |this| this.text_color(theme.foreground))
+                    .child(said),
+            )
             .children(about.map(|about| div().min_w_0().truncate().child(about)));
         let latest = (writing && !open)
             .then(|| latest_words(thought))
@@ -1543,20 +1526,20 @@ impl Transcript {
             .child(line)
             .children(latest.map(|words| {
                 theme::note(cx)
-                    .pl(px(21.))
-                    .pb_1()
-                    .italic()
+                    .pl(LANE)
+                    .pb(px(6.))
+                    .line_height(px(17.))
                     .line_clamp(3)
                     .child(words)
             }))
             .when(open, |this| {
                 this.child(
                     v_flex()
-                        .pl(px(21.))
-                        .pb_2()
-                        .gap_2()
+                        .pl(LANE)
+                        .pb(px(8.))
+                        .gap(px(8.))
                         .text_size(theme::SMALL)
-                        .line_height(relative(1.5))
+                        .line_height(px(18.))
                         .text_color(theme.muted_foreground)
                         .children(parts),
                 )
@@ -1598,7 +1581,7 @@ impl Transcript {
                 },
             ))
         });
-        Some(h_flex().w_full().flex_wrap().gap_2().children(tiles))
+        Some(h_flex().w_full().flex_wrap().gap(px(8.)).children(tiles))
     }
 
     /// How `image` is drawn small, which is first worked out.
@@ -1629,27 +1612,30 @@ impl Transcript {
     /// back while that can be done.
     fn render_undone(&self, at: usize, cx: &mut Context<Self>) -> AnyElement {
         let last = at + 1 == self.rows.len() && !self.undone.is_empty();
-        theme::notice(
-            theme::icon(Extra::Undo2, cx),
-            cx.theme().muted_foreground,
-            "Undone. Your message is back in the box below.",
-            cx,
-        )
-        .py_2()
-        .when(last && !self.working, |this| {
-            this.child(
-                Button::new("redo")
-                    .outline()
-                    .xsmall()
-                    .label("Redo")
-                    .tooltip("Bring it back, files and all, until you send something new")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(Undo::Redo))),
-            )
-        })
-        .into_any_element()
+        let redo = (last && !self.working).then(|| {
+            Button::new("redo")
+                .outline()
+                .xsmall()
+                .label("Redo")
+                .tooltip("Bring it back, files and all, until you send something new")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(Undo::Redo)))
+        });
+        let said = "Undone. Your message is back in the box below.";
+        let words = h_flex()
+            .flex_wrap()
+            .gap_x(px(12.))
+            .gap_y(px(4.))
+            .child(theme::note(cx).line_height(px(20.)).child(said))
+            .children(redo);
+        marked(Icon::new(Extra::Undo2), cx.theme().muted_foreground, words)
+            .mt(px(16.))
+            .py(px(3.))
+            .into_any_element()
     }
 
-    /// What the user wrote. The start of it is enough when it is long.
+    /// What the user wrote, by which one finds one's way, so there is more
+    /// room before it than after. In a run of a project, the coordinator may
+    /// have written it.
     fn render_said(
         &self,
         at: usize,
@@ -1667,57 +1653,29 @@ impl Transcript {
             Button::new(("undo", at))
                 .ghost()
                 .xsmall()
-                .icon(theme::icon(Extra::Undo2, cx).xsmall())
+                // In the middle beside the first line.
+                .absolute()
+                .top(px(10.5))
+                .right(px(9.))
+                .icon(theme::icon(Extra::Undo2, cx))
                 .accessibility_label("Undo this message")
                 .tooltip("Undo this message and all that followed it, files and all")
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(Undo::From(seq))))
         });
-        let theme = cx.theme();
-        let id = said_id(at);
-        let long = text.lines().count() > 14 || text.len() > 1600;
-        let folded = long && !self.open.contains(&id);
-        let label = match folded {
-            true => "Show all",
-            false => "Show less",
-        };
-        let shown_undo = undo.is_some();
-        v_flex()
-            .relative()
-            .w_full()
-            .mt_4()
-            .mb_2()
-            .px(px(14.))
-            .when(shown_undo, |this| this.pr(px(40.)))
-            .py(px(10.))
-            .gap_2()
-            .items_start()
-            .rounded(theme.radius_lg)
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.muted)
-            .text_size(theme::READING)
-            .line_height(relative(1.55))
-            .children(undo.map(|undo| div().absolute().top(px(7.)).right(px(7.)).child(undo)))
-            .children(images)
-            .when(!text.is_empty(), |this| {
-                this.child(
-                    div()
-                        .w_full()
-                        .when(folded, |this| this.line_clamp(10).text_ellipsis())
-                        .child(text.clone()),
-                )
-            })
-            .when(long, |this| {
-                this.child(
-                    Button::new(SharedString::from(id.clone()))
-                        .ghost()
-                        .xsmall()
-                        .ml(px(-4.))
-                        .text_color(theme.muted_foreground)
-                        .label(label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle(&id, cx))),
-                )
-            })
+        let message = self
+            .message(at, text, images, cx)
+            .when(undo.is_some(), |this| this.pr(px(40.)))
+            .children(undo);
+        if self.delegated(at) {
+            return theirs(message, cx).into_any_element();
+        }
+        let (fill, border) = (cx.theme().secondary, cx.theme().border);
+        let before = if at == 0 { px(8.) } else { BEFORE };
+        message
+            .mt(before)
+            .bg(fill)
+            // In the light look a pane that is not in use is nearly as dark.
+            .border_color(if self.aside { border } else { fill })
             .into_any_element()
     }
 }
@@ -1748,29 +1706,84 @@ fn latest_words(thinking: &str) -> String {
     latest.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// How the agent's markdown is set: headings that do not shout, and code in
-/// a box like any other.
-fn reading(cx: &App) -> TextViewStyle {
+/// How the agent's markdown is set: headings that do not shout, code in a box
+/// like any other, and tables with no more lines than they need. A pane that
+/// is `aside` is on the desk, where the usual color behind code is not seen.
+fn reading(aside: bool, cx: &App) -> TextViewStyle {
     let theme = cx.theme();
+    let set = StyleRefinement::default;
     TextViewStyle::default()
-        .paragraph_gap(rems(0.7))
+        .paragraph_gap(rems(0.8))
         .heading_font_size(|level, _| match level {
-            1 => px(18.),
-            2 => px(16.),
+            1 | 2 => px(15.),
             _ => theme::READING,
         })
         .code_block(
-            StyleRefinement::default()
-                .bg(theme.sidebar)
+            set()
+                .bg(theme::well(cx))
                 .border_1()
                 .border_color(theme.border)
+                .pl(px(12.))
+                // Its lines end before the button that copies them, which is
+                // in the middle beside a single one.
+                .pr(px(40.))
+                .py(px(9.)),
+        )
+        .table(set().border_0().bg(transparent_black()))
+        .table_head(
+            set()
+                .text_size(theme::SMALL)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground),
+        )
+        .table_cell(
+            set()
                 .px(px(12.))
-                .py(px(10.)),
+                .py(px(6.))
+                // No lines between columns.
+                .border_color(transparent_black()),
         )
         .inline_code(HighlightStyle {
-            background_color: Some(theme.accent),
+            background_color: Some(match aside {
+                true => theme.sidebar_accent,
+                false => theme.accent,
+            }),
             ..Default::default()
         })
+}
+
+/// Something to know in passing, in the lane of what the agent did.
+fn aside(sign: impl Into<Icon>, text: impl Into<SharedString>, cx: &App) -> Div {
+    let words = theme::note(cx).line_height(px(20.)).child(text.into());
+    marked(sign.into(), cx.theme().muted_foreground, words).py(px(3.))
+}
+
+/// A break in the conversation: what came before is elsewhere, or only summed
+/// up.
+fn break_at(sign: Extra, said: &'static str, more: Option<String>, cx: &App) -> AnyElement {
+    let line = div().flex_1().h_px().bg(cx.theme().border);
+    let said = h_flex()
+        .gap(px(12.))
+        .child(div().min_w_0().child(said))
+        .child(line);
+    let words = theme::note(cx).line_height(px(20.)).child(said);
+    let words = words.children(more.map(|more| div().child(more)));
+    marked(Icon::new(sign), cx.theme().muted_foreground, words)
+        .py(px(8.))
+        .into_any_element()
+}
+
+/// Who wrote the message under it, if that was an agent.
+fn from(who: &'static str, cx: &App) -> Div {
+    aside(Extra::Bot, who, cx).mt(BEFORE).pb(px(4.))
+}
+
+/// The box of such a message. Only what the user wrote is filled.
+fn theirs(message: Div, cx: &App) -> Div {
+    let theme = cx.theme();
+    message
+        .border_color(theme.border)
+        .text_color(theme.sidebar_foreground)
 }
 
 /// How a turn ended, when it was not simply done. A subagent cannot be
@@ -1799,13 +1812,14 @@ fn ended(outcome: &Outcome, subagent: bool, cx: &App) -> AnyElement {
             words::over(outcome).into(),
         ),
     };
-    let failed = matches!(outcome, Outcome::Failed { .. });
-    div()
-        .py_2()
-        .child(
-            theme::notice(icon, color, text, cx)
-                .when(failed, |this| this.text_sm().text_color(theme.danger)),
-        )
+    // What the user can do something about has to be read.
+    let bright = match outcome {
+        Outcome::Failed { .. } | Outcome::Limit => theme.foreground,
+        Outcome::Stopped | Outcome::Done => theme.muted_foreground,
+    };
+    let words = div().text_sm().line_height(px(20.)).text_color(bright);
+    marked(icon, color, words.child(text))
+        .py(px(6.))
         .into_any_element()
 }
 
@@ -1830,7 +1844,6 @@ impl Render for Transcript {
                 }
             })
             .collect();
-        let rows = StyleRefinement::default().pb_0();
         let scroller = MessageScroller::new(
             "transcript",
             self.scroller.clone(),
@@ -1839,11 +1852,10 @@ impl Render for Transcript {
                     .unwrap_or_else(|_| div().into_any_element())
             },
         )
-        .with_row_style(match self.in_pane {
-            true => rows.px_0(),
-            false => rows,
-        })
-        .with_list_style(StyleRefinement::default().pt_2().pb_4());
+        // Each row has its own edges, and the room it needs.
+        .with_row_style(StyleRefinement::default().px_0().pb_0())
+        .with_list_style(StyleRefinement::default().pt(px(8.)).pb(px(20.)))
+        .with_jump_button_renderer(|button| button.small().accessibility_label("Jump to latest"));
         // Nothing may lie over a question or its buttons.
         let top = self.scroller.read(cx).logical_scroll_top().item_ix;
         let asking = self
@@ -1854,7 +1866,11 @@ impl Render for Transcript {
             .any(|row| matches!(row, Row::Tool(tool) if tool.question.is_some()));
         let scroller = match asking {
             true => scroller.jump_button(false),
-            false => scroller.with_bottom_fade(cx.theme().background),
+            // A pane the user is not in is darker.
+            false => scroller.with_bottom_fade(match self.aside {
+                true => cx.theme().sidebar,
+                false => cx.theme().background,
+            }),
         };
         // What a subagent cannot use is the run's to say.
         let missing = match self.of {
@@ -1865,38 +1881,30 @@ impl Render for Transcript {
             .size_full()
             .when(self.loading, |this| {
                 this.child(
-                    self.column(false).pt_4().child(
-                        h_flex()
-                            .gap_2()
-                            .text_size(theme::SMALL)
-                            .text_color(cx.theme().muted_foreground)
-                            .child(Spinner::new().xsmall())
+                    self.column().pt(px(16.)).child(
+                        theme::note(cx)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(mark(Spinner::new().xsmall()))
                             .child("Loading the conversation…"),
                     ),
                 )
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .child(scroller)
-                    .when(self.in_pane, |rows| {
-                        rows.on_prepaint(move |place, window, cx| {
-                            drawn
-                                .update(cx, |this, cx| this.drawn_in(place.size, window, cx))
-                                .ok();
-                        })
-                    }),
-            )
+            .child(div().flex_1().min_h_0().child(scroller).on_prepaint(
+                move |place, window, cx| {
+                    drawn
+                        .update(cx, |this, cx| this.drawn_in(place.size, window, cx))
+                        .ok();
+                },
+            ))
             .when(!missing.is_empty(), |this| {
                 let warning = cx.theme().warning;
-                this.child(
-                    self.column(false).pt_1().gap_1().children(
-                        missing
-                            .into_iter()
-                            .map(|text| theme::notice(Icon::new(Extra::Plug), warning, text, cx)),
-                    ),
-                )
+                let missing = missing.into_iter().map(|text| {
+                    let words = theme::note(cx).line_height(px(20.)).child(text);
+                    marked(Icon::new(Extra::Plug), warning, words)
+                });
+                this.child(self.column().pt(px(4.)).children(missing))
             })
     }
 }

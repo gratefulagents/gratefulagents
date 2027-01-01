@@ -4,10 +4,10 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as Extra;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, StyledExt as _,
-    h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, IconName, Selectable as _, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -112,16 +112,6 @@ impl Render for Computer {
         let supported = mac_window::available();
         let enabled = supported && limit.enabled;
         let theme = cx.theme();
-        let row = |title: &'static str, about: &'static str| {
-            h_flex().gap_4().px(px(14.)).py(px(11.)).child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(3.))
-                    .child(div().text_sm().font_medium().child(title))
-                    .child(theme::note(cx).line_height(px(17.)).child(about)),
-            )
-        };
         let enable = Switch::new("computer-on")
             .checked(enabled)
             .disabled(!supported)
@@ -184,60 +174,77 @@ impl Render for Computer {
         } else {
             "Guide only. The agent can look and point, but can’t click, scroll or type."
         };
-        let access = settings::boxed(cx)
-            .child(
-                row(
-                    "Enable Computer Use",
-                    "Turn off to stop sharing and remove these tools from local runs.",
-                )
-                .child(enable),
-            )
-            .child(
-                row(
-                    "Desktop sharing",
-                    "Make all displays available in Share Screen. Turning this off also stops automatic access.",
-                )
-                .border_t_1()
-                .border_color(theme.border)
-                .child(desktop),
-            )
-            .child(
-                row(
-                    "Automatic desktop access",
-                    "Just ask in a chat on This Mac. After review, the app can send images from any display to your model for that turn, without asking you to pick a window.",
-                )
-                .border_t_1()
-                .border_color(theme.border)
-                .child(automatic),
-            )
-            .child(
-                row("Offer control when sharing", mode)
-                    .border_t_1()
-                    .border_color(theme.border)
-                    .child(control),
-            );
-        let status = |allowed, otherwise: &'static str| {
-            let (color, label) = if allowed {
-                (theme.success, "Allowed")
-            } else {
-                (theme.muted_foreground, otherwise)
+        // What came of it is said beside the button.
+        let tested =
+            self.note.clone().unwrap_or_else(|| match limit.desktop {
+                true => "Captures the main display once and discards it. Nothing goes to a model."
+                    .into(),
+                false => "Captures one image on this Mac and discards it. Nothing goes to a model."
+                    .into(),
+            });
+        let test = Button::new("computer-test")
+            .small()
+            .outline()
+            .disabled(!enabled || self.testing || (limit.desktop && !self.permissions.recording))
+            .label(match (self.testing, limit.desktop) {
+                (true, _) => "Testing…",
+                (_, true) => "Test desktop",
+                (_, false) => "Test window…",
+            })
+            .on_click(cx.listener(move |this, _, _, cx| this.test(limit.desktop, cx)));
+        let row = |name: &'static str, about: SharedString, end: AnyElement| {
+            settings::row()
+                .gap(px(16.))
+                .child(settings::words(name, about, cx))
+                .child(div().flex_none().child(end))
+        };
+        let access = [
+            row(
+                "Enable Computer Use",
+                "Turn off to stop sharing and remove these tools from local runs.".into(),
+                enable.small().into_any_element(),
+            ),
+            row(
+                "Desktop sharing",
+                "Make all displays available in Share Screen. Turning this off also stops automatic access.".into(),
+                desktop.small().into_any_element(),
+            ),
+            row(
+                "Automatic desktop access",
+                "Just ask in a chat on This Mac. After review, the app can send images from any display to your model for that turn, without asking you to pick a window.".into(),
+                automatic.small().into_any_element(),
+            ),
+            row(
+                "Offer control when sharing",
+                mode.into(),
+                control.small().into_any_element(),
+            ),
+            row("Test capture", tested, test.into_any_element()),
+        ];
+        // Without it the desktop that was turned on can't be shared.
+        let missing = enabled && limit.desktop && !self.permissions.recording;
+        let state = |allowed: bool, color: Hsla, otherwise: &'static str| {
+            let (color, said) = match allowed {
+                true => (theme.success, "Allowed"),
+                false => (color, otherwise),
             };
             h_flex()
-                .gap_2()
+                .flex_none()
+                .gap(px(8.))
                 .child(theme::dot(color))
-                .child(theme::note(cx).child(label))
+                .child(theme::note(cx).child(said))
         };
-        let recording = row("Screen Recording", if limit.desktop && !self.permissions.recording {
-            "Allow gratefulagents under Screen & System Audio Recording, then quit and reopen it. No audio is recorded."
-        } else {
-            "Needed for Desktop, not for one window. No audio is recorded."
-        })
-        .child(status(self.permissions.recording, if supported { "Picker only" } else { "Unavailable" }))
-        .when(enabled && limit.desktop && !self.permissions.recording, |row| {
-            row.child(Button::new("computer-recording")
+        let quiet = theme.muted_foreground;
+        let recorded = match missing {
+            _ if !supported => state(false, quiet, "Unavailable"),
+            true => state(false, theme.warning, "Not allowed yet"),
+            false => state(self.permissions.recording, quiet, "One window only"),
+        };
+        let allow = missing.then(|| {
+            Button::new("computer-recording")
                 .small()
                 .outline()
-                .label("Set Up…")
+                .label("Set up…")
                 .accessibility_label("Set up Screen Recording")
                 .on_click(cx.listener(|this, _, _, cx| {
                     if !mac_window::request_recording() {
@@ -245,54 +252,46 @@ impl Render for Computer {
                     }
                     this.permissions = mac_window::permissions();
                     cx.notify();
-                })))
+                }))
         });
+        let recording = row(
+            "Screen Recording",
+            match missing {
+                true => "Allow gratefulagents under Screen & System Audio Recording, then quit and reopen it. No audio is recorded.",
+                false => "Needed for desktop sharing, not for one window. No audio is recorded.",
+            }
+            .into(),
+            h_flex().gap(px(12.)).child(recorded).children(allow).into_any_element(),
+        );
         let open = Button::new("computer-accessibility")
             .small()
             .outline()
-            .label("Open Settings")
+            .label("System Settings…")
             .accessibility_label("Open Accessibility in System Settings")
             .on_click(|_, _, cx| {
                 cx.open_url(
                     "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
                 );
             });
-        let accessibility = row("Accessibility", "Needed for control, not for guidance.")
-            .border_t_1()
-            .border_color(theme.border)
-            .child(status(self.permissions.accessibility, "Not allowed"))
-            .child(open);
-        let stop = if self.permissions.listening {
-            "Press Esc twice within a second, or click Stop on the floating bar."
-        } else {
-            "Press Esc twice within a second while gratefulagents is active. In another app, use Stop on the floating bar."
-        };
-        let key = || {
-            theme::mono(cx)
-                .px_2()
-                .py_1()
-                .rounded(px(5.))
-                .bg(theme.background)
-                .border_1()
-                .border_color(theme.border)
-                .child("Esc")
-        };
-        let emergency = row("Stop sharing", stop)
-            .border_t_1()
-            .border_color(theme.border)
-            .child(h_flex().gap_1().child(key()).child(key()));
-        let test = Button::new("computer-test")
-            .small()
-            .outline()
-            .disabled(!enabled || self.testing || (limit.desktop && !self.permissions.recording))
-            .label(if self.testing {
-                "Testing…"
-            } else if limit.desktop {
-                "Test Desktop"
-            } else {
-                "Test Window…"
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.test(limit.desktop, cx)));
+        let accessibility = row(
+            "Accessibility",
+            "Needed for control, not for guidance.".into(),
+            h_flex()
+                .gap(px(12.))
+                .child(state(self.permissions.accessibility, quiet, "Not allowed"))
+                .child(open)
+                .into_any_element(),
+        );
+        let key = || Kbd::label("Esc").outline();
+        let stop = row(
+            "Stop sharing",
+            match self.permissions.listening {
+                true => "Press Esc twice within a second, or click Stop on the floating bar.",
+                false => "Press Esc twice within a second while gratefulagents is active. In another app, use Stop on the floating bar.",
+            }
+            .into(),
+            h_flex().gap(px(4.)).child(key()).child(key()).into_any_element(),
+        );
         let about = if supported && limit.automatic {
             "Ask in chat, or choose Share Screen → One window to limit what the agent sees."
         } else if supported {
@@ -300,38 +299,21 @@ impl Render for Computer {
         } else {
             "Computer Use needs macOS 15.2 or later."
         };
-        let test_note = self.note.clone().unwrap_or_else(|| {
-            if limit.desktop {
-                "Test Desktop captures the main display once and discards the image. Nothing goes to a model.".into()
-            } else {
-                "Test Window captures one image on this Mac and discards it. Nothing goes to a model.".into()
-            }
+        let error = self.error.clone().map(|error| {
+            let close = cx.listener(|this, _, _, cx| {
+                this.error = None;
+                cx.notify();
+            });
+            theme::problem("computer-problem", error, close, cx)
         });
-        let content = settings::pane("Computer Use", about, Some(test), cx)
-            .child(access)
+        let parts = settings::pane("Computer Use", about, None, cx)
+            .children(error)
+            .child(settings::rows(access, cx))
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .child("Mac permissions and safety"),
-                    )
-                    .child(
-                        settings::boxed(cx)
-                            .child(recording)
-                            .child(accessibility)
-                            .child(emergency),
-                    )
-                    .child(theme::note(cx).line_height(px(17.)).child(test_note))
-                    .children(
-                        self.error
-                            .clone()
-                            .map(|error| theme::note(cx).text_color(theme.warning).child(error)),
-                    ),
+                settings::section("Mac permissions and safety", "", None, cx)
+                    .child(settings::rows([recording, accessibility, stop], cx)),
             );
-        settings::scroll("computer-scroll", &self.scroll, content)
+        settings::scroll("computer-scroll", &self.scroll, parts)
     }
 }
 
@@ -347,6 +329,33 @@ pub(crate) enum Share {
         id: tokio::task::Id,
     },
     Selected(Arc<mac_window::Window>, Message),
+}
+
+/// One of two choices for the next message.
+fn option(id: &'static str, label: &'static str, chosen: bool, cx: &App) -> Button {
+    let theme = cx.theme();
+    Button::new(id)
+        .ghost()
+        .xsmall()
+        .px(px(6.))
+        .rounded(theme.radius - px(2.))
+        .selected(chosen)
+        .when(!chosen, |this| this.text_color(theme.muted_foreground))
+        .label(label)
+}
+
+/// Two such choices, one of which is in use, in one frame.
+fn either(one: Button, other: Button, cx: &App) -> Div {
+    let theme = cx.theme();
+    h_flex()
+        .flex_none()
+        .p(px(1.))
+        .gap(px(1.))
+        .rounded(theme.radius)
+        .border_1()
+        .border_color(theme.border)
+        .child(one)
+        .child(other)
 }
 
 impl Main {
@@ -389,7 +398,8 @@ impl Main {
                 .small()
                 .ghost()
                 .icon(theme::icon(Extra::Monitor, cx).small())
-                .when(!compact, |button| button.label("Share Screen"))
+                // As quiet as what is beside it until it is in use.
+                .when(open && !compact, |button| button.label("Share Screen"))
                 .accessibility_label("Share Screen")
                 .selected(open)
                 .tooltip(why.unwrap_or("Share one window or your desktop with your next message"))
@@ -433,19 +443,16 @@ impl Main {
         let close = Button::new("window-cancel")
             .xsmall()
             .ghost()
-            .icon(IconName::Close)
+            .icon(theme::icon(IconName::Close, cx))
             .accessibility_label("Cancel sharing")
+            .tooltip("Cancel sharing")
             .on_click(cx.listener(|this, _, _, cx| {
                 this.share = None;
                 cx.notify();
             }));
         let scope = |id: &'static str, label: &'static str, screen: bool| {
-            Button::new(id)
-                .xsmall()
-                .ghost()
-                .selected(screen == desktop)
+            option(id, label, screen == desktop, cx)
                 .disabled(picking)
-                .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if screen && !limit.desktop {
                         this.computer_settings(window, cx);
@@ -459,10 +466,9 @@ impl Main {
                     }
                 }))
         };
-        let scopes = h_flex()
-            .gap_1()
-            .child(scope("one-window", "One window", false))
-            .child(scope(
+        let scopes = either(
+            scope("one-window", "One window", false),
+            scope(
                 "desktop-share",
                 if limit.desktop {
                     "Desktop"
@@ -470,43 +476,54 @@ impl Main {
                     "Set up Desktop…"
                 },
                 true,
-            ));
-        let allow = limit.control && !picking;
+            ),
+            cx,
+        );
+        // The one that is not in use switches to itself.
+        let mode = |label: &'static str, controls: bool| {
+            if controls == control {
+                return option("window-mode-now", label, true, cx)
+                    .accessibility_label(format!("{label}, in use"));
+            }
+            option("window-mode", label, false, cx).on_click(cx.listener(move |this, _, _, cx| {
+                this.share = Some(Share::Choose {
+                    desktop,
+                    control: controls,
+                });
+                cx.notify();
+            }))
+        };
+        let allowed = if control {
+            "Control after review"
+        } else {
+            "Guide only"
+        };
+        let modes = match limit.control && !picking {
+            true => either(mode("Guide only", false), mode("Allow control", true), cx),
+            false => theme::note(cx).px_1().child(allowed),
+        };
         let choice = h_flex()
+            .w_full()
             .flex_wrap()
             .gap_2()
             .child(scopes)
+            .child(modes)
             .child(div().flex_1())
-            .child(theme::note(cx).child(if control {
-                "Control after review"
-            } else {
-                "Guide only"
-            }))
-            .when(allow, |line| {
-                line.child(
-                    Button::new("window-mode")
-                        .xsmall()
-                        .outline()
-                        .label(if control {
-                            "Guide only"
-                        } else {
-                            "Allow control"
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.share = Some(Share::Choose {
-                                desktop,
-                                control: !control,
-                            });
-                            cx.notify();
-                        })),
-                )
-            })
             .child(close);
+        let info = match control && !picking {
+            true => format!("{allowed}. {info}"),
+            false => info,
+        };
         Some(
             v_flex()
-                .px_2()
-                .pb_2()
-                .gap_1()
+                // From edge to edge of the box, its words in line with those
+                // of the message.
+                .mx(px(-8.))
+                .pl(px(18.))
+                .pr(px(8.))
+                .pt(px(2.))
+                .pb(px(8.))
+                .gap(px(6.))
                 .border_b_1()
                 .border_color(cx.theme().border)
                 .child(choice)

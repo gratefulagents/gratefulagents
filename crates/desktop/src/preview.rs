@@ -73,7 +73,8 @@ impl Render for Preview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(web) = &self.web else {
             return theme::note(cx)
-                .p(px(14.))
+                .px_6()
+                .py(px(14.))
                 .child("This computer cannot show it here. Open it in the browser instead.")
                 .into_any_element();
         };

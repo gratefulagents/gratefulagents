@@ -122,8 +122,7 @@ pub fn tile(
         .rounded(theme.radius)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.sidebar)
-        .cursor_pointer()
+        .bg(theme.group_box)
         .hover(|this| this.border_color(theme.input))
         .focus_visible(|this| this.border_color(theme.ring))
         .child(shown)
@@ -378,7 +377,8 @@ impl App {
                 .w_full()
                 .flex_wrap()
                 .gap(px(6.))
-                .px_2()
+                // In line with the text.
+                .px(px(10.))
                 .children(images),
         )
     }

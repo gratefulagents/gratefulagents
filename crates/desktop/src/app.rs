@@ -13,6 +13,7 @@ use gpui_kit::component::input::{
     InlineToken, Input, InputEvent, InputState, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, TitleBar,
@@ -27,6 +28,7 @@ use runner_core::sandbox;
 use runner_core::{Provider, claude};
 use service::{Start, Status};
 
+use crate::accounts;
 use crate::cloud::{self, Reach};
 use crate::commands::Output;
 use crate::copies::Copies;
@@ -38,6 +40,7 @@ use crate::images::{Attached, Given};
 use crate::light::Light;
 use crate::manage::{DeleteRun, Models, RenameRun};
 use crate::mention::Mentions;
+use crate::model_list::ModelList;
 use crate::notify::Notices;
 use crate::panel::{Fit, Panel};
 use crate::panel::{Opened, PanelView};
@@ -112,30 +115,63 @@ pub(crate) const PANE: &str = "pane";
 /// The corners of the message box, and the round buttons in one of them.
 const ROUND: Pixels = px(14.);
 const DISC: Pixels = px(28.);
+/// How far in from the edge of the message box its text starts. What stands
+/// over and under the box starts there too.
+pub(crate) const INSET: Pixels = px(19.);
+/// With less room than this the message box has signs in place of words.
+const WORDS: Pixels = px(600.);
 
-/// What the agent may do, shown under the message box.
-const ALLOWS: &str = if sandbox::ENFORCED {
-    "gratefulagents can read your files and change the ones in this folder. A reviewer model decides when it wants to go further."
-} else {
-    "gratefulagents can read your files and change the ones in this folder. A reviewer model decides before it runs any command."
-};
+/// What the agent may do: in a few words, which are always beside the message
+/// box, and in full, which opens from them.
+struct Allows(&'static str, &'static str);
+
+const IN_FOLDER: Allows = Allows(
+    "Can change files in this folder",
+    if sandbox::ENFORCED {
+        "gratefulagents can read your files and change the ones in this folder. A reviewer model decides when it wants to go further."
+    } else {
+        "gratefulagents can read your files and change the ones in this folder. A reviewer model decides before it runs any command."
+    },
+);
 
 /// What it may do in a separate copy of the folder.
-const IN_A_COPY: &str = if sandbox::ENFORCED {
-    "gratefulagents works in its own copy and leaves your folder as it is. A reviewer model decides when it wants to go further."
+const IN_A_COPY: Allows = if sandbox::ENFORCED {
+    Allows(
+        "Leaves your folder as it is",
+        "gratefulagents works in its own copy and leaves your folder as it is. A reviewer model decides when it wants to go further.",
+    )
 } else {
-    "gratefulagents works in its own copy of this folder. A reviewer model decides before it runs any command."
+    Allows(
+        "Works in its own copy",
+        "gratefulagents works in its own copy of this folder. A reviewer model decides before it runs any command.",
+    )
 };
 
 /// What it may do when the user chose no folder.
-const WITHOUT_FOLDER: &str = if sandbox::ENFORCED {
-    "gratefulagents can read your files and works in a folder of its own. A reviewer model decides when it wants to go further."
-} else {
-    "gratefulagents can read your files and works in a folder of its own. A reviewer model decides before it runs any command."
-};
+const WITHOUT_FOLDER: Allows = Allows(
+    "Works in a folder of its own",
+    if sandbox::ENFORCED {
+        "gratefulagents can read your files and works in a folder of its own. A reviewer model decides when it wants to go further."
+    } else {
+        "gratefulagents can read your files and works in a folder of its own. A reviewer model decides before it runs any command."
+    },
+);
 
-/// What the agent does in the cloud, shown under the message box.
-const IN_CLOUD: &str = "gratefulagents works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.";
+/// What it does in the cloud, with a repository and without.
+const IN_CLOUD: Allows = Allows(
+    "Cannot touch this Mac",
+    "gratefulagents works by itself in its own copy of the repository in the cloud. It cannot touch this Mac.",
+);
+const ALONE_IN_CLOUD: Allows = Allows(
+    "Cannot touch this Mac",
+    "gratefulagents works in a folder of its own in the cloud. It cannot touch this Mac.",
+);
+
+/// What the agent of a project's own conversation does.
+const COORDINATES: Allows = Allows(
+    "Only workers can change files",
+    "The reviewer checks requests to start, message or stop runs and asks you when needed. Only workers can change files.",
+);
 
 pub struct App {
     pub(crate) runs: Runs,
@@ -207,6 +243,7 @@ pub struct App {
     /// How hard the model of new runs thinks, as last chosen.
     pub(crate) effort: Option<String>,
     pub(crate) models: Entity<Models>,
+    pub(crate) model_list: Entity<ModelList>,
     _changed: Option<Subscription>,
     _answers: Option<Subscription>,
     _undo: Option<Subscription>,
@@ -375,18 +412,25 @@ impl App {
             Repository::new(home.clone(), cloud, repos.clone(), window, cx)
         });
         let models = cx.new(|_| Models::new(runs.clone()));
+        let model_list = cx.new(|cx| ModelList::new(window, cx));
         let subscriptions = vec![
             subscription,
             to_subagent,
             cx.observe(&models, |_, _, cx| cx.notify()),
+            cx.observe(&model_list, |this, list, cx| {
+                if let Some(place) = list.read(cx).place() {
+                    this.read_plans(place, cx);
+                }
+                cx.notify();
+            }),
             cx.observe(&repos, |_, _, cx| cx.notify()),
             // The user may have been at work in the folder.
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() && this.shown.is_none() {
                     this.read_starts(cx);
                 }
-                if window.is_window_active() {
-                    this.review_changed(true, cx);
+                if let Some(review) = this.review.clone().filter(|_| window.is_window_active()) {
+                    review.update(cx, |review, cx| review.read_if_old(cx));
                 }
                 this.looked(window, cx);
                 this.at_app(window, cx);
@@ -441,6 +485,7 @@ impl App {
             model: SharedString::default(),
             effort: None,
             models,
+            model_list,
             _changed: None,
             _answers: None,
             _undo: None,
@@ -607,7 +652,7 @@ impl App {
         if minute {
             self.read_projects(cx);
         }
-        if at_work && self.reviewing {
+        if at_work {
             self.review_changed(false, cx);
         }
         let goes_on = self
@@ -1098,9 +1143,7 @@ impl App {
             window,
             |this, _, UseSkill(name): &UseSkill, window, cx| {
                 this.page = None;
-                if this.panel_fit(window, cx) == Some(Fit::Instead) {
-                    this.toggle_panel(window, cx);
-                }
+                this.uncover(window, cx);
                 this.insert_skill(name, window, cx);
             },
         )
@@ -1453,12 +1496,14 @@ impl App {
         cx.notify();
     }
 
+    /// Signing in: a screen of its own before the first run, and in place of
+    /// the message box under a run whose plan has no sign-in.
     fn render_sign_in(&self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
+        let theme = cx.theme().clone();
+        let alone = self.shown.is_none();
         let open = |url: &str| {
             let url = url.to_owned();
             Button::new("open-page")
-                .primary()
                 .label("Open the page")
                 .on_click(move |_, _, cx| cx.open_url(&url))
         };
@@ -1469,17 +1514,17 @@ impl App {
                 this.sign_in = SignIn::Idle;
                 cx.notify();
             }));
-        let actions = h_flex().flex_wrap().justify_center().gap_2().pt_2();
-        let required = self
-            .shown_run(cx)
-            .map(|run| Provider::for_model(&run.model));
-        let mut paste = None;
-        let mut code_shown = None;
-        let (title, description, actions): (_, SharedString, _) = match &self.sign_in {
+        let run = self.shown_run(cx);
+        let run = run.map(|run| (run.id.place, Provider::for_model(&run.model)));
+        let actions = h_flex().flex_wrap().gap(px(8.));
+        // The plan signed in to now, and what it asks for: to copy a code, or
+        // to paste one.
+        let (mut signing, mut asked) = (None, None);
+        let (title, about, actions): (SharedString, SharedString, _) = match &self.sign_in {
             SignIn::Claude { pending, code, .. } => {
-                paste = Some(div().w_full().max_w(px(340.)).child(
-                    Input::new(code).aria_label("Claude authorization code or callback URL"),
-                ));
+                signing = Some(Provider::Claude);
+                let label = "Claude authorization code or callback URL";
+                asked = Some(Input::new(code).aria_label(label).into_any_element());
                 let complete = Button::new("complete-claude")
                     .primary()
                     .label("Complete sign-in")
@@ -1489,48 +1534,62 @@ impl App {
                     .accessibility_label("Copy sign-in link")
                     .value(pending.url().to_owned());
                 (
-                    "Finish signing in to Claude Code",
+                    "Finish signing in to Claude Code".into(),
                     "Approve access in your browser. Paste the full code (including # and everything after it) or the callback URL.".into(),
                     actions
                         .child(complete)
                         .child(open(pending.url()).outline())
-                        .child(copy)
-                        .child(cancel),
+                        .child(cancel)
+                        .child(copy),
                 )
             }
             SignIn::Waiting {
                 provider, prompt, ..
-            } => match prompt {
-                Some(SignInPrompt::Page { url, opened }) => (
-                    "Finish signing in",
-                    match opened {
-                        true => "Continue in your browser, then come back here.".into(),
-                        false => "Open the sign-in page to continue.".into(),
-                    },
-                    actions.child(open(url)).child(cancel),
-                ),
-                Some(SignInPrompt::Code { url, code }) => {
-                    code_shown = Some(SharedString::from(code.clone()));
-                    (
-                        "Enter this code",
-                        format!("Type it at {url}, on any device.").into(),
-                        actions.child(open(url)).child(cancel),
-                    )
+            } => {
+                signing = Some(*provider);
+                let name = provider.name();
+                match prompt {
+                    Some(SignInPrompt::Page { url, opened }) => {
+                        let (about, open) = match opened {
+                            true => (
+                                "Continue in your browser, then come back here.",
+                                open(url).outline(),
+                            ),
+                            false => ("Open the sign-in page to continue.", open(url).primary()),
+                        };
+                        (
+                            format!("Finish signing in to {name}").into(),
+                            about.into(),
+                            actions.child(open).child(cancel),
+                        )
+                    }
+                    Some(SignInPrompt::Code { url, code }) => {
+                        let code = SharedString::from(code.clone());
+                        let large = theme::mono(cx).text_size(px(22.)).line_height(px(30.));
+                        let copy = Clipboard::new("copy-code")
+                            .accessibility_label("Copy the code")
+                            .value(code.clone());
+                        let row = h_flex().justify_between();
+                        asked = Some(row.child(large.child(code)).child(copy).into_any_element());
+                        (
+                            "Enter this code".into(),
+                            format!("Type it at {url}, on any device.").into(),
+                            actions.child(open(url).primary()).child(cancel),
+                        )
+                    }
+                    None => (
+                        format!("Signing in to {name}").into(),
+                        format!("Contacting {name}…").into(),
+                        actions.child(cancel),
+                    ),
                 }
-                None => (
-                    "Signing in",
-                    format!("Contacting {}…", provider.name()).into(),
-                    actions.child(cancel),
-                ),
-            },
+            }
             SignIn::Idle => {
-                let title = match required {
-                    None => "Sign in to start",
-                    Some(Provider::Claude) => "This run uses Claude Code",
-                    Some(Provider::ChatGpt) => "This run uses ChatGPT",
-                    Some(Provider::Copilot) => "This run uses GitHub Copilot",
+                let title = match run {
+                    None => "Sign in to start".into(),
+                    Some((_, provider)) => format!("This run uses {}", provider.name()),
                 };
-                let description = match (&self.cloud.server, required) {
+                let about = match (&self.cloud.server, run) {
                     (Some(_), _) => {
                         "Your server keeps each sign-in for runs here and in the cloud."
                     }
@@ -1540,98 +1599,157 @@ impl App {
                          Your sign-ins stay on this computer."
                     }
                 };
-                let mut actions = actions;
-                for provider in Provider::ALL {
-                    if required.is_some_and(|p| p != provider) {
-                        continue;
+                let code = Button::new("use-code")
+                    .label("Use a ChatGPT device code")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_sign_in(Provider::ChatGpt, SignInMethod::DeviceCode, cx)
+                    }));
+                let actions = match run {
+                    // In line with what is over it.
+                    None => actions.child(
+                        code.ghost()
+                            .small()
+                            .ml(px(-7.5))
+                            .text_color(theme.muted_foreground),
+                    ),
+                    Some((place, provider)) => {
+                        let words = format!("Sign in with {}", provider.name());
+                        // Another plan is the user's own choice, never a silent
+                        // change to a conversation.
+                        let others = Provider::ALL.into_iter().any(|p| self.can_use(place, p));
+                        let model = self.render_model(cx).filter(|_| others);
+                        actions
+                            .child(self.sign_in_button(provider, words, cx).primary())
+                            .when(provider == Provider::ChatGpt, |this| {
+                                this.child(code.outline())
+                            })
+                            .children(model.map(|model| div().ml_auto().child(model)))
                     }
-                    let button = match provider {
-                        Provider::ChatGpt => Button::new("sign-in").primary(),
-                        Provider::Claude => Button::new("sign-in-claude").outline(),
-                        Provider::Copilot => Button::new("sign-in-copilot").outline(),
-                    };
-                    let button = button
-                        .label(format!("Sign in with {}", provider.name()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.add_account(provider, window, cx)
-                        }));
-                    actions = actions.child(button);
-                    if provider == Provider::ChatGpt {
-                        let device = Button::new("use-code")
-                            .outline()
-                            .label("Use a ChatGPT device code")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_sign_in(provider, SignInMethod::DeviceCode, cx)
-                            }));
-                        actions = actions.child(device);
-                    }
-                }
-                // A different subscription is an explicit choice, never a
-                // silent change to an existing conversation.
-                if let Some(run) = self.shown_run(cx)
-                    && Provider::ALL
-                        .into_iter()
-                        .any(|p| self.can_use(run.id.place, p))
-                {
-                    actions = actions.children(self.render_model(cx));
-                }
-                (title, description.into(), actions)
+                };
+                (title.into(), about.into(), actions)
             }
         };
-        let code = code_shown.map(|code| {
-            h_flex()
-                .gap_2()
-                .px_4()
-                .py_2()
-                .rounded(cx.theme().radius_lg)
+        let about = div()
+            .text_sm()
+            .text_color(theme.muted_foreground)
+            .child(about);
+        let title = div().font_semibold().child(title);
+        if !alone {
+            let plan = signing.or(run.map(|(_, provider)| provider));
+            return v_flex()
+                .w_full()
+                // Its lower edge is where that of the message box is.
+                .mb(px(30.))
+                .p(px(16.))
+                .gap(px(12.))
+                .rounded(ROUND)
                 .border_1()
-                .border_color(cx.theme().input)
+                .border_color(theme.border)
+                .bg(theme.popover)
+                .shadow(theme::lift(cx))
                 .child(
-                    theme::mono(cx)
-                        .text_size(px(22.))
-                        .line_height(px(30.))
-                        .child(code.clone()),
+                    v_flex()
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .children(plan.map(|plan| accounts::mark(plan).size(px(16.))))
+                                .child(title.text_size(px(15.)).line_height(px(22.)))
+                                .when(signing.is_some(), |this| {
+                                    this.child(div().flex_1()).child(Spinner::new().small())
+                                }),
+                        )
+                        .child(about),
                 )
+                .children(asked)
+                .child(actions)
+                .into_any_element();
+        }
+        let plans = match &signing {
+            Some(plan) => std::slice::from_ref(plan),
+            None => &Provider::ALL[..],
+        };
+        let plans = plans.iter().enumerate().map(|(at, plan)| {
+            let button = self.sign_in_button(*plan, "Sign in", cx).w(px(66.));
+            h_flex()
+                .h(px(52.))
+                .pl(px(16.))
+                .pr(px(12.))
+                .gap(px(12.))
+                .when(at > 0, |this| this.border_t_1().border_color(theme.border))
+                .child(accounts::mark(*plan).size(px(18.)))
                 .child(
-                    Clipboard::new("copy-code")
-                        .accessibility_label("Copy the code")
-                        .value(code),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .font_medium()
+                        .child(plan.name()),
                 )
+                .map(|this| match (signing, plan) {
+                    (Some(_), _) => this.child(Spinner::new().small().into_any_element()),
+                    (None, Provider::ChatGpt) => this.child(button.primary().into_any_element()),
+                    (None, _) => this.child(button.outline().into_any_element()),
+                })
         });
-        let waiting = matches!(self.sign_in, SignIn::Waiting { .. });
-        let alone = self.shown.is_none();
+        let plans: Vec<Div> = plans.collect();
         v_flex()
-            .w_full()
-            .px_6()
-            .items_center()
-            .gap_2()
-            .when(alone, |this| {
-                this.pb(px(48.)).child(theme::logo(px(44.)).mb_4())
-            })
+            .id("signing-in")
+            .size_full()
+            .overflow_y_scroll()
             .child(
-                h_flex()
-                    .gap_2()
-                    .text_size(if alone { px(20.) } else { px(15.) })
-                    .font_semibold()
-                    .when(waiting, |this| this.child(Spinner::new().small()))
-                    .child(title),
+                v_flex()
+                    .flex_grow_1()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .w_full()
+                    .max_w(px(460.))
+                    .mx_auto()
+                    .px_6()
+                    .pt(px(16.))
+                    // In the middle of the sheet, rather than under its bar.
+                    .pb(theme::BAR)
+                    .child(theme::logo(px(40.)))
+                    .child(title.mt(px(20.)).text_size(px(20.)).line_height(px(28.)))
+                    .child(about.mt(px(4.)))
+                    .child(
+                        theme::card(cx)
+                            .mt(px(20.))
+                            .children(plans)
+                            .children(asked.map(|asked| {
+                                div()
+                                    .px(px(16.))
+                                    .py(px(14.))
+                                    .border_t_1()
+                                    .border_color(theme.border)
+                                    .child(asked)
+                            })),
+                    )
+                    .child(actions.mt(px(14.))),
             )
-            .child(
-                div()
-                    .max_w(px(440.))
-                    .text_center()
-                    .text_sm()
-                    .text_color(muted)
-                    .child(description),
-            )
-            .children(code)
-            .children(paste)
-            .child(actions)
             .into_any_element()
     }
 
-    /// The screen a new run starts from.
-    fn render_home(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The button that starts signing in to `plan`.
+    fn sign_in_button(
+        &self,
+        plan: Provider,
+        words: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(match plan {
+            Provider::ChatGpt => "sign-in",
+            Provider::Claude => "sign-in-claude",
+            Provider::Copilot => "sign-in-copilot",
+        })
+        .label(words)
+        .accessibility_label(format!("Sign in with {}", plan.name()))
+        .on_click(cx.listener(move |this, _, window, cx| this.add_account(plan, window, cx)))
+    }
+
+    /// The screen a new run starts from: the message box, and under it a few
+    /// ways to begin.
+    fn render_home(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let in_cloud = self.place == Place::Cloud;
         let plain = !in_cloud && self.folder.is_none();
@@ -1645,25 +1763,8 @@ impl App {
             false => &STARTS[..],
         };
         let starts = starts.iter().enumerate().map(|(at, (icon, name, task))| {
-            v_flex()
-                .id(("start", at))
-                .role(Role::Button)
-                .aria_label(*name)
-                .tab_index(0)
-                .flex_1()
-                .min_w_0()
-                .p(px(12.))
-                .gap_2()
-                .rounded(theme.radius_lg)
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.sidebar)
-                .text_sm()
-                .text_color(theme.sidebar_foreground)
-                .cursor_pointer()
-                .hover(|this| this.border_color(theme.input).text_color(theme.foreground))
-                .focus_visible(|this| this.border_color(theme.ring))
-                .on_click(cx.listener(move |this, _, window, cx| {
+            way(("start", at), *icon, *name, theme.sidebar_foreground, cx).on_click(cx.listener(
+                move |this, _, window, cx| {
                     this.composer.update(cx, |composer, cx| {
                         composer.set_value(*task, window, cx);
                         composer.focus(window, cx);
@@ -1672,11 +1773,19 @@ impl App {
                         this.choose_folder(window, cx);
                     }
                     cx.notify();
-                }))
-                .child(theme::icon(*icon, cx).small())
-                .child(*name)
+                },
+            ))
         });
-        let first = self.composer.read(cx).value().is_empty();
+        let starts: Vec<Button> = starts.collect();
+        let import = (!in_cloud).then(|| {
+            let (id, label) = ("import-claude", crate::import::LABEL);
+            way(id, Extra::FileInput, label, theme.muted_foreground, cx)
+                .on_click(cx.listener(|this, _, window, cx| this.import_claude(window, cx)))
+        });
+        let empty = self.composer.read(cx).value().is_empty() && self.attached.is_empty();
+        // The box stays where it is, and grows downward. Nothing that is often
+        // here is out of view in the smallest window.
+        let over = (window.viewport_size().height - px(410.)) * 0.4;
         v_flex()
             .id("home")
             .size_full()
@@ -1689,39 +1798,56 @@ impl App {
                     .max_w(theme::COLUMN)
                     .mx_auto()
                     .px_6()
-                    .pt_4()
-                    .pb(px(56.))
-                    .justify_center()
-                    .items_center()
-                    .child(theme::logo(px(44.)))
+                    .pt(over.max(px(16.)))
+                    .pb(px(10.))
                     .child(
                         div()
-                            .pt(px(18.))
-                            .pb(px(26.))
-                            .text_size(px(20.))
+                            .pl(INSET)
+                            .pb(px(20.))
+                            .text_size(px(26.))
+                            .line_height(px(32.))
                             .font_semibold()
                             .child("What should get done?"),
                     )
-                    // Images need the room in a small window.
-                    .when(offered && self.attached.is_empty(), |this| {
-                        this.child(
-                            h_flex()
-                                .w_full()
-                                .items_stretch()
-                                .gap(px(10.))
-                                .pb(px(10.))
-                                // Kept in place while typing, so nothing jumps.
-                                .when(!first, |this| this.invisible())
-                                .children(starts),
-                        )
-                    })
-                    .child(self.render_composer(cx)),
+                    .child(self.render_composer(window, cx))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .items_start()
+                            .pt(px(14.))
+                            .pl(INSET - px(8.))
+                            // They are in the way of nothing once there is a
+                            // task, and keep their place so nothing jumps.
+                            .when(offered && empty, |this| this.children(starts))
+                            .child(div().flex_1().min_h(px(12.)))
+                            .children(import),
+                    ),
             )
             .into_any_element()
     }
 
-    /// Where a new run works, under the message box.
+    /// Where a new run works, and how else to begin one in a small pane.
     pub(crate) fn render_where(&self, cx: &mut Context<Self>) -> Div {
+        self.render_place(cx)
+            .items_start()
+            .flex_wrap()
+            .when(self.place == Place::Here, |this| {
+                this.child(div().flex_1()).child(
+                    Button::new("import-claude")
+                        .ghost()
+                        .small()
+                        .icon(Extra::FileInput)
+                        .label(crate::import::LABEL)
+                        .text_color(cx.theme().muted_foreground)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.import_claude(window, cx)),
+                        ),
+                )
+            })
+    }
+
+    /// This Mac or the cloud, and where there a new run works.
+    fn render_place(&self, cx: &mut Context<Self>) -> Div {
         let app = cx.entity().downgrade();
         let connected = self.cloud.server.is_some();
         let place = self.place;
@@ -1774,30 +1900,30 @@ impl App {
         h_flex()
             .w_full()
             .min_w_0()
-            .items_start()
-            .flex_wrap()
             .gap_1()
-            .child(places)
-            .children(here)
-            .when(place == Place::Here, |this| {
-                this.child(div().flex_1()).child(
-                    Button::new("import-claude")
-                        .ghost()
-                        .small()
-                        .icon(Extra::FileInput)
-                        .label(crate::import::LABEL)
-                        .text_color(cx.theme().muted_foreground)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.import_claude(window, cx)),
-                        ),
-                )
-            })
+            // There may be a word of warning under the repository.
+            .items_start()
+            .child(div().flex_none().child(places))
+            // A long name gives way.
+            .children(here.into_iter().map(|one| div().min_w(px(40.)).child(one)))
             .when(place == Place::Cloud, |this| {
                 this.child(div().flex_1().min_w_0().child(self.repository.clone()))
             })
     }
 
-    fn render_composer(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// How wide the conversation is, as the message box under it.
+    fn width(&self, window: &Window, cx: &gpui_kit::App) -> Pixels {
+        let beside = match self.panel_fit(window, cx) {
+            Some(Fit::Beside(width)) => px(width),
+            _ => px(0.),
+        };
+        self.inside(window).size.width - beside
+    }
+
+    /// The message box with all that goes with it: over it what the user
+    /// should know first and what waits to be read, and under it, for a new
+    /// run, where that works. Those two lie on a tray the box stands on.
+    fn render_composer(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let run = self.shown_run(cx);
         // One that moved away goes on where it went, and takes nothing here.
@@ -1822,139 +1948,217 @@ impl App {
             .into_any_element();
         }
         let home = self.shown.is_none();
-        let working = run.is_some_and(at_work);
-        let in_cloud = match run {
-            Some(run) => run.id.place == Place::Cloud,
-            None => home && self.place == Place::Cloud,
-        };
-        let in_copy = match run {
-            Some(run) => run.worktree.is_some(),
-            None => home && self.copies.chosen().is_some(),
-        };
-        let plain = match run {
-            Some(run) => run.plain,
-            None => home && !in_cloud && self.folder.is_none(),
-        };
-        let doing = run
-            .filter(|_| working)
-            .map(|run| self.render_doing(run, cx));
-        #[cfg(target_os = "macos")]
-        let (share, access) = (
-            self.share_button(working || self.panel_shown, cx),
-            self.share_options(cx),
-        );
-        #[cfg(not(target_os = "macos"))]
-        let (share, access): (Option<Button>, Option<Div>) = (None, None);
-        let edge = match run.is_some_and(|run| run.asks) {
-            true => theme.warning.opacity(0.5),
-            false => theme.input,
-        };
+        let wordy = self.width(window, cx) >= WORDS;
         let plan = self.render_plan_line(cx).filter(|_| !self.panel_tells(cx));
         let chip = self.render_chip(cx);
         let queue = self.shown.as_ref();
-        let queue = queue.and_then(|shown| self.render_queue(shown, cx));
+        let queue = queue.and_then(|shown| self.render_waiting(shown, cx));
+        let allows = self.render_allows(run, wordy, cx);
+        let doing = run
+            .filter(|run| at_work(run))
+            .map(|run| self.render_doing(run, cx));
         v_flex()
             .w_full()
             .gap_2()
             .children(self.render_notes(cx))
             .children(plan)
             .children(chip)
-            // Up against the box.
-            .children(queue.map(|queue| queue.mb(px(-8.))))
             .child(
-                div()
-                    .id("composer")
+                v_flex()
                     .relative()
                     .w_full()
-                    .p(px(1.))
-                    .rounded(ROUND)
-                    .bg(edge)
-                    .cursor_text()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.composer
-                            .update(cx, |composer, cx| composer.focus(window, cx));
-                    }))
-                    .group_drag_over::<ExternalPaths>(PANE, |this| this.bg(theme.ring))
-                    .children(self.light.round(1., px(36.)).map(|light| {
-                        // GPUI cuts it off in a square. This covers what is
-                        // left outside the round corners, and only that.
-                        let over = px(7.);
-                        let corners = div()
+                    .when(home || queue.is_some(), |this| {
+                        // Its other end is out of sight behind the box.
+                        let hidden = ROUND * 2.;
+                        let tray = div()
                             .absolute()
-                            .inset(-over)
-                            .rounded(ROUND + over)
-                            .border(over)
-                            .border_color(theme.background);
-                        let cut = div().absolute().inset_0().overflow_hidden();
-                        cut.child(light).child(corners)
-                    }))
+                            .left_0()
+                            .right_0()
+                            .top(if home { hidden } else { px(0.) })
+                            .bottom(if home { px(0.) } else { hidden })
+                            .rounded(ROUND)
+                            .border_1()
+                            .border_color(theme.border)
+                            .bg(theme.group_box);
+                        this.child(tray)
+                    })
+                    .children(queue)
+                    .child(self.render_box(run, wordy, cx))
+                    .map(|this| match home {
+                        true => this.child(
+                            h_flex()
+                                .relative()
+                                .w_full()
+                                .items_start()
+                                .gap_2()
+                                .pl(INSET - px(7.5))
+                                // Its last sign is right under what sends.
+                                .pr(px(10.))
+                                .py(px(7.))
+                                .child(self.render_place(cx).flex_1())
+                                .child(allows),
+                        ),
+                        // As high with nothing to say, so nothing jumps.
+                        false => this.child(
+                            h_flex()
+                                .w_full()
+                                .h(px(30.))
+                                .gap_2()
+                                .pl(INSET)
+                                .pr(px(10.))
+                                .child(div().flex_1().min_w_0().children(doing))
+                                .child(allows),
+                        ),
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// The message box itself, with what is sent along and how it is answered.
+    fn render_box(
+        &self,
+        run: Option<&Listed>,
+        wordy: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let home = self.shown.is_none();
+        let queued = self.shown.as_ref();
+        let queued = queued.is_some_and(|shown| !shown.read(cx).queued().is_empty());
+        let working = run.is_some_and(at_work);
+        #[cfg(target_os = "macos")]
+        let (share, access) = (self.share_button(!wordy, cx), self.share_options(cx));
+        #[cfg(not(target_os = "macos"))]
+        let (share, access): (Option<Button>, Option<Div>) = (None, None);
+        let edge = match run.is_some_and(|run| run.asks) {
+            true => theme.warning.opacity(0.5),
+            false => theme.input,
+        };
+        // GPUI cuts the light off in a square. This covers what is left outside
+        // the round corners, and only that, in the color of what is behind.
+        let over = px(7.);
+        let corners = |color| {
+            // Any lower, and GPUI would round them less.
+            let high = (ROUND + over) * 2.;
+            let half = div().absolute().left(-over).right(-over).h(high);
+            half.border_x(over).border_color(color)
+        };
+        let above = corners(match queued {
+            true => theme.group_box,
+            false => theme.background,
+        });
+        let above = above.top(-over).border_t(over).rounded_t(ROUND + over);
+        let under = corners(theme.background);
+        let under = under.bottom(-over).border_b(over).rounded_b(ROUND + over);
+        let light = self.light.round(1., px(36.));
+        let images = Button::new("add-images")
+            .ghost()
+            .small()
+            .icon(theme::icon(Extra::ImagePlus, cx).small())
+            .accessibility_label("Add images")
+            .tooltip("Add images, or paste or drop them here")
+            .disabled(self.attached.len() >= MAX_IMAGES)
+            .on_click(cx.listener(|this, _, _, cx| this.choose_images(cx)));
+        // Gives way down to `least`, where its name is cut short. What sends
+        // and stops never does.
+        let yields = |part: Option<AnyElement>, least: f32, first: f32| {
+            part.map(|part| div().min_w(px(least)).flex_shrink(first).child(part))
+        };
+        div()
+            .id("composer")
+            .relative()
+            .w_full()
+            .p(px(1.))
+            .rounded(ROUND)
+            .bg(edge)
+            .shadow(theme::lift(cx))
+            .cursor_text()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.composer
+                    .update(cx, |composer, cx| composer.focus(window, cx));
+            }))
+            .group_drag_over::<ExternalPaths>(PANE, |this| this.bg(theme.ring))
+            .children(light.map(|light| {
+                let cut = div().absolute().inset_0().overflow_hidden();
+                cut.child(light).child(above).child(under)
+            }))
+            .child(
+                v_flex()
+                    .relative()
+                    .p(px(8.))
+                    .gap(px(6.))
+                    .rounded(ROUND - px(1.))
+                    .bg(theme.popover)
+                    .children(self.render_attached(cx))
+                    .children(access)
+                    .child(self.render_field(cx).when(home, |this| this.min_h(px(64.))))
                     .child(
-                        v_flex()
-                            .relative()
-                            .p(px(8.))
-                            .gap(px(6.))
-                            .rounded(ROUND - px(1.))
-                            .bg(match theme.is_dark() {
-                                true => theme.sidebar,
-                                false => theme.background,
-                            })
-                            .children(self.render_attached(cx))
-                            .children(access)
-                            .child(self.render_field(cx).when(home, |this| this.min_h(px(64.))))
+                        h_flex()
+                            .w_full()
+                            // Puts the first sign under the text.
+                            .pl(px(5.))
+                            .gap(px(4.))
+                            .child(images)
+                            .children(share)
+                            .child(div().flex_1())
                             .child(
                                 h_flex()
-                                    .w_full()
-                                    .pl_2()
-                                    .gap_2()
-                                    .child(
-                                        Button::new("add-images")
-                                            .ghost()
-                                            .small()
-                                            .ml(px(-4.))
-                                            .icon(theme::icon(Extra::ImagePlus, cx).small())
-                                            .accessibility_label("Add images")
-                                            .tooltip("Add images, or paste or drop them here")
-                                            .disabled(self.attached.len() >= MAX_IMAGES)
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.choose_images(cx)
-                                                }),
-                                            ),
-                                    )
-                                    .children(share)
-                                    .child(
-                                        div().flex_1().min_w_0().overflow_hidden().children(doing),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .flex_none()
-                                            .when(run.is_some_and(|r| r.coordinator), |row| {
-                                                row.min_w_0().flex_shrink(1.).flex_wrap().justify_end()
-                                            })
-                                            .children(self.render_usage(cx))
-                                            .children(self.render_model(cx))
-                                            .children(self.render_effort(cx)),
-                                    )
+                                    .min_w_0()
+                                    .children(self.render_usage(cx))
+                                    .children(yields(self.render_model(cx), 64., 1000.))
+                                    .children(yields(self.render_effort(cx), 52., 1.)),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_none()
+                                    .gap(px(6.))
                                     .children(working.then(|| self.stop_button(DISC, cx)))
                                     .child(self.send_button(DISC, cx)),
                             ),
                     ),
             )
-            .when(home, |this| this.child(self.render_where(cx)))
+    }
+
+    /// What the agent may do where the run shown works, or the next one: a few
+    /// quiet words or only their sign, which open all of it.
+    fn render_allows(&self, run: Option<&Listed>, wordy: bool, cx: &gpui_kit::App) -> Popover {
+        let in_cloud = run.map_or(self.place, |run| run.id.place) == Place::Cloud;
+        let in_copy = match run {
+            Some(run) => run.worktree.is_some(),
+            None => self.copies.chosen().is_some(),
+        };
+        let plain = match run {
+            Some(run) => run.plain,
+            None => !in_cloud && self.folder.is_none(),
+        };
+        let Allows(words, all) = match in_copy {
+            _ if run.is_some_and(|run| run.coordinator) => COORDINATES,
+            _ if in_cloud && plain => ALONE_IN_CLOUD,
+            _ if in_cloud => IN_CLOUD,
+            true => IN_A_COPY,
+            false if plain => WITHOUT_FOLDER,
+            false => IN_FOLDER,
+        };
+        let button = Button::new("allows")
+            .ghost()
+            .small()
+            .accessibility_label(words)
+            .tooltip(all)
             .child(
-                theme::note(cx)
-                    .when(home, |this| this.pl_2())
-                    .line_height(px(17.))
-                    .child(match in_copy {
-                        _ if run.is_some_and(|r| r.coordinator) => "The reviewer checks requests to start, message or stop runs and asks you when needed. Only workers can change files.",
-                        _ if in_cloud && plain => "gratefulagents works in a folder of its own in the cloud. It cannot touch this Mac.",
-                        _ if in_cloud => IN_CLOUD,
-                        true => IN_A_COPY,
-                        false if plain => WITHOUT_FOLDER,
-                        false => ALLOWS,
-                    }),
-            )
-            .into_any_element()
+                h_flex()
+                    .gap(px(5.))
+                    .text_size(theme::SMALL)
+                    .text_color(cx.theme().muted_foreground)
+                    .child(theme::icon(Extra::ShieldCheck, cx))
+                    .when(wordy, |this| this.child(words)),
+            );
+        theme::over(Popover::new("allowed"), cx)
+            .p(px(12.))
+            .anchor(Anchor::BottomRight)
+            .trigger(button)
+            .max_w(px(320.))
+            .text_sm()
+            .child(all)
     }
 
     /// Where the message is typed, with the list over it to point at files or
@@ -2012,19 +2216,11 @@ impl App {
     /// What a run at work is doing, and for how long it has been.
     fn render_doing(&self, run: &Listed, cx: &gpui_kit::App) -> AnyElement {
         if run.asks {
-            // Where the words do not fit, they go to a line that is not
-            // seen, and the dot says it.
-            let line = px(18.);
-            let part = || h_flex().flex_none().h(line).whitespace_nowrap();
             return h_flex()
-                .h(line)
-                .flex_wrap()
-                .content_start()
-                .gap_x_2()
-                .overflow_hidden()
-                .text_size(px(13.))
-                .child(part().child(theme::dot(cx.theme().warning)))
-                .child(part().child("Waiting for your answer"))
+                .gap_2()
+                .text_size(theme::SMALL)
+                .child(theme::dot(cx.theme().warning))
+                .child(div().min_w_0().truncate().child("Waiting for your answer"))
                 .into_any_element();
         }
         let shown = self.shown.as_ref().map(|shown| shown.read(cx));
@@ -2037,7 +2233,7 @@ impl App {
         h_flex()
             .w_full()
             .gap_2()
-            .text_size(px(13.))
+            .text_size(theme::SMALL)
             .text_color(cx.theme().muted_foreground)
             .child(
                 div()
@@ -2179,42 +2375,55 @@ impl App {
         )
     }
 
-    /// The row at the top of the window: which run this is, and where.
+    /// The row at the top of the window: which run this is and where, and at
+    /// its end what opens beside it. Each end keeps to its own side, so what is
+    /// said at one never moves the other.
     fn render_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let split = self.split();
         let run = self.shown_run(cx).filter(|_| self.page.is_none() && !split);
         let title = run.map(|run| {
-            let changes = (!run.plain && !run.coordinator).then(|| self.render_changes_button(cx));
-            let changes = changes.flatten();
-            let alone = changes.is_none();
+            let changes =
+                (!run.plain && !run.coordinator).then(|| self.render_changes_button(window, cx));
             let place = self
                 .projects
                 .conversation(run)
                 .unwrap_or_else(|| run.source.clone());
+            // In a small window the folder's own name has to do.
+            let small = self.inside(window).size.width < WORDS;
+            let own = place.rsplit('/').next().filter(|_| small);
+            let own = SharedString::from(own.unwrap_or(&place).to_owned());
             let place = SharedString::from(place);
             // With panes the bar has more to hold, so little is left of it.
             let least = match self.panes.on {
                 true => px(28.),
-                false => px(120.),
+                false => px(96.),
             };
             let mark = match run.id.place {
                 Place::Here => Icon::new(IconName::Folder),
                 Place::Cloud => settings::cloud_icon(),
             };
+            let title = SharedString::from(run.title.clone());
+            let full = title.clone();
             h_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_3()
                 .text_sm()
                 .child(
                     div()
+                        .id("title")
                         .min_w_0()
                         .truncate()
-                        .font_medium()
-                        .child(run.title.clone()),
+                        .font_semibold()
+                        .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx))
+                        .child(title),
                 )
-                .child(self.render_run_menu(run, cx))
+                .child(
+                    div()
+                        .flex_none()
+                        .ml(px(2.))
+                        .child(self.render_run_menu(run, cx)),
+                )
                 .when(run.coordinator, |bar| {
                     let id = run.id.clone();
                     bar.child(
@@ -2238,30 +2447,23 @@ impl App {
                         // Gives way before the title does, down to its end.
                         .flex_shrink(1000.)
                         .min_w(least)
+                        .ml(px(8.))
                         .gap_1()
                         .text_size(theme::SMALL)
                         .text_color(theme.muted_foreground)
-                        .tooltip({
-                            let place = place.clone();
-                            move |window, cx| Tooltip::new(place.clone()).build(window, cx)
-                        })
+                        .tooltip(move |window, cx| Tooltip::new(place.clone()).build(window, cx))
                         .child(theme::icon(mark, cx))
                         // Its end says which folder it is.
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_ellipsis_start()
-                                .child(place),
-                        )
+                        .child(div().min_w_0().truncate().text_ellipsis_start().child(own))
                 }))
-                .children(self.render_copy(run, cx))
-                .children(changes)
+                .children(self.render_copy(run, small, cx))
                 .child(
                     h_flex()
                         .flex_none()
-                        .gap_1()
-                        .when(alone, |this| this.ml_auto())
+                        .ml_auto()
+                        .pl(px(12.))
+                        .gap(px(4.))
+                        .children(changes.flatten())
                         .children(self.render_panes_end(true, window, cx))
                         .children(self.render_terminal_button(cx))
                         .child(self.render_panel_button(self.panel_shown, cx)),
@@ -2273,16 +2475,17 @@ impl App {
         };
         TitleBar::new()
             .h(theme::BAR)
-            .bg(theme.background)
+            .bg(transparent_black())
             .border_color(match split || title.is_some() {
                 true => theme.border,
                 false => transparent_black(),
             })
             // Clear of the window's own buttons, which are over this now.
             .pl(match self.sidebar_hidden {
-                true => px(84.),
+                true => px(80.),
                 false if split => panes::SIDE,
-                false => px(22.),
+                // As far in as what is under it in a small window.
+                false => px(22.5),
             })
             .child(
                 h_flex()
@@ -2341,26 +2544,23 @@ impl Render for App {
             (Some((_, page)), _, _) => page.clone().into_any_element(),
             (None, Some(_), Some(review)) => review.into_any_element(),
             (None, Some(shown), None) => shown.clone().into_any_element(),
-            (None, None, _) if signed_in => self.render_home(cx),
+            (None, None, _) if signed_in => self.render_home(window, cx),
             (None, None, _) => self.render_sign_in(cx),
         };
         // Under a run: the message box, or the way to sign in again.
         let below = self.page.is_none() && self.shown.is_some() && !split;
-        let below = below.then(|| match signed_in {
-            true => div()
+        let below = below.then(|| {
+            div()
                 .w_full()
                 .max_w(theme::COLUMN)
                 .mx_auto()
                 .px_6()
                 .pt_2()
-                .pb_4()
-                .child(self.render_composer(cx)),
-            false => div()
-                .w_full()
-                .py_6()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(self.render_sign_in(cx)),
+                .pb(px(6.))
+                .child(match signed_in {
+                    true => self.render_composer(window, cx),
+                    false => self.render_sign_in(cx),
+                })
         });
         let writing = self.page.is_none() && signed_in && !moved;
         let managed = self.shown_run(cx).filter(|_| self.page.is_none());
@@ -2424,21 +2624,23 @@ impl Render for App {
                     move |this, _: &DeleteRun, window, cx| this.ask_delete(run.clone(), window, cx),
                 ))
             })
-            .bg(cx.theme().background)
+            .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
             .children(leaving)
             .child(self.render_sidebar(window, cx))
             .child(
-                v_flex()
-                    .h_full()
-                    .flex_1()
-                    .min_w_0()
+                theme::sheet(cx)
+                    .when(!self.sidebar_hidden, |this| this.ml_0())
                     .child(self.render_bar(window, cx))
                     .child(
                         h_flex()
                             .flex_1()
                             .min_h_0()
                             .items_stretch()
+                            // And while the panel has the message box's room.
+                            .when(fit == Some(Fit::Instead), |this| {
+                                this.track_focus(&self.composer.focus_handle(cx))
+                            })
                             .children(chat)
                             .children(fit.map(|fit| self.render_panel(fit, cx))),
                     ),
@@ -2453,6 +2655,30 @@ impl Render for App {
 
 pub(crate) fn at_work(run: &Listed) -> bool {
     matches!(run.status, Status::Running | Status::Asking)
+}
+
+/// A way to begin a run, with its sign under the first letter in the message
+/// box.
+fn way(
+    id: impl Into<ElementId>,
+    icon: Extra,
+    words: impl Into<SharedString>,
+    color: Hsla,
+    cx: &gpui_kit::App,
+) -> Button {
+    let words = words.into();
+    Button::new(id)
+        .ghost()
+        .h(px(30.))
+        .px(px(8.))
+        .accessibility_label(words.clone())
+        .child(
+            h_flex()
+                .gap(px(10.))
+                .text_color(color)
+                .child(theme::icon(icon, cx).with_size(px(14.)))
+                .child(words),
+        )
 }
 
 /// After typing, GPUI takes nothing to be under the mouse until it moves, and

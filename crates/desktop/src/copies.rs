@@ -82,18 +82,20 @@ fn choices(
     starts: Option<&Starts>,
     chosen: Option<&Start>,
 ) -> Vec<Group<Option<Start>>> {
-    let group = |label, icon: Icon, rows: Vec<(Option<Start>, String, String)>| {
+    let group = |label, rows: Vec<(Option<Start>, String, String)>| {
         let names = rows.iter().map(|(_, name, _)| &**name);
         let hits = fuzzy::search(query, names, picker::MOST);
         let rows = hits.into_iter().map(|hit| {
             let (goal, name, note) = rows[hit.at].clone();
             Row {
                 checked: goal.as_ref() == chosen,
+                // Under no heading, it has its own sign.
+                icon: goal.is_none().then(|| Icon::new(IconName::Folder)),
                 goal,
-                icon: icon.clone(),
                 name: name.into(),
                 letters: hit.letters,
                 note: note.into(),
+                acts: false,
             }
         });
         Group {
@@ -102,8 +104,12 @@ fn choices(
             score: 0,
         }
     };
-    let itself = vec![(None, "The folder itself".into(), String::new())];
-    let mut groups = vec![group(None, Icon::new(IconName::Folder), itself)];
+    let itself = (
+        None,
+        "The folder itself".into(),
+        "Changes your files in place".into(),
+    );
+    let mut groups = vec![group(None, vec![itself])];
     if let Some(starts) = starts {
         let current = starts.current.as_ref();
         let now = current.map_or("What is checked out now", |name| name);
@@ -124,8 +130,8 @@ fn choices(
             let start = Start::Branch(branch.clone());
             copies.push((Some(start), branch.clone(), note.into()));
         }
-        let label = Some("In a separate copy, starting from");
-        groups.push(group(label, Icon::new(Extra::GitBranch), copies));
+        let label = "In a separate copy, starting from";
+        groups.push(group(Some((Icon::new(Extra::GitBranch), label)), copies));
     }
     groups
 }
@@ -381,10 +387,11 @@ impl App {
     }
 
     /// The folder that was made for `run`, a copy or one of its own, and what
-    /// can be done with it.
+    /// can be done with it. In a `small` window only its sign is there.
     pub(crate) fn render_copy(
         &self,
         run: &Listed,
+        small: bool,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let (label, icon, about, path) = match (&run.worktree, &run.workspace) {
@@ -411,7 +418,10 @@ impl App {
             .small()
             .max_w(px(260.))
             .accessibility_label(label.clone())
-            .tooltip(about)
+            .tooltip(match small {
+                true => label.clone(),
+                false => about.into(),
+            })
             .child(
                 h_flex()
                     .min_w_0()
@@ -419,7 +429,9 @@ impl App {
                     .text_size(theme::SMALL)
                     .text_color(cx.theme().muted_foreground)
                     .child(theme::icon(icon, cx))
-                    .child(div().min_w_0().truncate().child(label)),
+                    .when(!small, |this| {
+                        this.child(div().min_w_0().truncate().child(label))
+                    }),
             )
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
@@ -450,8 +462,11 @@ impl App {
                         )
                     })
             });
-        // Gives way before the bar gets too long for a small window.
-        Some(div().min_w(px(60.)).child(button))
+        // Gives way before the bar gets too long.
+        Some(match small {
+            true => div().flex_none().child(button),
+            false => div().min_w(px(60.)).child(button),
+        })
     }
 
     /// Ask which branch the work in the run's copy should be on.
@@ -589,7 +604,7 @@ mod tests {
         assert_eq!(
             find("", &starts),
             [
-                (None, "The folder itself ".into()),
+                (None, "The folder itself Changes your files in place".into()),
                 (Some(Start::Folder), "main with 3 changed files".into()),
                 (branch("main"), "main as last committed".into()),
                 (branch("fix/leap-year"), "fix/leap-year ".into()),

@@ -16,7 +16,7 @@ use runner_core::github::SITE;
 use runner_core::tools::visible;
 
 use crate::Service;
-use crate::changes::{keep, names, repo_of, whose};
+use crate::changes::{NOT_YET, keep, names, repo_of, whose};
 use crate::git::{self, Repo, Scratch, git, output, text};
 use crate::moving::https_of;
 
@@ -180,7 +180,7 @@ impl Shipping {
 impl Service {
     /// Where the work of `run` stands now.
     pub async fn shipping(&self, run: &str) -> Result<Shipping> {
-        let (found, repo, snapshots, start) = self.started(run).await?;
+        let (found, repo, snapshots, start) = self.started(run).await?.context(NOT_YET)?;
         let scratch = Scratch::new()?;
         let now = self.files_now(&repo, &scratch).await?;
         let head = repo.commit("HEAD").await;
