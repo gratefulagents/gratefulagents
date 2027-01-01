@@ -855,6 +855,7 @@ fn by_runner(event: &Event) -> bool {
         event,
         Event::Assistant { .. }
             | Event::Browsed { .. }
+            | Event::PlanLimit { .. }
             | Event::ToolResult { .. }
             | Event::Reported { .. }
             | Event::CommandOutput { .. }

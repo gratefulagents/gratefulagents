@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use futures_util::StreamExt as _;
@@ -17,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::commands::{News, STOPPED_BY_USER, says_over};
 use crate::event::{self, Answerer, Call, Event, Image, Outcome, Permission, Sender, ToolStatus};
-use crate::model::{Heard, ModelChoice, Reply, RunModel};
+use crate::model::{Heard, ModelChoice, PlanLimit, Reply, RunModel};
 use crate::past::{self, Look};
 use crate::picture::{self, Picture, Pictures};
 use crate::review::Review;
@@ -69,11 +70,11 @@ enum Step {
     Finish(Outcome),
 }
 
-/// The last of `events` that is part of the agent's own conversation, which
-/// what a subagent saved is not.
+/// Neither a subagent's work nor a pause changes the conversation, notably
+/// when the model is partway through a hosted tool.
 fn last_own(events: &[Event]) -> Option<&Event> {
     let mut latest = events.iter().rev();
-    latest.find(|event| !matches!(event, Event::Subagent { .. }))
+    latest.find(|event| !matches!(event, Event::Subagent { .. } | Event::PlanLimit { .. }))
 }
 
 /// What to do next, from the saved events alone.
@@ -94,6 +95,7 @@ fn next(events: &[Event]) -> Step {
             | Event::Assistant { paused: true, .. }
             | Event::ToolResult { .. }
             | Event::Browsed { .. }
+            | Event::PlanLimit { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Reported { .. }
@@ -295,9 +297,22 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                     }
                     match self.ask(run, &mut sight, &now).await? {
                         Ok(()) => continue,
-                        Err(error) => Outcome::Failed {
-                            error: format!("{error:#}"),
-                        },
+                        Err(error) => {
+                            if let Some(limit) = error.downcast_ref::<PlanLimit>()
+                                && let Some(resets_at) = limit.next_reset()
+                                && self.auto_resume()
+                            {
+                                self.save(run, vec![Event::PlanLimit { resets_at }], &[])
+                                    .await?;
+                                // Start the next step with anything the user
+                                // sent while we waited, not a synthetic prompt.
+                                self.wait_for_reset(resets_at, cancel).await;
+                                continue;
+                            }
+                            Outcome::Failed {
+                                error: format!("{error:#}"),
+                            }
+                        }
                     }
                 }
                 Step::Finish(outcome) => outcome,
@@ -323,6 +338,31 @@ impl<S: Store, T: Tokens + Clone> Agent<S, T> {
                 return Ok(());
             }
             run.push(more);
+        }
+    }
+
+    fn auto_resume(&self) -> bool {
+        self.tools.setup.as_ref().is_some_and(|s| s.auto_resume())
+    }
+
+    /// A Mac can sleep through a reset. Recheck wall time rather than sleeping
+    /// the whole interval on a clock that can stop while the machine sleeps.
+    async fn wait_for_reset(&self, at: i64, cancel: &CancellationToken) {
+        let Ok(reset) = jiff::Timestamp::from_second(at) else {
+            return;
+        };
+        loop {
+            if !self.auto_resume() {
+                cancel.cancel();
+                return;
+            }
+            let Ok(left) = Duration::try_from(reset - jiff::Timestamp::now()) else {
+                return;
+            };
+            tokio::select! {
+                () = cancel.cancelled() => return,
+                () = tokio::time::sleep(left.min(Duration::from_secs(60))) => {}
+            }
         }
     }
 

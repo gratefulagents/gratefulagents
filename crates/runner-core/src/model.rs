@@ -33,6 +33,42 @@ pub fn when(at: i64) -> Option<String> {
     Some(format!("{time} on {}", zoned.strftime("%A %-d %B")))
 }
 
+/// Only a subscription refusal with a known reset can be waited out. Keep
+/// the time separate from the safe explanation shown if the run stops.
+#[derive(Debug)]
+pub(crate) struct PlanLimit {
+    pub reason: &'static str,
+    pub resets_at: Option<i64>,
+}
+
+impl PlanLimit {
+    pub fn next_reset(&self) -> Option<i64> {
+        let at = jiff::Timestamp::from_second(self.resets_at?).ok()?;
+        (at > jiff::Timestamp::now()).then(|| at.as_second())
+    }
+}
+
+impl From<&'static str> for PlanLimit {
+    fn from(reason: &'static str) -> Self {
+        Self {
+            reason,
+            resets_at: None,
+        }
+    }
+}
+
+impl std::fmt::Display for PlanLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason)?;
+        if let Some(when) = self.resets_at.and_then(when) {
+            write!(f, " It resets at {when}. Send a message then to carry on.")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PlanLimit {}
+
 /// What is left of the user's plan, as last found out.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Limits {

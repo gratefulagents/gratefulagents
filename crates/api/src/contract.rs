@@ -2252,6 +2252,7 @@ fn a_setup(url: &str) -> Setup {
     Setup {
         instructions: Some("Use British spelling.".into()),
         reviewer: Some("Ask before publishing.".into()),
+        auto_resume: true,
         skills: vec![SkillFiles {
             name: "tidy".into(),
             files: [("SKILL.md".to_owned(), skill_md.to_owned())].into(),
@@ -2301,6 +2302,7 @@ pub async fn the_setup_goes_in_and_its_secrets_never_come_out(subject: &impl Sub
     let loaded = pod.load().await.unwrap().setup.unwrap();
     assert_eq!(loaded.instructions, setup.instructions);
     assert_eq!(loaded.reviewer, setup.reviewer);
+    assert!(loaded.auto_resume);
     let search = &loaded.servers["search"];
     let shown = search.address.as_deref();
     assert_eq!(shown, Some("https://search.example.com/mcp"));

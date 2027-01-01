@@ -505,7 +505,11 @@ impl Window {
         self.send("target Settings").await?;
         self.wait("label:Accounts").await?;
         self.wait("id:refresh-usage").await?;
+        ensure!(!service.defaults()?.auto_resume);
         self.capture("accounts").await?;
+        self.click("id:auto-resume").await?;
+        ensure!(service.defaults()?.auto_resume);
+        ensure!(service.defaults()?.model() == "gpt-test");
         self.send("resize 675 455").await?;
         self.send("wait 200").await?;
         self.capture("compact").await?;
@@ -516,7 +520,11 @@ impl Window {
         self.click("id:save-reviewer").await?;
         self.capture("reviewer").await?;
         timeout(Duration::from_secs(12), async {
-            while server.client().setup().await?.setup.reviewer.as_deref() != Some(personal) {
+            loop {
+                let settings = server.client().setup().await?.setup;
+                if settings.reviewer.as_deref() == Some(personal) && settings.auto_resume {
+                    break;
+                }
                 self.send("wait 100").await?;
             }
             anyhow::Ok(())

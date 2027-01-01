@@ -706,6 +706,19 @@ pub fn sentence(text: &str) -> String {
     first.chain(rest).collect()
 }
 
+/// A record of the pause, even if the user later stopped the run.
+pub fn plan_limit(resets_at: i64) -> String {
+    match crate::model::when(resets_at) {
+        Some(when) => format!("Usage limit reached. Scheduled to resume at {when}."),
+        None => "Usage limit reached.".into(),
+    }
+}
+
+pub fn waiting_for_reset(resets_at: i64) -> Option<&'static str> {
+    (resets_at > jiff::Timestamp::now().as_second())
+        .then_some("Waiting for the usage limit to reset")
+}
+
 /// What thinking is about now: the title of its latest part, as the model
 /// writes it in bold on a line of its own.
 pub fn heading(thinking: &str) -> Option<String> {

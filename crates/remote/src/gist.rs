@@ -69,6 +69,7 @@ impl Gist {
                 None
             }
             Event::Browsed { step } => Some(line(&Line::browsed(step), State::Done)),
+            Event::PlanLimit { resets_at } => self.at_work.then(|| words::plan_limit(*resets_at)),
             Event::CommandOutput {
                 session, command, ..
             } => Some(line(&Line::output(*session, command), State::Done)),

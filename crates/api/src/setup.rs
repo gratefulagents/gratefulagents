@@ -38,6 +38,9 @@ pub struct Setup {
     /// Personal instructions for tool reviews only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
+    /// Wait for a usage reset instead of ending the turn.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resume: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillFiles>,
     /// The user's own servers, as `mcp.json` has them.
@@ -92,6 +95,8 @@ pub struct RunnerSetup {
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reviewer: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resume: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<SkillFiles>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -127,6 +132,7 @@ impl RunnerSetup {
     pub fn instructions_only(self) -> Self {
         Self {
             instructions: self.instructions,
+            auto_resume: self.auto_resume,
             ..Self::default()
         }
     }
@@ -155,6 +161,7 @@ impl RunnerSetup {
         Self {
             instructions: setup.instructions.clone(),
             reviewer: setup.reviewer.clone(),
+            auto_resume: setup.auto_resume,
             skills: setup.skills.clone(),
             servers: servers.collect(),
             values: values.keys().cloned().collect(),

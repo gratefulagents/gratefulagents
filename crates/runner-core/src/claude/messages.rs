@@ -16,7 +16,7 @@ use rig_core::providers::auth::AuthContext;
 use rig_core::wasm_compat::WasmCompatSend;
 use serde_json::{Value, json};
 
-use crate::model::{Failure, ModelChoice, ModelStream};
+use crate::model::{Failure, ModelChoice, ModelStream, PlanLimit};
 
 pub(crate) const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 // New models can require a newer client even when the account lists them.
@@ -240,9 +240,9 @@ pub(crate) fn stream(
         .map_err(Box::new)
 }
 
-/// A rejected subscription cannot make progress by retrying the turn.
+/// A rejected subscription cannot make progress until the plan resets.
 /// Other 429 responses can be short-lived request or token throttles.
-pub(crate) fn limit_reached(error: &ProviderError) -> Option<String> {
+pub(crate) fn limit_reached(error: &ProviderError) -> Option<PlanLimit> {
     if error.provider_response_status()? != http::StatusCode::TOO_MANY_REQUESTS {
         return None;
     }
@@ -254,7 +254,7 @@ pub(crate) fn limit_reached(error: &ProviderError) -> Option<String> {
     if !status.trim().eq_ignore_ascii_case("rejected") {
         return None;
     }
-    let reset = headers
+    let resets_at = headers
         .get("anthropic-ratelimit-unified-reset")
         .and_then(|value| value.to_str().ok())
         .map(str::trim)
@@ -262,16 +262,11 @@ pub(crate) fn limit_reached(error: &ProviderError) -> Option<String> {
             s.parse::<i64>()
                 .ok()
                 .or_else(|| s.parse::<jiff::Timestamp>().ok().map(|t| t.as_second()))
-        })
-        .and_then(crate::model::when);
-    let mut reason =
-        "Your Claude Code plan has reached its usage limit, so the agent stopped.".to_owned();
-    if let Some(when) = reset {
-        reason.push_str(&format!(
-            " It resets at {when}. Send a message then to carry on."
-        ));
-    }
-    Some(reason)
+        });
+    Some(PlanLimit {
+        reason: "Your Claude Code plan has reached its usage limit, so the agent stopped.",
+        resets_at,
+    })
 }
 
 /// Respect Claude's explicit retry advice and subscription reset time.
@@ -407,17 +402,21 @@ mod tests {
             "anthropic-ratelimit-unified-reset",
             HeaderValue::from_static("4102444800"),
         );
-        assert_eq!(
-            limit_reached(&limited.clone().with_response_headers(Some(headers.clone()))),
-            None
+        assert!(
+            limit_reached(&limited.clone().with_response_headers(Some(headers.clone()))).is_none()
         );
         headers.insert(
             "anthropic-ratelimit-unified-status",
             HeaderValue::from_static("rejected"),
         );
         let reason = limit_reached(&limited.with_response_headers(Some(headers))).unwrap();
-        assert!(reason.contains(&crate::model::when(4102444800).unwrap()));
-        assert!(!reason.contains("private"));
+        assert_eq!(reason.resets_at, Some(4102444800));
+        assert!(
+            reason
+                .to_string()
+                .contains(&crate::model::when(4102444800).unwrap())
+        );
+        assert!(!reason.to_string().contains("private"));
     }
 
     #[test]

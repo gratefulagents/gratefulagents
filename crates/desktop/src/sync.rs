@@ -18,6 +18,7 @@ pub(crate) fn here(service: &Service) -> Result<PushSetup> {
     let setup = Setup {
         instructions: service.instructions()?,
         reviewer: service.reviewer_instructions()?,
+        auto_resume: service.defaults()?.auto_resume,
         skills: service
             .skills()
             .into_iter()
