@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
+use api::automation::{self, Repeat, Spec, Target};
 use api::{Code, Error, Result, Update};
 use futures_util::TryStreamExt as _;
 use futures_util::future::join_all;
 use remote::{
-    COOKIE, Commit, Folder, Gist, Models, NewRun, Place, Push, Shipping, Subscription, ToCommit,
-    ToPush, digest, not_paired, only_in_app,
+    Automation, COOKIE, Commit, Decision, Folder, Gist, Models, NewRun, Place, Project, Push,
+    Shipping, Subscription, ToCommit, ToPush, Undoing, digest, not_paired, only_in_app,
 };
 use runner_core::changes::Changes;
 use runner_core::event::{Answer, Event};
@@ -20,9 +21,10 @@ use runner_core::github::SITE;
 use runner_core::model::{self, Allowance};
 use runner_core::picture::{Message, Picture};
 use runner_core::sandbox::REMOTE_PORTS;
+use runner_core::told::subagents::Subagents;
 use runner_core::tools::visible;
 use runner_core::words::sentence;
-use runner_core::{ByProvider, Provider};
+use runner_core::{ByProvider, Provider, project};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +34,7 @@ use super::State;
 use crate::db::{self, Db, now};
 use crate::ship::CHANGED;
 use crate::worktree::{Source, can_copy, soon};
-use crate::{Run, Service, Start, Status, Worktree, checked, committed, lock};
+use crate::{Run, Service, Start, Status, Worktree, checked, committed, lock, stayed};
 
 /// How often it is noted that a phone is still there.
 const NOTED: Duration = Duration::from_secs(60);
@@ -391,8 +393,8 @@ impl Place for Runs {
 
     async fn stop(&self, run: &str) -> Result<()> {
         let now = self.run(run).await?;
-        // For one that rests it would stop the commands it left running, which
-        // a phone says nothing of.
+        // For one that rests it would stop the commands it left running, each
+        // of which has a Stop of its own.
         if at_work(&now) {
             self.service.cancel_run(run).await.map_err(failed)?;
         }
@@ -406,6 +408,70 @@ impl Place for Runs {
 
     async fn saw(&self, run: &str) -> Result<()> {
         self.service.saw(run).await.map_err(failed)
+    }
+
+    async fn tell_subagent(&self, run: &str, call: &str, text: &str) -> Result<()> {
+        let now = self.run(run).await?;
+        let mut subagents = Subagents::default();
+        for event in self.events(run).await? {
+            subagents.saved(&event, None);
+        }
+        // It goes on with what it started with, whatever the run uses by now.
+        let own = subagents.get(call).map(|one| one.provider(&now.model));
+        if let Some(provider) = own
+            && !self.service.check_signed_in(provider).await
+        {
+            let name = provider.name();
+            let message = format!("Sign in to {name} on your Mac to message this subagent.");
+            return Err(Error::new(Code::SignedOut, message));
+        }
+        let told = self.service.message_subagent(run, call, text).await;
+        told.map_err(refused)
+    }
+
+    async fn stop_subagent(&self, run: &str, call: &str) -> Result<()> {
+        self.run(run).await?;
+        let stopped = self.service.stop_subagent(run, call).await;
+        stopped.map_err(failed)
+    }
+
+    async fn rename_subagent(&self, run: &str, call: &str, name: &str) -> Result<()> {
+        self.run(run).await?;
+        let renamed = self.service.rename_subagent(run, call, name).await;
+        renamed.map_err(refused)
+    }
+
+    async fn printed(&self, run: &str, call: &str) -> Result<Option<String>> {
+        self.service.printed(run, call).await.map_err(failed)
+    }
+
+    async fn stop_command(&self, run: &str, session: u32) -> Result<()> {
+        self.run(run).await?;
+        let stopped = self.service.stop_command(run, session).await;
+        stopped.map_err(failed)
+    }
+
+    async fn undoing(&self, run: &str) -> Result<Undoing> {
+        self.run(run).await?;
+        let undoing = self.service.undoing(run).await.map_err(refused)?;
+        Ok(Undoing {
+            from: undoing.from,
+            about: visible(&undoing.told()),
+        })
+    }
+
+    async fn undo(&self, run: &str, from: i64) -> Result<Message> {
+        if self.undoing(run).await?.from != from {
+            let message = "The run went on meanwhile, so nothing was undone. Look at it again.";
+            return Err(Error::new(Code::Conflict, message));
+        }
+        self.service.undo(run, from).await.map_err(refused)
+    }
+
+    async fn redo(&self, run: &str) -> Result<Option<String>> {
+        self.run(run).await?;
+        let files = self.service.redo(run).await.map_err(refused)?;
+        Ok(stayed(&files).map(|told| visible(&told)))
     }
 
     async fn changes(&self, run: &str) -> Result<Changes> {
@@ -467,6 +533,26 @@ impl Place for Runs {
             (provider, used.map_err(refused))
         });
         join_all(used).await
+    }
+
+    async fn projects(&self) -> Result<Vec<Project>> {
+        let runs = self.service.0.db.runs().await.map_err(failed)?;
+        let mut projects = Vec::new();
+        for listed in self.service.projects().await.map_err(failed)? {
+            let project = self.service.project_by_id(&listed.id).await;
+            projects.push(shared(listed.id, project.map_err(failed)?, &runs));
+        }
+        Ok(projects)
+    }
+
+    async fn automations(&self) -> Result<Vec<Automation>> {
+        let all = self.service.automations().await.map_err(failed)?;
+        Ok(all.into_iter().map(scheduled).collect())
+    }
+
+    async fn change_automation(&self, change: automation::Change) -> Result<()> {
+        let changed = self.service.change_automation(change).await;
+        changed.map_err(|error| error.downcast().unwrap_or_else(refused))
     }
 
     async fn pair(&self, code: &str, name: &str, sign_in: &str) -> Result<()> {
@@ -574,6 +660,74 @@ fn told(run: Run, says: Option<String>) -> remote::Run {
         model: run.model,
         effort: run.effort,
         updated_at: run.updated_at,
+        commands: run.commands,
+        subagents: run.subagent_names,
+    }
+}
+
+/// The project `id` as a phone is told of it, with those of `runs` that are in
+/// it.
+fn shared(id: String, project: project::Project, runs: &[Run]) -> Project {
+    let folders = || project.workspaces.iter().map(|w| Path::new(&w.location));
+    let coordinator = project.coordinator.clone();
+    let inside = |run: &&Run| folders().any(|folder| run.folder() == Some(folder));
+    let others = |run: &&Run| Some(&run.id) != coordinator.as_ref();
+    let own = runs.iter().filter(inside).filter(others);
+    let decisions = project.notes.decisions.iter().map(|decision| Decision {
+        text: visible(&decision.text),
+        run: decision.run.clone(),
+    });
+    Project {
+        id,
+        // It has none of its own as long as it is only a folder's.
+        name: match project.name.trim() {
+            "" => folders().next().map(name).unwrap_or_default(),
+            name => visible(name),
+        },
+        folders: folders().map(short).collect(),
+        runs: own.map(|run| run.id.clone()).collect(),
+        brief: visible(&project.notes.brief),
+        decisions: decisions.collect(),
+        pins: project.notes.pins.iter().map(|pin| visible(pin)).collect(),
+        coordinator,
+    }
+}
+
+/// `automation` as a phone is told of it.
+fn scheduled(automation: automation::Automation) -> Automation {
+    let Spec {
+        name,
+        prompt,
+        model,
+        effort,
+        target,
+        cron,
+        timezone,
+    } = automation.spec;
+    let mut every = Repeat::describe(&cron);
+    if timezone != automation::local_timezone() {
+        every.push_str(&format!(", {timezone} time"));
+    }
+    let copy = matches!(target, Target::Worktree { .. });
+    let folder = match &target {
+        Target::Folder { folder } | Target::Worktree { folder, .. } => {
+            Some(short(Path::new(folder)))
+        }
+        Target::Empty | Target::Repository { .. } => None,
+    };
+    Automation {
+        id: automation.id,
+        version: automation.version,
+        name: visible(&name),
+        prompt: visible(&prompt),
+        every: visible(&every),
+        folder,
+        copy,
+        model,
+        effort,
+        next_at: automation.next_at,
+        problem: automation.last_error.map(|error| visible(&error)),
+        recent: automation.recent,
     }
 }
 

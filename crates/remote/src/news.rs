@@ -290,6 +290,8 @@ mod tests {
             model: String::new(),
             effort: None,
             updated_at: 0,
+            commands: Vec::new(),
+            subagents: Default::default(),
         });
         heard.listed(&runs);
         for run in ["a", "b", "c"] {

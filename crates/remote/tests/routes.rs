@@ -2,24 +2,29 @@
 
 mod common;
 
-use std::collections::HashSet;
 use std::time::Duration;
 
+use api::automation::{Action, Occurrence};
 use api::{Code, Error, Status};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use common::browser::{Browser, PAGE};
 use common::{Did, Memory, call, model, reply, run, shell};
-use remote::{Commit, Folder, Models, NewRun, Place as _, Run, Shipping, ToPush};
+use remote::{
+    Automation, Commit, Decision, Folder, Models, NewRun, Place as _, Project, Run, Shipping,
+    ToPush,
+};
+use reqwest::header::HeaderValue;
 use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use runner_core::Provider;
 use runner_core::changes::{Changed, Changes};
-use runner_core::event::{Event, Outcome, ToolStatus};
+use runner_core::event::{Event, Outcome, Sender, ToolStatus};
 use runner_core::model::{Allowance, Limits, ModelChoice, Window};
+use runner_core::subagents::{self, Choice};
 use serde_json::{Value, json};
 
 /// All that a phone needs a sign-in for.
-const ROUTES: [(&str, &str); 28] = [
+const ROUTES: [(&str, &str); 40] = [
     ("GET", "/remote/runs"),
     ("GET", "/remote/runs/a"),
     ("GET", "/remote/runs/a/turns/1"),
@@ -29,9 +34,14 @@ const ROUTES: [(&str, &str); 28] = [
     ("GET", "/remote/runs/a/changes"),
     ("GET", "/remote/runs/a/changes/0"),
     ("GET", "/remote/runs/a/shipping"),
+    ("GET", "/remote/runs/a/subagents/1.0"),
+    ("GET", "/remote/runs/a/commands/1.0"),
+    ("GET", "/remote/runs/a/undo"),
     ("GET", "/remote/models"),
     ("GET", "/remote/usage"),
     ("GET", "/remote/folders"),
+    ("GET", "/remote/projects"),
+    ("GET", "/remote/automations"),
     ("GET", "/remote/push"),
     ("POST", "/remote/push"),
     ("POST", "/remote/push/gone"),
@@ -48,6 +58,13 @@ const ROUTES: [(&str, &str); 28] = [
     ("POST", "/remote/runs/a/stop"),
     ("POST", "/remote/runs/a/commit"),
     ("POST", "/remote/runs/a/push"),
+    ("POST", "/remote/runs/a/subagents/1.0/messages"),
+    ("POST", "/remote/runs/a/subagents/1.0/name"),
+    ("POST", "/remote/runs/a/subagents/1.0/stop"),
+    ("POST", "/remote/runs/a/commands/1.0/stop"),
+    ("POST", "/remote/runs/a/undo"),
+    ("POST", "/remote/runs/a/redo"),
+    ("POST", "/remote/automations/a"),
 ];
 
 fn asked(id: &str, scope: &str) -> Event {
@@ -159,7 +176,7 @@ impl Lines {
     }
 
     /// The next ones up to one that `is` what is waited for.
-    async fn until(&mut self, is: impl Fn(&Value) -> bool) -> Value {
+    async fn until(&mut self, mut is: impl FnMut(&Value) -> bool) -> Value {
         loop {
             let line = self.next().await.expect("more lines");
             if is(&line) {
@@ -273,18 +290,7 @@ async fn the_page_loads_nothing_from_elsewhere() {
         ("/", "text/html; charset=utf-8", "no-cache"),
         ("/app.css", "text/css", "no-cache"),
         ("/app.js", "text/javascript", "no-cache"),
-        ("/begin.js", "text/javascript", "no-cache"),
-        ("/changes.js", "text/javascript", "no-cache"),
-        ("/code.js", "text/javascript", "no-cache"),
-        ("/compose.js", "text/javascript", "no-cache"),
-        ("/dom.js", "text/javascript", "no-cache"),
-        ("/home.js", "text/javascript", "no-cache"),
-        ("/models.js", "text/javascript", "no-cache"),
-        ("/net.js", "text/javascript", "no-cache"),
-        ("/phone.js", "text/javascript", "no-cache"),
-        ("/route.js", "text/javascript", "no-cache"),
-        ("/run.js", "text/javascript", "no-cache"),
-        ("/sheet.js", "text/javascript", "no-cache"),
+        ("/paint.js", "text/javascript", "no-cache"),
         ("/worker.js", "text/javascript", "no-cache"),
         ("/app.webmanifest", "application/manifest+json", "no-cache"),
         ("/favicon.ico", "image/x-icon", "no-cache"),
@@ -312,30 +318,51 @@ async fn the_page_loads_nothing_from_elsewhere() {
     for inline in ["<style", "style=", "onclick", "<script>", "{build}"] {
         assert!(!html.contains(inline), "{inline}");
     }
-    // Each part is asked for at once, and kept for when the place is away.
+    // All that it is made of is there, and kept for when the place is away.
     let worker = phone.get("/worker.js").await.text().await.unwrap();
     let app = phone.get("/app.js").await.text().await.unwrap();
-    let mut scripts = vec![app.clone()];
-    for part in app.split("from \".").skip(1) {
-        let part = part.split('"').next().unwrap();
-        let link = format!("<link rel=\"modulepreload\" href=\"{part}\" />");
-        assert!(html.contains(&link), "{part}");
-        assert!(worker.contains(&format!("\"{part}\"")), "{part}");
-        scripts.push(phone.get(part).await.text().await.unwrap());
+    let later = app.split("import(`.").skip(1).map(|part| (part, '`'));
+    let at_first = html.split("=\"/").skip(1).map(|part| (part, '"'));
+    let parts = at_first.chain(later);
+    let parts: Vec<String> = parts
+        .map(|(part, end)| part.split(end).next().unwrap())
+        .map(|part| format!("/{}", part.trim_start_matches('/')))
+        .collect();
+    assert!(parts.iter().any(|part| part == "/paint.js"), "{parts:?}");
+    for part in parts {
+        assert_eq!(phone.get(&part).await.status(), StatusCode::OK, "{part}");
+        assert!(worker.contains(&format!("`{part}`")), "{part}");
     }
-    // They find what they fill and draw by its id, which only one can have.
-    let first = |text: &str| text.split('"').next().unwrap().to_owned();
-    let mut ids = HashSet::new();
-    for id in html.split(" id=\"").skip(1).map(first) {
-        assert!(ids.insert(id.clone()), "{id} is there twice");
-    }
-    for script in scripts {
-        for named in ["$(\"", " icon(\"", "(icon(\"", "sign: \""] {
-            for id in script.split(named).skip(1).map(first) {
-                assert!(ids.contains(&id), "{id} is not there");
-            }
-        }
-    }
+}
+
+#[tokio::test]
+async fn the_page_is_loaded_again_only_once_it_changed() {
+    let (memory, _did) = Memory::new();
+    let url = memory.serve(0).await;
+    let phone = Phone::new(&url);
+    let ask = |path: &str, tag: &HeaderValue| {
+        let ask = phone.ask("GET", path).header("if-none-match", tag);
+        ask.header("accept-encoding", "gzip, br").send()
+    };
+    let whole = phone.get("/app.js").await;
+    let tag = whole.headers()["etag"].clone();
+    assert!(!whole.headers().contains_key("content-encoding"));
+    let whole = whole.bytes().await.unwrap();
+
+    let same = ask("/app.js", &tag).await.unwrap();
+    assert_eq!(same.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(same.headers()["cache-control"], "no-cache");
+    assert!(same.bytes().await.unwrap().is_empty());
+
+    // That of another file, or of an older one, is not it.
+    let small = ask("/app.css", &tag).await.unwrap();
+    assert_eq!(small.status(), StatusCode::OK);
+    assert_eq!(small.headers()["content-encoding"], "gzip");
+    let small = ask("/app.js", &HeaderValue::from_static("W/\"old\""));
+    let small = small.await.unwrap().bytes().await.unwrap();
+    assert!(small.starts_with(&[0x1f, 0x8b]) && small.len() < whole.len() / 2);
+    let image = ask("/icon.png", &tag).await.unwrap();
+    assert!(!image.headers().contains_key("content-encoding"));
 }
 
 #[tokio::test]
@@ -407,7 +434,7 @@ async fn a_phone_follows_a_run_and_steers_it() {
         json!({"at": 0, "now": [{"is": "said", "text": "Ship it", "images": [], "at": null}]})
     );
     assert_eq!(first["waiting"], json!([]));
-    assert_eq!(first["now"], json!({"since": null, "thinks": null}));
+    assert_eq!(first["now"], json!({"since": null, "says": null}));
 
     memory.live("a", "On *it*");
     let live = lines.next().await.unwrap();
@@ -452,7 +479,7 @@ async fn a_phone_follows_a_run_and_steers_it() {
 
     memory.think("a", "**Reading the log**\n\nIt says");
     let thinks = lines.until(|line| !line["now"].is_null()).await;
-    assert_eq!(thinks["now"]["thinks"], "Reading the log");
+    assert_eq!(thinks["now"]["says"], "Reading the log");
 
     memory.wait("a", vec!["Then tell me".into()]);
     let waits = lines.until(|line| !line["waiting"].is_null()).await;
@@ -475,6 +502,276 @@ async fn a_phone_follows_a_run_and_steers_it() {
     while lines.next().await.is_some() {}
     let gone = phone.get("/remote/runs/a").await;
     assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}
+
+fn result(id: &str, status: ToolStatus, output: &str) -> Event {
+    Event::ToolResult {
+        call_id: id.into(),
+        status,
+        output: output.into(),
+        images: Vec::new(),
+        subagent: None,
+        page: None,
+    }
+}
+
+fn of_subagent(id: &str, event: Event, from: Sender) -> Event {
+    Event::Subagent {
+        call_id: id.into(),
+        event: Box::new(event),
+        from,
+    }
+}
+
+#[tokio::test]
+async fn a_phone_follows_a_subagent_and_steers_it() {
+    let (memory, mut did) = Memory::new();
+    let arguments = json!({"description": "find the bug", "task": "Look for it."});
+    let mut started = result("h", ToolStatus::Running, "Started.");
+    if let Event::ToolResult { subagent, .. } = &mut started {
+        *subagent = Some(Choice {
+            model: "claude-test".into(),
+            effort: Some("high".into()),
+        });
+    }
+    let events = vec![
+        Event::user("Go"),
+        reply("", vec![call("h", subagents::TOOL, arguments)]),
+        started,
+        of_subagent("h", Event::user("Look for it."), Sender::Itself),
+        of_subagent("h", reply("", vec![shell("x", "make")]), Sender::Itself),
+    ];
+    let timed = (1..)
+        .zip(events)
+        .map(|(at, event)| (event, Some(at * 1000)));
+    memory.add_timed(run("a"), timed.collect());
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    // The run says how each stands, and each has an address of its own.
+    let mut whole = phone.follow("/remote/runs/a").await;
+    let listed = whole.next().await.unwrap()["subagents"].take();
+    assert_eq!(
+        listed,
+        json!([{"id": "2.0", "name": "Find the bug", "how": "working", "told": "Running",
+                "code": "make", "since": 4000, "took": null, "steps": 1, "tokens": 0,
+                "model": "claude-test", "effort": "high", "when": "now"}])
+    );
+    let base = "/remote/runs/a/subagents/2.0";
+    let mut lines = phone.follow(base).await;
+    let first = lines.next().await.unwrap();
+    assert_eq!(first["run"]["title"], "Run a");
+    assert_eq!(first["subagents"], listed);
+    let task = json!({"is": "task", "text": "Look for it.", "first": true});
+    assert_eq!(first["rows"]["now"][0], task);
+    assert_eq!(first["rows"]["now"][1]["what"], "make");
+    let step = &first["rows"]["now"][1]["id"];
+    assert_eq!(step, "5.0");
+
+    let act = async |what: &str, how: Value| {
+        let done = phone.post(&format!("{base}/{what}"), how).await;
+        assert_eq!(done.status(), StatusCode::OK, "{what}");
+    };
+    act("messages", json!({"text": "Be quick"})).await;
+    let told = of_subagent("h", Event::user("Be quick"), Sender::User);
+    memory.save("a", told);
+    memory.save(
+        "a",
+        of_subagent("h", result("x", ToolStatus::Ok, "ok"), Sender::Itself),
+    );
+    let said = |line: &Value| {
+        let rows = line["rows"]["now"].as_array().into_iter().flatten();
+        rows.into_iter().any(|row| row["text"] == "Be quick")
+    };
+    lines.until(said).await;
+    let opened = read(phone.get("/remote/runs/a/calls/5.0").await).await;
+    assert_eq!(opened["output"], "ok");
+
+    act("name", json!({"name": "Sherlock"})).await;
+    let named = |line: &Value| line["subagents"][0]["name"] == "Sherlock";
+    lines.until(named).await;
+    whole.until(named).await;
+    act("stop", json!({})).await;
+    for expected in [
+        Did::Tell("h".into(), "Be quick".into()),
+        Did::RenameSubagent("h".into(), "Sherlock".into()),
+        Did::StopSubagent("h".into()),
+    ] {
+        assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
+    }
+    for wrong in ["1", "2.1", "5.0", "h", "2.0/x"] {
+        let path = format!("/remote/runs/a/subagents/{wrong}");
+        assert_eq!(phone.get(&path).await.status(), StatusCode::NOT_FOUND);
+    }
+    let nobody = json!({"text": "Hello?"});
+    let nobody = phone.post("/remote/runs/a/subagents/5.0/messages", nobody);
+    assert_eq!(nobody.await.status(), StatusCode::NOT_FOUND);
+    assert!(did.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn what_a_command_prints_comes_as_it_does() {
+    let (memory, mut did) = Memory::new();
+    let left = "one\n[still running, session_id 7]";
+    let events = vec![
+        reply("", vec![shell("x", "npm run dev"), shell("y", "ls")]),
+        result("x", ToolStatus::Running, left),
+        result("y", ToolStatus::Ok, "a"),
+    ];
+    memory.add(run("a"), events);
+    memory.set("a", |run| run.commands = vec!["npm run dev".into()]);
+    memory.prints("a", "x", "\u{1b}[32mone\u{1b}[0m");
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut lines = phone.follow("/remote/runs/a/commands/1.0").await;
+    let first = lines.next().await.unwrap();
+    assert_eq!(
+        first["command"],
+        json!({"id": "1.0", "name": null, "line": "npm run dev", "command": "npm run dev",
+               "how": "working", "told": "Running", "since": null, "took": null, "by": null,
+               "when": "now"})
+    );
+    assert_eq!(
+        (&first["more"], &first["seen"]),
+        (&json!("one"), &json!(false))
+    );
+    memory.prints("a", "x", "one\ntwo");
+    let next = json!({"drop": 0, "keep": 3, "more": "\ntwo", "seen": false});
+    assert_eq!(lines.next().await.unwrap(), next);
+
+    let stopped = phone.post("/remote/runs/a/commands/1.0/stop", json!({}));
+    assert_eq!(stopped.await.status(), StatusCode::OK);
+    let stopped = ("a".into(), Did::StopCommand(7));
+    assert_eq!(did.recv().await.unwrap(), stopped);
+    // Its last words come along with how it ended.
+    memory.prints("a", "x", "one\ntwo\nbye");
+    memory.set("a", |run| run.commands.clear());
+    let ended = Event::CommandEnded {
+        command: "npm run dev".into(),
+        status: ToolStatus::Error,
+        how: "stopped by the user".into(),
+        text: "It ended:\n[session_id 7 is over: stopped by the user]\nGo on.".into(),
+    };
+    memory.save("a", ended);
+    let mut printed = String::from("one\ntwo");
+    let last = lines
+        .until(|line| {
+            printed.push_str(line["more"].as_str().unwrap());
+            line["command"]["how"] == "ended" && line["command"]["told"] != "Ended"
+        })
+        .await;
+    assert_eq!(last["command"]["told"], "Stopped by you");
+    assert_eq!(printed, "one\ntwo\nbye");
+    for wrong in ["1.1", "1.2", "2", "x"] {
+        let path = format!("/remote/runs/a/commands/{wrong}");
+        assert_eq!(phone.get(&path).await.status(), StatusCode::NOT_FOUND);
+    }
+}
+
+#[tokio::test]
+async fn a_message_can_be_undone_as_the_user_was_shown_it() {
+    let (memory, mut did) = Memory::new();
+    let events = vec![
+        Event::user("One"),
+        reply("1", vec![]),
+        Event::user("Two"),
+        reply("2", vec![]),
+    ];
+    memory.add(run("a"), events);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let mut lines = phone.follow("/remote/runs/a").await;
+    let undoing = read(phone.get("/remote/runs/a/undo").await).await;
+    assert_eq!(undoing["from"], 3);
+    assert!(undoing["about"].as_str().unwrap().contains("comes back"));
+    let undo = |from: i64| phone.post("/remote/runs/a/undo", json!({ "from": from }));
+    assert_eq!(undo(1).await.status(), StatusCode::CONFLICT);
+    assert_eq!(read(undo(3).await).await, json!({"text": "Two"}));
+    let last = |line: &Value| Some(line["rows"]["now"].as_array()?.last()?["is"].clone());
+    lines
+        .until(|line| last(line) == Some(json!("undone")))
+        .await;
+    let redone = read(phone.post("/remote/runs/a/redo", json!({})).await).await;
+    assert!(redone["told"].as_str().unwrap().contains("src/main.rs"));
+    lines.until(|line| last(line) == Some(json!("reply"))).await;
+    for expected in [Did::Undo(3), Did::Redo] {
+        assert_eq!(did.recv().await.unwrap(), ("a".into(), expected));
+    }
+}
+
+#[tokio::test]
+async fn projects_and_automations_are_there_to_look_at_and_to_run() {
+    let (memory, mut did) = Memory::new();
+    let project = Project {
+        id: "p".into(),
+        name: "Calculator".into(),
+        folders: vec!["~/calculator".into()],
+        runs: vec!["a".into()],
+        coordinator: Some("c".into()),
+        brief: "It adds.".into(),
+        decisions: vec![Decision {
+            text: "No floats".into(),
+            run: Some("a".into()),
+        }],
+        pins: vec!["docs/plan.md".into()],
+    };
+    let id = "0198c0de-0000-7000-8000-000000000001";
+    let automation = Automation {
+        id: id.into(),
+        version: 2,
+        name: "Nightly tests".into(),
+        prompt: "Run the tests".into(),
+        every: "Weekdays at 09:00".into(),
+        folder: Some("~/calculator".into()),
+        copy: true,
+        model: "gpt-test".into(),
+        effort: None,
+        next_at: Some(1_800_000_000_000),
+        problem: None,
+        recent: vec![Occurrence {
+            run: "a".into(),
+            at: 1_700_000_000_000,
+            manual: false,
+        }],
+    };
+    memory.keep(vec![project], vec![automation]);
+    let url = memory.serve(0).await;
+    let phone = Phone::paired(&memory, &url, "iPhone").await;
+    let projects = read(phone.get("/remote/projects").await).await;
+    assert_eq!(
+        projects["projects"][0],
+        json!({"id": "p", "name": "Calculator", "folders": ["~/calculator"], "runs": ["a"],
+               "coordinator": "c", "brief": "It adds.",
+               "decisions": [{"text": "No floats", "run": "a"}], "pins": ["docs/plan.md"]})
+    );
+    let automations = read(phone.get("/remote/automations").await).await;
+    let shown = &automations["automations"][0];
+    assert_eq!(shown["every"], "Weekdays at 09:00");
+    assert_eq!(
+        shown["recent"][0],
+        json!({"run": "a", "at": 1_700_000_000_000_i64, "manual": false})
+    );
+
+    let path = format!("/remote/automations/{id}");
+    let act =
+        |version: i64, what: Value| phone.post(&path, json!({ "version": version, "what": what }));
+    let run = "0198c0de-0000-7000-8000-000000000002";
+    for what in [json!({ "run": run }), json!("pause"), json!("resume")] {
+        assert_eq!(act(2, what).await.status(), StatusCode::OK);
+    }
+    // Only as they were shown it, and nothing else that can be done to one.
+    assert_eq!(act(1, json!("pause")).await.status(), StatusCode::CONFLICT);
+    for wrong in [json!("delete"), json!({"run": "x"}), json!({"save": {}})] {
+        assert_eq!(act(2, wrong).await.status(), StatusCode::BAD_REQUEST);
+    }
+    for expected in [
+        Action::Run { run: run.into() },
+        Action::Pause,
+        Action::Resume,
+    ] {
+        let expected = (id.to_owned(), Did::Automate(expected));
+        assert_eq!(did.recv().await.unwrap(), expected);
+    }
+    assert!(did.try_recv().is_err());
 }
 
 /// Let runs start in one folder, with a model from each subscription.

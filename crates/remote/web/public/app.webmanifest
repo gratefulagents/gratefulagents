@@ -1,0 +1,16 @@
+{
+  "name": "gratefulagents",
+  "short_name": "gratefulagents",
+  "description": "Start, follow and steer your runs.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#121212",
+  "theme_color": "#121212",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-large.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ],
+  "shortcuts": [{ "name": "New run", "url": "/#/new" }]
+}

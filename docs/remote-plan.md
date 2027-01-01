@@ -1,6 +1,6 @@
 # Plan: runs on a phone or iPad
 
-December 28, 2026 · Steps 1 to 3 are built, and step 1 is in use. The page and its [notifications](#notifications) were made anew since then, after [a look at what others have](#the-page). Neither that nor steps 2 and 3 were tried on a real iPhone yet: see [Try it](#try-it).
+January 1, 2027 · Steps 1 to 3 are built, and step 1 is in use. [The page](#the-page) was made anew since then, and has what the Mac app gained meanwhile: subagents, commands left running, pull requests, undo, projects and automations. Neither that nor steps 2 and 3 were tried on a real iPhone yet: see [Try it](#try-it).
 
 A web app to follow, steer and start runs from an iPhone, an iPad or any browser. **This Mac** and **Cloud** each serve it for their own runs, and neither needs the other.
 
@@ -53,18 +53,24 @@ Someone may have one user for work and another for themselves, both signed in, a
 | --- | --- |
 | Follow runs, read conversations, and see which are unread | Always allow, which on the Mac saves a lasting rule |
 | Write to a run, also with images, and take that back or have it read at once | Type in secrets |
+| Follow each subagent, write to it, rename or stop it | |
+| Read what a command left running prints, and stop it | |
 | Allow once, or deny | Accounts, tokens, settings and pairing |
-| Stop or rename a run | Delete a run, take changes back, move a run |
+| Stop or rename a run | Delete or move a run |
+| Undo the last message with what it changed, and redo it | Take back single files, or parts of one |
 | Start a run in a folder used before, or without one | Start the first run in a folder |
 | Choose a run's model and how hard it thinks | Choose what the Mac starts new runs with |
 | See what a run changed, and comment on its lines | |
 | Commit and push that, and open GitHub's page for a pull request | Write the pull request in the app |
+| Open the pull requests a run made | |
+| See a project's runs together, and what all of them are told | Add or change a project |
+| Have an automation run now, pause it or resume it | Add, change or delete one |
 | See how much of each subscription is used | |
 | Disconnect itself | Remove other phones |
 
 On the Mac a new run starts only in a folder that had one before, or in none. The phone picks from that list, and any other folder is refused. There the run works in the folder itself, or in a separate copy of it as it is now, as in the app. The page begins with what the last run there did, and says when another run is at work in the folder. Without a folder it works in an empty one of its own, which is deleted with it. In the cloud a run starts on a repository used before, or on one typed as `owner/name`.
 
-A commit has only the files the phone was shown, and a push only the commits it was told of. If either changed since, it does nothing and says so. Both wait until the run is done, as in the app.
+A commit has only the files the phone was shown, and a push only the commits it was told of. If either changed since, it does nothing and says so. Both wait until the run is done, as in the app. Undoing does too. It first says what goes back and what stays, and does nothing if the run went on meanwhile. An automation that was changed elsewhere has to be looked at again.
 
 The phone chooses the new run's id. If the answer gets lost on the way, sending the same again finds that run rather than making a second one. A copy of a big folder can take a while, and is finished even if the phone is locked meanwhile.
 
@@ -72,8 +78,10 @@ The phone chooses the new run's id. If the answer gets lost on the way, sending 
 
 - **The list** is parted by what it takes from the user: **Needs you**, **Working**, **Unread**, and then by day. A run is its title and one line of what it does or said last. It can be searched, also by folder.
 - **Each run is one of the robots in the logo**, whose eyes tell how it is: wide open and amber as it asks, looking around as it works, glad and blue with something new to read, closed once that was read, crossed out if it failed. Words say the same. Amber means that something needs the user, and nothing else.
+- **Projects and automations** are above the list. A project leaves only its own runs there, with the start of its brief, and a new run begins in its folder. An automation says when it is next, and shows its last runs.
 - **A conversation** has the user's words on the right and the agent's plain. All it did before an answer is one line, such as **Worked for 2m 10s**, which opens. A run with something new opens at the start of its answer.
-- **At the bottom**, where a thumb is, are the message box, whose button stops the run while nothing is written, and above it what else there is: a question, a way to have a failed run go on, the plan, and what changed.
+- **Subagents** are robots too. Each is a card in the conversation, with what it does now or what it found, and opens as a conversation of its own, with a box to write to it. One that is over goes on with what it is told. Once the turn is over, one line stands for all that are done.
+- **At the bottom**, where a thumb is, are the message box, whose button stops the run while nothing is written, and above it what else there is: a question, a way to have a failed run go on, who works for it, what it left running, the plan, what changed, and its pull requests. A command opens what it prints, as it does.
 - **Changes** come file by file. A tap on a line picks it, and another one all up to there. What the user says about them goes along with their next message. Below them is what comes next: commit, push, a pull request.
 - **What to choose from** comes up from the bottom, and can be pulled down again. On a larger screen the list stays beside the run, and on an iPad held sideways the changes do too.
 - **Type:** what the app says is in rounded letters, and what people and agents wrote in the system's own. It follows the text size set on the phone, and its light or dark theme.
@@ -111,21 +119,22 @@ For an iPhone they are [Declarative Web Push](https://webkit.org/blog/16535/meet
 | `crates/api` | What counts as news of a run, and how it is told (`News`), so that the app, the Mac and the cloud agree |
 | `crates/service` | The Mac's side (`phones`), over SQLite, and the listener in the background process beside Slack's |
 | `crates/server` | The cloud's side, over Postgres, and `/v1/remote` for the app's settings |
-| `crates/runner-core` | The sandbox rule for the ports. The words for tool calls (`words`), which models there are to choose from (`model`) and what is said about changes (`changes`) moved here from `crates/desktop`, so that app and phone agree |
+| `crates/runner-core` | The sandbox rule for the ports. The words for tool calls (`words`), which models there are to choose from (`model`), what is said about changes (`changes`), and how subagents, commands left running and pull requests are told (`told`) moved here from `crates/desktop`, so that app and phone agree |
 | `crates/desktop` | Settings → Remote, with the QR code |
 | `deploy/chart` | An optional ingress for the phone's routes |
 
 - **One small trait for both places:** watch the runs, watch one, write, answer, stop, start, and so on. `api::Server` has 56 methods, most of them for pods, accounts and settings, so the Mac does not take it on.
-- **The phone gets rows, not events.** Saved events carry the provider's own copy of each reply, and long outputs. Rust folds them into what is shown: a message, a reply, one line for a tool call, one for all that was done in a turn that is over, a question, how a turn ended. The rules are then tested with the rest, and little goes over a mobile connection. A long output or a turn's work comes when it is opened, and an image is made smaller before it is sent.
-- **The page is plain HTML, CSS and JavaScript**, compiled into the program, with no npm and no build step. GPUI runs in browsers too, but the app's screens call SQLite, files and processes themselves and are laid out for windows at least 720 points wide. The phone's screens would have to be written either way.
-- **Dependencies:** `markdown`, which is in `Cargo.lock` through GPUI's components, and `qrcodegen`, a small new one for the QR code. Notifications need nothing new: `aws-lc-rs` has the cryptography, `reqwest` sends them.
+- **The phone gets rows, not events.** Saved events carry the provider's own copy of each reply, and long outputs. Rust folds them into what is shown: a message, a reply, one line for a tool call, one for all that was done in a turn that is over, a question, how a turn ended. The rules are then tested with the rest, and little goes over a mobile connection. A long output, a turn's work, a subagent's conversation or what a command prints comes when it is opened, and an image is made smaller before it is sent.
+- **The page is written in TypeScript**, in `crates/remote/web`, with [React](https://react.dev), [Tailwind](https://tailwindcss.com) and [Base UI](https://base-ui.com), whose sheets and fields work with a keyboard and a screen reader. It began as plain JavaScript without a build step, which was too little once it had subagents and their conversations. `npm run build` puts it in `crates/remote/src/page`. That is committed, so `cargo` needs no Node, and CI builds it again to see that it is what its source says. A phone loads about 180 KB of it once, and the colours for code, another 50 KB, as it first shows some.
+- **Not GPUI**, which runs in browsers too: the app's screens call SQLite, files and processes themselves and are laid out for windows at least 720 points wide. The phone's screens would have to be written either way.
+- **Dependencies** of the program: `markdown` and `flate2`, which are in `Cargo.lock` through GPUI's components and `image`, and `qrcodegen`, a small new one for the QR code. Notifications need nothing new: `aws-lc-rs` has the cryptography, `reqwest` sends them.
 
 ## Steps
 
 Each step can be used by itself. It ends with the checks in `AGENTS.md` and a look at the page in a browser, at the sizes of an iPhone and an iPad.
 
 1. **Follow and steer runs on this Mac.** Built: pairing, the list of runs, the live conversation, writing, allow once or deny, and stop.
-2. **Start and review runs.** Built: new runs, the model and thinking of any run, images, and what a run changed, file by file, with comments, commit and push.
+2. **Start and review runs.** Built: new runs, the model and thinking of any run, images, and what a run changed, file by file, with comments, commit and push. Later also what goes on beside a conversation: subagents, commands left running, pull requests, undo, projects and automations.
 3. **Notifications.** Built, as [above](#notifications).
 4. **Cloud.** The same page from the server, its tab in Settings, and the ingress. With several copies of the server, one sends the notifications, as one listens to Slack now.
 5. **Comfort.** Keep the Mac awake while a run works, and start at login.
@@ -151,6 +160,26 @@ Each step can be used by itself. It ends with the checks in `AGENTS.md` and a lo
 
 For a second user of the Mac, switch to them without signing the first one out, and do steps 2 and 3 there too. Add that page to the Home Screen as well, which makes a second icon.
 
+Without a phone, a browser shows the page with made-up runs, which answer, ask, fail and have subagents. This prints its address:
+
+```sh
+cargo test -p remote --test page -- --ignored --nocapture
+```
+
+To change the page, leave that running and have Vite serve its source, with the port from that address. Open what Vite says, with the same `#pair=…` at the end:
+
+```sh
+cd crates/remote/web
+npm ci --ignore-scripts
+MAC=http://localhost:<port> npm run dev
+```
+
+Then check it, and build what is committed:
+
+```sh
+npm run check && npm test && npm run build
+```
+
 Then check what only a real iPhone can show:
 
 - The page opened from the Home Screen is still signed in.
@@ -158,6 +187,7 @@ Then check what only a real iPhone can show:
 - The page catches up by itself after the phone was locked for a while.
 - The keyboard leaves the message box in view, and a comment's box too.
 - A sheet, such as the models, can be pulled down to close it, and its list still scrolls.
+- A subagent opens from its card, reads what you write to it while it works, and swiping from the left edge leads back to the run.
 - A photo from the library, and one just taken, goes along with a message.
 - Swiping from the left edge leads from the changes to the run, and from there to the list.
 - A run that was starting as the phone was locked is open when it is unlocked.

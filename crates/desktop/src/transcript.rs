@@ -413,7 +413,7 @@ impl Transcript {
             Update::Saved { seq, event, at } => {
                 self.after = seq;
                 self.subagents.saved(&event, at);
-                self.pulls.saved(&event, self.events.0.len());
+                self.pulls.told.saved(&event, self.events.0.len());
                 self.commands.saved(&event, at, self.subagents.turn());
                 let rests = match &event {
                     Event::Subagent { .. } | Event::Finished { .. } => true,
@@ -439,7 +439,7 @@ impl Transcript {
                     (self.plan_turn, self.plan_at) = (self.subagents.turn(), None);
                     let hidden = event::hidden(&self.events.0);
                     self.subagents.undone(&hidden);
-                    self.pulls.undone(&hidden);
+                    self.pulls.told.undone(&hidden);
                     self.commands.undone(&hidden);
                 }
                 self.refold(cx);
@@ -1054,7 +1054,7 @@ impl Transcript {
             // Called by its name as it is now.
             let named = tool.subagent().and_then(|call| self.subagents.get(call));
             if let Some(name) = named.map(|one| one.name.clone()) {
-                tool.name_subagent(name);
+                tool.name_subagent(name.into());
             }
             if self.open.contains(&tool.call.id) || tool.question.is_some() {
                 tool.prepare(cx);
@@ -1242,7 +1242,7 @@ impl Transcript {
                     .max_w(relative(0.6))
                     .truncate()
                     .text_color(theme.sidebar_foreground)
-                    .child(one.name.clone()),
+                    .child(SharedString::from(one.name.clone())),
             )
             .child(subagents::told(&told, cx).flex_1())
             .children(took.map(|took| theme::note(cx).flex_none().child(took)))

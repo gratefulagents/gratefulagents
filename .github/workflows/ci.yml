@@ -71,6 +71,27 @@ jobs:
           compression-level: 1
           retention-days: 3
 
+  # The web app for phones. It is committed as built, so that cargo needs no
+  # Node. Build it again to see that it is what its source says.
+  page:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/remote/web
+    steps:
+      - *checkout
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: npm ci --ignore-scripts
+      - run: npm run check
+      - run: npm test
+      - run: npm run build
+      - name: Compare it with what was committed
+        run: |
+          git add ../src/page
+          git diff --cached --stat --exit-code
+
   # Compile alongside the tests, on the same Debian as each Dockerfile. Only
   # the release workflow can put the binaries in the registry.
   binary:
@@ -102,7 +123,7 @@ jobs:
 
   release:
     if: *publish
-    needs: [rust, desktop, binary]
+    needs: [rust, desktop, page, binary]
     permissions:
       checks: read
       contents: write

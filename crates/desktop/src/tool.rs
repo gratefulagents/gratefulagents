@@ -197,13 +197,6 @@ impl Tool {
         self.line.doing().into()
     }
 
-    /// What it is doing now in fewer words: the verb, and what it is done to,
-    /// files by their names only, with whether that is code.
-    pub fn briefly(&self) -> (SharedString, SharedString, bool) {
-        let (verb, subject) = self.line.briefly();
-        (verb.into(), subject.into(), self.line.kind.is_code())
-    }
-
     /// Have the diffs ready to draw.
     pub fn prepare(&mut self, cx: &mut App) {
         if let Some(files) = &self.files

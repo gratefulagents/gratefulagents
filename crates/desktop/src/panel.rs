@@ -156,7 +156,7 @@ impl App {
         let window = f32::from(window.viewport_size().width);
         let sidebar = self.sidebar_width();
         let (now, turn) = (crate::sidebar::now(), shown.subagents.turn());
-        let live = shown.pulls.shown().next().is_some()
+        let live = shown.pulls.told.shown().next().is_some()
             || !shown.subagents.shown(shown.at_work).is_empty()
             || plan_left(shown.plan()).is_some()
             || !run.commands.is_empty()
@@ -533,7 +533,7 @@ impl App {
         };
         let name = field.read(cx).value().trim().to_owned();
         let now = self.opened_subagent(cx).map(|one| one.name.clone());
-        if now.is_none_or(|now| now != name) {
+        if now.is_none_or(|now| *now != *name) {
             let runs = self.runs.clone();
             self.start(
                 async move { runs.rename_subagent(&run, &call, &name).await },
@@ -698,14 +698,15 @@ impl App {
     }
 
     fn render_pulls(&self, cx: &gpui_kit::App) -> Option<Div> {
-        let mut pulls = self.shown.as_ref()?.read(cx).pulls.shown().peekable();
+        let read = &self.shown.as_ref()?.read(cx).pulls;
+        let mut pulls = read.told.shown().peekable();
         pulls.peek()?;
         let theme = cx.theme();
         let rows = pulls.map(|one| {
             let url = one.url();
-            let details = one.details.as_ref();
+            let details = read.details(one);
             let title = details.map_or_else(|| one.title.clone(), |d| visible(&d.pull.title));
-            let state = one.state();
+            let state = details.map(|d| d.state());
             let checks = details.and_then(|d| d.checks);
             let mut label = format!("Open {} #{} on GitHub", one.repo, one.number);
             if !title.is_empty() {
@@ -1020,7 +1021,7 @@ impl App {
                                 true => theme.foreground,
                                 false => theme.sidebar_foreground,
                             })
-                            .child(one.name.clone()),
+                            .child(SharedString::from(one.name.clone())),
                     )
                     .child(time),
             )
@@ -1163,7 +1164,7 @@ impl App {
             .when(!live || ran.name.is_some(), |this| {
                 this.text_color(theme.muted_foreground)
             })
-            .child(ran.line.clone());
+            .child(SharedString::from(ran.line.clone()));
         // What its agent said it does is no proof of it, so the command shows
         // beside it.
         let name = h_flex()
@@ -1176,7 +1177,7 @@ impl App {
                     .max_w(relative(0.7))
                     .truncate()
                     .when(!live, |this| this.text_color(theme.muted_foreground))
-                    .child(name)
+                    .child(SharedString::from(name))
             }))
             .child(line);
         let stop =
@@ -1276,7 +1277,7 @@ impl App {
                         .min_w_0()
                         .truncate()
                         .text_color(cx.theme().muted_foreground)
-                        .child(one.name.clone());
+                        .child(SharedString::from(one.name.clone()));
                     let aside = Aside::of(&one.state(at_work), one.took(now, at_work));
                     let call = one.call.clone();
                     over_row(
@@ -1376,7 +1377,7 @@ impl App {
                         .min_w_0()
                         .truncate()
                         .when(failed, |this| this.text_color(theme.danger))
-                        .child(words),
+                        .child(SharedString::from(words)),
                 )
                 .children(took.map(|took| div().flex_none().child(format!("· {took}"))));
             v_flex()
@@ -1401,14 +1402,14 @@ impl App {
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(name)
+                        .child(SharedString::from(name))
                 }))
                 .child(
                     theme::mono(cx)
                         .id("opened-command")
                         .max_h(px(132.))
                         .overflow_y_scroll()
-                        .child(ran.command.clone()),
+                        .child(SharedString::from(ran.command.clone())),
                 )
         });
         v_flex()
@@ -1659,7 +1660,7 @@ impl App {
                     this.start_renaming(window, cx);
                 }
             }))
-            .child(one.name.clone())
+            .child(SharedString::from(one.name.clone()))
             .test_support()
             .into_any_element()
     }
@@ -1672,7 +1673,7 @@ impl App {
         let these = shown.subagents.shown(at_work);
         let live: Vec<(State, SharedString)> = these
             .iter()
-            .map(|one| (one.state(at_work), one.name.clone()))
+            .map(|one| (one.state(at_work), one.name.clone().into()))
             .filter(|(state, _)| matches!(state, State::Working | State::Waiting))
             .collect();
         let working = live.iter().filter(|(state, _)| *state == State::Working);

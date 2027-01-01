@@ -4,13 +4,14 @@
 
 pub mod browser;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use api::{Code, Error, Result, Status, Update};
+use api::{Code, Error, Result, Status, Update, automation};
 use remote::{
-    COOKIE, Commit, Folder, Gist, Models, NewRun, Place, Push, Run, SERVICES, Shipping,
-    Subscription, not_paired, only_in_app,
+    Automation, COOKIE, Commit, Folder, Gist, Models, NewRun, Place, Project, Push, Run, SERVICES,
+    Shipping, Subscription, Undoing, not_paired, only_in_app,
 };
 use runner_core::Provider;
 use runner_core::changes::Changes;
@@ -34,6 +35,8 @@ pub fn run(id: &str) -> Run {
         model: "gpt-test".into(),
         effort: Some("medium".into()),
         updated_at: 1_800_000_000_000,
+        commands: Vec::new(),
+        subagents: Default::default(),
     }
 }
 
@@ -87,8 +90,18 @@ pub enum Did {
     Stop,
     Rename(String),
     Saw,
+    /// To the subagent of this call, as the next ones are.
+    Tell(String, String),
+    StopSubagent(String),
+    RenameSubagent(String, String),
+    /// By what it goes on as.
+    StopCommand(u32),
+    Undo(i64),
+    Redo,
     Commit(Commit),
     Push(String),
+    /// The automation of this id, instead of a run.
+    Automate(automation::Action),
 }
 
 #[derive(Clone)]
@@ -121,6 +134,8 @@ struct Kept {
     used: Vec<(Provider, Result<Allowance>)>,
     /// What phones sent along.
     pictures: Vec<Picture>,
+    projects: Vec<Project>,
+    automations: Vec<Automation>,
 }
 
 struct Whole {
@@ -130,6 +145,8 @@ struct Whole {
     waiting: Vec<Message>,
     changes: Changes,
     shipping: Shipping,
+    /// What each command printed so far, by its call.
+    printed: HashMap<String, String>,
     watched: Vec<mpsc::Sender<Update>>,
 }
 
@@ -140,7 +157,11 @@ impl Whole {
             events,
             waiting: Vec::new(),
             changes: Changes::default(),
-            shipping: Shipping::default(),
+            shipping: Shipping {
+                told: "On main".into(),
+                ..Shipping::default()
+            },
+            printed: HashMap::new(),
             watched: Vec::new(),
         }
     }
@@ -242,6 +263,27 @@ impl Memory {
 
     pub fn used(&self, used: Vec<(Provider, Result<Allowance>)>) {
         self.kept().used = used;
+    }
+
+    /// What the command of the call `call` printed so far.
+    pub fn prints(&self, run: &str, call: &str, text: &str) {
+        let prints = |whole: &mut Whole| whole.printed.insert(call.into(), text.into());
+        self.with(run, prints).unwrap();
+    }
+
+    pub fn keep(&self, projects: Vec<Project>, automations: Vec<Automation>) {
+        let mut kept = self.kept();
+        (kept.projects, kept.automations) = (projects, automations);
+    }
+
+    pub fn automation(&self, id: &str, change: impl FnOnce(&mut Automation)) {
+        let mut kept = self.kept();
+        change(
+            kept.automations
+                .iter_mut()
+                .find(|one| one.id == id)
+                .unwrap(),
+        );
     }
 
     pub fn set(&self, run: &str, change: impl FnOnce(&mut Run)) {
@@ -523,6 +565,68 @@ impl Place for Memory {
         self.did(run, Did::Saw)
     }
 
+    async fn tell_subagent(&self, run: &str, call: &str, text: &str) -> Result<()> {
+        self.did(run, Did::Tell(call.into(), text.into()))
+    }
+
+    async fn stop_subagent(&self, run: &str, call: &str) -> Result<()> {
+        self.did(run, Did::StopSubagent(call.into()))
+    }
+
+    async fn rename_subagent(&self, run: &str, call: &str, name: &str) -> Result<()> {
+        self.set(run, |run| {
+            run.subagents.insert(call.into(), name.into());
+        });
+        self.did(run, Did::RenameSubagent(call.into(), name.into()))
+    }
+
+    async fn printed(&self, run: &str, call: &str) -> Result<Option<String>> {
+        self.with(run, |whole| whole.printed.get(call).cloned())
+    }
+
+    async fn stop_command(&self, run: &str, session: u32) -> Result<()> {
+        self.did(run, Did::StopCommand(session))
+    }
+
+    async fn undoing(&self, run: &str) -> Result<Undoing> {
+        let events = self.events(run).await?;
+        let kept = event::hidden(&events).into_iter().zip(&events);
+        let last = (1..).zip(kept).filter_map(|(seq, (hidden, event))| {
+            (!hidden && matches!(event, Event::User { .. })).then_some(seq)
+        });
+        let nothing = || Error::new(Code::BadRequest, "There is nothing to undo.");
+        Ok(Undoing {
+            from: last.max().ok_or_else(nothing)?,
+            about: "Your message comes back to the box below.".into(),
+        })
+    }
+
+    async fn undo(&self, run: &str, from: i64) -> Result<Message> {
+        if self.undoing(run).await?.from != from {
+            return Err(Error::new(Code::Conflict, "The run went on."));
+        }
+        let said = self.events(run).await?.swap_remove(from as usize - 1);
+        self.save(
+            run,
+            Event::Undone {
+                from,
+                files: Vec::new(),
+                tree: None,
+            },
+        );
+        self.did(run, Did::Undo(from))?;
+        match said {
+            Event::User { text, .. } => Ok(text.as_str().into()),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn redo(&self, run: &str) -> Result<Option<String>> {
+        self.save(run, Event::Redone);
+        self.did(run, Did::Redo)?;
+        Ok(Some("These stayed as they are: src/main.rs.".into()))
+    }
+
     async fn changes(&self, run: &str) -> Result<Changes> {
         self.with(run, |whole| whole.changes.clone())
     }
@@ -541,6 +645,27 @@ impl Place for Memory {
 
     async fn usage(&self) -> Vec<(Provider, Result<Allowance>)> {
         self.kept().used.clone()
+    }
+
+    async fn projects(&self) -> Result<Vec<Project>> {
+        Ok(self.kept().projects.clone())
+    }
+
+    async fn automations(&self) -> Result<Vec<Automation>> {
+        Ok(self.kept().automations.clone())
+    }
+
+    async fn change_automation(&self, change: automation::Change) -> Result<()> {
+        let kept = self.kept();
+        let known = kept.automations.iter().find(|one| one.id == change.id);
+        let missing = || Error::new(Code::NotFound, "This automation was deleted.");
+        if known.ok_or_else(missing)?.version != change.version {
+            return Err(Error::new(Code::Conflict, "This automation changed."));
+        }
+        drop(kept);
+        // A test need not look.
+        let _ = self.0.did.send((change.id, Did::Automate(change.action)));
+        Ok(())
     }
 
     async fn pair(&self, code: &str, name: &str, digest: &str) -> Result<()> {

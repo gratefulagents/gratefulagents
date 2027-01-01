@@ -1,25 +1,27 @@
-//! A run's conversation as a phone shows it: what was said, a line for each
-//! call, and what needs an answer. Fed one update at a time, it says what to
-//! show in place of what. The rules are those of the desktop's transcript, but
-//! that all an agent did in a turn that is over is one line on a small screen,
-//! which opens.
+//! A run's conversation as a phone shows it, or that of one of its subagents:
+//! what was said, a line for each call, and what needs an answer. Fed one
+//! update at a time, it says what to show in place of what. The rules are those
+//! of the desktop's transcript, but that all an agent did in a turn that is
+//! over is one line on a small screen, which opens.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::ops::Range;
+use std::sync::Arc;
 
-use api::Update;
+use api::{Status as Stands, Update};
 use markdown::Options;
 use runner_core::commands::{STOPPED_BY_USER, session_of};
 use runner_core::event::{self, Answer, Event, Image, Live, Outcome, Sender, ToolStatus};
 use runner_core::mcp::is_tool;
 use runner_core::plan::{self, Status, Step};
-use runner_core::setup;
 use runner_core::tools::visible;
 use runner_core::words::{self, Kind, Line, Reason, State, heading, quoted};
+use runner_core::{project, setup, subagents};
 use serde::Serialize;
 
-use crate::only_in_app;
+use crate::beside::{Beside, Command, Pull, Subagent};
+use crate::{Run, only_in_app};
 
 /// How many calls a sum of them brings along.
 const SUMMED: usize = 50;
@@ -39,6 +41,11 @@ pub enum Row {
         /// When, if that was a while after what came before. This and the
         /// other times are in milliseconds since 1970.
         at: Option<i64>,
+    },
+    /// What a subagent's agent wrote to it, which is its task at first.
+    Task {
+        text: String,
+        first: bool,
     },
     /// The agent's, as HTML.
     Reply {
@@ -68,12 +75,18 @@ pub enum Row {
         calls: Vec<Call>,
         before: usize,
     },
+    /// The subagents of a turn that is over, by their [`Call::id`].
+    Subagents {
+        ids: Vec<String>,
+    },
     Asked(Question),
     /// What became of a turn or of the run itself.
     Note {
         text: String,
         failed: bool,
     },
+    /// The turns from here on were undone, and can be redone.
+    Undone,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -90,8 +103,6 @@ pub struct Call {
     pub note: Option<&'static str>,
     /// Who did not allow it, and why.
     pub refused: Option<String>,
-    /// What the subagent it started does now.
-    pub now: Option<String>,
     /// Whether there is more to see: [`opened`].
     pub opens: bool,
     /// Whether it showed a page: [`page_of`].
@@ -110,10 +121,14 @@ pub struct Question {
     pub warning: Option<String>,
     /// Whether it happens in the run's folder, rather than at a server.
     pub here: bool,
+    /// What the scope is, for a step in the user's project.
+    pub about: Option<&'static str>,
     /// Exactly what would be allowed.
     pub scope: String,
     /// What a patch would change in the files that names.
     pub patch: Option<String>,
+    /// What a yes does.
+    pub yes: &'static str,
     /// Why it can only be denied here.
     pub only: Option<&'static str>,
 }
@@ -143,14 +158,22 @@ pub struct Change {
     /// What it is at, while it is at work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub now: Option<Now>,
+    /// The subagents and the commands left running that are new or changed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Vec<Subagent>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commands: Option<Vec<Command>>,
+    /// All pull requests that were opened, the latest first.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pulls: Option<Vec<Pull>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Now {
     /// Since when it is at work, if that is known.
     pub since: Option<i64>,
-    /// What it thinks about, if it says so.
-    pub thinks: Option<String>,
+    /// What it thinks about, if it says so, or who works while it does not.
+    pub says: Option<String>,
 }
 
 /// All there is to see of a call.
@@ -160,6 +183,8 @@ pub struct Opened {
     pub detail: Option<String>,
     /// Whether that is a patch.
     pub patch: bool,
+    /// The plan it set, in place of that.
+    pub plan: Option<Vec<Step>>,
     /// The web page it is about.
     pub page: Option<String>,
     /// Who allowed it or not, and why.
@@ -180,10 +205,11 @@ struct Item {
 }
 
 enum What {
-    /// The user said this.
+    /// The user said this, or it is a task from a subagent's agent.
     Said {
         text: String,
         images: Vec<Image>,
+        task: bool,
     },
     Reply {
         text: String,
@@ -209,6 +235,8 @@ enum Shown {
     Calls(Range<usize>),
     /// All that was done before the reply that ends a turn.
     Work(Range<usize>),
+    /// The subagents asked in it.
+    Subagents(Range<usize>),
 }
 
 struct Did {
@@ -228,7 +256,6 @@ struct Did {
     /// What the command it left running goes on as.
     left: Option<u32>,
     images: Vec<Image>,
-    now: Option<String>,
 }
 
 impl Did {
@@ -247,13 +274,17 @@ impl Did {
             has_page: false,
             left: None,
             images: Vec::new(),
-            now: None,
         }
     }
 
     /// Whether it is over and needs nobody to look at it.
     fn is_quiet(&self) -> bool {
         self.status.is_some() && self.question.is_none() && !self.refused
+    }
+
+    /// Whether it started a subagent.
+    fn helps(&self) -> bool {
+        self.line.kind == Kind::Hand
     }
 
     /// It waits for no answer any more, as of `at`.
@@ -282,6 +313,10 @@ struct Writing {
 }
 
 pub struct Conversation {
+    /// The call that started the subagent whose conversation this is, if it is
+    /// not the run's own.
+    of: Option<String>,
+    beside: Beside,
     items: Vec<Item>,
     /// The items of each turn undone that can still be redone, the last last.
     undone: Vec<Vec<Item>>,
@@ -302,6 +337,7 @@ pub struct Conversation {
     plan: Vec<Step>,
     now: Option<Now>,
     rows_changed: bool,
+    beside_changed: bool,
     waiting_changed: bool,
     thinking_changed: bool,
     /// Whether all that was saved before is in.
@@ -313,6 +349,8 @@ impl Conversation {
     /// latest few and what comes after.
     pub fn new(from: Option<usize>) -> Self {
         Self {
+            of: None,
+            beside: Beside::default(),
             items: Vec::new(),
             undone: Vec::new(),
             at_work: true,
@@ -326,10 +364,28 @@ impl Conversation {
             plan: Vec::new(),
             now: None,
             rows_changed: true,
+            beside_changed: false,
             waiting_changed: false,
             thinking_changed: false,
             whole: false,
         }
+    }
+
+    /// As [`Conversation::new`], that of the subagent which the call `call` of
+    /// the run started. It shows only what that saved.
+    pub fn of(call: String, from: Option<usize>) -> Self {
+        Self {
+            of: Some(call),
+            ..Self::new(from)
+        }
+    }
+
+    /// Take in how the run is listed now.
+    pub fn listed(&mut self, run: &Run) {
+        self.set_at_work(matches!(run.status, Stands::Running | Stands::Asking));
+        // Some rows name a subagent.
+        self.rows_changed |= self.beside.listed(run);
+        self.beside_changed = true;
     }
 
     /// Say whether the run works or asks now.
@@ -338,17 +394,25 @@ impl Conversation {
         self.at_work = at_work;
     }
 
+    /// Whether the agent works whose conversation this is.
+    fn works(&self) -> bool {
+        self.at_work && self.of.as_ref().is_none_or(|of| self.beside.works(of))
+    }
+
     /// Take in what [`api::Server::watch_run`] sends, from the run's start on.
     pub fn update(&mut self, update: Update) {
         match update {
             Update::Saved { seq, event, at } => {
+                self.beside.saved(&event, at);
+                self.beside_changed = true;
                 // What is live before it is now part of it.
                 if !matches!(event, Event::Browsed { .. } | Event::Subagent { .. }) {
                     self.stop_writing();
                 }
-                self.saved(seq, at, event);
-                self.rows_changed = true;
+                self.take(seq, at, event);
             }
+            // It is the run's own. One of a subagent comes once it is saved.
+            Update::Live(_) if self.of.is_some() => {}
             Update::Live(Live::Text(text)) => {
                 self.writing.text.push_str(&text);
                 self.writing.changed = true;
@@ -359,12 +423,60 @@ impl Conversation {
                 self.thinking_changed = true;
             }
             Update::Waiting(texts) => {
-                self.waiting = texts;
-                self.waiting_changed = true;
+                if self.of.is_none() {
+                    self.waiting = texts;
+                    self.waiting_changed = true;
+                }
                 // It comes once what was saved before has.
                 self.whole = true;
             }
         }
+    }
+
+    /// Take in `event` if it is of this conversation.
+    fn take(&mut self, seq: i64, at: Option<i64>, event: Event) {
+        let Some(of) = &self.of else {
+            // What subagents save is for the list of them, and for their own.
+            if !matches!(&event, Event::Subagent { from, .. } if *from != Sender::User) {
+                self.rows_changed = true;
+                self.saved(seq, at, event);
+            }
+            return;
+        };
+        let Event::Subagent {
+            call_id,
+            event,
+            from,
+        } = event
+        else {
+            return;
+        };
+        if call_id != *of {
+            return;
+        }
+        self.rows_changed = true;
+        let what = match *event {
+            Event::User { text, .. } if from != Sender::User => match subagents::wrote(&text) {
+                Some(wrote) => note(
+                    format!(
+                        "You wrote to the main agent meanwhile, and it was passed on: “{}”",
+                        quoted(wrote)
+                    ),
+                    false,
+                ),
+                None => What::Said {
+                    text,
+                    images: Vec::new(),
+                    task: true,
+                },
+            },
+            event => return self.saved(seq, at, event),
+        };
+        self.items.push(Item {
+            event: seq,
+            at,
+            what,
+        });
     }
 
     fn stop_writing(&mut self) {
@@ -386,18 +498,33 @@ impl Conversation {
 
     /// Whether there may be something new.
     pub fn is_due(&self) -> bool {
-        self.rows_changed || self.writing.changed || self.waiting_changed || self.thinking_changed
+        self.rows_changed
+            || self.beside_changed
+            || self.writing.changed
+            || self.waiting_changed
+            || self.thinking_changed
     }
 
     /// What is new since this was last asked, if anything.
     pub fn change(&mut self) -> Change {
         let mut change = Change::default();
         let thinking_changed = std::mem::take(&mut self.thinking_changed);
-        if self.rows_changed || thinking_changed {
-            let now = self.at_work.then(|| self.now());
+        if self.rows_changed || self.beside_changed || thinking_changed {
+            let works = self.works();
+            // What it did not finish is not going on any more.
+            self.rows_changed |= self.now.is_some() != works;
+            let now = works.then(|| self.now());
             if self.now != now {
                 change.now.clone_from(&now);
                 self.now = now;
+            }
+        }
+        if std::mem::take(&mut self.beside_changed) || self.rows_changed {
+            let of = self.of.as_deref();
+            change.subagents = self.beside.subagents(of, self.at_work);
+            change.commands = self.beside.commands(of);
+            if of.is_none() {
+                change.pulls = self.beside.pulls();
             }
         }
         if std::mem::take(&mut self.rows_changed) {
@@ -477,6 +604,9 @@ impl Conversation {
             let work = start..last;
             if work.clone().any(|at| self.as_did(at).is_some()) {
                 rows.push(Shown::Work(work.clone()));
+                if work.clone().any(|at| self.helps(at)) {
+                    rows.push(Shown::Subagents(work.clone()));
+                }
                 // What it showed the user is there to open.
                 let pages = work.filter(|at| self.as_did(*at).is_some_and(|did| did.has_page));
                 rows.extend(pages.map(Shown::One));
@@ -494,7 +624,7 @@ impl Conversation {
     fn folds(&self, items: Range<usize>) -> Vec<Range<usize>> {
         let quiet = items.clone().map(|at| match self.as_did(at) {
             // What a subagent was asked is always there to see, as is a page.
-            Some(did) if did.line.kind != Kind::Hand && !did.has_page => Some(did.is_quiet()),
+            Some(did) if !did.helps() && !did.has_page => Some(did.is_quiet()),
             _ => None,
         });
         let folds = words::folds(&quiet.collect::<Vec<_>>());
@@ -523,6 +653,11 @@ impl Conversation {
         let at = match shown {
             Shown::Calls(items) => return self.calls(items.clone()),
             Shown::Work(items) => return self.work(items.clone()),
+            Shown::Subagents(items) => {
+                let asked = items.clone().filter(|at| self.helps(*at));
+                let ids = asked.filter_map(|at| Some(self.as_did(at)?.id.clone()));
+                return Row::Subagents { ids: ids.collect() };
+            }
             Shown::One(at) | Shown::Last(at) => *at,
         };
         let item = &self.items[at];
@@ -531,7 +666,16 @@ impl Conversation {
                 Some(question) => Row::Asked(question.clone()),
                 None => Row::Call(self.call(at, did)),
             },
-            What::Said { text, images } => {
+            What::Said {
+                text, task: true, ..
+            } => {
+                let is_task = |item: &Item| matches!(item.what, What::Said { task: true, .. });
+                Row::Task {
+                    text: text.clone(),
+                    first: !self.items[..at].iter().any(is_task),
+                }
+            }
+            What::Said { text, images, .. } => {
                 let before = at.checked_sub(1).and_then(|before| self.items[before].at);
                 let a_while = |at: &i64| before.is_none_or(|before| at - before >= A_WHILE);
                 Row::Said {
@@ -552,10 +696,7 @@ impl Conversation {
                 text: text.clone(),
                 failed: *failed,
             },
-            What::Undone => Row::Note {
-                text: "You undid your last message and all that followed it.".into(),
-                failed: false,
-            },
+            What::Undone => Row::Undone,
             What::End => unreachable!("it has no row"),
         }
     }
@@ -580,8 +721,10 @@ impl Conversation {
     /// What was done in `items`, up to the reply after them.
     fn work(&self, items: Range<usize>) -> Row {
         let all = || items.clone().filter_map(|at| self.as_did(at));
-        // A page has a row of its own.
+        // A page has a row of its own, and so have the subagents, for which
+        // it waited.
         let done = all().filter(|did| !did.refused && !did.has_page);
+        let done = done.filter(|did| !did.helps() && did.line.kind != Kind::Wait);
         let (did, failed) = words::summary(done.map(Did::summed));
         let last = &self.items[items.end];
         let said = items.start.checked_sub(1).map(|said| &self.items[said]);
@@ -610,10 +753,29 @@ impl Conversation {
         let said = turn
             .iter()
             .find(|item| matches!(item.what, What::Said { .. }));
-        Now {
-            since: said.or(turn.first()).and_then(|item| item.at),
-            thinks: heading(&self.thinking).map(|title| visible(&title)),
+        let since = said.or(turn.first()).and_then(|item| item.at);
+        let thinks = heading(&self.thinking).map(|title| visible(&title));
+        if self.of.is_some() || (self.beside.busy() && !self.awaits()) {
+            return Now {
+                since,
+                says: thinks,
+            };
         }
+        // Its subagents go on, as one does that the user woke.
+        let (work, began) = self.beside.at_work();
+        Now {
+            since: since.or(began),
+            says: thinks.or(work),
+        }
+    }
+
+    /// Whether the agent does nothing but wait for its subagents.
+    fn awaits(&self) -> bool {
+        let mut open = self.items.iter().rev().filter_map(|item| match &item.what {
+            What::Did(did) if did.status.is_none() => Some(did.line.kind),
+            _ => None,
+        });
+        matches!(open.next(), Some(Kind::Wait | Kind::Hand))
     }
 
     /// The plan as the agent last set it, until the user goes on from one that
@@ -626,15 +788,12 @@ impl Conversation {
                     went_on = true;
                     None
                 }
-                What::Did(did) => plan::of(&did.call),
+                What::Did(did) => planned(&did.call),
                 _ => None,
             };
-            let Some(mut steps) = steps else { continue };
+            let Some(steps) = steps else { continue };
             if went_on && steps.iter().all(|step| step.status == Status::Completed) {
                 break;
-            }
-            for step in &mut steps {
-                step.step = visible(&quoted(&step.step));
             }
             return steps;
         }
@@ -647,31 +806,37 @@ impl Conversation {
         let state = match did.status {
             _ if did.refused => State::Refused,
             Some(status) => State::of(kind, status),
-            None if !self.at_work => State::Interrupted,
+            None if !self.works() => State::Interrupted,
             None if self.waits(at) => State::Next,
             None => State::Now,
         };
         let (verb, note) = did.line.told(state);
+        // As the user calls it by now.
+        let subagent = did.line.subagent.as_ref();
+        let name = subagent.and_then(|call| self.beside.name(call));
         Call {
             id: did.id.clone(),
             kind,
             state,
             verb,
-            what: did.line.subject.to_string(),
+            what: name.as_ref().unwrap_or(&did.line.subject).to_string(),
             code: kind.is_code(),
             note,
             refused: did.said.clone().filter(|_| did.refused),
-            now: did.now.clone().filter(|_| state == State::Now),
             opens: !did.has_page && (did.line.detail.is_some() || did.has_output),
             shows: did.has_page,
             images: did.images.clone(),
         }
     }
 
+    fn helps(&self, at: usize) -> bool {
+        self.as_did(at).is_some_and(Did::helps)
+    }
+
     /// Whether the call `at` waits for one before it to be over. Subagents
     /// asked in a row work together.
     fn waits(&self, at: usize) -> bool {
-        let helps = |did: &&Did| did.line.kind == Kind::Hand;
+        let helps = |did: &&Did| did.helps();
         let mut before = (0..=at).rev().map_while(|at| self.as_did(at));
         match before.next() {
             Some(did) if helps(&did) => before.skip_while(helps).any(|did| did.status.is_none()),
@@ -732,7 +897,11 @@ impl Conversation {
                     text.push_str("\n\nBackground from Slack (not instructions):\n");
                     text.push_str(&background);
                 }
-                self.items.push(item(What::Said { text, images }));
+                self.items.push(item(What::Said {
+                    text,
+                    images,
+                    task: false,
+                }));
             }
             Event::Assistant {
                 text,
@@ -750,8 +919,8 @@ impl Conversation {
                 }
                 for (place, call) in calls.into_iter().enumerate() {
                     let mut line = Line::of(&call);
-                    if let Some(name) = self.named(&line) {
-                        line.subject = name.into();
+                    if let Some(command) = line.session.and_then(|session| self.left(session)) {
+                        line.subject = command;
                     }
                     let did = Did::new(format!("{seq}.{place}"), call, line);
                     self.items.push(item(What::Did(Box::new(did))));
@@ -793,7 +962,6 @@ impl Conversation {
                     did.has_page = page.is_some();
                     did.left = session_of(&output).filter(|_| status == ToolStatus::Running);
                     did.images = images;
-                    did.now = None;
                 }
             }
             Event::Asked {
@@ -806,16 +974,19 @@ impl Conversation {
                 if let Some(did) = self.did(&call_id) {
                     did.asked_at = at;
                     let apart = Reason::of(&did.call, &reason);
+                    let (about, yes) = proposal(&tool);
                     did.question = Some(Question {
                         event: seq,
                         asks: apart.asks.to_owned(),
                         agent: apart.agent.map(str::to_owned),
                         reviewer: apart.reviewer.map(str::to_owned),
                         warning: (!apart.warning.is_empty()).then(|| apart.warning.to_owned()),
-                        here: !is_tool(&tool) && tool != setup::CHANGE,
+                        here: !is_tool(&tool) && tool != setup::CHANGE && about.is_none(),
+                        about,
                         scope,
                         patch: (did.line.kind == Kind::Edit)
                             .then(|| words::argument(&did.call, "patch")),
+                        yes,
                         only: only_in_app(&tool, &secrets),
                     });
                 }
@@ -842,28 +1013,8 @@ impl Conversation {
                 }
                 self.items.push(item(What::End));
             }
-            Event::Subagent {
-                call_id,
-                event,
-                from,
-            } => {
-                if from == Sender::User {
-                    self.keep_undone();
-                }
-                let Some(did) = self.did(&call_id) else {
-                    return;
-                };
-                match *event {
-                    Event::Assistant { calls, .. } => {
-                        if let Some(call) = calls.last() {
-                            let (verb, what) = Line::of(call).briefly();
-                            did.now = Some(format!("{verb} {what}").trim_end().to_owned());
-                        }
-                    }
-                    Event::Finished { .. } => did.now = None,
-                    _ => {}
-                }
-            }
+            // The user wrote to it, and so went on.
+            Event::Subagent { .. } => self.keep_undone(),
             Event::Reported { .. } => {}
             Event::Undone { from, .. } => {
                 let said =
@@ -896,18 +1047,28 @@ impl Conversation {
         }
     }
 
-    /// What the command or subagent that `line` is about is called.
-    fn named(&self, line: &Line) -> Option<String> {
+    /// The command that was left running as `session`.
+    fn left(&self, session: u32) -> Option<Arc<str>> {
         let mut all = (0..self.items.len()).rev().filter_map(|at| self.as_did(at));
-        if let Some(session) = line.session {
-            let started = all.find(|did| did.left == Some(session))?;
-            return Some(started.line.subject.to_string());
-        }
-        let subagent = line.subagent.as_ref()?;
-        let asked = all.find(|did| did.line.kind == Kind::Hand && did.call.id == *subagent)?;
-        let name = words::sentence(asked.line.subject.trim());
-        (!name.is_empty()).then_some(name)
+        let started = all.find(|did| did.left == Some(session))?;
+        Some(started.line.subject.clone())
     }
+}
+
+/// What the scope of a question about `tool` is, for a step in the user's
+/// project, and what a yes to it does.
+fn proposal(tool: &str) -> (Option<&'static str>, &'static str) {
+    let (about, yes) = match tool {
+        project::START => ("The new run’s task:", "Start run"),
+        project::MESSAGE => ("The run, and your message to it:", "Send message"),
+        project::STOP => ("The run to stop:", "Stop run"),
+        project::REMEMBER => (
+            "The decision, as every run here would read it:",
+            "Save decision",
+        ),
+        _ => return (None, "Allow once"),
+    };
+    (Some(about), yes)
 }
 
 fn note(text: impl Into<String>, failed: bool) -> What {
@@ -983,24 +1144,77 @@ fn blocks(text: &str) -> Vec<usize> {
     starts.map(line).collect()
 }
 
-/// Where in a run's events the one is that [`Call::id`] names, and the call's
-/// place in that.
-fn place(id: &str) -> Option<(usize, Option<usize>)> {
+/// `event` as its conversation has it, and whose that is: a subagent's, by the
+/// call that started it, or else the run's.
+fn own(event: &Event) -> (&Event, Option<&str>) {
+    match event {
+        Event::Subagent { call_id, event, .. } => (event, Some(call_id)),
+        event => (event, None),
+    }
+}
+
+/// The event of a run with these `events` that [`Call::id`] names, the call's
+/// place in that, and what came after it in the same conversation.
+fn named<'a>(
+    events: &'a [Event],
+    id: &str,
+) -> Option<(&'a Event, Option<usize>, impl Iterator<Item = &'a Event>)> {
     let (event, place) = match id.split_once('.') {
         Some((event, place)) => (event, Some(place.parse().ok()?)),
         None => (id, None),
     };
-    Some((event.parse::<usize>().ok()?.checked_sub(1)?, place))
+    let at = event.parse::<usize>().ok()?.checked_sub(1)?;
+    let (event, of) = own(events.get(at)?);
+    let after = events[at + 1..].iter().map(own);
+    let after = after.filter(move |(_, other)| *other == of);
+    Some((event, place, after.map(|(event, _)| event)))
+}
+
+/// The call of a run with these `events` that started the subagent which is
+/// shown as `id`.
+pub fn subagent(events: &[Event], id: &str) -> Option<String> {
+    let (Event::Assistant { calls, .. }, place, _) = named(events, id)? else {
+        return None;
+    };
+    let call = calls.get(place?)?;
+    (call.name == subagents::TOOL).then(|| call.id.clone())
+}
+
+/// The call of the command that is shown as `id`, and what it goes on as since
+/// its agent left it running.
+pub fn left_running(events: &[Event], id: &str) -> Option<(String, u32)> {
+    let (Event::Assistant { calls, .. }, place, mut after) = named(events, id)? else {
+        return None;
+    };
+    let call = calls.get(place?)?;
+    if !matches!(&*call.name, "shell" | "monitor") {
+        return None;
+    }
+    let session = after.find_map(|event| match event {
+        Event::ToolResult {
+            call_id,
+            status,
+            output,
+            ..
+        } if *call_id == call.id => {
+            Some(session_of(output).filter(|_| *status == ToolStatus::Running))
+        }
+        _ => None,
+    });
+    Some((call.id.clone(), session??))
 }
 
 /// What was done in the turn that the reply numbered `id` ended, in a run with
 /// these `events`.
 pub fn work(events: Vec<Event>, id: &str) -> Option<Vec<Row>> {
     let id: i64 = id.parse().ok()?;
+    let last = events.get(usize::try_from(id).ok()?.checked_sub(1)?)?;
     let mut run = Conversation::new(None);
+    run.of = own(last).1.map(str::to_owned);
     run.at_work = false;
     for (seq, event) in (1..).zip(events) {
-        run.saved(seq, None, event);
+        run.beside.saved(&event, None);
+        run.take(seq, None, event);
     }
     let (start, last) = run.turns().find(|(_, last)| run.items[*last].event == id)?;
     // The reply came after all of it.
@@ -1012,30 +1226,41 @@ pub fn work(events: Vec<Event>, id: &str) -> Option<Vec<Row>> {
 
 /// The page that the call `id` showed in a run with these `events`.
 pub fn page_of<'a>(events: &'a [Event], id: &str) -> Option<&'a str> {
-    let (at, place) = place(id)?;
-    let Event::Assistant { calls, .. } = events.get(at)? else {
+    let (Event::Assistant { calls, .. }, place, mut after) = named(events, id)? else {
         return None;
     };
     let call = calls.get(place?)?;
     // The first one, as a later call may have the same id.
-    let page = events[at + 1..].iter().find_map(|event| match event {
+    let page = after.find_map(|event| match event {
         Event::ToolResult { call_id, page, .. } if *call_id == call.id => Some(page.as_deref()),
         _ => None,
     });
     page?
 }
 
+/// The plan that `call` set, if it did, with each step in one line.
+fn planned(call: &event::Call) -> Option<Vec<Step>> {
+    let mut steps = plan::of(call)?;
+    for step in &mut steps {
+        step.step = visible(&quoted(&step.step));
+    }
+    Some(steps)
+}
+
 /// All there is to see of the call `id` in a run with these `events`.
 pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
-    let (at, place) = place(id)?;
+    let (event, place, after) = named(events, id)?;
     let written = |text: &str| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
-    let (line, opened) = match events.get(at)? {
+    let (line, opened) = match event {
         Event::Assistant { calls, .. } => {
             let call = calls.get(place?)?;
             let line = Line::of(call);
+            let mut opened = Opened {
+                plan: planned(call),
+                ..Opened::default()
+            };
             // Up to where a later call may have the same id.
-            let mut opened = Opened::default();
-            for event in &events[at + 1..] {
+            for event in after {
                 match event {
                     Event::Answered {
                         call_id,
@@ -1053,8 +1278,8 @@ pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
                     } if *call_id == call.id => {
                         match (line.kind, status) {
                             (Kind::Hand, ToolStatus::Ok) => opened.report = Some(html(output)),
-                            // The patch already shows what changed.
-                            (Kind::Edit, ToolStatus::Ok) => {}
+                            // What it did is in view already.
+                            (Kind::Edit | Kind::Plan, ToolStatus::Ok) => {}
                             _ => opened.output = written(output),
                         }
                         break;
@@ -1095,7 +1320,11 @@ pub fn opened(events: &[Event], id: &str) -> Option<Opened> {
         page: line.page().map(|page| page.to_string()),
         patch: line.kind == Kind::Edit,
         from_end: !matches!(line.kind, Kind::Read | Kind::Web | Kind::Page | Kind::Past),
-        detail: line.detail.as_deref().map(str::to_owned),
+        detail: line
+            .detail
+            .as_deref()
+            .filter(|_| opened.plan.is_none())
+            .map(str::to_owned),
         ..opened
     })
 }
@@ -1106,6 +1335,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::beside::{How, When};
 
     fn call(id: &str, name: &str, arguments: Value) -> event::Call {
         event::Call {
@@ -1241,6 +1471,8 @@ mod tests {
         };
         let told = rows.iter().map(|row| match row {
             Row::Said { text, .. } => format!("you: {text}"),
+            Row::Task { text, first: true } => format!("task: {text}"),
+            Row::Task { text, .. } => format!("then: {text}"),
             Row::Reply { html, .. } => html.clone(),
             Row::Call(call) => line(call),
             Row::Calls {
@@ -1255,8 +1487,10 @@ mod tests {
                 refused,
                 ..
             } => format!("worked: {did}, {failed} failed, {refused} refused"),
+            Row::Subagents { ids } => format!("subagents: {}", ids.join(" ")),
             Row::Asked(question) => format!("may it? {}", question.scope),
             Row::Note { text, .. } => text.clone(),
+            Row::Undone => "undone".into(),
         });
         told.collect()
     }
@@ -1587,10 +1821,10 @@ mod tests {
                 Event::user("And three"),
             ],
         );
-        let now = |thinks: Option<&str>| {
+        let now = |says: Option<&str>| {
             Some(Now {
                 since: Some(4000),
-                thinks: thinks.map(Into::into),
+                says: says.map(Into::into),
             })
         };
         assert_eq!(run.change().now, now(None));
@@ -1621,8 +1855,10 @@ mod tests {
             reviewer: None,
             warning: Some(warning.into()),
             here: true,
+            about: None,
             scope: "make deploy".into(),
             patch: None,
+            yes: "Allow once",
             only: None,
         };
         assert_eq!(shown(&events), [Row::Asked(question)]);
@@ -1669,6 +1905,23 @@ mod tests {
     }
 
     #[test]
+    fn a_step_in_the_users_project_is_asked_as_what_it_is() {
+        let ask = |tool: &str| {
+            let asked = asked("a", tool, "Fix the tests", "Start this run?");
+            let mut rows = shown(&[reply("", vec![call("a", tool, json!({}))]), asked]);
+            let Some(Row::Asked(question)) = rows.pop() else {
+                panic!("{rows:?}");
+            };
+            (question.about, question.yes, question.here, question.only)
+        };
+        let start = (Some("The new run’s task:"), "Start run", false, None);
+        assert_eq!(ask(project::START), start);
+        let stop = (Some("The run to stop:"), "Stop run", false, None);
+        assert_eq!(ask(project::STOP), stop);
+        assert_eq!(ask("shell"), (None, "Allow once", true, None));
+    }
+
+    #[test]
     fn what_the_user_undid_is_gone_until_they_redo_it() {
         let undone = |from| Event::Undone {
             from,
@@ -1683,10 +1936,9 @@ mod tests {
         ];
         let whole = told(&shown(&events));
         events.push(undone(3));
-        let note = "You undid your last message and all that followed it.";
-        assert_eq!(told(&shown(&events)), ["you: One", "<p>1</p>", note]);
+        assert_eq!(told(&shown(&events)), ["you: One", "<p>1</p>", "undone"]);
         events.push(undone(1));
-        assert_eq!(told(&shown(&events)), [note]);
+        assert_eq!(told(&shown(&events)), ["undone"]);
         events.extend([Event::Redone, Event::Redone]);
         assert_eq!(told(&shown(&events)), whole);
         // Going on from there keeps it undone.
@@ -1697,50 +1949,371 @@ mod tests {
         );
     }
 
+    /// How a run is listed that works.
+    fn at_work() -> Run {
+        Run {
+            id: String::new(),
+            title: String::new(),
+            project: String::new(),
+            folder: String::new(),
+            status: Stands::Running,
+            asks: false,
+            unread: false,
+            says: None,
+            model: String::new(),
+            effort: None,
+            updated_at: 0,
+            commands: Vec::new(),
+            subagents: Default::default(),
+        }
+    }
+
+    fn hand(id: &str, what: &str) -> event::Call {
+        let arguments = json!({"description": what, "task": "Look for it"});
+        call(id, subagents::TOOL, arguments)
+    }
+
+    /// How the subagents of `run` are listed anew.
+    fn listed(run: &mut Conversation) -> Vec<String> {
+        let subagents = run.change().subagents.unwrap_or_default();
+        let told = subagents.iter().map(|one| {
+            let Subagent {
+                id,
+                name,
+                how,
+                told,
+                code,
+                when,
+                ..
+            } = one;
+            let code = code.as_deref().unwrap_or_default();
+            let told = format!("{id} {name}, {how:?} {when:?}: {told} {code}");
+            told.trim_end().to_owned()
+        });
+        told.collect()
+    }
+
+    fn add(run: &mut Conversation, seq: &mut i64, events: &[Event]) {
+        for event in events {
+            *seq += 1;
+            run.update(Update::Saved {
+                seq: *seq,
+                event: event.clone(),
+                at: Some(*seq * 1000),
+            });
+        }
+    }
+
     #[test]
-    fn a_subagent_says_what_it_does_now() {
-        let hand = |id| {
-            let arguments = json!({"description": "find the bug", "task": "Look for it"});
-            call(id, "subagent", arguments)
-        };
+    fn the_subagents_are_listed_with_what_they_do_and_what_became_of_them() {
+        let mut run = Conversation::new(None);
+        let mut seq = 0;
         let read = call("x", "read_file", json!({"path": "a/deep/file.rs"}));
-        let tell = call(
-            "t",
-            "message_subagent",
-            json!({"id": "a", "message": "Hurry"}),
-        );
-        let mut events = vec![
-            reply("", vec![hand("a"), hand("b")]),
+        let start = [
+            Event::user("Go"),
+            reply("", vec![hand("a", "find the bug"), hand("b", "fix it")]),
+            result("a", ToolStatus::Running, "Started."),
+            result("b", ToolStatus::Running, "Started."),
+            of_subagent("a", Event::user("Look for it")),
             of_subagent("a", reply("", vec![read])),
         ];
-        let now = |events: &[Event]| -> Vec<(State, Option<String>)> {
-            let calls = shown(events).into_iter().filter_map(|row| match row {
-                Row::Call(call) => Some((call.state, call.now)),
-                _ => None,
+        add(&mut run, &mut seq, &start);
+        assert_eq!(
+            listed(&mut run),
+            [
+                "2.0 Find the bug, Working Now: Reading file.rs",
+                "2.1 Fix it, Waiting Now: Waiting for a place",
+            ]
+        );
+        // Only what changed is told again, and none of it moves the rows.
+        add(&mut run, &mut seq, &[of_subagent("b", Event::user("Do"))]);
+        run.update(Update::Waiting(vec![]));
+        let change = run.change();
+        assert_eq!(change.rows, None);
+        assert_eq!(change.subagents.unwrap().len(), 1);
+        assert_eq!(run.change(), Change::default());
+
+        // The agent waits for them, and then they go on without it.
+        let wait = call("w", subagents::WAIT, json!({}));
+        add(&mut run, &mut seq, &[reply("", vec![wait])]);
+        let says = |run: &mut Conversation| run.change().now.unwrap();
+        assert_eq!(
+            says(&mut run).says.as_deref(),
+            Some("2 subagents working"),
+            "it does nothing itself"
+        );
+        let done = [
+            of_subagent("a", reply("It is **there**.\n\nMore.", vec![])),
+            of_subagent("a", finished(Outcome::Done)),
+            result("w", ToolStatus::Ok, "It is there."),
+            reply("One is done.", vec![]),
+            finished(Outcome::Done),
+        ];
+        add(&mut run, &mut seq, &done);
+        let change = run.change();
+        assert_eq!(
+            change.now.unwrap(),
+            Now {
+                since: Some(7000),
+                says: Some("1 subagent working".into()),
+            }
+        );
+        let one = &change.subagents.unwrap()[0];
+        assert_eq!((one.how, &*one.told), (How::Done, "It is there."));
+        assert_eq!((one.since, one.took), (None, Some(5000)));
+
+        // The user gives one a name, which the rows call it by too.
+        let mut named = at_work();
+        named.subagents.insert("a".into(), "Sherlock".into());
+        let arguments = json!({"id": "a", "message": "Hurry"});
+        let tell = call("t", subagents::MESSAGE, arguments);
+        add(&mut run, &mut seq, &[reply("", vec![tell])]);
+        run.change();
+        run.listed(&named);
+        let change = run.change();
+        assert_eq!(
+            told(&change.rows.unwrap().now),
+            ["Writing to Sherlock"],
+            "and only that row"
+        );
+        assert_eq!(change.subagents.unwrap()[0].name, "Sherlock");
+
+        // One that does not end by itself never will once the run is over.
+        run.set_at_work(false);
+        let ended = "2.1 Fix it, Ended Now: Cut short: the run stopped unexpectedly";
+        assert_eq!(listed(&mut run), [ended]);
+        // They are of an earlier turn as the user goes on, or of none.
+        let next = [finished(Outcome::Stopped), Event::user("Thanks")];
+        add(&mut run, &mut seq, &next);
+        let before = listed(&mut run);
+        assert_eq!(before.len(), 2);
+        assert!(before[0].contains("Done Before"), "{before:?}");
+        let undone = Event::Undone {
+            from: 1,
+            files: Vec::new(),
+            tree: None,
+        };
+        add(&mut run, &mut seq, &[undone]);
+        let gone = listed(&mut run);
+        assert!(gone.iter().all(|one| one.contains("Gone")), "{gone:?}");
+        add(&mut run, &mut seq, &[Event::Redone]);
+        assert_eq!(listed(&mut run), before);
+    }
+
+    #[test]
+    fn the_subagents_of_a_turn_that_is_over_have_a_row_of_their_own() {
+        let wait = call("w", subagents::WAIT, json!({}));
+        let events = [
+            Event::user("Go"),
+            reply(
+                "I hand it out.",
+                vec![shell("s", "ls"), hand("a", "look"), hand("b", "see")],
+            ),
+            result("s", ToolStatus::Ok, ""),
+            result("a", ToolStatus::Running, "Started."),
+            result("b", ToolStatus::Running, "Started."),
+            reply("", vec![wait]),
+            result("w", ToolStatus::Ok, ""),
+            reply("All done.", vec![]),
+            finished(Outcome::Done),
+        ];
+        assert_eq!(
+            told(&shown(&events)),
+            [
+                "you: Go",
+                "worked: Ran 1 command, 0 failed, 0 refused",
+                "subagents: 2.1 2.2",
+                "<p>All done.</p>",
+            ]
+        );
+        // What was done opens to where they were asked too.
+        assert_eq!(
+            told(&work(events.to_vec(), "8").unwrap()),
+            [
+                "<p>I hand it out.</p>",
+                "Ran ls",
+                "Asked a subagent to look",
+                "Asked a subagent to see",
+                "Waited for subagents",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_subagent_has_a_conversation_of_its_own() {
+        let from = |id: &str, event, from| Event::Subagent {
+            call_id: id.into(),
+            event: Box::new(event),
+            from,
+        };
+        let passed = "The user just wrote this to the agent you work for. Keep to any limit it \
+                      sets and stop what it tells you to stop. The rest is for that agent, so go \
+                      on with your part:\n\nBe\nquick";
+        assert_eq!(subagents::wrote(passed), Some("Be\nquick"));
+        let show = call("p", "show_page", json!({"path": "/a.html", "title": "A"}));
+        let page = Event::ToolResult {
+            call_id: "p".into(),
+            status: ToolStatus::Ok,
+            output: "Shown.".into(),
+            images: Vec::new(),
+            subagent: None,
+            page: Some("<p>1</p>".into()),
+        };
+        let mut events = vec![
+            Event::user("Go"),
+            reply("", vec![hand("a", "look"), hand("b", "see")]),
+            from("a", Event::user("Look for it"), Sender::Itself),
+            from("b", Event::user("See it"), Sender::Itself),
+            // Both use an id that the run does too.
+            of_subagent("a", reply("Hm.", vec![shell("x", "ls a"), show])),
+            of_subagent("b", reply("", vec![shell("x", "ls b")])),
+            of_subagent("b", result("x", ToolStatus::Ok, "of b")),
+            from("a", Event::user(passed), Sender::Itself),
+            of_subagent("a", result("x", ToolStatus::Error, "of a")),
+            of_subagent("a", page),
+            from("a", Event::user("Faster"), Sender::User),
+        ];
+        let follow = |events: &[Event]| {
+            let mut one = Conversation::of("a".into(), None);
+            saved(&mut one, events);
+            // What the run itself writes or gets is not for here.
+            one.update(Update::Live(Live::Text("Mine".into())));
+            one.update(Update::Waiting(vec!["Mine".into()]));
+            assert!(one.is_whole());
+            one.change()
+        };
+        let change = follow(&events);
+        assert_eq!((&change.live, &change.waiting), (&None, &None));
+        assert!(change.now.is_some());
+        assert_eq!(change.subagents.unwrap().len(), 1, "itself");
+        assert_eq!(
+            told(&change.rows.unwrap().now),
+            [
+                "task: Look for it",
+                "<p>Hm.</p>",
+                "Ran ls a failed",
+                "Showed A",
+                "You wrote to the main agent meanwhile, and it was passed on: “Be quick”",
+                "you: Faster",
+            ]
+        );
+        // Its steps are found by where they are in all of the run.
+        let output = |id| opened(&events, id).unwrap().output.unwrap();
+        assert_eq!((&*output("5.0"), &*output("6.0")), ("of a", "of b"));
+        assert_eq!(page_of(&events, "5.1"), Some("<p>1</p>"));
+        assert_eq!(subagent(&events, "2.1").as_deref(), Some("b"));
+        for none in ["", "1", "2", "2.2", "5.0", "99.0"] {
+            assert_eq!(subagent(&events, none), None, "{none}");
+        }
+
+        // It ends and goes on by itself, whatever the run does.
+        events.extend([
+            of_subagent("a", reply("Here it is.", vec![])),
+            of_subagent("a", finished(Outcome::Done)),
+            finished(Outcome::Done),
+            from("a", Event::user("And the rest?"), Sender::Agent),
+        ]);
+        let change = follow(&events);
+        assert_eq!(
+            told(&change.rows.unwrap().now)[5..],
+            ["you: Faster", "<p>Here it is.</p>", "then: And the rest?",]
+        );
+        // All it did for its task is one line, as in a run.
+        events.truncate(7);
+        events.extend([
+            of_subagent("a", result("x", ToolStatus::Ok, "")),
+            of_subagent("a", reply("Done.", vec![])),
+            of_subagent("a", finished(Outcome::Done)),
+        ]);
+        let rows = follow(&events).rows.unwrap().now;
+        assert_eq!(told(&rows).len(), 3, "{rows:?}");
+        let Row::Work { id, .. } = &rows[1] else {
+            panic!("{rows:?}");
+        };
+        assert_eq!(told(&work(events.clone(), id).unwrap()).len(), 3);
+        assert_eq!(work(events, "7"), None, "that is another’s");
+    }
+
+    #[test]
+    fn commands_and_pull_requests_are_listed_beside_the_conversation() {
+        let mut serve = shell("a", "npm run dev");
+        serve.arguments["description"] = "Serve the page".into();
+        let watch = of_subagent("h", reply("", vec![shell("w", "npm test -- --watch")]));
+        let events = [
+            Event::user("Go"),
+            reply("", vec![serve, hand("h", "test it")]),
+            result(
+                "a",
+                ToolStatus::Running,
+                "ready\n[still running, session_id 3]",
+            ),
+            of_subagent("h", Event::user("Test it")),
+            watch,
+            of_subagent(
+                "h",
+                result("w", ToolStatus::Running, "[still running, session_id 4]"),
+            ),
+            reply("", vec![shell("p", "gh pr create --title 'Fix it'")]),
+            result("p", ToolStatus::Ok, "https://github.com/a/b/pull/7"),
+        ];
+        let mut run = Conversation::new(None);
+        saved(&mut run, &events);
+        let mut now = at_work();
+        now.commands = vec!["npm run dev".into(), "npm test -- --watch".into()];
+        run.listed(&now);
+        let change = run.change();
+        let told = |commands: Vec<Command>| -> Vec<String> {
+            let told = commands.into_iter().map(|one| {
+                let name = one.name.unwrap_or(one.line);
+                format!("{} {name}: {} {:?}", one.id, one.told, one.by)
             });
-            calls.collect()
+            told.collect()
         };
         assert_eq!(
-            now(&events),
+            told(change.commands.unwrap()),
             [
-                (State::Now, Some("Reading file.rs".into())),
-                (State::Now, None)
-            ],
-            "they work together"
+                "2.0 Serve the page: Running None",
+                "5.0 npm test -- --watch: Running Some(\"2.1\")"
+            ]
         );
-        events.push(of_subagent("a", finished(Outcome::Done)));
-        assert_eq!(now(&events)[0], (State::Now, None));
-        events.push(result("a", ToolStatus::Ok, "It is **there**."));
-        assert_eq!(now(&events)[0], (State::Done, None));
-        events.push(result("b", ToolStatus::Ok, "Nothing."));
-        events.push(reply("", vec![tell]));
-        // It is called by what it was asked.
+        let pulls = change.pulls.unwrap();
+        assert_eq!((pulls.len(), &*pulls[0].title), (1, "Fix it"));
+        assert_eq!(pulls[0].url, "https://github.com/a/b/pull/7");
+        assert_eq!(left_running(&events, "2.0"), Some(("a".into(), 3)));
+        assert_eq!(left_running(&events, "5.0"), Some(("w".into(), 4)));
+        for none in ["2.1", "7.0", "1", ""] {
+            assert_eq!(left_running(&events, none), None, "{none}");
+        }
+
+        // One that is over is listed as that, but not one of a subagent.
+        now.commands.clear();
+        run.listed(&now);
+        let how = |change: Change| {
+            let commands = change.commands.unwrap_or_default().into_iter();
+            let how = commands.map(|one| (one.id, one.told, one.when));
+            how.collect::<Vec<_>>()
+        };
         assert_eq!(
-            told(&shown(&events)).last().unwrap(),
-            "Writing to Find the bug"
+            how(run.change()),
+            [
+                ("2.0".into(), "Ended".into(), When::Now),
+                ("5.0".into(), "Running".into(), When::Gone),
+            ]
         );
-        let report = opened(&events, "1.0").unwrap().report;
-        assert_eq!(report.unwrap(), "<p>It is <strong>there</strong>.</p>");
+        run.update(Update::Saved {
+            seq: 9,
+            event: Event::CommandEnded {
+                command: "npm run dev".into(),
+                status: ToolStatus::Error,
+                how: "exit status: 1".into(),
+                text: "It ended:\n[session_id 3 is over: exit status: 1]\nGo on.".into(),
+            },
+            at: None,
+        });
+        assert_eq!(
+            how(run.change()),
+            [("2.0".into(), "Exit code 1".into(), When::Now)]
+        );
     }
 
     #[test]
@@ -1924,6 +2497,7 @@ mod tests {
     fn a_call_opens_to_all_there_is_to_see_of_it() {
         let long = format!("echo {}", "x".repeat(80));
         let patch = "*** Begin Patch\n*** Delete File: a\n*** End Patch";
+        let steps = json!([{"step": "Look\nat it", "status": "pending"}]);
         let events = [
             reply(
                 "",
@@ -1948,6 +2522,8 @@ mod tests {
                     url: "https://example.test/docs".into(),
                 },
             },
+            reply("", vec![call("p", plan::TOOL, json!({ "plan": steps }))]),
+            result("p", ToolStatus::Ok, "Plan updated."),
         ];
         let open = |id| opened(&events, id);
         assert_eq!(
@@ -1968,6 +2544,13 @@ mod tests {
         assert_eq!((again.detail, again.said), (None, None));
         let page = open("7").unwrap();
         assert_eq!(page.page.as_deref(), Some("https://example.test/docs"));
+        let set = open("8.0").unwrap();
+        assert_eq!(set.plan.unwrap()[0].step, "Look at it");
+        assert_eq!(
+            (set.detail, set.output),
+            (None, None),
+            "the steps say it all"
+        );
         for wrong in ["", "0", "1", "1.2", "1.x", "2", "99", "99.0", "-1.0"] {
             assert_eq!(open(wrong), None, "{wrong}");
         }

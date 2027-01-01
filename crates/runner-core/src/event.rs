@@ -506,34 +506,48 @@ pub fn redoable(events: &[Event]) -> Option<usize> {
 
 /// Which of `events` are hidden, and the undoing that can be redone.
 fn undoing(events: &[Event]) -> (Vec<bool>, Option<usize>) {
-    let mut hidden = vec![false; events.len()];
-    // Each undoing that can still be redone, with what was hidden before it.
-    let mut undone: Vec<(usize, Vec<bool>)> = Vec::new();
-    for (at, event) in events.iter().enumerate() {
+    let mut all = Hidden::default();
+    for event in events {
+        all.saved(event);
+    }
+    let redoable = all.undone.last().map(|(at, _)| *at);
+    (all.hidden, redoable)
+}
+
+/// What [`hidden`] says, one event at a time.
+#[derive(Default)]
+pub struct Hidden {
+    pub hidden: Vec<bool>,
+    /// Each undoing that can still be redone, with what was hidden before it.
+    undone: Vec<(usize, Vec<bool>)>,
+}
+
+impl Hidden {
+    /// Take in the next event. Whether that hid others or showed them again.
+    pub fn saved(&mut self, event: &Event) -> bool {
+        let at = self.hidden.len();
         match event {
             Event::Undone { from, .. } => {
-                undone.push((at, hidden.clone()));
+                self.undone.push((at, self.hidden.clone()));
                 let from = usize::try_from(from - 1).unwrap_or(0).min(at);
-                hidden[from..at].fill(true);
+                self.hidden[from..].fill(true);
             }
             Event::Redone => {
-                if let Some((was, before)) = undone.pop() {
-                    hidden[..was].copy_from_slice(&before[..was]);
+                if let Some((was, before)) = self.undone.pop() {
+                    self.hidden[..was].copy_from_slice(&before);
                 }
             }
             Event::User { .. }
             | Event::Moved { .. }
             | Event::Subagent {
                 from: Sender::User, ..
-            } => undone.clear(),
+            } => self.undone.clear(),
             _ => {}
         }
-        if matches!(event, Event::Undone { .. } | Event::Redone) {
-            hidden[at] = true;
-        }
+        let hides = matches!(event, Event::Undone { .. } | Event::Redone);
+        self.hidden.push(hides);
+        hides
     }
-    let redoable = undone.last().map(|(at, _)| *at);
-    (hidden, redoable)
 }
 
 /// Where the user's permission for a call stands.

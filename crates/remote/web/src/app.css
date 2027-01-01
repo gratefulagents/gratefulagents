@@ -1,0 +1,980 @@
+/* Only our own files are looked through for classes, wherever this is built. */
+@import "tailwindcss" source(".");
+
+/* The Mac app's two themes, on a screen held in one hand. What the app says is
+   in rounded letters, as its crew is, and what people and agents wrote is in
+   the system's own. Amber only ever means that something needs you. */
+:root {
+  color-scheme: dark;
+  --ground: #121212;
+  --side: #161616;
+  --raised: #1f1f1f;
+  --press: #2b2b2b;
+  --line: #2a2a2a;
+  --edge: #3d3d3d;
+  --ink: #ededed;
+  --soft: #c4c4c4;
+  --quiet: #9c9c9c;
+  --faint: #6b6b6b;
+  --blue: #86aee0;
+  --need: #e2a64f;
+  --lit: #e2a64f;
+  --asks: #2b2216;
+  --bad: #ef7a72;
+  --good: #6cbf86;
+  --added: #16291d;
+  --removed: #341c1b;
+  --picked: #263a55;
+  --shade: #000000a8;
+  --float: 0 0.5rem 1.6rem #00000038;
+  --keyword: #c6a3d4;
+  --string: #a7c48f;
+  --called: #9fbfe0;
+  --type: #d3b88c;
+  --number: #dba878;
+  --property: #c3cbd6;
+  --comment: #919191;
+  /* How high what floats at the top is, with the status bar. */
+  --bar: calc(env(safe-area-inset-top) + 3.7rem);
+  /* Off the edge, but not as far as the phone's own bar down there reaches. */
+  --foot: max(calc(env(safe-area-inset-bottom) - 0.6rem), 0.75rem);
+  --glide: cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --ground: #ffffff;
+    --side: #f8f8f8;
+    --raised: #f3f3f3;
+    --press: #e8e8e8;
+    --line: #e6e6e6;
+    --edge: #d2d2d2;
+    --ink: #1b1b1b;
+    --soft: #3c3c3c;
+    --quiet: #656565;
+    --faint: #a3a3a3;
+    --blue: #3a70b5;
+    --need: #8a5600;
+    --lit: #d99a3a;
+    --asks: #fdf3e2;
+    --bad: #bf2f27;
+    --good: #1a6f38;
+    --added: #e4f4e9;
+    --removed: #fce9e7;
+    --picked: #d6e5f8;
+    --shade: #00000066;
+    --float: 0 0.5rem 1.6rem #00000024;
+    --keyword: #7b3f92;
+    --string: #3d6b1f;
+    --called: #22588f;
+    --type: #7a5200;
+    --number: #9a4a0b;
+    --property: #3a4657;
+    --comment: #6b6b6b;
+  }
+}
+
+@theme inline {
+  --color-*: initial;
+  --color-ground: var(--ground);
+  --color-side: var(--side);
+  --color-raised: var(--raised);
+  --color-press: var(--press);
+  --color-line: var(--line);
+  --color-edge: var(--edge);
+  --color-ink: var(--ink);
+  --color-soft: var(--soft);
+  --color-quiet: var(--quiet);
+  --color-faint: var(--faint);
+  --color-blue: var(--blue);
+  --color-need: var(--need);
+  --color-lit: var(--lit);
+  --color-asks: var(--asks);
+  --color-bad: var(--bad);
+  --color-good: var(--good);
+  --color-shade: var(--shade);
+  --color-dark: #14100a;
+  --color-white: #ffffff;
+  --color-black: #000000;
+  --font-sans: -apple-system, system-ui, sans-serif;
+  --font-round: ui-rounded, "SF Pro Rounded", system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, monospace;
+  --text-*: initial;
+  --text-code: 0.78rem;
+  --text-code--line-height: 1.5;
+  --text-tiny: 0.82rem;
+  --text-tiny--line-height: 1.35;
+  --text-small: 0.9rem;
+  --text-small--line-height: 1.4;
+  --text-base: 1rem;
+  --text-base--line-height: 1.45;
+  --text-title: 1.25rem;
+  --text-title--line-height: 1.3;
+  --text-large: 2rem;
+  --text-large--line-height: 1.12;
+  --shadow-float: var(--float);
+  --ease-glide: var(--glide);
+  --breakpoint-*: initial;
+  --breakpoint-wide: 48rem;
+  --breakpoint-widest: 68rem;
+  --animate-turn: turn 1.6s linear infinite;
+}
+
+/* While the keyboard is up. */
+@custom-variant typing (:root[data-typing] &);
+/* While the Mac cannot be reached. */
+@custom-variant lost (:root[data-lost] &);
+/* What is tapped, where a finger or a mouse holds it. */
+@custom-variant press (&:active:not(:disabled));
+
+@keyframes turn {
+  to {
+    rotate: 1turn;
+  }
+}
+
+@layer base {
+  .lucide {
+    flex: none;
+    width: 1.2rem;
+    height: 1.2rem;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  /* The text size the user chose for their phone. */
+  @media (pointer: coarse) {
+    @supports (font: -apple-system-body) {
+      html {
+        /* biome-ignore lint/a11y/useGenericFontNames: it stands for all of a font */
+        font: -apple-system-body;
+      }
+    }
+  }
+
+  body {
+    @apply bg-ground font-sans text-base text-ink;
+    overflow: hidden;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  #root {
+    /* What the keyboard leaves of the screen: `main.tsx` keeps it right. */
+    height: var(--height, 100dvh);
+    display: flex;
+    flex-direction: column;
+    isolation: isolate;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    @apply font-round font-semibold;
+    text-wrap: balance;
+  }
+
+  button,
+  summary,
+  label,
+  a {
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+
+  button:disabled {
+    cursor: default;
+  }
+
+  /* iOS zooms in on one with smaller text. */
+  input,
+  textarea {
+    width: 100%;
+    min-width: 0;
+    font-size: max(1rem, 16px);
+  }
+
+  ::placeholder {
+    color: var(--quiet);
+    opacity: 1;
+  }
+
+  textarea {
+    display: block;
+    resize: none;
+  }
+
+  input[type="search"] {
+    appearance: none;
+  }
+
+  input[type="search"]::-webkit-search-cancel-button {
+    display: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--blue);
+    outline-offset: 2px;
+  }
+
+  /* A heading is only where the reading starts. */
+  [tabindex="-1"]:focus-visible {
+    outline: none;
+  }
+}
+
+/* The crew: a visor for each run and subagent, whose eyes tell how it is. */
+
+@layer components {
+  .face {
+    flex: none;
+    display: block;
+    width: 2.1rem;
+    height: 2.1rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .eyes {
+    stroke-width: 2.3;
+    transform-box: fill-box;
+    transform-origin: center;
+  }
+
+  .face[data-mood="rests"] {
+    color: var(--faint);
+  }
+
+  .face:is([data-mood="works"], [data-mood="greets"]) .eyes {
+    stroke: var(--blue);
+  }
+
+  .face[data-mood="works"] .eyes {
+    animation: glance 4.8s var(--glide) infinite;
+  }
+
+  .face[data-mood="greets"] .eyes {
+    animation: blink 5.6s linear infinite;
+  }
+
+  .face[data-mood="done"] {
+    color: var(--blue);
+  }
+
+  .face[data-mood="asks"] {
+    color: var(--lit);
+  }
+
+  .face:is([data-mood="done"], [data-mood="asks"]) rect {
+    fill: currentColor;
+  }
+
+  .face:is([data-mood="done"], [data-mood="asks"]) .eyes {
+    stroke: #14100a;
+  }
+
+  .face[data-mood="out"] {
+    color: var(--bad);
+  }
+
+  @media (prefers-color-scheme: light) {
+    .face[data-mood="done"] .eyes {
+      stroke: #ffffff;
+    }
+  }
+
+  /* What cannot be reached is not at work as far as anyone here knows. */
+  :root[data-lost] :is(.face[data-mood="works"] .eyes, .animate-turn) {
+    animation-play-state: paused;
+  }
+}
+
+@keyframes glance {
+  0%,
+  14% {
+    transform: none;
+  }
+  20%,
+  42% {
+    transform: translateX(2.2px);
+  }
+  50%,
+  70% {
+    transform: translateX(-2.2px);
+  }
+  78%,
+  88% {
+    transform: none;
+  }
+  91% {
+    transform: scaleY(0.1);
+  }
+  94%,
+  100% {
+    transform: none;
+  }
+}
+
+@keyframes blink {
+  0%,
+  92% {
+    transform: none;
+  }
+  95% {
+    transform: scaleY(0.1);
+  }
+  98%,
+  100% {
+    transform: none;
+  }
+}
+
+/* A screen has something floating at its top, what it shows running beneath
+   that, and what is tapped most at the bottom, where a thumb is. On a phone one
+   comes in over the other. */
+
+@layer components {
+  .screens {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .screen {
+    /* What floats in one stays below the next. */
+    isolation: isolate;
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    background: var(--ground);
+    transition: translate 0.38s var(--glide);
+  }
+
+  .screen.comes {
+    visibility: hidden;
+    translate: 100% 0;
+    transition:
+      translate 0.38s var(--glide),
+      visibility 0s 0.38s;
+  }
+
+  .screen.comes[data-open] {
+    visibility: visible;
+    translate: none;
+    transition: translate 0.38s var(--glide);
+  }
+
+  .screen[data-under],
+  .screen.comes[data-under] {
+    translate: -22% 0;
+  }
+
+  .screens[data-still] > .screen {
+    transition: none;
+  }
+
+  .scroll {
+    position: absolute;
+    inset: 0;
+    overflow: hidden auto;
+    overscroll-behavior: contain;
+    padding: var(--bar) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+    scroll-padding-top: var(--bar);
+  }
+
+  .bar {
+    position: absolute;
+    z-index: 2;
+    inset: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: calc(env(safe-area-inset-top) + 0.5rem) calc(env(safe-area-inset-right) + 0.75rem) 1.1rem
+      calc(env(safe-area-inset-left) + 0.75rem);
+    background: linear-gradient(var(--under, var(--ground)) calc(100% - 1.1rem), transparent);
+    pointer-events: none;
+  }
+
+  .dock {
+    position: absolute;
+    z-index: 2;
+    inset: auto 0 0;
+    padding: 1.5rem calc(env(safe-area-inset-right) + 0.75rem) var(--foot) calc(env(safe-area-inset-left) + 0.75rem);
+    background: linear-gradient(transparent, var(--under, var(--ground)) 1.5rem);
+    pointer-events: none;
+  }
+
+  :is(.bar, .dock) > * {
+    pointer-events: auto;
+  }
+
+  /* `room.tsx` says how high its dock is, and leaves what is in view where it
+     is by itself. */
+  .scroll.talk {
+    padding-bottom: calc(var(--dock, 8rem) - 1rem);
+    overflow-anchor: none;
+  }
+
+  .scroll.changes {
+    padding-bottom: 8rem;
+    overflow-anchor: none;
+  }
+
+  /* What a new run is about, in what room there is above the box for it. */
+  .fresh {
+    position: absolute;
+    inset: var(--bar) 0 10.5rem;
+    display: grid;
+    align-content: center;
+    justify-items: center;
+    gap: 0.75rem;
+    overflow: hidden;
+    padding: 0 1.75rem;
+    text-align: center;
+    text-wrap: balance;
+    container-type: size;
+  }
+
+  @container (height < 13rem) {
+    .fresh > .face {
+      display: none;
+    }
+  }
+
+  @container (height < 5rem) {
+    .fresh > :last-child {
+      display: none;
+    }
+  }
+
+  .comes-late {
+    animation: appears 0.3s 0.5s both;
+  }
+
+  /* The keyboard covers what the foot keeps clear of. */
+  :root[data-typing] {
+    --foot: 0.5rem;
+  }
+
+  /* What says that the Mac is away takes the room of the status bar. */
+  :root[data-lost] .screens {
+    --bar: 3.7rem;
+  }
+
+  :root[data-lost] .screens .bar {
+    padding-top: 0.5rem;
+  }
+
+  .scrolls-by {
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  /* A larger screen has the list beside the run, and then one thing more. */
+  @media (width >= 48rem) {
+    .screens {
+      display: grid;
+      grid-template: minmax(0, 1fr) / minmax(18rem, 22rem) minmax(0, 1fr);
+    }
+
+    .screen.list {
+      --under: var(--side);
+      position: relative;
+      border-right: 1px solid var(--line);
+      background: var(--side);
+      translate: none;
+    }
+
+    .screen.main,
+    .screen.main[data-under] {
+      position: relative;
+      visibility: visible;
+      translate: none;
+    }
+
+    .screen.beside {
+      left: auto;
+      width: calc(100% - 22rem);
+    }
+  }
+
+  @media (width >= 68rem) {
+    .screens[data-beside] {
+      grid-template-columns: minmax(17rem, 20rem) minmax(0, 1fr) minmax(24rem, 1.1fr);
+    }
+
+    .screen.beside[data-open] {
+      position: relative;
+      width: auto;
+      border-left: 1px solid var(--line);
+      transition: none;
+    }
+  }
+}
+
+@keyframes appears {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes pops {
+  from {
+    opacity: 0;
+    scale: 0.5;
+  }
+}
+
+/* What people and agents wrote. */
+
+@layer components {
+  .prose {
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+
+  .prose > * + *,
+  .prose li > * + *,
+  .prose blockquote > * + * {
+    margin-top: 0.75em;
+  }
+
+  .prose :is(h1, h2, h3, h4, h5, h6) {
+    margin-top: 1.3em;
+    font-family: var(--font-round);
+    font-size: 1em;
+    font-weight: 600;
+    line-height: 1.3;
+  }
+
+  .prose > :first-child {
+    margin-top: 0;
+  }
+
+  .prose h1 {
+    font-size: 1.3em;
+  }
+
+  .prose h2 {
+    font-size: 1.16em;
+  }
+
+  .prose :is(ul, ol) {
+    padding-left: 1.35em;
+  }
+
+  .prose ul {
+    list-style: disc;
+  }
+
+  .prose ol {
+    list-style: decimal;
+  }
+
+  .prose li:has(> input) {
+    list-style: none;
+  }
+
+  .prose li > input {
+    width: 1em;
+    height: 1em;
+    margin: 0 0.4em 0 -1.35em;
+    vertical-align: -0.12em;
+    accent-color: var(--blue);
+  }
+
+  .prose li + li {
+    margin-top: 0.35em;
+  }
+
+  .prose li::marker {
+    color: var(--quiet);
+  }
+
+  .prose blockquote {
+    padding-left: 0.9rem;
+    border-left: 3px solid var(--edge);
+    border-radius: 2px;
+    color: var(--soft);
+  }
+
+  .prose hr {
+    border: none;
+    border-top: 1px solid var(--line);
+  }
+
+  .prose a {
+    color: var(--blue);
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 0.2em;
+  }
+
+  .prose :not(pre) > code {
+    padding: 0.12em 0.35em;
+    border-radius: 0.4em;
+    background: var(--raised);
+    font-family: var(--font-mono);
+    font-size: 0.86em;
+  }
+
+  .prose .wide {
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .prose table {
+    border-collapse: collapse;
+    font-size: 0.92em;
+  }
+
+  .prose :is(th, td) {
+    min-width: 5.5rem;
+    padding: 0.45rem 1rem 0.45rem 0;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .prose th {
+    font-weight: 600;
+  }
+
+  /* An image an agent saw or made, or that the user sent. */
+  .picture {
+    overflow: hidden;
+    border-radius: 1rem;
+  }
+
+  .picture img {
+    width: auto;
+    max-width: 100%;
+    height: auto;
+    max-height: 13rem;
+    border-radius: 1rem;
+    /* One as dark or light as the page still has an edge. */
+    outline: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+    outline-offset: -1px;
+  }
+
+  .picture:not(:only-child) img {
+    max-height: 8.5rem;
+  }
+
+  /* A subagent. Those next to each other are one card. */
+  .member {
+    margin-block: 0.5rem;
+    padding: 0.75rem 0.9rem;
+    border-radius: 1.35rem;
+    background: var(--raised);
+    transition: background-color 0.15s;
+  }
+
+  .member:has(+ .member) {
+    margin-bottom: 0;
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+  }
+
+  .member + .member {
+    margin-top: 0;
+    border-top: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+  }
+
+  .member:is(:hover, :active) {
+    background: var(--press);
+  }
+
+  /* One sign takes the place of another. */
+  .pops {
+    animation: pops 0.22s var(--glide);
+  }
+}
+
+/* Code, and what changed in it. */
+
+@layer components {
+  /* What does not fit is not to be taken for a line of its own. */
+  .hangs {
+    padding: 0 0.75rem 0 calc(var(--in) + 2ch);
+    text-indent: calc(-1 * var(--in) - 2ch);
+    font: inherit;
+    overflow-wrap: anywhere;
+    tab-size: 4;
+    white-space: pre-wrap;
+  }
+
+  .sign {
+    color: var(--quiet);
+  }
+
+  .added {
+    background: var(--added);
+  }
+
+  .added > .sign {
+    color: var(--good);
+  }
+
+  .removed {
+    background: var(--removed);
+  }
+
+  .removed > .sign {
+    color: var(--bad);
+  }
+
+  .picked {
+    background: var(--picked);
+  }
+
+  .hljs-keyword,
+  .hljs-literal,
+  .hljs-selector-tag,
+  .hljs-doctag,
+  .hljs-operator {
+    color: var(--keyword);
+  }
+
+  .hljs-string,
+  .hljs-regexp,
+  .hljs-symbol,
+  .hljs-char,
+  .hljs-link {
+    color: var(--string);
+  }
+
+  .hljs-title,
+  .hljs-section,
+  .hljs-name,
+  .hljs-selector-id,
+  .hljs-selector-class {
+    color: var(--called);
+  }
+
+  .hljs-type,
+  .hljs-built_in,
+  .hljs-title.class_ {
+    color: var(--type);
+  }
+
+  .hljs-number,
+  .hljs-bullet {
+    color: var(--number);
+  }
+
+  .hljs-attr,
+  .hljs-attribute,
+  .hljs-property,
+  .hljs-variable,
+  .hljs-template-variable,
+  .hljs-params,
+  .hljs-meta,
+  .hljs-tag {
+    color: var(--property);
+  }
+
+  .hljs-comment,
+  .hljs-quote {
+    color: var(--comment);
+  }
+
+  .hljs-subst {
+    color: inherit;
+  }
+
+  .hljs-strong {
+    font-weight: 600;
+  }
+
+  .hljs-emphasis {
+    font-style: italic;
+  }
+}
+
+/* What comes up over the page. One that lies over another leaves its upper edge
+   in view, as with cards. */
+
+@layer components {
+  .shade {
+    position: fixed;
+    inset: 0;
+    background: var(--shade);
+    opacity: calc(1 - var(--drawer-swipe-progress));
+    transition: opacity 0.35s var(--glide);
+  }
+
+  .shade:is([data-starting-style], [data-ending-style]) {
+    opacity: 0;
+  }
+
+  .shade[data-swiping] {
+    transition: none;
+  }
+
+  .sheets {
+    position: fixed;
+    inset: 0 0 var(--keys, 0px);
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+  }
+
+  .sheet {
+    --sheet-foot: calc(env(safe-area-inset-bottom) + 1.1rem);
+    --over: calc(var(--nested-drawers) - clamp(0, var(--drawer-swipe-progress), 1));
+    --scale: calc(1 - var(--over) * 0.05);
+    /* By this much lower its upper edge is next to that of the one over it. */
+    --down: calc((1 - var(--scale)) * var(--drawer-frontmost-height, var(--drawer-height, 0px)));
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    width: 100%;
+    max-width: 34rem;
+    height: var(--drawer-height, auto);
+    max-height: min(90dvh, calc(var(--height, 100dvh) - env(safe-area-inset-top) - 1.5rem));
+    border-radius: 1.75rem 1.75rem 0 0;
+    background: var(--raised);
+    /* It can be pushed up a little, too. */
+    box-shadow: 0 3rem 0 var(--raised);
+    outline: none;
+    transform: translateY(calc(var(--drawer-swipe-movement-y) - var(--over) * 0.8rem - var(--down))) scale(var(--scale));
+    transform-origin: 50% 100%;
+    transition:
+      transform 0.42s var(--glide),
+      height 0.42s var(--glide),
+      opacity 0.2s;
+  }
+
+  .sheet:is([data-swiping], [data-nested-drawer-swiping]) {
+    transition: none;
+  }
+
+  .sheet[data-nested-drawer-open] {
+    height: var(--drawer-frontmost-height);
+    overflow: hidden;
+    box-shadow: none;
+  }
+
+  .sheet::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    background: var(--shade);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.3s;
+  }
+
+  .sheet[data-nested-drawer-open]::after {
+    opacity: 0.6;
+  }
+
+  .sheet[data-nested-drawer-open] > div > .handle {
+    visibility: hidden;
+  }
+
+  .sheet:is([data-starting-style], [data-ending-style]) {
+    transform: translateY(100%);
+  }
+
+  :root[data-typing] .sheet {
+    --sheet-foot: 1rem;
+  }
+
+  @media (width >= 48rem) {
+    .sheets {
+      align-items: center;
+    }
+
+    .sheet {
+      --sheet-foot: 1.25rem;
+      max-width: 30rem;
+      max-height: min(44rem, 88dvh);
+      border-radius: 1.75rem;
+      box-shadow: 0 1.5rem 4rem #00000040;
+      transform: translateY(calc(var(--drawer-swipe-movement-y) - var(--over) * 0.8rem)) scale(var(--scale));
+      transform-origin: 50% 0;
+    }
+
+    .sheet:is([data-starting-style], [data-ending-style]) {
+      opacity: 0;
+      transform: translateY(1.5rem);
+    }
+  }
+}
+
+/* What became of a run that is not in view, said where the phone says it too.
+   Those below make room, and close up again once one goes. */
+
+@layer components {
+  .banner {
+    position: absolute;
+    inset: 0 0 auto;
+    border-radius: 1.5rem;
+    background: var(--raised);
+    box-shadow:
+      inset 0 0 0 1px color-mix(in srgb, var(--ink) 9%, transparent),
+      0 0.6rem 2rem #00000059;
+    transform: translateY(
+      calc(var(--toast-offset-y) + var(--toast-index) * 0.5rem + var(--toast-swipe-movement-y, 0px))
+    );
+    transition:
+      transform 0.42s var(--glide),
+      opacity 0.25s;
+  }
+
+  .banner[data-starting-style] {
+    opacity: 0;
+    transform: translateY(-6rem);
+  }
+
+  .banner[data-ending-style] {
+    opacity: 0;
+    transform: translateY(calc(var(--toast-offset-y) - 6rem));
+    pointer-events: none;
+  }
+
+  .banner[data-limited] {
+    opacity: 0;
+  }
+
+  .banner[data-swiping] {
+    transition: none;
+  }
+
+  .viewer {
+    position: fixed;
+    z-index: 5;
+    inset: 0;
+    outline: none;
+    transition:
+      opacity 0.2s,
+      transform 0.3s var(--glide);
+  }
+
+  .viewer:is([data-starting-style], [data-ending-style]) {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  *::backdrop {
+    animation: none !important;
+    transition: none !important;
+  }
+}

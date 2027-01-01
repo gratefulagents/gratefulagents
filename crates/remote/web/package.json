@@ -1,0 +1,35 @@
+{
+  "name": "gratefulagents-web",
+  "private": true,
+  "type": "module",
+  "description": "The web app for phones and tablets. `npm run build` puts it in ../src/page, which Rust compiles in.",
+  "scripts": {
+    "dev": "vite",
+    "check": "biome check && tsc -b",
+    "test": "node --test \"src/**/*.test.ts\"",
+    "build": "tsc -b && vite build"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "highlight.js": "^11.13.0",
+    "lowlight": "^3.3.0",
+    "lucide-react": "^1.98.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "tailwind-merge": "^3.7.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.12",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/hast": "^3.0.5",
+    "@types/node": "^26.0.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6"
+  }
+}

@@ -1,13 +1,17 @@
-//! The page: plain HTML, CSS and JavaScript, compiled into the program.
+//! The page, compiled into the program as `npm run build` made it in
+//! `crates/remote/web`.
 
-use std::sync::LazyLock;
+use std::io::Write as _;
+use std::sync::{LazyLock, OnceLock};
 
-use aws_lc_rs::digest::{Context, SHA256};
+use aws_lc_rs::digest::{Context, SHA256, digest};
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::{MethodRouter, get};
+use axum::routing::get;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 
 use crate::hex;
 
@@ -18,22 +22,10 @@ macro_rules! files {
         [$((concat!("/", $name), $kind, include_bytes!(concat!("page/", $name)))),*]
     };
 }
-const FILES: [(&str, &str, &[u8]); 21] = files![
+const FILES: [(&str, &str, &[u8]); 9] = files![
     "app.css": "text/css",
     "app.js": "text/javascript",
-    "begin.js": "text/javascript",
-    "changes.js": "text/javascript",
-    "code.js": "text/javascript",
-    "compose.js": "text/javascript",
-    "dom.js": "text/javascript",
-    "home.js": "text/javascript",
-    "models.js": "text/javascript",
-    "net.js": "text/javascript",
-    "news.js": "text/javascript",
-    "phone.js": "text/javascript",
-    "route.js": "text/javascript",
-    "run.js": "text/javascript",
-    "sheet.js": "text/javascript",
+    "paint.js": "text/javascript",
     "worker.js": "text/javascript",
     "app.webmanifest": "application/manifest+json",
     "favicon.ico": "image/x-icon",
@@ -55,23 +47,77 @@ pub fn build() -> &'static str {
 }
 
 pub fn router() -> Router {
-    let html = HTML.replace("{build}", build());
-    let html = serve("text/html; charset=utf-8", html.into());
-    FILES
-        .into_iter()
-        .fold(Router::new().route("/", html), |page, (at, kind, file)| {
-            page.route(at, serve(kind, Bytes::from_static(file)))
-        })
+    static SERVED: LazyLock<Vec<Served>> = LazyLock::new(|| {
+        let html = HTML.replace("{build}", build());
+        let html = Served::new("/", "text/html; charset=utf-8", html.into());
+        let files = FILES.into_iter();
+        let files = files.map(|(at, kind, file)| Served::new(at, kind, Bytes::from_static(file)));
+        [html].into_iter().chain(files).collect()
+    });
+    SERVED.iter().fold(Router::new(), |page, file| {
+        let answer = async move |asked: HeaderMap| file.answer(&asked);
+        page.route(file.at, get(answer))
+    })
 }
 
-fn serve(kind: &'static str, file: Bytes) -> MethodRouter {
-    get(async move || {
-        let mut response = Response::new(Body::from(file.clone()));
+struct Served {
+    at: &'static str,
+    kind: &'static str,
+    file: Bytes,
+    /// Tells it from any other, so that a browser that has it loads nothing.
+    tag: HeaderValue,
+    /// It in fewer bytes, once one takes it like that.
+    small: OnceLock<Bytes>,
+}
+
+impl Served {
+    fn new(at: &'static str, kind: &'static str, file: Bytes) -> Self {
+        let tag = format!("W/\"{}\"", hex(&digest(&SHA256, &file).as_ref()[..8]));
+        Self {
+            at,
+            kind,
+            tag: HeaderValue::from_str(&tag).expect("hex is plain letters"),
+            file,
+            small: OnceLock::new(),
+        }
+    }
+
+    fn answer(&self, asked: &HeaderMap) -> Response {
+        let mut response = Response::new(Body::empty());
         let headers = response.headers_mut();
-        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
-        // Kept by `worker.js` for when the place cannot be reached.
-        let fresh = HeaderValue::from_static("no-cache");
-        headers.insert(header::CACHE_CONTROL, fresh);
+        headers.insert(header::ETAG, self.tag.clone());
+        // It is asked for each time, and `worker.ts` keeps it for when the
+        // place cannot be reached.
+        for (name, value) in [
+            (header::CACHE_CONTROL, "no-cache"),
+            (header::VARY, "accept-encoding"),
+            (header::CONTENT_TYPE, self.kind),
+        ] {
+            headers.insert(name, HeaderValue::from_static(value));
+        }
+        if asked.get(header::IF_NONE_MATCH) == Some(&self.tag) {
+            *response.status_mut() = StatusCode::NOT_MODIFIED;
+            return response;
+        }
+        let takes = asked.get(header::ACCEPT_ENCODING);
+        let takes = takes.and_then(|takes| takes.to_str().ok());
+        // Images are as small as they get.
+        let small =
+            !self.kind.starts_with("image/") && takes.is_some_and(|takes| takes.contains("gzip"));
+        let file = match small {
+            true => {
+                headers.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+                self.small.get_or_init(|| gzipped(&self.file))
+            }
+            false => &self.file,
+        };
+        *response.body_mut() = Body::from(file.clone());
         response
-    })
+    }
+}
+
+fn gzipped(file: &[u8]) -> Bytes {
+    let mut small = GzEncoder::new(Vec::new(), Compression::best());
+    let written = small.write_all(file).and_then(|()| small.finish());
+    written.expect("memory takes all that is written").into()
 }
