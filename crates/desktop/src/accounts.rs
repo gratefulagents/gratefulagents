@@ -4,6 +4,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::sidebar::{SidebarItem, SidebarMenu, SidebarMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, TitleBar,
     WindowExt as _, h_flex, v_flex,
@@ -34,6 +35,8 @@ pub(crate) struct Settings {
     reading: ByProvider<Option<Task<()>>>,
     confirming: Option<(Provider, Scope)>,
     signing_out: ByProvider<bool>,
+    auto_resume: bool,
+    resume_error: Option<SharedString>,
     pub(crate) problem: ByProvider<Option<SharedString>>,
 }
 
@@ -230,6 +233,13 @@ impl Main {
             return;
         }
         self.settings.confirming = None;
+        match self.runs.service().defaults() {
+            Ok(settings) => {
+                self.settings.auto_resume = settings.auto_resume;
+                self.settings.resume_error = None;
+            }
+            Err(error) => self.settings.resume_error = Some(format!("{error:#}").into()),
+        }
         if refresh {
             self.runs.cloud().check_now();
             self.models.update(cx, |models, cx| models.reload(true, cx));
@@ -542,6 +552,25 @@ impl Main {
             )
     }
 
+    fn set_auto_resume(&mut self, on: bool, cx: &mut Context<Self>) {
+        let service = self.runs.service();
+        let saved = service.defaults().and_then(|mut settings| {
+            settings.auto_resume = on;
+            service.set_defaults(&settings)
+        });
+        match saved {
+            Ok(()) => {
+                self.settings.auto_resume = on;
+                self.settings.resume_error = None;
+                self.runs.cloud().check_now();
+            }
+            Err(error) => {
+                self.settings.resume_error = Some(format!("Couldn’t save. {error:#}").into())
+            }
+        }
+        cx.notify();
+    }
+
     fn subscriptions(&self, home: AnyWindowHandle, cx: &mut Context<Self>) -> Div {
         let reading = Provider::ALL.into_iter().any(|p| {
             self.scopes(p)
@@ -556,6 +585,30 @@ impl Main {
             .accessibility_label("Refresh subscription usage")
             .disabled(reading)
             .on_click(cx.listener(|this, _, _, cx| this.read_accounts(true, cx)));
+        let label = "Resume runs when usage resets";
+        let resume = h_flex()
+            .items_start()
+            .gap_4()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(div().text_sm().font_medium().child(label))
+                    .child(theme::note(cx).child(
+                        "When ChatGPT or Claude Code gives a reset time, runs wait and continue automatically. Use Stop to cancel a wait.",
+                    ))
+                    .children(self.settings.resume_error.clone().map(|error| {
+                        theme::note(cx).text_color(cx.theme().danger).child(error)
+                    })),
+            )
+            .child(
+                Switch::new("auto-resume")
+                    .accessibility_label(label)
+                    .checked(self.settings.auto_resume)
+                    .disabled(self.settings.resume_error.is_some())
+                    .on_change(cx.listener(|this, on: &bool, _, cx| this.set_auto_resume(*on, cx))),
+            );
         let mut providers = v_flex()
             .w_full()
             .px(px(18.))
@@ -575,6 +628,7 @@ impl Main {
             Some(refresh),
             cx,
         )
+        .child(resume)
         .child(providers)
     }
 }

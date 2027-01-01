@@ -237,6 +237,12 @@ pub(crate) fn browse(page: String) {
 
 #[async_trait::async_trait]
 impl Setup for RunSetup {
+    fn auto_resume(&self) -> bool {
+        self.service
+            .defaults()
+            .is_ok_and(|settings| settings.auto_resume)
+    }
+
     fn coordinator(&self) -> bool {
         self.run.coordinator
     }

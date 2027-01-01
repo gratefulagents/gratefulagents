@@ -846,7 +846,7 @@ async fn a_phone_falls_back_for_new_runs_but_never_reroutes_a_saved_run_or_a_sen
     let chosen = "copilot/claude-test";
     let defaults = Defaults {
         model: Some(chosen.into()),
-        effort: None,
+        ..Defaults::default()
     };
     app.set_defaults(&defaults).unwrap();
     let base = format!("/remote/runs/{}", run.id);
@@ -899,6 +899,7 @@ async fn a_phone_chooses_what_a_run_thinks_with() {
     let chosen = Defaults {
         model: Some("gpt-test".into()),
         effort: Some("xhigh".into()),
+        ..Defaults::default()
     };
     app.set_defaults(&chosen).unwrap();
     let phone = mac.paired(&app, "iPhone").await;

@@ -216,6 +216,7 @@ enum What {
         html: OnceCell<String>,
     },
     Did(Box<Did>),
+    PlanLimit(i64),
     Note {
         text: String,
         failed: bool,
@@ -696,6 +697,10 @@ impl Conversation {
                 text: text.clone(),
                 failed: *failed,
             },
+            What::PlanLimit(at) => Row::Note {
+                text: words::plan_limit(*at),
+                failed: false,
+            },
             What::Undone => Row::Undone,
             What::End => unreachable!("it has no row"),
         }
@@ -754,7 +759,12 @@ impl Conversation {
             .iter()
             .find(|item| matches!(item.what, What::Said { .. }));
         let since = said.or(turn.first()).and_then(|item| item.at);
-        let thinks = heading(&self.thinking).map(|title| visible(&title));
+        let thinks = match turn.last().map(|item| &item.what) {
+            Some(What::PlanLimit(at)) if self.thinking.is_empty() => {
+                words::waiting_for_reset(*at).map(Into::into)
+            }
+            _ => heading(&self.thinking).map(|title| visible(&title)),
+        };
         if self.of.is_some() || (self.beside.busy() && !self.awaits()) {
             return Now {
                 since,
@@ -930,6 +940,9 @@ impl Conversation {
                 let line = Line::browsed(&step);
                 self.items
                     .push(item(over(seq, line, ToolStatus::Ok, false)));
+            }
+            Event::PlanLimit { resets_at } => {
+                self.items.push(item(What::PlanLimit(resets_at)));
             }
             Event::CommandOutput {
                 session, command, ..
@@ -1833,6 +1846,20 @@ mod tests {
         assert_eq!(think(&mut run, "Hm."), None, "nothing is sent twice");
         run.update(Update::Live(Live::Restart));
         assert_eq!(run.change().now, now(None));
+        saved(
+            &mut run,
+            &[Event::PlanLimit {
+                resets_at: 4102444800,
+            }],
+        );
+        assert_eq!(
+            run.change().now,
+            now(Some("Waiting for the usage limit to reset"))
+        );
+        assert_eq!(
+            think(&mut run, "**Continuing**\n\n"),
+            now(Some("Continuing"))
+        );
         run.set_at_work(false);
         assert_eq!(run.change().now, None);
     }

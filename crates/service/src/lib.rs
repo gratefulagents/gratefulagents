@@ -1347,6 +1347,10 @@ impl runner_core::Store for RunStore {
     }
 
     async fn append(&self, events: &[Event], pictures: &[Picture]) -> Result<()> {
+        // A shared window must not stay open for an unattended retry hours later.
+        if events.iter().any(|e| matches!(e, Event::PlanLimit { .. })) {
+            self.stop_sharing();
+        }
         // One that its agent writes to is no longer stopped.
         for woken in events.iter().filter_map(to_subagent) {
             self.running.stops.change(woken, false);

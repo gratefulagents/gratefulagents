@@ -496,6 +496,10 @@ async fn run(service: &Service, dir: &std::path::Path, model: &str, prompt: &str
                     }
                 }
                 Event::ToolResult { output, .. } => writeln!(out, "{output}\n")?,
+                Event::PlanLimit { resets_at } => {
+                    printed.clear();
+                    writeln!(out, "\n[{}]", runner_core::words::plan_limit(resets_at))?;
+                }
                 Event::Browsed { step } => {
                     let what = match step {
                         Browse::Search { queries } => {

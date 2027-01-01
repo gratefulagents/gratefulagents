@@ -63,8 +63,8 @@ fn list(fixture: &Thinking) {
     fixture
         .service
         .set_defaults(&Defaults {
-            model: None,
             effort: Some("high".into()),
+            ..Defaults::default()
         })
         .unwrap();
 }

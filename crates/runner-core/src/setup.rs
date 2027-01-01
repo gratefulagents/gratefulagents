@@ -64,6 +64,11 @@ pub trait Setup: Send + Sync {
     /// What new runs start with.
     async fn defaults(&self) -> Result<Defaults>;
 
+    /// Whether to wait for a plan reset instead of ending the turn.
+    fn auto_resume(&self) -> bool {
+        false
+    }
+
     /// The models there are to choose from.
     async fn models(&self) -> Result<Vec<ModelChoice>>;
 
@@ -125,6 +130,9 @@ pub struct Defaults {
     /// to the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Continue a turn when the provider's usage limit resets.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_resume: bool,
 }
 
 impl Defaults {

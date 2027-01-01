@@ -408,6 +408,7 @@ async fn a_message_sent_while_tools_run_is_read_after_them() {
             Event::Assistant { .. } => "assistant",
             Event::ToolResult { .. } => "result",
             Event::Browsed { .. } => "browsed",
+            Event::PlanLimit { .. } => "plan limit",
             Event::Asked { .. } => "asked",
             Event::Answered { .. } => "answered",
             Event::Finished { .. } => "finished",
@@ -596,6 +597,197 @@ async fn a_run_cut_off_by_a_crash_does_not_repeat_its_command() {
     );
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "ran\n");
     fixture.service.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_plan_reset_continues_the_same_turn_with_queued_messages() {
+    let limit = json!({"error": {"type": "usage_limit_reached", "resets_in_seconds": 2,
+                                 "message": "private-provider-message"}});
+    let fixture = Fixture::new([
+        reply(&[calls("read", "read_file", json!({"path":"note"}))]),
+        MockHttpResponse::error(
+            http_client::StatusCode::TOO_MANY_REQUESTS,
+            limit.to_string(),
+        ),
+        reply(&[says("Back.")]),
+    ])
+    .await;
+    std::fs::write(fixture.workspace.path().join("note"), "before the pause").unwrap();
+    let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            auto_resume: true,
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = fixture.start("Read the note").await;
+    let updates = until(service, &run, waiting_for_reset).await;
+    let Some(Event::PlanLimit { resets_at }) = saved(&updates).last().copied() else {
+        unreachable!()
+    };
+    assert_eq!(status(service, &run).await, Status::Running);
+    assert_eq!(fixture.http.requests().len(), 2);
+    service
+        .send_message(&run.id, "Also check the date")
+        .await
+        .unwrap();
+    let updates = until(service, &run, finished).await;
+    assert!(jiff::Timestamp::now().as_second() >= *resets_at);
+    assert!(
+        matches!(saved(&updates).as_slice(), [
+        Event::User { .. }, Event::Assistant { .. }, Event::ToolResult { .. },
+        Event::PlanLimit { .. }, Event::User { .. }, Event::Assistant { text, .. },
+        Event::Finished { outcome: Outcome::Done },
+    ] if text == "Back."),
+        "{updates:?}"
+    );
+    let requests = fixture.http.requests();
+    assert_eq!(requests.len(), 3);
+    let history = body(&requests[2])["input"].to_string();
+    assert!(history.contains("before the pause"), "{history}");
+    assert!(history.contains("Also check the date"), "{history}");
+    assert!(!history.contains("plan_limit"));
+    assert!(!format!("{updates:?}").contains("private-provider-message"));
+}
+
+fn waiting_for_reset(update: &Update) -> bool {
+    matches!(
+        update,
+        Update::Saved {
+            event: Event::PlanLimit { .. },
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn stop_cancels_a_wait_for_a_plan_reset() {
+    let limit = json!({"error": {"code": "usage_limit_reached", "resets_in_seconds": 86400}});
+    let fixture = Fixture::new([MockHttpResponse::error(
+        http_client::StatusCode::TOO_MANY_REQUESTS,
+        limit.to_string(),
+    )])
+    .await;
+    let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            auto_resume: true,
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = fixture.start("Go").await;
+    until(service, &run, waiting_for_reset).await;
+    service.cancel_run(&run.id).await.unwrap();
+    let updates = until(service, &run, finished).await;
+    assert!(matches!(
+        saved(&updates).last(),
+        Some(Event::Finished {
+            outcome: Outcome::Stopped
+        })
+    ));
+    assert_eq!(fixture.http.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn disabling_auto_resume_during_a_claude_plan_wait_prevents_the_retry() {
+    let at = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + 4).unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "anthropic-ratelimit-unified-status",
+        "rejected".parse().unwrap(),
+    );
+    headers.insert(
+        "anthropic-ratelimit-unified-reset",
+        at.to_string().parse().unwrap(),
+    );
+    let limited = MockHttpResponse::error_with_headers(
+        http_client::StatusCode::TOO_MANY_REQUESTS,
+        "private-provider-message",
+        headers,
+    );
+    let fixture = Fixture::new([limited]).await;
+    signed_in_to_claude(fixture.home.path());
+    let service = &fixture.service;
+    service
+        .set_defaults(&Defaults {
+            auto_resume: true,
+            ..Defaults::default()
+        })
+        .unwrap();
+    let run = service
+        .create_run(
+            fixture.workspace.path(),
+            runner_core::claude::DEFAULT_MODEL,
+            "Go",
+        )
+        .await
+        .unwrap();
+    let paused = until(service, &run, |u| finished(u) || waiting_for_reset(u)).await;
+    assert_eq!(
+        saved(&paused).last().copied(),
+        Some(&Event::PlanLimit {
+            resets_at: at.as_second()
+        })
+    );
+    service.set_defaults(&Defaults::default()).unwrap();
+    let updates = until(service, &run, finished).await;
+    assert!(matches!(
+        saved(&updates).last(),
+        Some(Event::Finished {
+            outcome: Outcome::Stopped
+        })
+    ));
+    assert_eq!(fixture.http.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_plan_limit_only_waits_with_permission_and_a_future_reset() {
+    for (enabled, error) in [
+        (
+            false,
+            json!({"type":"usage_limit_reached", "resets_in_seconds":3600}),
+        ),
+        (true, json!({"type":"usage_limit_reached"})),
+        (true, json!({"type":"usage_limit_reached", "resets_at":42})),
+        (
+            true,
+            json!({"type":"usage_limit_reached", "resets_in_seconds":i64::MAX}),
+        ),
+        (
+            true,
+            json!({"type":"usage_limit_reached", "code":"spend_limit_reached", "resets_in_seconds":3600}),
+        ),
+    ] {
+        let fixture = Fixture::new([MockHttpResponse::error(
+            http_client::StatusCode::TOO_MANY_REQUESTS,
+            json!({"error":error}).to_string(),
+        )])
+        .await;
+        let service = &fixture.service;
+        if enabled {
+            service
+                .set_defaults(&Defaults {
+                    auto_resume: true,
+                    ..Defaults::default()
+                })
+                .unwrap();
+        }
+        let run = fixture.start("Go").await;
+        let updates = until(service, &run, |u| finished(u) || waiting_for_reset(u)).await;
+        assert!(
+            matches!(
+                saved(&updates).as_slice(),
+                [
+                    Event::User { .. },
+                    Event::Finished {
+                        outcome: Outcome::Failed { .. }
+                    }
+                ]
+            ),
+            "{updates:?}"
+        );
+        assert_eq!(fixture.http.requests().len(), 1);
+    }
 }
 
 #[tokio::test]

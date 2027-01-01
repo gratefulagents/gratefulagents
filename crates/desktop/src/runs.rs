@@ -1227,6 +1227,7 @@ mod tests {
         let chosen = runner_core::setup::Defaults {
             model: Some("gpt-chosen".into()),
             effort: Some("high".into()),
+            ..Default::default()
         };
         runs.service().set_defaults(&chosen).unwrap();
         let folder = tempfile::tempdir().unwrap();
@@ -1285,6 +1286,7 @@ mod tests {
         let defaults = runner_core::setup::Defaults {
             model: Some(preferred.into()),
             effort: Some("low".into()),
+            ..Default::default()
         };
         runs.service().set_defaults(&defaults).unwrap();
         let repo = "https://github.com/acme/web.git";

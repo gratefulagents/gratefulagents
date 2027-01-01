@@ -206,6 +206,7 @@ pub async fn a_project_conversation_is_unique_and_stays_in_the_cloud(subject: &i
         loaded.setup,
         Some(crate::RunnerSetup {
             instructions: setup.instructions,
+            auto_resume: true,
             ..Default::default()
         })
     );

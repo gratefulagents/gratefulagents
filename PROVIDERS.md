@@ -2,6 +2,10 @@
 
 Open **Settings → Accounts** in the sidebar or press **⌘,** to sign in to one or more accounts. Each row shows where the sign-in works, an email or shortened account ID when available, and the usage windows and reset times the provider reports. ChatGPT's row also shows its credits, a monthly cap and the limits of single models, if the plan has them. **Refresh** checks available usage without sending a prompt. Sign-out asks for confirmation and names the places it affects. A shared server sign-in appears once.
 
+**Resume runs when usage resets** is off by default. Turn it on in **Settings → Accounts** to keep a run going when ChatGPT or Claude Code says you’ve reached your plan limit and gives a future reset time. The conversation shows when the run will resume. It waits without asking the model again, then picks up where it left off, including any messages you sent while it waited. Choose **Stop** to cancel the wait. Billing problems and limits with no known reset still stop the run.
+
+Cloud runs use the setting sent to the runner at startup. The runner must stay active through the reset. If it’s interrupted, including when a cloud runner reaches its 12-hour lifetime, send a message to continue.
+
 **Claude Code:** Choose **Sign in**, approve access in your browser, then paste the complete `code#state` into the masked field and choose **Complete sign-in**. In a terminal, run `runner login claude`, open the link and paste the code at the hidden prompt. Both accept the full callback URL instead if it includes `code` and `state`. The app reads the URL without opening it. Finish within ten minutes. No Claude executable or API key is needed.
 
 Existing Claude OAuth sign-ins keep working. If an earlier version signed you in through an installed Claude Code app, sign in once again in gratefulagents. It does not read, change or sign out of the old profile or your terminal account.
@@ -65,7 +69,7 @@ Local runs and cloud pods use the same provider clients. [Claude OAuth](crates/r
 | Web search and pages | Reviewed `web_search` and `web_open` functions use Codex's `alpha/search`, then a separate Responses request with `web_search` if needed. | The same functions use a separate Messages request with `web_search` or `web_fetch`. |
 | Session and prompt cache | `prompt_cache_key` and `session-id`. | `x-claude-code-session-id` uses the run or subagent ID. Rig sets prompt cache points. |
 | Long conversations | `context_management` requests compaction at 240,000 input tokens. | On supported models, `compact_20260112` starts at 400,000 input tokens for windows of 1M or more, or 150,000 for smaller or unknown windows. |
-| Plan usage and retries | `GET /backend-api/wham/usage` reads primary and secondary windows, limits of single models, credits and monthly caps. While credits are left, a full window is not a reached limit. Plan-limit errors stop the turn. | `GET /api/oauth/usage` reads the five-hour and seven-day windows. A rejected subscription stops the turn; temporary throttles follow the provider’s retry advice. |
+| Plan usage and retries | `GET /backend-api/wham/usage` reads primary and secondary windows, limits of single models, credits and monthly caps. While credits are left, a full window is not a reached limit. Plan-limit errors stop the turn by default. | `GET /api/oauth/usage` reads the five-hour and seven-day windows. A rejected subscription stops the turn by default; temporary throttles follow the provider’s retry advice. |
 
 Claude agent replies use the `max_tokens` limit from `/v1/models`, then Rig’s built-in model catalog if the limit is missing. Reviews and models with no known limit use 16,384 tokens. This is separate from the conversation gauge. If a reply ends mid-edit, the incomplete call does not run and the agent is asked to use smaller patches.
 

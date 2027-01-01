@@ -117,6 +117,13 @@ impl PodSetup {
 
 #[async_trait::async_trait]
 impl Setup for PodSetup {
+    fn auto_resume(&self) -> bool {
+        self.status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .auto_resume
+    }
+
     fn coordinator(&self) -> bool {
         self.run.coordinator
     }

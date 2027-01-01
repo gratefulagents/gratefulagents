@@ -428,6 +428,7 @@ fn items(events: &[Event]) -> Vec<Item<'_>> {
                 add("the turn ended early".into(), how, PASSED);
             }
             Event::Browsed { .. }
+            | Event::PlanLimit { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Subagent { .. }

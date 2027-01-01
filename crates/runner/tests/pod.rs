@@ -1318,6 +1318,7 @@ async fn a_cloud_run_has_the_users_own_setup() {
     let setup = Setup {
         instructions: Some("Answer in French.".into()),
         reviewer: None,
+        auto_resume: false,
         skills: vec![SkillFiles {
             name: "tidy".into(),
             files: [("SKILL.md".to_owned(), skill.to_owned())].into(),

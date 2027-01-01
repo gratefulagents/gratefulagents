@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 
 use crate::event::Browse;
 use crate::login::{Credential, refresh_refused};
-use crate::model::{Allowance, Answered, Level, Limits, ModelChoice, ModelStream, Window, when};
+use crate::model::{
+    Allowance, Answered, Level, Limits, ModelChoice, ModelStream, PlanLimit, Window,
+};
 
 pub use rig_core::providers::chatgpt::DEFAULT_MODEL;
 pub use rig_core::providers::chatgpt::auth::{SignInMethod, SignedOut};
@@ -446,7 +448,7 @@ fn workspace_limit(kind: &str) -> Option<&'static str> {
 /// account allows no more, which asking again does not change. It says so
 /// instead of a reply or partway through one, as Codex reads it
 /// (codex-rs/codex-api/src/api_bridge.rs and error.rs).
-pub(crate) fn limit_reached(error: &ProviderError) -> Option<String> {
+pub(crate) fn limit_reached(error: &ProviderError) -> Option<PlanLimit> {
     let reply = error.provider_response()?;
     if reply
         .status
@@ -487,18 +489,15 @@ pub(crate) fn limit_reached(error: &ProviderError) -> Option<String> {
     if let Some(why) = workspace_limit(kind) {
         return Some(why.into());
     }
-    let mut said =
-        "The usage limit of your ChatGPT plan is reached, so the agent stopped.".to_owned();
-    let resets = error["resets_at"].as_i64().or_else(|| {
-        let after = error["resets_in_seconds"].as_i64()?;
-        Some(now() + after)
+    let resets_at = error["resets_at"].as_i64().or_else(|| {
+        // Round up: now() drops the fraction of a second already elapsed.
+        let after = error["resets_in_seconds"].as_i64().filter(|n| *n > 0)?;
+        now().checked_add(after)?.checked_add(1)
     });
-    if let Some(when) = resets.and_then(when) {
-        said.push_str(&format!(
-            " It resets at {when}; send a message then to carry on."
-        ));
-    }
-    Some(said)
+    Some(PlanLimit {
+        reason: "The usage limit of your ChatGPT plan is reached, so the agent stopped.",
+        resets_at,
+    })
 }
 
 /// What to tell the user of a request that failed for good. What ChatGPT said
@@ -874,13 +873,17 @@ mod tests {
         let reached = |status: u16, body: &Value| {
             let status = http::StatusCode::from_u16(status).unwrap();
             limit_reached(&ProviderError::from_http_response(status, body.to_string()))
+                .map(|limit| limit.to_string())
         };
         let said = reached(429, &body).unwrap();
         assert!(
             said.starts_with("The usage limit of your ChatGPT plan is reached"),
             "{said}"
         );
-        assert!(said.contains(&when(1704067242).unwrap()), "{said}");
+        assert!(
+            said.contains(&crate::model::when(1704067242).unwrap()),
+            "{said}"
+        );
         assert!(reached(429, &json!({"error": {"type": "rate_limit_exceeded"}})).is_none());
         assert!(reached(500, &body).is_none());
         let unknown = json!({"error": {"type": "usage_limit_reached"}});
@@ -905,12 +908,16 @@ mod tests {
         let status = http::StatusCode::TOO_MANY_REQUESTS;
         let error = ProviderError::from_http_response(status, body.to_string());
         let said = limit_reached(&error.with_response_headers(Some(headers))).unwrap();
-        assert!(said.contains("workspace is out of credits"), "{said}");
+        assert!(
+            said.reason.contains("workspace is out of credits"),
+            "{said}"
+        );
+        assert_eq!(said.resets_at, None);
         // Partway through a reply there is no status, and the error is deeper.
         let partway = json!({"type": "response.failed", "response": {
             "status": "failed", "error": {"code": "insufficient_quota", "message": "no more"}}});
         let said = limit_reached(&ProviderError::from_provider_body(partway.to_string())).unwrap();
-        assert!(said.contains("billing"), "{said}");
+        assert!(said.reason.contains("billing"), "{said}");
     }
 
     #[test]

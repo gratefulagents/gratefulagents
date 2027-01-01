@@ -162,6 +162,7 @@ enum Row {
     Thought(String),
     Tool(Box<Tool>),
     Notice(&'static str),
+    PlanLimit(i64),
     /// How a turn ended, when it was not simply done.
     Ended(Outcome),
     /// The turns from here on were undone.
@@ -548,6 +549,10 @@ impl Transcript {
                     self.push(Row::Tool(Box::new(tool)), cx);
                 }
             }
+            Event::PlanLimit { resets_at } => {
+                self.drop_live(cx);
+                self.push(Row::PlanLimit(resets_at), cx);
+            }
             Event::Browsed { step } => {
                 // Above the reply that is being written with it.
                 let at = self.rows.len() - usize::from(self.live);
@@ -856,6 +861,11 @@ impl Transcript {
 
     /// What the agent is doing now, in one line.
     pub fn doing(&self) -> SharedString {
+        if let Some(Row::PlanLimit(at)) = self.rows.last()
+            && let Some(waiting) = words::waiting_for_reset(*at)
+        {
+            return waiting.into();
+        }
         // What the user writes meanwhile comes after the calls at work.
         let rows = self.rows.iter().rev();
         let rows = rows.filter(|row| !matches!(row, Row::User(..)));
@@ -1147,6 +1157,10 @@ impl Transcript {
                     v_flex().child(call).children(images).into_any_element()
                 }
             },
+            Row::PlanLimit(at) => theme::note(cx)
+                .py_2()
+                .child(words::plan_limit(*at))
+                .into_any_element(),
             Row::Notice(note) => {
                 let line = || div().flex_1().h_px().bg(cx.theme().border);
                 theme::note(cx)

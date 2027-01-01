@@ -71,6 +71,9 @@ pub enum Event {
     /// The provider does that for it, and what it has to be sent again of it is in
     /// that reply's `native`, so this is only to show.
     Browsed { step: Browse },
+    /// The turn is waiting for the provider's reset, in Unix seconds. Not a
+    /// message: the same conversation goes back to the model afterwards.
+    PlanLimit { resets_at: i64 },
     /// A call needs the user's permission, and does not run until they give it.
     Asked {
         call_id: String,
@@ -402,6 +405,7 @@ pub fn goes_on(event: &Event) -> Option<bool> {
         | Event::Assistant { .. }
         | Event::ToolResult { .. }
         | Event::Browsed { .. }
+        | Event::PlanLimit { .. }
         | Event::Answered { .. }
         | Event::Reported { .. }
         | Event::CommandOutput { .. }
@@ -462,6 +466,7 @@ pub fn unanswered(events: &[Event]) -> Vec<Call> {
             Event::ToolResult { call_id, .. } => open.retain(|call| call.id != *call_id),
             Event::User { .. }
             | Event::Browsed { .. }
+            | Event::PlanLimit { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. }
@@ -951,6 +956,7 @@ pub(crate) fn messages_for(events: &[Event], pictures: &Pictures, model: &str) -
                 }
             }
             Event::Browsed { .. }
+            | Event::PlanLimit { .. }
             | Event::Asked { .. }
             | Event::Answered { .. }
             | Event::Finished { .. }
